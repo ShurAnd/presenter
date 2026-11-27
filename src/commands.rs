@@ -1300,4 +1300,4 @@ pub(crate) fn linked_text(linked: &[String]) -> String {
 
 #[cfg(test)]
 #[path = "commands_flow_tests.rs"]
-mod flow_tests;
+pub(crate) mod flow_tests;

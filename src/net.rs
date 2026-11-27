@@ -365,10 +365,12 @@ pub enum SrvEvent {
 }
 
 pub struct ServerHandle {
-    state_tx: watch::Sender<String>,
-    health_tx: Arc<watch::Sender<String>>,
-    thumbs_tx: watch::Sender<Thumbs>,
-    _stop: oneshot::Sender<()>,
+    // pub(crate): тест подсистемы ВКС собирает макет сервера, чтобы проверить
+    // остановку исполнителя при смене роли окна (см. vinteo/tests.rs).
+    pub(crate) state_tx: watch::Sender<String>,
+    pub(crate) health_tx: Arc<watch::Sender<String>>,
+    pub(crate) thumbs_tx: watch::Sender<Thumbs>,
+    pub(crate) _stop: oneshot::Sender<()>,
 }
 
 impl ServerHandle {

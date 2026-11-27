@@ -122,6 +122,9 @@ impl App {
                     self.save_cfg();
                 }
 
+                section(ui, "Видеоконференцсвязь (Vinteo)");
+                self.vinteo_settings(ui);
+
                 section(ui, "Журнал событий");
                 let log = journal::path();
                 ui.label(RichText::new("Что открывали, ответы PowerPoint, ошибки, обрывы связи — если что-то не сработало, пришлите этот файл.").size(12.0).color(ui_muted()));
@@ -139,9 +142,103 @@ impl App {
     }
 }
 
-/// Заголовок раздела настроек.
-fn section(ui: &mut egui::Ui, title: &str) {
+/// Заголовок раздела настроек (используется и вкладкой ВКС).
+pub(crate) fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(12.0);
     ui.label(RichText::new(title).strong().size(15.0).color(ui_accent()));
     ui.separator();
+}
+
+impl App {
+    /// Настройки интеграции Vinteo: включение, адрес, учётные данные, TLS, тайминги.
+    /// «Применить» сохраняет настройки (пароль — только в виде DPAPI-blob) и
+    /// перезапускает исполнителя; «Проверить подключение» не начинает вызов.
+    fn vinteo_settings(&mut self, ui: &mut egui::Ui) {
+        let mut enabled = self.vinteo.cfg.enabled;
+        let resp = ui
+            .checkbox(&mut enabled, "Управлять кодеком Vinteo из этого окна")
+            .on_hover_text("Кодек вызывается по локальной сети напрямую; на компьютере показа (--server) интеграция не создаёт фоновой нагрузки");
+        if resp.changed() {
+            let ctx = ui.ctx().clone();
+            self.vinteo_set_enabled(enabled, &ctx);
+        }
+        ui.label(
+            RichText::new("Настройки ВКС хранятся в отдельном файле vinteo_settings.json рядом с основными настройками; пароль — только в зашифрованном виде (DPAPI Windows).")
+                .size(11.5)
+                .color(ui_muted()),
+        );
+        if !enabled {
+            return;
+        }
+        ui.add_space(4.0);
+        // Поля формы: локальные копии, применяются кнопкой (и «ввести» не дёргает исполнитель).
+        let mut form = self.vinteo.form.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Адрес веб-интерфейса:");
+            ui.add(egui::TextEdit::singleline(&mut form.base_url).hint_text("например 192.168.10.50 или https://codec.local").desired_width(260.0));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Логин:");
+            ui.add(egui::TextEdit::singleline(&mut form.username).desired_width(160.0));
+            ui.label("Пароль:");
+            ui.add(egui::TextEdit::singleline(&mut form.password).password(true).desired_width(160.0));
+            if form.password.is_empty() {
+                let note = if self.vinteo.cfg.credential.is_some() {
+                    "пароль сохранён"
+                } else if self.vinteo_has_password() {
+                    "пароль в сеансе, не сохранён"
+                } else {
+                    ""
+                };
+                ui.label(RichText::new(note).size(11.0).color(ui_muted()));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut form.save_password, "Сохранять пароль (зашифрованным, только для этого пользователя Windows)");
+            if self.vinteo_has_password() && ui.add(cbutton("Удалить сохранённый пароль", RED)).clicked() {
+                // Явное удаление очищает и сохранённый blob, и пароль текущего сеанса.
+                if self.vinteo_clear_credentials().is_ok() {
+                    let ctx = ui.ctx().clone();
+                    self.vinteo_stop();
+                    self.vinteo_sync(&ctx);
+                    self.vinteo.status = "Vinteo: сохранённый пароль удалён".into();
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Тайм-ауты, с: подключение");
+            ui.add(egui::TextEdit::singleline(&mut form.connection_timeout).desired_width(46.0));
+            ui.label("запрос");
+            ui.add(egui::TextEdit::singleline(&mut form.request_timeout).desired_width(46.0));
+            ui.label("опрос состояния");
+            ui.add(egui::TextEdit::singleline(&mut form.poll_interval).desired_width(46.0));
+        });
+        ui.checkbox(&mut form.insecure, "Не проверять сертификат HTTPS (только для теста)")
+            .on_hover_text("Кодек с самоподписанным сертификатом: проверку можно отключить явно. Внутренний сертификат организации лучше установить в хранилище Windows — тогда проверка остаётся включённой");
+        if form.insecure {
+            ui.label(RichText::new("ВНИМАНИЕ: без проверки сертификата соединение уязвимо к подмене. Включайте только для теста в изолированной сети.").size(12.0).color(RED));
+        }
+        if form.base_url.trim().starts_with("http://") {
+            ui.label(RichText::new("Адрес по HTTP: логин и пароль пойдут по сети незашифрованными — используйте HTTPS, если веб-интерфейс кодека его поддерживает.").size(12.0).color(INSERT));
+        }
+        let mut apply = false;
+        let mut check = false;
+        ui.horizontal(|ui| {
+            apply = ui.add(cbutton("Применить", BLUE)).clicked();
+            check = ui.add_enabled(self.vinteo.handle.is_some(), cbutton("Проверить подключение", GRAY)).clicked();
+        });
+        if apply {
+            self.vinteo.form = form;
+            let ctx = ui.ctx().clone();
+            self.vinteo_apply(&ctx);
+        } else {
+            self.vinteo.form = form;
+        }
+        if check {
+            self.act_vinteo(vinteo::VinteoAction::Check);
+        }
+        if !self.vinteo.status.is_empty() {
+            ui.label(RichText::new(self.vinteo.status.clone()).size(12.0).color(ui_ink()));
+        }
+    }
 }

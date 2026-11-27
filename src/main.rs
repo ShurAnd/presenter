@@ -25,7 +25,9 @@ mod ui_net;
 mod ui_player;
 mod ui_preview;
 mod ui_settings;
+mod ui_vinteo;
 mod video;
+mod vinteo;
 mod watchdog;
 
 use std::collections::{HashMap, HashSet};
@@ -103,6 +105,7 @@ enum Tab {
     List,
     Player,
     Net,
+    Vinteo,
     Settings,
 }
 
@@ -508,6 +511,8 @@ struct App {
     render: RenderState,
     player: PlayerState,
     ui: Ui,
+    /// ВКС Vinteo: управление кодеком через его веб-интерфейс — отдельно от показа.
+    vinteo: vinteo::VinteoState,
 }
 
 impl App {
@@ -652,6 +657,9 @@ impl App {
                 goto_at: None,
                 goto_field: String::new(),
             },
+            // ВКС: настройки читаем из своего файла; исполнитель стартует позже —
+            // только если интеграция включена и это окно не машина показа.
+            vinteo: vinteo::VinteoState::new(),
         };
         // Автозапуск: `presentator --server` или `presentator --connect`.
         apply_titlebar(app.stage.main_hwnd, app.cfg.dark);
@@ -702,6 +710,10 @@ impl eframe::App for App {
             self.ui.titlebar = true;
         }
         self.poll(ctx);
+        // ВКС: события исполнителя разбираем всегда (не только на вкладке), старт и
+        // остановка — по роли окна и настройкам.
+        self.poll_vinteo(ctx);
+        self.vinteo_sync(ctx);
         self.journal_tick();
         if let Some((n, at)) = self.net.reconnect {
             if self.net.client.is_none() && Instant::now() >= at {
@@ -760,6 +772,7 @@ impl eframe::App for App {
                 Tab::List => self.list(ui, &view),
                 Tab::Player => self.player_panel(ui, &view),
                 Tab::Net => self.network_panel(ui),
+                Tab::Vinteo => self.vinteo_panel(ui),
                 Tab::Settings => self.settings_panel(ui),
             }
         });
@@ -785,6 +798,9 @@ impl eframe::App for App {
         keep_awake(false);
         // Показ PowerPoint закрываем сами, пока процесс жив: иначе скрытый PowerPoint останется с файлом.
         self.ppt.host.shutdown();
+        // ВКС: остановить локального исполнителя. Разговор на кодеке НЕ прерываем —
+        // мы лишь перестаём ходить в его веб-интерфейс.
+        self.vinteo_stop();
         self.save_cfg();
         // Список и присланные файлы остаются — при следующем запуске список восстановится.
         self.save_list();

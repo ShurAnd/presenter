@@ -3,7 +3,9 @@
 //! Production command logging may still append to the usual application log.
 use super::*;
 
-fn test_app() -> App {
+/// Тестовый App: без окна, PowerPoint, сети и — с 3.1 — с выключенной ВКС.
+/// Используется и тестами подсистемы Vinteo (`crate::vinteo::tests`).
+pub(crate) fn test_app() -> App {
     let cfg = Config { pdf_engine: "hayro".into(), ..Config::default() };
     let ctx = egui::Context::default();
     let (out_tx, out_rx) = channel();
@@ -122,6 +124,8 @@ fn test_app() -> App {
             goto_at: None,
             goto_field: String::new(),
         },
+        // ВКС в тестах: интеграция выключена, файлы и сеть не читаются (Default без диска).
+        vinteo: vinteo::VinteoState::default(),
     }
 }
 
@@ -2773,6 +2777,7 @@ fn redesign_tabs_keep_controls_inside_standard_window() {
                         Tab::List => app.list(ui, &view),
                         Tab::Player => app.player_panel(ui, &view),
                         Tab::Net => app.network_panel(ui),
+                        Tab::Vinteo => app.vinteo_panel(ui),
                         Tab::Settings => app.settings_panel(ui),
                     }
                 });

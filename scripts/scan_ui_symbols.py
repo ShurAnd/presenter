@@ -4,9 +4,9 @@
 Запуск из корня репозитория:
     python scripts/scan_ui_symbols.py
 
-Проверяются только боевые файлы (`src/*.rs`, кроме тестов). Код возврата 1,
-если найден подозрительный символ. Список проверенных символов (`▶`, `■`, `◀`)
-можно расширять по мере визуальной проверки.
+Проверяются только боевые файлы (`src/*.rs` и `src/vinteo/*.rs`, кроме тестов).
+Код возврата 1, если найден подозрительный символ. Список проверенных символов
+(`▶`, `■`, `◀`) можно расширять по мере визуальной проверки.
 """
 
 from __future__ import annotations
@@ -29,17 +29,20 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+    # Боевые файлы интерфейса: корень src и подкаталог vinteo (тесты — никогда).
+    files = [p for p in sorted(ROOT.glob("*.rs")) if not is_test(p.name)]
+    files += [p for p in sorted((ROOT / "vinteo").glob("*.rs")) if not is_test(p.name)]
+
     found: dict[str, list[str]] = {}
-    for file in sorted(ROOT.glob("*.rs")):
-        if is_test(file.name):
-            continue
+    for file in files:
+        rel = file.relative_to(ROOT.parent)
         text = file.read_text(encoding="utf-8")
         for match in re.finditer(r'"(?:[^"\\]|\\.)*"', text):
             line = text.count("\n", 0, match.start()) + 1
             for char in match.group(0):
                 code = ord(char)
                 if code > 127 and code not in SAFE and code not in RENDERED and code not in TEST_ONLY:
-                    found.setdefault(char, []).append(f"{file.name}:{line}")
+                    found.setdefault(char, []).append(f"{rel}:{line}")
 
     if not found:
         print("OK: подозрительных символов в строках интерфейса нет")

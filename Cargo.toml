@@ -1,6 +1,6 @@
 [package]
 name = "presentator"
-version = "3.0.3"
+version = "3.1.0"
 edition = "2021"
 
 [dependencies]
@@ -15,6 +15,9 @@ tokio-tungstenite = "0.26"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# ВКС Vinteo: блокирующий клиент в своём потоке (внутри — отдельный tokio-runtime).
+# native-tls (schannel на Windows): внутренние CA организации работают из хранилища Windows.
+reqwest = { version = "0.12", features = ["blocking", "cookies", "multipart", "gzip", "deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 raw-window-handle = "0.6"
@@ -24,6 +27,7 @@ sha2 = "0.10"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
+    "Win32_Security_Cryptography",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",

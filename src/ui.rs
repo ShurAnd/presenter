@@ -19,6 +19,8 @@ pub(crate) enum NavIcon {
     List,
     Play,
     Net,
+    /// ВКС: видеокамера.
+    Vks,
     Sliders,
 }
 
@@ -80,6 +82,21 @@ fn nav_icon(p: &egui::Painter, r: egui::Rect, kind: NavIcon, color: Color32) {
             for q in [a, b, c] {
                 p.circle_filled(q, 2.6, color);
             }
+        }
+        // Видеокамера: корпус, объектив и «луч» съёмки.
+        NavIcon::Vks => {
+            let body = egui::Rect::from_min_max(r.left_top() + egui::vec2(0.0, 4.0), r.left_top() + egui::vec2(12.0, 16.0));
+            p.rect_filled(body, 3.0, color);
+            p.circle_filled(body.center(), 2.8, ui_surface());
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    body.right_center() + egui::vec2(0.0, -4.0),
+                    body.right_center() + egui::vec2(0.0, 4.0),
+                    r.right_center() + egui::vec2(-3.0, 0.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
         }
         NavIcon::Sliders => {
             for (i, x) in [0.28_f32, 0.6, 0.82].iter().enumerate() {
@@ -899,6 +916,7 @@ impl App {
             (Tab::List, "Презентации", NavIcon::List),
             (Tab::Player, "Плеер", NavIcon::Play),
             (Tab::Net, "Сеть", NavIcon::Net),
+            (Tab::Vinteo, "ВКС", NavIcon::Vks),
             (Tab::Settings, "Настройки", NavIcon::Sliders),
         ] {
             if nav_item(ui, label, icon, self.ui.tab == tab).clicked() && self.ui.tab != tab {
@@ -966,6 +984,7 @@ impl App {
             ),
             Tab::Player => ("Плеер", format!("{} трек(ов) · звук на компьютере показа", view.audio.tracks.len())),
             Tab::Net => ("Сеть", "сервер, клиент, резерв и дублирование файлов".into()),
+            Tab::Vinteo => ("ВКС", "вызовы абонентов через кодек Vinteo".into()),
             Tab::Settings => ("Настройки", "оформление, экран показа, запуск и журнал".into()),
         };
         ui.horizontal(|ui| {
@@ -1167,6 +1186,14 @@ impl App {
 
     pub(crate) fn keys(&mut self, ctx: &egui::Context, view: &StateMsg) {
         if self.ui.confirm.is_some() {
+            return;
+        }
+        // Вкладка ВКС — ввод в полях (адрес абонента, логин, пароль, избранное):
+        // цифры не листают слайды, Enter не открывает презентацию, стрелки не
+        // управляют показом. Незавершённый номер слайда сбрасываем.
+        if self.ui.tab == Tab::Vinteo {
+            self.ui.goto_buf.clear();
+            self.ui.goto_at = None;
             return;
         }
         if ctx.wants_keyboard_input() {
