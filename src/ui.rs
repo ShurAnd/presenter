@@ -912,13 +912,19 @@ impl App {
             });
         });
         ui.add_space(20.0);
-        for (tab, label, icon) in [
-            (Tab::List, "Презентации", NavIcon::List),
-            (Tab::Player, "Плеер", NavIcon::Play),
-            (Tab::Net, "Сеть", NavIcon::Net),
-            (Tab::Vinteo, "ВКС", NavIcon::Vks),
-            (Tab::Settings, "Настройки", NavIcon::Sliders),
-        ] {
+        let items: Vec<(Tab, &str, NavIcon)> = if self.mode == fleet::AppMode::Controller {
+            // В Controller классические разделы показа скрыты.
+            vec![(Tab::Agents, "Агенты", NavIcon::Vks), (Tab::Settings, "Настройки", NavIcon::Sliders)]
+        } else {
+            vec![
+                (Tab::List, "Презентации", NavIcon::List),
+                (Tab::Player, "Плеер", NavIcon::Play),
+                (Tab::Net, "Сеть", NavIcon::Net),
+                (Tab::Vinteo, "ВКС", NavIcon::Vks),
+                (Tab::Settings, "Настройки", NavIcon::Sliders),
+            ]
+        };
+        for (tab, label, icon) in items {
             if nav_item(ui, label, icon, self.ui.tab == tab).clicked() && self.ui.tab != tab {
                 if tab == Tab::Net {
                     self.merge_servers_from_disk();
@@ -929,6 +935,10 @@ impl App {
         }
         // Низ меню: что играет и состояние сервера.
         ui.add_space((ui.available_height() - 96.0).max(8.0));
+        if self.mode == fleet::AppMode::Controller {
+            ui.label(RichText::new("Режим Controller").size(11.0).color(ui_muted()));
+        }
+        if self.mode == fleet::AppMode::Classic {
         if let Some((text, color)) = now_playing(&view.audio) {
             ui.label(RichText::new(text).size(11.0).color(color));
             if ui.add(cbutton("Стоп", RED)).clicked() {
@@ -947,6 +957,7 @@ impl App {
             && (self.net.connected || self.net.server_online)
         {
             self.ui.health_open = !self.ui.health_open;
+        }
         }
     }
 
@@ -985,6 +996,7 @@ impl App {
             Tab::Player => ("Плеер", format!("{} трек(ов) · звук на компьютере показа", view.audio.tracks.len())),
             Tab::Net => ("Сеть", "сервер, клиент, резерв и дублирование файлов".into()),
             Tab::Vinteo => ("ВКС", "вызовы абонентов через кодек Vinteo".into()),
+            Tab::Agents => ("Агенты", "подключённые экраны показа и диагностика".into()),
             Tab::Settings => ("Настройки", "оформление, экран показа, запуск и журнал".into()),
         };
         ui.horizontal(|ui| {

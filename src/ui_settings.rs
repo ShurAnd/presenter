@@ -10,6 +10,28 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(RichText::new("Настройки").size(18.0).strong());
 
+                section(ui, "Режим приложения");
+                let current = fleet::AppMode::parse(&self.cfg.app_mode).unwrap_or(fleet::AppMode::Classic);
+                let mut choice = current;
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut choice, fleet::AppMode::Classic, "Classic");
+                    ui.radio_value(&mut choice, fleet::AppMode::Controller, "Controller");
+                    ui.radio_value(&mut choice, fleet::AppMode::Agent, "Agent");
+                });
+                if choice != current {
+                    self.cfg.app_mode = choice.as_str().into();
+                    self.save_cfg();
+                    self.ui.status = "Режим применён после перезапуска программы".into();
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Сейчас: {}. Classic — обычный Presentator, Controller — управление агентами, Agent — экран показа. Смена режима — после перезапуска; аргумент --mode важнее настройки.",
+                        current.label()
+                    ))
+                    .size(11.5)
+                    .color(ui_muted()),
+                );
+
                 section(ui, "Оформление");
                 let mut dark = self.cfg.dark;
                 let mut theme_changed = false;

@@ -5,6 +5,7 @@ mod background;
 mod commands;
 mod config;
 mod display;
+mod fleet;
 mod health;
 mod journal;
 #[cfg(windows)]
@@ -24,6 +25,8 @@ mod ui;
 mod ui_net;
 mod ui_player;
 mod ui_preview;
+mod ui_fleet;
+mod ui_fleet_agent;
 mod ui_settings;
 mod ui_vinteo;
 mod video;
@@ -76,6 +79,16 @@ const GOTO_TIMEOUT: Duration = Duration::from_secs(4);
 const CURSOR_IDLE: Duration = Duration::from_secs(3);
 const DOUBLE_ESC: Duration = Duration::from_millis(600);
 
+/// Режим для выбора лёгкого окна Agent ещё до создания App.
+fn launch_mode() -> fleet::AppMode {
+    let cfg: Config = std::fs::read_to_string(config_path())
+        .or_else(|_| std::fs::read_to_string(app_dir().join(CONFIG_FILE)))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    resolve_app_mode(&cfg).0
+}
+
 fn main() -> eframe::Result {
     // `--watchdog`: окна нет — сторож запускает сервер (остальные ключи) и перезапускает его при сбое.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -84,10 +97,12 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     journal::init();
+    let light_agent = launch_mode() == fleet::AppMode::Agent;
+    let (w, h) = if light_agent { (720.0, 560.0) } else { (1000.0, 700.0) };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("Presentator v{}", env!("CARGO_PKG_VERSION")))
-        .with_inner_size([1000.0, 700.0])
-        .with_min_inner_size([900.0, 620.0])
+        .with_inner_size([w, h])
+        .with_min_inner_size(if light_agent { [640.0, 480.0] } else { [900.0, 620.0] })
         .with_icon(app_icon());
     // По центру рабочей области: иначе Windows при каскадной раскладке мог открыть окно так низко,
     // что нижняя панель с кнопками уходила за край экрана (1080p при масштабе 150 %).
@@ -96,7 +111,17 @@ fn main() -> eframe::Result {
         viewport = viewport.with_position(pos).with_inner_size(size);
     }
     let options = eframe::NativeOptions { viewport, centered: geometry.is_none(), ..Default::default() };
-    eframe::run_native("presentator", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native(
+        "presentator",
+        options,
+        Box::new(move |cc| {
+            if light_agent {
+                Ok(Box::new(ui_fleet_agent::AgentApp::new(cc)))
+            } else {
+                Ok(Box::new(App::new(cc)))
+            }
+        }),
+    )
 }
 
 /// Вкладки главного окна.
@@ -106,7 +131,23 @@ enum Tab {
     Player,
     Net,
     Vinteo,
+    Agents,
     Settings,
+}
+
+/// Режим запуска: `--mode classic|controller|agent` важнее сохранённой настройки.
+/// Неизвестный режим не включает случайную сетевую роль: остаёмся в Classic и
+/// показываем понятную ошибку.
+fn resolve_app_mode(cfg: &Config) -> (fleet::AppMode, Option<String>) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = args.iter().position(|a| a == "--mode").and_then(|i| args.get(i + 1).cloned()).or_else(|| {
+        args.iter().find_map(|a| a.strip_prefix("--mode=").map(|s| s.to_string()))
+    });
+    let value = cli.unwrap_or_else(|| cfg.app_mode.clone());
+    match fleet::AppMode::parse(&value) {
+        Ok(m) => (m, None),
+        Err(e) => (fleet::AppMode::Classic, Some(format!("Режим не применён: {e}. Запущен Classic."))),
+    }
 }
 
 /// Вид элемента списка «картинка» (открывается как презентация из одного слайда).
@@ -513,6 +554,10 @@ struct App {
     ui: Ui,
     /// ВКС Vinteo: управление кодеком через его веб-интерфейс — отдельно от показа.
     vinteo: vinteo::VinteoState,
+    /// Режим приложения: Classic / Controller / Agent (смена после перезапуска).
+    mode: fleet::AppMode,
+    /// Подсистема агентов показа (изолирована от классической сети и Vinteo).
+    fleet: fleet::FleetState,
 }
 
 impl App {
@@ -525,6 +570,14 @@ impl App {
             .unwrap_or_default();
         set_dark(cfg.dark);
         theme::configure(&cc.egui_ctx);
+        let (mode, mode_error) = resolve_app_mode(&cfg);
+        // Отдельный файл настроек агентов; классический конфиг не затрагивается.
+        let fleet_path = fleet::config::settings_path();
+        let mut fleet_cfg = fleet::config::load_from(&fleet_path);
+        if fleet_cfg.ensure_agent_id() {
+            let _ = fleet::config::save_to(&fleet_path, &fleet_cfg);
+        }
+        let fleet = fleet::FleetState::new(fleet_cfg, Some(fleet_path));
 
         let (out_tx, out_rx) = channel();
         let ctx = cc.egui_ctx.clone();
@@ -660,13 +713,25 @@ impl App {
             // ВКС: настройки читаем из своего файла; исполнитель стартует позже —
             // только если интеграция включена и это окно не машина показа.
             vinteo: vinteo::VinteoState::new(),
+            mode,
+            fleet,
         };
         // Автозапуск: `presentator --server` или `presentator --connect`.
         apply_titlebar(app.stage.main_hwnd, app.cfg.dark);
+        if let Some(err) = mode_error {
+            app.ui.status = err;
+        }
+        if app.mode == fleet::AppMode::Controller {
+            app.ui.tab = Tab::Agents;
+        } else if app.mode == fleet::AppMode::Agent {
+            app.ui.tab = Tab::Agents;
+        }
         let args: Vec<String> = std::env::args().collect();
         // `--add <файл>` (можно несколько): добавить в список; при `--connect` — загрузить на сервер.
         app.session.pending_add = args.windows(2).filter(|w| w[0] == "--add").map(|w| PathBuf::from(&w[1])).collect();
-        if args.iter().any(|a| a == "--server") {
+        if app.mode != fleet::AppMode::Classic {
+            // В Controller/Agent классическая сеть ПК1-ПК2 не запускается.
+        } else if args.iter().any(|a| a == "--server") {
             app.toggle_server(&cc.egui_ctx); // файлы добавятся, когда сервер восстановит свой список
         } else if args.iter().any(|a| a == "--connect") {
             app.toggle_client(&cc.egui_ctx); // файлы уйдут на сервер после подключения
@@ -709,11 +774,20 @@ impl eframe::App for App {
             apply_titlebar(self.stage.main_hwnd, self.cfg.dark);
             self.ui.titlebar = true;
         }
+        // Новый режим Controller/Agent: события своей подсистемы разбираем всегда.
+        self.fleet_poll(ctx);
+        if self.mode == fleet::AppMode::Agent {
+            // Компактное окно агента: классические панели и Vinteo не запускаются.
+            self.fleet_agent_ui(ctx);
+            return;
+        }
         self.poll(ctx);
-        // ВКС: события исполнителя разбираем всегда (не только на вкладке), старт и
-        // остановка — по роли окна и настройкам.
-        self.poll_vinteo(ctx);
-        self.vinteo_sync(ctx);
+        if self.mode == fleet::AppMode::Classic {
+            // ВКС: события исполнителя разбираем всегда (не только на вкладке), старт и
+            // остановка — по роли окна и настройкам.
+            self.poll_vinteo(ctx);
+            self.vinteo_sync(ctx);
+        }
         self.journal_tick();
         if let Some((n, at)) = self.net.reconnect {
             if self.net.client.is_none() && Instant::now() >= at {
@@ -773,6 +847,7 @@ impl eframe::App for App {
                 Tab::Player => self.player_panel(ui, &view),
                 Tab::Net => self.network_panel(ui),
                 Tab::Vinteo => self.vinteo_panel(ui),
+                Tab::Agents => self.fleet_controller_panel(ui),
                 Tab::Settings => self.settings_panel(ui),
             }
         });
@@ -801,6 +876,8 @@ impl eframe::App for App {
         // ВКС: остановить локального исполнителя. Разговор на кодеке НЕ прерываем —
         // мы лишь перестаём ходить в его веб-интерфейс.
         self.vinteo_stop();
+        // Fleet: остановить управляющий сервер/агента, не блокируя GUI.
+        self.fleet_stop_all();
         self.save_cfg();
         // Список и присланные файлы остаются — при следующем запуске список восстановится.
         self.save_list();

@@ -126,6 +126,8 @@ pub(crate) fn test_app() -> App {
         },
         // ВКС в тестах: интеграция выключена, файлы и сеть не читаются (Default без диска).
         vinteo: vinteo::VinteoState::default(),
+        mode: fleet::AppMode::Classic,
+        fleet: fleet::FleetState::default(),
     }
 }
 
@@ -2778,6 +2780,7 @@ fn redesign_tabs_keep_controls_inside_standard_window() {
                         Tab::Player => app.player_panel(ui, &view),
                         Tab::Net => app.network_panel(ui),
                         Tab::Vinteo => app.vinteo_panel(ui),
+                        Tab::Agents => app.fleet_controller_panel(ui),
                         Tab::Settings => app.settings_panel(ui),
                     }
                 });
