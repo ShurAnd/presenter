@@ -9,6 +9,7 @@ pub mod agent;
 pub mod auth;
 pub mod config;
 pub mod controller;
+pub mod lab;
 pub mod protocol;
 pub mod registry;
 #[cfg(test)]
@@ -21,7 +22,9 @@ pub use registry::AgentRegistry;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Режим запуска приложения.
@@ -73,6 +76,15 @@ pub struct ControllerUi {
     pub selected: HashSet<String>,
     /// Последний результат команды по AgentId.
     pub results: HashMap<String, String>,
+    /// Локальный тестовый стенд: только процессы, созданные этим Controller.
+    pub lab: lab::LabManager,
+    pub lab_count: usize,
+    /// Сколько агентов досоздать после события ServerStarted (автозапуск скрипта).
+    pub lab_pending_spawn: usize,
+    /// Фоновая подготовка/запуск: GUI не блокируется.
+    pub lab_spawn_rx: Option<Receiver<Vec<lab::SpawnResult>>>,
+    pub lab_spawn_pending: HashSet<String>,
+    pub lab_spawn_cancel: Arc<AtomicBool>,
 }
 
 impl Default for ControllerUi {
@@ -87,6 +99,12 @@ impl Default for ControllerUi {
             address: String::new(),
             selected: HashSet::new(),
             results: HashMap::new(),
+            lab: lab::LabManager::default(),
+            lab_count: 2,
+            lab_pending_spawn: 0,
+            lab_spawn_rx: None,
+            lab_spawn_pending: HashSet::new(),
+            lab_spawn_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -146,15 +164,29 @@ impl FleetState {
     }
 
     /// Сохранить настройки (AgentId и DPAPI-blob уже внутри). Ошибка — в статус.
+    #[allow(dead_code)] // полная запись нужна тестам и будущим операциям
     pub fn save(&mut self) -> Result<(), String> {
+        self.save_section(config::FleetSection::Both)
+    }
+
+    /// Сохранить только раздел своей роли. Controller и Agent могут работать
+    /// одновременно и не должны затирать изменения друг друга.
+    pub fn save_section(&mut self, section: config::FleetSection) -> Result<(), String> {
         self.cfg.controller = self.controller.cfg.clone();
         self.cfg.agent = self.agent.cfg.clone();
         if self.cfg.ensure_agent_id() && self.agent.cfg.agent_id.is_empty() {
             self.agent.cfg.agent_id = self.cfg.agent.agent_id.clone();
         }
+        if section != config::FleetSection::Controller {
+            // AgentId, созданный в общем состоянии, должен попасть и в снимок агента.
+            if self.agent.cfg.agent_id.is_empty() {
+                self.agent.cfg.agent_id = self.cfg.agent.agent_id.clone();
+            }
+            self.cfg.agent.agent_id = self.agent.cfg.agent_id.clone();
+        }
         let res = match &self.cfg_path {
-            Some(p) => config::save_to(p, &self.cfg),
-            None => config::save(&self.cfg),
+            Some(p) => config::save_section(p, &self.cfg, section),
+            None => config::save_section(&config::settings_path(), &self.cfg, section),
         };
         if let Err(e) = &res {
             self.controller.status = format!("настройки не сохранены: {e}");

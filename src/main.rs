@@ -8,12 +8,14 @@ mod display;
 mod fleet;
 mod health;
 mod journal;
+mod lockfile;
 #[cfg(windows)]
 mod mpv;
 mod net;
 mod network;
 mod player;
 mod ppt;
+mod profile;
 mod registry;
 #[cfg(target_os = "windows")]
 mod pdfium_bundle;
@@ -81,26 +83,75 @@ const DOUBLE_ESC: Duration = Duration::from_millis(600);
 
 /// Режим для выбора лёгкого окна Agent ещё до создания App.
 fn launch_mode() -> fleet::AppMode {
-    let cfg: Config = std::fs::read_to_string(config_path())
-        .or_else(|_| std::fs::read_to_string(app_dir().join(CONFIG_FILE)))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let cfg = load_main_config();
     resolve_app_mode(&cfg).0
 }
 
+/// Настройки этого экземпляра. С профилем «запасной» файл рядом с EXE не
+/// читаем: лабораторный профиль не должен наследовать рабочие настройки.
+fn load_main_config() -> Config {
+    let mut read = std::fs::read_to_string(config_path());
+    if read.is_err() && !profile::is_active() {
+        read = std::fs::read_to_string(app_dir().join(CONFIG_FILE));
+    }
+    read.ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Заголовок окна Agent: имя и профиль видны в панели задач.
+fn agent_window_title() -> String {
+    let cfg = fleet::config::load_from(&fleet::config::settings_path());
+    let name = if cfg.agent.name.trim().is_empty() { "Агент".to_string() } else { cfg.agent.name };
+    match profile::name() {
+        Some(p) => format!("Presentator Agent — {name} [{p}]"),
+        None => format!("Presentator Agent — {name}"),
+    }
+}
+
+/// Понятная ошибка до создания окна (некорректный профиль, занятый профиль).
+fn fatal_message(text: &str) {
+    jlog!("[Запуск] {text}");
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        }
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (t, c) = (wide(text), wide("Presentator"));
+        unsafe {
+            MessageBoxW(0, t.as_ptr(), c.as_ptr(), 0x10);
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("{text}");
+}
+
 fn main() -> eframe::Result {
-    // `--watchdog`: окна нет — сторож запускает сервер (остальные ключи) и перезапускает его при сбое.
+    // Профиль должен быть разрешён до журнала, конфигурации и выбора режима.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = profile::init(&args) {
+        fatal_message(&format!("Не удалось применить профиль:\n{e}"));
+        return Ok(());
+    }
+    // `--watchdog`: окна нет — сторож запускает сервер (остальные ключи) и перезапускает его при сбое.
     if args.iter().any(|a| a == "--watchdog") {
         watchdog::run(args.into_iter().filter(|a| a != "--watchdog").collect());
         return Ok(());
     }
+    // Один экземпляр на профиль; без профиля прежнее поведение сохраняется.
+    let _instance_lock = match profile::acquire_instance_lock() {
+        Ok(lock) => lock,
+        Err(e) => {
+            fatal_message(&e);
+            return Ok(());
+        }
+    };
     journal::init();
     let light_agent = launch_mode() == fleet::AppMode::Agent;
     let (w, h) = if light_agent { (720.0, 560.0) } else { (1000.0, 700.0) };
+    let title = if light_agent { agent_window_title() } else { format!("Presentator v{}", env!("CARGO_PKG_VERSION")) };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("Presentator v{}", env!("CARGO_PKG_VERSION")))
+        .with_title(title)
         .with_inner_size([w, h])
         .with_min_inner_size(if light_agent { [640.0, 480.0] } else { [900.0, 620.0] })
         .with_icon(app_icon());
@@ -249,12 +300,12 @@ fn app_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-const CONFIG_FILE: &str = "presentator_settings.json";
+pub(crate) const CONFIG_FILE: &str = "presentator_settings.json";
 
-/// Настройки — в %APPDATA%\presenter\, как у обычных программ.
+/// Настройки — в каталоге данных экземпляра (профиля): по умолчанию
+/// `%APPDATA%\presenter\`, с `--profile` — `%APPDATA%\presenter\profiles\<имя>\`.
 fn config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(app_dir);
-    base.join("presenter").join(CONFIG_FILE)
+    profile::data_dir().join(CONFIG_FILE)
 }
 
 enum Status {
@@ -563,19 +614,21 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Если в %APPDATA% настроек ещё нет — берём прежний файл рядом с exe (старые версии хранили их там).
-        let cfg: Config = std::fs::read_to_string(config_path())
-            .or_else(|_| std::fs::read_to_string(app_dir().join(CONFIG_FILE)))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        // Для профиля этот запасной путь отключён: рабочие настройки не копируются.
+        let cfg: Config = load_main_config();
         set_dark(cfg.dark);
         theme::configure(&cc.egui_ctx);
         let (mode, mode_error) = resolve_app_mode(&cfg);
         // Отдельный файл настроек агентов; классический конфиг не затрагивается.
         let fleet_path = fleet::config::settings_path();
-        let mut fleet_cfg = fleet::config::load_from(&fleet_path);
+        let mut fleet_cfg = fleet::config::load_for_profile(&fleet_path, mode == fleet::AppMode::Controller);
+        if profile::is_lab() && mode == fleet::AppMode::Controller && fleet_cfg.controller.listen.trim().is_empty() {
+            // Лабораторный Controller по умолчанию слушает только loopback.
+            // Обычный Controller без --lab этим не затрагивается.
+            fleet_cfg.controller.listen = "127.0.0.1".into();
+        }
         if fleet_cfg.ensure_agent_id() {
-            let _ = fleet::config::save_to(&fleet_path, &fleet_cfg);
+            let _ = fleet::config::save_section(&fleet_path, &fleet_cfg, fleet::config::FleetSection::Agent);
         }
         let fleet = fleet::FleetState::new(fleet_cfg, Some(fleet_path));
 
@@ -604,7 +657,7 @@ impl App {
         let mut app = Self {
             cfg,
             ctx: cc.egui_ctx.clone(),
-            work_dir: app_dir().join("presentator_files"),
+            work_dir: if profile::is_active() { profile::data_dir().join("files") } else { app_dir().join("presentator_files") },
             bus: EventBus { tx: out_tx, rx: out_rx },
             session: Session {
                 items: Vec::new(),
@@ -721,9 +774,20 @@ impl App {
         if let Some(err) = mode_error {
             app.ui.status = err;
         }
-        if app.mode == fleet::AppMode::Controller {
-            app.ui.tab = Tab::Agents;
-        } else if app.mode == fleet::AppMode::Agent {
+        // Лабораторный Controller: скрипт запускает стенд одним процессом,
+        // дальше дочерних агентов создаёт штатный LabManager (тот же, что в GUI).
+        if app.mode == fleet::AppMode::Controller && profile::is_lab() {
+            let cli = profile::cli();
+            if cli.lab_port.is_some() || cli.lab_agents.is_some() {
+                fleet::lab::apply_lab_controller_defaults(&mut app.fleet.controller.cfg, cli.lab_port);
+            }
+            if let Some(n) = cli.lab_agents {
+                app.fleet.controller.lab_count = n;
+                app.fleet.controller.lab_pending_spawn = n;
+                app.fleet_controller_start(&cc.egui_ctx);
+            }
+        }
+        if app.mode == fleet::AppMode::Controller || app.mode == fleet::AppMode::Agent {
             app.ui.tab = Tab::Agents;
         }
         let args: Vec<String> = std::env::args().collect();
@@ -877,6 +941,10 @@ impl eframe::App for App {
         // мы лишь перестаём ходить в его веб-интерфейс.
         self.vinteo_stop();
         // Fleet: остановить управляющий сервер/агента, не блокируя GUI.
+        // Сначала закрываем только процессы лабораторного стенда этого Controller.
+        self.fleet.controller.lab_spawn_cancel.store(true, Ordering::SeqCst);
+        self.fleet.controller.lab.shutdown(std::time::Duration::from_secs(5));
+        jlog!("[FleetLab] FLEET_LAB_CLOSE_ALL");
         self.fleet_stop_all();
         self.save_cfg();
         // Список и присланные файлы остаются — при следующем запуске список восстановится.

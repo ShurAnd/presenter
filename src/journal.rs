@@ -14,7 +14,12 @@ static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 /// Путь к журналу.
 pub fn path() -> PathBuf {
-    crate::config_path().parent().map(|p| p.join("presentator.log")).unwrap_or_else(|| crate::app_dir().join("presentator.log"))
+    path_for(&crate::profile::data_dir())
+}
+
+/// Путь к журналу конкретного каталога данных (для профилей и тестов).
+pub fn path_for(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("presentator.log")
 }
 
 /// Начало работы: строка о запуске и запись сбоев (паник) в журнал.

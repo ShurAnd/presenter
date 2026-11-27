@@ -8,7 +8,11 @@
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола агентов. Не зависит от версии приложения.
-pub const FLEET_PROTOCOL_VERSION: u32 = 1;
+///
+/// 2 — типизированная причина отказа авторизации (`AuthResult.code`). Проводной
+/// формат изменился несовместимо: агент и Controller версии 1 не смогут
+/// договориться, поэтому обе стороны обязаны использовать одну версию.
+pub const FLEET_PROTOCOL_VERSION: u32 = 2;
 /// Порт по умолчанию (классический сервер использует 14999).
 pub const DEFAULT_PORT: u16 = 15900;
 /// Верхний предел одного входящего сообщения.
@@ -75,12 +79,55 @@ pub enum AgentToController {
     },
 }
 
+/// Машиночитаемая причина отказа авторизации. Агент выбирает политику
+/// переподключения по коду, а не по тексту сообщения.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthRejectCode {
+    /// Неверный секрет или некорректное подтверждение — повторять бессмысленно.
+    InvalidCredentials,
+    /// Версия протокола не совпадает — нужна другая сборка.
+    UnsupportedProtocol,
+    /// Сервер временно не может принять (например, AgentId ещё занят).
+    TemporarilyBusy,
+    /// AgentId уже обслуживается активной сессией.
+    DuplicateAgentId,
+    /// Нарушен порядок/формат handshake.
+    ProtocolError,
+    /// Сервер останавливается или перегружен.
+    ServerUnavailable,
+}
+
+impl AuthRejectCode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthRejectCode::InvalidCredentials => "неверный секрет",
+            AuthRejectCode::UnsupportedProtocol => "несовместимая версия протокола",
+            AuthRejectCode::TemporarilyBusy => "сервер временно занят",
+            AuthRejectCode::DuplicateAgentId => "AgentId уже подключён",
+            AuthRejectCode::ProtocolError => "ошибка протокола",
+            AuthRejectCode::ServerUnavailable => "сервер недоступен",
+        }
+    }
+
+    /// Имеет ли смысл повторять попытку автоматически.
+    pub fn retryable(self) -> bool {
+        matches!(self, AuthRejectCode::TemporarilyBusy | AuthRejectCode::DuplicateAgentId | AuthRejectCode::ServerUnavailable)
+    }
+}
+
 /// Управляющий сервер → агент.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t")]
 pub enum ControllerToAgent {
     HelloAck { protocol_version: u32, challenge: String },
-    AuthResult { ok: bool, reason: String },
+    AuthResult {
+        ok: bool,
+        reason: String,
+        /// Причина отказа; `None` допустим для успешного результата.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<AuthRejectCode>,
+    },
     Registered { session_id: u64, heartbeat_secs: u64 },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -189,5 +236,20 @@ mod tests {
     fn command_outcomes_are_stable() {
         assert_eq!(CommandOutcome::Ok.label(), "выполнено");
         assert_eq!(FleetCommand::Identify.label(), "Идентифицировать");
+    }
+
+    #[test]
+    fn auth_rejection_code_is_wire_typed() {
+        let msg = ControllerToAgent::AuthResult {
+            ok: false, reason: "занято".into(), code: Some(AuthRejectCode::DuplicateAgentId),
+        };
+        let text = encode(&msg).unwrap();
+        assert!(text.contains("\"code\":\"duplicate_agent_id\""));
+        let back: ControllerToAgent = decode_controller(&text).unwrap();
+        assert_eq!(msg, back);
+        // Старый сервер без code читается как None, а не как ошибка разбора.
+        let legacy: ControllerToAgent =
+            decode_controller(r#"{"t":"AuthResult","ok":false,"reason":"нет"}"#).unwrap();
+        assert!(matches!(legacy, ControllerToAgent::AuthResult { code: None, .. }));
     }
 }

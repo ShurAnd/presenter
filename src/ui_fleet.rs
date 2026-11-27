@@ -11,6 +11,8 @@ impl App {
     // ------------------------------------------------------------ события
 
     pub(crate) fn fleet_poll(&mut self, ctx: &egui::Context) {
+        self.fleet.controller.lab.poll();
+        self.fleet_lab_accept_spawned();
         self.fleet.controller.closing.retain(|h| !h.finished());
         self.fleet.agent.closing.retain(|h| !h.finished());
         if !self.fleet.controller.closing.is_empty() && self.fleet.controller.handle.is_none() {
@@ -19,10 +21,8 @@ impl App {
         if self.fleet.controller.closing.is_empty() && self.fleet.controller.status == "остановка сервера…" {
             self.fleet.controller.status = "сервер остановлен".into();
         }
-        if self.fleet.agent.handle.as_ref().is_some_and(|h| h.finished()) {
-            self.fleet.agent.handle = None;
-        }
         let mut n = 0;
+        let mut spawn_after_events = 0usize;
         while n < 128 {
             let ev = self.fleet.controller.rx.as_ref().and_then(|r| r.try_recv().ok());
             let Some(ev) = ev else { break };
@@ -31,47 +31,35 @@ impl App {
                 FleetEvent::ServerStarted { address } => {
                     self.fleet.controller.status = "сервер работает".into();
                     self.fleet.controller.address = address;
+                    if self.fleet.controller.lab_pending_spawn > 0 {
+                        spawn_after_events = std::mem::take(&mut self.fleet.controller.lab_pending_spawn);
+                    }
                 }
                 FleetEvent::ServerError { message } => {
                     self.fleet.controller.status = format!("ошибка: {message}");
+                    self.fleet.registry.mark_all_offline("сервер недоступен");
                     self.fleet.controller.handle = None;
                     self.fleet.controller.rx = None;
                 }
                 FleetEvent::ServerStopped => {
                     self.fleet.controller.status = "сервер остановлен".into();
+                    self.fleet.registry.mark_all_offline("сервер остановлен");
                     self.fleet.controller.handle = None;
                     self.fleet.controller.rx = None;
                 }
                 FleetEvent::AgentUpsert(rec) => self.fleet.registry.upsert(rec),
                 FleetEvent::AgentActivity { agent_id, session_id, heartbeat } => {
-                    if let Some(rec) = self.fleet.registry.agents().iter().find(|a| a.agent_id == agent_id).cloned() {
-                        if rec.session_id == session_id {
-                            let mut rec = rec;
-                            rec.last_seen = Some(Instant::now());
-                            if heartbeat {
-                                rec.last_heartbeat = Some(Instant::now());
-                            }
-                            self.fleet.registry.upsert(rec);
-                        }
-                    }
+                    self.fleet.registry.apply_activity(&agent_id, session_id, heartbeat);
                 }
                 FleetEvent::AgentOffline { agent_id, session_id, error } => {
                     self.fleet.registry.offline(&agent_id, session_id, &error);
+                    jlog!("[FleetController] REGISTRY_OFFLINE id={agent_id} session={session_id} reason={error}");
                 }
-                FleetEvent::AgentRejected { agent_id, name, address, reason } => {
-                    if let Some(rec) = self.fleet.registry.get(&agent_id).cloned() {
-                        self.fleet.registry.set_error(&agent_id, rec.session_id, &reason);
-                    } else {
-                        let mut rec = AgentRecord::new(&agent_id, &name);
-                        rec.address = address;
-                        rec.state = if reason.contains("версия") {
-                            AgentConnectionState::Incompatible
-                        } else {
-                            AgentConnectionState::Error
-                        };
-                        rec.last_error = reason;
-                        self.fleet.registry.upsert(rec);
-                    }
+                FleetEvent::AgentRejected { agent_id, name, address, reason, incompatible } => {
+                    // Отказ второго подключения не меняет данные активной сессии
+                    // и виден отдельно — в журнале и списке последних отказов.
+                    self.fleet.registry.note_rejection(&agent_id, &name, &address, &reason, incompatible);
+                    jlog!("[FleetController] Отклонено подключение {agent_id}: {reason}");
                 }
                 FleetEvent::CommandResult { command_id, agent_id, session_id, command, outcome, message, rtt_ms } => {
                     let text = if message.is_empty() {
@@ -79,27 +67,55 @@ impl App {
                     } else {
                         format!("{}: {} — {message}", command.label(), outcome.label())
                     };
-                    self.fleet.controller.results.insert(agent_id.clone(), text.clone());
-                    if let Some(mut rec) = self.fleet.registry.get(&agent_id).cloned() {
-                        // Результат от прежней сессии не меняет новую запись.
-                        if session_id == 0 || rec.session_id == session_id {
-                            rec.last_result = text;
-                            rec.last_command = Some(command_id);
-                            rec.last_seen = Some(Instant::now());
-                            if outcome == fleet::protocol::CommandOutcome::Ok {
-                                rec.ping_ms = rtt_ms;
-                            }
-                            if outcome == fleet::protocol::CommandOutcome::Offline {
-                                rec.state = AgentConnectionState::Offline;
-                            }
-                            self.fleet.registry.upsert(rec);
+                    // Результат прежней сессии не должен менять текущий статус,
+                    // время активности и отображаемый результат новой команды.
+                    let current = self.fleet.registry.get(&agent_id).map(|a| a.session_id);
+                    let valid = session_id == 0 || current == Some(session_id);
+                    if valid {
+                        self.fleet.controller.results.insert(agent_id.clone(), text.clone());
+                        if self.fleet.controller.results.len() > fleet::registry::MAX_KNOWN_AGENTS {
+                            let known: std::collections::HashSet<String> =
+                                self.fleet.registry.agents().iter().map(|a| a.agent_id.clone()).collect();
+                            self.fleet.controller.results.retain(|id, _| known.contains(id));
                         }
                     }
+                    self.fleet.registry.apply_result(&agent_id, session_id, command_id, &text, outcome, rtt_ms);
+                }
+            }
+        }
+        if spawn_after_events > 0 {
+            self.fleet_lab_spawn(spawn_after_events);
+        }
+        // Авторитетная сверка: даже если ограниченная очередь событий потеряла
+        // промежуточное событие, итоговый статус устройства берётся из снимка.
+        let snap = self
+            .fleet
+            .controller
+            .handle
+            .as_ref()
+            .map(|h| (h.snapshot(), h.finished()));
+        if let Some((snap, finished)) = snap {
+            self.fleet.registry.reconcile(snap.agents.into_values().collect());
+            self.fleet.controller.results = snap.results;
+            if snap.running {
+                if self.fleet.controller.status != "сервер работает" {
+                    jlog!("[FleetController] Состояние сервера восстановлено из снимка");
+                }
+                self.fleet.controller.status = "сервер работает".into();
+                self.fleet.controller.address = snap.address;
+            } else if !snap.server_error.is_empty() {
+                self.fleet.controller.status = format!("ошибка: {}", snap.server_error);
+            }
+            if finished {
+                self.fleet.controller.handle = None;
+                self.fleet.controller.rx = None;
+                if snap.server_error.is_empty() {
+                    self.fleet.controller.status = "сервер остановлен".into();
                 }
             }
         }
         if self.fleet.controller.handle.is_some() {
-            ctx.request_repaint_after(Duration::from_secs(1));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         let mut m = 0;
@@ -115,6 +131,14 @@ impl App {
                         self.fleet.agent.last_activity = Some(Instant::now());
                     }
                 }
+                AgentEvent::HeartbeatAck => {
+                    // Подтверждение от сервера — доказательство, что удалённая
+                    // сторона жива (в отличие от нашей отправки heartbeat).
+                    self.fleet.agent.last_activity = Some(Instant::now());
+                }
+                AgentEvent::Activity => {
+                    self.fleet.agent.last_activity = Some(Instant::now());
+                }
                 AgentEvent::Identify { name } => {
                     self.fleet.agent.identify_name = if name.trim().is_empty() { "Агент".into() } else { name };
                     self.fleet.agent.identify_until = Some(Instant::now() + Duration::from_secs(4));
@@ -126,6 +150,23 @@ impl App {
         }
         if let Some(until) = self.fleet.agent.identify_until {
             ctx.request_repaint_after(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));
+        }
+        // Состояние Agent восстанавливается из снимка, даже если событие
+        // потерялось в ограниченной очереди.
+        if let Some((s, finished)) = self.fleet.agent.handle.as_ref().map(|h| (h.snapshot(), h.finished())) {
+            self.fleet.agent.state = s.state;
+            self.fleet.agent.note = s.note;
+            self.fleet.agent.last_activity = s.last_activity;
+            if let Some((name, until)) = s.identify {
+                if until > Instant::now() {
+                    self.fleet.agent.identify_name = name;
+                    self.fleet.agent.identify_until = Some(until);
+                }
+            }
+            if finished {
+                self.fleet.agent.handle = None;
+                self.fleet.agent.rx = None;
+            }
         }
         if self.fleet.agent.handle.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -175,6 +216,12 @@ impl App {
             self.fleet.controller.status = self.fleet.controller.port_ok().unwrap_err();
             return;
         }
+        // Лабораторный профиль всегда слушает loopback, даже если в файле
+        // осталось пустое значение от ранней сборки. Обычный Controller не
+        // затрагивается.
+        if profile::is_lab() && self.mode == fleet::AppMode::Controller {
+            self.fleet.controller.cfg.listen = "127.0.0.1".into();
+        }
         let secret = match self.fleet_secret_plain() {
             Some(s) => s,
             None => {
@@ -193,11 +240,11 @@ impl App {
             }
         };
         self.fleet.cfg.controller = self.fleet.controller.cfg.clone();
-        if let Err(e) = self.fleet.save() {
+        if let Err(e) = self.fleet.save_section(fleet::config::FleetSection::Controller) {
             self.fleet.controller.status = format!("настройки не сохранены: {e}");
             return;
         }
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(fleet::controller::EVENT_QUEUE);
         let c = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
         self.fleet.registry.clear();
@@ -237,6 +284,301 @@ impl App {
             Ok(()) => {}
             Err(e) => self.fleet.controller.status = format!("команда не отправлена: {e}"),
         }
+    }
+
+    // ------------------------------------------------------------ локальный стенд
+
+    /// Адрес, по которому дочерние агенты реально достанут этот Controller.
+    /// Для прослушивания всех интерфейсов используется loopback.
+    fn fleet_lab_endpoint(&self) -> Result<(String, u16), String> {
+        if self.fleet.controller.handle.is_none() {
+            return Err("сначала запустите управляющий сервер".into());
+        }
+        if self.fleet.controller.address.is_empty() {
+            return Err("сервер ещё не сообщил адрес прослушивания".into());
+        }
+        let address = self.fleet.controller.address.as_str();
+        let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+            let (h, p) = rest.split_once("]:").ok_or_else(|| "некорректный адрес сервера".to_string())?;
+            (h.trim_matches(['[', ']']).to_string(), p.parse::<u16>().map_err(|_| "некорректный порт".to_string())?)
+        } else {
+            let (h, p) = address.rsplit_once(':').ok_or_else(|| "некорректный адрес сервера".to_string())?;
+            (h.to_string(), p.parse::<u16>().map_err(|_| "некорректный порт".to_string())?)
+        };
+        let host = match host.as_str() {
+            "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+            other => other.to_string(),
+        };
+        // Убеждаемся, что локальный агент действительно сможет подключиться.
+        use std::net::ToSocketAddrs;
+        let target = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("не удалось разобрать {host}:{port}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("адрес {host}:{port} не разрешился"))?;
+        std::net::TcpStream::connect_timeout(&target, std::time::Duration::from_millis(700))
+            .map_err(|e| format!("Controller недоступен по {host}:{port}: {e}"))?;
+        Ok((host, port))
+    }
+
+    pub(crate) fn fleet_lab_spawn(&mut self, count: usize) -> usize {
+        self.fleet_lab_start((1..=count.min(10)).collect())
+    }
+
+    pub(crate) fn fleet_lab_add(&mut self) {
+        if self.fleet.controller.lab_spawn_rx.is_some() {
+            self.fleet.controller.status = "подготовка агентов уже идёт".into();
+            return;
+        }
+        self.fleet.controller.lab.poll();
+        let busy: Vec<String> = self
+            .fleet
+            .controller
+            .lab
+            .agents()
+            .iter()
+            .filter(|a| a.running())
+            .map(|a| a.profile.clone())
+            .chain(self.fleet.controller.lab_spawn_pending.iter().cloned())
+            .collect();
+        let index = (1..=10)
+            .find(|i| !busy.contains(&crate::profile::lab_agent_profile_name(crate::profile::name(), *i)));
+        match index {
+            Some(i) => {
+                self.fleet_lab_start(vec![i]);
+            }
+            None => self.fleet.controller.lab.last_error = "достигнут предел: 10 локальных агентов".into(),
+        }
+    }
+
+    /// Подготовка профилей, DPAPI и запуск процессов — в фоновом потоке.
+    /// GUI только отмечает pending-профили и принимает готовые процессы.
+    fn fleet_lab_start(&mut self, indices: Vec<usize>) -> usize {
+        self.fleet.controller.lab.poll();
+        if self.fleet.controller.lab_spawn_rx.is_some() {
+            self.fleet.controller.status = "подготовка агентов уже идёт".into();
+            return 0;
+        }
+        let (server, port) = match self.fleet_lab_endpoint() {
+            Ok(v) => v,
+            Err(e) => {
+                self.fleet.controller.lab.last_error = e.clone();
+                self.fleet.controller.status = e;
+                return 0;
+            }
+        };
+        let secret = match self.fleet_secret_plain() {
+            Some(s) => s,
+            None => {
+                self.fleet.controller.lab.last_error = "секрет Controller недоступен".into();
+                return 0;
+            }
+        };
+        let mut requests = Vec::new();
+        let mut running: std::collections::HashSet<String> = self
+            .fleet
+            .controller
+            .lab
+            .agents()
+            .iter()
+            .filter(|a| a.running())
+            .map(|a| a.profile.clone())
+            .collect();
+        running.extend(self.fleet.controller.lab_spawn_pending.iter().cloned());
+        for index in indices {
+            let profile_name = crate::profile::lab_agent_profile_name(crate::profile::name(), index);
+            if running.contains(&profile_name) {
+                continue;
+            }
+            requests.push(fleet::lab::SpawnRequest {
+                index,
+                controller_profile: crate::profile::name().map(str::to_string),
+                server: server.clone(),
+                port,
+                secret: secret.clone(),
+                lab_disconnect_after: crate::profile::cli().lab_disconnect_after,
+            });
+        }
+        if requests.is_empty() {
+            self.fleet.controller.status = "нет свободных тестовых профилей".into();
+            return 0;
+        }
+        for req in &requests {
+            let profile_name = crate::profile::lab_agent_profile_name(crate::profile::name(), req.index);
+            self.fleet.controller.lab_spawn_pending.insert(profile_name);
+        }
+        let cancel = self.fleet.controller.lab_spawn_cancel.clone();
+        cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let results = fleet::lab::spawn_many(requests, running, &cancel);
+            let _ = tx.send(results);
+        });
+        let started = self.fleet.controller.lab_spawn_pending.len();
+        self.fleet.controller.lab_spawn_rx = Some(rx);
+        self.fleet.controller.lab.last_error.clear();
+        self.fleet.controller.lab_count = self.fleet.controller.lab_count.max(started.min(10));
+        self.fleet.controller.status = format!("подготовка тестовых агентов: {started}…");
+        jlog!("[FleetLab] Фоновая подготовка {started} тестовых агентов");
+        started
+    }
+
+    fn fleet_lab_accept_spawned(&mut self) {
+        let results = self.fleet.controller.lab_spawn_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        let Some(results) = results else { return };
+        self.fleet.controller.lab_spawn_rx = None;
+        let closing_all = self.fleet.controller.lab_spawn_cancel.load(std::sync::atomic::Ordering::SeqCst);
+        let mut adopted = 0;
+        for result in results {
+            self.fleet.controller.lab_spawn_pending.remove(&result.profile);
+            match result.result {
+                Ok(spawned) => {
+                    let pid = spawned.pid;
+                    let profile_name = spawned.prepared.profile.clone();
+                    let name = spawned.prepared.name.clone();
+                    self.fleet.controller.lab.adopt(spawned);
+                    adopted += 1;
+                    if closing_all {
+                        self.fleet.controller.lab.close_pid(pid);
+                    }
+                    jlog!("[FleetLab] Стенд: запущен {name} ({profile_name})");
+                }
+                Err(e) => {
+                    self.fleet.controller.lab.last_error = format!("агент {:02}: {e}", result.index);
+                    jlog!("[FleetLab] Ошибка запуска: {e}");
+                }
+            }
+        }
+        self.fleet.controller.lab.poll();
+        if !self.fleet.controller.lab.last_error.is_empty() {
+            self.fleet.controller.status = format!("тестовый агент не запущен: {}", self.fleet.controller.lab.last_error);
+        } else {
+            self.fleet.controller.status = format!(
+                "локальных агентов: {} (запущено сейчас: {adopted})",
+                self.fleet.controller.lab.running_count()
+            );
+        }
+    }
+
+    pub(crate) fn fleet_lab_close_all(&mut self) {
+        self.fleet.controller.lab_spawn_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.fleet.controller.lab.close_all();
+        self.fleet.controller.status = "закрытие локальных тестовых агентов…".into();
+        jlog!("[FleetLab] Все локальные тестовые агенты закрываются");
+        jlog!("[FleetLab] FLEET_LAB_CLOSE_ALL");
+    }
+
+    fn fleet_lab_panel(&mut self, ui: &mut egui::Ui) {
+        self.fleet.controller.lab.poll();
+        egui::CollapsingHeader::new("Локальное тестирование")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Настоящие процессы Presentator Agent со своими профилями, AgentId, журналами и обычной HMAC-авторизацией. Секрет передаётся только через DPAPI-профиль.")
+                        .size(11.0)
+                        .color(ui_muted()),
+                );
+                let can_spawn = self.fleet.controller.handle.is_some() && self.fleet.controller.lab_spawn_rx.is_none();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Тестовых агентов:");
+                    ui.add(egui::DragValue::new(&mut self.fleet.controller.lab_count).range(1..=10).speed(1));
+                    let start = ui.add_enabled(can_spawn, cbutton("Запустить тестовых агентов", BLUE));
+                    let start = if can_spawn { start } else { start.on_disabled_hover_text("сначала запустите сервер") };
+                    let do_start = start.clicked();
+                    let mut do_add = false;
+                    let mut do_close = false;
+                    if ui.add_enabled(can_spawn, cbutton("Добавить агента", GREEN)).clicked() {
+                        do_add = true;
+                    }
+                    if ui.add_enabled(
+                        !self.fleet.controller.lab.agents().is_empty() || !self.fleet.controller.lab_spawn_pending.is_empty(),
+                        cbutton("Закрыть всех тестовых агентов", RED),
+                    ).clicked() {
+                        do_close = true;
+                    }
+                    if do_start {
+                        let n = self.fleet.controller.lab_count;
+                        self.fleet_lab_spawn(n);
+                    }
+                    if do_add {
+                        self.fleet_lab_add();
+                    }
+                    if do_close {
+                        self.fleet_lab_close_all();
+                    }
+                });
+                if !self.fleet.controller.lab.last_error.is_empty() {
+                    ui.label(RichText::new(&self.fleet.controller.lab.last_error).size(11.5).color(RED));
+                }
+                if !self.fleet.controller.lab_spawn_pending.is_empty() {
+                    let names: Vec<String> = self.fleet.controller.lab_spawn_pending.iter().cloned().collect();
+                    ui.label(
+                        RichText::new(format!("Подготовка профилей: {}", names.join(", ")))
+                            .size(11.0)
+                            .color(ui_muted()),
+                    );
+                }
+                type LabRow = (String, String, u32, String, String, bool, String, u64);
+                let rows: Vec<LabRow> = self
+                    .fleet
+                    .controller
+                    .lab
+                    .agents()
+                    .iter()
+                    .map(|a| {
+                        let link = self
+                            .fleet
+                            .registry
+                            .get(&a.agent_id)
+                            .map(|r| r.state.label().to_string())
+                            .unwrap_or_else(|| "нет в реестре".into());
+                        (
+                            a.name.clone(),
+                            a.profile.clone(),
+                            a.pid,
+                            a.agent_id.clone(),
+                            link,
+                            a.running(),
+                            a.state_label(),
+                            a.started_at.elapsed().as_secs(),
+                        )
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    ui.label(RichText::new("Локальные агенты не запущены.").size(11.5).color(ui_muted()));
+                }
+                let mut close_pid: Option<u32> = None;
+                let mut open_dir: Option<PathBuf> = None;
+                for (name, profile, pid, agent_id, link, running, state, uptime) in rows {
+                    ui.horizontal_wrapped(|ui| {
+                        indicator(ui, if running { GREEN } else { GRAY }, &state);
+                        ui.label(RichText::new(&name).strong().size(12.5));
+                        ui.label(RichText::new(format!("· {profile} · PID {pid} · {uptime} с")).size(11.0).color(ui_muted()));
+                        let short_id: String = agent_id.chars().take(8).collect();
+                        ui.label(RichText::new(format!("· AgentId {short_id}")).size(11.0).color(ui_muted()));
+                        ui.label(RichText::new(format!("· сеть: {link}")).size(11.0).color(ui_muted()));
+                        if running && state == "работает" && ui.add(cbutton("Закрыть агента", RED)).clicked() {
+                            close_pid = Some(pid);
+                        }
+                        if ui.add(cbutton("Журнал", GRAY)).clicked() {
+                            if let Ok(paths) = crate::profile::paths_for(&crate::profile::base_root(), &profile) {
+                                open_dir = Some(paths.dir);
+                            }
+                        }
+                    });
+                }
+                if let Some(pid) = close_pid {
+                    self.fleet.controller.lab.close_pid(pid);
+                }
+                if let Some(dir) = open_dir {
+                    fleet::lab::open_profile_folder(&dir);
+                }
+                ui.label(
+                    RichText::new("Закрытие стенда не трогает Classic, Controller и чужие экземпляры. При остановке только сервера агенты остаются и переподключаются.")
+                        .size(10.5)
+                        .color(ui_muted()),
+                );
+            });
     }
 
     fn selected_ids(&self) -> Vec<String> {
@@ -303,28 +645,50 @@ impl App {
                             let ctx = ui.ctx().clone();
                             self.fleet_controller_start(&ctx);
                         }
-                        if ui.add(cbutton("Сгенерировать секрет", GRAY)).on_hover_text("Новый случайный секрет; сохраняется через DPAPI").clicked() {
+                        let gen = ui.add_enabled(
+                            !running,
+                            cbutton("Сгенерировать секрет", GRAY),
+                        );
+                        let gen = if running {
+                            gen.on_disabled_hover_text("остановите сервер: работающий Controller использует прежний секрет")
+                        } else {
+                            gen.on_hover_text("Новый случайный секрет; сохраняется через DPAPI")
+                        };
+                        if gen.clicked() {
                             let s = fleet::auth::generate_secret();
                             match crate::vinteo::credentials::protect(&s) {
                                 Ok(blob) => {
                                     self.fleet.controller.cfg.secret_blob = Some(blob);
                                     self.fleet.controller.secret_plain = s;
                                     self.fleet.controller.status = "секрет создан — передайте его оператору агента".into();
-                                    let _ = self.fleet.save();
+                                    let _ = self.fleet.save_section(fleet::config::FleetSection::Controller);
                                 }
                                 Err(e) => self.fleet.controller.status = format!("секрет не сохранён: {e}"),
                             }
                         }
-                        if self.fleet.controller.cfg.secret_blob.is_some() && ui.add(cbutton("Показать секрет", GRAY)).clicked() {
-                            if self.fleet_secret_plain().is_none() {
-                                self.fleet.controller.secret_plain.clear();
-                            }
+                        if self.fleet.controller.cfg.secret_blob.is_some()
+                            && ui.add(cbutton("Показать секрет", GRAY)).clicked()
+                            && self.fleet_secret_plain().is_none()
+                        {
+                            self.fleet.controller.secret_plain.clear();
                         }
                     });
                     if !self.fleet.controller.secret_plain.is_empty() {
+                        // Поле только для чтения: секрет нельзя случайно изменить
+                        // в работающем Controller. Копирование — явное действие.
+                        let mut shown = self.fleet.controller.secret_plain.clone();
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Секрет для агентов:");
-                            ui.add(egui::TextEdit::singleline(&mut self.fleet.controller.secret_plain).desired_width(330.0).font(egui::TextStyle::Monospace));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut shown)
+                                    .desired_width(330.0)
+                                    .font(egui::TextStyle::Monospace)
+                                    .interactive(false),
+                            );
+                            if ui.add(cbutton("Копировать", GRAY)).clicked() {
+                                ui.ctx().copy_text(self.fleet.controller.secret_plain.clone());
+                                self.fleet.controller.status = "секрет скопирован в буфер обмена".into();
+                            }
                             if ui.add(cbutton("Скрыть", GRAY)).clicked() {
                                 self.fleet.controller.secret_plain.clear();
                             }
@@ -336,6 +700,9 @@ impl App {
                             .color(ui_muted()),
                     );
                 });
+
+                ui.add_space(8.0);
+                self.fleet_lab_panel(ui);
 
                 ui.add_space(10.0);
                 ui.label(RichText::new("Список агентов").strong().size(15.0));
@@ -369,6 +736,20 @@ impl App {
                                 ui.label(RichText::new(format!("· heartbeat {} с назад", hb.elapsed().as_secs())).size(11.0).color(ui_muted()));
                             }
                             ui.label(RichText::new(format!("· протокол {FLEET_PROTOCOL_VERSION}")).size(11.0).color(ui_muted()));
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let unknown = |s: &str| if s.trim().is_empty() { "неизвестно".to_string() } else { s.to_string() };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Компьютер: {} · ОС: {} · {} · экран: {}",
+                                    unknown(&rec.computer),
+                                    unknown(&rec.os_version),
+                                    unknown(&rec.arch),
+                                    unknown(&rec.primary_screen)
+                                ))
+                                .size(11.0)
+                                .color(ui_muted()),
+                            );
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -421,6 +802,25 @@ impl App {
                         self.fleet.controller.selected.insert(id);
                     } else {
                         self.fleet.controller.selected.remove(&id);
+                    }
+                }
+                let recent: Vec<fleet::registry::Rejection> =
+                    self.fleet.registry.rejections().iter().rev().take(5).cloned().collect();
+                if !recent.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Последние отказы подключения").strong().size(12.5));
+                    for r in recent {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {} — {} с назад",
+                                if r.name.is_empty() { &r.agent_id } else { &r.name },
+                                r.address,
+                                r.reason,
+                                r.at.elapsed().as_secs()
+                            ))
+                            .size(11.0)
+                            .color(RED),
+                        );
                     }
                 }
                 if let Some((ids, cmd)) = action {
@@ -506,9 +906,9 @@ impl App {
                 }
             }
         }
-        let _ = self.fleet.save();
+        let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
         self.fleet.agent.secret_plain.clear();
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(fleet::agent::AGENT_EVENT_QUEUE);
         let c = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
         self.fleet.agent.handle = Some(fleet::agent::start(self.fleet.agent.cfg.clone(), secret, tx, wake));
@@ -530,6 +930,7 @@ impl App {
         self.fleet.agent.note = "отключено".into();
         self.fleet.agent.identify_until = None;
         jlog!("[FleetAgent] Оператор отключился");
+        jlog!("[FleetAgent] AGENT_MANUAL_DISCONNECT requested");
     }
 
     pub(crate) fn fleet_agent_ui(&mut self, ctx: &egui::Context) {
@@ -588,7 +989,7 @@ impl App {
                                 Err(e) => self.fleet.agent.status = format!("секрет не сохранён: {e}"),
                             }
                         }
-                        let _ = self.fleet.save();
+                        let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
                         self.fleet.agent.status = "настройки сохранены".into();
                     }
                 });
