@@ -1,0 +1,1456 @@
+use super::*;
+use fleet::AgentHandle;
+use fleet::protocol::{
+    FileMeta, PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
+};
+
+enum AgentShowEvent {
+    Ppt(u64, ppt::PptEvent),
+    Esc,
+}
+
+struct AgentPresentation {
+    operation_id: u64,
+    show_id: u64,
+    /// Локальное монотонное поколение COM worker. Не зависит от сетевого
+    /// `show_id`, который Controller может начать заново после перезапуска.
+    com_gen: u64,
+    file: FileMeta,
+    path: Option<PathBuf>,
+    phase: PptPhase,
+    hwnd: isize,
+    opened: Instant,
+    open_started: bool,
+    closing: bool,
+    close_posted: bool,
+    close_operation: u64,
+    pinned: bool,
+    /// Ошибка открытия/закрытия. Показ с ошибкой не освобождает файл до
+    /// подтверждённого `Closed`.
+    failure: Option<String>,
+}
+
+impl AgentPresentation {
+    fn new(operation_id: u64, show_id: u64, com_gen: u64, file: FileMeta, pinned: bool) -> Self {
+        Self {
+            operation_id,
+            show_id,
+            com_gen,
+            file,
+            path: None,
+            phase: PptPhase::PreparingBackground,
+            hwnd: 0,
+            opened: Instant::now(),
+            open_started: false,
+            closing: false,
+            close_posted: false,
+            close_operation: 0,
+            pinned,
+            failure: None,
+        }
+    }
+}
+
+/// Open, ожидающий подтверждённого освобождения предыдущего показа.
+struct QueuedOpen {
+    operation_id: u64,
+    show_id: u64,
+    file: FileMeta,
+    resolve: Receiver<Result<PathBuf, String>>,
+    pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenDecision {
+    /// Повторная команда: физическое состояние уже соответствует.
+    Existing,
+    /// Новый показ можно начинать (предыдущий при необходимости уйдёт в finishing).
+    Start,
+    /// Дождаться подтверждённого закрытия текущего/предыдущего показа.
+    Queue,
+    /// Тот же operation_id повторно использован с другим материалом.
+    Conflict,
+    Rejected,
+}
+
+fn open_decision(
+    current: Option<&AgentPresentation>,
+    finishing: Option<&AgentPresentation>,
+    queued: Option<&QueuedOpen>,
+    operation_id: u64,
+    file: &FileMeta,
+    stopping: bool,
+) -> OpenDecision {
+    if stopping {
+        return OpenDecision::Rejected;
+    }
+    let conflict = |op: u64, candidate: &FileMeta| op == operation_id && !same_material(candidate, file);
+    if current.is_some_and(|c| conflict(c.operation_id, &c.file))
+        || finishing.is_some_and(|f| conflict(f.operation_id, &f.file))
+        || queued.is_some_and(|q| conflict(q.operation_id, &q.file))
+    {
+        return OpenDecision::Conflict;
+    }
+    if let Some(current) = current {
+        if current.closing {
+            if current.operation_id == operation_id && same_material(&current.file, file) {
+                return OpenDecision::Existing;
+            }
+            return OpenDecision::Queue;
+        }
+        if same_material(&current.file, file) {
+            return OpenDecision::Existing;
+        }
+        return OpenDecision::Start;
+    }
+    if let Some(finishing) = finishing {
+        if finishing.operation_id == operation_id && same_material(&finishing.file, file) {
+            return OpenDecision::Existing;
+        }
+        return OpenDecision::Queue;
+    }
+    if let Some(queued) = queued {
+        if same_material(&queued.file, file) {
+            return OpenDecision::Existing;
+        }
+        return OpenDecision::Queue;
+    }
+    OpenDecision::Start
+}
+
+fn same_material(a: &FileMeta, b: &FileMeta) -> bool {
+    a.sha256.eq_ignore_ascii_case(&b.sha256)
+        && a.size == b.size
+        && std::path::Path::new(&a.name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            == std::path::Path::new(&b.name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+}
+
+pub(crate) struct AgentShow {
+    host: ppt::Host,
+    rx: Receiver<AgentShowEvent>,
+    cache: Option<fleet::transfer::SharedCache>,
+    current: Option<AgentPresentation>,
+    /// Предыдущий показ, который ещё не подтвердил освобождение ресурсов.
+    finishing: Option<AgentPresentation>,
+    queued_open: Option<QueuedOpen>,
+    resolving: Option<(u64, Receiver<Result<PathBuf, String>>)>,
+    com_seq: u64,
+    status: PresentationStatus,
+    dirty: bool,
+    stopping: bool,
+    stage_visible: bool,
+    stage_sent: bool,
+    stage_top: Option<bool>,
+    bg: Option<background::Background>,
+    bg_shown: bool,
+    bg_tx: Sender<Result<background::Frames, String>>,
+    bg_rx: Receiver<Result<background::Frames, String>>,
+    bg_loading: bool,
+    bg_attempted: bool,
+    main_hwnd: isize,
+    main_minimized: bool,
+    activate_seq: u64,
+    activation_in_flight: Option<u64>,
+    focus_polled: Instant,
+    esc_at: Option<Instant>,
+}
+
+impl AgentShow {
+    pub(crate) fn new(main_hwnd: isize, cache: Option<fleet::transfer::SharedCache>) -> Self {
+        let (tx, rx) = channel();
+        let event_tx = tx.clone();
+        let host = ppt::Host::new(move |gen, event| {
+            let _ = event_tx.send(AgentShowEvent::Ppt(gen, event));
+        });
+        let esc_tx = tx.clone();
+        ppt::install_esc_hook(move || {
+            let _ = esc_tx.send(AgentShowEvent::Esc);
+        });
+        let (bg_tx, bg_rx) = channel();
+        Self {
+            host,
+            rx,
+            cache,
+            current: None,
+            finishing: None,
+            queued_open: None,
+            resolving: None,
+            com_seq: 0,
+            status: PresentationStatus::idle(),
+            dirty: true,
+            stopping: false,
+            stage_visible: false,
+            stage_sent: false,
+            stage_top: None,
+            bg: None,
+            bg_shown: false,
+            bg_tx,
+            bg_rx,
+            bg_loading: false,
+            bg_attempted: false,
+            main_hwnd,
+            main_minimized: false,
+            activate_seq: 0,
+            activation_in_flight: None,
+            focus_polled: Instant::now(),
+            esc_at: None,
+        }
+    }
+
+    fn next_com_gen(&mut self) -> u64 {
+        self.com_seq = self.com_seq.wrapping_add(1).max(1);
+        self.com_seq
+    }
+
+    fn pin_file(&self, file: &FileMeta) -> bool {
+        let Some(cache) = &self.cache else { return false };
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.pin(&file.sha256);
+        true
+    }
+
+    fn unpin_file(&self, file: &FileMeta, pinned: bool) {
+        if !pinned {
+            return;
+        }
+        if let Some(cache) = &self.cache {
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.unpin(&file.sha256);
+        }
+    }
+
+    pub(crate) fn status(&self) -> &PresentationStatus {
+        &self.status
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.current.is_some()
+            || self.finishing.is_some()
+            || self.queued_open.is_some()
+            || self.status.phase.is_active()
+    }
+
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub(crate) fn handle(&mut self, session_id: u64, command: PresentationCommand, agent: &AgentHandle) {
+        // Команда сохраняет сессию до точки принятия: переподключение между
+        // извлечением из очереди и исполнением не должно запустить старую команду.
+        if !fleet::agent::presentation_command_session_ok(session_id, agent.current_session()) {
+            jlog!(
+                "[AgentShow] STALE_COMMAND_REJECTED session={session_id} current={} operation={}",
+                agent.current_session(),
+                command.operation_id()
+            );
+            return;
+        }
+        match command {
+            PresentationCommand::Open { operation_id, show_id, file } => {
+                self.open(operation_id, show_id, file, agent);
+            }
+            PresentationCommand::Close { operation_id, show_id } => self.close(operation_id, show_id),
+        }
+    }
+
+    fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        let decision = open_decision(
+            self.current.as_ref(),
+            self.finishing.as_ref(),
+            self.queued_open.as_ref(),
+            operation_id,
+            &file,
+            self.stopping,
+        );
+        match decision {
+            OpenDecision::Existing => {
+                self.ack_existing(operation_id, show_id, file);
+                return;
+            }
+            OpenDecision::Conflict => {
+                self.reject_new(
+                    operation_id,
+                    show_id,
+                    file,
+                    "operation_id уже использован с другим материалом".into(),
+                );
+                return;
+            }
+            OpenDecision::Rejected => {
+                self.reject_new(
+                    operation_id,
+                    show_id,
+                    file,
+                    "показная подсистема Agent останавливается".into(),
+                );
+                return;
+            }
+            OpenDecision::Start | OpenDecision::Queue => {}
+        }
+        if show_id == 0 || operation_id == 0 {
+            self.reject_new(operation_id, show_id, file, "нулевой идентификатор операции показа".into());
+            return;
+        }
+        if !fleet::transfer::is_powerpoint_name(&file.name) {
+            self.reject_new(operation_id, show_id, file, "неподдерживаемый формат PowerPoint".into());
+            return;
+        }
+        // Файл удерживается с момента принятия команды, а не только после
+        // запуска COM: иначе очистка кэша могла бы удалить материал между
+        // проверкой SHA-256 и фактическим открытием.
+        let pinned = self.pin_file(&file);
+        let resolve = agent.resolve_presentation(file.clone());
+        match decision {
+            OpenDecision::Start => self.begin_open(operation_id, show_id, file, resolve, pinned),
+            OpenDecision::Queue => self.queue_open(operation_id, show_id, file, resolve, pinned),
+            _ => unreachable!(),
+        }
+    }
+
+    fn ack_existing(&mut self, operation_id: u64, show_id: u64, file: FileMeta) {
+        let matches = |candidate: &FileMeta| same_material(candidate, &file);
+        let target_queued = self
+            .queued_open
+            .as_ref()
+            .is_some_and(|q| q.operation_id == operation_id && matches(&q.file));
+        let target_current = !target_queued
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.operation_id == operation_id && matches(&c.file));
+        let target_finishing = !target_queued
+            && !target_current
+            && self
+                .finishing
+                .as_ref()
+                .is_some_and(|f| f.operation_id == operation_id && matches(&f.file));
+        let by_material_current = !target_queued
+            && !target_current
+            && !target_finishing
+            && self.current.as_ref().is_some_and(|c| !c.closing && matches(&c.file));
+        let by_material_finishing = !target_queued
+            && !target_current
+            && !target_finishing
+            && !by_material_current
+            && self.finishing.as_ref().is_some_and(|f| matches(&f.file));
+        let by_material_queued = !target_queued
+            && !target_current
+            && !target_finishing
+            && !by_material_current
+            && !by_material_finishing
+            && self.queued_open.as_ref().is_some_and(|q| matches(&q.file));
+
+        if target_queued || by_material_queued {
+            if let Some(q) = self.queued_open.as_mut() {
+                q.operation_id = operation_id;
+                q.show_id = show_id;
+            }
+        } else if target_current || by_material_current {
+            if let Some(current) = self.current.as_mut() {
+                current.operation_id = operation_id;
+                current.show_id = show_id;
+            }
+        } else if target_finishing || by_material_finishing {
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.operation_id = operation_id;
+                finishing.show_id = show_id;
+            }
+        }
+
+        // Статус описывает либо текущий, либо (если его нет) завершающийся показ.
+        let status_target = if self.current.is_some() {
+            target_current || by_material_current
+        } else if self.finishing.is_some() {
+            target_finishing || by_material_finishing
+        } else {
+            false
+        };
+        if status_target {
+            self.status.operation_id = operation_id;
+            self.status.show_id = show_id;
+            self.status.file = Some(file);
+            self.dirty = true;
+            jlog!("[AgentShow] REPEAT_OPEN_ACK operation={operation_id} show={show_id}");
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    /// Отклонить новую команду, не выдавая фактическое состояние другого
+    /// показа за её результат. Controller увидит неподтверждённую операцию.
+    fn reject_new(&mut self, operation_id: u64, show_id: u64, file: FileMeta, error: String) {
+        jlog!("[AgentShow] OPEN_REJECTED operation={operation_id} show={show_id} reason={error}");
+        if self.current.is_none() && self.finishing.is_none() && self.queued_open.is_none() {
+            self.status = PresentationStatus::idle();
+            self.status.operation_id = operation_id;
+            self.status.show_id = show_id;
+            self.status.file = Some(file);
+            self.status.phase = PresentationPhase::Failed;
+            self.status.focus = PresentationFocus::NotApplicable;
+            self.status.error = Some(error);
+        }
+        self.dirty = true;
+    }
+
+    fn begin_open(
+        &mut self,
+        operation_id: u64,
+        show_id: u64,
+        file: FileMeta,
+        resolve: Receiver<Result<PathBuf, String>>,
+        pinned: bool,
+    ) {
+        if self.current.is_some() {
+            self.retire_current();
+        }
+        let com_gen = self.next_com_gen();
+        let current = AgentPresentation::new(operation_id, show_id, com_gen, file.clone(), pinned);
+        self.current = Some(current);
+        self.resolving = Some((com_gen, resolve));
+        self.status = PresentationStatus::idle();
+        self.status.operation_id = operation_id;
+        self.status.show_id = show_id;
+        self.status.file = Some(file);
+        self.status.phase = PresentationPhase::Preparing;
+        self.status.focus = PresentationFocus::NotApplicable;
+        self.status.error = None;
+        self.stage_visible = true;
+        self.stage_sent = false;
+        self.stage_top = None;
+        self.bg_shown = false;
+        self.bg_attempted = false;
+        self.dirty = true;
+        jlog!("[AgentShow] OPEN_ACCEPTED operation={operation_id} show={show_id} com_gen={com_gen}");
+    }
+
+    /// Убрать текущий показ с экрана до начала следующего. Пока COM не
+    /// подтвердит освобождение, объект остаётся в `finishing` и удерживает кэш.
+    fn retire_current(&mut self) {
+        let Some(mut old) = self.current.take() else { return };
+        self.resolving = None;
+        if old.open_started || old.hwnd != 0 {
+            old.closing = true;
+            old.close_posted = false;
+            if self.finishing.is_none() {
+                self.finishing = Some(old);
+                self.close_finishing();
+            } else {
+                // Инвариант: пока есть finishing, новый COM-показ не стартует.
+                jlog!(
+                    "[AgentShow] RETIRE_WITHOUT_TRACKING show={} (предыдущий показ уже закрывается)",
+                    old.show_id
+                );
+                self.unpin_file(&old.file, old.pinned);
+            }
+        } else {
+            self.unpin_file(&old.file, old.pinned);
+        }
+    }
+
+    fn queue_open(
+        &mut self,
+        operation_id: u64,
+        show_id: u64,
+        file: FileMeta,
+        resolve: Receiver<Result<PathBuf, String>>,
+        pinned: bool,
+    ) {
+        if let Some(old) = self.queued_open.take() {
+            self.unpin_file(&old.file, old.pinned);
+        }
+        if self.current.is_none() && self.finishing.is_none() {
+            self.begin_open(operation_id, show_id, file, resolve, pinned);
+            return;
+        }
+        self.queued_open = Some(QueuedOpen { operation_id, show_id, file, resolve, pinned });
+        self.dirty = true;
+        jlog!("[AgentShow] OPEN_QUEUED operation={operation_id} show={show_id}");
+    }
+
+    /// Начать отложенный Open только после подтверждённого освобождения.
+    fn promote_queued(&mut self) {
+        if self.stopping || self.current.is_some() || self.finishing.is_some() {
+            return;
+        }
+        let Some(queued) = self.queued_open.take() else { return };
+        let com_gen = self.next_com_gen();
+        let mut current = AgentPresentation::new(
+            queued.operation_id,
+            queued.show_id,
+            com_gen,
+            queued.file.clone(),
+            queued.pinned,
+        );
+        current.opened = Instant::now();
+        self.current = Some(current);
+        self.resolving = Some((com_gen, queued.resolve));
+        self.status = PresentationStatus::idle();
+        self.status.operation_id = queued.operation_id;
+        self.status.show_id = queued.show_id;
+        self.status.file = Some(queued.file);
+        self.status.phase = PresentationPhase::Preparing;
+        self.status.focus = PresentationFocus::NotApplicable;
+        self.status.error = None;
+        self.stage_visible = true;
+        self.stage_sent = false;
+        self.stage_top = None;
+        self.bg_shown = false;
+        self.bg_attempted = false;
+        self.dirty = true;
+        jlog!(
+            "[AgentShow] OPEN_PROMOTED operation={} show={} com_gen={com_gen}",
+            self.status.operation_id,
+            self.status.show_id
+        );
+    }
+
+    fn close(&mut self, operation_id: u64, show_id: u64) {
+        self.dirty = true;
+        if show_id == 0 {
+            if let Some(queued) = self.queued_open.take() {
+                self.unpin_file(&queued.file, queued.pinned);
+            }
+            if let Some(current) = self.current.as_ref() {
+                let show = current.show_id;
+                self.begin_close(operation_id, show);
+            }
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.close_posted = false;
+            }
+            self.close_finishing();
+            return;
+        }
+        let queued_matches = self.queued_open.as_ref().is_some_and(|q| q.show_id == show_id);
+        if queued_matches {
+            if let Some(queued) = self.queued_open.take() {
+                self.unpin_file(&queued.file, queued.pinned);
+            }
+            if self.current.is_none() && self.finishing.is_none() {
+                self.status = PresentationStatus::idle();
+                self.status.operation_id = operation_id;
+                self.status.show_id = show_id;
+            }
+            return;
+        }
+        let current_matches = self.current.as_ref().is_some_and(|c| c.show_id == show_id);
+        if current_matches {
+            self.begin_close(operation_id, show_id);
+            return;
+        }
+        let finishing_matches = self.finishing.as_ref().is_some_and(|f| f.show_id == show_id);
+        if finishing_matches {
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.close_posted = false;
+                if self.current.is_none() {
+                    self.status.operation_id = operation_id;
+                    self.status.show_id = finishing.show_id;
+                    self.status.phase = PresentationPhase::Closing;
+                    self.status.error = None;
+                }
+            }
+            self.close_finishing();
+            return;
+        }
+        if self.current.is_none() && self.finishing.is_none() {
+            // Идемпотентный повтор Close: ресурсов уже нет.
+            self.status = PresentationStatus::idle();
+            self.status.operation_id = operation_id;
+            self.status.show_id = show_id;
+        }
+    }
+
+    pub(crate) fn close_local(&mut self) {
+        if let Some(queued) = self.queued_open.take() {
+            self.unpin_file(&queued.file, queued.pinned);
+        }
+        if let Some(current) = self.current.as_ref() {
+            let (op, show) = (current.operation_id, current.show_id);
+            self.begin_close(op, show);
+        } else if self.finishing.is_some() {
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.close_posted = false;
+            }
+            self.close_finishing();
+        }
+    }
+
+    fn begin_close(&mut self, operation_id: u64, show_id: u64) {
+        let Some(current) = self.current.as_mut() else { return };
+        self.resolving = None;
+        current.closing = true;
+        current.close_operation = operation_id;
+        let net_show = current.show_id;
+        let open_started = current.open_started;
+        let need_post = open_started && !current.close_posted;
+        if need_post {
+            current.close_posted = true;
+        }
+        self.status.phase = PresentationPhase::Closing;
+        self.status.operation_id = operation_id;
+        self.status.show_id = net_show;
+        self.status.focus = PresentationFocus::NotApplicable;
+        self.status.error = None;
+        self.dirty = true;
+        if need_post {
+            self.host.close();
+        } else if !open_started {
+            self.finish_current();
+        }
+        jlog!("[AgentShow] CLOSE_REQUESTED show={show_id} operation={operation_id}");
+    }
+
+    fn close_finishing(&mut self) {
+        let Some(finishing) = self.finishing.as_mut() else { return };
+        let need_post = finishing.open_started && !finishing.close_posted;
+        if need_post {
+            finishing.close_posted = true;
+        }
+        let release_now = !finishing.open_started;
+        self.dirty = true;
+        if need_post {
+            self.host.close();
+        } else if release_now {
+            self.release_finishing();
+        }
+    }
+
+    /// Освободить ресурсы текущего показа. Вызывается только после
+    /// подтверждённого `Closed` (или если COM вообще не запускался).
+    fn finish_current(&mut self) {
+        let Some(old) = self.current.take() else { return };
+        self.resolving = None;
+        self.unpin_file(&old.file, old.pinned);
+        self.clear_stage();
+        if let Some(finishing) = &self.finishing {
+            self.status = PresentationStatus::idle();
+            self.status.operation_id = finishing.operation_id;
+            self.status.show_id = finishing.show_id;
+            self.status.file = Some(finishing.file.clone());
+            self.status.phase = if finishing.failure.is_some() {
+                PresentationPhase::Failed
+            } else {
+                PresentationPhase::Closing
+            };
+            self.status.error = finishing.failure.clone();
+        } else {
+            self.status = PresentationStatus::idle();
+            self.status.operation_id = if old.close_operation != 0 {
+                old.close_operation
+            } else {
+                old.operation_id
+            };
+            self.status.show_id = old.show_id;
+            self.status.file = Some(old.file.clone());
+        }
+        self.dirty = true;
+        jlog!("[AgentShow] IDLE show={}", old.show_id);
+    }
+
+    fn release_finishing(&mut self) {
+        let Some(old) = self.finishing.take() else { return };
+        self.unpin_file(&old.file, old.pinned);
+        jlog!("[AgentShow] PREVIOUS_RELEASED show={}", old.show_id);
+        if self.current.is_none() {
+            self.clear_stage();
+            self.status = PresentationStatus::idle();
+            self.status.operation_id = old.operation_id;
+            self.status.show_id = old.show_id;
+            self.status.file = Some(old.file);
+            if let Some(error) = old.failure {
+                self.status.phase = PresentationPhase::Failed;
+                self.status.error = Some(error);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn clear_stage(&mut self) {
+        self.stage_visible = false;
+        self.stage_sent = false;
+        self.stage_top = None;
+        self.bg = None;
+        self.bg_shown = false;
+        self.bg_attempted = false;
+        self.esc_at = None;
+    }
+
+    fn fail_current(&mut self, error: String) {
+        let Some(mut current) = self.current.take() else { return };
+        jlog!("[AgentShow] FAILED show={} reason={error}", current.show_id);
+        self.resolving = None;
+        self.clear_stage();
+        self.status = PresentationStatus::idle();
+        self.status.operation_id = current.operation_id;
+        self.status.show_id = current.show_id;
+        self.status.file = Some(current.file.clone());
+        self.status.phase = PresentationPhase::Failed;
+        self.status.focus = PresentationFocus::NotApplicable;
+        self.status.error = Some(error.clone());
+        if current.open_started && self.finishing.is_none() {
+            // Не освобождаем файл и кэш, пока закрытие не подтверждено.
+            current.closing = true;
+            current.close_posted = false;
+            current.failure = Some(error);
+            self.finishing = Some(current);
+            self.close_finishing();
+        } else {
+            self.unpin_file(&current.file, current.pinned);
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if !self.stage_visible && self.main_minimized {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            self.main_minimized = false;
+        }
+        while let Ok(result) = self.bg_rx.try_recv() {
+            self.bg_loading = false;
+            if let Ok(frames) = result {
+                self.bg = Some(background::Background::new(ctx, frames));
+            }
+        }
+        self.poll_resolve();
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                AgentShowEvent::Ppt(gen, event) => self.ppt_event(gen, event),
+                AgentShowEvent::Esc => self.esc(),
+            }
+        }
+        self.promote_queued();
+        if !self.stopping {
+            self.tick(ctx);
+        }
+        self.stage_window(ctx);
+        ppt::grab_esc(self.current.is_some());
+        if self.current.is_some()
+            || self.finishing.is_some()
+            || self.queued_open.is_some()
+            || self.stage_visible
+        {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+    }
+
+    fn poll_resolve(&mut self) {
+        let Some((com_gen, rx)) = &self.resolving else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("проверка материала прервана".into()),
+        };
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|current| current.com_gen != *com_gen || current.closing)
+        {
+            self.resolving = None;
+            return;
+        }
+        self.resolving = None;
+        match result {
+            Ok(path) => {
+                if let Some(current) = self.current.as_mut() {
+                    current.path = Some(path);
+                    current.opened = Instant::now();
+                    current.phase = PptPhase::PreparingBackground;
+                }
+                self.status.phase = PresentationPhase::Starting;
+                self.dirty = true;
+            }
+            Err(error) => self.fail_current(error),
+        }
+    }
+
+    fn tick(&mut self, ctx: &egui::Context) {
+        let Some(current) = self.current.as_ref() else { return };
+        if self.finishing.is_some() {
+            // Предыдущий показ ещё не подтвердил освобождение ресурсов.
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        if current.closing || current.path.is_none() {
+            return;
+        }
+        let gen = current.com_gen;
+        let opened = current.opened;
+        let phase = current.phase;
+        let hwnd = current.hwnd;
+        let target = display::target("");
+        let background_ready = self.stage_visible
+            && self.stage_sent
+            && ppt::stage_window_ready()
+            && (self.bg_shown
+                || (self.bg.is_none() && self.bg_attempted && !self.bg_loading && opened.elapsed() >= Duration::from_millis(900)));
+        let minimize_needed = target.as_ref().is_some_and(|m| display::window_on(self.main_hwnd, m.rect));
+        let input = LaunchInput {
+            now: Instant::now(),
+            opened,
+            background_ready,
+            minimize_needed,
+            main_minimized: self.main_minimized && ppt::main_window_minimized(self.main_hwnd),
+            slideshow_ready: ppt::slideshow_window_valid(hwnd),
+            focus_ok: matches!(ppt::probe_focus(hwnd, false), ppt::FocusProbe::Focused),
+            background_hold_ok: opened.elapsed() >= SWITCH_BG,
+        };
+        match launch_step(phase, input) {
+            LaunchStep::Wait(ms) => ctx.request_repaint_after(Duration::from_millis(ms)),
+            LaunchStep::Idle => self.poll_focus(),
+            LaunchStep::RequestMinimize => {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
+                self.main_minimized = true;
+                self.set_phase(gen, PptPhase::WaitingMainWindow(Instant::now()));
+            }
+            LaunchStep::StartPowerPoint => self.start_powerpoint(gen),
+            LaunchStep::PositionSlideshow => {
+                if hwnd == 0 {
+                    self.fail_current("нет HWND окна показа".into());
+                    return;
+                }
+                if let Some(monitor) = target {
+                    display::fit_hwnd(hwnd, monitor.rect, 0);
+                }
+                ppt::hide_slideshow(hwnd);
+                ppt::set_show_hwnd(hwnd);
+                self.set_phase(gen, PptPhase::Revealing(Instant::now()));
+            }
+            LaunchStep::Reveal => {
+                let rect = target.map(|m| m.rect);
+                match self.host.reveal_windows(hwnd, rect) {
+                    Ok(()) => {
+                        jlog!("[AgentShow] SHOWN show={gen} hwnd={hwnd:#x} focus=pending");
+                        self.status.phase = PresentationPhase::Shown;
+                        self.status.focus = PresentationFocus::Unknown;
+                        self.dirty = true;
+                        self.request_activation(gen);
+                    }
+                    Err(error) => {
+                        self.fail_current(format!("окно показа не подтверждено: {error}"));
+                    }
+                }
+            }
+            LaunchStep::ActivateFocus => {
+                ppt::request_focus(hwnd);
+                let since = match phase {
+                    PptPhase::ActivatingFocus { since, .. } => since,
+                    _ => Instant::now(),
+                };
+                let next = Instant::now() + FOCUS_RETRY;
+                self.set_phase(gen, PptPhase::ActivatingFocus { since, next });
+            }
+            LaunchStep::ConfirmFocus => {
+                self.set_phase(gen, PptPhase::Shown);
+                self.status.phase = PresentationPhase::Shown;
+                self.status.focus = PresentationFocus::Confirmed;
+                jlog!("[AgentShow] FOCUS_CONFIRMED show={gen}");
+                self.status.error = None;
+                self.dirty = true;
+            }
+            LaunchStep::ComActivationTimeout => {
+                self.set_phase(gen, PptPhase::Shown);
+                self.status.phase = PresentationPhase::Shown;
+                self.status.focus = PresentationFocus::Unconfirmed;
+                self.status.error = Some("Показ виден, но COM-активация и клавиатурный фокус не подтверждены".into());
+                self.dirty = true;
+            }
+            LaunchStep::Fail(reason) => {
+                if matches!(phase, PptPhase::ActivatingFocus { .. }) && hwnd != 0 {
+                    self.set_phase(gen, PptPhase::Shown);
+                    self.status.phase = PresentationPhase::Shown;
+                    self.status.focus = PresentationFocus::Unconfirmed;
+                    self.status.error = Some(format!("Показ виден; {reason}"));
+                    self.dirty = true;
+                } else {
+                    self.fail_current(reason.into());
+                }
+            }
+        }
+    }
+
+    fn start_powerpoint(&mut self, gen: u64) {
+        let Some(current) = self.current.as_mut() else { return };
+        if current.closing || current.open_started {
+            return;
+        }
+        let Some(path) = current.path.clone() else { return };
+        let monitor = display::target("").map(|m| m.device).unwrap_or_default();
+        match self.host.open(gen, &path, false, &monitor, None, 0) {
+            Ok(()) => {
+                current.open_started = true;
+                current.phase = PptPhase::PreparingPowerPoint;
+                self.status.phase = PresentationPhase::Starting;
+                self.dirty = true;
+                jlog!("[AgentShow] COM_OPEN show={gen}");
+            }
+            Err(error) => self.fail_current(format!("PowerPoint не запущен: {error}")),
+        }
+    }
+
+    fn request_activation(&mut self, gen: u64) {
+        if self.activation_in_flight.is_some() {
+            self.set_phase(gen, PptPhase::Shown);
+            self.status.focus = PresentationFocus::Unconfirmed;
+            self.status.error = Some("Показ виден, но предыдущая COM-активация ещё выполняется".into());
+            self.dirty = true;
+            return;
+        }
+        self.activate_seq = self.activate_seq.wrapping_add(1).max(1);
+        let request_id = self.activate_seq;
+        match self.host.activate(gen, request_id) {
+            Ok(()) => {
+                self.activation_in_flight = Some(request_id);
+                self.set_phase(gen, PptPhase::WaitingComActivation { request_id, since: Instant::now() });
+            }
+            Err(_) => {
+                let now = Instant::now();
+                self.set_phase(gen, PptPhase::ActivatingFocus { since: now, next: now });
+            }
+        }
+    }
+
+    fn set_phase(&mut self, gen: u64, phase: PptPhase) {
+        if let Some(current) = self.current.as_mut().filter(|current| current.com_gen == gen && !current.closing) {
+            current.phase = phase;
+        }
+    }
+
+    fn ppt_event(&mut self, gen: u64, event: ppt::PptEvent) {
+        if let ppt::PptEvent::ActivateCompleted { request_id, result } = event {
+            if self.activation_in_flight == Some(request_id) {
+                self.activation_in_flight = None;
+            }
+            let pending = self.current.as_ref().is_some_and(|current| {
+                current.com_gen == gen
+                    && matches!(current.phase, PptPhase::WaitingComActivation { request_id: pending, .. } if pending == request_id)
+            });
+            if pending {
+                let _ = result;
+                let now = Instant::now();
+                self.set_phase(gen, PptPhase::ActivatingFocus { since: now, next: now });
+            }
+            return;
+        }
+        let current_match = self.current.as_ref().is_some_and(|current| current.com_gen == gen);
+        let finishing_match = self.finishing.as_ref().is_some_and(|finishing| finishing.com_gen == gen);
+        if !current_match && !finishing_match {
+            return;
+        }
+        match event {
+            ppt::PptEvent::Ready(_, hwnd) => {
+                if let Some(current) = self.current.as_mut().filter(|current| current.com_gen == gen) {
+                    current.hwnd = hwnd;
+                    if current.closing {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+                ppt::set_show_hwnd(hwnd);
+                ppt::hide_slideshow(hwnd);
+                self.set_phase(gen, PptPhase::WaitingSlideshow(Instant::now()));
+            }
+            ppt::PptEvent::Ended => {
+                if current_match {
+                    let close = self
+                        .current
+                        .as_ref()
+                        .filter(|current| !current.closing && current.open_started)
+                        .map(|current| (current.operation_id, current.show_id));
+                    if let Some((operation_id, show_id)) = close {
+                        self.begin_close(operation_id, show_id);
+                    } else if self
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.closing && current.open_started && !current.close_posted)
+                    {
+                        if let Some(current) = self.current.as_mut() {
+                            current.close_posted = true;
+                        }
+                        self.host.close();
+                    }
+                } else if finishing_match {
+                    if let Some(finishing) = self.finishing.as_mut() {
+                        finishing.close_posted = false;
+                    }
+                    self.close_finishing();
+                }
+            }
+            ppt::PptEvent::Closed => {
+                if current_match {
+                    // Закрытие, инициированное пользователем в PowerPoint,
+                    // тоже требует подтверждения и освобождения ресурсов.
+                    self.finish_current();
+                } else if finishing_match {
+                    self.release_finishing();
+                }
+            }
+            ppt::PptEvent::CloseFailed(error) => {
+                if current_match {
+                    self.resolving = None;
+                    if let Some(current) = self.current.as_mut() {
+                        current.closing = true;
+                        current.close_posted = false;
+                        if current.failure.is_none() {
+                            current.failure = Some(format!("закрытие не подтверждено: {error}"));
+                        }
+                    }
+                    self.status.phase = PresentationPhase::Failed;
+                    self.status.focus = PresentationFocus::NotApplicable;
+                    self.status.error = Some(format!("закрытие не подтверждено: {error}"));
+                    self.dirty = true;
+                    jlog!("[AgentShow] CLOSE_FAILED show={} reason={error}", self.status.show_id);
+                } else if finishing_match {
+                    if let Some(finishing) = self.finishing.as_mut() {
+                        finishing.close_posted = false;
+                        if finishing.failure.is_none() {
+                            finishing.failure = Some(format!("закрытие не подтверждено: {error}"));
+                        }
+                    }
+                    if self.current.is_none() {
+                        self.status.phase = PresentationPhase::Failed;
+                        self.status.focus = PresentationFocus::NotApplicable;
+                        self.status.error = Some(format!("закрытие не подтверждено: {error}"));
+                    }
+                    self.dirty = true;
+                    jlog!("[AgentShow] PREVIOUS_CLOSE_FAILED reason={error}");
+                }
+            }
+            ppt::PptEvent::Error(error) => {
+                if current_match {
+                    if self.current.as_ref().is_some_and(|current| current.closing) {
+                        jlog!("[AgentShow] CLOSE_ERROR_IGNORED show={gen} reason={error}");
+                    } else {
+                        self.fail_current(error);
+                    }
+                }
+            }
+            ppt::PptEvent::Pos(..)
+            | ppt::PptEvent::Slide(_)
+            | ppt::PptEvent::Zoom(_)
+            | ppt::PptEvent::ZoomFailed(_)
+            | ppt::PptEvent::Media(..)
+            | ppt::PptEvent::ActivateCompleted { .. } => {}
+        }
+    }
+
+    fn poll_focus(&mut self) {
+        if self.focus_polled.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.focus_polled = Instant::now();
+        let Some(current) = self.current.as_ref().filter(|current| current.phase == PptPhase::Shown) else { return };
+        let focused = matches!(ppt::probe_focus(current.hwnd, false), ppt::FocusProbe::Focused);
+        let focus = if focused { PresentationFocus::Confirmed } else { PresentationFocus::Unconfirmed };
+        if self.status.focus != focus {
+            self.status.focus = focus;
+            self.status.error = (!focused).then(|| "Показ виден, но клавиатурный фокус не подтверждён".into());
+            self.dirty = true;
+        }
+    }
+
+    fn esc(&mut self) {
+        if self.esc_at.is_some_and(|at| at.elapsed() <= DOUBLE_ESC) {
+            self.esc_at = None;
+            self.close_local();
+        } else {
+            self.esc_at = Some(Instant::now());
+        }
+    }
+
+    fn stage_window(&mut self, ctx: &egui::Context) {
+        if !self.stage_visible {
+            return;
+        }
+        if self.bg.is_none() && !self.bg_attempted {
+            self.bg_loading = true;
+            self.bg_attempted = true;
+            let tx = self.bg_tx.clone();
+            let max_side = ctx.input(|i| i.max_texture_side) as u32;
+            std::thread::spawn(move || {
+                let _ = tx.send(background::load_default(max_side));
+            });
+        }
+        let top = self.current.as_ref().is_none_or(|current| !current.phase.slideshow_on_screen());
+        let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
+        let builder = egui::ViewportBuilder::default()
+            .with_title(ppt::STAGE_TITLE)
+            .with_icon(app_icon())
+            .with_position(egui::Pos2::ZERO)
+            .with_inner_size(monitor + egui::vec2(0.0, 1.0))
+            .with_decorations(false)
+            .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+        let sent = self.stage_sent;
+        let previous_top = self.stage_top;
+        let mut close = false;
+        let bg = self.bg.as_ref().map(background::Background::texture);
+        let mut bg_drawn = false;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("agent-stage"), builder, |ctx, _| {
+            if !sent || previous_top != Some(top) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                }));
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ctx, |ui| {
+                let rect = ui.max_rect();
+                if let Some(texture) = bg {
+                    let size = texture.size_vec2();
+                    let scale = (rect.width() / size.x).max(rect.height() / size.y);
+                    let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
+                    ui.painter().with_clip_rect(rect).image(
+                        texture.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    bg_drawn = true;
+                } else {
+                    ui.painter().rect_filled(rect, 0.0, STAGE_BG);
+                }
+            });
+        });
+        self.stage_sent = true;
+        self.stage_top = Some(top);
+        self.bg_shown |= bg_drawn;
+        ppt::stage_topmost(top);
+        if let Some(monitor) = display::target("") {
+            display::fit_hwnd(ppt::own_stage_window(), monitor.rect, 1);
+        }
+        if close {
+            self.close_local();
+        }
+    }
+
+    pub(crate) fn stop_async(&mut self) -> Option<Receiver<()>> {
+        self.stopping = true;
+        self.resolving = None;
+        if let Some(queued) = self.queued_open.take() {
+            self.unpin_file(&queued.file, queued.pinned);
+        }
+        if self.current.is_some() {
+            let (operation_id, show_id) = self
+                .current
+                .as_ref()
+                .map(|current| (current.operation_id, current.show_id))
+                .unwrap_or((0, 0));
+            self.begin_close(operation_id, show_id);
+        } else if self.finishing.is_some() {
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.close_posted = false;
+            }
+            self.close_finishing();
+        }
+        self.stage_visible = false;
+        ppt::grab_esc(false);
+        ppt::install_esc_hook(|| {});
+        self.host.stop_async()
+    }
+}
+
+impl Drop for AgentShow {
+    fn drop(&mut self) {
+        ppt::grab_esc(false);
+        ppt::install_esc_hook(|| {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, sha: char) -> FileMeta {
+        FileMeta { sha256: sha.to_string().repeat(64), size: 42, name: name.into() }
+    }
+
+    fn current(operation_id: u64, show_id: u64, file: FileMeta) -> AgentPresentation {
+        AgentPresentation::new(operation_id, show_id, show_id, file, false)
+    }
+
+    fn empty_show() -> AgentShow {
+        AgentShow::new(0, None)
+    }
+
+    fn dummy_resolve() -> Receiver<Result<PathBuf, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(Ok(PathBuf::from("C:\\agent-cache\\deck.pptx")));
+        rx
+    }
+
+    fn test_open(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
+        show.begin_open(operation_id, show_id, file, dummy_resolve(), false);
+    }
+
+    fn test_queue(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
+        show.queue_open(operation_id, show_id, file, dummy_resolve(), false);
+    }
+
+    #[test]
+    fn accepted_open_is_not_shown_and_repeat_does_not_start_another_open() {
+        let a = current(1, 10, file("a.pptx", 'a'));
+        assert_eq!(open_decision(None, None, None, 1, &file("a.pptx", 'a'), false), OpenDecision::Start);
+        assert_eq!(open_decision(Some(&a), None, None, 1, &file("a.pptx", 'a'), false), OpenDecision::Existing);
+        assert_eq!(open_decision(Some(&a), None, None, 2, &file("a.pptx", 'a'), false), OpenDecision::Existing);
+        let status = PresentationStatus::idle();
+        assert_eq!(status.phase, PresentationPhase::Idle);
+        assert_ne!(PresentationPhase::Preparing, PresentationPhase::Shown);
+    }
+
+    #[test]
+    fn replacement_requires_matching_identity_including_extension() {
+        let a = current(1, 10, file("a.pptx", 'a'));
+        assert_eq!(open_decision(Some(&a), None, None, 2, &file("b.pptx", 'b'), false), OpenDecision::Start);
+        assert_eq!(open_decision(Some(&a), None, None, 2, &file("a.ppsx", 'a'), false), OpenDecision::Start);
+    }
+
+    #[test]
+    fn reused_operation_id_with_another_material_is_not_an_idempotent_repeat() {
+        let a = current(1, 10, file("a.pptx", 'a'));
+        assert_eq!(open_decision(Some(&a), None, None, 1, &file("b.pptx", 'b'), false), OpenDecision::Conflict);
+        let mut show = empty_show();
+        show.current = Some(a);
+        show.reject_new(1, 99, file("b.pptx", 'b'), "conflict".into());
+        assert!(show.current.is_some(), "конфликт не должен вытеснять уже показанный материал");
+    }
+
+    #[test]
+    fn stopping_rejects_new_open() {
+        assert_eq!(open_decision(None, None, None, 1, &file("a.pptx", 'a'), true), OpenDecision::Rejected);
+    }
+
+    #[test]
+    fn close_during_preparing_finishes_without_com_and_repeat_is_safe() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Preparing;
+        show.close(2, 10);
+        assert!(show.current.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.operation_id, 2);
+        show.close(3, 10);
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.operation_id, 3);
+    }
+
+    #[test]
+    fn close_during_start_waits_for_actual_closed_event() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.open_started = true;
+        presentation.phase = PptPhase::PreparingPowerPoint;
+        show.current = Some(presentation);
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Starting;
+        show.close(2, 10);
+        assert_eq!(show.status.phase, PresentationPhase::Closing);
+        assert!(show.current.is_some());
+        show.close(3, 10);
+        assert_eq!(show.status.phase, PresentationPhase::Closing);
+        assert_eq!(show.status.operation_id, 3, "повторный Close подтверждает новую операцию");
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.current.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.operation_id, 3);
+    }
+
+    #[test]
+    fn stale_generation_cannot_change_or_fail_replacement() {
+        let mut show = empty_show();
+        let mut presentation = current(2, 20, file("b.pptx", 'b'));
+        presentation.phase = PptPhase::PreparingPowerPoint;
+        show.current = Some(presentation);
+        show.status.operation_id = 2;
+        show.status.show_id = 20;
+        show.status.phase = PresentationPhase::Starting;
+        show.ppt_event(10, ppt::PptEvent::Ready(3, 123));
+        show.ppt_event(10, ppt::PptEvent::Error("old failure".into()));
+        assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(20));
+        assert_eq!(show.current.as_ref().map(|c| c.hwnd), Some(0));
+        assert_eq!(show.status.phase, PresentationPhase::Starting);
+    }
+
+    #[test]
+    fn launch_longer_than_diagnostic_timeout_is_still_running() {
+        let now = Instant::now();
+        let input = LaunchInput {
+            now,
+            opened: now - Duration::from_secs(7),
+            background_ready: true,
+            minimize_needed: false,
+            main_minimized: true,
+            slideshow_ready: false,
+            focus_ok: false,
+            background_hold_ok: true,
+        };
+        assert_eq!(launch_step(PptPhase::PreparingPowerPoint, input), LaunchStep::Wait(250));
+    }
+
+    #[test]
+    fn unfinished_com_activation_is_not_retried_or_misreported_as_focused() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.phase = PptPhase::Revealing(Instant::now());
+        show.current = Some(presentation);
+        show.activation_in_flight = Some(77);
+        show.status.phase = PresentationPhase::Shown;
+        show.request_activation(10);
+        assert_eq!(show.status.focus, PresentationFocus::Unconfirmed);
+        assert_eq!(show.current.as_ref().map(|c| c.phase), Some(PptPhase::Shown));
+        show.ppt_event(10, ppt::PptEvent::ActivateCompleted { request_id: 77, result: Ok(()) });
+        assert_eq!(show.activation_in_flight, None);
+        assert_eq!(show.current.as_ref().map(|c| c.phase), Some(PptPhase::Shown));
+    }
+
+    #[test]
+    fn close_failure_keeps_resources_and_does_not_start_queued_replacement() {
+        let mut show = empty_show();
+        let mut a = current(1, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        show.current = Some(a);
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.close(2, 10);
+        test_queue(&mut show, 3, 11, file("b.pptx", 'b'));
+        assert!(show.queued_open.is_some());
+
+        show.ppt_event(10, ppt::PptEvent::CloseFailed("PowerPoint занят".into()));
+        assert!(show.current.is_some(), "при ошибке закрытия показ не освобождён");
+        assert!(show.finishing.is_none());
+        assert!(show.queued_open.is_some(), "B не должен стартовать до подтверждённого закрытия A");
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        assert!(show.is_active(), "незавершённое закрытие блокирует очистку кэша");
+
+        show.close(4, 10);
+        assert!(show.current.as_ref().is_some_and(|c| c.close_posted));
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.current.is_none());
+        assert!(show.status.phase == PresentationPhase::Idle);
+        // Отложенный B начинает подготовку только после подтверждения.
+        show.promote_queued();
+        assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(11));
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+    }
+
+    #[test]
+    fn closing_a_blocks_open_until_closed_and_repeat_open_is_idempotent() {
+        let mut show = empty_show();
+        let mut a = current(5, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        a.closing = true;
+        show.current = Some(a);
+        show.status.operation_id = 5;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Closing;
+
+        // Повторный Open той же операции — идемпотентен.
+        let decision = open_decision(
+            show.current.as_ref(),
+            show.finishing.as_ref(),
+            show.queued_open.as_ref(),
+            5,
+            &file("a.pptx", 'a'),
+            false,
+        );
+        assert_eq!(decision, OpenDecision::Existing);
+
+        // Новая операция того же материала ждёт закрытия.
+        test_queue(&mut show, 6, 11, file("a.pptx", 'a'));
+        assert!(show.queued_open.is_some());
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.current.is_none());
+        show.promote_queued();
+        assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(11), "Open A после Closing перезапускает A");
+    }
+
+    #[test]
+    fn replacement_tracks_previous_show_until_confirmed_closed() {
+        let mut show = empty_show();
+        let mut a = current(1, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        a.file = file("a.pptx", 'a');
+        show.current = Some(a);
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+
+        test_open(&mut show, 2, 11, file("b.pptx", 'b'));
+        assert!(show.finishing.is_some(), "A остаётся учтённым до подтверждённого закрытия");
+        assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(11));
+        assert!(show.is_active());
+        // B не запускается COM, пока A не освобождён.
+        assert!(!show.current.as_ref().unwrap().open_started);
+
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.finishing.is_none());
+        assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(11));
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+    }
+
+    #[test]
+    fn closing_preparing_replacement_keeps_previous_closing_state() {
+        let mut show = empty_show();
+        let mut a = current(1, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        a.closing = true;
+        a.close_operation = 1;
+        show.finishing = Some(a);
+        show.current = Some(current(2, 11, file("b.pptx", 'b')));
+        show.status.operation_id = 2;
+        show.status.show_id = 11;
+        show.status.phase = PresentationPhase::Preparing;
+
+        show.close(3, 11);
+        assert!(show.current.is_none(), "B без COM можно снять сразу");
+        assert!(show.finishing.is_some(), "ресурсы A не освобождаются закрытием B");
+        assert_eq!(show.status.phase, PresentationPhase::Closing, "нельзя показывать ложный Idle");
+    }
+
+    #[test]
+    fn controller_restart_with_new_ids_replaces_old_material_safely() {
+        let mut show = empty_show();
+        let mut a = current(5, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        show.current = Some(a);
+        show.status.operation_id = 5;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.com_seq = 10;
+        // Новый Controller после перезапуска использует практически уникальные
+        // идентификаторы; A и B — разные материалы.
+        let new_operation = 1_795_979_000_000_001u64;
+        let new_show = new_operation + 1;
+        test_open(&mut show, new_operation, new_show, file("b.pptx", 'b'));
+        assert_eq!(show.finishing.as_ref().map(|p| p.show_id), Some(10));
+        assert_eq!(show.current.as_ref().map(|p| p.show_id), Some(new_show));
+        assert!(show.current.as_ref().is_some_and(|p| p.com_gen > 10));
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.finishing.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+    }
+
+    #[test]
+    fn local_com_generation_is_monotonic_when_network_show_id_restarts() {
+        let mut show = empty_show();
+        test_open(&mut show, 1, 10, file("a.pptx", 'a'));
+        let first = show.current.as_ref().unwrap().com_gen;
+        show.close(2, 10);
+        test_open(&mut show, 3, 10, file("b.pptx", 'b'));
+        let second = show.current.as_ref().unwrap().com_gen;
+        assert_eq!(show.current.as_ref().unwrap().show_id, 10);
+        assert_ne!(first, second, "локальное поколение COM не должно повторяться");
+        assert!(second > first);
+    }
+}

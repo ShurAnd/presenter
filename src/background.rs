@@ -75,6 +75,11 @@ pub fn load(max_side: u32) -> Result<Frames, String> {
             Err(e) => eprintln!("фон {}: {e}", f.display()),
         }
     }
+    load_default(max_side)
+}
+
+/// Стандартный встроенный фон для Agent: пользовательский фон Controller не передаётся.
+pub fn load_default(max_side: u32) -> Result<Frames, String> {
     decode(include_bytes!("../assets/background.png"), max_side)
 }
 

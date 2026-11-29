@@ -17,6 +17,10 @@ pub enum PptEvent {
     Pos(usize, usize),
     /// Показ завершён (в том числе закрыт на самом сервере).
     Ended,
+    /// Запрошенное через Host::close закрытие фактически выполнено COM worker.
+    Closed,
+    /// Попытка закрытия не подтверждена; показ и его файл могут быть ещё живы.
+    CloseFailed(String),
     /// Слайд (с единицы) сохранён картинкой для превью.
     Slide(usize),
     /// Слайд (с единицы) сохранён крупной картинкой для увеличения (`Host::export_zoom`).
@@ -64,7 +68,7 @@ enum Req {
     Cursor(i32),
     /// Видео на слайде: `Play` / `Pause` / `Stop` и номер фигуры.
     Media(String, i32),
-    Close,
+    Close(u64),
     Quit,
 }
 
@@ -833,6 +837,9 @@ struct Ctx {
     /// Актуальное поколение показа: по нему мост проверяет запрос перед COM Activate,
     /// даже если Req::Open нового показа ещё не обработан.
     current: Arc<AtomicU64>,
+    /// Закрытие управляемого документа действительно подтверждено; иначе
+    /// ShutdownBarrier не получает ложный успех.
+    release_confirmed: Arc<AtomicBool>,
 }
 
 struct Worker {
@@ -861,19 +868,213 @@ pub struct Host {
     /// Курсор в слайд-шоу виден при движении («Показать курсор»).
     cursor: AtomicBool,
     pid: Arc<AtomicU32>,
+    release_confirmed: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) test_reveal_ok: AtomicBool,
+}
+
+/// Состояние управляемого COM-документа. `Unknown` принципиально не считается
+/// закрытием: при нём защита ресурсов и файл сохраняются.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentState {
+    Alive,
+    Closed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentProbeError {
+    Missing,
+    Busy,
+    Other,
+}
+
+fn document_state_from_probe<T>(probe: Result<T, DocumentProbeError>) -> DocumentState {
+    match probe {
+        Ok(_) => DocumentState::Alive,
+        Err(DocumentProbeError::Missing) => DocumentState::Closed,
+        Err(DocumentProbeError::Busy | DocumentProbeError::Other) => DocumentState::Unknown,
+    }
+}
+
+/// PowerPoint сообщает об исчезнувшем объекте через DISP_E_EXCEPTION с текстом,
+/// а не отдельным стабильным HRESULT. Закрытием считаются только известные
+/// формулировки; любая другая ошибка — неопределённое состояние.
+fn missing_object_message(message: &str) -> bool {
+    let m = message.to_lowercase();
+    [
+        "object does not exist",
+        "does not exist",
+        "object not found",
+        "объект не существует",
+        "не существует",
+        "объект не найден",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+}
+
+/// Закрытие считается подтверждённым только при фактическом отсутствии
+/// документа. Если COM не дал однозначного ответа, ресурсы не освобождаются.
+fn shutdown_release_confirmed(current: u64, document_closed: bool) -> bool {
+    current == 0 || document_closed
+}
+
+/// Проверка геометрии окна относительно целевого монитора. Чистая функция для
+/// детерминированных тестов неудачного размещения.
+pub fn placement_matches(
+    window: (i32, i32, i32, i32),
+    target: (i32, i32, i32, i32),
+    tolerance: i32,
+) -> bool {
+    let (wx, wy, ww, wh) = window;
+    let (tx, ty, tw, th) = target;
+    (wx - tx).abs() <= tolerance
+        && (wy - ty).abs() <= tolerance
+        && (ww - tw).abs() <= tolerance
+        && (wh - th).abs() <= tolerance
+}
+
+#[cfg(windows)]
+fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    let mut r = [0i32; 4];
+    if unsafe { GetWindowRect(hwnd, r.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    Some((r[0], r[1], r[2] - r[0], r[3] - r[1]))
+}
+
+#[cfg(windows)]
+fn confirm_slideshow_window(
+    hwnd: isize,
+    expected_pid: u32,
+    target: Option<(i32, i32, i32, i32)>,
+) -> Result<(), String> {
+    unsafe {
+        if hwnd == 0 || IsWindow(hwnd) == 0 {
+            return Err("HWND окна показа недействителен".into());
+        }
+        if IsWindowVisible(hwnd) == 0 {
+            return Err("окно показа невидимо".into());
+        }
+        if IsIconic(hwnd) != 0 {
+            return Err("окно показа свёрнуто".into());
+        }
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if expected_pid != 0 && owner != expected_pid {
+            return Err(format!(
+                "HWND окна показа принадлежит другому процессу ({owner}, ожидался {expected_pid})"
+            ));
+        }
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+        if class != "screenClass" && class != "PPTFrameClass" {
+            return Err(format!("неожиданный класс окна показа: {class}"));
+        }
+        if let Some(target) = target {
+            let rect = window_rect(hwnd).ok_or_else(|| "не удалось прочитать прямоугольник окна показа".to_string())?;
+            if !placement_matches(rect, target, 4) {
+                return Err(format!(
+                    "окно показа не совпало с целевым монитором: {rect:?} вместо {target:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn confirm_slideshow_window(
+    _hwnd: isize,
+    _expected_pid: u32,
+    _target: Option<(i32, i32, i32, i32)>,
+) -> Result<(), String> {
+    Err("подтверждение окна показа доступно только в Windows".into())
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::placement_matches;
+
+    #[test]
+    fn placement_requires_matching_monitor_geometry() {
+        let target = (1920, 0, 1920, 1080);
+        assert!(placement_matches((1921, 1, 1919, 1079), target, 4));
+        assert!(!placement_matches((0, 0, 1920, 1080), target, 4), "окно на другом мониторе");
+        assert!(!placement_matches((1920, 0, 1280, 720), target, 4), "неверный размер окна");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_slideshow_hwnd_is_not_confirmed() {
+        let error = super::confirm_slideshow_window(0, 0, None).unwrap_err();
+        assert!(error.contains("HWND"));
+        let error = super::confirm_slideshow_window(0x7fff_ffff, 0, None).unwrap_err();
+        assert!(error.contains("HWND"));
+    }
+
+    #[test]
+    fn document_probe_separates_alive_closed_and_unknown() {
+        use super::{document_state_from_probe, DocumentProbeError, DocumentState};
+        assert_eq!(document_state_from_probe(Ok(())), DocumentState::Alive);
+        assert_eq!(document_state_from_probe::<()>(Err(DocumentProbeError::Missing)), DocumentState::Closed);
+        assert_eq!(document_state_from_probe::<()>(Err(DocumentProbeError::Busy)), DocumentState::Unknown);
+        assert_eq!(document_state_from_probe::<()>(Err(DocumentProbeError::Other)), DocumentState::Unknown);
+    }
+
+    #[test]
+    fn only_known_missing_object_messages_mean_closed() {
+        use super::missing_object_message;
+        assert!(missing_object_message("Object does not exist"));
+        assert!(missing_object_message("Presentation.Close: Object does not exist"));
+        assert!(missing_object_message("Объект не существует"));
+        assert!(!missing_object_message("Call was rejected by callee"));
+        assert!(!missing_object_message(""));
+        assert!(!missing_object_message("The remote procedure call failed"));
+    }
+
+    #[test]
+    fn shutdown_barrier_needs_confirmed_release_for_live_document() {
+        use super::shutdown_release_confirmed;
+        assert!(shutdown_release_confirmed(0, false), "документа нет — завершение допустимо");
+        assert!(!shutdown_release_confirmed(7, false), "живой документ не считается освобождённым");
+        assert!(shutdown_release_confirmed(7, true), "подтверждённое закрытие освобождает");
+    }
 }
 
 impl Host {
     pub fn new(on_event: impl Fn(u64, PptEvent) + Send + Sync + 'static) -> Host {
+        let current = Arc::new(AtomicU64::new(0));
+        let current_events = current.clone();
+        let user = Arc::new(on_event);
+        let on_event: Callback = Arc::new(move |gen, event| {
+            // `Ended` ещё не означает подтверждённое освобождение документа:
+            // Agent запросит подтверждённое закрытие, а поколение сбросится
+            // только по фактическому `Closed`.
+            if matches!(event, PptEvent::Closed) {
+                let _ = current_events.compare_exchange(gen, 0, Ordering::SeqCst, Ordering::SeqCst);
+            }
+            user(gen, event);
+        });
         Host {
             worker: Arc::new(Mutex::new(None)),
             waiting: Arc::new(AtomicU64::new(0)),
-            current: Arc::new(AtomicU64::new(0)),
+            current,
             epoch: AtomicU64::new(0),
-            on_event: Arc::new(on_event),
+            on_event,
             cursor: AtomicBool::new(false),
             pid: Arc::new(AtomicU32::new(0)),
+            release_confirmed: Arc::new(AtomicBool::new(true)),
+            #[cfg(test)]
+            test_reveal_ok: AtomicBool::new(false),
         }
+    }
+
+    /// PID процесса PowerPoint, которым управляет мост (0 — ещё неизвестен).
+    pub fn powerpoint_pid(&self) -> u32 {
+        self.pid.load(Ordering::SeqCst)
     }
 
     /// Запустить мост (и с ним PowerPoint) заранее, чтобы первый показ открылся быстро.
@@ -889,8 +1090,21 @@ impl Host {
         let (tx, rx) = mpsc::channel();
         let (done_tx, done) = mpsc::channel::<()>();
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let ctx = Ctx { on_event: self.on_event.clone(), waiting: self.waiting.clone(), pid: self.pid.clone(), current: self.current.clone() };
-        let guard = EndGuard { _done: done_tx, epoch, worker: Arc::downgrade(&self.worker), current: self.current.clone(), on_event: self.on_event.clone() };
+        let ctx = Ctx {
+            on_event: self.on_event.clone(),
+            waiting: self.waiting.clone(),
+            pid: self.pid.clone(),
+            current: self.current.clone(),
+            release_confirmed: self.release_confirmed.clone(),
+        };
+        let guard = EndGuard {
+            _done: done_tx,
+            epoch,
+            worker: Arc::downgrade(&self.worker),
+            current: self.current.clone(),
+            release_confirmed: self.release_confirmed.clone(),
+            on_event: self.on_event.clone(),
+        };
         std::thread::Builder::new()
             .name("powerpoint".into())
             .spawn(move || {
@@ -923,6 +1137,7 @@ impl Host {
     pub fn open(&self, sid: u64, src: &Path, windowed: bool, monitor: &str, slides: Option<&Path>, width: u32) -> Result<(), String> {
         self.ensure()?;
         self.current.store(sid, Ordering::SeqCst);
+        self.release_confirmed.store(false, Ordering::SeqCst);
         // Мост мог перезапуститься — режим указателя напоминаем перед каждым показом.
         self.post(Req::Cursor(if self.cursor.load(Ordering::SeqCst) { 4 } else { 3 }));
         self.post(Req::Open { sid, path: src.to_path_buf(), windowed, monitor: monitor.to_string(), slides: slides.map(Path::to_path_buf), width });
@@ -986,8 +1201,12 @@ impl Host {
 
     /// Закрыть текущий показ; PowerPoint остаётся запущенным для следующего.
     pub fn close(&self) {
-        if self.current.swap(0, Ordering::SeqCst) != 0 {
-            self.post(Req::Close);
+        // Не обнуляем current до подтверждения: при ошибке закрытия повторный
+        // запрос должен оставаться возможным, а EndGuard не должен считать
+        // ресурс уже освобождённым.
+        let sid = self.current.load(Ordering::SeqCst);
+        if sid != 0 {
+            self.post(Req::Close(sid));
         }
     }
 
@@ -1009,29 +1228,38 @@ impl Host {
     /// сцену прямо под него. Не активирует клавиатуру и не шлёт COM Activate:
     /// это делает только координатор на следующем этапе, один раз.
     /// `target` — монитор для показа: если PowerPoint открыл слайд-шоу не там, переставляем окно.
-    pub fn reveal_windows(&self, slideshow: isize, target: Option<(i32, i32, i32, i32)>) {
+    pub fn reveal_windows(&self, slideshow: isize, target: Option<(i32, i32, i32, i32)>) -> Result<(), String> {
+        #[cfg(test)]
+        if self.test_reveal_ok.load(Ordering::SeqCst) {
+            let _ = (slideshow, target);
+            return Ok(());
+        }
         #[cfg(windows)]
         unsafe {
             const SWP: u32 = 0x0001 | 0x0002 | 0x0010; // NOSIZE | NOMOVE | NOACTIVATE
             // PowerPoint не всегда отдаёт дескриптор окна показа — тогда ищем его по классу.
             let class: Vec<u16> = "screenClass".encode_utf16().chain(Some(0)).collect();
             let slideshow = if slideshow != 0 { slideshow } else { FindWindowW(class.as_ptr(), std::ptr::null()) };
-            if slideshow != 0 {
-                if let Some(r) = target {
-                    crate::display::fit_hwnd(slideshow, r, 0);
-                }
-                SetWindowPos(slideshow, -1, 0, 0, 0, 0, SWP); // HWND_TOPMOST
-                // Сцену ищем только среди окон своего процесса: на одном компьютере могут
-                // работать две копии программы с одинаковым заголовком сцены, и поиск по
-                // заголовку поднимал чужую сцену, а свою оставлял поверх слайд-шоу.
-                let stage = own_stage_window();
-                if stage != 0 {
-                    SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP);
-                }
+            if slideshow == 0 {
+                return Err("окно показа не найдено".into());
             }
+            if let Some(r) = target {
+                crate::display::fit_hwnd(slideshow, r, 0);
+            }
+            if SetWindowPos(slideshow, -1, 0, 0, 0, 0, SWP) == 0 {
+                return Err("не удалось поднять окно показа (SetWindowPos)".into());
+            }
+            let stage = own_stage_window();
+            if stage != 0 {
+                let _ = SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP);
+            }
+            confirm_slideshow_window(slideshow, self.powerpoint_pid(), target)
         }
         #[cfg(not(windows))]
-        let _ = (slideshow, target);
+        {
+            let _ = (slideshow, target);
+            Err("подтверждение окна показа доступно только в Windows".into())
+        }
     }
 
     /// Начать остановку моста, не дожидаясь COM-потока: возвращает сигнал завершения.
@@ -1067,14 +1295,18 @@ struct EndGuard {
     epoch: u64,
     worker: Weak<Mutex<Option<Worker>>>,
     current: Arc<AtomicU64>,
+    release_confirmed: Arc<AtomicBool>,
     on_event: Callback,
 }
 
 impl Drop for EndGuard {
     fn drop(&mut self) {
-        // Подтверждаем штатное завершение только при обычном выходе потока.
-        // При панике канал закроется без сигнала — ShutdownBarrier не сочтёт это успехом.
-        if !std::thread::panicking() {
+        // Подтверждаем штатное завершение только при обычном выходе потока и
+        // подтверждённом освобождении документа. При ошибке закрытия сигнал не
+        // отправляется: ShutdownBarrier завершится по тайм-ауту, а не ложным успехом.
+        let sid = self.current.load(Ordering::SeqCst);
+        let released = self.release_confirmed.load(Ordering::SeqCst);
+        if !std::thread::panicking() && shutdown_release_confirmed(sid, released) {
             let _ = self._done.send(());
         }
         let Some(worker) = self.worker.upgrade() else { return };
@@ -1086,7 +1318,6 @@ impl Drop for EndGuard {
             }
             mine
         };
-        let sid = self.current.load(Ordering::SeqCst);
         if mine && sid != 0 {
             (self.on_event)(sid, PptEvent::Error("мост к PowerPoint завершился".into()));
         }
@@ -1138,6 +1369,10 @@ mod com {
     /// PowerPoint занят (открывает файл, меняет слайд) и просит повторить позже.
     pub fn is_busy(e: &Error) -> bool {
         e.code() == RPC_E_CALL_REJECTED || e.code() == RPC_E_SERVERCALL_RETRYLATER
+    }
+
+    pub fn is_missing_object(e: &Error) -> bool {
+        super::missing_object_message(&e.message())
     }
 
     /// Ошибка файловой операции — в тот же тип, что ошибки COM.
@@ -1367,7 +1602,7 @@ mod com {
 #[cfg(windows)]
 mod bridge {
     use super::com::{self, i, s, Disp, R};
-    use super::{now_ms, slideshow_window_for_process, IsWindow, Ctx, Media, PptEvent, Req};
+    use super::{now_ms, slideshow_window_for_process, document_state_from_probe, Ctx, DocumentProbeError, DocumentState, IsWindow, Media, PptEvent, Req};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -1471,15 +1706,26 @@ mod bridge {
                     }
                 }
             }
-            b.busy(|b| {
-                b.close_show();
-                // PowerPoint закрываем, только если в нём не открыто ничего чужого.
-                if let Some(a) = &b.app {
-                    if a.obj("Presentations").and_then(|p| p.int("Count")).is_ok_and(|n| n == 0) {
-                        let _ = a.call("Quit", &[]);
+            let mut release_ok = false;
+            let mut release_error = None;
+            b.busy(|b| match b.close_show_confirmed() {
+                Ok(()) => {
+                    release_ok = true;
+                    // PowerPoint закрываем, только если в нём не открыто ничего чужого.
+                    if let Some(a) = &b.app {
+                        if a.obj("Presentations").and_then(|p| p.int("Count")).is_ok_and(|n| n == 0) {
+                            let _ = a.call("Quit", &[]);
+                        }
                     }
                 }
+                Err(e) => release_error = Some(e),
             });
+            if release_ok {
+                ctx.release_confirmed.store(true, Ordering::SeqCst);
+            } else if let Some(e) = release_error {
+                crate::jlog!("PowerPoint: завершение моста без подтверждённого закрытия: {e}");
+                b.emit(PptEvent::CloseFailed(e));
+            }
         }
         if inited {
             unsafe { CoUninitialize() };
@@ -1554,15 +1800,53 @@ mod bridge {
         fn handle(&mut self, req: Req) {
             match req {
                 Req::Open { sid, path, windowed, monitor, slides, width } => {
-                    self.close_show();
+                    if self.ctx.current.load(Ordering::SeqCst) != sid {
+                        self.emit_for(sid, PptEvent::Error("показ уже заменён другой операцией".into()));
+                        return;
+                    }
+                    let had_previous = self.pres.is_some() || self.win.is_some();
+                    if had_previous {
+                        match self.close_show_confirmed() {
+                            Ok(()) => {}
+                            Err(e) => {
+                                crate::jlog!(
+                                    "PowerPoint: новый Open отклонён — предыдущий документ не освобождён: {e}"
+                                );
+                                self.emit_for(self.sid, PptEvent::CloseFailed(e.clone()));
+                                self.emit_for(
+                                    sid,
+                                    PptEvent::Error(
+                                        "предыдущий показ не подтвердил освобождение; новый Open не начат".into(),
+                                    ),
+                                );
+                                return;
+                            }
+                        }
+                    }
                     self.sid = sid;
                     self.last_pos = None;
                     if let Err(e) = self.open(&path, windowed, &monitor, slides, width) {
                         self.emit(PptEvent::Error(e.message()));
-                        self.close_show();
+                        if let Err(close) = self.close_show_confirmed() {
+                            self.emit_for(sid, PptEvent::CloseFailed(close));
+                        }
                     }
                 }
-                Req::Close => self.close_show(),
+                Req::Close(sid) => {
+                    if self.sid == sid {
+                        match self.close_show_confirmed() {
+                            Ok(()) => {
+                                self.sid = 0;
+                                self.ctx.release_confirmed.store(true, Ordering::SeqCst);
+                                self.emit_for(sid, PptEvent::Closed);
+                            }
+                            Err(e) => {
+                                crate::jlog!("PowerPoint: закрытие не подтверждено: {e}");
+                                self.emit_for(sid, PptEvent::CloseFailed(e));
+                            }
+                        }
+                    }
+                }
                 Req::Activate { gen, request_id } => self.activate(gen, request_id),
                 Req::Cursor(c) => {
                     self.cursor = c;
@@ -1582,8 +1866,13 @@ mod bridge {
 
         fn open(&mut self, path: &Path, windowed: bool, monitor: &str, slides: Option<PathBuf>, width: u32) -> R<()> {
             if self.open_show(path, windowed, monitor).is_err() {
-                // Одна повторная попытка с заново запущенным PowerPoint.
-                self.close_show();
+                // Повторный Open допустим только после подтверждённого
+                // освобождения частично созданного документа.
+                if let Err(close) = self.close_show_confirmed() {
+                    return Err(com::io(std::io::Error::other(
+                        format!("частично открытый документ не освобождён: {close}"),
+                    )));
+                }
                 self.app = None;
                 self.open_show(path, windowed, monitor)?;
             }
@@ -1656,22 +1945,115 @@ mod bridge {
         }
 
         fn close_show(&mut self) {
-            // Exit у показа файла, открытого без окна, закрывает и сам файл; Close — на всякий случай.
-            if let Some(w) = self.win.take() {
-                match w.obj("View") {
-                    Ok(v) => Self::soft("не удалось завершить показ — окно слайд-шоу может остаться на экране", v.call("Exit", &[]).map(|_| ())),
-                    Err(e) => crate::jlog!("PowerPoint: нет вида показа, чтобы завершить — окно слайд-шоу может остаться на экране: {e}"),
+            if let Err(e) = self.close_show_confirmed() {
+                crate::jlog!("PowerPoint: закрытие показа не подтверждено: {e}");
+            }
+        }
+
+        /// Состояние конкретного управляемого документа. `Name` — строковое
+        /// свойство; `obj("Name")` здесь неприменим (ожидает IDispatch).
+        fn probe_document(pres: Option<&Disp>) -> DocumentState {
+            let Some(p) = pres else { return DocumentState::Closed };
+            document_state_from_probe(p.text("Name").map(|_| ()).map_err(|e| {
+                if com::is_busy(&e) {
+                    DocumentProbeError::Busy
+                } else if com::is_missing_object(&e) {
+                    DocumentProbeError::Missing
+                } else {
+                    DocumentProbeError::Other
+                }
+            }))
+        }
+
+        /// Попытка закрытия не считается успешной по одному факту вызова COM.
+        /// Проверяются конкретное окно показа и конкретный управляемый документ;
+        /// при ошибке или неопределённом ответе ресурсы остаются учтёнными.
+        fn close_show_confirmed(&mut self) -> Result<(), String> {
+            let win = self.win.clone();
+            let pres = self.pres.clone();
+            let mut errors = Vec::new();
+
+            let doc_before = Self::probe_document(pres.as_ref());
+            let doc_name = pres.as_ref().and_then(|p| p.text("Name").ok()).unwrap_or_default();
+            let mut hwnd = win
+                .as_ref()
+                .and_then(|w| w.int("HWND").ok())
+                .map_or(0, |h| h as isize);
+            if hwnd == 0 && self.sid != 0 {
+                // COM не всегда отдаёт HWND; ищем окно своего процесса по
+                // имени управляемого документа, не затрагивая чужие окна.
+                hwnd = slideshow_window_for_process(self.ctx.pid.load(Ordering::SeqCst), &doc_name);
+            }
+
+            if let Some(w) = &win {
+                // Если окно уже исчезло, View.Exit не нужен и его ошибка не значима.
+                if hwnd != 0 && unsafe { IsWindow(hwnd) } == 0 {
+                    crate::jlog!("PowerPoint: окно показа уже закрыто до Close");
+                } else {
+                    match w.obj("View") {
+                        Ok(v) => {
+                            if let Err(e) = v.call("Exit", &[]).map(|_| ()) {
+                                if !com::is_missing_object(&e) {
+                                    errors.push(format!("Exit: {}", e.message()));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if !com::is_missing_object(&e) {
+                                errors.push(format!("View: {}", e.message()));
+                            }
+                        }
+                    }
                 }
             }
-            if let Some(p) = self.pres.take() {
-                // После Exit файл обычно уже закрыт — ошибки Saved/Close здесь не значимы, молчим.
-                let _ = p.put("Saved", i(-1));
-                let _ = p.call("Close", &[]);
+
+            if let Some(p) = &pres {
+                // View.Exit у показа файла, открытого без окна, часто закрывает
+                // и сам документ. Close вызываем только для ещё живого объекта;
+                // итоговое состояние всё равно проверяется отдельно.
+                if doc_before == DocumentState::Alive {
+                    let _ = p.put("Saved", i(-1));
+                    if let Err(e) = p.call("Close", &[]) {
+                        let after = Self::probe_document(Some(p));
+                        if after == DocumentState::Alive {
+                            errors.push(format!("Close: {}", e.message()));
+                        } else if after == DocumentState::Unknown {
+                            errors.push(format!("Close: {} (состояние документа не определено)", e.message()));
+                        }
+                    }
+                }
             }
-            self.exp = None;
-            self.mslide = -1;
-            self.mlist.clear();
-            self.mlast = None;
+
+            let deadline = Instant::now() + Duration::from_millis(800);
+            let mut window_gone = hwnd == 0 || unsafe { IsWindow(hwnd) } == 0;
+            let mut doc_state = Self::probe_document(pres.as_ref());
+            while Instant::now() < deadline && (!window_gone || doc_state == DocumentState::Unknown) {
+                std::thread::sleep(Duration::from_millis(20));
+                window_gone = hwnd == 0 || unsafe { IsWindow(hwnd) } == 0;
+                doc_state = Self::probe_document(pres.as_ref());
+            }
+            if !window_gone {
+                errors.push("окно показа ещё существует".into());
+            }
+            match doc_state {
+                DocumentState::Closed => self.pres = None,
+                DocumentState::Alive => errors.push("управляемый документ PowerPoint ещё открыт".into()),
+                DocumentState::Unknown => errors.push(
+                    "состояние управляемого документа не определено; ресурсы и файл сохранены".into(),
+                ),
+            }
+            if window_gone {
+                self.win = None;
+            }
+            if errors.is_empty() && window_gone && doc_state == DocumentState::Closed {
+                self.exp = None;
+                self.mslide = -1;
+                self.mlist.clear();
+                self.mlast = None;
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            }
         }
 
         /// Команда показу (`None` — опрос). После неё — позиция и видео на слайде.
@@ -1949,7 +2331,10 @@ mod bridge {
     pub fn run(rx: Receiver<Req>, ctx: Ctx) {
         while let Ok(req) = rx.recv() {
             match req {
-                Req::Open { sid, .. } => (ctx.on_event)(sid, PptEvent::Error("PowerPoint есть только в Windows".into())),
+                Req::Open { sid, .. } if ctx.current.load(Ordering::SeqCst) == sid => {
+                    (ctx.on_event)(sid, PptEvent::Error("PowerPoint есть только в Windows".into()));
+                }
+                Req::Open { sid, .. } | Req::Close(sid) => (ctx.on_event)(sid, PptEvent::Closed),
                 Req::Quit => break,
                 _ => {}
             }

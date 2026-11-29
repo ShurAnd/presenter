@@ -4,6 +4,7 @@
 //! блоками с компактным заголовком. На диске Agent хранит только проверенные
 //! объекты `<sha256>.<ext>`; незавершённые копии лежат в `incoming/*.part`.
 
+use super::protocol::FileMeta;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -157,6 +158,10 @@ pub fn is_supported_name(name: &str) -> bool {
     !safe_ext(name).is_empty()
 }
 
+pub fn is_powerpoint_name(name: &str) -> bool {
+    matches!(safe_ext(name).as_str(), "pptx" | "ppt" | "ppsx" | "pps")
+}
+
 fn is_valid_sha(sha: &str) -> bool {
     sha.len() == 64
         && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -238,6 +243,9 @@ pub struct Cache {
     index: CacheIndex,
     max_bytes: u64,
     max_file: u64,
+    /// Сколько активных показов используют SHA-256. В памяти: после перезапуска
+    /// процесса физическое использование файла всё равно проверяется отдельно.
+    pins: HashMap<String, usize>,
 }
 
 impl Cache {
@@ -287,6 +295,7 @@ impl Cache {
             index,
             max_bytes,
             max_file,
+            pins: HashMap::new(),
         };
         // Индекс мог быть повреждён или потерян — готовые объекты на диске
         // остаются кандидатами, но их SHA-256 будет проверен перед Cached.
@@ -355,6 +364,28 @@ impl Cache {
         let _ = self.save_index();
     }
 
+    /// Удержать объект и все его псевдонимы расширений на время показа.
+    /// Счётчик допускает несколько показов одного SHA (например, при замене).
+    pub fn pin(&mut self, sha: &str) {
+        let sha = sha.to_ascii_lowercase();
+        *self.pins.entry(sha).or_insert(0) += 1;
+    }
+
+    /// Снять удержание; неизвестный/уже снятый SHA не является ошибкой.
+    pub fn unpin(&mut self, sha: &str) {
+        let sha = sha.to_ascii_lowercase();
+        if let Some(count) = self.pins.get_mut(&sha) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pins.remove(&sha);
+            }
+        }
+    }
+
+    pub fn is_pinned(&self, sha: &str) -> bool {
+        self.pins.contains_key(&sha.to_ascii_lowercase())
+    }
+
     pub fn object_path(&self, sha: &str, ext: &str) -> PathBuf {
         object_path_in(&self.objects, sha, ext)
     }
@@ -399,6 +430,53 @@ impl Cache {
         Some(self.object_path(sha, &obj.ext))
     }
 
+    /// Кандидат на запуск PowerPoint. Возвращается только управляемый путь в
+    /// `objects`; фактический SHA-256 обязан проверить worker перед открытием.
+    pub fn presentation_candidate(&self, file: &FileMeta) -> Result<PathBuf, String> {
+        let sha = file.sha256.to_ascii_lowercase();
+        if !is_valid_sha(&sha) {
+            return Err("некорректный SHA-256 презентации".into());
+        }
+        if !is_powerpoint_name(&file.name) {
+            return Err("формат файла не поддерживается удалённым показом PowerPoint".into());
+        }
+        if !self.cached_candidate(&sha, file.size) {
+            return Err("материал отсутствует в проверенном кэше Agent".into());
+        }
+        self.candidate_path(&sha).ok_or_else(|| "материал отсутствует в кэше Agent".into())
+    }
+
+    /// Создать управляемый путь с расширением, которое требуется этому запуску.
+    /// Жёсткая ссылка сохраняет дедупликацию содержимого и не копирует байты.
+    /// Вызывается только после успешной фактической проверки исходного пути.
+    pub fn ensure_presentation_alias(&mut self, file: &FileMeta) -> Result<PathBuf, String> {
+        let source = self.presentation_candidate(file)?;
+        let sha = file.sha256.to_ascii_lowercase();
+        let ext = safe_ext(&file.name);
+        let target = self.object_path(&sha, &ext);
+        if source == target {
+            return Ok(source);
+        }
+        if !plain_dir(&self.objects) || !plain_file(&source) {
+            return Err("объект кэша изменился перед запуском".into());
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            if !plain_file(&target) {
+                return Err("псевдоним объекта кэша имеет недопустимый тип".into());
+            }
+            // Пока объект используется показом, псевдоним не пересоздаётся:
+            // удаление hard link могло бы затронуть открытый PowerPoint файл.
+            if self.is_pinned(&sha) {
+                return Ok(target);
+            }
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("не удалось заменить псевдоним объекта кэша: {e}"))?;
+        }
+        std::fs::hard_link(&source, &target)
+            .map_err(|e| format!("не удалось подготовить файл с расширением .{ext}: {e}"))?;
+        Ok(target)
+    }
+
     /// Полная проверка готовности (размер + фактический SHA-256). Блокирующая:
     /// только для тестов/диагностики, не для GUI и сетевого потока.
     #[cfg(test)]
@@ -411,21 +489,27 @@ impl Cache {
             .unwrap_or(false)
     }
 
-    /// Убрать запись индекса и повреждённый объект. Повторная передача
-    /// восстановит правильную копию.
+    /// Убрать запись индекса и все управляемые псевдонимы повреждённого объекта.
     pub fn invalidate(&mut self, sha: &str) -> Result<(), String> {
         let sha = sha.to_ascii_lowercase();
-        let Some(obj) = self.index.objects.remove(&sha) else { return Ok(()) };
-        let path = self.object_path(&sha, &obj.ext);
-        if std::fs::symlink_metadata(&path).is_ok() {
-            if let Err(e) = std::fs::remove_file(&path) {
-                // Индекс уже очищен: объект не будет считаться готовым даже
-                // если файл не удалось удалить (например, он открыт).
-                let _ = self.save_index();
-                return Err(format!("повреждённый объект не удалён: {e}"));
+        if self.is_pinned(&sha) {
+            return Err("объект кэша используется активным показом; удаление запрещено".into());
+        }
+        let Some(_obj) = self.index.objects.remove(&sha) else { return Ok(()) };
+        let mut first_error = None;
+        for ext in std::iter::once("").chain(ALLOWED_EXT.iter().copied()) {
+            let path = self.object_path(&sha, ext);
+            if std::fs::symlink_metadata(&path).is_ok() {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    first_error.get_or_insert_with(|| format!("повреждённый объект не удалён: {e}"));
+                }
             }
         }
-        self.save_index()
+        let saved = self.save_index();
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        saved
     }
 
     pub fn stats(&self) -> (usize, u64) {
@@ -518,6 +602,9 @@ impl Cache {
     pub fn clear(&mut self) -> Result<(), String> {
         if !plain_dir(&self.root) || !plain_dir(&self.objects) || !plain_dir(&self.incoming) {
             return Err("каталог кэша имеет недопустимый тип (symlink/reparse point); очистка отменена".into());
+        }
+        if !self.pins.is_empty() {
+            return Err("кэш используется активным показом Agent; дождитесь подтверждённого закрытия".into());
         }
         let mut errors: Vec<String> = Vec::new();
         for dir in [&self.objects, &self.incoming] {
@@ -653,6 +740,10 @@ impl VerifiedObject {
         }
         let object = cache.object_path(&self.sha, &self.ext);
         if std::fs::symlink_metadata(&object).is_ok() {
+            if cache.is_pinned(&self.sha) {
+                let _ = std::fs::remove_file(&part);
+                return Err("объект кэша используется активным показом; замена запрещена".into());
+            }
             if let Err(e) = std::fs::remove_file(&object) {
                 let _ = std::fs::remove_file(&part);
                 return Err(format!("не удалось заменить объект кэша: {e}"));
@@ -892,6 +983,68 @@ mod tests {
     }
 
     #[test]
+    fn powerpoint_alias_preserves_content_deduplication_and_required_extension() {
+        let root = scratch("ppt_alias");
+        let data = b"same presentation bytes";
+        let sha = hex(&Sha256::digest(data));
+        let mut c = Cache::open(&root).unwrap();
+        let original = ingest(&mut c, 1, "Доклад.pptx", data).unwrap();
+        let ppsx = FileMeta { sha256: sha.clone(), size: data.len() as u64, name: "Доклад.ppsx".into() };
+        let candidate = c.presentation_candidate(&ppsx).unwrap();
+        assert_eq!(candidate, original);
+        assert!(verify_object_file(&candidate, &sha, data.len() as u64, &AtomicBool::new(false)).unwrap());
+        let alias = c.ensure_presentation_alias(&ppsx).unwrap();
+        assert_eq!(alias.extension().unwrap(), "ppsx");
+        assert_eq!(std::fs::read(&alias).unwrap(), data);
+        assert!(original.exists());
+        assert_eq!(c.stats(), (1, data.len() as u64));
+        drop(c);
+        let mut reopened = Cache::open(&root).unwrap();
+        assert_eq!(reopened.ensure_presentation_alias(&ppsx).unwrap(), alias);
+        assert_eq!(reopened.stats(), (1, data.len() as u64));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn presentation_resolution_rejects_bad_identity_format_missing_and_partial_files() {
+        let root = scratch("ppt_resolve_reject");
+        let mut c = Cache::open(&root).unwrap();
+        let valid = FileMeta { sha256: "a".repeat(64), size: 4, name: "deck.pptx".into() };
+        assert!(c.presentation_candidate(&valid).is_err());
+        assert!(c.presentation_candidate(&FileMeta { sha256: "bad".into(), ..valid.clone() }).is_err());
+        assert!(c.presentation_candidate(&FileMeta { name: "deck.exe".into(), ..valid.clone() }).is_err());
+        let mut incoming = c.begin(9, &valid.sha256, valid.size, &valid.name).unwrap();
+        incoming.append(0, b"data").unwrap();
+        assert!(c.presentation_candidate(&valid).is_err());
+        drop(incoming);
+        let actual_sha = hex(&Sha256::digest(b"data"));
+        let verified_file = FileMeta { sha256: actual_sha, ..valid.clone() };
+        let object = ingest(&mut c, 10, &valid.name, b"data").unwrap();
+        std::fs::write(&object, b"xxxx").unwrap();
+        let candidate = c.presentation_candidate(&verified_file).unwrap();
+        assert!(!verify_object_file(&candidate, &verified_file.sha256, valid.size, &AtomicBool::new(false)).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn presentation_path_is_built_from_cache_not_controller_path() {
+        let root = scratch("ppt_safe_path");
+        let mut c = Cache::open(&root).unwrap();
+        let data = b"safe bytes";
+        let sha = hex(&Sha256::digest(data));
+        ingest(&mut c, 1, "deck.pptx", data).unwrap();
+        let file = FileMeta {
+            sha256: sha,
+            size: data.len() as u64,
+            name: r"C:\users\public\other.pptx".into(),
+        };
+        let path = c.presentation_candidate(&file).unwrap();
+        assert!(path.starts_with(root.join("objects")));
+        assert_ne!(path, PathBuf::from(&file.name));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn same_name_different_content_creates_new_object() {
         let root = scratch("same_name");
         let mut c = Cache::open(&root).unwrap();
@@ -1102,6 +1255,48 @@ mod tests {
         let safe = meta_name(&long);
         assert!(safe.chars().count() <= 180);
         assert!(safe.ends_with(".pptx"));
+    }
+
+    #[test]
+    fn pinned_presentation_blocks_cache_clear_invalidate_and_alias_replacement() {
+        let root = scratch("pin_show");
+        let mut c = Cache::open(&root).unwrap();
+        let data = b"pinned presentation bytes";
+        let path = ingest(&mut c, 1, "deck.pptx", data).unwrap();
+        let sha = hex(&Sha256::digest(data));
+        c.pin(&sha);
+        assert!(c.is_pinned(&sha));
+        assert!(c.clear().is_err(), "очистка во время показа запрещена");
+        assert!(path.exists(), "файл активного показа не удалён");
+        assert!(c.invalidate(&sha).is_err(), "invalidate активного показа запрещён");
+        let ppsx = FileMeta { sha256: sha.clone(), size: data.len() as u64, name: "deck.ppsx".into() };
+        let alias = c.ensure_presentation_alias(&ppsx).unwrap();
+        assert!(alias.exists());
+        assert_eq!(c.ensure_presentation_alias(&ppsx).unwrap(), alias);
+        c.unpin(&sha);
+        assert!(!c.is_pinned(&sha));
+        assert!(c.invalidate(&sha).is_ok());
+        assert!(!path.exists());
+        assert!(!alias.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_refuses_to_replace_object_used_by_active_show() {
+        let root = scratch("pin_publish");
+        let mut c = Cache::open(&root).unwrap();
+        let data = b"same object in use";
+        let path = ingest(&mut c, 1, "deck.pptx", data).unwrap();
+        let sha = hex(&Sha256::digest(data));
+        c.pin(&sha);
+        let second = data;
+        let mut incoming = c.begin(2, &sha, second.len() as u64, "deck.pptx").unwrap();
+        incoming.append(0, second).unwrap();
+        let verified = incoming.verify().unwrap();
+        assert!(verified.publish(&mut c).is_err(), "подмена используемого объекта запрещена");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        c.unpin(&sha);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

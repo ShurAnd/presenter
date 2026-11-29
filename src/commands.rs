@@ -536,7 +536,10 @@ impl App {
             LaunchStep::Reveal => {
                 let target = if self.cfg.windowed { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
                 // Финальный порядок окон — один раз, без активации клавиатуры.
-                self.ppt.host.reveal_windows(hwnd, target);
+                if let Err(error) = self.ppt.host.reveal_windows(hwnd, target) {
+                    self.ppt_fail(gen, "Reveal", &format!("окно показа не подтверждено: {error}"));
+                    return;
+                }
                 jlog!(
                     "[PptLaunch] gen={gen} Revealed hwnd={hwnd:#x} elapsed={}ms",
                     opened.elapsed().as_millis()
@@ -1505,6 +1508,14 @@ impl App {
                                         );
                                     }
                                 }
+                            }
+                            ppt::PptEvent::Closed => {
+                                jlog!("[PptLaunch] gen={gen} CloseCompleted");
+                            }
+                            ppt::PptEvent::CloseFailed(e) => {
+                                // Закрытие не подтверждено: не выдаём его за успех.
+                                jlog!("[PptLaunch] gen={gen} CloseFailed reason={e}");
+                                self.ui.status = format!("PowerPoint: закрытие не подтверждено: {e}");
                             }
                             ppt::PptEvent::Ended => {
                                 jlog!("PowerPoint: показ закончился (закрыт в PowerPoint)");

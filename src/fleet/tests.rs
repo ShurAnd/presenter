@@ -2190,6 +2190,14 @@ fn automatic_file_sync_delivers_verified_materials_to_agent_cache() {
         let path = c.object_path(&deck_sha, "pptx");
         assert_eq!(std::fs::read(&path).unwrap(), deck_data, "содержимое кэша совпадает с источником");
     }
+    let resolved = agent.resolve_presentation(crate::fleet::protocol::FileMeta {
+        sha256: deck_sha.clone(),
+        size: deck_data.len() as u64,
+        name: "Доклад.ppsx".into(),
+    });
+    let resolved = resolved.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(resolved.extension().unwrap(), "ppsx");
+    assert_eq!(std::fs::read(resolved).unwrap(), deck_data);
 
     // Второй материал добавляется в тот же список — передача начинается сама.
     sync.set_materials(vec![
@@ -2225,3 +2233,6 @@ fn automatic_file_sync_delivers_verified_materials_to_agent_cache() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[path = "presentation_tests.rs"]
+mod presentation_tests;

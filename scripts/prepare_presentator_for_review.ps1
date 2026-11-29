@@ -43,8 +43,10 @@ try {
     Copy-SourceTree 'benches' @('.rs')
     Copy-SourceTree 'scripts' @('.ps1','.cmd','.bat','.py','.md')
     Copy-SourceTree 'docs' @('.md','.txt','.csv')
+    Copy-SourceTree 'docs\screenshots' @('.png')
+    Copy-SourceTree 'docs\testing\stage4_artifacts' @('.log','.png')
     Copy-SourceTree '.cargo' @('.toml')
-    foreach ($file in @('Cargo.toml','Cargo.lock','rust-toolchain.toml','rust-toolchain','build.rs','README.md','PROJECT.md','CLAUDE.md','.gitignore')) { Copy-RelativeFile $file }
+    foreach ($file in @('Cargo.toml','Cargo.lock','rust-toolchain.toml','rust-toolchain','build.rs','README.md','PROJECT.md','CLAUDE.md','AGENTS.md','.gitignore')) { Copy-RelativeFile $file }
 
     $info = @(
         'Collected: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'),
@@ -52,7 +54,8 @@ try {
         'Windows: ' + [Environment]::OSVersion.VersionString,
         'PowerShell: ' + $PSVersionTable.PSVersion.ToString(),
         'Computer name and username intentionally excluded.',
-        'Secrets, personal config, media, target/, .git/, .env and binary assets intentionally excluded.'
+        'Secrets, personal config, media, target/, .git/, .env and binary assets intentionally excluded.',
+        'Permitted test screenshots and anonymized stage 4.1 logs are included under docs/screenshots and docs/testing/stage4_artifacts.'
     )
     $info | Set-Content -LiteralPath (Join-Path $logDir 'environment.txt') -Encoding UTF8
     if (Get-Command cargo -ErrorAction SilentlyContinue) {

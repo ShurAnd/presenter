@@ -3,9 +3,9 @@
 
 use super::auth;
 use super::protocol::{
-    encode, AgentToController, AuthRejectCode, CommandOutcome, ControllerToAgent, DisconnectReason, FleetCommand,
-    FLEET_PROTOCOL_VERSION, COMMAND_TIMEOUT_SECS, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS,
-    MAX_MESSAGE_BYTES,
+    encode, AgentToController, AuthRejectCode, CommandOutcome, ControllerToAgent, DisconnectReason, FileMeta, FleetCommand,
+    PresentationCommand, PresentationStatus, FLEET_PROTOCOL_VERSION, COMMAND_TIMEOUT_SECS,
+    HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
 };
 use super::registry::{AgentConnectionState, AgentRecord as Record};
 use super::tls::ControllerIdentity;
@@ -72,6 +72,15 @@ pub enum FleetEvent {
     AgentActivity { agent_id: String, session_id: u64, heartbeat: bool },
     AgentRejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
     AgentRemoved { agent_id: String },
+    PresentationState { agent_id: String, status: PresentationStatus },
+    /// Команда показа отклонена до/вместо изменения физического состояния.
+    PresentationRejected {
+        agent_id: String,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        error: String,
+    },
     ControlResult {
         op_id: u64,
         agent_id: String,
@@ -100,6 +109,7 @@ pub struct ControllerSnapshot {
     pub server_error: String,
     pub agents: HashMap<String, Record>,
     pub results: HashMap<String, String>,
+    pub presentations: HashMap<String, PresentationStatus>,
 }
 
 /// Итог управляющей операции. Хранится в отдельной ограниченной очереди
@@ -218,6 +228,9 @@ fn snapshot_server_stopped(shared: &SharedSnapshot) {
             rec.last_error = "сервер остановлен".into();
         }
     }
+    for status in s.presentations.values_mut() {
+        status.confirmed = false;
+    }
 }
 
 fn snapshot_upsert(shared: &SharedSnapshot, record: Record) {
@@ -261,7 +274,19 @@ fn snapshot_offline(shared: &SharedSnapshot, agent_id: &str, session_id: u64, er
             rec.state = AgentConnectionState::Offline;
             rec.session_id = 0;
             rec.last_error = error.to_string();
+            if let Some(status) = s.presentations.get_mut(agent_id) {
+                status.confirmed = false;
+            }
         }
+    }
+}
+
+fn snapshot_presentation(shared: &SharedSnapshot, agent_id: &str, session_id: u64, mut status: PresentationStatus) {
+    let mut s = snapshot_lock(shared);
+    if s.agents.get(agent_id).is_some_and(|rec| rec.session_id == session_id) {
+        status.session_id = session_id;
+        status.confirmed = true;
+        s.presentations.insert(agent_id.to_string(), status);
     }
 }
 
@@ -269,6 +294,7 @@ fn snapshot_remove(shared: &SharedSnapshot, agent_id: &str) {
     let mut s = snapshot_lock(shared);
     s.agents.remove(agent_id);
     s.results.remove(agent_id);
+    s.presentations.remove(agent_id);
 }
 
 fn snapshot_rename(shared: &SharedSnapshot, agent_id: &str, name: &str) -> Option<Record> {
@@ -315,6 +341,7 @@ fn emit(ev: &SyncSender<FleetEvent>, wake: &Arc<dyn Fn() + Send + Sync>, event: 
 
 enum ControllerReq {
     Send { agents: Vec<String>, command: FleetCommand },
+    Presentation { targets: Vec<(String, u64)>, command: PresentationCommand },
     Disconnect { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
     Remove { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
     Rename {
@@ -349,6 +376,25 @@ impl ControllerHandle {
             return Err("сервер остановлен".into());
         }
         self.req.try_send(ControllerReq::Send { agents, command }).map_err(|_| "очередь сервера заполнена".to_string())
+    }
+
+    fn send_presentation(&self, targets: Vec<(String, u64)>, command: PresentationCommand) -> Result<(), String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("сервер остановлен".into());
+        }
+        // Сессия выбрана вызывающим кодом при формировании команды. Повторно
+        // по AgentId она не выбирается: reconnect не переадресует ожидание.
+        self.req
+            .try_send(ControllerReq::Presentation { targets, command })
+            .map_err(|_| "очередь сервера заполнена".to_string())
+    }
+
+    pub fn open_presentation(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64, file: FileMeta) -> Result<(), String> {
+        self.send_presentation(targets, PresentationCommand::Open { operation_id, show_id, file })
+    }
+
+    pub fn close_presentation(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64) -> Result<(), String> {
+        self.send_presentation(targets, PresentationCommand::Close { operation_id, show_id })
     }
 
     fn next_op(&self) -> u64 {
@@ -571,6 +617,7 @@ enum Internal {
     Activity { agent_id: String, session_id: u64, heartbeat: bool },
     Closed { agent_id: String, session_id: u64, error: String },
     Result { agent_id: String, session_id: u64, command_id: u64, status: CommandOutcome, message: String },
+    Presentation { agent_id: String, session_id: u64, status: PresentationStatus },
     Rejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
 }
 
@@ -990,6 +1037,14 @@ async fn run_server(
                         });
                         (wake)();
                     }
+                    Internal::Presentation { agent_id, session_id, status } => {
+                        jlog!(
+                            "[FleetController] PRESENTATION_STATE agent={} session={} operation={} show={} phase={:?} focus={:?}",
+                            agent_id, session_id, status.operation_id, status.show_id, status.phase, status.focus
+                        );
+                        snapshot_presentation(&snapshot, &agent_id, session_id, status.clone());
+                        emit(&ev, &wake, FleetEvent::PresentationState { agent_id, status });
+                    }
                     Internal::Rejected { agent_id, name, address, reason, incompatible } => {
                         jlog!("[FleetController] Агент отклонён: {agent_id} — {reason}");
                         emit(&ev, &wake, FleetEvent::AgentRejected { agent_id, name, address, reason, incompatible });
@@ -1205,6 +1260,48 @@ async fn run_server(
                                     },
                                 );
                                 if let Some(reply) = reply { let _ = reply.send(Err(e)); }
+                            }
+                        }
+                    }
+                    ControllerReq::Presentation { targets, command } => {
+                        for (id, bound_session) in targets {
+                            let session = sessions.get(&id);
+                            let current_session = session.map_or(0, |s| s.session_id);
+                            let supported = snapshot_lock(&snapshot)
+                                .agents
+                                .get(&id)
+                                .is_some_and(|rec| rec.capabilities.remote_show && rec.session_id == current_session);
+                            let rejection = if bound_session == 0 || session.is_none() {
+                                Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
+                            } else if current_session != bound_session {
+                                Some("сессия Agent сменилась; ожидающая команда не переносится в новую сессию".to_string())
+                            } else if security.session_state(&id) != SessionState::Allowed {
+                                Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
+                            } else if !supported {
+                                Some("эта сборка Agent не поддерживает удалённый показ".to_string())
+                            } else {
+                                None
+                            };
+                            let sent = rejection.is_none() && session.is_some_and(|s| {
+                                s.tx.try_send(ControllerToAgent::PresentationCommand {
+                                    session_id: bound_session,
+                                    command: command.clone(),
+                                }).is_ok()
+                            });
+                            if rejection.is_some() || !sent {
+                                let error = rejection.unwrap_or_else(|| "очередь команд Agent заполнена".into());
+                                crate::jlog!(
+                                    "[FleetController] PRESENTATION_REJECTED agent={id} session={bound_session} operation={} show={} reason={error}",
+                                    command.operation_id(),
+                                    command.show_id()
+                                );
+                                emit(&ev, &wake, FleetEvent::PresentationRejected {
+                                    agent_id: id,
+                                    session_id: bound_session,
+                                    operation_id: command.operation_id(),
+                                    show_id: command.show_id(),
+                                    error,
+                                });
                             }
                         }
                     }
@@ -1488,7 +1585,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -1758,7 +1855,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -1911,6 +2008,16 @@ async fn session_loop(
                                     agent_id, session_id: session, command_id, status, message,
                                 }).await.is_err() {
                                     break Err("сервер остановлен".to_string());
+                                }
+                            }
+                            Ok(AgentToController::PresentationState { mut status }) => {
+                                if status.session_id == session {
+                                    status.confirmed = true;
+                                    if internal.send(Internal::Presentation {
+                                        agent_id: hello.agent_id.clone(), session_id: session, status,
+                                    }).await.is_err() {
+                                        break Err("сервер остановлен".to_string());
+                                    }
                                 }
                             }
                             Ok(AgentToController::Heartbeat { .. }) | Ok(AgentToController::CommandResult { .. }) => {

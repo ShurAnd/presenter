@@ -718,7 +718,20 @@ impl App {
                     self.ui.confirm = Some((format!("Удалить «{name}» из списка?"), "Удалить", Cmd::Remove { id }));
                 }
             }
+            let remote_selected = self.ui.selected.and_then(|id| view.items.iter().find(|i| i.id == id)).is_some_and(|i| {
+                i.ready && fleet::transfer::is_powerpoint_name(&i.name)
+            });
+            if ui.add_enabled(remote_selected, cbutton("Запустить на Agent", BLUE)).clicked() {
+                self.fleet_open_selected_presentation();
+            }
+            let remote_active = self.fleet.controller.presentations.values().any(|s| s.phase.is_active());
+            if ui.add_enabled(remote_active, cbutton("Закрыть на Agent", GRAY)).clicked() {
+                self.fleet_close_presentations();
+            }
         });
+        if let Some(summary) = self.fleet_presentation_summary() {
+            ui.label(RichText::new(summary).size(11.0).color(ui_muted()));
+        }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Экран").color(ui_muted()));

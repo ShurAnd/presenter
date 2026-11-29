@@ -50,14 +50,29 @@ fn host_sends_media_cursor_and_zoom_parameters_unmodified() {
 }
 
 #[test]
-fn host_close_is_idempotent_and_does_not_quit_worker() {
+fn host_close_keeps_generation_until_confirmed_closed_event() {
     let (host, rx) = fake_host();
     host.current.store(71, Ordering::SeqCst);
-    host.close(); host.close();
+    host.close();
+    assert_eq!(
+        host.current.load(Ordering::SeqCst),
+        71,
+        "до подтверждённого Closed поколение не освобождается"
+    );
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(71)));
+    (host.on_event)(71, PptEvent::Closed);
     assert_eq!(host.current.load(Ordering::SeqCst), 0);
-    assert!(matches!(rx.try_recv().unwrap(), Req::Close));
+    assert!(rx.try_recv().is_err(), "без активного показа Close не отправляется");
+    assert!(host.worker.lock().unwrap().is_some(), "мост не завершается");
+}
+
+#[test]
+fn host_close_of_stale_generation_does_not_clear_the_new_one() {
+    let (host, rx) = fake_host();
+    host.current.store(72, Ordering::SeqCst);
+    (host.on_event)(71, PptEvent::Closed);
+    assert_eq!(host.current.load(Ordering::SeqCst), 72, "старое Closed не сбрасывает новый показ");
     assert!(rx.try_recv().is_err());
-    assert!(host.worker.lock().unwrap().is_some());
 }
 
 #[test]
@@ -127,7 +142,7 @@ fn end_guard_emits_error_for_current_live_presentation() {
     let guard = EndGuard {
         _done: done_tx, epoch: 5,
         worker: Arc::downgrade(&host.worker),
-        current: host.current.clone(), on_event: host.on_event.clone(),
+        current: host.current.clone(), release_confirmed: host.release_confirmed.clone(), on_event: host.on_event.clone(),
     };
     drop(guard);
     assert!(host.worker.lock().unwrap().is_none());
@@ -148,11 +163,33 @@ fn end_guard_does_not_send_false_alarm_after_show_closed() {
     let guard = EndGuard {
         _done: done_tx, epoch: 2,
         worker: Arc::downgrade(&host.worker),
-        current: host.current.clone(), on_event: host.on_event.clone(),
+        current: host.current.clone(), release_confirmed: host.release_confirmed.clone(), on_event: host.on_event.clone(),
     };
     drop(guard);
     assert!(host.worker.lock().unwrap().is_none());
     assert!(event_rx.try_recv().is_err());
+}
+
+#[test]
+fn end_guard_does_not_signal_success_without_confirmed_close() {
+    let (event_tx, _event_rx) = mpsc::channel();
+    let host = Host::new(move |sid, ev| { let _ = event_tx.send((sid, ev)); });
+    let (worker_tx, _worker_rx) = mpsc::channel();
+    let (_worker_done_tx, worker_done_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx, epoch: 7, done: worker_done_rx });
+    host.current.store(77, Ordering::SeqCst);
+    host.release_confirmed.store(false, Ordering::SeqCst);
+    let guard = EndGuard {
+        _done: done_tx, epoch: 7,
+        worker: Arc::downgrade(&host.worker),
+        current: host.current.clone(), release_confirmed: host.release_confirmed.clone(), on_event: host.on_event.clone(),
+    };
+    drop(guard);
+    assert!(
+        done_rx.try_recv().is_err(),
+        "ошибка закрытия не должна выглядеть как успешное завершение runtime"
+    );
 }
 
 #[test]
@@ -168,7 +205,7 @@ fn end_guard_ignores_stale_worker_after_restart() {
     let old_guard = EndGuard {
         _done: done_tx, epoch: 2,
         worker: Arc::downgrade(&host.worker),
-        current: host.current.clone(), on_event: host.on_event.clone(),
+        current: host.current.clone(), release_confirmed: host.release_confirmed.clone(), on_event: host.on_event.clone(),
     };
     drop(old_guard);
     assert!(host.worker.lock().unwrap().is_some());
@@ -277,7 +314,7 @@ fn stage9_host_show_close_then_open_reuses_fake_worker() {
     host.close();
     host.open(13, Path::new("second.pptx"), false, "", None, 640).unwrap();
     assert_eq!(host.current.load(Ordering::SeqCst), 13);
-    assert!(matches!(rx.try_recv().unwrap(), Req::Close));
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(_)));
     assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(3)));
     assert!(matches!(rx.try_recv().unwrap(), Req::Open { sid: 13, .. }));
 }

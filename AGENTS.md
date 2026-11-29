@@ -9,9 +9,10 @@
 Presentator — Windows-приложение для показа презентаций, PDF, изображений,
 видео и аудио. Основной режим — **Controller**: пять вкладок («Презентации»,
 «Плеер», «ВКС», «Агенты», «Настройки»), локальный показ, Vinteo и Fleet.
-**Agent** — облегчённое управляемое устройство без локального показа.
+**Agent** — облегчённое управляемое устройство с кэшем и удалённым показом
+PowerPoint по командам Controller.
 
-Версия приложения — **3.1.0**. Fleet Protocol — **4**. Формат `.fleet` — **2**.
+Версия приложения — **3.2.0**. Fleet Protocol — **4**. Формат `.fleet` — **2**.
 Не менять их без отдельного согласования.
 
 ## Архитектура
@@ -23,8 +24,10 @@ Presentator — Windows-приложение для показа презент�
 - Списки презентаций и аудио Controller — единственный источник истины.
 - Agent хранит полученные материалы в `%APPDATA%\presenter\profiles\<profile>\cache\`
   (`objects/`, `incoming/`, `index.json`), проверяя SHA-256.
-- Следующий этап — удалённый запуск PowerPoint на Agent. Удалённое управление
-  показом ещё не реализовано.
+- Этап 4 реализует удалённый запуск, замену и закрытие PowerPoint на Agent,
+  подтверждение Shown/HWND, отдельный фокус, подтверждаемое закрытие и защиту
+  используемого кэша. Синхронное управление слайдами, выбор устройств, группы и
+  удалённый PDF/видео не реализованы — это этап 5 и позже.
 
 ## Карта подсистем
 
@@ -35,6 +38,7 @@ Presentator — Windows-приложение для показа презент�
 | Локальный показ PPTX/PDF/видео/изображений | `src/ppt.rs`, `src/render.rs`, `src/video.rs`, `src/stage.rs`, `src/screen.rs` |
 | Fleet Controller, сессии, протокол | `src/fleet/controller.rs`, `src/fleet/protocol.rs` |
 | Fleet Agent, переподключение, cache worker | `src/fleet/agent.rs` |
+| Показной runtime Agent | `src/agent_show.rs`, `src/ppt.rs` |
 | Синхронизация материалов и отмена передач | `src/fleet/sync.rs` |
 | Кэш, SHA-256, бинарные блоки, лимиты | `src/fleet/transfer.rs` |
 | Доверие, сертификаты, приглашения | `src/fleet/trust.rs`, `src/fleet/tls.rs`, `src/fleet/enrollment.rs` |
@@ -42,6 +46,30 @@ Presentator — Windows-приложение для показа презент�
 | Vinteo | `src/vinteo/`, `src/ui_vinteo.rs` |
 | Профили и пути данных | `src/profile.rs`, `src/config.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
+
+## Точка входа для этапа 5
+
+Этап 5 — выбор целевых устройств и синхронизация слайдов PowerPoint. Реализацию
+не начинать без отдельного задания. Опорные места:
+
+| Что | Где |
+|---|---|
+| `AgentShow`, координатор жизненного цикла показа | `src/agent_show.rs`; `PptPhase`/`LaunchInput`/`launch_step` — `src/main.rs` |
+| PowerPoint Host и COM Bridge | `src/ppt.rs`: `Host`, `PptEvent`, `mod bridge`, `close_show_confirmed` |
+| Сетевые команды показа | `src/fleet/protocol.rs`: `PresentationCommand`, `PresentationStatus` |
+| Отказ команды без подмены фактического состояния | `src/fleet/controller.rs`: `FleetEvent::PresentationRejected`; обработка — `src/ui_fleet.rs` |
+| Ожидающие операции Controller | `src/ui_fleet.rs`: `pending_presentations`, `pending_matches`, `close_presentation_target`; тип — `src/fleet/mod.rs` |
+| Текущие авторизованные сессии | `src/fleet/agent.rs`: `current_session`, очередь `(session_id, command)`; `src/fleet/controller.rs`: targets `(AgentId, session_id)` |
+| Снимок материалов и готовности | `src/fleet/sync.rs`: `Snapshot.materials`, `FileMeta` |
+| Защита кэша | `src/fleet/transfer.rs`: `pin`/`unpin`, `ensure_presentation_alias`; UI — `src/ui_fleet_agent.rs` |
+| ShutdownBarrier и смена режимов | `src/main.rs`; показной Host — `AgentPowerPoint` |
+| Тесты и стенд | `src/fleet/presentation_tests.rs`, `src/ppt_flow_tests.rs`, тесты `agent_show`, `scripts/test_fleet_stage4.ps1`, `scripts/start_fleet_lab.ps1` |
+
+Направление этапа 5: выбор одного/нескольких/всех Agent, Next/Prev, переход на
+абсолютный номер, фактическая позиция слайда, индикация синхронизации, защита от
+накопленного рассогласования и ошибки отдельных Agent. Переиспользовать
+`PresentationCommand`/`PresentationStatus`, сессии, pending-операции и COM Host;
+не создавать второй COM-движок.
 
 ## Документация
 
@@ -58,9 +86,19 @@ Presentator — Windows-приложение для показа презент�
 - Этапы 3, 3.1 и 3.2 реализованы; этап 3 принят пользователем.
 - Ручная приёмка этапа 3: **16 PASS, 0 FAIL, 9 SKIP**; пропущенные сценарии
   перенесены на физические устройства, а не считаются пройденными.
-- Следующий этап — **этап 4: удалённый запуск PowerPoint на Agent**.
-- При этапе 4 обязательно корректно разрешать локальный путь кэшированного
-  материала с правильным расширением.
+- Этапы 4, 4.1 и 4.2 реализованы и зафиксированы: удалённый запуск, замена и
+  закрытие PowerPoint, состояния по Agent, безопасное разрешение кэша по SHA-256
+  и расширению, session-bound команды, подтверждение HWND и закрытия, pin кэша,
+  отдельные ожидания Controller, корректная проверка COM-документа и безопасное
+  завершение runtime.
+- Статус этапа 4: **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**.
+  Ручная приёмка отложена до физических компьютеров/планшетов; чек-лист —
+  `docs/testing/FLEET_STAGE4.md`.
+- Автоматические тесты этапа 4.2: **853 passed, 0 failed, 29 ignored**; Fleet
+  **211**, Vinteo **140**. Реальные COM-испытания: **12 PASS, 0 FAIL, 10 SKIP**.
+  Протокол остаётся 4, формат `.fleet` — 2.
+- Следующий этап — **выбор целевых устройств и синхронизация слайдов
+  PowerPoint** (запланирован, не начат).
 
 ## Правила разработки
 
@@ -137,8 +175,8 @@ powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
 - Передача Fleet не продолжается с байтового смещения.
 - Источник проверяется по размеру/mtime; постоянного watcher нет.
 - Готовые объекты перепроверяются по SHA-256 при переподключении.
-- Одинаковое содержимое с разными расширениями требует отдельного решения на
-  этапе 4.
+- Одинаковое содержимое с разными расширениями использует жёсткие ссылки на
+  один проверенный объект; удалённый показ пока ограничен PowerPoint.
 - Часть замечаний независимого анализа — архитектурные риски, а не
   подтверждённые ошибки; полный список — `docs/backlog.md`.
 - Локальный стенд не заменяет испытания физической сети и планшетов.

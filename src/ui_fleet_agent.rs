@@ -1,5 +1,5 @@
-//! Компактное приложение Agent: отдельный лёгкий eframe::App без рендера PDF,
-//! PowerPoint, видео, плеера и Vinteo. Использует только `fleet::FleetState`.
+//! Компактное приложение Agent: подключение, кэш и минимальный показ PowerPoint.
+//! Не содержит полный Controller, PDF, видео, аудиоплеер и Vinteo.
 
 use super::*;
 use fleet::protocol::HEARTBEAT_SECS;
@@ -34,16 +34,23 @@ pub(crate) struct AgentApp {
     cache_clear_reconnect: bool,
     cache_clear_rx: Option<std::sync::mpsc::Receiver<CacheClearOutcome>>,
     cache_clear_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    show: agent_show::AgentShow,
+    show_done: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+pub(crate) struct AgentShutdown {
+    pub flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub show_done: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl AgentApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::new_with_ctx(&cc.egui_ctx, crate::profile::auto_connect())
+        Self::new_with_ctx(&cc.egui_ctx, crate::profile::auto_connect(), main_hwnd(cc))
     }
 
     /// Создать Agent внутри работающего процесса. При смене режима
     /// `auto_connect` выключен: стартовые CLI-действия не повторяются.
-    pub(crate) fn new_with_ctx(ctx: &egui::Context, auto_connect: bool) -> Self {
+    pub(crate) fn new_with_ctx(ctx: &egui::Context, auto_connect: bool, main_hwnd: isize) -> Self {
         set_dark(false);
         theme::configure(ctx);
         let path = fleet::config::settings_path();
@@ -76,7 +83,7 @@ impl AgentApp {
             manual_mode: false,
             manual_fleet_text: String::new(),
             switch_to: None,
-            cache,
+            cache: cache.clone(),
             transfer: None,
             cache_count,
             cache_bytes,
@@ -86,6 +93,8 @@ impl AgentApp {
             cache_clear_reconnect: false,
             cache_clear_rx: None,
             cache_clear_done: None,
+            show: agent_show::AgentShow::new(main_hwnd, cache.clone()),
+            show_done: None,
         }
     }
 
@@ -97,17 +106,20 @@ impl AgentApp {
     }
 
     pub(crate) fn mode_switch_needs_confirmation(&self) -> bool {
-        self.fleet.agent.handle.is_some()
+        self.fleet.agent.handle.is_some() || self.show.is_active()
     }
 
     pub(crate) fn shutdown_agent(&mut self) {
         self.disconnect();
         self.auto_connect_pending = false;
         self.lab_disconnect_at = None;
+        if self.show_done.is_none() {
+            self.show_done = self.show.stop_async();
+        }
     }
 
-    /// Начать остановку Agent и вернуть флаги фактического завершения потока.
-    pub(crate) fn begin_shutdown_agent(&mut self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    /// Начать остановку Agent и вернуть флаги фактического завершения потоков.
+    pub(crate) fn begin_shutdown_agent(&mut self) -> AgentShutdown {
         self.shutdown_agent();
         let mut flags: Vec<_> = self.fleet.agent.closing.drain(..).map(|h| h.done_flag()).collect();
         if let Some(done) = &self.cache_clear_done {
@@ -115,11 +127,20 @@ impl AgentApp {
                 flags.push(done.clone());
             }
         }
-        flags
+        AgentShutdown { flags, show_done: self.show_done.take() }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.fleet.agent.closing.retain(|h| !h.finished());
+        let commands = self.fleet.agent.handle.as_ref().map(|h| {
+            let current = h.current_session();
+            fleet::agent::current_presentation_commands(h.drain_presentation_commands(), current)
+        }).unwrap_or_default();
+        if let Some(agent) = self.fleet.agent.handle.as_ref() {
+            for (session_id, command) in commands {
+                self.show.handle(session_id, command, agent);
+            }
+        }
         let mut n = 0;
         while n < 64 {
             let ev = self.fleet.agent.rx.as_ref().and_then(|r| r.try_recv().ok());
@@ -168,6 +189,7 @@ impl AgentApp {
                         self.fleet.agent.cfg.trusted = false;
                         let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
                     }
+                    self.show.close_local();
                     self.fleet.agent.status = reason.label().into();
                 }
                 AgentEvent::Transfer { name, sent, total } => {
@@ -218,6 +240,12 @@ impl AgentApp {
             }
         }
         self.poll_cache_clear(ctx);
+        self.show.poll(ctx);
+        if self.show.take_dirty() {
+            if let Some(agent) = self.fleet.agent.handle.as_ref() {
+                agent.publish_presentation(self.show.status().clone());
+            }
+        }
         if self.fleet.agent.handle.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -273,6 +301,11 @@ impl AgentApp {
     }
 
     fn start_cache_clear(&mut self) {
+        if self.show.is_active() {
+            self.cache_clear_reconnect = false;
+            self.cache_error = "Очистка запрещена, пока PowerPoint использует материал".into();
+            return;
+        }
         let Some(cache) = self.cache.clone() else {
             self.cache_clear_reconnect = false;
             self.cache_error = "локальный кэш недоступен".into();
@@ -473,6 +506,7 @@ impl AgentApp {
     }
 
     fn disconnect(&mut self) {
+        self.show.close_local();
         if let Some(h) = self.fleet.agent.handle.take() {
             h.stop();
             self.fleet.agent.closing.push(h);
@@ -770,15 +804,46 @@ impl eframe::App for AgentApp {
                 ui.label(RichText::new(format!("Heartbeat {HEARTBEAT_SECS} с; этап 3 — приём материалов, показ — этап 4.")).size(11.0).color(ui_muted()));
             });
             ui.add_space(8.0);
+            let presentation = self.show.status().clone();
+            ui_card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PowerPoint на этом устройстве").size(14.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(self.show.is_active(), cbutton("Закрыть показ", GRAY)).clicked() {
+                            self.show.close_local();
+                        }
+                    });
+                });
+                ui.label(RichText::new(presentation.phase.label()).size(12.0).color(ui_ink()));
+                if let Some(file) = presentation.file {
+                    ui.label(RichText::new(file.name).size(12.0).color(ui_muted()));
+                }
+                match presentation.focus {
+                    fleet::protocol::PresentationFocus::Confirmed => {
+                        ui.label(RichText::new("Клавиатурный фокус подтверждён").size(11.0).color(GREEN));
+                    }
+                    fleet::protocol::PresentationFocus::Unconfirmed => {
+                        ui.label(RichText::new("Показ виден; клавиатурный фокус не подтверждён").size(11.0).color(INSERT));
+                    }
+                    _ => {}
+                }
+                if let Some(error) = presentation.error {
+                    ui.label(RichText::new(error).size(11.5).color(RED));
+                }
+            });
+            ui.add_space(8.0);
             ui_card().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Локальный кэш материалов").size(14.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_clear = self.cache.is_some()
+                            && !self.show.is_active()
                             && !self.cache_clear_requested
                             && self.cache_clear_rx.is_none();
                         let tip = if self.cache.is_none() {
                             "локальный кэш недоступен"
+                        } else if self.show.is_active() {
+                            "сначала закройте презентацию и дождитесь освобождения файла PowerPoint"
                         } else if self.cache_clear_requested || self.cache_clear_rx.is_some() {
                             "идёт очистка кэша"
                         } else {
@@ -852,7 +917,7 @@ impl eframe::App for AgentApp {
                     });
                 }
                 ui.label(
-                    RichText::new("Agent только принимает, проверяет и хранит материалы; показ выполняет Controller на этапе 4.")
+                    RichText::new("PowerPoint запускается на этом устройстве по команде Controller; слайды можно листать локальными стрелками.")
                         .size(10.5)
                         .color(ui_muted()),
                 );

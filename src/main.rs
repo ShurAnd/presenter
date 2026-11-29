@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod agent_show;
 mod background;
 mod commands;
 mod config;
@@ -405,7 +406,7 @@ struct PptShow {
     media: (usize, Vec<ppt::Media>),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PptPhase {
     /// Этап 1: ждём реальное окно сцены и отрисовку фона.
     PreparingBackground,
@@ -1637,8 +1638,12 @@ impl Runtime {
             Runtime::Controller(app) => app.begin_shutdown_controller(),
             Runtime::Agent(app) => {
                 let mut barrier = ShutdownBarrier::new();
-                for flag in app.begin_shutdown_agent() {
+                let shutdown = app.begin_shutdown_agent();
+                for flag in shutdown.flags {
                     barrier.add_flag("FleetAgent", flag);
+                }
+                if let Some(done) = shutdown.show_done {
+                    barrier.add_done("AgentPowerPoint", done);
                 }
                 barrier
             }
@@ -1679,7 +1684,7 @@ impl AppShell {
                 false,
             ))),
             fleet::AppMode::Agent => Runtime::Agent(Box::new(
-                ui_fleet_agent::AgentApp::new_with_ctx(ctx, false),
+                ui_fleet_agent::AgentApp::new_with_ctx(ctx, false, self.main_hwnd),
             )),
         };
         let elapsed = t.elapsed().as_millis();

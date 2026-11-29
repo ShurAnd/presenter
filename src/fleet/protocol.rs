@@ -2,8 +2,8 @@
 //! классического WebSocket-протокола Presentator (`C2S`/`S2C`): другой порт,
 //! другие сообщения, другая авторизация.
 //!
-//! Первый этап: только диагностика (Ping / Identify / RequestStatus). Никаких
-//! файлов, PowerPoint и произвольного выполнения команд.
+//! Диагностика, передача файлов и типизированный удалённый PowerPoint.
+//! Произвольное выполнение команд и путей запрещено.
 
 use serde::{Deserialize, Serialize};
 
@@ -127,6 +127,8 @@ pub enum AgentToController {
         agent_id: String,
         reason: String,
     },
+    /// Последнее фактическое состояние долгой операции показа PowerPoint.
+    PresentationState { status: PresentationStatus },
     CommandResult {
         command_id: u64,
         agent_id: String,
@@ -216,6 +218,115 @@ pub struct FileMeta {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentationPhase {
+    #[default]
+    Idle,
+    Preparing,
+    Starting,
+    Shown,
+    Closing,
+    Failed,
+}
+
+impl PresentationPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            PresentationPhase::Idle => "Показ не запущен",
+            PresentationPhase::Preparing => "Проверяется материал",
+            PresentationPhase::Starting => "Запускается",
+            PresentationPhase::Shown => "Показ запущен",
+            PresentationPhase::Closing => "Закрывается",
+            PresentationPhase::Failed => "Ошибка показа",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, PresentationPhase::Preparing | PresentationPhase::Starting | PresentationPhase::Shown | PresentationPhase::Closing)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentationFocus {
+    #[default]
+    NotApplicable,
+    Unknown,
+    Confirmed,
+    Unconfirmed,
+}
+
+/// Фактическое состояние показа Agent. `Preparing`/`Starting` — только признак
+/// принятой работы, `Shown` отправляется после вывода окна PowerPoint.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PresentationStatus {
+    pub session_id: u64,
+    pub operation_id: u64,
+    pub show_id: u64,
+    pub phase: PresentationPhase,
+    pub file: Option<FileMeta>,
+    pub error: Option<String>,
+    pub focus: PresentationFocus,
+    /// Controller сбрасывает признак при Offline: прошлое состояние не считается подтверждённым.
+    #[serde(default = "default_true")]
+    pub confirmed: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PresentationStatus {
+    fn default() -> Self {
+        Self::idle()
+    }
+}
+
+impl PresentationStatus {
+    pub fn idle() -> Self {
+        Self {
+            session_id: 0,
+            operation_id: 0,
+            show_id: 0,
+            phase: PresentationPhase::Idle,
+            file: None,
+            error: None,
+            focus: PresentationFocus::NotApplicable,
+            confirmed: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "c")]
+pub enum PresentationCommand {
+    Open {
+        operation_id: u64,
+        show_id: u64,
+        file: FileMeta,
+    },
+    Close {
+        operation_id: u64,
+        /// 0 — закрыть текущий показ; ненулевой ID защищает новый показ от старого Close.
+        show_id: u64,
+    },
+}
+
+impl PresentationCommand {
+    pub fn operation_id(&self) -> u64 {
+        match self {
+            PresentationCommand::Open { operation_id, .. } | PresentationCommand::Close { operation_id, .. } => *operation_id,
+        }
+    }
+
+    pub fn show_id(&self) -> u64 {
+        match self {
+            PresentationCommand::Open { show_id, .. } | PresentationCommand::Close { show_id, .. } => *show_id,
+        }
+    }
+}
+
 /// Ответ Agent на предложение файла.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -235,6 +346,9 @@ pub enum ControllerToAgent {
         /// Контроллер умеет принимать файлы Agent (этап 3).
         #[serde(default)]
         file_transfer: bool,
+        /// Controller понимает состояния удалённого показа; у старой сборки false.
+        #[serde(default)]
+        remote_show: bool,
     },
     AuthResult {
         ok: bool,
@@ -261,9 +375,19 @@ pub enum ControllerToAgent {
         /// Контроллер поддерживает передачу файлов (этап 3).
         #[serde(default)]
         file_transfer: bool,
+        #[serde(default)]
+        remote_show: bool,
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
+    /// Долгая операция показа не входит в шестисекундный диагностический timeout.
+    /// Команда удалённого показа привязана к конкретной авторизованной сессии.
+    /// Старое сообщение не должно исполняться после переподключения Agent.
+    PresentationCommand {
+        #[serde(default)]
+        session_id: u64,
+        command: PresentationCommand,
+    },
     /// Предложение файла: Agent проверяет кэш и отвечает FileOfferResult.
     FileOffer { transfer_id: u64, file: FileMeta },
     /// Все блоки переданы; Agent проверяет размер/SHA-256 и отвечает FileReady.
@@ -388,13 +512,19 @@ mod tests {
         let ack: ControllerToAgent =
             decode_controller(r#"{"t":"HelloAck","protocol_version":4,"challenge":"x"}"#).unwrap();
         match ack {
-            ControllerToAgent::HelloAck { file_transfer, .. } => assert!(!file_transfer),
+            ControllerToAgent::HelloAck { file_transfer, remote_show, .. } => {
+                assert!(!file_transfer);
+                assert!(!remote_show);
+            }
             other => panic!("ожидался HelloAck: {other:?}"),
         }
         let reg: ControllerToAgent =
             decode_controller(r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#).unwrap();
         match reg {
-            ControllerToAgent::Registered { file_transfer, .. } => assert!(!file_transfer),
+            ControllerToAgent::Registered { file_transfer, remote_show, .. } => {
+                assert!(!file_transfer);
+                assert!(!remote_show);
+            }
             other => panic!("ожидался Registered: {other:?}"),
         }
     }
@@ -452,5 +582,38 @@ mod tests {
         let legacy: ControllerToAgent =
             decode_controller(r#"{"t":"AuthResult","ok":false,"reason":"нет"}"#).unwrap();
         assert!(matches!(legacy, ControllerToAgent::AuthResult { code: None, .. }));
+    }
+
+    #[test]
+    fn presentation_commands_and_long_running_states_roundtrip() {
+        let file = FileMeta { sha256: "a".repeat(64), size: 123, name: "Доклад.ppsx".into() };
+        let open = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: PresentationCommand::Open { operation_id: 71, show_id: 9, file: file.clone() },
+        };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&open).unwrap()).unwrap(), open);
+        let mut status = PresentationStatus::idle();
+        status.session_id = 4;
+        status.operation_id = 71;
+        status.show_id = 9;
+        status.phase = PresentationPhase::Starting;
+        status.file = Some(file);
+        let message = AgentToController::PresentationState { status };
+        assert_eq!(decode_agent::<AgentToController>(&encode(&message).unwrap()).unwrap(), message);
+        let close = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: PresentationCommand::Close { operation_id: 72, show_id: 9 },
+        };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&close).unwrap()).unwrap(), close);
+    }
+
+    #[test]
+    fn legacy_agent_without_remote_show_remains_compatible() {
+        let caps: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":false,"file_transfer":true}"#,
+        )
+        .unwrap();
+        assert!(!caps.remote_show);
+        assert_eq!(caps.powerpoint, Capability::Detected);
     }
 }

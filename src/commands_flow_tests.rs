@@ -14,6 +14,7 @@ pub(crate) fn test_app() -> App {
     let (mirror_tx, mirror_rx) = channel();
     let (cli_tx, cli_rx) = channel();
     let ppt_host = ppt::Host::new(|_, _| {});
+    ppt_host.test_reveal_ok.store(true, std::sync::atomic::Ordering::SeqCst);
     let player = player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, |_| {});
     App {
         cfg,

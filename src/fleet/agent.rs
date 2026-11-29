@@ -10,7 +10,8 @@ use super::auth;
 use super::config::AgentSettings;
 use super::protocol::{
     decode_controller, encode, AgentCapabilities, AgentHello, AgentToController, AuthRejectCode, Capability, CommandOutcome,
-    ControllerToAgent, FileMeta, FileOfferResult, FleetCommand, FLEET_PROTOCOL_VERSION, INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
+    ControllerToAgent, FileMeta, FileOfferResult, FleetCommand, PresentationCommand, PresentationPhase, PresentationStatus,
+    FLEET_PROTOCOL_VERSION, INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
 };
 use super::transfer::{decode_chunk, verify_object_file, Incoming, SharedCache};
 use super::tls;
@@ -18,7 +19,7 @@ use crate::jlog;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -171,6 +172,11 @@ pub struct AgentHandle {
     notify: Arc<tokio::sync::Notify>,
     done: Arc<AtomicBool>,
     snapshot: SharedAgentSnapshot,
+    presentation_commands: Arc<std::sync::Mutex<tokio::sync::mpsc::Receiver<(u64, PresentationCommand)>>>,
+    presentation_status: tokio::sync::watch::Sender<PresentationStatus>,
+    /// Текущая авторизованная сессия; 0 — соединения нет.
+    session_id: Arc<std::sync::atomic::AtomicU64>,
+    cache_jobs: Option<tokio::sync::mpsc::UnboundedSender<CacheJob>>,
 }
 
 impl AgentHandle {
@@ -213,6 +219,33 @@ impl AgentHandle {
 
     pub fn snapshot(&self) -> AgentSnapshot {
         agent_snapshot_lock(&self.snapshot).clone()
+    }
+
+    pub fn drain_presentation_commands(&self) -> Vec<(u64, PresentationCommand)> {
+        let mut rx = self.presentation_commands.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            out.push(command);
+        }
+        out
+    }
+
+    pub fn current_session(&self) -> u64 {
+        self.session_id.load(Ordering::SeqCst)
+    }
+
+    pub fn publish_presentation(&self, status: PresentationStatus) {
+        self.presentation_status.send_replace(status);
+    }
+
+    /// Проверка и подготовка пути выполняются существующим `agent-cache` worker.
+    pub fn resolve_presentation(&self, file: FileMeta) -> std::sync::mpsc::Receiver<Result<PathBuf, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = self.cache_jobs.as_ref().is_none_or(|jobs| jobs.send(CacheJob::Resolve { file, reply: tx.clone() }).is_err());
+        if result {
+            let _ = tx.send(Err("worker кэша не запущен".into()));
+        }
+        rx
     }
 }
 
@@ -278,6 +311,10 @@ enum CacheJob {
         sha: String,
         incoming: Incoming,
     },
+    Resolve {
+        file: FileMeta,
+        reply: std::sync::mpsc::Sender<Result<PathBuf, String>>,
+    },
     Stop,
 }
 
@@ -317,6 +354,38 @@ struct PendingOffer {
 struct PendingFinish {
     transfer_id: u64,
     cancelled: bool,
+}
+
+pub(crate) fn presentation_command_session_ok(command_session: u64, current_session: u64) -> bool {
+    command_session != 0 && command_session == current_session
+}
+
+/// Оставить только команды текущей сессии, сохранив её идентификатор до момента
+/// принятия AgentShow. Пустая/нулевая сессия не исполняет ничего.
+pub(crate) fn current_presentation_commands(
+    commands: Vec<(u64, PresentationCommand)>,
+    current_session: u64,
+) -> Vec<(u64, PresentationCommand)> {
+    if current_session == 0 {
+        return Vec::new();
+    }
+    commands
+        .into_iter()
+        .filter(|(session, _)| *session == current_session)
+        .collect()
+}
+
+fn presentation_command_failure(session_id: u64, command: &PresentationCommand, reason: &str) -> PresentationStatus {
+    let mut status = PresentationStatus::idle();
+    status.session_id = session_id;
+    status.operation_id = command.operation_id();
+    status.show_id = command.show_id();
+    status.phase = PresentationPhase::Failed;
+    if let PresentationCommand::Open { file, .. } = command {
+        status.file = Some(file.clone());
+    }
+    status.error = Some(reason.into());
+    status
 }
 
 /// Worker дисковых операций Agent: проверка SHA-256 готового кэша и
@@ -392,6 +461,28 @@ fn cache_worker(
                     session_id, transfer_id, name, sha, result, stats,
                 });
             }
+            CacheJob::Resolve { file, reply } => {
+                let candidate = {
+                    let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    c.presentation_candidate(&file)
+                };
+                let result = match candidate {
+                    Ok(path) => match verify_object_file(&path, &file.sha256, file.size, &stop) {
+                        Ok(true) => {
+                            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            c.ensure_presentation_alias(&file)
+                        }
+                        Ok(false) => {
+                            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = c.invalidate(&file.sha256);
+                            Err("файл в кэше не соответствует SHA-256".into())
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(result);
+            }
             CacheJob::Stop => break,
         }
     }
@@ -420,6 +511,10 @@ pub fn start_with_cache(
     };
     let done = Arc::new(AtomicBool::new(false));
     let snapshot: SharedAgentSnapshot = Arc::new(std::sync::Mutex::new(AgentSnapshot::default()));
+    let session_id = Arc::new(AtomicU64::new(0));
+    let (command_tx, command_rx) = tokio::sync::mpsc::channel::<(u64, PresentationCommand)>(16);
+    let (presentation_status, presentation_rx) = tokio::sync::watch::channel(PresentationStatus::idle());
+    let (cache_jobs, job_rx) = tokio::sync::mpsc::unbounded_channel::<CacheJob>();
     if let Some(shared) = &cache {
         let (count, bytes) = {
             let c = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -430,6 +525,8 @@ pub fn start_with_cache(
         s.cache_bytes = bytes;
     }
     let (thread_signals, done_thread, snapshot_thread) = (signals.clone(), done.clone(), snapshot.clone());
+    let session_thread = session_id.clone();
+    let cache_jobs_handle = cache.as_ref().map(|_| cache_jobs.clone());
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(r) => r,
@@ -445,7 +542,6 @@ pub fn start_with_cache(
             }
         };
         let worker = cache.as_ref().and_then(|shared| {
-            let (jobs, job_rx) = tokio::sync::mpsc::unbounded_channel::<CacheJob>();
             let (result_tx, results) = tokio::sync::mpsc::unbounded_channel::<CacheResult>();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_worker = stop.clone();
@@ -454,7 +550,7 @@ pub fn start_with_cache(
                 .name("agent-cache".into())
                 .spawn(move || cache_worker(job_rx, result_tx, shared, stop_worker))
             {
-                Ok(join) => Some(CacheWorker { jobs, results, join: Some(join), stop }),
+                Ok(join) => Some(CacheWorker { jobs: cache_jobs, results, join: Some(join), stop }),
                 Err(e) => {
                     jlog!("[FleetAgent] worker кэша не запущен: {e}");
                     None
@@ -462,7 +558,8 @@ pub fn start_with_cache(
             }
         });
         runtime.block_on(run_agent(
-            settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker,
+            settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
+            presentation_rx, session_thread,
         ));
         done_thread.store(true, Ordering::SeqCst);
     });
@@ -474,6 +571,10 @@ pub fn start_with_cache(
         notify: signals.notify,
         done,
         snapshot,
+        presentation_commands: Arc::new(std::sync::Mutex::new(command_rx)),
+        presentation_status,
+        session_id,
+        cache_jobs: cache_jobs_handle,
     }
 }
 
@@ -599,6 +700,9 @@ async fn run_agent(
     snapshot: SharedAgentSnapshot,
     cache: Option<SharedCache>,
     mut worker: Option<CacheWorker>,
+    command_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
+    presentation: tokio::sync::watch::Receiver<PresentationStatus>,
+    session_id: Arc<AtomicU64>,
 ) {
     let mut attempt = 0usize;
     let mut busy_streak = 0u32;
@@ -639,6 +743,9 @@ async fn run_agent(
             &mut pending_request,
             cache.clone(),
             worker.as_mut(),
+            command_tx.clone(),
+            presentation.clone(),
+            &session_id,
         )
         .await;
         trusted = outcome.trusted;
@@ -986,6 +1093,15 @@ fn build_hello(settings: &AgentSettings, manual: bool) -> AgentHello {
 }
 
 #[allow(clippy::too_many_arguments)]
+struct SessionGuard<'a>(&'a AtomicU64);
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_once(
     settings: &AgentSettings,
     secret: &mut String,
@@ -998,7 +1114,11 @@ async fn run_once(
     pending_request: &mut Option<String>,
     cache: Option<SharedCache>,
     worker: Option<&mut CacheWorker>,
+    command_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
+    mut presentation: tokio::sync::watch::Receiver<PresentationStatus>,
+    session_shared: &Arc<AtomicU64>,
 ) -> RunOutcome {
+    session_shared.store(0, Ordering::SeqCst);
     if secret.len() < 32 {
         return fail(Failure::Config(
             "нет индивидуального секрета Agent; импортируйте файл подключения заново".into(),
@@ -1039,14 +1159,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer)
+            (challenge, file_transfer, remote_show)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1190,11 +1310,16 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer }) => (session_id, heartbeat_secs),
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show }) => {
+            controller_remote_show &= remote_show;
+            (session_id, heartbeat_secs)
+        }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
         Ok(_) => return fail(Failure::Network("ожидался Registered".into()), trusted),
         Err(f) => return fail(f, trusted),
     };
+    let _session_guard = SessionGuard(session_shared);
+    session_shared.store(session_id, Ordering::SeqCst);
     *pending_request = None;
     if let Some(path) = settings.source_path.as_deref() {
         if let Err(e) = crate::fleet::config::persist_agent_trusted(path, true) {
@@ -1214,6 +1339,14 @@ async fn run_once(
     (wake)();
 
     let (mut sink, mut stream) = ws.split();
+    if controller_remote_show {
+        let mut initial_presentation = presentation.borrow_and_update().clone();
+        initial_presentation.session_id = session_id;
+        initial_presentation.confirmed = true;
+        if send_split(&mut sink, &AgentToController::PresentationState { status: initial_presentation }).await.is_err() {
+            return session_outcome(Failure::Network("не удалось отправить состояние показа".into()), true);
+        }
+    }
     let heartbeat = Duration::from_secs(heartbeat_secs.clamp(2, 60));
     let mut tick = tokio::time::interval(heartbeat);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1248,6 +1381,19 @@ async fn run_once(
                     return session_outcome(Failure::Network("heartbeat не отправлен".into()), true);
                 }
             }
+            changed = presentation.changed() => {
+                if changed.is_err() {
+                    return session_outcome(Failure::Network("состояние показа недоступно".into()), true);
+                }
+                let mut status = presentation.borrow_and_update().clone();
+                status.session_id = session_id;
+                status.confirmed = true;
+                if controller_remote_show
+                    && send_split(&mut sink, &AgentToController::PresentationState { status }).await.is_err()
+                {
+                    return session_outcome(Failure::Network("не удалось отправить состояние показа".into()), true);
+                }
+            }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
@@ -1275,6 +1421,24 @@ async fn run_once(
                                 let _ = send_split(&mut sink, &AgentToController::CommandResult {
                                     command_id, agent_id: settings.agent_id.clone(), status, message,
                                 }).await;
+                            }
+                            Ok(ControllerToAgent::PresentationCommand { session_id: command_session, command }) => {
+                                last_rx = Instant::now();
+                                emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
+                                if command_session != session_id {
+                                    jlog!(
+                                        "[FleetAgent] STALE_PRESENTATION_COMMAND session={command_session} current={session_id} operation={}",
+                                        command.operation_id()
+                                    );
+                                    continue;
+                                }
+                                if command_tx.try_send((session_id, command.clone())).is_err() {
+                                    let status = presentation_command_failure(session_id, &command, "очередь показа Agent недоступна");
+                                    if send_split(&mut sink, &AgentToController::PresentationState { status }).await.is_err() {
+                                        return session_outcome(Failure::Network("не удалось ответить на команду показа".into()), true);
+                                    }
+                                }
+                                (wake)();
                             }
                             Ok(ControllerToAgent::FileOffer { transfer_id, file }) => {
                                 last_rx = Instant::now();
@@ -1881,7 +2045,8 @@ fn capabilities() -> AgentCapabilities {
         pdf: true,
         video: true,
         image: true,
-        remote_show: false, // первый этап: удалённый показ ещё не реализован
+        // Поддержка программы объявляется отдельно от фактического наличия PowerPoint.
+        remote_show: true,
         file_transfer: true,
     }
 }

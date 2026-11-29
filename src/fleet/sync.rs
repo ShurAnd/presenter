@@ -54,8 +54,22 @@ pub struct FileStatus {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaterialAgentStatus {
+    pub ready: bool,
+    pub error: Option<String>,
+}
+
+/// Авторитетная связь элемента списка с объектом кэша и готовностью по AgentId.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaterialStatus {
+    pub file: Option<FileMeta>,
+    pub agents: HashMap<String, MaterialAgentStatus>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub files: HashMap<String, FileStatus>,
+    pub materials: HashMap<String, MaterialStatus>,
     pub errors: usize,
     pub error_agents: usize,
     pub capable_agents: usize,
@@ -870,6 +884,7 @@ impl Manager {
         let total = capable.len();
         let unsupported = self.agents.values().filter(|a| !a.capable).count();
         let mut files = HashMap::new();
+        let mut materials = HashMap::new();
         let mut errors = 0usize;
         let mut error_agents = HashSet::new();
         for m in &self.materials {
@@ -880,15 +895,22 @@ impl Manager {
                 hashing: m.hashing,
                 ..Default::default()
             };
+            let mut material = MaterialStatus::default();
             if m.local_error.is_some() {
                 errors += 1;
             }
             if let Some(sha) = &m.sha {
+                material.file = Some(FileMeta { sha256: sha.clone(), size: m.size, name: m.name.clone() });
                 for (agent_id, a) in &capable {
+                    let mut agent_status = MaterialAgentStatus::default();
                     match a.files.get(sha) {
-                        Some(FileState::Ready) => st.ready += 1,
+                        Some(FileState::Ready) => {
+                            st.ready += 1;
+                            agent_status.ready = true;
+                        }
                         Some(FileState::Failed(reason)) => {
                             st.failed += 1;
+                            agent_status.error = Some(reason.clone());
                             if st.last_error.is_none() {
                                 st.last_error = Some(reason.clone());
                             }
@@ -903,12 +925,15 @@ impl Manager {
                             st.percent = active.percent;
                         }
                     }
+                    material.agents.insert((*agent_id).clone(), agent_status);
                 }
             }
-            files.insert(m.key.clone(), st);
+            files.insert(m.key.clone(), st.clone());
+            materials.insert(m.key.clone(), material);
         }
         let next = Snapshot {
             files,
+            materials,
             errors,
             error_agents: error_agents.len(),
             capable_agents: total,

@@ -1,9 +1,8 @@
 //! Подсистема агентов показа: управляющий сервер и агент. Полностью отдельная
 //! от классического протокола Presentator (`net.rs`) и от Vinteo.
 //!
-//! Первый этап: режимы Classic/Controller/Agent, подключение нескольких агентов,
-//! HMAC-авторизация, реестр, heartbeat, переподключение и три диагностические
-//! команды. Передача файлов и удалённый показ появятся на следующих этапах.
+//! Подключение нескольких Agent, HMAC-авторизация, heartbeat, переподключение,
+//! диагностика, автоматическая передача файлов и удалённый PowerPoint.
 
 pub mod agent;
 pub mod auth;
@@ -112,6 +111,29 @@ pub struct ControllerUi {
     pub sync: Option<sync::Handle>,
     /// Остановленные менеджеры, ещё завершающие worker-потоки.
     pub sync_closing: Vec<Arc<AtomicBool>>,
+    /// Последнее фактическое состояние PowerPoint по AgentId.
+    pub presentations: HashMap<String, protocol::PresentationStatus>,
+    pub pending_presentations: HashMap<String, PendingPresentation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingPresentationKind {
+    Open,
+    Close,
+}
+
+/// Ожидание подтверждения команды Controller; не является фактическим
+/// состоянием Agent. Хранится отдельно от `presentations`.
+#[derive(Clone, Debug)]
+pub struct PendingPresentation {
+    pub session_id: u64,
+    pub operation_id: u64,
+    pub show_id: u64,
+    pub kind: PendingPresentationKind,
+    pub accepted: bool,
+    pub ack_deadline: Instant,
+    pub result_deadline: Instant,
+    pub error: Option<String>,
 }
 
 impl Default for ControllerUi {
@@ -151,6 +173,8 @@ impl Default for ControllerUi {
             replace_identity_armed: false,
             sync: None,
             sync_closing: Vec::new(),
+            presentations: HashMap::new(),
+            pending_presentations: HashMap::new(),
         }
     }
 }
