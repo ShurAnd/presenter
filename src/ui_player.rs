@@ -177,7 +177,7 @@ impl App {
                 if ui.add_enabled(sel.is_some(), cbutton("Удалить", GRAY)).clicked() {
                     if let Some(id) = self.player.selected {
                         let name = a.tracks.iter().find(|t| t.id == id).map(|t| t.name.clone()).unwrap_or_default();
-                        self.ui.confirm = Some((format!("Удалить «{name}» из плеера? Файл удалится и на сервере."), "Удалить", Cmd::AudioRemove { id }));
+                        self.ui.confirm = Some((format!("Удалить «{name}» из плеера?"), "Удалить", Cmd::AudioRemove { id }));
                     }
                 }
             });

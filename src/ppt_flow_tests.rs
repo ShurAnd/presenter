@@ -15,11 +15,13 @@ fn fake_host() -> (Host, Receiver<Req>) {
 #[test]
 fn host_queues_navigation_in_order_without_com() {
     let (host, rx) = fake_host();
-    host.next(); host.prev(); host.goto(7); host.activate();
+    host.current.store(1, Ordering::SeqCst);
+    host.next(); host.prev(); host.goto(7);
+    assert!(host.activate(1, 5).is_ok());
     assert!(matches!(rx.try_recv().unwrap(), Req::Next));
     assert!(matches!(rx.try_recv().unwrap(), Req::Prev));
     assert!(matches!(rx.try_recv().unwrap(), Req::Goto(7)));
-    assert!(matches!(rx.try_recv().unwrap(), Req::Show));
+    assert!(matches!(rx.try_recv().unwrap(), Req::Activate { gen: 1, request_id: 5 }));
     assert!(rx.try_recv().is_err());
 }
 
@@ -95,9 +97,23 @@ fn host_restart_discards_stale_queue_without_killing_process() {
 #[test]
 fn host_does_not_reopen_worker_for_commands_without_open() {
     let host = Host::new(|_, _| {});
-    host.next(); host.prev(); host.goto(3); host.close(); host.activate();
+    host.next(); host.prev(); host.goto(3); host.close();
+    assert!(host.activate(3, 1).is_err(), "закрытый показ не активируется");
+    assert!(host.activate(0, 2).is_err(), "нет канала — запрос не считается успешным");
     assert!(host.worker.lock().unwrap().is_none());
     assert_eq!(host.epoch.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn host_async_stop_returns_completion_and_is_not_repeated() {
+    let (host, _rx) = fake_host();
+    let done = host.stop_async().expect("мост был запущен");
+    // В fake_host отправитель done уже закрыт: завершение видно сразу.
+    assert!(matches!(
+        done.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(host.stop_async().is_none(), "повторно ждать нечего");
 }
 
 #[test]

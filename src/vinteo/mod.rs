@@ -1028,8 +1028,12 @@ impl App {
         !self.vinteo.closing.is_empty()
     }
 
-    pub(crate) fn vinteo_stop(&mut self) {
-        // Отправленная, но не подтверждённая команда не должна потеряться при
+    /// Забрать флаги завершения остановленных исполнителей (неблокирующее ожидание).
+    pub(crate) fn take_vinteo_closing_flags(&mut self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        std::mem::take(&mut self.vinteo.closing)
+    }
+
+    pub(crate) fn vinteo_stop(&mut self) {        // Отправленная, но не подтверждённая команда не должна потеряться при
         // остановке Worker: сохраняем минимум для сверки (P1 №2).
         if self.vinteo.pending.busy() {
             // Origin берём у фактически запущенного исполнителя: при смене адреса

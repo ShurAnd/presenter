@@ -10,9 +10,12 @@ use crate::jlog;
 use crate::profile;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::config as fleet_config;
+use super::tls::ControllerIdentity;
+use super::trust::SecurityStore;
 
 /// Сколько ждать штатного закрытия окна агента перед вынужденным завершением.
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
@@ -21,6 +24,7 @@ pub struct LabAgent {
     pub name: String,
     pub profile: String,
     pub agent_id: String,
+    pub invite_id: String,
     pub pid: u32,
     pub started_at: Instant,
     child: Child,
@@ -135,7 +139,6 @@ pub struct SpawnRequest {
     pub controller_profile: Option<String>,
     pub server: String,
     pub port: u16,
-    pub secret: String,
     pub lab_disconnect_after: Option<u64>,
 }
 
@@ -143,6 +146,7 @@ pub struct PreparedAgent {
     pub name: String,
     pub profile: String,
     pub agent_id: String,
+    pub invite_id: String,
     pub lab_disconnect_after: Option<u64>,
 }
 
@@ -151,6 +155,17 @@ pub struct SpawnedAgent {
     pub pid: u32,
     child: Child,
     job: Option<JobHandle>,
+}
+
+/// Принять и сразу закрыть процессы, созданные фоновой подготовкой после отмены.
+pub fn stop_spawned(lab: &mut LabManager, results: Vec<SpawnResult>) {
+    for result in results {
+        if let Ok(spawned) = result.result {
+            let pid = spawned.pid;
+            lab.adopt(spawned);
+            lab.close_pid(pid);
+        }
+    }
 }
 
 pub struct SpawnResult {
@@ -170,8 +185,9 @@ impl LabManager {
 
     /// Обновить состояние процессов без блокировки GUI. WM_CLOSE отправляется
     /// сразу всем; принудительное завершение — только после индивидуального
-    /// deadline и только для своего Child.
-    pub fn poll(&mut self) {
+    /// deadline и только для своего Child. Завершённые процессы удаляются из
+    /// оперативного списка; возвращаются их лабораторные приглашения.
+    pub fn poll(&mut self) -> Vec<String> {
         let mut finished = Vec::new();
         for a in &mut self.agents {
             if a.exit.is_some() {
@@ -187,23 +203,30 @@ impl LabManager {
             match a.child.try_wait() {
                 Ok(Some(status)) => {
                     a.exit = Some(status.code());
-                    finished.push((a.profile.clone(), a.force_killed));
+                    finished.push((a.profile.clone(), a.force_killed, a.invite_id.clone()));
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    a.exit = Some(None);
+                    // Не скрываем процесс, состояние которого неизвестно.
                     self.last_error = format!("не удалось узнать состояние процесса {}: {e}", a.pid);
-                    finished.push((a.profile.clone(), a.force_killed));
                 }
             }
         }
-        for (profile, forced) in finished {
+        let mut invites = Vec::new();
+        for (profile, forced, invite_id) in finished {
             jlog!(
                 "[FleetLab] Тестовый агент {profile} {}",
                 if forced { "завершён принудительно" } else { "завершён штатно" }
             );
             jlog!("[FleetLab] FLEET_LAB_CLOSED profile={profile}");
+            if !invite_id.is_empty() {
+                invites.push(invite_id);
+            }
         }
+        // История завершённых процессов не нужна оператору и не должна
+        // накапливаться. Работающие/закрывающиеся строки остаются.
+        self.agents.retain(|a| a.exit.is_none());
+        invites
     }
 
     /// Принять уже запущенный процесс в список Controller.
@@ -218,6 +241,7 @@ impl LabManager {
             name: spawned.prepared.name,
             profile: spawned.prepared.profile,
             agent_id: spawned.prepared.agent_id,
+            invite_id: spawned.prepared.invite_id,
             pid: spawned.pid,
             started_at: Instant::now(),
             child: spawned.child,
@@ -253,11 +277,14 @@ impl LabManager {
 
     /// Ограниченное общее ожидание при выходе Controller. Это единственное
     /// блокирующее место — на закрытии приложения, а не на кнопке GUI.
-    pub fn shutdown(&mut self, total: Duration) {
+    /// Останавливает свои процессы и возвращает id служебных приглашений,
+    /// которые нужно удалить из реестра доверия.
+    pub fn shutdown(&mut self, total: Duration) -> Vec<String> {
         self.close_all();
+        let mut invites = Vec::new();
         let deadline = Instant::now() + total;
         while self.running_count() > 0 && Instant::now() < deadline {
-            self.poll();
+            invites.extend(self.poll());
             if self.running_count() > 0 {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -271,12 +298,57 @@ impl LabManager {
         }
         let end = Instant::now() + Duration::from_secs(2);
         while self.running_count() > 0 && Instant::now() < end {
-            self.poll();
+            invites.extend(self.poll());
             if self.running_count() > 0 {
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
-        self.poll();
+        invites.extend(self.poll());
+        invites
+    }
+}
+
+/// Дождаться фоновой подготовки агентов, закрыть созданные процессы, удалить
+/// служебные приглашения и только потом подтвердить завершение FleetLab.
+/// Очистка профилей выполняется после окончания подготовки: новых приглашений
+/// после неё уже не появится.
+pub fn finish_shutdown(
+    lab: &mut LabManager,
+    spawn: Option<std::sync::mpsc::Receiver<Vec<SpawnResult>>>,
+    pending_profiles: &[String],
+    security: Option<&SecurityStore>,
+) {
+    if let Some(rx) = spawn {
+        match rx.recv() {
+            Ok(results) => stop_spawned(lab, results),
+            Err(_) => jlog!("[FleetLab] фоновая подготовка завершилась без результата"),
+        }
+    }
+    let invites = lab.shutdown(Duration::from_secs(5));
+    if let Some(store) = security {
+        // Подготовка уже закончилась: новых приглашений после этой очистки не будет.
+        for profile_name in pending_profiles {
+            cleanup_profile_invites(profile_name, store);
+        }
+        for invite_id in invites {
+            if let Err(e) = store.delete_lab_invite(&invite_id) {
+                jlog!("[FleetLab] служебное приглашение не удалено: {e}");
+            }
+        }
+    }
+}
+
+/// Удалить служебные приглашения лабораторного профиля, даже если процесс
+/// не был adopted (подготовка отменена или запуск не удался).
+pub fn cleanup_profile_invites(profile_name: &str, security: &SecurityStore) {
+    let root = profile::base_root();
+    let Ok(paths) = profile::paths_for(&root, profile_name) else { return };
+    let cfg = fleet_config::load_from(&paths.fleet_settings());
+    let agent_id = cfg.agent.agent_id;
+    if !agent_id.trim().is_empty() {
+        if let Err(e) = security.delete_lab_invites_for_agent(&agent_id) {
+            jlog!("[FleetLab] не удалось удалить приглашения профиля {profile_name}: {e}");
+        }
     }
 }
 
@@ -328,7 +400,12 @@ pub fn open_profile_folder(dir: &PathBuf) {
 }
 
 /// Подготовка профиля лабораторного агента. Вынесено из GUI-потока.
-pub fn prepare_profile(req: &SpawnRequest, running: &std::collections::HashSet<String>) -> Result<PreparedAgent, String> {
+pub fn prepare_profile(
+    req: &SpawnRequest,
+    running: &std::collections::HashSet<String>,
+    identity: &ControllerIdentity,
+    security: &Arc<SecurityStore>,
+) -> Result<PreparedAgent, String> {
     let profile_name = profile::lab_agent_profile_name(req.controller_profile.as_deref(), req.index);
     if running.contains(&profile_name) {
         return Err(format!("Тестовый агент {:02} уже запущен", req.index));
@@ -354,9 +431,70 @@ pub fn prepare_profile(req: &SpawnRequest, running: &std::collections::HashSet<S
     cfg.agent.server = req.server.clone();
     cfg.agent.port = req.port;
     cfg.agent.auto_reconnect = true;
-    // Секрет — только DPAPI-blob, как у обычного агента.
-    cfg.agent.secret_blob = Some(crate::vinteo::credentials::protect(&req.secret)?);
-    fleet_config::save_section(&path, &cfg, fleet_config::FleetSection::Agent)?;
+    cfg.agent.secret_blob = None;
+    cfg.agent.controller_id = identity.info.controller_id.clone();
+    cfg.agent.controller_name = "Presentator Controller".into();
+    cfg.agent.certificate_der_base64 = Some({
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(&identity.info.certificate_der)
+    });
+    cfg.agent.certificate_sha256 = identity.info.fingerprint.clone();
+    cfg.agent.certificate_not_after = identity.info.not_after.clone();
+    // Не накапливаем служебные приглашения прошлых запусков этого агента.
+    security.delete_lab_invites_for_agent(&cfg.agent.agent_id)?;
+    let trusted = security.is_trusted(&cfg.agent.agent_id);
+    let has_secret = cfg.agent.agent_secret().is_some();
+    let invite_id;
+    if trusted && has_secret {
+        // Повторный запуск доверенного лабораторного агента: индивидуальный
+        // секрет сохраняется. Приглашение нужно только для возможной повторной
+        // регистрации после удаления; если оно было очищено вместе с прошлым
+        // процессом, создаётся новое.
+        cfg.agent.trusted = true;
+        let has_invite = security.invite_exists(&cfg.agent.enrollment_id);
+        if cfg.agent.enrollment_token_blob.is_none() || !has_invite {
+            let (invite, token) = security.create_invite(
+                &format!("Лабораторный агент {:02}", req.index),
+                None,
+                1,
+                false,
+                vec![cfg.agent.agent_id.clone()],
+                true,
+            )?;
+            cfg.agent.enrollment_id = invite.id.clone();
+            cfg.agent.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&token)?);
+            invite_id = invite.id;
+        } else {
+            invite_id = cfg.agent.enrollment_id.clone();
+        }
+        cfg.agent.enrollment_expires_at = None;
+        cfg.agent.enrollment_require_approval = false;
+    } else {
+        if trusted {
+            // Доверие есть, но секрет потерян: удаляем согласованно и
+            // требуем новую регистрацию. Tombstone снимается явным Connect
+            // лабораторного процесса.
+            security.delete_device(&cfg.agent.agent_id)?;
+        }
+        security.clear_pending_for(&cfg.agent.agent_id);
+        let secret = super::auth::generate_secret();
+        cfg.agent.agent_secret_blob = Some(crate::vinteo::credentials::protect(&secret)?);
+        cfg.agent.trusted = false;
+        let (invite, token) = security.create_invite(
+            &format!("Лабораторный агент {:02}", req.index),
+            None,
+            1,
+            false,
+            vec![cfg.agent.agent_id.clone()],
+            true,
+        )?;
+        cfg.agent.enrollment_id = invite.id.clone();
+        cfg.agent.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&token)?);
+        cfg.agent.enrollment_expires_at = None;
+        cfg.agent.enrollment_require_approval = false;
+        invite_id = invite.id;
+    }
+    fleet_config::save_agent_with_secrets(&path, &cfg)?;
     if !existed {
         jlog!("[FleetLab] Создан лабораторный профиль {profile_name}");
     }
@@ -364,6 +502,7 @@ pub fn prepare_profile(req: &SpawnRequest, running: &std::collections::HashSet<S
         name: cfg.agent.name.clone(),
         profile: profile_name,
         agent_id: cfg.agent.agent_id.clone(),
+        invite_id,
         lab_disconnect_after: req.lab_disconnect_after,
     })
 }
@@ -406,6 +545,8 @@ pub fn spawn_many(
     requests: Vec<SpawnRequest>,
     mut running: std::collections::HashSet<String>,
     cancel: &std::sync::atomic::AtomicBool,
+    identity: &ControllerIdentity,
+    security: &Arc<SecurityStore>,
 ) -> Vec<SpawnResult> {
     let mut out = Vec::new();
     for req in requests {
@@ -414,7 +555,7 @@ pub fn spawn_many(
             out.push(SpawnResult { index: req.index, profile: profile_name, result: Err("запуск отменён".into()) });
             continue;
         }
-        let result = prepare_profile(&req, &running).and_then(spawn_process).and_then(|mut spawned| {
+        let result = prepare_profile(&req, &running, identity, security).and_then(spawn_process).and_then(|mut spawned| {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 let _ = spawned.child.kill();
                 return Err("запуск отменён".into());
@@ -440,6 +581,7 @@ mod tests {
             name: "Тестовый агент 01".into(),
             profile: "lab-agent-01".into(),
             agent_id: "id-1".into(),
+            invite_id: "invite-1".into(),
             lab_disconnect_after: None,
         };
         let args = [
@@ -459,6 +601,84 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn long_lived_child() -> (u32, Child) {
+        let child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("тестовый процесс");
+        (child.id(), child)
+    }
+
+    #[cfg(windows)]
+    fn adopt_child(mgr: &mut LabManager, index: usize, pid: u32, child: Child) {
+        mgr.adopt(SpawnedAgent {
+            prepared: PreparedAgent {
+                name: format!("test-{index}"),
+                profile: format!("test-profile-{index}"),
+                agent_id: format!("test-id-{index}"),
+                invite_id: format!("test-invite-{index}"),
+                lab_disconnect_after: None,
+            },
+            pid,
+            child,
+            job: None,
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finished_lab_processes_leave_operational_list() {
+        let mut mgr = LabManager::default();
+        let (pid1, child1) = long_lived_child();
+        let (pid2, child2) = long_lived_child();
+        adopt_child(&mut mgr, 1, pid1, child1);
+        adopt_child(&mut mgr, 2, pid2, child2);
+        assert_eq!(mgr.agents().len(), 2);
+
+        mgr.close_pid(pid1);
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while mgr.agents().len() > 1 && Instant::now() < deadline {
+            mgr.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(mgr.agents().len(), 1, "закрытый процесс удалён, второй остался");
+        assert_eq!(mgr.agents()[0].pid, pid2);
+
+        mgr.close_all();
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while !mgr.agents().is_empty() && Instant::now() < deadline {
+            mgr.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(mgr.agents().is_empty(), "после закрытия всех список пуст");
+        assert_eq!(mgr.running_count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn self_exited_lab_process_is_removed_without_history() {
+        let mut mgr = LabManager::default();
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("тестовый процесс");
+        let pid = child.id();
+        adopt_child(&mut mgr, 1, pid, child);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mgr.agents().is_empty() && Instant::now() < deadline {
+            mgr.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(mgr.agents().is_empty(), "самостоятельно завершённый процесс удалён");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn closing_all_is_non_blocking_and_uses_deadline() {
         let child = Command::new("cmd")
@@ -471,7 +691,7 @@ mod tests {
         let pid = child.id();
         let mut mgr = LabManager::default();
         mgr.adopt(SpawnedAgent {
-            prepared: PreparedAgent { name: "test".into(), profile: "test-profile".into(), agent_id: "test-id".into(), lab_disconnect_after: None },
+            prepared: PreparedAgent { name: "test".into(), profile: "test-profile".into(), agent_id: "test-id".into(), invite_id: "test-invite".into(), lab_disconnect_after: None },
             pid,
             child,
             job: None,
@@ -488,5 +708,27 @@ mod tests {
         if mgr.running_count() > 0 {
             mgr.shutdown(Duration::from_secs(1));
         }
+    }
+
+    #[test]
+    fn finish_shutdown_waits_for_background_lab_preparation() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let mut lab = LabManager::default();
+            finish_shutdown(&mut lab, Some(rx), &[], None);
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !handle.is_finished(),
+            "FleetLab не должен подтверждаться до окончания подготовки агентов"
+        );
+        tx.send(Vec::new()).unwrap();
+        let elapsed = handle.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "shutdown завершился раньше подготовки: {elapsed:?}"
+        );
     }
 }

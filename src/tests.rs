@@ -704,3 +704,103 @@ fn ppt_focus_roundtrip_and_command() {
     let cmd: Cmd = serde_json::from_str(&serde_json::to_string(&Cmd::RestorePptFocus).unwrap()).unwrap();
     assert!(matches!(cmd, Cmd::RestorePptFocus));
 }
+
+#[test]
+fn shutdown_barrier_waits_for_flags_and_threads() {
+    let mut barrier = ShutdownBarrier::new_with_timeout(Duration::from_secs(1));
+    assert_eq!(barrier.poll(), ShutdownStatus::Completed, "нечего ждать — сразу готово");
+
+    let mut barrier = ShutdownBarrier::new_with_timeout(Duration::from_secs(1));
+    let flag = Arc::new(AtomicBool::new(false));
+    barrier.add_flag("Flag", flag.clone());
+    assert_eq!(barrier.poll(), ShutdownStatus::Pending);
+    flag.store(true, Ordering::SeqCst);
+    assert_eq!(barrier.poll(), ShutdownStatus::Completed);
+
+    let mut barrier = ShutdownBarrier::new_with_timeout(Duration::from_secs(1));
+    barrier.add_thread("Thread", || std::thread::sleep(Duration::from_millis(30)));
+    assert_eq!(barrier.poll(), ShutdownStatus::Pending);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while barrier.poll() != ShutdownStatus::Completed && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(barrier.poll(), ShutdownStatus::Completed, "поток завершился — барьер закрыт");
+}
+
+#[test]
+fn shutdown_barrier_timeout_is_not_completion_and_can_finish_later() {
+    let mut barrier = ShutdownBarrier::new_with_timeout(Duration::from_millis(30));
+    let flag = Arc::new(AtomicBool::new(false));
+    barrier.add_flag("Stuck", flag.clone());
+    assert_eq!(barrier.poll(), ShutdownStatus::Pending);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        barrier.poll(),
+        ShutdownStatus::TimedOut(vec!["Stuck"]),
+        "предел ожидания — не подтверждённое завершение"
+    );
+    // Повторный опрос не выдаёт TimedOut снова: ожидание можно продолжать.
+    assert_eq!(barrier.poll(), ShutdownStatus::Pending);
+    flag.store(true, Ordering::SeqCst);
+    assert_eq!(barrier.poll(), ShutdownStatus::Completed, "позднее подтверждение принимается");
+}
+
+#[test]
+fn shutdown_barrier_disconnected_channel_is_not_success() {
+    let mut barrier = ShutdownBarrier::new_with_timeout(Duration::from_millis(30));
+    let (tx, rx) = std::sync::mpsc::channel();
+    barrier.add_done("Broken", rx);
+    drop(tx); // канал закрылся без подтверждения
+    assert_eq!(barrier.poll(), ShutdownStatus::Pending, "разрыв канала не считается завершением");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(barrier.poll(), ShutdownStatus::TimedOut(vec!["Broken"]));
+}
+
+#[test]
+fn repeated_close_is_cancelled_without_new_barrier() {
+    assert_eq!(close_step(false, true, false), CloseStep::CancelAndBegin);
+    assert_eq!(
+        close_step(false, true, true),
+        CloseStep::CancelOnly,
+        "повторный крестик отменяется, новый барьер не создаётся"
+    );
+    assert_eq!(close_step(false, false, true), CloseStep::Ignore);
+    assert_eq!(close_step(true, true, true), CloseStep::Ignore, "окно уже закрывается");
+    assert_eq!(close_step(true, true, false), CloseStep::Ignore);
+}
+
+#[test]
+fn shutdown_status_timeout_never_creates_new_runtime() {
+    assert_eq!(switch_action(&ShutdownStatus::Completed), SwitchAction::Proceed);
+    assert_eq!(switch_action(&ShutdownStatus::Pending), SwitchAction::Wait);
+    assert_eq!(
+        switch_action(&ShutdownStatus::TimedOut(vec!["PowerPoint"])),
+        SwitchAction::Wait,
+        "при таймауте новый runtime не создаётся"
+    );
+    assert_eq!(close_action(&ShutdownStatus::Pending), CloseAction::Wait);
+    assert_eq!(close_action(&ShutdownStatus::Completed), CloseAction::Close);
+    assert_eq!(
+        close_action(&ShutdownStatus::TimedOut(vec!["FleetLab"])),
+        CloseAction::Close,
+        "приложение можно безопасно закрыть без нового runtime"
+    );
+}
+
+#[test]
+fn controller_shutdown_is_idempotent_and_seen_by_focus_policy() {
+    let mut app = commands::flow_tests::test_app();
+    assert!(!app.shutdown_begun);
+    let mut barrier = app.begin_shutdown_controller();
+    assert!(app.shutdown_begun);
+    assert!(app.stage.auto_focus_paused, "авто-фокус выключается на время завершения");
+    assert!(!app.show_auto_focus_eligible());
+    // Повторный вызов не запускает подсистемы заново и не блокирует.
+    let mut again = app.begin_shutdown_controller();
+    assert_eq!(again.poll(), ShutdownStatus::Completed);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while barrier.poll() != ShutdownStatus::Completed && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(barrier.poll(), ShutdownStatus::Completed, "первое завершение подтвердилось");
+}

@@ -10,8 +10,20 @@ use fleet::{AgentEvent, AgentLinkState, FleetEvent};
 impl App {
     // ------------------------------------------------------------ события
 
+    fn fleet_apply_control_result(&mut self, agent_id: &str, action: &str, ok: bool, message: String) {
+        self.fleet
+            .controller
+            .control_pending
+            .remove(&format!("{action}:{agent_id}"));
+        self.fleet.controller.security_message = if ok {
+            message
+        } else {
+            format!("Ошибка операции «{action}» ({agent_id}): {message}")
+        };
+    }
+
     pub(crate) fn fleet_poll(&mut self, ctx: &egui::Context) {
-        self.fleet.controller.lab.poll();
+        self.fleet_lab_poll();
         self.fleet_lab_accept_spawned();
         self.fleet.controller.closing.retain(|h| !h.finished());
         self.fleet.agent.closing.retain(|h| !h.finished());
@@ -20,6 +32,25 @@ impl App {
         }
         if self.fleet.controller.closing.is_empty() && self.fleet.controller.status == "остановка сервера…" {
             self.fleet.controller.status = "сервер остановлен".into();
+        }
+        // Отдельная очередь подтверждений не зависит от переполнения общего
+        // канала событий: результат принятой операции всегда доходит до GUI.
+        let ready: Vec<fleet::controller::ControlResultRecord> = self
+            .fleet
+            .controller
+            .handle
+            .as_ref()
+            .map(|h| h.drain_control_results())
+            .unwrap_or_default();
+        for r in ready {
+            jlog!(
+                "[FleetController] CONTROL_RESULT op={} action={} agent={} ok={}",
+                r.op_id,
+                r.action,
+                r.agent_id,
+                r.ok
+            );
+            self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
         }
         let mut n = 0;
         let mut spawn_after_events = 0usize;
@@ -38,12 +69,14 @@ impl App {
                 FleetEvent::ServerError { message } => {
                     self.fleet.controller.status = format!("ошибка: {message}");
                     self.fleet.registry.mark_all_offline("сервер недоступен");
+                    self.fleet.controller.control_pending.clear();
                     self.fleet.controller.handle = None;
                     self.fleet.controller.rx = None;
                 }
                 FleetEvent::ServerStopped => {
                     self.fleet.controller.status = "сервер остановлен".into();
                     self.fleet.registry.mark_all_offline("сервер остановлен");
+                    self.fleet.controller.control_pending.clear();
                     self.fleet.controller.handle = None;
                     self.fleet.controller.rx = None;
                 }
@@ -53,13 +86,25 @@ impl App {
                 }
                 FleetEvent::AgentOffline { agent_id, session_id, error } => {
                     self.fleet.registry.offline(&agent_id, session_id, &error);
+                    self.fleet.controller.control_pending.remove(&format!("disconnect:{agent_id}"));
                     jlog!("[FleetController] REGISTRY_OFFLINE id={agent_id} session={session_id} reason={error}");
                 }
                 FleetEvent::AgentRejected { agent_id, name, address, reason, incompatible } => {
-                    // Отказ второго подключения не меняет данные активной сессии
-                    // и виден отдельно — в журнале и списке последних отказов.
-                    self.fleet.registry.note_rejection(&agent_id, &name, &address, &reason, incompatible);
+                    // История отказов остаётся только для диагностики и журнала;
+                    // в основном списке агентов она не отображается.
+                    self.fleet.registry.note_rejection_history(&agent_id, &name, &address, &reason);
+                    let _ = incompatible;
                     jlog!("[FleetController] Отклонено подключение {agent_id}: {reason}");
+                }
+                FleetEvent::AgentRemoved { agent_id } => {
+                    self.fleet.registry.remove(&agent_id);
+                    self.fleet.controller.selected.remove(&agent_id);
+                    self.fleet.controller.control_pending.retain(|key| !key.ends_with(&format!(":{agent_id}")));
+                    jlog!("[FleetController] Устройство удалено из реестра: {agent_id}");
+                }
+                FleetEvent::ControlResult { op_id, agent_id, action, ok, message } => {
+                    jlog!("[FleetController] CONTROL_RESULT op={op_id} action={action} agent={agent_id} ok={ok}");
+                    self.fleet_apply_control_result(&agent_id, &action, ok, message);
                 }
                 FleetEvent::CommandResult { command_id, agent_id, session_id, command, outcome, message, rtt_ms } => {
                     let text = if message.is_empty() {
@@ -139,6 +184,26 @@ impl App {
                 AgentEvent::Activity => {
                     self.fleet.agent.last_activity = Some(Instant::now());
                 }
+                AgentEvent::EnrollmentTrusted { .. } => {
+                    self.fleet.agent.cfg.trusted = true;
+                    let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+                }
+                AgentEvent::TrustChanged { trusted } => {
+                    self.fleet.agent.cfg.trusted = trusted;
+                    let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+                }
+                AgentEvent::SecretRotated { secret_blob } => {
+                    self.fleet.agent.cfg.agent_secret_blob = Some(secret_blob);
+                    self.fleet.agent.cfg.trusted = false;
+                    let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+                }
+                AgentEvent::RemoteStop { reason } => {
+                    if reason == fleet::protocol::DisconnectReason::DeviceRemoved {
+                        self.fleet.agent.cfg.trusted = false;
+                        let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+                    }
+                    self.fleet.agent.status = reason.label().into();
+                }
                 AgentEvent::Identify { name } => {
                     self.fleet.agent.identify_name = if name.trim().is_empty() { "Агент".into() } else { name };
                     self.fleet.agent.identify_until = Some(Instant::now() + Duration::from_secs(4));
@@ -157,6 +222,10 @@ impl App {
             self.fleet.agent.state = s.state;
             self.fleet.agent.note = s.note;
             self.fleet.agent.last_activity = s.last_activity;
+            if self.fleet.agent.cfg.trusted != s.trusted {
+                self.fleet.agent.cfg.trusted = s.trusted;
+                let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+            }
             if let Some((name, until)) = s.identify {
                 if until > Instant::now() {
                     self.fleet.agent.identify_name = name;
@@ -173,9 +242,29 @@ impl App {
         }
     }
 
-    pub(crate) fn fleet_stop_all(&mut self) {
-        if let Some(h) = self.fleet.controller.handle.take() {
+    /// Флаги завершения всех Fleet-потоков: активных и уже останавливающихся.
+    pub(crate) fn fleet_stop_done_flags(&self) -> Vec<(&'static str, std::sync::Arc<std::sync::atomic::AtomicBool>)> {
+        let mut flags = Vec::new();
+        if let Some(h) = &self.fleet.controller.handle {
+            flags.push(("FleetController", h.done_flag()));
+        }
+        for h in &self.fleet.controller.closing {
+            flags.push(("FleetController", h.done_flag()));
+        }
+        if let Some(h) = &self.fleet.agent.handle {
+            flags.push(("FleetAgent", h.done_flag()));
+        }
+        for h in &self.fleet.agent.closing {
+            flags.push(("FleetAgent", h.done_flag()));
+        }
+        flags
+    }
+
+    pub(crate) fn fleet_stop_all(&mut self) {        if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
+            for r in h.drain_control_results() {
+                self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
+            }
         }
         self.fleet.controller.rx = None;
         if let Some(h) = self.fleet.agent.handle.take() {
@@ -185,23 +274,6 @@ impl App {
     }
 
     // ------------------------------------------------------------ Controller
-
-    fn fleet_secret_plain(&mut self) -> Option<String> {
-        if !self.fleet.controller.secret_plain.is_empty() {
-            return Some(self.fleet.controller.secret_plain.clone());
-        }
-        let blob = self.fleet.controller.cfg.secret_blob.as_deref()?;
-        match crate::vinteo::credentials::unprotect(blob) {
-            Ok(s) => {
-                self.fleet.controller.secret_plain = s.clone();
-                Some(s)
-            }
-            Err(e) => {
-                self.fleet.controller.status = format!("секрет не расшифрован: {e}");
-                None
-            }
-        }
-    }
 
     pub(crate) fn fleet_controller_start(&mut self, ctx: &egui::Context) {
         self.fleet.controller.closing.retain(|h| !h.finished());
@@ -216,29 +288,28 @@ impl App {
             self.fleet.controller.status = self.fleet.controller.port_ok().unwrap_err();
             return;
         }
+        let Some(identity) = self.fleet.controller.identity.clone() else {
+            self.fleet.controller.status = if self.fleet.controller.identity_error.is_empty() {
+                "TLS-идентичность Controller не готова".into()
+            } else {
+                format!("TLS-идентичность: {}", self.fleet.controller.identity_error)
+            };
+            return;
+        };
+        let Some(security) = self.fleet.controller.security.clone() else {
+            self.fleet.controller.status = if self.fleet.controller.security_error.is_empty() {
+                "реестр доверия не загружен".into()
+            } else {
+                format!("реестр доверия: {}", self.fleet.controller.security_error)
+            };
+            return;
+        };
         // Лабораторный профиль всегда слушает loopback, даже если в файле
         // осталось пустое значение от ранней сборки. Обычный Controller не
         // затрагивается.
         if profile::is_lab() && self.mode == fleet::AppMode::Controller {
             self.fleet.controller.cfg.listen = "127.0.0.1".into();
         }
-        let secret = match self.fleet_secret_plain() {
-            Some(s) => s,
-            None => {
-                let s = fleet::auth::generate_secret();
-                match crate::vinteo::credentials::protect(&s) {
-                    Ok(blob) => {
-                        self.fleet.controller.cfg.secret_blob = Some(blob);
-                        self.fleet.controller.secret_plain = s.clone();
-                        s
-                    }
-                    Err(e) => {
-                        self.fleet.controller.status = format!("секрет не сохранён: {e}");
-                        return;
-                    }
-                }
-            }
-        };
         self.fleet.cfg.controller = self.fleet.controller.cfg.clone();
         if let Err(e) = self.fleet.save_section(fleet::config::FleetSection::Controller) {
             self.fleet.controller.status = format!("настройки не сохранены: {e}");
@@ -251,15 +322,18 @@ impl App {
         self.fleet.controller.results.clear();
         self.fleet.controller.selected.clear();
         self.fleet.controller.handle =
-            Some(fleet::controller::start(self.fleet.controller.cfg.clone(), secret, tx, wake));
+            Some(fleet::controller::start(self.fleet.controller.cfg.clone(), identity, security, tx, wake));
         self.fleet.controller.rx = Some(rx);
-        self.fleet.controller.status = "запуск сервера…".into();
-        jlog!("[FleetController] Оператор запустил сервер");
+        self.fleet.controller.status = "запуск WSS-сервера…".into();
+        jlog!("[FleetController] Оператор запустил WSS-сервер");
     }
 
     pub(crate) fn fleet_controller_stop(&mut self) {
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
+            for r in h.drain_control_results() {
+                self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
+            }
             self.fleet.controller.closing.push(h);
         }
         self.fleet.controller.rx = None;
@@ -290,6 +364,25 @@ impl App {
 
     /// Адрес, по которому дочерние агенты реально достанут этот Controller.
     /// Для прослушивания всех интерфейсов используется loopback.
+    fn fleet_lab_poll(&mut self) {
+        let finished = self.fleet.controller.lab.poll();
+        if let Some(store) = self.fleet.controller.security.clone() {
+            for invite_id in finished {
+                if let Err(e) = store.delete_lab_invite(&invite_id) {
+                    self.fleet.controller.lab.last_error =
+                        format!("лабораторное приглашение не удалено: {e}");
+                }
+            }
+        }
+        if self.fleet.controller.lab.agents().is_empty()
+            && self.fleet.controller.lab_spawn_pending.is_empty()
+            && self.fleet.controller.lab_spawn_rx.is_none()
+            && self.fleet.controller.status == "закрытие локальных тестовых агентов…"
+        {
+            self.fleet.controller.status = "Нет запущенных тестовых агентов".into();
+        }
+    }
+
     fn fleet_lab_endpoint(&self) -> Result<(String, u16), String> {
         if self.fleet.controller.handle.is_none() {
             return Err("сначала запустите управляющий сервер".into());
@@ -330,7 +423,7 @@ impl App {
             self.fleet.controller.status = "подготовка агентов уже идёт".into();
             return;
         }
-        self.fleet.controller.lab.poll();
+        self.fleet_lab_poll();
         let busy: Vec<String> = self
             .fleet
             .controller
@@ -354,7 +447,7 @@ impl App {
     /// Подготовка профилей, DPAPI и запуск процессов — в фоновом потоке.
     /// GUI только отмечает pending-профили и принимает готовые процессы.
     fn fleet_lab_start(&mut self, indices: Vec<usize>) -> usize {
-        self.fleet.controller.lab.poll();
+        self.fleet_lab_poll();
         if self.fleet.controller.lab_spawn_rx.is_some() {
             self.fleet.controller.status = "подготовка агентов уже идёт".into();
             return 0;
@@ -367,12 +460,13 @@ impl App {
                 return 0;
             }
         };
-        let secret = match self.fleet_secret_plain() {
-            Some(s) => s,
-            None => {
-                self.fleet.controller.lab.last_error = "секрет Controller недоступен".into();
-                return 0;
-            }
+        let Some(identity) = self.fleet.controller.identity.clone() else {
+            self.fleet.controller.lab.last_error = "TLS-идентичность Controller не готова".into();
+            return 0;
+        };
+        let Some(security) = self.fleet.controller.security.clone() else {
+            self.fleet.controller.lab.last_error = "реестр доверия не загружен".into();
+            return 0;
         };
         let mut requests = Vec::new();
         let mut running: std::collections::HashSet<String> = self
@@ -395,7 +489,6 @@ impl App {
                 controller_profile: crate::profile::name().map(str::to_string),
                 server: server.clone(),
                 port,
-                secret: secret.clone(),
                 lab_disconnect_after: crate::profile::cli().lab_disconnect_after,
             });
         }
@@ -411,7 +504,7 @@ impl App {
         cancel.store(false, std::sync::atomic::Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let results = fleet::lab::spawn_many(requests, running, &cancel);
+            let results = fleet::lab::spawn_many(requests, running, &cancel, &identity, &security);
             let _ = tx.send(results);
         });
         let started = self.fleet.controller.lab_spawn_pending.len();
@@ -449,7 +542,7 @@ impl App {
                 }
             }
         }
-        self.fleet.controller.lab.poll();
+        self.fleet_lab_poll();
         if !self.fleet.controller.lab.last_error.is_empty() {
             self.fleet.controller.status = format!("тестовый агент не запущен: {}", self.fleet.controller.lab.last_error);
         } else {
@@ -469,7 +562,7 @@ impl App {
     }
 
     fn fleet_lab_panel(&mut self, ui: &mut egui::Ui) {
-        self.fleet.controller.lab.poll();
+        self.fleet_lab_poll();
         egui::CollapsingHeader::new("Локальное тестирование")
             .default_open(false)
             .show(ui, |ui| {
@@ -545,7 +638,7 @@ impl App {
                     })
                     .collect();
                 if rows.is_empty() {
-                    ui.label(RichText::new("Локальные агенты не запущены.").size(11.5).color(ui_muted()));
+                    ui.label(RichText::new("Нет запущенных тестовых агентов.").size(11.5).color(ui_muted()));
                 }
                 let mut close_pid: Option<u32> = None;
                 let mut open_dir: Option<PathBuf> = None;
@@ -574,7 +667,7 @@ impl App {
                     fleet::lab::open_profile_folder(&dir);
                 }
                 ui.label(
-                    RichText::new("Закрытие стенда не трогает Classic, Controller и чужие экземпляры. При остановке только сервера агенты остаются и переподключаются.")
+                    RichText::new("Закрытие стенда не трогает локальный показ, Controller и чужие экземпляры. При остановке только сервера агенты остаются и переподключаются.")
                         .size(10.5)
                         .color(ui_muted()),
                 );
@@ -601,13 +694,873 @@ impl App {
             .collect()
     }
 
+    pub(crate) fn fleet_apply_manual_policy(&mut self, manual: bool) -> Result<(), String> {
+        let previous = self.fleet.controller.cfg.manual_approval;
+        self.fleet.controller.cfg.manual_approval = Some(manual);
+        match self.fleet.save_section(fleet::config::FleetSection::Controller) {
+            Ok(()) => {
+                if let Some(h) = &self.fleet.controller.handle {
+                    h.set_manual_approval(manual);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.fleet.controller.cfg.manual_approval = previous;
+                self.fleet.cfg.controller.manual_approval = previous;
+                Err(format!("Политика не изменена: настройка не сохранена ({e})"))
+            }
+        }
+    }
+
+    fn fleet_replace_identity(&mut self) {
+        if self.fleet.controller.handle.is_some() {
+            self.fleet.controller.security_message = "Остановите сервер перед заменой сертификата".into();
+            return;
+        }
+        let display_name = match crate::profile::name() {
+            Some(p) => format!("Presentator Controller ({p})"),
+            None => "Presentator Controller".into(),
+        };
+        let years = self.fleet.controller.cfg.certificate_validity_years;
+        let old = self.fleet.controller.identity.clone();
+        let generated = match &old {
+            Some(identity) => fleet::tls::regenerate(identity, &display_name, years),
+            None => fleet::tls::generate(&display_name, years),
+        };
+        let identity = match generated {
+            Ok(v) => v,
+            Err(e) => {
+                self.fleet.controller.security_message = format!("Не удалось создать сертификат: {e}");
+                return;
+            }
+        };
+        // Резервные копии создаются до любой разрушительной операции; даже
+        // повреждённый исходный файл сохраняется как есть.
+        let identity_path = fleet::identity_file();
+        let trust_path = fleet::trust_file();
+        let had_identity = match fleet::backup_file(&identity_path) {
+            Ok(v) => v,
+            Err(e) => {
+                self.fleet.controller.security_message = format!("Замена отменена: {e}");
+                return;
+            }
+        };
+        let had_trust = match fleet::backup_file(&trust_path) {
+            Ok(v) => v,
+            Err(e) => {
+                self.fleet.controller.security_message = format!("Замена отменена: {e}");
+                return;
+            }
+        };
+        let rollback = |had_identity: bool, had_trust: bool| -> Result<(), String> {
+            if had_identity {
+                fleet::restore_file(&identity_path)?;
+            } else {
+                fleet::remove_file_if_exists(&identity_path)?;
+            }
+            if had_trust {
+                fleet::restore_file(&trust_path)?;
+            } else {
+                fleet::remove_file_if_exists(&trust_path)?;
+            }
+            Ok(())
+        };
+        // Атомарная запись согласованной пары «сертификат + приватный ключ».
+        if let Err(e) = fleet::tls::save(&identity_path, &identity) {
+            let rolled = rollback(had_identity, had_trust);
+            self.fleet.controller.security_message = match rolled {
+                Ok(()) => format!(
+                    "Сертификат не сохранён; прежняя идентичность восстановлена из резервной копии: {e}"
+                ),
+                Err(r) => format!("Сертификат не сохранён, откат не удался: {e}; {r}"),
+            };
+            return;
+        }
+        if old.is_none() {
+            // Восстановление повреждённой идентичности: старый реестр доверия
+            // принадлежит прежнему ControllerId. Резервная копия уже создана.
+            if let Err(e) = fleet::trust::SecurityStore::create_empty(
+                &trust_path,
+                &identity.info.controller_id,
+            ) {
+                let rolled = rollback(had_identity, had_trust);
+                self.fleet.controller.security_message = match rolled {
+                    Ok(()) => format!(
+                        "Новый реестр доверия не создан; идентичность и доверие восстановлены из резервных копий: {e}"
+                    ),
+                    Err(r) => format!("Новый реестр не создан, откат не удался: {e}; {r}"),
+                };
+                return;
+            }
+            match fleet::trust::SecurityStore::load(&trust_path, &identity.info.controller_id) {
+                Ok(store) => self.fleet.controller.security = Some(store),
+                Err(e) => {
+                    let rolled = rollback(had_identity, had_trust);
+                    self.fleet.controller.security_error = e.clone();
+                    self.fleet.controller.security_message = match rolled {
+                        Ok(()) => format!(
+                            "Новый реестр не загружен; идентичность и доверие восстановлены из резервных копий: {e}"
+                        ),
+                        Err(r) => format!("Новый реестр не загружен, откат не удался: {e}; {r}"),
+                    };
+                    return;
+                }
+            }
+        }
+        self.fleet.controller.identity_error.clear();
+        self.fleet.controller.identity = Some(identity);
+        self.fleet.controller.security_error.clear();
+        self.fleet.controller.replace_identity_armed = false;
+        self.fleet.controller.security_message =
+            "Создан новый сертификат. Ранее настроенным агентам нужно обновить файл подключения; реестр доверия сохранён. Резервные копии оставлены рядом с файлами данных."
+                .into();
+        jlog!("[FleetTLS] Сертификат Controller заменён по явному действию оператора");
+    }
+
+    fn fleet_export_enrollment(&mut self) {
+        let Some(identity) = self.fleet.controller.identity.clone() else {
+            self.fleet.controller.security_message = "TLS-идентичность Controller не готова".into();
+            return;
+        };
+        let Some(store) = self.fleet.controller.security.clone() else {
+            self.fleet.controller.security_message = "Реестр доверия не загружен".into();
+            return;
+        };
+        let address = self.fleet.controller.export_address.trim().to_string();
+        if let Err(e) = fleet::enrollment::validate_address(&address) {
+            self.fleet.controller.security_message = e;
+            return;
+        }
+        if fleet::enrollment::is_loopback_address(&address)
+            && !crate::profile::is_lab()
+            && !self.fleet.controller.export_loopback_ack
+        {
+            self.fleet.controller.security_message =
+                "Loopback-адрес подходит только для локального стенда. Подтвердите явно или укажите сетевой адрес.".into();
+            return;
+        }
+        let max = self.fleet.controller.export_max.clamp(1, 1000);
+        let now = fleet::enrollment::now_unix();
+        let expires = self
+            .fleet
+            .controller
+            .export_expiry_hours
+            .map(|hours| now + hours.clamp(1, 365 * 24) * 3600);
+        let manual = self.fleet.controller.cfg.manual_approval();
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Presentator Fleet", &["fleet"])
+            .set_file_name("Presentator.fleet")
+            .set_title("Сохранить файл подключения")
+            .save_file()
+        else {
+            return;
+        };
+        let (invite, token) = match store.create_invite(
+            &self.fleet.controller.export_invite_name,
+            expires,
+            max,
+            manual,
+            Vec::new(),
+            false,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.fleet.controller.security_message = format!("Приглашение не создано: {e}");
+                return;
+            }
+        };
+        let file = match fleet::enrollment::build(
+            &identity.info.controller_id,
+            &self.fleet.controller.export_name,
+            &address,
+            self.fleet.controller.cfg.port,
+            &identity.info.certificate_der,
+            &invite.id,
+            &invite.name,
+            &token,
+            now,
+            expires,
+            max,
+            manual,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Err(cleanup) = store.remove_invite(&invite.id) {
+                    jlog!("[FleetController] Не удалось удалить приглашение после ошибки экспорта: {cleanup}");
+                }
+                self.fleet.controller.security_message = format!("Файл не сформирован: {e}");
+                return;
+            }
+        };
+        if let Err(e) = fleet::enrollment::write(&path, &file) {
+            if let Err(cleanup) = store.remove_invite(&invite.id) {
+                jlog!("[FleetController] Не удалось удалить приглашение после ошибки записи: {cleanup}");
+            }
+            self.fleet.controller.security_message = format!("Файл не сохранён: {e}");
+            return;
+        }
+        self.fleet.controller.security_message = format!("Файл подключения сохранён: {}", path.display());
+        jlog!("[FleetController] Экспортирован файл подключения (токен не записан)");
+    }
+
+    fn fleet_pending_actions(&mut self, ui: &mut egui::Ui, store: &std::sync::Arc<fleet::trust::SecurityStore>) {
+        let pending = store.pending();
+        ui.add_space(8.0);
+        ui.label(RichText::new(format!("Новые устройства: {}", pending.len())).strong().size(13.0));
+        if pending.is_empty() {
+            ui.label(RichText::new("Ожидающих запросов нет").size(11.0).color(ui_muted()));
+            return;
+        }
+        let mut approve: Vec<(String, Option<String>)> = Vec::new();
+        let mut reject: Vec<String> = Vec::new();
+        for p in &pending {
+            ui.add_space(3.0);
+            ui_card().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut selected = self.fleet.controller.selected_pending.contains(&p.request_id);
+                    if ui.checkbox(&mut selected, "").changed() {
+                        if selected {
+                            self.fleet.controller.selected_pending.insert(p.request_id.clone());
+                        } else {
+                            self.fleet.controller.selected_pending.remove(&p.request_id);
+                        }
+                    }
+                    ui.label(RichText::new(format!("Код {} · {}", p.code, p.name)).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} · {} · {} · {}",
+                            p.agent_id.chars().take(8).collect::<String>(),
+                            p.address,
+                            p.computer,
+                            p.os_version,
+                            if p.primary_screen.is_empty() { "экран неизвестен" } else { &p.primary_screen }
+                        ))
+                        .size(10.5)
+                        .color(ui_muted()),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Запрос: {} · действует до: {} · PowerPoint: {} · Presentator {}",
+                            p.requested_at,
+                            p.expires_at,
+                            capability_label(p.capabilities.powerpoint),
+                            p.app_version
+                        ))
+                        .size(10.0)
+                        .color(ui_muted()),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let name = self
+                        .fleet
+                        .controller
+                        .pending_names
+                        .entry(p.request_id.clone())
+                        .or_insert_with(|| p.name.clone());
+                    ui.label("Имя:");
+                    ui.add(egui::TextEdit::singleline(name).desired_width(210.0));
+                    if ui.add(cbutton("Разрешить", GREEN)).clicked() {
+                        approve.push((
+                            p.request_id.clone(),
+                            operator_name_override(name, &p.name),
+                        ));
+                    }
+                    if ui.add(cbutton("Отклонить", RED)).clicked() {
+                        reject.push(p.request_id.clone());
+                    }
+                    ui.label(
+                        RichText::new(format!("· {} · {} · {}", p.invite_name, p.app_version, p.arch))
+                            .size(10.5)
+                            .color(ui_muted()),
+                    );
+                });
+            });
+        }
+        let selected: Vec<String> = self
+            .fleet
+            .controller
+            .selected_pending
+            .iter()
+            .filter(|id| pending.iter().any(|p| &p.request_id == *id))
+            .cloned()
+            .collect();
+        let all_ids: Vec<String> = pending.iter().map(|p| p.request_id.clone()).collect();
+        let mut allow_all_names = std::collections::HashMap::new();
+        for p in &pending {
+            let name = self
+                .fleet
+                .controller
+                .pending_names
+                .get(&p.request_id)
+                .map(String::as_str)
+                .unwrap_or(p.name.as_str());
+            if let Some(custom) = operator_name_override(name, &p.name) {
+                allow_all_names.insert(p.request_id.clone(), custom);
+            }
+        }
+        let mut allow_all_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!selected.is_empty(), cbutton("Разрешить выбранные", GREEN)).clicked() {
+                for id in &selected {
+                    let pending_name = pending
+                        .iter()
+                        .find(|p| &p.request_id == id)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("Устройство");
+                    let name = self
+                        .fleet
+                        .controller
+                        .pending_names
+                        .get(id)
+                        .map(String::as_str)
+                        .unwrap_or(pending_name);
+                    approve.push((
+                        id.clone(),
+                        operator_name_override(name, pending_name),
+                    ));
+                }
+            }
+            if ui.add_enabled(!selected.is_empty(), cbutton("Отклонить выбранные", RED)).clicked() {
+                reject.extend(selected.iter().cloned());
+            }
+            if ui
+                .add(cbutton(&format!("Разрешить все ({})", all_ids.len()), GREEN))
+                .clicked()
+            {
+                allow_all_clicked = true;
+            }
+        });
+        if allow_all_clicked {
+            match store.approve_all(&all_ids, &allow_all_names) {
+                Ok((approved, failed)) => {
+                    self.fleet.controller.selected_pending.clear();
+                    self.fleet.controller.security_message = if failed.is_empty() {
+                        format!("Разрешено {approved} из {}.", all_ids.len())
+                    } else {
+                        format!(
+                            "Разрешено {approved} из {}. Недействительных запросов: {}.",
+                            all_ids.len(),
+                            failed.len()
+                        )
+                    };
+                    jlog!(
+                        "[FleetController] Массовое подтверждение: {approved}/{} (ошибок {})",
+                        all_ids.len(),
+                        failed.len()
+                    );
+                }
+                Err(e) => self.fleet.controller.security_message = format!("Массовое подтверждение не сохранено: {e}"),
+            }
+        }
+        for (id, name) in approve {
+            match store.approve(&id, name) {
+                Ok(device) => {
+                    self.fleet.controller.security_message =
+                        format!("Устройство подтверждено: {}", device.name);
+                    self.fleet.controller.selected_pending.remove(&id);
+                    jlog!("[FleetController] Оператор подтвердил регистрацию {}", device.agent_id);
+                }
+                Err(e) => self.fleet.controller.security_message = e,
+            }
+        }
+        for id in reject {
+            if let Err(e) = store.reject(&id) {
+                self.fleet.controller.security_message = e;
+            } else {
+                self.fleet.controller.selected_pending.remove(&id);
+            }
+        }
+    }
+
+    fn fleet_security_panel(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Безопасность и подключение")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("WSS/TLS с закреплённым сертификатом. Индивидуальные секреты и доверие ведутся автоматически.")
+                        .size(11.0)
+                        .color(ui_muted()),
+                );
+                if !self.fleet.controller.identity_error.is_empty() {
+                    ui.label(RichText::new(&self.fleet.controller.identity_error).size(11.5).color(RED));
+                    if ui.add(cbutton("Сбросить повреждённую идентичность", RED)).clicked() {
+                        // Не удаляем файл до успешного создания новой пары:
+                        // восстановление выполняется только явным действием.
+                        self.fleet.controller.identity = None;
+                        self.fleet.controller.identity_error.clear();
+                        self.fleet_replace_identity();
+                    }
+                }
+                if let Some(identity) = &self.fleet.controller.identity {
+                    ui.label(RichText::new(identity.info.validity_label()).size(11.5).color(ui_ink()));
+                    if !identity.info.indefinite {
+                        if let Some(days) = fleet::tls::certificate_days_left(&identity.info.certificate_der) {
+                            if days < 30 {
+                                ui.label(
+                                    RichText::new(format!("Внимание: сертификат истекает через {days} дн."))
+                                        .size(11.0)
+                                        .color(INSERT),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(store) = &self.fleet.controller.security {
+                    ui.label(
+                        RichText::new(format!(
+                            "Зарегистрировано: {} · онлайн: {} · ожидают: {}",
+                            store.trusted_count(),
+                            self.fleet.registry.online_count(),
+                            store.pending_count()
+                        ))
+                        .size(12.0),
+                    );
+                    ui.label(RichText::new(format!("Реестр: {}", store.path().display())).size(10.0).color(ui_muted()));
+                }
+                if !self.fleet.controller.security_error.is_empty() {
+                    ui.label(RichText::new(&self.fleet.controller.security_error).size(11.5).color(RED));
+                }
+                if !self.fleet.controller.security_message.is_empty() {
+                    ui.label(RichText::new(&self.fleet.controller.security_message).size(11.0).color(ui_ink()));
+                }
+
+                // ---- Подключение новых агентов -------------------------------
+                ui.add_space(8.0);
+                ui.label(RichText::new("Подключение новых агентов").strong().size(13.0));
+                let mut manual = self.fleet.controller.cfg.manual_approval();
+                let changed = ui
+                    .checkbox(&mut manual, "Принимать приглашения вручную")
+                    .on_hover_text("Выключено: действительный файл регистрирует устройство автоматически")
+                    .changed();
+                if changed {
+                    self.fleet.controller.security_message = match self.fleet_apply_manual_policy(manual) {
+                        Ok(()) if manual => {
+                            "Новые устройства будут ожидать подтверждения; уже ожидающие запросы не подтверждаются автоматически.".into()
+                        }
+                        Ok(()) => "Новые действительные устройства будут регистрироваться автоматически.".into(),
+                        Err(e) => e,
+                    };
+                }
+                ui.label(
+                    RichText::new(if manual {
+                        "Текущая политика: ручное подтверждение новых запросов."
+                    } else {
+                        "Текущая политика: автоматическая регистрация действительных приглашений."
+                    })
+                    .size(11.0)
+                    .color(ui_muted()),
+                );
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Экспорт файла подключения").strong().size(13.0));
+                egui::Grid::new("fleet_export").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                    ui.label("Имя Controller:");
+                    ui.add(egui::TextEdit::singleline(&mut self.fleet.controller.export_name).desired_width(260.0));
+                    ui.end_row();
+                    ui.label("Адрес для планшетов:");
+                    ui.add(egui::TextEdit::singleline(&mut self.fleet.controller.export_address).desired_width(260.0));
+                    ui.end_row();
+                    ui.label("Порт:");
+                    ui.label(RichText::new(self.fleet.controller.cfg.port.to_string()).monospace());
+                    ui.end_row();
+                    ui.label("Название приглашения:");
+                    ui.add(egui::TextEdit::singleline(&mut self.fleet.controller.export_invite_name).desired_width(260.0));
+                    ui.end_row();
+                    ui.label("Срок действия:");
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, value) in [
+                            ("Бессрочный", None),
+                            ("1 час", Some(1u64)),
+                            ("24 часа", Some(24)),
+                            ("7 дней", Some(168)),
+                            ("30 дней", Some(720)),
+                        ] {
+                            if ui
+                                .add_enabled(self.fleet.controller.export_expiry_hours != value, cbutton(label, GRAY))
+                                .clicked()
+                            {
+                                self.fleet.controller.export_expiry_hours = value;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Свой срок, дней:");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.fleet.controller.export_custom_days).range(1..=365));
+                        if ui.add(cbutton("Применить", GRAY)).clicked() {
+                            self.fleet.controller.export_expiry_hours =
+                                Some(self.fleet.controller.export_custom_days.clamp(1, 365) * 24);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Максимум устройств:");
+                    ui.add(egui::DragValue::new(&mut self.fleet.controller.export_max).range(1..=1000));
+                    ui.end_row();
+                    ui.label("Политика:");
+                    ui.label(if manual { "ручное подтверждение" } else { "автоматическая регистрация" });
+                    ui.end_row();
+                });
+                let loopback_warning = fleet::enrollment::is_loopback_address(&self.fleet.controller.export_address)
+                    && !crate::profile::is_lab();
+                if loopback_warning {
+                    ui.label(RichText::new("Loopback-адрес не подходит для физических планшетов.").size(11.0).color(RED));
+                    ui.checkbox(&mut self.fleet.controller.export_loopback_ack, "Я понимаю, что это только локальный стенд");
+                }
+                let indefinite_auto = self.fleet.controller.export_expiry_hours.is_none() && !manual;
+                ui.label(
+                    RichText::new(if indefinite_auto {
+                        "Любое устройство с этим файлом сможет запросить подключение. Передавайте файл только доверенным пользователям."
+                    } else {
+                        "Файл позволяет запросить регистрацию устройства. Передавайте его только доверенным пользователям."
+                    })
+                    .size(11.0)
+                    .color(INSERT),
+                );
+                if ui.add(cbutton("Экспортировать файл подключения", BLUE)).clicked() {
+                    self.fleet_export_enrollment();
+                }
+
+                // ---- Приглашения ---------------------------------------------
+                if let Some(store) = self.fleet.controller.security.clone() {
+                    ui.add_space(8.0);
+                    let invites = store.invites();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("Приглашения: {}", invites.len())).strong().size(13.0));
+                        if ui.add(cbutton("Аннулировать все приглашения", RED)).clicked() {
+                            if let Err(e) = store.revoke_all_invites() {
+                                self.fleet.controller.security_message = e;
+                            } else {
+                                self.fleet.controller.security_message =
+                                    "Все приглашения аннулированы и удалены. Зарегистрированные агенты сохранили доверие и подключение.".into();
+                            }
+                        }
+                    });
+                    for invite in invites.iter().take(30) {
+                        let state = store.invite_state(invite);
+                        ui.horizontal_wrapped(|ui| {
+                            let expiry = invite
+                                .expires_at
+                                .map(relative_time)
+                                .unwrap_or_else(|| "бессрочно".into());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} · занято {}/{} · ожидают {} · срок: {} · создано: {} · {} · истор. политика файла: {}",
+                                    invite.name,
+                                    state.label(),
+                                    invite.used,
+                                    invite.max_registrations,
+                                    invite.pending,
+                                    expiry,
+                                    relative_time(invite.issued_at),
+                                    if invite.lab { "лабораторное" } else { "рабочее" },
+                                    if invite.require_approval { "ручная" } else { "авто" }
+                                ))
+                                .size(11.0)
+                                .color(ui_muted()),
+                            );
+                            if matches!(
+                                state,
+                                fleet::trust::InviteState::Active | fleet::trust::InviteState::Full
+                            ) && ui.add(cbutton("Аннулировать приглашение", RED)).clicked()
+                            {
+                                if let Err(e) = store.revoke_invite(&invite.id) {
+                                    self.fleet.controller.security_message = e;
+                                } else {
+                                    self.fleet.controller.security_message =
+                                        "Приглашение аннулировано и удалено; уже зарегистрированные агенты не отключены.".into();
+                                }
+                            }
+                        });
+                    }
+                }
+
+                // ---- Зарегистрированные агенты -------------------------------
+                if let Some(store) = self.fleet.controller.security.clone() {
+                    struct Row {
+                        id: String,
+                        name: String,
+                        computer: String,
+                        online: bool,
+                        address: String,
+                        last_activity: String,
+                        details: String,
+                        custom_name: bool,
+                    }
+                    let rows: Vec<Row> = store
+                        .trusted()
+                        .into_iter()
+                        .map(|d| {
+                            let rec = self.fleet.registry.get(&d.agent_id);
+                            let online = rec.is_some_and(|r| r.state == AgentConnectionState::Online);
+                            let address = rec.map(|r| r.address.clone()).unwrap_or_default();
+                            let last_activity = rec
+                                .and_then(|r| r.last_seen)
+                                .map(|t| format!("{:.0} с назад", t.elapsed().as_secs_f32()))
+                                .unwrap_or_else(|| relative_time(d.last_connected));
+                            let details = format!(
+                                "AgentId: {}\nИмя Agent: {}\nПользовательское имя: {}\nПриглашение: {}\nЗарегистрировано: {} ({})\nПоследнее подключение: {}\nPresentator: {}\nОС: {}\nЭкран: {}\nСостояние доверия: {}",
+                                d.agent_id,
+                                if d.agent_name.is_empty() { "?" } else { &d.agent_name },
+                                d.operator_name.as_deref().unwrap_or("не задано"),
+                                if d.enrollment_id.is_empty() { "неизвестно (миграция)" } else { &d.enrollment_id },
+                                d.registered_at,
+                                relative_time(d.registered_at),
+                                relative_time(d.last_connected),
+                                if d.app_version.is_empty() { "?" } else { &d.app_version },
+                                if d.os_version.is_empty() { "?" } else { &d.os_version },
+                                if d.primary_screen.is_empty() { "?" } else { &d.primary_screen },
+                                if d.blocked {
+                                    "заблокировано (старая запись)"
+                                } else if d.operator_disconnected {
+                                    "отключено оператором"
+                                } else {
+                                    "доверено"
+                                }
+                            );
+                            Row {
+                                id: d.agent_id,
+                                name: d.name,
+                                computer: d.computer,
+                                online,
+                                address,
+                                last_activity,
+                                details,
+                                custom_name: d.operator_name.is_some(),
+                            }
+                        })
+                        .collect();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("Зарегистрированные агенты: {}", rows.len())).strong().size(13.0));
+                    let mut disconnect: Option<String> = None;
+                    let mut remove: Option<String> = None;
+                    let mut rename: Option<(String, String)> = None;
+                    let mut reset_name: Option<String> = None;
+                    for row in &rows {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            indicator(ui, if row.online { GREEN } else { GRAY }, if row.online { "онлайн" } else { "офлайн" });
+                            ui.label(RichText::new(&row.name).strong().size(12.0));
+                            ui.label(
+                                RichText::new(format!(
+                                    "· {} · {} · {}",
+                                    if row.computer.is_empty() { "компьютер ?" } else { &row.computer },
+                                    if row.address.is_empty() { "IP ?" } else { &row.address },
+                                    row.last_activity
+                                ))
+                                .size(10.5)
+                                .color(ui_muted()),
+                            );
+                            ui.label(RichText::new(format!("· {}", row.id.chars().take(8).collect::<String>())).monospace().size(10.0).color(ui_muted()))
+                                .on_hover_text(&row.details);
+                            if ui.add_enabled(row.online, cbutton("Отключить", GRAY)).clicked() {
+                                disconnect = Some(row.id.clone());
+                            }
+                            let armed = self.fleet.controller.delete_armed.as_deref() == Some(row.id.as_str());
+                            if armed {
+                                if ui.add(cbutton("Подтвердить удаление", RED)).clicked() {
+                                    remove = Some(row.id.clone());
+                                }
+                                if ui.add(cbutton("Отмена", GRAY)).clicked() {
+                                    self.fleet.controller.delete_armed = None;
+                                }
+                            } else if ui.add(cbutton("Удалить", RED)).clicked() {
+                                self.fleet.controller.delete_armed = Some(row.id.clone());
+                                self.fleet.controller.security_message =
+                                    "Удалить агента? Для следующего подключения потребуется новая регистрация.".into();
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let name = self
+                                .fleet
+                                .controller
+                                .rename_names
+                                .entry(row.id.clone())
+                                .or_insert_with(|| row.name.clone());
+                            ui.label("Имя:");
+                            ui.add(egui::TextEdit::singleline(name).desired_width(180.0));
+                            if ui.add(cbutton("Переименовать", GRAY)).clicked() {
+                                rename = Some((row.id.clone(), name.clone()));
+                            }
+                            if row.custom_name
+                                && ui
+                                    .add(cbutton("Сбросить имя", GRAY))
+                                    .on_hover_text("Вернуть имя, которое сообщает сам Agent")
+                                    .clicked()
+                            {
+                                reset_name = Some(row.id.clone());
+                            }
+                        });
+                    }
+                    if let Some(id) = disconnect {
+                        let key = format!("disconnect:{id}");
+                        if self.fleet.controller.control_pending.contains(&key) {
+                            self.fleet.controller.security_message = "Отключение уже выполняется".into();
+                        } else {
+                            let via_server = self.fleet.controller.handle.is_some();
+                            if via_server {
+                                self.fleet.controller.control_pending.insert(key.clone());
+                            }
+                            let result = match &self.fleet.controller.handle {
+                                Some(h) => h.disconnect(id.clone()),
+                                None => store.set_operator_disconnected(&id, true),
+                            };
+                            self.fleet.controller.security_message = match result {
+                                Ok(()) if via_server => "Отключение выполняется…".into(),
+                                Ok(()) => "Отключено (сервер не запущен). Доверие сохранено.".into(),
+                                Err(e) => {
+                                    self.fleet.controller.control_pending.remove(&key);
+                                    format!("Не удалось отключить: {e}")
+                                }
+                            };
+                        }
+                    }
+                    if let Some(id) = remove {
+                        self.fleet.controller.delete_armed = None;
+                        let key = format!("remove:{id}");
+                        if self.fleet.controller.control_pending.contains(&key) {
+                            self.fleet.controller.security_message = "Удаление уже выполняется".into();
+                        } else {
+                            let via_server = self.fleet.controller.handle.is_some();
+                            if via_server {
+                                self.fleet.controller.control_pending.insert(key.clone());
+                            }
+                            let result = match &self.fleet.controller.handle {
+                                Some(h) => h.remove(id.clone()),
+                                None => store.delete_device(&id).map(|_| self.fleet.registry.remove(&id)),
+                            };
+                            self.fleet.controller.security_message = match result {
+                                Ok(()) if via_server => "Удаление выполняется…".into(),
+                                Ok(()) => "Удалено. Для подключения потребуется новая регистрация.".into(),
+                                Err(e) => {
+                                    self.fleet.controller.control_pending.remove(&key);
+                                    format!("Не удалось удалить: {e}")
+                                }
+                            };
+                        }
+                    }
+                    if let Some((id, name)) = rename {
+                        let key = format!("rename:{id}");
+                        if self.fleet.controller.control_pending.contains(&key) {
+                            self.fleet.controller.security_message = "Переименование уже выполняется".into();
+                        } else {
+                            let via_server = self.fleet.controller.handle.is_some();
+                            if via_server {
+                                self.fleet.controller.control_pending.insert(key.clone());
+                            }
+                            let result = match &self.fleet.controller.handle {
+                                Some(h) => h.rename(id.clone(), name.clone()),
+                                None => store.rename_device(&id, &name).map(|_| self.fleet.registry.rename(&id, &name)),
+                            };
+                            match result {
+                                Ok(()) => {
+                                    self.fleet.controller.rename_names.remove(&id);
+                                    if via_server {
+                                        self.fleet.controller.security_message = "Переименование выполняется…".into();
+                                    } else {
+                                        self.fleet.controller.control_pending.remove(&key);
+                                        self.fleet.controller.security_message = format!("Имя сохранено: {name}");
+                                    }
+                                }
+                                Err(e) => {
+                                    self.fleet.controller.control_pending.remove(&key);
+                                    self.fleet.controller.security_message = format!("Имя не сохранено: {e}");
+                                }
+                            }
+                        }
+                    }
+                    if let Some(id) = reset_name {
+                        let key = format!("reset_name:{id}");
+                        if self.fleet.controller.control_pending.contains(&key) {
+                            self.fleet.controller.security_message = "Сброс имени уже выполняется".into();
+                        } else {
+                            let via_server = self.fleet.controller.handle.is_some();
+                            if via_server {
+                                self.fleet.controller.control_pending.insert(key.clone());
+                            }
+                            let result = match &self.fleet.controller.handle {
+                                Some(h) => h.reset_name(id.clone()),
+                                None => store
+                                    .reset_device_name(&id)
+                                    .map(|s| self.fleet.registry.rename(&id, &s.name)),
+                            };
+                            match result {
+                                Ok(()) => {
+                                    self.fleet.controller.rename_names.remove(&id);
+                                    if via_server {
+                                        self.fleet.controller.security_message = "Сброс имени выполняется…".into();
+                                    } else {
+                                        self.fleet.controller.control_pending.remove(&key);
+                                        self.fleet.controller.security_message =
+                                            "Имя сброшено к имени агента".into();
+                                    }
+                                }
+                                Err(e) => {
+                                    self.fleet.controller.control_pending.remove(&key);
+                                    self.fleet.controller.security_message =
+                                        format!("Имя не сброшено: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new("Расширенные настройки сертификата")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if let Some(identity) = &self.fleet.controller.identity {
+                            ui.label(RichText::new(format!("ControllerId: {}", identity.info.controller_id)).size(10.5).color(ui_muted()));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("SHA-256: {}", identity.info.fingerprint)).monospace().size(10.0));
+                                if ui.add(cbutton("Копировать fingerprint", GRAY)).clicked() {
+                                    ui.ctx().copy_text(identity.info.fingerprint.clone());
+                                }
+                            });
+                            ui.label(RichText::new(format!("Фактический notAfter: {}", identity.info.not_after)).size(10.0).color(ui_muted()));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Срок нового сертификата:");
+                            let mut years = self.fleet.controller.cfg.certificate_validity_years;
+                            let mut changed = false;
+                            for (label, value) in [("Бессрочный", 0u32), ("1 год", 1), ("5 лет", 5), ("10 лет", 10)] {
+                                if ui.add_enabled(years != value, cbutton(label, GRAY)).clicked() {
+                                    years = value;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                self.fleet.controller.cfg.certificate_validity_years = years;
+                                let _ = self.fleet.save_section(fleet::config::FleetSection::Controller);
+                            }
+                        });
+                        let running = self.fleet.controller.handle.is_some();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(cbutton("Создать новый сертификат", RED)).clicked() {
+                                if running {
+                                    self.fleet.controller.security_message = "Остановите сервер перед заменой сертификата".into();
+                                } else if self.fleet.controller.replace_identity_armed {
+                                    self.fleet_replace_identity();
+                                } else {
+                                    self.fleet.controller.replace_identity_armed = true;
+                                    self.fleet.controller.security_message =
+                                        "После создания нового сертификата ранее настроенным агентам потребуется обновить файл подключения. Повторное нажатие подтверждает замену."
+                                            .into();
+                                }
+                            }
+                            if self.fleet.controller.replace_identity_armed {
+                                ui.label(RichText::new("Подтвердите замену повторным нажатием").size(11.0).color(RED));
+                            }
+                        });
+                    });
+            });
+    }
+
     pub(crate) fn fleet_controller_panel(&mut self, ui: &mut egui::Ui) {
         ui_card().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(RichText::new("Агенты показа").size(18.0).strong());
                 ui.label(
-                    RichText::new("Лабораторный режим первого этапа: только доверенная локальная сеть, диагностические команды. Передача презентаций ещё не реализована.")
+                    RichText::new("WSS/TLS, автоматическая регистрация по файлу подключения и диагностические команды. Передача презентаций ещё не реализована.")
                         .size(11.5)
                         .color(ui_muted()),
                 );
@@ -645,64 +1598,25 @@ impl App {
                             let ctx = ui.ctx().clone();
                             self.fleet_controller_start(&ctx);
                         }
-                        let gen = ui.add_enabled(
-                            !running,
-                            cbutton("Сгенерировать секрет", GRAY),
-                        );
-                        let gen = if running {
-                            gen.on_disabled_hover_text("остановите сервер: работающий Controller использует прежний секрет")
-                        } else {
-                            gen.on_hover_text("Новый случайный секрет; сохраняется через DPAPI")
-                        };
-                        if gen.clicked() {
-                            let s = fleet::auth::generate_secret();
-                            match crate::vinteo::credentials::protect(&s) {
-                                Ok(blob) => {
-                                    self.fleet.controller.cfg.secret_blob = Some(blob);
-                                    self.fleet.controller.secret_plain = s;
-                                    self.fleet.controller.status = "секрет создан — передайте его оператору агента".into();
-                                    let _ = self.fleet.save_section(fleet::config::FleetSection::Controller);
-                                }
-                                Err(e) => self.fleet.controller.status = format!("секрет не сохранён: {e}"),
-                            }
-                        }
-                        if self.fleet.controller.cfg.secret_blob.is_some()
-                            && ui.add(cbutton("Показать секрет", GRAY)).clicked()
-                            && self.fleet_secret_plain().is_none()
-                        {
-                            self.fleet.controller.secret_plain.clear();
-                        }
                     });
-                    if !self.fleet.controller.secret_plain.is_empty() {
-                        // Поле только для чтения: секрет нельзя случайно изменить
-                        // в работающем Controller. Копирование — явное действие.
-                        let mut shown = self.fleet.controller.secret_plain.clone();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Секрет для агентов:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut shown)
-                                    .desired_width(330.0)
-                                    .font(egui::TextStyle::Monospace)
-                                    .interactive(false),
-                            );
-                            if ui.add(cbutton("Копировать", GRAY)).clicked() {
-                                ui.ctx().copy_text(self.fleet.controller.secret_plain.clone());
-                                self.fleet.controller.status = "секрет скопирован в буфер обмена".into();
-                            }
-                            if ui.add(cbutton("Скрыть", GRAY)).clicked() {
-                                self.fleet.controller.secret_plain.clear();
-                            }
-                        });
-                    }
                     ui.label(
-                        RichText::new("Секрет не передаётся по сети: агент подтверждает его знание через challenge-response HMAC-SHA256.")
+                        RichText::new("Транспорт WSS/TLS с закреплённым сертификатом Controller. Незашифрованный ws:// отклоняется.")
                             .size(11.0)
                             .color(ui_muted()),
                     );
                 });
 
                 ui.add_space(8.0);
+                self.fleet_security_panel(ui);
+
+                ui.add_space(8.0);
                 self.fleet_lab_panel(ui);
+
+                if let Some(store) = self.fleet.controller.security.clone() {
+                    if !store.pending().is_empty() {
+                        self.fleet_pending_actions(ui, &store);
+                    }
+                }
 
                 ui.add_space(10.0);
                 ui.label(RichText::new("Список агентов").strong().size(15.0));
@@ -804,25 +1718,6 @@ impl App {
                         self.fleet.controller.selected.remove(&id);
                     }
                 }
-                let recent: Vec<fleet::registry::Rejection> =
-                    self.fleet.registry.rejections().iter().rev().take(5).cloned().collect();
-                if !recent.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Последние отказы подключения").strong().size(12.5));
-                    for r in recent {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {} · {} — {} с назад",
-                                if r.name.is_empty() { &r.agent_id } else { &r.name },
-                                r.address,
-                                r.reason,
-                                r.at.elapsed().as_secs()
-                            ))
-                            .size(11.0)
-                            .color(RED),
-                        );
-                    }
-                }
                 if let Some((ids, cmd)) = action {
                     self.fleet_send(ids, cmd);
                 }
@@ -856,17 +1751,13 @@ impl App {
     // ------------------------------------------------------------ Agent
 
     fn agent_secret(&mut self) -> Option<String> {
+        if let Some(s) = self.fleet.agent.cfg.agent_secret() {
+            return Some(s);
+        }
         if !self.fleet.agent.secret_plain.is_empty() {
             return Some(self.fleet.agent.secret_plain.clone());
         }
-        let blob = self.fleet.agent.cfg.secret_blob.as_deref()?;
-        match crate::vinteo::credentials::unprotect(blob) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                self.fleet.agent.status = format!("секрет не расшифрован: {e}");
-                None
-            }
-        }
+        None
     }
 
     pub(crate) fn fleet_agent_start(&mut self, ctx: &egui::Context) {
@@ -878,36 +1769,55 @@ impl App {
             self.fleet.agent.status = "дождитесь остановки предыдущего подключения".into();
             return;
         }
-        if self.fleet.agent.cfg.server.trim().is_empty() {
-            self.fleet.agent.status = "укажите адрес управляющего сервера".into();
-            return;
+        if let Some(path) = self.fleet.agent.cfg.source_path.as_deref() {
+            let disk = fleet::config::load_from(path);
+            if disk.agent.agent_secret_blob.is_some() {
+                self.fleet.agent.cfg.agent_secret_blob = disk.agent.agent_secret_blob;
+                self.fleet.agent.cfg.trusted = disk.agent.trusted;
+            }
         }
-        if self.fleet.agent.cfg.port == 0 {
-            self.fleet.agent.status = "некорректный порт".into();
+        if !self.fleet.agent.cfg.has_pinned_controller() {
+            self.fleet.agent.status = "импортируйте файл подключения .fleet (нужны сертификат и fingerprint)".into();
             return;
         }
         let secret = match self.agent_secret() {
             Some(s) => s,
             None => {
-                self.fleet.agent.status = "введите секрет подключения".into();
+                self.fleet.agent.status = "нет индивидуального секрета Agent".into();
                 return;
             }
         };
         if self.fleet.agent.cfg.name.trim().is_empty() {
             self.fleet.agent.cfg.name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Агент".into());
         }
-        // Секрет на диск — только DPAPI-blob; открытый текст стираем.
+        // Секрет из ручного ввода — явная операция: сохранить DPAPI-blob до
+        // отправки EnrollmentRequest, а не полагаться на обычное сохранение.
         if !self.fleet.agent.secret_plain.is_empty() {
-            match crate::vinteo::credentials::protect(&self.fleet.agent.secret_plain) {
-                Ok(blob) => self.fleet.agent.cfg.secret_blob = Some(blob),
+            let blob = match crate::vinteo::credentials::protect(&self.fleet.agent.secret_plain) {
+                Ok(blob) => blob,
                 Err(e) => {
                     self.fleet.agent.status = format!("секрет не сохранён: {e}");
                     return;
                 }
+            };
+            let Some(path) = self.fleet.agent.cfg.source_path.clone() else {
+                self.fleet.agent.status = "секрет не сохранён: профиль не найден".into();
+                return;
+            };
+            if let Err(e) = fleet::config::persist_agent_secret(
+                &path,
+                &blob,
+                false,
+                &self.fleet.agent.cfg.controller_id,
+            ) {
+                self.fleet.agent.status = format!("секрет не сохранён: {e}");
+                return;
             }
+            self.fleet.agent.cfg.agent_secret_blob = Some(blob);
+            self.fleet.agent.cfg.trusted = false;
+            self.fleet.agent.secret_plain.clear();
         }
         let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
-        self.fleet.agent.secret_plain.clear();
         let (tx, rx) = std::sync::mpsc::sync_channel(fleet::agent::AGENT_EVENT_QUEUE);
         let c = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
@@ -985,7 +1895,7 @@ impl App {
                     if self.fleet.agent.handle.is_none() && btn(ui, "Сохранить настройки", GRAY).clicked() {
                         if !self.fleet.agent.secret_plain.is_empty() {
                             match crate::vinteo::credentials::protect(&self.fleet.agent.secret_plain) {
-                                Ok(blob) => self.fleet.agent.cfg.secret_blob = Some(blob),
+                                Ok(blob) => self.fleet.agent.cfg.agent_secret_blob = Some(blob),
                                 Err(e) => self.fleet.agent.status = format!("секрет не сохранён: {e}"),
                             }
                         }
@@ -1038,9 +1948,23 @@ impl fleet::AgentUi {
             AgentLinkState::Disconnected => "не подключено".into(),
             AgentLinkState::Connecting => "подключение…".into(),
             AgentLinkState::Connected => "подключено".into(),
+            AgentLinkState::AwaitingApproval => "ожидается разрешение оператора".into(),
+            AgentLinkState::StoppedByServer => "отключено управляющим сервером".into(),
+            AgentLinkState::Removed => "устройство удалено".into(),
             AgentLinkState::Error => "ошибка".into(),
             AgentLinkState::Incompatible => "несовместимая версия".into(),
         }
+    }
+}
+
+/// Предзаполненное имя не считается пользовательским, пока оператор не изменил
+/// его относительно имени, которое прислал Agent.
+fn operator_name_override(edited: &str, agent_name: &str) -> Option<String> {
+    let edited = edited.trim();
+    if edited.is_empty() || edited == agent_name.trim() {
+        None
+    } else {
+        Some(edited.to_string())
     }
 }
 
@@ -1055,6 +1979,8 @@ fn state_color(state: AgentConnectionState) -> egui::Color32 {
 fn agent_state_color(state: AgentLinkState) -> egui::Color32 {
     match state {
         AgentLinkState::Connected => GREEN,
+        AgentLinkState::AwaitingApproval => BLUE,
+        AgentLinkState::StoppedByServer | AgentLinkState::Removed => INSERT,
         AgentLinkState::Connecting | AgentLinkState::Disconnected => GRAY,
         AgentLinkState::Error | AgentLinkState::Incompatible => RED,
     }
@@ -1064,10 +1990,51 @@ fn yn(v: bool) -> &'static str {
     if v { "да" } else { "нет" }
 }
 
+fn relative_time(unix: u64) -> String {
+    let now = fleet::enrollment::now_unix();
+    if now <= unix {
+        return "только что".into();
+    }
+    let secs = now - unix;
+    if secs < 60 {
+        format!("{secs} с назад")
+    } else if secs < 3600 {
+        format!("{} мин назад", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} ч назад", secs / 3600)
+    } else {
+        format!("{} дн назад", secs / 86_400)
+    }
+}
+
 fn capability_label(c: fleet::protocol::Capability) -> &'static str {
     match c {
         fleet::protocol::Capability::Detected => "найден",
         fleet::protocol::Capability::Unavailable => "нет",
         fleet::protocol::Capability::Unknown => "неизвестно",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::operator_name_override;
+
+    #[test]
+    fn prefilled_agent_name_is_not_operator_override() {
+        assert_eq!(operator_name_override("Планшет 01", "Планшет 01"), None);
+        assert_eq!(operator_name_override("  Планшет 01  ", "Планшет 01"), None);
+        assert_eq!(operator_name_override("", "Планшет 01"), None);
+    }
+
+    #[test]
+    fn edited_approval_name_becomes_operator_override() {
+        assert_eq!(
+            operator_name_override("Кабинет 204", "Планшет 01"),
+            Some("Кабинет 204".into())
+        );
+        assert_eq!(
+            operator_name_override("Другое имя", "Планшет 01"),
+            Some("Другое имя".into())
+        );
     }
 }

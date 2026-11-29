@@ -32,7 +32,8 @@ pub(crate) struct Config {
     pub(crate) background: String,
     /// Тёмная тема операторского окна (3.0). Светлая — по умолчанию.
     pub(crate) dark: bool,
-    /// Режим приложения: classic / controller / agent (применяется после перезапуска).
+    /// Режим приложения: controller / agent (применяется после перезапуска).
+    /// Устаревшее значение classic читается как controller.
     pub(crate) app_mode: String,
 }
 
@@ -61,7 +62,7 @@ impl Default for Config {
             audio_volume: 100,
             background: String::new(),
             dark: false,
-            app_mode: "classic".into(),
+            app_mode: "controller".into(),
         }
     }
 }

@@ -27,6 +27,7 @@ fn restart_backoff(previous_crashes: u32, ran_for: Duration) -> (u32, Duration) 
 
 /// Точная команда в HKCU\...\Run. Форматирование отделено от настоящей записи в реестр,
 /// чтобы тесты не трогали настройки автозапуска.
+#[allow(dead_code)] // Старый автозапуск сервера отключён от UI; код сохранён для истории.
 fn autostart_command(exe: &std::path::Path) -> String {
     format!("\"{}\" --watchdog --server", exe.display())
 }
@@ -128,6 +129,62 @@ pub fn autostart_enabled() -> bool {
 
 /// Включить / выключить автозапуск: сторож с сервером при входе текущего пользователя.
 /// Пишем через Windows API, а не запуском `reg.exe` — так делают обычные программы.
+/// Разобрать старую запись автозапуска без обращения к реестру.
+/// `Migrate` — это именно этот EXE и именно устаревший сценарий `--watchdog --server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyAutostart {
+    Absent,
+    Keep,
+    Migrate,
+}
+
+pub fn classify_legacy_autostart(value: Option<&str>, current_exe: &std::path::Path) -> LegacyAutostart {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return LegacyAutostart::Absent;
+    };
+    // Старый автозапуск всегда записывал путь в кавычках. Неизвестные формы не трогаем.
+    let Some(rest) = value.strip_prefix('"') else {
+        return LegacyAutostart::Keep;
+    };
+    let Some(end) = rest.find('"') else {
+        return LegacyAutostart::Keep;
+    };
+    let exe = std::path::Path::new(&rest[..end]);
+    if !same_executable(exe, current_exe) {
+        return LegacyAutostart::Keep;
+    }
+    let args: Vec<&str> = rest[end + 1..].split_whitespace().collect();
+    if args.contains(&"--watchdog") && args.contains(&"--server") {
+        LegacyAutostart::Migrate
+    } else {
+        LegacyAutostart::Keep
+    }
+}
+
+fn same_executable(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let normalize = |p: &std::path::Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    normalize(a) == normalize(b)
+}
+
+/// Безопасно убрать старую запись автозапуска, только если она принадлежит
+/// текущему EXE и содержит устаревший сценарий `--watchdog --server`.
+pub fn migrate_legacy_autostart() -> Result<bool, String> {
+    let value = crate::registry::get(RUN_KEY, RUN_VALUE);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if classify_legacy_autostart(value.as_deref(), &exe) != LegacyAutostart::Migrate {
+        return Ok(false);
+    }
+    crate::registry::delete(RUN_KEY, RUN_VALUE)?;
+    log("Устаревший автозапуск --watchdog --server удалён для текущего Presentator");
+    Ok(true)
+}
+
+#[allow(dead_code)] // Настройка убрана из UI: старый сервер не запускается автоматически.
 pub fn set_autostart(on: bool) -> Result<(), String> {
     if on {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -211,6 +268,47 @@ mod tests {
     fn stage13_crash_counter_cannot_overflow_or_disable_throttling() {
         assert_eq!(restart_backoff(u32::MAX, Duration::ZERO),
             (u32::MAX, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn legacy_autostart_migration_targets_only_this_exe_and_old_scenario() {
+        let exe = std::path::Path::new(r"C:\Apps\Presentator\presentator.exe");
+        let own_old = format!("\"{}\" --watchdog --server", exe.display());
+        assert_eq!(
+            super::classify_legacy_autostart(Some(&own_old), exe),
+            super::LegacyAutostart::Migrate
+        );
+        assert_eq!(super::classify_legacy_autostart(None, exe), super::LegacyAutostart::Absent);
+        assert_eq!(super::classify_legacy_autostart(Some(""), exe), super::LegacyAutostart::Absent);
+
+        // Другой EXE (например, отдельно установленная стабильная версия) не трогаем.
+        let foreign = r#""C:\Another\Presentator\presentator.exe" --watchdog --server"#;
+        assert_eq!(
+            super::classify_legacy_autostart(Some(foreign), exe),
+            super::LegacyAutostart::Keep
+        );
+        // Тот же EXE, но не старый сценарий — не трогаем.
+        let agent = format!("\"{}\" --mode agent", exe.display());
+        assert_eq!(
+            super::classify_legacy_autostart(Some(&agent), exe),
+            super::LegacyAutostart::Keep
+        );
+        let future = format!("\"{}\" --watchdog", exe.display());
+        assert_eq!(
+            super::classify_legacy_autostart(Some(&future), exe),
+            super::LegacyAutostart::Keep
+        );
+        // Неизвестный формат значения не удаляем.
+        assert_eq!(
+            super::classify_legacy_autostart(Some("presentator.exe --watchdog --server"), exe),
+            super::LegacyAutostart::Keep
+        );
+        // Регистр пути не важен.
+        let upper = format!("\"{}\" --watchdog --server", exe.display().to_string().to_uppercase());
+        assert_eq!(
+            super::classify_legacy_autostart(Some(&upper), exe),
+            super::LegacyAutostart::Migrate
+        );
     }
 
     #[test]

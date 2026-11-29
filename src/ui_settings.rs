@@ -11,21 +11,18 @@ impl App {
                 ui.label(RichText::new("Настройки").size(18.0).strong());
 
                 section(ui, "Режим приложения");
-                let current = fleet::AppMode::parse(&self.cfg.app_mode).unwrap_or(fleet::AppMode::Classic);
+                let current = fleet::AppMode::parse(&self.cfg.app_mode).unwrap_or(fleet::AppMode::Controller);
                 let mut choice = current;
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut choice, fleet::AppMode::Classic, "Classic");
                     ui.radio_value(&mut choice, fleet::AppMode::Controller, "Controller");
                     ui.radio_value(&mut choice, fleet::AppMode::Agent, "Agent");
                 });
                 if choice != current {
-                    self.cfg.app_mode = choice.as_str().into();
-                    self.save_cfg();
-                    self.ui.status = "Режим применён после перезапуска программы".into();
+                    self.request_mode_switch(choice);
                 }
                 ui.label(
                     RichText::new(format!(
-                        "Сейчас: {}. Classic — обычный Presentator, Controller — управление агентами, Agent — экран показа. Смена режима — после перезапуска; аргумент --mode важнее настройки.",
+                        "Сейчас: {}. Переключение выполняется в этом же окне; при работающих подсистемах потребуется подтверждение. Controller — полный Presentator: презентации, ВКС, Fleet и агенты. Agent — облегчённый экран управляемого устройства.",
                         current.label()
                     ))
                     .size(11.5)
@@ -96,9 +93,7 @@ impl App {
                 ui.checkbox(&mut self.cfg.windowed, "Сцена и показ в окне, а не на весь экран (только для теста на одном компьютере)");
 
                 section(ui, "PDF — движок отрисовки");
-                ui.label(if self.net.connected {
-                    "Настройка презентационного компьютера. Изменение отправляется на сервер."
-                } else { "Движок PDF на этом компьютере." });
+                ui.label("Движок PDF на этом компьютере.");
                 let state = self.view();
                 if let Some(engine) = state.pdf_engine.as_deref() {
                     let current_engine = render::PdfEngine::from_config(engine);
@@ -111,25 +106,13 @@ impl App {
                         self.act(Cmd::SetPdfEngine { engine: choice.as_str().into() });
                     }
                 } else {
-                    ui.label("Обновите сервер для удалённого выбора PDF-движка.");
+                    ui.label("Движок PDF ещё не определён.");
                 }
                 if let Some(error) = state.pdf_engine_error {
-                    ui.label(RichText::new(format!("PDFium на компьютере показа недоступен: {error}")).color(RED));
+                    ui.label(RichText::new(format!("PDFium на этом компьютере недоступен: {error}")).color(RED));
                 }
-                if self.net.connected {
+                if !state.message.is_empty() {
                     ui.label(&state.message);
-                }
-
-                section(ui, "Запуск");
-                let mut auto = self.net.autostart;
-                let resp = ui.checkbox(&mut auto, "Запускать сервер при входе в Windows (с самовосстановлением после сбоя)").on_hover_text(
-                    r"Сервер стартует сам при входе в Windows. Сторож следит за ним: упал или завис — перезапустит, с тем же списком. Закрыли сервер сами — сторож тоже завершится. Журнал: %APPDATA%\presenter\watchdog.log",
-                );
-                if resp.changed() {
-                    match watchdog::set_autostart(auto) {
-                        Ok(()) => self.net.autostart = auto,
-                        Err(e) => self.ui.status = format!("Не удалось изменить автозапуск: {e}"),
-                    }
                 }
 
                 section(ui, "Управление");

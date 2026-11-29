@@ -18,7 +18,6 @@ pub(crate) fn ui_card() -> egui::Frame {
 pub(crate) enum NavIcon {
     List,
     Play,
-    Net,
     /// ВКС: видеокамера.
     Vks,
     Sliders,
@@ -70,18 +69,6 @@ fn nav_icon(p: &egui::Painter, r: egui::Rect, kind: NavIcon, color: Color32) {
                 color,
                 egui::Stroke::NONE,
             ));
-        }
-        NavIcon::Net => {
-            let a = r.left_center() + egui::vec2(4.0, 0.0);
-            let b = r.center() + egui::vec2(0.0, -5.0);
-            let c = r.right_center() + egui::vec2(-4.0, 0.0);
-            let line = egui::Stroke::new(1.4_f32, color);
-            for (x, y) in [(a, b), (b, c), (a, c)] {
-                p.line_segment([x, y], line);
-            }
-            for q in [a, b, c] {
-                p.circle_filled(q, 2.6, color);
-            }
         }
         // Видеокамера: корпус, объектив и «луч» съёмки.
         NavIcon::Vks => {
@@ -180,11 +167,11 @@ pub(crate) fn configure_operator_style(ctx: &egui::Context) {
 /// Справка: разделы и строки «что — как».
 pub(crate) const HELP: &[(&str, &[(&str, &str)])] = &[
     ("С чего начать", &[
-        ("Сервер", "Компьютер, который выводит показ: «Сеть», затем «Запустить сервер». На мониторе показа сразу появляется фон."),
-        ("Клиент", "Компьютер оператора: «Сеть», затем выбрать сервер из списка (или ввести IP, порт, пароль) и нажать «Подключиться». Дальше всё, что вы делаете, выполняется на сервере."),
-        ("Добавить файлы", "Кнопка «Добавить» или перетащить файлы в окно. PDF, PowerPoint (pptx, ppt, ppsx, pps), картинки (png, jpg, bmp, gif, webp — открываются как презентация из одного слайда, анимированная GIF движется), видео (mp4, mov, mkv, webm, avi, wmv и др.). У клиента файлы уходят на сервер."),
+        ("Controller", "Основной компьютер: добавьте файлы, выберите монитор показа и запускайте презентации локально. Управляемые экраны подключаются как Agent."),
+        ("Agent", "Компьютер показа или планшет: запустите Presentator Agent и подключите его к Controller по файлу .fleet на вкладке «Агенты»."),
+        ("Добавить файлы", "Кнопка «Добавить» или перетащить файлы в окно. PDF, PowerPoint (pptx, ppt, ppsx, pps), картинки (png, jpg, bmp, gif, webp — открываются как презентация из одного слайда, анимированная GIF движется), видео (mp4, mov, mkv, webm, avi, wmv и др.)."),
         ("Открыть", "Двойной щелчок по файлу, кнопка «Показать» или Enter по выбранному. Shift+1…9 — файл с этим номером в списке."),
-        ("Порядок", "«Вверх» / «Вниз» двигают выбранный файл, «Удалить» убирает его, «Очистить» — весь список. Список сервера сохраняется и после перезапуска."),
+        ("Порядок", "«Вверх» / «Вниз» двигают выбранный файл, «Удалить» убирает его, «Очистить» — весь список. Список сохраняется и после перезапуска."),
     ]),
     ("Клавиши показа", &[
         ("Стрелки вправо и вниз, PageDown", "Вперёд (кликер). В PowerPoint — следующий шаг анимации."),
@@ -198,7 +185,7 @@ pub(crate) const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Двойной Esc", "На экране показа: закрыть показ. На часах или таймере — вернуть фон. На фоне — убрать сцену. Одиночный Esc ничего не делает."),
         ("Кнопка с клавиатурой", "Зелёная — клавиши в окне программы управляют показом. Серая — не управляют (на самом экране показа клавиши работают всегда)."),
     ]),
-    ("Экран сервера: фон, часы, таймер", &[
+    ("Экран Controller: фон, часы, таймер", &[
         ("Фон", "Закрыть показ и оставить на экране показа фоновую картинку."),
         ("Часы", "Крупные часы с датой на экране показа. Открытие презентации возвращает фон."),
         ("Таймер", "Таймер на экране показа; внизу окна появляется строка управления."),
@@ -229,18 +216,16 @@ pub(crate) const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Повтор видео", "Значок круговой стрелки справа в строке видео: синий — видео идёт по кругу, после конца сразу начинается заново (фон не появляется). По умолчанию выключен; переключать можно и во время показа. Запоминается в списке сервера."),
         ("Закрыть показ", "Кнопка «Закрыть показ», Shift+0 или двойной Esc на экране показа. На экране показа остаётся фон."),
     ]),
-    ("Сеть, состояние сервера, резерв", &[
-        ("Индикатор вверху", "Зелёный — норма, жёлтый — внимание, красный — проблема. Щелчок — показатели сервера: процессор, память, видеокарта, мониторы, связь."),
-        ("Красная полоса", "Проблема на сервере или пропала связь. Клиент сам переподключается (до 15 попыток), можно сразу перейти на резерв."),
-        ("Резервный сервер", "«Сеть», затем «Резервный сервер»: выбрать из списка или «Добавить…» — ввести название, IP, порт и пароль сервера, которого в списке ещё нет. Файлы можно сразу дублировать на него. «Переключиться на резерв» откроет там тот же файл на том же слайде."),
-        ("Сохранённые серверы", "Сервер запоминается после успешного подключения. «Забыть» убирает его из списка."),
+    ("Fleet и Agent", &[
+        ("Вкладка «Агенты»", "Запуск Fleet-сервера, файл подключения, зарегистрированные устройства, ручное подтверждение и локальный тестовый стенд. Сервер запускается только вручную."),
+        ("Файл .fleet", "Экспортируется на вкладке «Агенты» и импортируется в Presentator Agent. Содержит адрес Controller, сертификат, fingerprint и приглашение."),
+        ("Доверие", "После регистрации каждый Agent использует индивидуальный DPAPI-секрет. Повторное подключение не требует файла; удаление требует новой регистрации."),
+        ("Удалённый показ", "Управление презентациями на Agent находится в разработке. Локальный показ Controller от этого не зависит."),
     ]),
-    ("Настройки сервера", &[
-        ("Монитор для показа", "«Сеть», затем «Монитор для показа»: основной или любой из подключённых (на компьютере с одним монитором — он же). Отключили выбранный — показ идёт на основном."),
-        ("Автозапуск", "Галочка «Запускать сервер при входе в Windows»: сервер стартует сам и перезапускается при сбое или зависании."),
-        ("Фон экрана показа", "Вкладка «Сеть» или правый щелчок по кнопке «Фон»: «Выбрать фон…» — картинка (PNG, JPG, BMP) или анимация (GIF, анимированные WebP и PNG). С клиента она уходит на сервер. Новый фон заменяет прежний; «Стандартный фон» — вернуть встроенный. Видео фоном не ставится — сделайте из ролика GIF любым конвертером (лучше до 1280 точек по ширине и 10–20 секунд)."),
-        ("Брандмауэр", "При первом запуске сервера Windows спросит разрешение — разрешите, иначе клиенты с других компьютеров не подключатся."),
-        ("Порт и пароль", "По умолчанию 14999 и default_password; должны совпадать на сервере и клиенте."),
+    ("Настройки Controller", &[
+        ("Монитор для показа", "Основной или любой из подключённых мониторов этого компьютера. Отключили выбранный — показ идёт на основном."),
+        ("Фон экрана показа", "Правый щелчок по кнопке «Фон»: «Выбрать фон…» — картинка (PNG, JPG, BMP) или анимация (GIF, анимированные WebP и PNG). Новый фон заменяет прежний; «Стандартный фон» — вернуть встроенный."),
+        ("Vinteo", "Сетевые настройки ВКС находятся в разделе «Видеоконференцсвязь (Vinteo)» и не связаны с Fleet."),
     ]),
 ];
 
@@ -358,6 +343,7 @@ pub(crate) fn video_label(v: &VideoInfo) -> (String, Color32) {
     }
 }
 
+#[allow(dead_code)] // Используется старыми сетевыми окнами, скрытыми в новой архитектуре.
 pub(crate) fn level_color(level: health::Level) -> Color32 {
     match level {
         health::Level::Ok => GREEN,
@@ -425,6 +411,7 @@ pub(crate) fn indicator(ui: &mut egui::Ui, color: Color32, text: &str) {
 
 impl App {
     /// Красная полоса под верхней панелью, пока у сервера проблема.
+    #[allow(dead_code)] // Старый сетевой баннер: код сохранён, из UI не вызывается.
     pub(crate) fn alarm_bar(&mut self, ctx: &egui::Context) {
         let problems: Vec<String> = if let (false, Some(reason)) = (self.net.connected, &self.net.lost) {
             // Общую причину «соединение потеряно» не повторяем, конкретную (например, «не отвечает») — показываем.
@@ -475,6 +462,7 @@ impl App {
     }
 
     /// Окно с показателями сервера.
+    #[allow(dead_code)] // Старое окно диагностики сервера.
     pub(crate) fn health_window(&mut self, ctx: &egui::Context) {
         if !self.ui.health_open {
             return;
@@ -606,33 +594,6 @@ impl App {
                 self.save_cfg();
             }
             ui.add_space(2.0);
-            if self.net.connected || self.net.server_online {
-                // Состояние сервера: зелёный — норма, жёлтый — внимание, красный — проблема.
-                let (level, rows) = self.health_rows();
-                let who = if self.net.connected {
-                    let name = self.cfg.name.trim();
-                    if name.is_empty() { format!("Оператор: {}", self.cfg.ip.trim()) } else { format!("Оператор: {name}") }
-                } else {
-                    format!("Сервер показа ({} кл.)", self.net.clients)
-                };
-                let state = match (level, rows.is_empty()) {
-                    (_, true) => "нет данных",
-                    (health::Level::Ok, _) => "норма",
-                    (health::Level::Warn, _) => "внимание",
-                    (health::Level::Bad, _) => "проблема",
-                };
-                let color = if rows.is_empty() { OFF } else { level_color(level) };
-                // Кружок рисуем сами: в шрифте egui нет символа «●».
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 6.0, color);
-                let resp = ui.add(egui::Button::new(RichText::new(format!("{who}: {state}")).color(color)).frame(false).truncate());
-                if resp.on_hover_text("Показатели сервера: процессор, память, видеокарта, мониторы, связь").clicked() {
-                    self.ui.health_open = !self.ui.health_open;
-                }
-            } else {
-                indicator(ui, OFF, "Сервер: офлайн");
-                indicator(ui, OFF, "Клиент: не подключен");
-            }
             // Справа — действия со списком (на «Презентациях» и «Плеере»).
             if matches!(self.ui.tab, Tab::List | Tab::Player) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -642,7 +603,7 @@ impl App {
                         let (n, what) = if player { (view.audio.tracks.len(), "музыки из плеера") } else { (view.items.len(), "презентаций") };
                         if n > 0 {
                             let cmd = if player { Cmd::AudioClear } else { Cmd::Clear };
-                            self.ui.confirm = Some((format!("Очистить список: удалить все файлы {what} ({n} шт.)? Файлы удалятся и на сервере."), "Очистить", cmd));
+                            self.ui.confirm = Some((format!("Очистить список: удалить все файлы {what} ({n} шт.)?"), "Очистить", cmd));
                         }
                     }
                     let sel = if player {
@@ -664,10 +625,12 @@ impl App {
 
     /// Статус и команда восстановления фокуса видны оператору для удалённого показа.
     pub(crate) fn ppt_focus_bar(&mut self, ctx: &egui::Context, view: &StateMsg) {
-        if !self.net.connected || view.active.is_none() { return; }
-        // «Всё в порядке» не занимает строку: место дороже. Полоса появляется,
-        // только когда фокус потерян или восстанавливается.
-        if matches!(view.ppt_focus, PptFocus::Ok | PptFocus::Unknown) { return; }
+        if view.active.is_none() {
+            return;
+        }
+        // «Всё в порядке» — компактная зелёная строка; Unknown при открытии
+        // материала не выдаём за успешную активацию.
+        if matches!(view.ppt_focus, PptFocus::Unknown) { return; }
         let (notice, window, can_restore, color) = {
             let tint = |light: Color32, dark: Color32| if is_dark() { dark } else { light };
             match &view.ppt_focus {
@@ -752,7 +715,7 @@ impl App {
             if ui.add_enabled(self.ui.selected.is_some(), cbutton("Удалить", GRAY)).clicked() {
                 if let Some(id) = self.ui.selected {
                     let name = view.items.iter().find(|i| i.id == id).map(|i| i.name.clone()).unwrap_or_default();
-                    self.ui.confirm = Some((format!("Удалить «{name}» из списка? Файл удалится и на сервере."), "Удалить", Cmd::Remove { id }));
+                    self.ui.confirm = Some((format!("Удалить «{name}» из списка?"), "Удалить", Cmd::Remove { id }));
                 }
             }
         });
@@ -912,33 +875,21 @@ impl App {
             });
         });
         ui.add_space(20.0);
-        let items: Vec<(Tab, &str, NavIcon)> = if self.mode == fleet::AppMode::Controller {
-            // В Controller классические разделы показа скрыты.
-            vec![(Tab::Agents, "Агенты", NavIcon::Vks), (Tab::Settings, "Настройки", NavIcon::Sliders)]
-        } else {
-            vec![
-                (Tab::List, "Презентации", NavIcon::List),
-                (Tab::Player, "Плеер", NavIcon::Play),
-                (Tab::Net, "Сеть", NavIcon::Net),
-                (Tab::Vinteo, "ВКС", NavIcon::Vks),
-                (Tab::Settings, "Настройки", NavIcon::Sliders),
-            ]
-        };
+        let items: Vec<(Tab, &str, NavIcon)> = vec![
+            (Tab::List, "Презентации", NavIcon::List),
+            (Tab::Player, "Плеер", NavIcon::Play),
+            (Tab::Vinteo, "ВКС", NavIcon::Vks),
+            (Tab::Agents, "Агенты", NavIcon::Vks),
+            (Tab::Settings, "Настройки", NavIcon::Sliders),
+        ];
         for (tab, label, icon) in items {
             if nav_item(ui, label, icon, self.ui.tab == tab).clicked() && self.ui.tab != tab {
-                if tab == Tab::Net {
-                    self.merge_servers_from_disk();
-                }
                 self.ui.tab = tab;
             }
             ui.add_space(2.0);
         }
-        // Низ меню: что играет и состояние сервера.
+        // Низ меню: что играет и объём локального списка.
         ui.add_space((ui.available_height() - 96.0).max(8.0));
-        if self.mode == fleet::AppMode::Controller {
-            ui.label(RichText::new("Режим Controller").size(11.0).color(ui_muted()));
-        }
-        if self.mode == fleet::AppMode::Classic {
         if let Some((text, color)) = now_playing(&view.audio) {
             ui.label(RichText::new(text).size(11.0).color(color));
             if ui.add(cbutton("Стоп", RED)).clicked() {
@@ -946,40 +897,15 @@ impl App {
             }
             ui.add_space(4.0);
         }
-        let (text, color) = self.sidebar_status();
-        let resp = ui.add(
-            egui::Button::new(RichText::new(text).size(11.5).color(color))
-                .fill(ui_surface_alt())
-                .corner_radius(10.0)
-                .min_size(egui::vec2(ui.available_width(), 30.0)),
+        ui.label(
+            RichText::new(format!(
+                "Презентации: {} · музыка: {}",
+                view.items.len(),
+                view.audio.tracks.len()
+            ))
+            .size(11.0)
+            .color(ui_muted()),
         );
-        if resp.on_hover_text("Показатели сервера: процессор, память, видеокарта, мониторы, связь").clicked()
-            && (self.net.connected || self.net.server_online)
-        {
-            self.ui.health_open = !self.ui.health_open;
-        }
-        }
-    }
-
-    /// Короткая строка состояния для левого меню.
-    fn sidebar_status(&self) -> (String, Color32) {
-        if self.net.connected {
-            let (level, rows) = self.health_rows();
-            if rows.is_empty() {
-                ("Сервер: нет данных".into(), OFF)
-            } else {
-                let state = match level {
-                    health::Level::Ok => "норма",
-                    health::Level::Warn => "внимание",
-                    health::Level::Bad => "проблема",
-                };
-                (format!("Сервер: {state}"), level_color(level))
-            }
-        } else if self.net.server_online {
-            (format!("Сервер: {} кл.", self.net.clients), GREEN)
-        } else {
-            ("Сервер: офлайн".into(), OFF)
-        }
     }
 
     /// Заголовок раздела: место прежних вкладок (сами вкладки — в левом меню).
@@ -987,17 +913,12 @@ impl App {
         let (title, subtitle) = match self.ui.tab {
             Tab::List => (
                 "Презентации",
-                format!(
-                    "{} · {}",
-                    view.items.len(),
-                    if self.net.connected { "список сервера" } else { "локальный список" }
-                ),
+                format!("{} · локальный список", view.items.len()),
             ),
-            Tab::Player => ("Плеер", format!("{} трек(ов) · звук на компьютере показа", view.audio.tracks.len())),
-            Tab::Net => ("Сеть", "сервер, клиент, резерв и дублирование файлов".into()),
+            Tab::Player => ("Плеер", format!("{} трек(ов) · локальный звук", view.audio.tracks.len())),
             Tab::Vinteo => ("ВКС", "вызовы абонентов через кодек Vinteo".into()),
             Tab::Agents => ("Агенты", "подключённые экраны показа и диагностика".into()),
-            Tab::Settings => ("Настройки", "оформление, экран показа, запуск и журнал".into()),
+            Tab::Settings => ("Настройки", "оформление, экран показа и журнал".into()),
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).size(18.0).strong().color(ui_ink()));
@@ -1303,6 +1224,7 @@ impl App {
     }
 
     /// Жёлтая полоса у клиента: версия программы на сервере другая — часть кнопок может не работать.
+    #[allow(dead_code)] // Предупреждение о версии удалённого сервера.
     pub(crate) fn version_bar(&mut self, ctx: &egui::Context) {
         let ours = env!("CARGO_PKG_VERSION");
         if !self.net.connected || !self.ui.got_state || self.ui.version_hidden || self.net.remote.version == ours {

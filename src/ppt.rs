@@ -24,6 +24,8 @@ pub enum PptEvent {
     ZoomFailed(String),
     /// Видео и звук на текущем слайде (номер слайда с единицы) — их можно запускать без мыши.
     Media(usize, Vec<Media>),
+    /// Ответ на `Host::activate`: COM `Activate` действительно завершился (успех или ошибка).
+    ActivateCompleted { request_id: u64, result: Result<(), String> },
     Error(String),
 }
 
@@ -53,8 +55,9 @@ enum Req {
     Prev,
     /// Перейти к слайду (с единицы).
     Goto(usize),
-    /// Вывести слайд-шоу на передний план.
-    Show,
+    /// Подтверждаемая активация окна показа: ответ придёт событием `ActivateCompleted`
+    /// с тем же `request_id` (и поколением показа `gen`).
+    Activate { gen: u64, request_id: u64 },
     /// Сохранить слайд крупной картинкой: слайд, ширина, файл.
     Zoom(usize, u32, PathBuf),
     /// Указатель мыши в слайд-шоу: 3 — всегда скрыт, 4 — стрелка при движении.
@@ -66,6 +69,21 @@ enum Req {
 }
 
 #[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GuiThreadInfo {
+    cb_size: u32,
+    flags: u32,
+    hwnd_active: isize,
+    hwnd_focus: isize,
+    hwnd_capture: isize,
+    hwnd_menu_owner: isize,
+    hwnd_move_size: isize,
+    hwnd_caret: isize,
+    rc_caret: [i32; 4],
+}
+
+#[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
     fn AllowSetForegroundWindow(pid: u32) -> i32;
@@ -73,11 +91,16 @@ extern "system" {
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn IsWindow(hwnd: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn GetWindowRect(hwnd: isize, rect: *mut i32) -> i32;
     fn GetForegroundWindow() -> isize;
     fn GetAncestor(hwnd: isize, flags: u32) -> isize;
     fn GetWindowTextW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
     fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn SetFocus(hwnd: isize) -> isize;
+    fn GetGUIThreadInfo(tid: u32, info: *mut GuiThreadInfo) -> i32;
     fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
@@ -93,17 +116,136 @@ extern "system" { fn GetCurrentThreadId() -> u32; }
 #[cfg(windows)]
 unsafe fn activate_existing_window(hwnd: isize) {
     if hwnd == 0 || IsWindow(hwnd) == 0 { return; }
-    let foreground = GetForegroundWindow();
     let current_thread = GetCurrentThreadId();
+    let foreground = GetForegroundWindow();
     let foreground_thread = if foreground != 0 { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) } else { 0 };
-    let attached = foreground_thread != 0 && foreground_thread != current_thread
+    let target_thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+    // Для SetForegroundWindow полезно присоединиться к потоку текущего
+    // foreground, а для SetFocus — именно к потоку целевого slideshow.
+    let attach_fg = foreground_thread != 0
+        && foreground_thread != current_thread
         && AttachThreadInput(current_thread, foreground_thread, 1) != 0;
+    let attach_target = target_thread != 0
+        && target_thread != current_thread
+        && target_thread != foreground_thread
+        && AttachThreadInput(current_thread, target_thread, 1) != 0;
+    AllowSetForegroundWindow(u32::MAX);
     const SW_RESTORE: i32 = 9;
     ShowWindow(hwnd, SW_RESTORE);
     BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
     SetActiveWindow(hwnd);
-    if attached { AttachThreadInput(current_thread, foreground_thread, 0); }
+    SetFocus(hwnd);
+    if attach_target { AttachThreadInput(current_thread, target_thread, 0); }
+    if attach_fg { AttachThreadInput(current_thread, foreground_thread, 0); }
+}
+
+/// Реальное окно сцены уже создано Windows и видимо. Поля stage.visible
+/// недостаточно: egui viewport появляется на кадр позже.
+pub fn stage_window_ready() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let hwnd = own_stage_window();
+        if hwnd == 0 || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let mut rect = [0i32; 4];
+        if GetWindowRect(hwnd, rect.as_mut_ptr()) == 0 {
+            return false;
+        }
+        rect[2] > rect[0] && rect[3] > rect[1]
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// Передний план принадлежит нашему процессу (главное окно Controller).
+/// Нужно, чтобы авто-восстановление не отбирало фокус у собственного интерфейса.
+pub fn foreground_is_own_process() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == std::process::id()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Главное окно действительно свёрнуто по данным Windows (`IsIconic`).
+/// HWND 0 — окна ещё нет, ждать нечего.
+pub fn main_window_minimized(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        hwnd == 0 || IsIconic(hwnd) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        true
+    }
+}
+
+/// HWND существует и принадлежит живому окну.
+pub fn slideshow_window_valid(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        hwnd != 0 && IsWindow(hwnd) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        hwnd != 0
+    }
+}
+
+/// Ограниченная диагностика клавиатурной цели: foreground != фокус ввода.
+#[cfg(windows)]
+pub fn focus_diagnostics(hwnd: isize) -> String {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let mut fg_class = [0u16; 64];
+        let n = GetClassNameW(foreground, fg_class.as_mut_ptr(), fg_class.len() as i32);
+        let fg_class = String::from_utf16_lossy(&fg_class[..n.max(0) as usize]);
+        let mut fg_pid = 0u32;
+        let fg_tid = GetWindowThreadProcessId(foreground, &mut fg_pid);
+        let target_tid = if hwnd != 0 { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) } else { 0 };
+        let mut focus = 0isize;
+        let mut active = 0isize;
+        let mut info = GuiThreadInfo {
+            cb_size: std::mem::size_of::<GuiThreadInfo>() as u32,
+            flags: 0,
+            hwnd_active: 0,
+            hwnd_focus: 0,
+            hwnd_capture: 0,
+            hwnd_menu_owner: 0,
+            hwnd_move_size: 0,
+            hwnd_caret: 0,
+            rc_caret: [0; 4],
+        };
+        let gti_ok = target_tid != 0 && GetGUIThreadInfo(target_tid, &mut info) != 0;
+        if gti_ok {
+            focus = info.hwnd_focus;
+            active = info.hwnd_active;
+        }
+        const GA_ROOT: u32 = 2;
+        let target_root = if hwnd != 0 { GetAncestor(hwnd, GA_ROOT) } else { 0 };
+        let focus_root = if focus != 0 { GetAncestor(focus, GA_ROOT) } else { 0 };
+        format!(
+            "target={hwnd:#x} target_tid={target_tid} fg={foreground:#x} fg_tid={fg_tid} fg_pid={fg_pid} fg_class={fg_class:?} gti={gti_ok} focus={focus:#x} focus_root={focus_root:#x} active={active:#x} target_root={target_root:#x} keyboard_ok={}",
+            focus != 0 && focus_root == target_root
+        )
+    }
+}
+
+#[cfg(not(windows))]
+pub fn focus_diagnostics(_hwnd: isize) -> String {
+    "focus diagnostics unavailable".into()
 }
 
 // COM не всегда отдаёт HWND показа через IDispatch. Для показа «в окне» подходит
@@ -267,6 +409,21 @@ mod slideshow_handle_tests {
     }
 }
 
+/// Запрос активации всё ещё относится к текущему показу. Проверяем и поколение моста
+/// (`sid`), и актуальное поколение Host: в очереди мог ждать запрос уже закрываемой
+/// презентации, пока `Req::Open` следующей ещё не обработан.
+#[cfg(any(windows, test))]
+fn activation_request_is_current(request_gen: u64, bridge_sid: u64, host_current: u64) -> bool {
+    request_gen != 0 && request_gen == bridge_sid && request_gen == host_current
+}
+
+/// Клавиатурный фокус действительно на целевом окне. Ошибка GetGUIThreadInfo
+/// и отсутствие hwndFocus — не успех (иначе координатор пропускал бы потерю ввода).
+#[cfg(any(windows, test))]
+fn focus_is_confirmed(gti_ok: bool, hwnd_focus: isize, focus_root: isize, target_root: isize) -> bool {
+    gti_ok && hwnd_focus != 0 && target_root != 0 && focus_root == target_root
+}
+
 /// Снимок фокуса активной Windows-сессии (никаких действий с окнами).
 pub enum FocusProbe {
     Focused,
@@ -276,7 +433,8 @@ pub enum FocusProbe {
 
 /// Сравниваем корневые окна, чтобы дочерние HWND слайд-шоу не давали ложную тревогу.
 /// Дескриптор показа берём из PowerPoint COM, не ищем случайное окно другого показа.
-pub fn probe_focus(slideshow: isize) -> FocusProbe {
+/// `allow_own_process` — для сцены/видео: любое окно Presentator считается своим.
+pub fn probe_focus(slideshow: isize, allow_own_process: bool) -> FocusProbe {
     #[cfg(windows)]
     unsafe {
         if slideshow == 0 || IsWindow(slideshow) == 0 {
@@ -289,15 +447,49 @@ pub fn probe_focus(slideshow: isize) -> FocusProbe {
         const GA_ROOT: u32 = 2;
         let root = GetAncestor(slideshow, GA_ROOT);
         let front_root = GetAncestor(foreground, GA_ROOT);
+        let target_tid = GetWindowThreadProcessId(root, std::ptr::null_mut());
+        let mut info = GuiThreadInfo {
+            cb_size: std::mem::size_of::<GuiThreadInfo>() as u32,
+            flags: 0,
+            hwnd_active: 0,
+            hwnd_focus: 0,
+            hwnd_capture: 0,
+            hwnd_menu_owner: 0,
+            hwnd_move_size: 0,
+            hwnd_caret: 0,
+            rc_caret: [0; 4],
+        };
+        let gti_ok = target_tid != 0 && GetGUIThreadInfo(target_tid, &mut info) != 0;
+        let focus_root = if gti_ok && info.hwnd_focus != 0 {
+            GetAncestor(info.hwnd_focus, GA_ROOT)
+        } else {
+            0
+        };
+        // Foreground на slideshow ещё не означает клавиатурный ввод: у PowerPoint
+        // может остаться фокус в обычном окне редактора. Ошибка GetGUIThreadInfo
+        // или отсутствие hwndFocus — не успех, а неизвестность: координатор запуска
+        // должен повторить активацию, а не считать фокус полученным.
         if root != 0 && root == front_root {
-            return FocusProbe::Focused;
+            if !gti_ok || info.hwnd_focus == 0 {
+                return FocusProbe::Unknown;
+            }
+            if focus_is_confirmed(gti_ok, info.hwnd_focus, focus_root, root) {
+                return FocusProbe::Focused;
+            }
+            return FocusProbe::Away {
+                hwnd: foreground,
+                title: "PowerPoint: фокус в другом окне".into(),
+            };
         }
         // Переднее окно нашего процесса (например, главное окно программы на сервере
         // с двумя мониторами) — не потеря фокуса: показ по-прежнему управляется
         // (клавиши в окне программы при включённой ⌨). Иначе обычная работа оператора
         // на сервере давала ложное «фокус сменился» у клиента.
         let mut owner = 0u32;
-        if GetWindowThreadProcessId(front_root, &mut owner) != 0 && owner == std::process::id() {
+        if GetWindowThreadProcessId(front_root, &mut owner) != 0
+            && owner == std::process::id()
+            && allow_own_process
+        {
             return FocusProbe::Focused;
         }
         let mut buf = [0u16; 160];
@@ -314,6 +506,7 @@ pub fn probe_focus(slideshow: isize) -> FocusProbe {
     #[cfg(not(windows))]
     {
         let _ = slideshow;
+        let _ = allow_own_process;
         FocusProbe::Unknown
     }
 }
@@ -323,7 +516,26 @@ pub fn probe_focus(slideshow: isize) -> FocusProbe {
 pub fn request_focus(slideshow: isize) {
     #[cfg(windows)]
     unsafe {
+        crate::jlog!("[PptFocus] request {}", focus_diagnostics(slideshow));
         activate_existing_window(slideshow);
+        crate::jlog!("[PptFocus] after {}", focus_diagnostics(slideshow));
+    }
+    #[cfg(not(windows))]
+    let _ = slideshow;
+}
+
+/// Убрать slideshow за сцену до готовности фона. Не активирует окно и не
+/// меняет его размер: пользователь видит фон, а не сырой кадр PowerPoint.
+pub fn hide_slideshow(slideshow: isize) {
+    #[cfg(windows)]
+    unsafe {
+        if slideshow != 0 && IsWindow(slideshow) != 0 {
+            const HWND_BOTTOM: isize = 1;
+            const SWP_NOSIZE: u32 = 0x0001;
+            const SWP_NOMOVE: u32 = 0x0002;
+            const SWP_NOACTIVATE: u32 = 0x0010;
+            SetWindowPos(slideshow, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        }
     }
     #[cfg(not(windows))]
     let _ = slideshow;
@@ -372,14 +584,20 @@ pub fn stage_topmost(on: bool) {
 /// антивирусы такое не любят.
 #[cfg(windows)]
 mod esc_hook {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    type Callback = Box<dyn Fn() + Send + Sync>;
-    static CALLBACK: OnceLock<Callback> = OnceLock::new();
+    type Callback = Arc<dyn Fn() + Send + Sync>;
+    static CALLBACK: OnceLock<Mutex<Option<Callback>>> = OnceLock::new();
+    static STARTED: OnceLock<()> = OnceLock::new();
+    static ESC_DOWN: AtomicBool = AtomicBool::new(false);
     pub static GRAB: AtomicBool = AtomicBool::new(false);
+    /// HWND текущего показа PowerPoint (0 — показа нет). Нужен, чтобы не путать
+    /// своё слайд-шоу с чужим окном PowerPoint и не перехватывать Esc в редакторе.
+    static SHOW: AtomicIsize = AtomicIsize::new(0);
 
     const VK_ESCAPE: u32 = 0x1B;
+    const GA_ROOT: u32 = 2;
     const MOD_NOREPEAT: u32 = 0x4000; // автоповтор зажатой клавиши — не новое нажатие
     const WM_HOTKEY: u32 = 0x0312;
     const PM_REMOVE: u32 = 1;
@@ -405,18 +623,75 @@ mod esc_hook {
         fn MsgWaitForMultipleObjects(count: u32, handles: *const isize, wait_all: i32, ms: u32, mask: u32) -> u32;
         fn GetForegroundWindow() -> isize;
         fn GetClassNameW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
     }
 
-    /// Окно слайд-шоу PowerPoint имеет класс screenClass.
-    unsafe fn slideshow_in_front() -> bool {
+    /// Кому принадлежит передний план: нашему показу или постороннему окну.
+    /// Полноэкранное слайд-шоу — класс `screenClass`, оконное — `PPTFrameClass`.
+    /// Поэтому решаем по HWND текущего показа, а не по одному классу окна.
+    fn esc_belongs_to_show(
+        own_process: bool,
+        show: isize,
+        show_pid: u32,
+        fg_owner: u32,
+        fg_root: isize,
+        fg_is_screen_class: bool,
+    ) -> bool {
+        if own_process {
+            return true;
+        }
+        if show != 0 {
+            return show_pid != 0 && fg_owner == show_pid && (fg_root == show || fg_root == 0);
+        }
+        // HWND показа ещё неизвестен (запуск): узнаём полноэкранное окно по классу.
+        fg_is_screen_class
+    }
+
+    /// Переднее окно принадлежит текущему показу (в т.ч. его дочернему окну ввода).
+    unsafe fn active_show_in_front() -> bool {
+        let fg = GetForegroundWindow();
+        if fg == 0 {
+            return false;
+        }
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(fg, &mut owner);
+        let show = SHOW.load(Ordering::SeqCst);
+        let mut show_pid = 0u32;
+        let root = if show != 0 {
+            GetWindowThreadProcessId(show, &mut show_pid);
+            GetAncestor(fg, GA_ROOT)
+        } else {
+            0
+        };
         let mut buf = [0u16; 32];
-        let n = GetClassNameW(GetForegroundWindow(), buf.as_mut_ptr(), buf.len() as i32);
-        n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "screenClass"
+        let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+        let screen_class =
+            n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "screenClass";
+        esc_belongs_to_show(
+            owner == std::process::id(),
+            show,
+            show_pid,
+            owner,
+            root,
+            screen_class,
+        )
+    }
+
+    pub fn set_show(hwnd: isize) {
+        SHOW.store(hwnd, Ordering::SeqCst);
     }
 
     pub fn install(cb: Callback) {
-        if CALLBACK.set(cb).is_err() {
-            return; // уже установлен
+        let slot = CALLBACK.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        if STARTED.set(()).is_err() {
+            return; // поток уже запущен, новый callback просто заменил старый
         }
         // Горячая клавиша приходит сообщением в очередь потока, который её занял.
         std::thread::spawn(|| unsafe {
@@ -425,31 +700,106 @@ mod esc_hook {
             loop {
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                     if msg.message == WM_HOTKEY && msg.wparam == HOTKEY_ID as usize {
-                        if let Some(cb) = CALLBACK.get() {
-                            cb();
+                        let was_down = ESC_DOWN.swap(true, Ordering::SeqCst);
+                        crate::jlog!("[PptEsc] WM_HOTKEY was_down={was_down}");
+                        // Один физический keydown; автоповтор удерживаемой Esc
+                        // не должен превращаться в двойное нажатие.
+                        if !was_down {
+                            let cb = CALLBACK
+                                .get()
+                                .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                            if let Some(cb) = cb {
+                                cb();
+                            }
                         }
                     }
                 }
+                if (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) == 0 {
+                    ESC_DOWN.store(false, Ordering::SeqCst);
+                }
                 let grab = GRAB.load(Ordering::SeqCst);
-                let want = grab && slideshow_in_front();
+                let want = grab && active_show_in_front();
                 if want && !registered {
                     // Не удалось (Esc занят другой программой) — попробуем на следующем круге.
-                    registered = RegisterHotKey(0, HOTKEY_ID, MOD_NOREPEAT, VK_ESCAPE) != 0;
+                    let ok = RegisterHotKey(0, HOTKEY_ID, MOD_NOREPEAT, VK_ESCAPE);
+                    registered = ok != 0;
+                    crate::jlog!(
+                        "[PptEsc] RegisterHotKey ok={} error={}",
+                        registered,
+                        if registered { 0 } else { GetLastError() }
+                    );
                 } else if !want && registered {
-                    UnregisterHotKey(0, HOTKEY_ID);
+                    let ok = UnregisterHotKey(0, HOTKEY_ID);
                     registered = false;
+                    crate::jlog!("[PptEsc] UnregisterHotKey ok={} error={}", ok != 0, GetLastError());
                 }
                 // Ждём сообщения или следующей проверки: пока показа нет — реже.
                 MsgWaitForMultipleObjects(0, std::ptr::null(), 0, if grab { 50 } else { 250 }, QS_ALLINPUT);
             }
         });
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::esc_belongs_to_show;
+        use super::super::focus_is_confirmed;
+
+        const SHOW: isize = 0x1000;
+        const PPT_PID: u32 = 42;
+
+        #[test]
+        fn focus_confirmation_rejects_gti_error_and_missing_focus() {
+            assert!(focus_is_confirmed(true, 0x20, 0x20, 0x20));
+            assert!(!focus_is_confirmed(false, 0x20, 0x20, 0x20), "ошибка GetGUIThreadInfo — не успех");
+            assert!(!focus_is_confirmed(true, 0, 0, 0x20), "нет hwndFocus — не успех");
+            assert!(!focus_is_confirmed(true, 0x21, 0x21, 0x20), "фокус в другом окне");
+            assert!(!focus_is_confirmed(true, 0x21, 0x21, 0), "нет целевого окна");
+        }
+
+        #[test]
+        fn activation_request_must_match_bridge_and_host_generation() {
+            use super::super::activation_request_is_current;
+            assert!(activation_request_is_current(5, 5, 5));
+            assert!(
+                !activation_request_is_current(5, 5, 6),
+                "Host уже переключился — запрос из очереди отклоняется"
+            );
+            assert!(!activation_request_is_current(5, 6, 6), "мост уже открыл новый показ");
+            assert!(!activation_request_is_current(0, 0, 0));
+        }
+
+        #[test]
+        fn hotkey_accepts_own_process_and_child_of_current_show() {
+            // Передний план — окно Presentator (сцена).
+            assert!(esc_belongs_to_show(true, 0, 0, 7, 0, false));
+            // Полноэкранное слайд-шоу: корень совпадает с текущим показом.
+            assert!(esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, SHOW, true));
+            // Оконный показ: foreground — дочернее окно, корень — окно показа.
+            assert!(esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, SHOW, false));
+        }
+
+        #[test]
+        fn hotkey_rejects_editor_foreign_show_and_previous_generation() {
+            // Окно редактора того же PowerPoint — Esc не перехватываем.
+            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, 0x2000, false));
+            // Чужая презентация другого процесса.
+            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, 99, SHOW, true));
+            // Окно предыдущего показа (другой HWND) уже не наше.
+            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, 0x3000, true));
+        }
+
+        #[test]
+        fn hotkey_without_known_show_falls_back_to_screen_class_only() {
+            assert!(esc_belongs_to_show(false, 0, 0, 42, 0, true));
+            assert!(!esc_belongs_to_show(false, 0, 0, 42, 0, false));
+        }
+    }
 }
 
 /// Ставит перехват Esc (один раз за время работы программы); `on_esc` вызывается на каждое нажатие.
 pub fn install_esc_hook(on_esc: impl Fn() + Send + Sync + 'static) {
     #[cfg(windows)]
-    esc_hook::install(Box::new(on_esc));
+    esc_hook::install(std::sync::Arc::new(on_esc));
     #[cfg(not(windows))]
     let _ = on_esc;
 }
@@ -462,6 +812,15 @@ pub fn grab_esc(on: bool) {
     let _ = on;
 }
 
+/// Запомнить HWND текущего слайд-шоу: по нему горячая клавиша отличает наш
+/// показ (в т.ч. оконный `PPTFrameClass`) от чужой презентации и редактора.
+pub fn set_show_hwnd(hwnd: isize) {
+    #[cfg(windows)]
+    esc_hook::set_show(hwnd);
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
 type Callback = Arc<dyn Fn(u64, PptEvent) + Send + Sync>;
 
 /// Общее у `Host` и потока моста.
@@ -471,6 +830,9 @@ struct Ctx {
     waiting: Arc<AtomicU64>,
     /// Процесс PowerPoint — чтобы завершить его, если он завис.
     pid: Arc<AtomicU32>,
+    /// Актуальное поколение показа: по нему мост проверяет запрос перед COM Activate,
+    /// даже если Req::Open нового показа ещё не обработан.
+    current: Arc<AtomicU64>,
 }
 
 struct Worker {
@@ -527,7 +889,7 @@ impl Host {
         let (tx, rx) = mpsc::channel();
         let (done_tx, done) = mpsc::channel::<()>();
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let ctx = Ctx { on_event: self.on_event.clone(), waiting: self.waiting.clone(), pid: self.pid.clone() };
+        let ctx = Ctx { on_event: self.on_event.clone(), waiting: self.waiting.clone(), pid: self.pid.clone(), current: self.current.clone() };
         let guard = EndGuard { _done: done_tx, epoch, worker: Arc::downgrade(&self.worker), current: self.current.clone(), on_event: self.on_event.clone() };
         std::thread::Builder::new()
             .name("powerpoint".into())
@@ -544,6 +906,15 @@ impl Host {
         if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = w.tx.send(req);
         }
+    }
+
+    /// Отправка, успех которой важен: нет потока/канала — это ошибка, а не «запрос ушёл».
+    fn post_checked(&self, req: Req) -> Result<(), String> {
+        let g = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = g.as_ref() else {
+            return Err("мост PowerPoint не запущен".into());
+        };
+        w.tx.send(req).map_err(|_| "поток PowerPoint недоступен".to_string())
     }
 
     /// Открыть презентацию и запустить показ. Прежний показ (если был) мост закроет сам.
@@ -566,9 +937,15 @@ impl Host {
         self.post(Req::Prev);
     }
 
-    /// Не меняя слайды, попросить существующий COM-объект окна показа активироваться.
-    pub fn activate(&self) {
-        self.post(Req::Show);
+    /// Подтверждаемая активация существующего окна показа через COM `Activate`.
+    /// Запрос привязан к поколению: устаревший не должен активировать новую презентацию.
+    /// `Ok(())` здесь — только факт постановки в очередь; результат придёт
+    /// событием `ActivateCompleted` с тем же `request_id`.
+    pub fn activate(&self, gen: u64, request_id: u64) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже закрыт или заменён".into());
+        }
+        self.post_checked(Req::Activate { gen, request_id })
     }
 
     /// Перейти к слайду `n` (с единицы).
@@ -628,17 +1005,14 @@ impl Host {
         }
     }
 
-    /// Вывести слайд-шоу на экран (сцена уже не «поверх всех»). Порядок окон ставим явно:
-    /// слайд-шоу наверх, сцену — прямо под него. Иначе со второго показа слайд-шоу, уже получившее
-    /// фокус, оставалось под сценой: опущенная сцена встаёт выше всех обычных окон,
-    /// а «вывести вперёд» окно, которое и так в фокусе, ничего не меняет.
+    /// Этап 5 координатора: поставить окна в финальный порядок — слайд-шоу наверх,
+    /// сцену прямо под него. Не активирует клавиатуру и не шлёт COM Activate:
+    /// это делает только координатор на следующем этапе, один раз.
     /// `target` — монитор для показа: если PowerPoint открыл слайд-шоу не там, переставляем окно.
-    pub fn reveal(&self, slideshow: isize, target: Option<(i32, i32, i32, i32)>) {
+    pub fn reveal_windows(&self, slideshow: isize, target: Option<(i32, i32, i32, i32)>) {
         #[cfg(windows)]
         unsafe {
             const SWP: u32 = 0x0001 | 0x0002 | 0x0010; // NOSIZE | NOMOVE | NOACTIVATE
-            // Разрешаем PowerPoint забрать фокус (если сейчас он у нас) — для кликера.
-            AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
             // PowerPoint не всегда отдаёт дескриптор окна показа — тогда ищем его по классу.
             let class: Vec<u16> = "screenClass".encode_utf16().chain(Some(0)).collect();
             let slideshow = if slideshow != 0 { slideshow } else { FindWindowW(class.as_ptr(), std::ptr::null()) };
@@ -654,24 +1028,28 @@ impl Host {
                 if stage != 0 {
                     SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP);
                 }
-                // HWND_TOP меняет только порядок; активируем слайд-шоу явно, чтобы новый
-                // показ встал выше окон оператора и сервера.
-                activate_existing_window(slideshow);
             }
         }
         #[cfg(not(windows))]
         let _ = (slideshow, target);
-        self.post(Req::Show);
+    }
+
+    /// Начать остановку моста, не дожидаясь COM-потока: возвращает сигнал завершения.
+    /// Нужно для неблокирующего переключения режимов и закрытия окна.
+    pub fn stop_async(&self) -> Option<Receiver<()>> {
+        let w = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        w.map(|w| {
+            let _ = w.tx.send(Req::Quit);
+            w.done
+        })
     }
 
     /// Выход из программы: мост закрывает показ и PowerPoint (если в нём нет чужих файлов).
     /// Ждём его не дольше 4 с — иначе процесс завершится раньше, и скрытый PowerPoint
     /// останется висеть с открытым файлом.
     pub fn shutdown(&self) {
-        let w = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(w) = w {
-            let _ = w.tx.send(Req::Quit);
-            let _ = w.done.recv_timeout(Duration::from_secs(4));
+        if let Some(done) = self.stop_async() {
+            let _ = done.recv_timeout(Duration::from_secs(4));
         }
     }
 }
@@ -694,6 +1072,11 @@ struct EndGuard {
 
 impl Drop for EndGuard {
     fn drop(&mut self) {
+        // Подтверждаем штатное завершение только при обычном выходе потока.
+        // При панике канал закроется без сигнала — ShutdownBarrier не сочтёт это успехом.
+        if !std::thread::panicking() {
+            let _ = self._done.send(());
+        }
         let Some(worker) = self.worker.upgrade() else { return };
         let mine = {
             let mut g = worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -1108,6 +1491,32 @@ mod bridge {
             (self.ctx.on_event)(self.sid, ev);
         }
 
+        /// Ответ на запрос конкретного поколения: даже если показ уже заменён,
+        /// подтверждение должно нести исходный `gen`, чтобы координатор его отбросил.
+        fn emit_for(&self, gen: u64, ev: PptEvent) {
+            (self.ctx.on_event)(gen, ev);
+        }
+
+        /// Выполнить COM Activate и сообщить о фактическом завершении вызова.
+        fn activate(&mut self, gen: u64, request_id: u64) {
+            let host_current = self.ctx.current.load(Ordering::SeqCst);
+            if !super::activation_request_is_current(gen, self.sid, host_current) {
+                self.emit_for(
+                    gen,
+                    PptEvent::ActivateCompleted {
+                        request_id,
+                        result: Err("устаревший запрос активации".into()),
+                    },
+                );
+                return;
+            }
+            let result = match self.win.as_ref() {
+                Some(win) => win.call("Activate", &[]).map(|_| ()).map_err(|e| e.message()),
+                None => Err("окно показа не открыто".into()),
+            };
+            self.emit_for(gen, PptEvent::ActivateCompleted { request_id, result });
+        }
+
         /// Пока PowerPoint выполняет запрос — для показателя «PowerPoint не отвечает».
         fn busy(&mut self, f: impl FnOnce(&mut Self)) {
             self.ctx.waiting.store(now_ms(), Ordering::SeqCst);
@@ -1154,6 +1563,7 @@ mod bridge {
                     }
                 }
                 Req::Close => self.close_show(),
+                Req::Activate { gen, request_id } => self.activate(gen, request_id),
                 Req::Cursor(c) => {
                     self.cursor = c;
                     // Показа ещё нет (напоминание перед открытием) — применится при открытии.
@@ -1203,6 +1613,9 @@ mod bridge {
                     if hwnd == 0 { super::diagnose_slideshow_windows(pid); }
                 }
             }
+            // Прячем сырой slideshow сразу, как только узнали HWND: сцена
+            // покажет фон, а reveal вернёт презентацию после готовности.
+            super::hide_slideshow(hwnd);
             self.emit(PptEvent::Ready(self.total, hwnd));
             self.sdir = slides;
             if let Some(dir) = self.sdir.clone() {
@@ -1225,6 +1638,11 @@ mod bridge {
             ss.put("ShowType", i(if windowed { 2 } else { 1 }))?;
             Self::soft("не удалось выключить режим докладчика — на экране показа может появиться панель докладчика", ss.put("ShowPresenterView", i(0)));
             let win = ss.obj("Run")?;
+            // Run создаёт окно slideshow сразу; скрываем его до готовности сцены,
+            // не дожидаясь следующего кадра GUI.
+            if let Ok(hwnd) = win.int("HWND") {
+                super::hide_slideshow(hwnd as isize);
+            }
             self.win = Some(win.clone());
             // Настройки показа выше меняют презентацию. Помечаем её сохранённой: иначе при закрытии
             // PowerPoint спросит о сохранении файла, открытого только для чтения.
@@ -1294,10 +1712,6 @@ mod bridge {
                 }
                 Some(Req::Goto(n)) => {
                     view.call("GotoSlide", &[i(*n as i32)])?;
-                }
-                Some(Req::Show) => {
-                    // Сцена с фоном отпустила экран — выводим слайд-шоу на передний план.
-                    Self::soft("не удалось вывести слайд-шоу на передний план", win.call("Activate", &[]).map(|_| ()));
                 }
                 Some(Req::Media(action, id)) => {
                     // Видео на слайде — без мыши: через проигрыватель слайд-шоу.

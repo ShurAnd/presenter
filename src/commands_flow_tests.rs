@@ -39,9 +39,11 @@ pub(crate) fn test_app() -> App {
             bg_gen: 0,
             bg_shown: false,
             esc_at: None,
+            esc_held: false,
             main_hwnd: 0,
             main_minimized: false,
             was_up: false,
+            auto_focus_paused: false,
             screen: Screen::Background,
             timer: screen::Timer::default(),
             timer_min: String::new(),
@@ -58,6 +60,15 @@ pub(crate) fn test_app() -> App {
             focus_polled: Instant::now(),
             focus_candidate: None,
             focus_restore_deadline: None,
+            focus_stable_since: None,
+            activate_seq: 0,
+            activation_in_flight: None,
+            auto_attempts: 0,
+            lost_since: None,
+            focus_ok_since: None,
+            auto_defer: None,
+            #[cfg(test)]
+            auto_foreground_override: None,
         },
         net: Net {
             server: None,
@@ -104,7 +115,7 @@ pub(crate) fn test_app() -> App {
             seek: None,
         },
         ui: Ui {
-            tab: if std::env::args().any(|a| a == "--net") { Tab::Net } else { Tab::List },
+            tab: Tab::List,
             status: String::new(),
             net_status: String::new(),
             logged_status: String::new(),
@@ -126,8 +137,10 @@ pub(crate) fn test_app() -> App {
         },
         // ВКС в тестах: интеграция выключена, файлы и сеть не читаются (Default без диска).
         vinteo: vinteo::VinteoState::default(),
-        mode: fleet::AppMode::Classic,
+        mode: fleet::AppMode::Controller,
+        switch_to: None,
         fleet: fleet::FleetState::default(),
+        shutdown_begun: false,
     }
 }
 
@@ -380,7 +393,7 @@ fn command_stage_layering_follows_powerpoint_phase() {
     a.session.show = Some(Show {
         id: 9, page: 0, pages: 4,
         kind: ShowKind::Ppt(PptShow {
-            phase: PptPhase::Loading, hwnd: 0, zoom_img: None,
+            phase: PptPhase::PreparingPowerPoint, hwnd: 0, zoom_img: None,
             zoom_busy: None, zoom_up: false, media: (0, vec![]),
         }),
         gen: 1, opened: Instant::now(), zoom: 1.0, center: (0.5, 0.5),
@@ -391,7 +404,7 @@ fn command_stage_layering_follows_powerpoint_phase() {
     }
     assert!(!a.session.show.as_ref().unwrap().stage_on_top());
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
-        p.phase = PptPhase::Lowered(Instant::now());
+        p.phase = PptPhase::RestoreReveal(Instant::now());
     }
     assert!(!a.session.show.as_ref().unwrap().stage_on_top());
 }
@@ -417,6 +430,194 @@ fn command_linked_text_reports_all_missing_media() {
 }
 
 // Stage 5: the stage Esc state machine is exercised without creating an OS window.
+#[test]
+fn stage_double_escape_closes_video_in_all_states() {
+    for state in [VideoState::Loading, VideoState::Armed, VideoState::Playing, VideoState::Paused] {
+        let mut a = test_app();
+        stage8_video(&mut a, 901);
+        a.stage.visible = true;
+        if let Some(ShowKind::Video(v)) = a.session.show.as_mut().map(|s| &mut s.kind) {
+            v.state = state;
+        }
+        a.esc_press();
+        assert!(a.session.show.is_some(), "одиночный Esc не закрывает видео");
+        a.esc_press();
+        assert!(a.session.show.is_none(), "двойной Esc закрывает видео в состоянии {state:?}");
+        assert!(a.stage.visible);
+    }
+}
+
+#[test]
+fn global_escape_source_is_only_ppt_and_video() {
+    let mut a = test_app();
+    assert!(!a.show_uses_global_esc(), "без показа глобальный Esc не нужен");
+    open_pdf(&mut a, 902, 2);
+    assert!(!a.show_uses_global_esc(), "PDF обрабатывается окном сцены");
+    a.close_show();
+    stage8_video(&mut a, 903);
+    assert!(a.show_uses_global_esc(), "видео не активирует окно, нужен общий обработчик");
+    a.close_show();
+    a.session.show = Some(Show {
+        id: 904, page: 0, pages: 1, gen: a.session.show_gen,
+        kind: ShowKind::Ppt(PptShow {
+            phase: PptPhase::Shown, hwnd: 0, zoom_img: None,
+            zoom_busy: None, zoom_up: false, media: (0, vec![]),
+        }),
+        opened: Instant::now(), zoom: 1.0, center: (0.5, 0.5),
+    });
+    assert!(a.show_uses_global_esc(), "PowerPoint — отдельный процесс");
+}
+
+#[test]
+fn local_list_survives_without_old_network_and_reloads() {
+    let dir = std::env::temp_dir().join(format!("presentator_list_switch_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut a = test_app();
+    a.work_dir = dir.clone();
+    a.cfg.port = "switch-test".into();
+    a.net.server_online = false;
+    let p1 = dir.join("one.pdf");
+    let p2 = dir.join("two.pdf");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&p1, b"fixture").unwrap();
+    std::fs::write(&p2, b"fixture").unwrap();
+    a.session.items.push(Item { src: p1.clone(), pdf: Some(p1), ..pdf_item(701, 4) });
+    a.session.items.push(Item { src: p2.clone(), pdf: Some(p2), ..pdf_item(702, 2) });
+    a.session.items[1].repeat = true;
+    a.save_list();
+    assert!(a.list_path().exists(), "список сохранён без старого сервера");
+
+    let mut b = test_app();
+    b.work_dir = dir.clone();
+    b.cfg.port = "switch-test".into();
+    let ctx = b.ctx.clone();
+    b.load_list(&ctx);
+    let names: Vec<String> = b.session.items.iter().map(|i| i.name.clone()).collect();
+    assert_eq!(b.session.items.len(), 2);
+    assert_eq!(names, vec!["deck_701.pdf".to_string(), "deck_702.pdf".to_string()]);
+    assert!(b.session.items[1].repeat, "настройки элементов сохраняются");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn controller_mode_switch_request_does_not_change_current_mode_before_confirmation() {
+    let mut a = test_app();
+    let before = a.cfg.app_mode.clone();
+    a.request_mode_switch(fleet::AppMode::Agent);
+    assert_eq!(a.switch_to, Some(fleet::AppMode::Agent));
+    assert_eq!(a.mode, fleet::AppMode::Controller);
+    assert_eq!(a.cfg.app_mode, before, "режим сохраняется только после фактического переключения");
+    assert!(a.ui.status.contains("Переключение режима"));
+}
+
+#[test]
+fn ppt_ready_enters_pipeline_without_starting_focus_retries() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 950);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Ready(3, 99) });
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::WaitingSlideshow(_)));
+    assert_eq!(stage8_ppt_info(&a).hwnd, 99);
+    assert!(
+        a.ppt.focus_restore_deadline.is_none(),
+        "активацию ведёт координатор, а не фоновый опрос фокуса"
+    );
+}
+
+#[test]
+fn rejection_history_is_not_rendered_in_agent_list() {
+    let mut a = test_app();
+    a.fleet.registry.note_rejection_history(
+        "dup",
+        "Планшет",
+        "127.0.0.1:1",
+        "этот AgentId уже подключён активной сессией",
+    );
+    let ctx = a.ctx.clone();
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| a.fleet_controller_panel(ui));
+        },
+    );
+    let mut texts = Vec::new();
+    for shape in &output.shapes {
+        stage20_text_rects(&shape.shape, &mut texts);
+    }
+    assert!(
+        !texts.iter().any(|(t, _)| t.contains("Последние отказы подключения")),
+        "история отказов не показывается в основном интерфейсе"
+    );
+    assert!(
+        !texts.iter().any(|(t, _)| t.contains("уже подключён активной сессией")),
+        "технические отказы не попадают в список"
+    );
+}
+
+#[test]
+fn esc_autorepeat_is_not_a_second_press() {
+    let mut held = false;
+    assert!(crate::esc_key_edge(true, false, &mut held), "первое нажатие");
+    assert!(!crate::esc_key_edge(true, false, &mut held), "автоповтор удержания");
+    assert!(!crate::esc_key_edge(true, false, &mut held), "автоповтор удержания");
+    assert!(!crate::esc_key_edge(false, true, &mut held));
+    assert!(crate::esc_key_edge(true, false, &mut held), "новое нажатие после отпускания");
+}
+
+#[test]
+fn initial_fullscreen_focus_requires_stable_foreground() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let now = Instant::now();
+    a.ppt.focus_restore_deadline = Some(now + Duration::from_secs(2));
+    a.ppt.focus_stable_since = None;
+    a.handle_focus_probe(ppt::FocusProbe::Focused, now, 123, false);
+    assert!(a.ppt.focus_restore_deadline.is_some(), "один замер ещё не успех");
+    assert_ne!(a.ppt.focus, PptFocus::Ok);
+    a.handle_focus_probe(ppt::FocusProbe::Focused, now + Duration::from_millis(350), 123, false);
+    assert!(a.ppt.focus_restore_deadline.is_none());
+    assert_eq!(a.ppt.focus, PptFocus::Ok);
+}
+
+#[test]
+fn new_pptx_waits_for_real_stage_before_starting_powerpoint() {
+    let mut a = test_app();
+    a.session.items.push(Item {
+        id: 960,
+        name: "new.pptx".into(),
+        kind: "PPTX".into(),
+        src: std::env::temp_dir().join("new_not_created.pptx"),
+        pdf: None,
+        pages: 3,
+        status: Status::Ready,
+        slides: Some(std::env::temp_dir().join("new_slides")),
+        repeat: false,
+        linked: Vec::new(),
+    });
+    a.apply(Cmd::Open { id: 960 });
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingBackground));
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    assert!(
+        matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingBackground),
+        "без реального HWND сцены PowerPoint не запускается"
+    );
+}
+
+#[test]
+fn single_escape_does_not_close_powerpoint() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 961);
+    a.stage.visible = true;
+    a.esc_press();
+    assert!(a.session.show.is_some(), "одиночный Esc не закрывает PowerPoint");
+    a.esc_press();
+    assert!(a.session.show.is_none(), "двойной Esc закрывает PowerPoint");
+}
+
 #[test]
 fn stage_single_escape_only_arms_double_escape() {
     let mut a = test_app();
@@ -1159,24 +1360,33 @@ fn ui_draw_player_with_insertion_paused_and_fading_states() {
 }
 
 #[test]
-fn ui_draw_network_panel_with_and_without_saved_servers() {
-    let mut a = test_app();
-    stage7_frame(&mut a, |a, ui, _| a.network_panel(ui));
-    a.cfg.servers = vec![
-        saved_server("Зал", "127.0.0.1", "14999", "secret"),
-        saved_server("Резерв", "10.0.0.2", "15001", "other"),
-    ];
-    a.cfg.reserve = "10.0.0.2:15001".into();
-    stage7_frame(&mut a, |a, ui, _| a.network_panel(ui));
-    assert_eq!(a.cfg.servers.len(), 2);
+fn controller_help_has_no_legacy_network_workflow() {
+    assert!(
+        !ui::HELP.iter().any(|(title, _)| title.contains("Сеть")),
+        "справка не предлагает старую сетевую вкладку"
+    );
+    assert!(
+        !ui::HELP
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .any(|(_, text)| text.contains("Резервный сервер") || text.contains("Запустить сервер")),
+        "справка не предлагает классический сервер"
+    );
 }
 
 #[test]
-fn ui_draw_network_panel_when_remote_client_is_connected() {
-    let (mut a, _rx) = mock_connected_client();
-    a.ui.net_status = "Подключено".into();
-    stage7_frame(&mut a, |a, ui, _| a.network_panel(ui));
-    assert!(a.net.connected);
+fn controller_starts_without_legacy_network_services() {
+    let mut a = test_app();
+    a.cfg.ip = "10.0.0.2".into();
+    a.cfg.port = "15001".into();
+    a.cfg.reserve = "10.0.0.2:15001".into();
+    a.cfg.servers = vec![saved_server("Старый сервер", "10.0.0.2", "15001", "secret")];
+    a.net.autostart = true;
+    assert!(a.net.server.is_none(), "классический сервер не стартует");
+    assert!(a.net.client.is_none(), "классический клиент не подключается");
+    assert!(!a.net.server_online);
+    assert!(!a.net.connected);
+    assert!(a.fleet.controller.handle.is_none(), "Fleet также не стартует автоматически");
 }
 
 #[test]
@@ -1373,10 +1583,10 @@ fn ui_draw_ppt_focus_info_for_unknown_lost_restoring_failed() {
         PptFocus::RestoreFailed { window: "другое окно".into() },
     ] {
         let mut a = test_app();
-        a.net.connected = true;
-        a.net.remote = stage7_remote_pdf(0, 10);
-        a.net.remote.items[0].kind = "PPTX".into();
-        a.net.remote.ppt_focus = focus;
+        // Панель обязана работать локально, без классического сетевого клиента.
+        a.net.connected = false;
+        stage8_video(&mut a, 900);
+        a.ppt.focus = focus;
         stage7_frame(&mut a, |a, _, state| { let ctx = a.ctx.clone(); a.ppt_focus_bar(&ctx, state); });
     }
 }
@@ -1659,7 +1869,7 @@ fn stage8_ppt(app: &mut App, id: u64) {
     app.session.show = Some(Show {
         id, page: 0, pages: 6, gen: app.session.show_gen,
         kind: ShowKind::Ppt(PptShow {
-            phase: PptPhase::Loading, hwnd: 0, zoom_img: None,
+            phase: PptPhase::PreparingPowerPoint, hwnd: 0, zoom_img: None,
             zoom_busy: None, zoom_up: false, media: (0, vec![]),
         }),
         opened: Instant::now(), zoom: 1.0, center: (0.5, 0.5),
@@ -1717,7 +1927,7 @@ fn stage8_ppt_ready_updates_phase_handle_and_slide_count() {
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Ready(12, 99) });
     assert_eq!(a.session.show.as_ref().unwrap().pages, 12);
-    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::Ready(_)));
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::WaitingSlideshow(_)));
     assert_eq!(stage8_ppt_info(&a).hwnd, 99);
     assert!(a.ui.status.is_empty());
 }
@@ -2028,14 +2238,16 @@ fn stage8_ppt_tick_times_out_stuck_loading_without_opening_com() {
 }
 
 #[test]
-fn stage8_ppt_tick_waits_for_settle_then_lowers_scene() {
+fn stage8_ppt_waits_for_slideshow_then_returns_to_background_on_timeout() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.session.show.as_mut().unwrap().opened = Instant::now() - SWITCH_BG - Duration::from_secs(1);
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
-        p.phase = PptPhase::Ready(Instant::now() - PPT_SETTLE - Duration::from_secs(1));
+        p.phase = PptPhase::WaitingSlideshow(Instant::now() - SLIDESHOW_PREPARE_TIMEOUT - Duration::from_millis(10));
+        p.hwnd = 0;
     }
     let ctx = a.ctx.clone(); a.tick_ppt(&ctx);
-    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::Lowered(_)));
+    assert!(a.session.show.is_none(), "без HWND показ возвращается на фон");
+    assert!(a.ui.status.contains("окно показа"));
 }
 
 #[test]
@@ -2296,15 +2508,12 @@ impl Drop for Stage8Scratch {
 }
 
 #[test]
-fn stage8_save_list_only_writes_when_server_is_online() {
+fn stage8_save_list_writes_locally_and_deduplicates() {
     let scratch = Stage8Scratch::new();
     let mut a = test_app(); a.work_dir = scratch.0.clone();
     a.player.engine.add(scratch.path("a.mp3"), "sample".into());
     a.save_list();
-    assert!(!a.audio_path().exists());
-    a.net.server_online = true;
-    a.save_list();
-    assert!(a.audio_path().exists());
+    assert!(a.audio_path().exists(), "локальный Controller сохраняет список без старого сервера");
     assert!(a.player.saved_audio.contains("sample"));
     let before = std::fs::read(a.audio_path()).unwrap();
     a.save_list();
@@ -2329,14 +2538,90 @@ fn stage8_load_list_restores_tracks_and_reports_missing_files() {
     assert!(a.ui.status.contains("не найдено: 1"));
 }
 
+/// FIX-04: список — только восстановление, никакой уборки чужого рабочего каталога.
+fn list_controller(work: &Path, port: &str) -> App {
+    let mut a = test_app();
+    a.work_dir = work.to_path_buf();
+    a.cfg.port = port.into();
+    a
+}
+
 #[test]
-fn stage8_load_list_removes_unreferenced_file_only_in_owned_workdir() {
+fn load_list_keeps_listed_and_unlisted_files() {
     let scratch = Stage8Scratch::new();
-    let stray = scratch.path("stray.tmp");
-    std::fs::write(&stray, b"unreferenced").unwrap();
-    let mut a = test_app(); a.work_dir = scratch.0.clone();
-    let ctx = a.ctx.clone(); a.load_list(&ctx);
-    assert!(!stray.exists());
+    let listed = scratch.path("listed.pdf");
+    let unlisted = scratch.path("user-material.pdf");
+    std::fs::write(&listed, b"fixture").unwrap();
+    std::fs::write(&unlisted, b"user data").unwrap();
+    let mut a = list_controller(&scratch.0, "keep-test");
+    let entries = vec![SavedItem { name: "listed".into(), src: listed.clone(), repeat: false }];
+    std::fs::write(a.list_path(), serde_json::to_string(&entries).unwrap()).unwrap();
+    let ctx = a.ctx.clone();
+    a.load_list(&ctx);
+    assert_eq!(a.session.items.len(), 1, "файл из списка восстановлен");
+    assert!(listed.exists(), "файл из списка остаётся на диске");
+    assert!(unlisted.exists(), "файл вне списка нельзя удалять автоматически");
+    assert!(a.list_path().exists(), "сам список остаётся");
+}
+
+#[test]
+fn load_list_keeps_files_when_list_is_corrupt() {
+    let scratch = Stage8Scratch::new();
+    let material = scratch.path("material.pdf");
+    std::fs::write(&material, b"user data").unwrap();
+    let mut a = list_controller(&scratch.0, "corrupt-test");
+    std::fs::write(a.list_path(), b"{ not a list").unwrap();
+    let ctx = a.ctx.clone();
+    a.load_list(&ctx);
+    assert!(material.exists(), "повреждённый список не повод удалять файлы");
+}
+
+#[test]
+fn load_list_keeps_files_when_list_is_missing() {
+    let scratch = Stage8Scratch::new();
+    let material = scratch.path("material.pdf");
+    std::fs::write(&material, b"user data").unwrap();
+    let mut a = list_controller(&scratch.0, "missing-test");
+    let ctx = a.ctx.clone();
+    a.load_list(&ctx);
+    assert!(material.exists(), "без списка файлы не трогаем");
+    assert!(a.session.items.is_empty());
+}
+
+#[test]
+fn load_list_keeps_slide_image_directories() {
+    let scratch = Stage8Scratch::new();
+    let material = scratch.path("deck.pptx");
+    std::fs::write(&material, b"fixture").unwrap();
+    let mut a = list_controller(&scratch.0, "slides-test");
+    let slides = a.slides_dir(&material);
+    std::fs::create_dir_all(&slides).unwrap();
+    std::fs::write(slides.join("slide-1.png"), b"png").unwrap();
+    let ctx = a.ctx.clone();
+    a.load_list(&ctx);
+    assert!(slides.exists(), "каталог картинок слайдов не удаляется при load_list");
+    assert!(slides.join("slide-1.png").exists());
+}
+
+#[test]
+fn repeated_controller_creation_preserves_materials_and_list() {
+    let scratch = Stage8Scratch::new();
+    let material = scratch.path("repeated.pdf");
+    std::fs::write(&material, b"fixture").unwrap();
+    let mut first = list_controller(&scratch.0, "repeat-test");
+    first.session.items.push(Item { src: material.clone(), pdf: Some(material.clone()), ..pdf_item(703, 2) });
+    first.save_list();
+    let saved = std::fs::read(first.list_path()).unwrap();
+
+    // Agent → Controller создаёт Controller повторно и снова читает список.
+    for _ in 0..3 {
+        let mut next = list_controller(&scratch.0, "repeat-test");
+        let ctx = next.ctx.clone();
+        next.load_list(&ctx);
+        assert_eq!(next.session.items.len(), 1, "список восстанавливается при каждом создании Controller");
+        assert!(material.exists(), "материалы не удаляются повторным созданием Controller");
+        assert_eq!(saved, std::fs::read(next.list_path()).unwrap(), "файл списка не переписан и не потерян");
+    }
 }
 
 #[test]
@@ -2519,7 +2804,7 @@ fn stage9_scene_ppt_loading_keeps_show_while_stage_is_drawn() {
     stage8_ppt(&mut a, 909);
     stage9_scene_frame(&mut a);
     assert_eq!(a.session.show.as_ref().map(|s| s.id), Some(909));
-    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::Loading));
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingPowerPoint));
 }
 
 #[test]
@@ -2601,16 +2886,22 @@ fn stage19_focus_loss_and_recovery_cover_pdf_video_and_image() {
         if kind == "VIDEO" { stage8_video(&mut a, 991); }
         if kind == "IMAGE" { a.session.show.as_mut().unwrap().kind = ShowKind::Image(None); }
         assert!(a.show_uses_stage_focus());
+        a.cfg.windowed = true; // оконный режим: только ручное восстановление
         let now = Instant::now();
         a.handle_focus_probe(ppt::FocusProbe::Focused, now, 0, true);
         assert_eq!(a.local_state().ppt_focus, PptFocus::Ok);
-        for _ in 0..2 {
-            a.handle_focus_probe(ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() }, now, 0, true);
-        }
+        a.handle_focus_probe(ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() }, now, 0, true);
+        a.handle_focus_probe(
+            ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() },
+            now + Duration::from_millis(350),
+            0,
+            true,
+        );
         assert_eq!(a.local_state().ppt_focus, PptFocus::Lost { window: "Office".into() });
         a.apply(Cmd::RestoreFocus);
         assert!(matches!(a.local_state().ppt_focus, PptFocus::Restoring { .. }));
         a.handle_focus_probe(ppt::FocusProbe::Focused, now, 0, true);
+        a.handle_focus_probe(ppt::FocusProbe::Focused, now + Duration::from_millis(350), 0, true);
         assert_eq!(a.local_state().ppt_focus, PptFocus::Ok);
         assert!(a.ppt.focus_restore_deadline.is_none());
     }
@@ -2752,7 +3043,7 @@ fn stage20_long_row_text_is_single_line_and_clipped_to_its_column() {
 // Редизайн: проверяем настоящую отрисовку egui без создания окон Windows.
 #[test]
 fn redesign_tabs_keep_controls_inside_standard_window() {
-    for tab in [Tab::List, Tab::Player, Tab::Net, Tab::Settings] {
+    for tab in [Tab::List, Tab::Player, Tab::Vinteo, Tab::Agents, Tab::Settings] {
         let mut app = test_app();
         app.ui.tab = tab;
         app.net.connected = true;
@@ -2778,7 +3069,6 @@ fn redesign_tabs_keep_controls_inside_standard_window() {
                     match tab {
                         Tab::List => app.list(ui, &view),
                         Tab::Player => app.player_panel(ui, &view),
-                        Tab::Net => app.network_panel(ui),
                         Tab::Vinteo => app.vinteo_panel(ui),
                         Tab::Agents => app.fleet_controller_panel(ui),
                         Tab::Settings => app.settings_panel(ui),
@@ -2788,11 +3078,18 @@ fn redesign_tabs_keep_controls_inside_standard_window() {
             texts.clear();
             for shape in &output.shapes { stage20_text_rects(&shape.shape, &mut texts); }
         }
-        for label in ["▶ Показать", "■ Закрыть показ", "Фон", "Часы", "Таймер", "Презентации", "Настройки"] {
+        for label in [
+            "▶ Показать", "■ Закрыть показ", "Фон", "Часы", "Таймер",
+            "Презентации", "Плеер", "ВКС", "Агенты", "Настройки",
+        ] {
             let (_, rect) = texts.iter().find(|(text, _)| text == label).expect(label);
             assert!(rect.left() >= 0.0 && rect.right() <= 751.0, "{label}: {rect:?}");
             assert!(rect.top() >= 0.0 && rect.bottom() <= 651.0, "{label}: {rect:?}");
         }
+        assert!(
+            !texts.iter().any(|(text, _)| text == "Сеть"),
+            "вкладка старого сетевого подключения отсутствует"
+        );
         assert_eq!(app.ui.selected, Some(10));
         assert_eq!(serde_json::to_string(&app.net.remote).unwrap(), before, "отрисовка не меняет удалённое состояние");
     }
@@ -2819,4 +3116,634 @@ fn redesign_list_distinguishes_selection_from_current_show() {
     assert!(!live.intersects(*next));
     assert_eq!(app.ui.selected, Some(11));
     assert_eq!(view.active, Some(10));
+}
+
+// ---------------------------------------------------------------- PptLaunch
+
+/// Конвейер запуска PowerPoint: ровно один следующий шаг за тик.
+#[test]
+fn ppt_launch_pipeline_is_strictly_ordered() {
+    let now = Instant::now();
+    let opened = now - Duration::from_millis(10);
+    let base = LaunchInput {
+        now,
+        opened,
+        background_ready: false,
+        minimize_needed: true,
+        main_minimized: false,
+        slideshow_ready: false,
+        focus_ok: false,
+        background_hold_ok: true,
+    };
+
+    // Этап 1: фон не готов — ждём, PowerPoint не стартует.
+    assert_eq!(launch_step(PptPhase::PreparingBackground, base), LaunchStep::Wait(16));
+    // Фон готов, окно на мониторе показа не свёрнуто — сначала сворачивание.
+    let bg_ready = LaunchInput { background_ready: true, ..base };
+    assert_eq!(launch_step(PptPhase::PreparingBackground, bg_ready), LaunchStep::RequestMinimize);
+    // Окно на другом мониторе / оконный режим — сворачивание не требуется.
+    let no_min = LaunchInput { minimize_needed: false, ..bg_ready };
+    assert_eq!(launch_step(PptPhase::PreparingBackground, no_min), LaunchStep::StartPowerPoint);
+    // Ожидание IsIconic: пока не подтверждено — только ожидание.
+    assert_eq!(launch_step(PptPhase::WaitingMainWindow(now), bg_ready), LaunchStep::Wait(30));
+    assert_eq!(
+        launch_step(
+            PptPhase::WaitingMainWindow(now - MINIMIZE_TIMEOUT - Duration::from_millis(1)),
+            bg_ready
+        ),
+        LaunchStep::StartPowerPoint,
+        "таймаут сворачивания не отменяет показ"
+    );
+    assert_eq!(
+        launch_step(PptPhase::WaitingMainWindow(now), LaunchInput { main_minimized: true, ..bg_ready }),
+        LaunchStep::StartPowerPoint
+    );
+
+    // Этап 3: PowerPoint уже запускается — ждём Ready, сами ничего не двигаем.
+    assert_eq!(launch_step(PptPhase::PreparingPowerPoint, base), LaunchStep::Wait(250));
+
+    // Этап 4: HWND ещё не подтверждён — ждём; подтверждён — позиционируем.
+    assert_eq!(launch_step(PptPhase::WaitingSlideshow(now), base), LaunchStep::Wait(30));
+    assert_eq!(
+        launch_step(PptPhase::WaitingSlideshow(now), LaunchInput { slideshow_ready: true, ..base }),
+        LaunchStep::PositionSlideshow
+    );
+    assert_eq!(
+        launch_step(
+            PptPhase::WaitingSlideshow(now),
+            LaunchInput { slideshow_ready: true, background_hold_ok: false, ..base }
+        ),
+        LaunchStep::Wait(30),
+        "минимальная выдержка фона не даёт короткой вспышки презентации"
+    );
+
+    // Этап 5: финальный вывод выполняется один раз.
+    assert_eq!(launch_step(PptPhase::Revealing(now), base), LaunchStep::Reveal);
+
+    // Этап 5б: до подтверждения COM — только ожидание, без Win32 и повторов.
+    let com = PptPhase::WaitingComActivation { request_id: 1, since: now };
+    assert_eq!(launch_step(com, base), LaunchStep::Wait(40));
+    assert_eq!(
+        launch_step(
+            PptPhase::WaitingComActivation {
+                request_id: 1,
+                since: now - COM_ACTIVATION_TIMEOUT - Duration::from_millis(1),
+            },
+            base
+        ),
+        LaunchStep::ComActivationTimeout
+    );
+
+    // Этап 6: фокус проверяется до подтверждения, активация — по расписанию.
+    let focus_phase = PptPhase::ActivatingFocus { since: now, next: now };
+    assert_eq!(launch_step(focus_phase, base), LaunchStep::ActivateFocus);
+    let waiting = PptPhase::ActivatingFocus { since: now, next: now + FOCUS_RETRY };
+    assert_eq!(launch_step(waiting, base), LaunchStep::Wait(40));
+    assert_eq!(launch_step(focus_phase, LaunchInput { focus_ok: true, ..base }), LaunchStep::ConfirmFocus);
+
+    // Таймауты этапов дают корректный выход на фон.
+    assert!(matches!(
+        launch_step(PptPhase::PreparingBackground, LaunchInput { opened: now - STAGE_READY_TIMEOUT - Duration::from_millis(1), ..base }),
+        LaunchStep::Fail(_)
+    ));
+    assert!(matches!(
+        launch_step(PptPhase::PreparingPowerPoint, LaunchInput { opened: now - PPT_TIMEOUT - Duration::from_millis(1), ..base }),
+        LaunchStep::Fail(_)
+    ));
+    assert!(matches!(
+        launch_step(PptPhase::WaitingSlideshow(now - SLIDESHOW_PREPARE_TIMEOUT - Duration::from_millis(1)), base),
+        LaunchStep::Fail(_)
+    ));
+    assert!(matches!(
+        launch_step(PptPhase::ActivatingFocus { since: now - FOCUS_TIMEOUT - Duration::from_millis(1), next: now }, base),
+        LaunchStep::Fail(_)
+    ));
+}
+
+#[test]
+fn ppt_launch_phase_change_is_bound_to_generation() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let gen = a.session.show_gen;
+    a.set_ppt_phase(gen - 1, PptPhase::Shown);
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingPowerPoint), "старое поколение не двигает новый показ");
+    a.set_ppt_phase(gen, PptPhase::PreparingBackground);
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingBackground));
+}
+
+#[test]
+fn ppt_launch_background_timeout_returns_to_background() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    a.stage.visible = false;
+    a.session.show.as_mut().unwrap().opened = Instant::now() - STAGE_READY_TIMEOUT - Duration::from_secs(1);
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.phase = PptPhase::PreparingBackground;
+    }
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    assert!(a.session.show.is_none());
+    assert!(a.ui.status.contains("фоновая сцена"));
+}
+
+#[test]
+fn ppt_launch_focus_failure_keeps_visible_show_for_manual_restore() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let now = Instant::now();
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.phase = PptPhase::ActivatingFocus { since: now - FOCUS_TIMEOUT - Duration::from_millis(1), next: now };
+        p.hwnd = 1;
+    }
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    assert!(a.session.show.is_some(), "видимый показ не выбрасываем на фон из-за неподтверждённого фокуса");
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::Shown));
+    assert!(matches!(a.ppt.focus, PptFocus::RestoreFailed { .. }));
+}
+
+#[test]
+fn stale_ready_event_does_not_move_new_generation() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Ppt { gen: gen - 1, ev: ppt::PptEvent::Ready(9, 77) });
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingPowerPoint));
+    assert_eq!(stage8_ppt_info(&a).hwnd, 0);
+    assert_eq!(a.session.show.as_ref().unwrap().pages, 6);
+}
+
+// ------------------------------------------------ подтверждаемая COM-активация
+
+fn com_waiting(app: &mut App, request_id: u64) {
+    stage8_ppt(app, 7);
+    if let ShowKind::Ppt(p) = &mut app.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::WaitingComActivation { request_id, since: Instant::now() };
+    }
+}
+
+#[test]
+fn win32_activation_is_impossible_before_com_completion() {
+    let mut a = test_app();
+    com_waiting(&mut a, 11);
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    assert!(
+        matches!(stage8_ppt_info(&a).phase, PptPhase::WaitingComActivation { request_id: 11, .. }),
+        "Win32-активация не начинается до ActivateCompleted"
+    );
+    assert!(!matches!(a.ppt.focus, PptFocus::Ok));
+}
+
+#[test]
+fn successful_com_completion_allows_win32_stage() {
+    let mut a = test_app();
+    com_waiting(&mut a, 12);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 12, result: Ok(()) },
+    });
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::ActivatingFocus { .. }));
+}
+
+#[test]
+fn failed_com_completion_allows_controlled_win32_fallback() {
+    let mut a = test_app();
+    com_waiting(&mut a, 13);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 13, result: Err("PowerPoint занят".into()) },
+    });
+    assert!(
+        matches!(stage8_ppt_info(&a).phase, PptPhase::ActivatingFocus { .. }),
+        "завершившаяся ошибкой COM-операция разрешает Win32 fallback"
+    );
+}
+
+#[test]
+fn com_activation_timeout_does_not_start_parallel_activation() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let now = Instant::now();
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::WaitingComActivation {
+            request_id: 14,
+            since: now - COM_ACTIVATION_TIMEOUT - Duration::from_millis(1),
+        };
+    }
+    a.ppt.activation_in_flight = Some(14);
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    assert!(a.session.show.is_some(), "таймаут не закрывает видимый показ");
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::Shown));
+    assert!(matches!(a.ppt.focus, PptFocus::RestoreFailed { .. }));
+    assert_eq!(
+        a.ppt.activation_in_flight,
+        Some(14),
+        "таймаут не освобождает занятую COM-операцию"
+    );
+}
+
+#[test]
+fn late_com_completion_after_timeout_is_ignored_but_releases_busy() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let now = Instant::now();
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::WaitingComActivation {
+            request_id: 15,
+            since: now - COM_ACTIVATION_TIMEOUT - Duration::from_millis(1),
+        };
+    }
+    a.ppt.activation_in_flight = Some(15);
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::Shown));
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 15, result: Ok(()) },
+    });
+    assert!(
+        matches!(stage8_ppt_info(&a).phase, PptPhase::Shown),
+        "запоздалое подтверждение не запускает повторную активацию"
+    );
+    assert_eq!(a.ppt.activation_in_flight, None, "завершение освобождает занятость");
+    assert!(!matches!(a.ppt.focus, PptFocus::Ok));
+}
+
+#[test]
+fn manual_focus_restore_after_timeout_does_not_queue_com_commands() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::Shown;
+    }
+    a.ppt.activation_in_flight = Some(21);
+    let before = a.ppt.activate_seq;
+    a.apply(Cmd::RestorePptFocus);
+    assert_eq!(a.ppt.activate_seq, before, "новый COM-запрос не отправляется");
+    assert_eq!(a.ppt.activation_in_flight, Some(21));
+    assert!(a.ui.status.contains("ещё выполняет"));
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::Shown), "Win32 fallback не запускается");
+}
+
+#[test]
+fn manual_restore_is_available_after_late_completion() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::Shown;
+    }
+    a.ppt.activation_in_flight = Some(22);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 22, result: Ok(()) },
+    });
+    assert_eq!(a.ppt.activation_in_flight, None);
+    let before = a.ppt.activate_seq;
+    a.apply(Cmd::RestorePptFocus);
+    assert_eq!(a.ppt.activate_seq, before + 1, "после завершения ручное восстановление снова доступно");
+}
+
+#[test]
+fn old_confirmation_does_not_release_another_operation() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::Shown;
+    }
+    a.ppt.activation_in_flight = Some(23);
+    let gen = a.session.show_gen;
+    // Чужой request_id.
+    stage8_out(&mut a, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 24, result: Ok(()) },
+    });
+    assert_eq!(a.ppt.activation_in_flight, Some(23), "чужая операция не освобождает занятость");
+    // Старое поколение с тем же request_id.
+    stage8_out(&mut a, Out::Ppt {
+        gen: gen - 1,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 23, result: Ok(()) },
+    });
+    assert_eq!(a.ppt.activation_in_flight, Some(23), "старое подтверждение не трогает новую операцию");
+}
+
+#[test]
+fn repeated_ticks_do_not_send_duplicate_com_requests() {
+    let mut a = test_app();
+    com_waiting(&mut a, 16);
+    let before = a.ppt.activate_seq;
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    a.tick_ppt(&ctx);
+    a.tick_ppt(&ctx);
+    assert_eq!(a.ppt.activate_seq, before, "координатор не шлёт повторные COM Activate");
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::WaitingComActivation { request_id: 16, .. }));
+}
+
+#[test]
+fn activation_confirmation_from_previous_generation_is_ignored() {
+    let mut a = test_app();
+    com_waiting(&mut a, 17);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Ppt {
+        gen: gen - 1,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 17, result: Ok(()) },
+    });
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::WaitingComActivation { request_id: 17, .. }));
+    assert_eq!(a.ppt.activate_seq, 0, "устаревшее подтверждение не активирует новый показ");
+}
+
+#[test]
+fn activation_confirmation_with_wrong_request_id_is_ignored() {
+    let mut a = test_app();
+    com_waiting(&mut a, 18);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 19, result: Ok(()) },
+    });
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::WaitingComActivation { request_id: 18, .. }));
+}
+
+#[test]
+fn closing_during_com_wait_invalidates_activation() {
+    let mut a = test_app();
+    com_waiting(&mut a, 20);
+    let gen = a.session.show_gen;
+    a.close_show();
+    stage8_out(&mut a, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::ActivateCompleted { request_id: 20, result: Ok(()) },
+    });
+    assert!(a.session.show.is_none());
+    assert!(!matches!(a.ppt.focus, PptFocus::Ok));
+}
+
+#[test]
+fn manual_focus_restore_does_not_accumulate_com_requests() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::Shown;
+    }
+    a.apply(Cmd::RestorePptFocus);
+    // В тестовом Host нет канала: запрос не ушёл, координатор перешёл к Win32 fallback.
+    assert_eq!(a.ppt.activate_seq, 1);
+    assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::ActivatingFocus { .. }));
+    a.apply(Cmd::RestorePptFocus);
+    assert_eq!(a.ppt.activate_seq, 1, "второй запрос не встаёт в очередь");
+    assert!(a.ui.status.contains("уже выполняется"));
+}
+
+#[test]
+fn restore_reveal_uses_sequential_activation_not_immediate_shown() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::RestoreReveal(Instant::now());
+    }
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    assert!(
+        matches!(stage8_ppt_info(&a).phase, PptPhase::ActivatingFocus { .. }),
+        "возврат из увеличения идёт через подтверждаемую активацию"
+    );
+    assert!(!matches!(stage8_ppt_info(&a).phase, PptPhase::Shown));
+}
+
+// ------------------------------------------------ FIX-03/FIX-04: фокус
+
+#[test]
+fn auto_focus_policy_matrix() {
+    let base = AutoFocusContext {
+        windowed: false,
+        eligible: true,
+        com_busy: false,
+        restoring: false,
+        own_foreground: false,
+        attempts: 0,
+    };
+    assert_eq!(auto_focus_decision(base), AutoFocusDecision::Request);
+    assert_eq!(
+        auto_focus_decision(AutoFocusContext { windowed: true, ..base }),
+        AutoFocusDecision::Deferred("windowed")
+    );
+    assert_eq!(
+        auto_focus_decision(AutoFocusContext { com_busy: true, ..base }),
+        AutoFocusDecision::Deferred("com_busy")
+    );
+    assert_eq!(
+        auto_focus_decision(AutoFocusContext { restoring: true, ..base }),
+        AutoFocusDecision::Deferred("restoring")
+    );
+    assert_eq!(
+        auto_focus_decision(AutoFocusContext { eligible: false, ..base }),
+        AutoFocusDecision::Deferred("not_shown")
+    );
+    assert_eq!(
+        auto_focus_decision(AutoFocusContext { own_foreground: true, ..base }),
+        AutoFocusDecision::Deferred("controller_focus")
+    );
+    assert_eq!(
+        auto_focus_decision(AutoFocusContext { attempts: AUTO_RESTORE_MAX, ..base }),
+        AutoFocusDecision::Failed
+    );
+}
+
+#[test]
+fn fullscreen_lost_after_confirmation_starts_auto_restore() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1001, 3);
+    a.cfg.windowed = false;
+    a.ppt.auto_foreground_override = Some(false);
+    let t0 = Instant::now();
+    a.handle_focus_probe(ppt::FocusProbe::Focused, t0, 0, true);
+    assert_eq!(a.ppt.focus, PptFocus::Ok);
+    a.handle_focus_probe(ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() }, t0, 0, true);
+    assert_eq!(a.ppt.focus, PptFocus::Ok, "одного замера недостаточно");
+    assert_eq!(a.ppt.auto_attempts, 0);
+    a.handle_focus_probe(
+        ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() },
+        t0 + Duration::from_millis(350),
+        0,
+        true,
+    );
+    assert_eq!(a.ppt.auto_attempts, 1, "устойчивый Lost запускает восстановление");
+    assert!(a.ppt.focus_restore_deadline.is_some());
+    assert!(matches!(a.ppt.focus, PptFocus::Restoring { .. }));
+}
+
+#[test]
+fn windowed_focus_loss_does_not_auto_restore() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1002, 3);
+    a.cfg.windowed = true;
+    a.ppt.auto_foreground_override = Some(false);
+    let t0 = Instant::now();
+    a.handle_focus_probe(ppt::FocusProbe::Focused, t0, 0, true);
+    a.handle_focus_probe(ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() }, t0, 0, true);
+    a.handle_focus_probe(
+        ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() },
+        t0 + Duration::from_millis(350),
+        0,
+        true,
+    );
+    assert_eq!(a.ppt.focus, PptFocus::Lost { window: "Office".into() });
+    assert_eq!(a.ppt.auto_attempts, 0);
+    assert!(a.ppt.focus_restore_deadline.is_none());
+    assert_eq!(a.ppt.auto_defer, Some("windowed"));
+}
+
+#[test]
+fn short_focus_loss_does_not_confirm_or_activate() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1003, 3);
+    a.cfg.windowed = false;
+    a.ppt.auto_foreground_override = Some(false);
+    let t0 = Instant::now();
+    a.handle_focus_probe(ppt::FocusProbe::Focused, t0, 0, true);
+    a.handle_focus_probe(ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() }, t0, 0, true);
+    a.handle_focus_probe(
+        ppt::FocusProbe::Away { hwnd: 123, title: "Office".into() },
+        t0 + Duration::from_millis(150),
+        0,
+        true,
+    );
+    assert_eq!(a.ppt.focus, PptFocus::Ok, "короткое переключение не считается потерей");
+    assert_eq!(a.ppt.auto_attempts, 0);
+    assert!(a.ppt.focus_restore_deadline.is_none());
+}
+
+#[test]
+fn unknown_focus_does_not_start_auto_restore() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1004, 3);
+    a.cfg.windowed = false;
+    a.ppt.auto_foreground_override = Some(false);
+    a.handle_focus_probe(ppt::FocusProbe::Focused, Instant::now(), 0, true);
+    a.handle_focus_probe(ppt::FocusProbe::Unknown, Instant::now(), 0, true);
+    assert_eq!(a.ppt.focus, PptFocus::Unknown);
+    assert_eq!(a.ppt.auto_attempts, 0);
+}
+
+#[test]
+fn com_busy_blocks_auto_restore_and_keeps_operation_id() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::Shown;
+    }
+    a.cfg.windowed = false;
+    a.ppt.focus = PptFocus::Lost { window: "Office".into() };
+    a.ppt.activation_in_flight = Some(55);
+    let seq = a.ppt.activate_seq;
+    a.maybe_auto_restore_with(Instant::now(), "Office", false);
+    assert_eq!(a.ppt.activation_in_flight, Some(55), "идентификатор не перезаписан");
+    assert_eq!(a.ppt.activate_seq, seq, "второй COM-запрос не отправлен");
+    assert_eq!(a.ppt.auto_defer, Some("com_busy"));
+    assert!(!matches!(a.ppt.focus, PptFocus::Restoring { .. }));
+}
+
+#[test]
+fn auto_restore_does_not_bypass_com_busy_on_restore_reveal() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
+        p.hwnd = 123;
+        p.phase = PptPhase::RestoreReveal(Instant::now());
+    }
+    a.ppt.activation_in_flight = Some(56);
+    let seq = a.ppt.activate_seq;
+    let ctx = a.ctx.clone();
+    a.tick_ppt(&ctx);
+    assert!(
+        matches!(stage8_ppt_info(&a).phase, PptPhase::Shown),
+        "при занятом COM возврат из увеличения не зависает в ожидании"
+    );
+    assert_eq!(a.ppt.activation_in_flight, Some(56));
+    assert_eq!(a.ppt.activate_seq, seq);
+}
+
+#[test]
+fn auto_restore_attempts_are_bounded() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1005, 3);
+    a.cfg.windowed = false;
+    a.ppt.focus = PptFocus::Lost { window: "Office".into() };
+    a.ppt.auto_attempts = AUTO_RESTORE_MAX;
+    a.maybe_auto_restore_with(Instant::now(), "Office", false);
+    assert!(matches!(a.ppt.focus, PptFocus::RestoreFailed { .. }));
+    assert!(a.ppt.focus_restore_deadline.is_none(), "новых попыток нет");
+    assert_eq!(a.ppt.auto_attempts, AUTO_RESTORE_MAX);
+}
+
+#[test]
+fn repeated_probe_during_auto_restore_does_not_duplicate_requests() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1006, 3);
+    a.cfg.windowed = false;
+    a.ppt.focus = PptFocus::Lost { window: "Office".into() };
+    let now = Instant::now();
+    a.maybe_auto_restore_with(now, "Office", false);
+    assert_eq!(a.ppt.auto_attempts, 1);
+    for _ in 0..3 {
+        a.maybe_auto_restore_with(now, "Office", false);
+    }
+    assert_eq!(a.ppt.auto_attempts, 1, "повторные тики не шлют новые запросы");
+    assert!(a.ppt.focus_restore_deadline.is_some());
+}
+
+#[test]
+fn stable_ok_resets_auto_attempts() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1007, 3);
+    a.ppt.auto_attempts = 1;
+    let t0 = Instant::now();
+    a.handle_focus_probe(ppt::FocusProbe::Focused, t0, 0, true);
+    assert_eq!(a.ppt.auto_attempts, 1);
+    a.handle_focus_probe(ppt::FocusProbe::Focused, t0 + Duration::from_millis(1100), 0, true);
+    assert_eq!(a.ppt.auto_attempts, 0, "устойчивый фокус закрывает эпизод");
+}
+
+#[test]
+fn closing_show_resets_auto_focus_state() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1008, 3);
+    a.ppt.auto_attempts = 1;
+    a.ppt.lost_since = Some(Instant::now());
+    a.ppt.auto_defer = Some("com_busy");
+    a.close_show();
+    assert_eq!(a.ppt.auto_attempts, 0);
+    assert!(a.ppt.lost_since.is_none());
+    assert!(a.ppt.auto_defer.is_none());
+}
+
+#[test]
+fn paused_or_zoomed_show_does_not_auto_restore() {
+    let mut a = test_app();
+    open_pdf(&mut a, 1009, 3);
+    a.cfg.windowed = false;
+    a.ppt.focus = PptFocus::Lost { window: "Office".into() };
+    a.stage.auto_focus_paused = true;
+    a.maybe_auto_restore_with(Instant::now(), "Office", false);
+    assert_eq!(a.ppt.auto_attempts, 0);
+    assert_eq!(a.ppt.auto_defer, Some("not_shown"));
+    a.stage.auto_focus_paused = false;
+    a.session.show.as_mut().unwrap().zoom = 2.0;
+    a.maybe_auto_restore_with(Instant::now(), "Office", false);
+    assert_eq!(a.ppt.auto_attempts, 0, "во время увеличения авто-восстановление выключено");
 }

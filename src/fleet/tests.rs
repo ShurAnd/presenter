@@ -7,11 +7,37 @@ use crate::fleet::protocol::{
     FLEET_PROTOCOL_VERSION, HANDSHAKE_TIMEOUT_SECS,
 };
 use crate::fleet::registry::AgentConnectionState;
+use crate::fleet::tls::ControllerIdentity;
+use crate::fleet::trust::{EnrollmentDecision, EnrollmentFailure, SecurityStore};
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
+
+const SECRET: &str = "test-secret-0123456789abcdef0123456789abcdef";
+
+fn test_identity() -> &'static ControllerIdentity {
+    static ID: OnceLock<ControllerIdentity> = OnceLock::new();
+    ID.get_or_init(|| crate::fleet::tls::generate("Test Controller", 0).expect("test identity"))
+}
+
+static TEST_STORES: OnceLock<Mutex<HashMap<u16, Arc<SecurityStore>>>> = OnceLock::new();
+
+fn test_security(port: u16) -> Arc<SecurityStore> {
+    let map = TEST_STORES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    g.entry(port)
+        .or_insert_with(|| SecurityStore::new_in_memory(&test_identity().info.controller_id))
+        .clone()
+}
+
+fn register_security(port: u16, store: Arc<SecurityStore>) {
+    let map = TEST_STORES.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap_or_else(|e| e.into_inner()).insert(port, store);
+}
 
 fn wait_controller(rx: &Receiver<FleetEvent>, secs: f64, f: impl Fn(&FleetEvent) -> bool) -> Option<FleetEvent> {
     let end = Instant::now() + Duration::from_secs_f64(secs);
@@ -54,13 +80,41 @@ fn wait_snapshot(
 }
 
 fn start_controller(port: u16) -> (ControllerHandle, Receiver<FleetEvent>, String) {
-    let settings = ControllerSettings { listen: "127.0.0.1".into(), port, secret_blob: None };
+    start_controller_with(port, false, false)
+}
+
+fn start_controller_with(
+    port: u16,
+    suppress_heartbeat_ack: bool,
+    manual_approval: bool,
+) -> (ControllerHandle, Receiver<FleetEvent>, String) {
+    let settings = ControllerSettings {
+        listen: "127.0.0.1".into(),
+        port,
+        secret_blob: None,
+        manual_approval: Some(manual_approval),
+        certificate_validity_years: 0,
+        suppress_heartbeat_ack,
+    };
     let (tx, rx) = std::sync::mpsc::sync_channel(controller::EVENT_QUEUE);
-    let h = controller::start(settings, "test-secret-0123456789abcdef".into(), tx, Arc::new(|| {}));
+    let security = if port == 0 {
+        SecurityStore::new_in_memory(&test_identity().info.controller_id)
+    } else {
+        test_security(port)
+    };
+    let h = controller::start(
+        settings,
+        test_identity().clone(),
+        security.clone(),
+        tx,
+        Arc::new(|| {}),
+    );
     let addr = match wait_controller(&rx, 5.0, |e| matches!(e, FleetEvent::ServerStarted { .. })) {
         Some(FleetEvent::ServerStarted { address }) => address,
         _ => panic!("сервер не запустился"),
     };
+    let actual = addr_port(&addr);
+    register_security(actual, security);
     (h, rx, addr)
 }
 
@@ -69,27 +123,112 @@ fn addr_port(addr: &str) -> u16 {
 }
 
 fn agent_settings(port: u16, id: &str, name: &str, auto: bool) -> AgentSettings {
+    let idn = test_identity();
     AgentSettings {
         server: "127.0.0.1".into(),
         port,
         name: name.into(),
         agent_id: id.into(),
         secret_blob: None,
+        controller_id: idn.info.controller_id.clone(),
+        controller_name: "Test Controller".into(),
+        certificate_der_base64: Some(base64::engine::general_purpose::STANDARD.encode(&idn.info.certificate_der)),
+        certificate_sha256: idn.info.fingerprint.clone(),
+        certificate_not_after: idn.info.not_after.clone(),
+        enrollment_id: String::new(),
+        enrollment_token_blob: None,
+        enrollment_expires_at: None,
+        enrollment_require_approval: false,
+        agent_secret_blob: None,
+        trusted: false,
         auto_reconnect: auto,
         heartbeat_secs: 5,
         command_timeout_secs: 6,
+        source_path: None,
     }
 }
 
-fn start_agent(settings: AgentSettings, secret: &str) -> (AgentHandle, Receiver<AgentEvent>) {
+fn enrollment_file_for(addr: &str, invite: &crate::fleet::trust::InviteSummary, token: &str) -> crate::fleet::enrollment::EnrollmentFile {
+    let idn = test_identity();
+    let port = addr_port(addr);
+    crate::fleet::enrollment::build(
+        &idn.info.controller_id,
+        "Test Controller",
+        "127.0.0.1",
+        port,
+        &idn.info.certificate_der,
+        &invite.id,
+        &invite.name,
+        token,
+        crate::fleet::enrollment::now_unix(),
+        invite.expires_at,
+        invite.max_registrations,
+        invite.require_approval,
+    )
+    .unwrap()
+}
+
+fn configure_enrollment(mut settings: AgentSettings, file: &crate::fleet::enrollment::EnrollmentFile, secret: &str) -> AgentSettings {
+    settings.server = file.controller.address.clone();
+    settings.port = file.controller.port;
+    settings.controller_id = file.controller.id.clone();
+    settings.controller_name = file.controller.name.clone();
+    settings.certificate_der_base64 = Some(file.controller.certificate_der_base64.clone());
+    settings.certificate_sha256 = file.controller.certificate_sha256.clone();
+    settings.certificate_not_after = file.controller.certificate_not_after.clone();
+    settings.enrollment_id = file.enrollment.id.clone();
+    settings.enrollment_expires_at = file.enrollment.expires_at;
+    settings.enrollment_require_approval = file.enrollment.require_approval;
+    settings.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&file.enrollment.token).unwrap());
+    settings.agent_secret_blob = Some(crate::vinteo::credentials::protect(secret).unwrap());
+    settings.secret_blob = None;
+    settings.trusted = false;
+    settings
+}
+
+fn make_invite(port: u16, require_approval: bool, max: u32) -> (crate::fleet::trust::InviteSummary, String) {
+    test_security(port)
+        .create_invite(
+            "Test invitation",
+            Some(crate::fleet::enrollment::now_unix() + 3600),
+            max,
+            require_approval,
+            Vec::new(),
+            false,
+        )
+        .unwrap()
+}
+
+fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Receiver<AgentEvent>) {
+    if settings.enrollment_token_blob.is_none() {
+        let store = test_security(settings.port);
+        store.add_trusted_for_test(&settings.agent_id, SECRET).expect("trusted test device");
+        settings.trusted = true;
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
     let h = agent::start(settings, secret.into(), tx, Arc::new(|| {}));
     (h, rx)
 }
 
-const SECRET: &str = "test-secret-0123456789abcdef";
+type ClientWs = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
 
-type ClientWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+async fn connect_test_ws(addr: &str) -> Result<ClientWs, String> {
+    let idn = test_identity();
+    let config = crate::fleet::tls::client_config(&idn.info.certificate_der, &idn.info.fingerprint)?;
+    let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let tls = tokio_rustls::TlsConnector::from(config)
+        .connect(crate::fleet::tls::server_name(), tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (ws, _) = tokio_tungstenite::client_async_with_config(
+        format!("wss://{addr}"),
+        tls,
+        Some(tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(ws)
+}
 
 struct RawAuth {
     ws: Option<ClientWs>,
@@ -111,7 +250,8 @@ async fn raw_auth(addr: &str, id: &str, secret: &str) -> Result<RawAuth, String>
 }
 
 async fn raw_auth_inner(addr: &str, id: &str, secret: &str, wait_registered: bool) -> Result<RawAuth, String> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.map_err(|e| e.to_string())?;
+    let _ = test_security(addr_port(addr)).add_trusted_for_test(id, SECRET);
+    let mut ws = connect_test_ws(addr).await?;
     let hello = AgentHello {
         agent_id: id.into(),
         name: format!("raw-{id}"),
@@ -122,6 +262,7 @@ async fn raw_auth_inner(addr: &str, id: &str, secret: &str, wait_registered: boo
         os_version: "test".into(),
         primary_screen: Some("1920x1080".into()),
         capabilities: AgentCapabilities::default(),
+        manual: false,
     };
     ws.send(Message::Text(serde_json::to_string(&AgentToController::Hello(hello)).unwrap().into()))
         .await
@@ -157,6 +298,65 @@ async fn raw_auth_inner(addr: &str, id: &str, secret: &str, wait_registered: boo
         }
         _ => Err("ожидался AuthResult".into()),
     }
+}
+
+async fn raw_enroll(addr: &str, id: &str, token: &str, secret: &str) -> Result<(), String> {
+    let mut ws = connect_test_ws(addr).await?;
+    let hello = AgentHello {
+        agent_id: id.into(),
+        name: format!("raw-{id}"),
+        computer: "PC".into(),
+        app_version: "test".into(),
+        protocol_version: FLEET_PROTOCOL_VERSION,
+        arch: "x86_64".into(),
+        os_version: "test".into(),
+        primary_screen: None,
+        capabilities: AgentCapabilities::default(),
+        manual: false,
+    };
+    ws.send(Message::Text(serde_json::to_string(&AgentToController::Hello(hello)).unwrap().into()))
+        .await
+        .map_err(|e| e.to_string())?;
+    let ack = ws.next().await.ok_or("нет HelloAck")?.map_err(|e| e.to_string())?;
+    let Message::Text(text) = ack else { return Err("ожидался HelloAck".into()) };
+    let challenge = match serde_json::from_str::<ControllerToAgent>(text.as_str()).map_err(|e| e.to_string())? {
+        ControllerToAgent::HelloAck { challenge, .. } => challenge,
+        ControllerToAgent::Error { reason } => return Err(reason),
+        _ => return Err("ожидался HelloAck".into()),
+    };
+    let req = AgentToController::EnrollmentRequest {
+        agent_id: id.into(),
+        token: token.into(),
+        secret: secret.into(),
+    };
+    ws.send(Message::Text(serde_json::to_string(&req).unwrap().into())).await.map_err(|e| e.to_string())?;
+    let reply = ws.next().await.ok_or("нет ответа на регистрацию")?.map_err(|e| e.to_string())?;
+    let Message::Text(text) = reply else { return Err("ожидался ответ на регистрацию".into()) };
+    match serde_json::from_str::<ControllerToAgent>(text.as_str()).map_err(|e| e.to_string())? {
+        ControllerToAgent::EnrollmentAccepted { .. } => {}
+        ControllerToAgent::EnrollmentRejected { reason, .. } => return Err(reason),
+        ControllerToAgent::EnrollmentPending { .. } => return Err("неожиданный pending".into()),
+        other => return Err(format!("неожиданный ответ: {other:?}")),
+    }
+    let proof = auth::proof(secret, &challenge, id, FLEET_PROTOCOL_VERSION);
+    ws.send(Message::Text(serde_json::to_string(&AgentToController::Authenticate { agent_id: id.into(), proof }).unwrap().into()))
+        .await
+        .map_err(|e| e.to_string())?;
+    let auth_msg = ws.next().await.ok_or("нет AuthResult")?.map_err(|e| e.to_string())?;
+    let Message::Text(text) = auth_msg else { return Err("ожидался AuthResult".into()) };
+    match serde_json::from_str::<ControllerToAgent>(text.as_str()).map_err(|e| e.to_string())? {
+        ControllerToAgent::AuthResult { ok: true, .. } => {}
+        ControllerToAgent::AuthResult { reason, .. } => return Err(reason),
+        other => return Err(format!("неожиданный ответ: {other:?}")),
+    }
+    let reg = ws.next().await.ok_or("нет Registered")?.map_err(|e| e.to_string())?;
+    let Message::Text(text) = reg else { return Err("ожидался Registered".into()) };
+    match serde_json::from_str::<ControllerToAgent>(text.as_str()).map_err(|e| e.to_string())? {
+        ControllerToAgent::Registered { .. } => {}
+        other => return Err(format!("неожиданный ответ: {other:?}")),
+    }
+    let _ = ws.close(None).await;
+    Ok(())
 }
 
 async fn close_raw(mut raw: RawAuth) {
@@ -206,6 +406,10 @@ fn one_controller_one_agent_ping_identify_status() {
         }
         _ => unreachable!(),
     }
+    assert!(
+        wait_snapshot(&h, 3.0, |s| s.agents.get("agent-one").is_some_and(|r| r.ping_ms.is_some())).is_some(),
+        "RTT сохраняется в авторитетном snapshot"
+    );
 
     h.send_command(vec!["agent-one".into()], FleetCommand::Identify).unwrap();
     assert!(wait_agent(&arx, 5.0, |e| matches!(e, AgentEvent::Identify { name } if name == "Планшет 01")).is_some());
@@ -331,7 +535,7 @@ fn partial_handshake_and_challenge_timeout_are_closed() {
     // Второй дошёл до challenge, но не отвечает на него.
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let mut ws = rt.block_on(async {
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+        let mut ws = connect_test_ws(&addr).await.unwrap();
         let hello = AgentHello {
             agent_id: "challenge-timeout".into(),
             name: "Молчащий challenge".into(),
@@ -342,6 +546,7 @@ fn partial_handshake_and_challenge_timeout_are_closed() {
             os_version: "test".into(),
             primary_screen: None,
             capabilities: AgentCapabilities::default(),
+            manual: false,
         };
         ws.send(Message::Text(serde_json::to_string(&AgentToController::Hello(hello)).unwrap().into()))
             .await
@@ -405,18 +610,27 @@ fn concurrent_failed_auth_is_bounded_per_ip() {
         for i in 0..20 {
             let addr = addr.clone();
             tasks.push(tokio::spawn(async move {
-                raw_auth(&addr, &format!("parallel-{i}"), "wrong-secret").await.is_ok()
+                match raw_auth(&addr, &format!("parallel-{i}"), "wrong-secret").await {
+                    Ok(raw) => (true, raw.code == Some(AuthRejectCode::InvalidCredentials)),
+                    Err(_) => (false, false),
+                }
             }));
         }
         let mut started = 0;
+        let mut invalid = 0;
         for t in tasks {
-            if let Ok(true) = t.await {
+            if let Ok((true, bad)) = t.await {
                 started += 1;
+                if bad {
+                    invalid += 1;
+                }
             }
         }
-        started
+        (started, invalid)
     });
+    let (attempts, invalid) = attempts;
     assert!(attempts >= 5, "часть параллельных попыток дошла до проверки");
+    assert!(invalid <= 5, "секрет проверялся не более пяти раз ({invalid})");
     assert!(
         attempts <= controller::MAX_UNAUTH_PER_IP,
         "параллельные handshake с одного IP ограничены ({attempts} <= {})",
@@ -446,7 +660,7 @@ fn rate_limit_counts_ip_not_source_port() {
     let mut blocked = false;
     for _ in 0..10 {
         let result = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), tokio_tungstenite::connect_async(format!("ws://{addr}")))
+            tokio::time::timeout(Duration::from_secs(2), connect_test_ws(&addr))
                 .await
                 .map(|r| r.is_err())
                 .unwrap_or(true)
@@ -640,49 +854,20 @@ fn heartbeat_ack_updates_agent_activity() {
 
 #[test]
 fn agent_detects_hung_server_without_tcp_close() {
-    // Сервер проходит handshake, но перестаёт отвечать на heartbeat, не
-    // закрывая TCP. Агент обязан заметить молчание, а не ждать вечно.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let fake = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async move {
-            let (stream, _) = tokio::net::TcpListener::from_std(listener).unwrap().accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let _hello = ws.next().await.unwrap().unwrap();
-            ws.send(Message::Text(
-                serde_json::to_string(&ControllerToAgent::HelloAck {
-                    protocol_version: FLEET_PROTOCOL_VERSION, challenge: "00".into(),
-                })
-                .unwrap()
-                .into(),
-            ))
-            .await
-            .unwrap();
-            let _auth = ws.next().await.unwrap().unwrap();
-            ws.send(Message::Text(
-                serde_json::to_string(&ControllerToAgent::AuthResult { ok: true, reason: String::new(), code: None })
-                    .unwrap()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-            ws.send(Message::Text(
-                serde_json::to_string(&ControllerToAgent::Registered { session_id: 1, heartbeat_secs: 2 }).unwrap().into(),
-            ))
-            .await
-            .unwrap();
-            // Читаем heartbeat, но не отвечаем и не закрываем соединение.
-            while let Some(Ok(_)) = ws.next().await {}
-        });
-    });
+    // Controller читает heartbeat, но по диагностической настройке не отвечает
+    // и не закрывает TCP. Agent обязан заметить молчание.
+    let (h, _rx, addr) = start_controller_with(0, true, false);
+    let port = addr_port(&addr);
     let (ah, arx) = start_agent(agent_settings(port, "hung-server", "Зависший сервер", false), SECRET);
-    assert!(
-        wait_agent(&arx, 20.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Disconnected, ref note } if note.contains("не отвечает"))).is_some(),
-        "агент обнаружил зависший сервер"
-    );
+    let detected = wait_agent(&arx, 20.0, |e| {
+        matches!(e, AgentEvent::State { state: AgentLinkState::Disconnected, ref note } if note.contains("не отвечает"))
+    })
+    .is_some();
+    if !detected {
+        panic!("агент не обнаружил зависший сервер: {:?}", ah.snapshot());
+    }
     ah.stop();
-    let _ = fake.join();
+    h.stop();
 }
 
 #[test]
@@ -727,6 +912,415 @@ fn agent_reconnects_after_server_restart() {
         _ => panic!("нет сообщения о паузе переподключения"),
     }
     ah.stop();
+}
+
+#[test]
+fn enrollment_pending_then_operator_approval_registers_agent() {
+    let (h, rx, addr) = start_controller_with(0, false, true);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, true, 2);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let secret = crate::fleet::auth::hex(&crate::fleet::auth::random_bytes(32));
+    let settings = configure_enrollment(agent_settings(port, "enroll-manual", "Новый планшет", true), &file, &secret);
+    let (ah, arx) = start_agent(settings, &secret);
+    assert!(
+        wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::AwaitingApproval, .. })).is_some(),
+        "Agent перешёл в ожидание подтверждения"
+    );
+    assert!(!h.snapshot().agents.get("enroll-manual").is_some_and(|r| r.state == AgentConnectionState::Online));
+    let mut pending = Vec::new();
+    for _ in 0..50 {
+        pending = store.pending();
+        if !pending.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(pending.len(), 1, "Controller создал один pending-запрос");
+    assert_eq!(pending[0].agent_id, "enroll-manual");
+    assert_eq!(pending[0].code.len(), 6);
+    store.approve(&pending[0].request_id, Some("Планшет смены".into())).unwrap();
+    assert!(
+        wait_agent(&arx, 12.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some(),
+        "после подтверждения Agent авторизовался индивидуальным секретом"
+    );
+    assert!(store.is_trusted("enroll-manual"));
+    let trusted = store.trusted();
+    assert_eq!(trusted[0].name, "Планшет смены");
+    h.send_command(vec!["enroll-manual".into()], FleetCommand::Ping).unwrap();
+    assert!(wait_controller(&rx, 5.0, |e| matches!(e, FleetEvent::CommandResult { agent_id, outcome: CommandOutcome::Ok, .. } if agent_id == "enroll-manual")).is_some());
+    ah.stop();
+    h.stop();
+}
+
+#[test]
+fn one_enrollment_file_registers_two_distinct_agents() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 2);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let mut handles = Vec::new();
+    let mut secrets = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let id = format!("bulk-{i}");
+        let secret = crate::fleet::auth::hex(&crate::fleet::auth::random_bytes(32));
+        ids.push(id.clone());
+        secrets.push(secret.clone());
+        let settings = configure_enrollment(agent_settings(port, &id, &format!("Планшет {i}"), true), &file, &secret);
+        let (ah, arx) = start_agent(settings, &secret);
+        assert!(
+            wait_agent(&arx, 12.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some(),
+            "Agent {id} зарегистрирован по общему файлу"
+        );
+        handles.push(ah);
+    }
+    assert_eq!(store.trusted_count(), 2);
+    assert_ne!(ids[0], ids[1]);
+    assert!(matches!(store.authenticated("bulk-0", &secrets[0]), crate::fleet::trust::AuthCheck::Trusted(_)));
+    assert!(matches!(store.authenticated("bulk-0", &secrets[1]), crate::fleet::trust::AuthCheck::InvalidSecret));
+    assert!(matches!(store.authenticated("bulk-1", &secrets[1]), crate::fleet::trust::AuthCheck::Trusted(_)));
+    for ah in handles { ah.stop(); }
+    h.stop();
+}
+
+#[test]
+fn enrollment_limit_expiry_revoke_and_trust_revocation() {
+    let idn = test_identity();
+    let store = SecurityStore::new_in_memory(&idn.info.controller_id);
+    let invite = |store: &SecurityStore, max: u32, expires: u64| {
+        store
+            .create_invite("unit", Some(expires), max, false, Vec::new(), false)
+            .unwrap()
+    };
+    let attempt = |id: &str, secret: &str, token: &str| crate::fleet::trust::EnrollmentAttempt {
+        agent_id: id.into(),
+        name: id.into(),
+        address: "127.0.0.1:1".into(),
+        computer: "PC".into(),
+        app_version: "test".into(),
+        os_version: "test".into(),
+        arch: "x86_64".into(),
+        primary_screen: String::new(),
+        capabilities: AgentCapabilities::default(),
+        invite_token: token.into(),
+        secret: secret.into(),
+    };
+    let now = crate::fleet::enrollment::now_unix();
+    let (inv, token) = invite(&store, 1, now + 3600);
+    let s1 = "a".repeat(64);
+    let s2 = "b".repeat(64);
+    assert!(matches!(store.enroll(attempt("one", &s1, &token), false, false), Ok(EnrollmentDecision::Accepted { .. })));
+    assert!(matches!(store.enroll(attempt("two", &s2, &token), false, false), Err(EnrollmentFailure::Limit)));
+    assert_eq!(inv.used, 0); // summary до фактической регистрации
+
+    // Истечение приглашения: срок считается от свежего времени, чтобы
+    // параллельная загрузка тестов не делала приглашение уже истёкшим.
+    let (_, expired_token) = invite(&store, 1, crate::fleet::enrollment::now_unix() + 1);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(matches!(store.enroll(attempt("late", &s2, &expired_token), false, false), Err(EnrollmentFailure::Expired)));
+
+    // Аннулирование удаляет приглашение; старый токен неизвестен Controller.
+    let (rev, rev_token) = invite(&store, 1, crate::fleet::enrollment::now_unix() + 3600);
+    store.revoke_invite(&rev.id).unwrap();
+    assert!(!store.invite_exists(&rev.id));
+    assert!(matches!(
+        store.enroll(attempt("revoked-invite", &s2, &rev_token), false, false),
+        Err(EnrollmentFailure::InvalidToken)
+    ));
+
+    // Удаление доверия: старая автоматическая попытка отклоняется, явный
+    // Connect создаёт новую регистрацию с новым секретом.
+    store.delete_device("one").unwrap();
+    assert!(matches!(store.authenticated("one", &s1), crate::fleet::trust::AuthCheck::Removed));
+    assert!(matches!(store.enroll(attempt("one", &s1, &token), false, false), Err(EnrollmentFailure::DeviceRemoved)));
+    let s3 = "c".repeat(64);
+    let (_, token2) = invite(&store, 1, now + 3600);
+    assert!(matches!(store.enroll(attempt("one", &s3, &token2), false, true), Ok(EnrollmentDecision::Accepted { .. })));
+}
+
+#[test]
+fn enrollment_file_can_be_written_read_and_rejects_plain_ws() {
+    let dir = std::env::temp_dir().join(format!("presentator_fleet_file_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let idn = test_identity();
+    let file = crate::fleet::enrollment::build(
+        &idn.info.controller_id,
+        "Controller",
+        "192.0.2.10",
+        15900,
+        &idn.info.certificate_der,
+        "invite-file",
+        "File",
+        &"a".repeat(64),
+        crate::fleet::enrollment::now_unix(),
+        Some(crate::fleet::enrollment::now_unix() + 3600),
+        10,
+        true,
+    )
+    .unwrap();
+    let path = dir.join("Presentator.fleet");
+    crate::fleet::enrollment::write(&path, &file).unwrap();
+    let back = crate::fleet::enrollment::read(&path).unwrap();
+    assert_eq!(file, back);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("private_key"));
+    assert!(!text.contains("agent_id"));
+    let mut bad = file.clone();
+    bad.controller.transport = "ws".into();
+    assert!(crate::fleet::enrollment::validate(&bad).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plain_ws_and_wrong_certificate_are_rejected() {
+    let (h, _rx, addr) = start_controller(0);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let plain = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), tokio_tungstenite::connect_async(format!("ws://{addr}")))
+            .await
+            .map(|r| r.is_err())
+            .unwrap_or(true)
+    });
+    assert!(plain, "незашифрованный WS отклонён TLS-сервером");
+    let other = crate::fleet::tls::generate("Other Controller", 0).unwrap();
+    let wrong = rt.block_on(async {
+        let cfg = crate::fleet::tls::client_config(&other.info.certificate_der, &other.info.fingerprint).unwrap();
+        let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio_rustls::TlsConnector::from(cfg).connect(crate::fleet::tls::server_name(), tcp),
+        )
+        .await
+        .map(|r| r.is_err())
+        .unwrap_or(true)
+    });
+    assert!(wrong, "подменённый сертификат отклонён pinning-проверкой");
+    h.stop();
+}
+
+#[test]
+fn agent_wrong_fingerprint_and_ws_url_stop_without_retry() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let mut settings = agent_settings(port, "wrong-pin", "Wrong pin", true);
+    settings.certificate_sha256 = "0".repeat(64);
+    let (ah, arx) = start_agent(settings, SECRET);
+    assert!(
+        wait_agent(&arx, 3.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Error, ref note } if note.contains("fingerprint") || note.contains("сертификат"))).is_some()
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!wait_agent(&arx, 0.3, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    ah.stop();
+
+    let mut settings = agent_settings(port, "ws-downgrade", "WS downgrade", true);
+    settings.server = "ws://127.0.0.1".into();
+    let (ah2, arx2) = start_agent(settings, SECRET);
+    assert!(
+        wait_agent(&arx2, 3.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Error, ref note } if note.contains("ws://"))).is_some()
+    );
+    ah2.stop();
+    h.stop();
+}
+
+#[test]
+fn operator_disconnect_kicks_session_and_requires_explicit_reconnect() {
+    let (h, rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let mut settings = agent_settings(port, "disconnect-me", "Disconnect", true);
+    settings.trusted = true;
+    let (ah, arx) = start_agent(settings.clone(), SECRET);
+    assert!(wait_agent(&arx, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    h.disconnect("disconnect-me".into()).unwrap();
+    assert!(
+        wait_controller(&rx, 4.0, |e| matches!(e, FleetEvent::AgentOffline { agent_id, .. } if agent_id == "disconnect-me")).is_some(),
+        "активная сессия завершена при отключении"
+    );
+    assert!(wait_snapshot(&h, 3.0, |s| s.agents.get("disconnect-me").is_some_and(|r| r.state == AgentConnectionState::Offline)).is_some());
+    assert!(
+        wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::StoppedByServer, .. })).is_some(),
+        "Agent показывает отключение управляющим сервером"
+    );
+    // Без явного Connect автоматического переподключения нет.
+    assert!(!wait_agent(&arx, 1.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert!(matches!(store.authenticated("disconnect-me", SECRET), crate::fleet::trust::AuthCheck::OperatorDisconnected));
+    // После начала принудительного завершения новые обычные команды не уходят.
+    h.send_command(vec!["disconnect-me".into()], FleetCommand::Ping).unwrap();
+    assert!(
+        wait_controller(&rx, 3.0, |e| matches!(e, FleetEvent::CommandResult { agent_id, outcome: CommandOutcome::Offline, .. } if agent_id == "disconnect-me")).is_some(),
+        "команда после Disconnect не отправлена агенту"
+    );
+    // Доверие сохранено; явный Connect использует прежний секрет без регистрации.
+    let (tx2, arx2) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
+    let ah2 = agent::start(settings, SECRET.into(), tx2, Arc::new(|| {}));
+    assert!(wait_agent(&arx2, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert!(matches!(store.authenticated("disconnect-me", SECRET), crate::fleet::trust::AuthCheck::Trusted(_)));
+    ah.stop();
+    ah2.stop();
+    h.stop();
+}
+
+#[test]
+fn agent_name_updates_on_reconnect_and_operator_rename_has_priority() {
+    let (h, rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 1);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let secret = "aa".repeat(32);
+    let mut settings = configure_enrollment(agent_settings(port, "name-agent", "Name A", true), &file, &secret);
+
+    let (a1, arx1) = start_agent(settings.clone(), &secret);
+    assert!(wait_agent(&arx1, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert!(wait_snapshot(&h, 4.0, |s| s.agents.get("name-agent").is_some_and(|a| a.name == "Name A")).is_some());
+    let generation = store.session_generation("name-agent").unwrap();
+    a1.stop();
+    assert!(wait_controller(&rx, 6.0, |e| matches!(e, FleetEvent::AgentOffline { agent_id, .. } if agent_id == "name-agent")).is_some());
+
+    // Agent изменил имя и переподключился без удаления доверия.
+    settings.name = "Name B".into();
+    settings.trusted = true;
+    let (a2, arx2) = start_agent(settings.clone(), &secret);
+    assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert!(
+        wait_controller(&rx, 6.0, |e| matches!(e, FleetEvent::AgentUpsert(a) if a.agent_id == "name-agent" && a.name == "Name B")).is_some(),
+        "Controller обновил имя с Agent"
+    );
+    assert_eq!(store.trusted_count(), 1, "повторная регистрация не создана");
+    assert_eq!(store.session_generation("name-agent"), Some(generation));
+    assert!(matches!(store.authenticated("name-agent", &secret), crate::fleet::trust::AuthCheck::Trusted(_)));
+
+    // Явное имя оператора имеет приоритет над последующим hello.name.
+    h.rename("name-agent".into(), "Operator Name".into()).unwrap();
+    assert!(wait_snapshot(&h, 4.0, |s| s.agents.get("name-agent").is_some_and(|a| a.name == "Operator Name")).is_some());
+    a2.stop();
+    assert!(wait_controller(&rx, 6.0, |e| matches!(e, FleetEvent::AgentOffline { agent_id, .. } if agent_id == "name-agent")).is_some());
+    settings.name = "Name C".into();
+    settings.trusted = true;
+    let (a3, arx3) = start_agent(settings, &secret);
+    assert!(wait_agent(&arx3, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert!(wait_snapshot(&h, 4.0, |s| s.agents.get("name-agent").is_some_and(|a| a.name == "Operator Name")).is_some());
+
+    // Сброс возвращает актуальное имя Agent (C), а не исходное A.
+    h.reset_name("name-agent".into()).unwrap();
+    assert!(wait_snapshot(&h, 4.0, |s| s.agents.get("name-agent").is_some_and(|a| a.name == "Name C")).is_some());
+    let summary = store.trusted().into_iter().find(|d| d.agent_id == "name-agent").unwrap();
+    assert!(summary.operator_name.is_none());
+    assert_eq!(summary.agent_name, "Name C");
+    assert_eq!(store.session_generation("name-agent"), Some(generation));
+
+    a3.stop();
+    h.stop();
+}
+
+#[test]
+fn manual_approval_without_operator_edit_keeps_agent_name_authoritative() {
+    let (h, rx, addr) = start_controller_with(0, false, true);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, true, 1);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let secret = "ea".repeat(32);
+    let mut settings = configure_enrollment(agent_settings(port, "manual-name", "Name A", true), &file, &secret);
+    let (a1, arx1) = start_agent(settings.clone(), &secret);
+    assert!(wait_agent(&arx1, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::AwaitingApproval, .. })).is_some());
+    let pending = store.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].name, "Name A");
+    // GUI оставляет предзаполненное имя без изменений: это не operator_name.
+    let approved = store.approve(&pending[0].request_id, None).unwrap();
+    assert!(approved.operator_name.is_none());
+    assert_eq!(approved.agent_name, "Name A");
+    assert!(wait_agent(&arx1, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    a1.stop();
+    assert!(wait_controller(&rx, 6.0, |e| matches!(e, FleetEvent::AgentOffline { agent_id, .. } if agent_id == "manual-name")).is_some());
+
+    settings.name = "Name B".into();
+    settings.trusted = true;
+    let (a2, arx2) = start_agent(settings, &secret);
+    assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert!(
+        wait_snapshot(&h, 4.0, |s| s.agents.get("manual-name").is_some_and(|a| a.name == "Name B")).is_some(),
+        "после ручного подтверждения имя Agent обновляется"
+    );
+    let summary = store.trusted().into_iter().find(|d| d.agent_id == "manual-name").unwrap();
+    assert_eq!(summary.name, "Name B");
+    assert_eq!(summary.agent_name, "Name B");
+    assert!(summary.operator_name.is_none());
+    assert!(matches!(store.authenticated("manual-name", &secret), crate::fleet::trust::AuthCheck::Trusted(_)));
+    assert_eq!(store.session_generation("manual-name"), Some(approved.generation));
+    a2.stop();
+    h.stop();
+}
+
+#[test]
+fn deleted_agent_persists_new_secret_before_reregistration() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 1);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let dir = std::env::temp_dir().join(format!("presentator_agent_persist_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fleet_settings.json");
+    let s1 = "11".repeat(32);
+    let mut settings = configure_enrollment(agent_settings(port, "secret-persist", "Persist", true), &file, &s1);
+    let old_blob = settings.agent_secret_blob.clone();
+    settings.source_path = Some(path.clone());
+    let cfg = crate::fleet::config::FleetConfig { agent: settings.clone(), ..Default::default() };
+    crate::fleet::config::save_to(&path, &cfg).unwrap();
+    let (ah, arx) = start_agent(settings, &s1);
+    assert!(wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    h.remove("secret-persist".into()).unwrap();
+    assert!(wait_agent(&arx, 6.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Removed, .. })).is_some());
+    let disk = crate::fleet::config::load_from(&path);
+    assert!(disk.agent.agent_secret_blob.is_some());
+    assert_ne!(disk.agent.agent_secret_blob, old_blob, "на диске новый секрет");
+    assert!(!disk.agent.trusted);
+    assert!(disk.agent.enrollment_token_blob.is_some(), "приглашение сохранено");
+    let new_secret = disk.agent.agent_secret().unwrap();
+    // Ручной Connect с диском (GUI-событие не участвует) завершает регистрацию.
+    let (ah2, arx2) = start_agent(disk.agent.clone(), &new_secret);
+    assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert!(matches!(store.authenticated("secret-persist", &new_secret), crate::fleet::trust::AuthCheck::Trusted(_)));
+    assert!(matches!(store.authenticated("secret-persist", &s1), crate::fleet::trust::AuthCheck::InvalidSecret));
+    ah.stop();
+    ah2.stop();
+    h.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_secret_save_failure_prevents_enrollment() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    store.add_trusted_for_test("no-save", SECRET).unwrap();
+    store.delete_device("no-save").unwrap();
+    let dir = std::env::temp_dir().join(format!("presentator_agent_nosave_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("blocked");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let mut settings = agent_settings(port, "no-save", "NoSave", true);
+    settings.trusted = true;
+    settings.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&"t".repeat(64)).unwrap());
+    settings.source_path = Some(blocker.join("fleet_settings.json"));
+    let (tx, arx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
+    let ah = agent::start(settings, SECRET.into(), tx, Arc::new(|| {}));
+    assert!(
+        wait_agent(&arx, 6.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Error, ref note } if note.contains("сохранить"))).is_some(),
+        "ошибка сохранения нового секрета показана"
+    );
+    assert_eq!(store.enroll_calls(), 0, "новый секрет не отправлен Controller");
+    ah.stop();
+    h.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -805,7 +1399,7 @@ fn command_before_authentication_is_closed() {
     let (_h, _rx, addr) = start_controller(0);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let result = runtime.block_on(async move {
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+        let mut ws = connect_test_ws(&addr).await.unwrap();
         ws.send(Message::Text(
             serde_json::to_string(&AgentToController::Heartbeat { agent_id: "x".into() }).unwrap().into(),
         ))
@@ -829,11 +1423,12 @@ fn command_before_authentication_is_closed() {
 fn command_timeout_is_reported() {
     // Сырой клиент проходит авторизацию, но не отвечает на команды.
     let (h, rx, addr) = start_controller(0);
+    let _ = test_security(addr_port(&addr)).add_trusted_for_test("silent", SECRET);
     let (ready_tx, ready_rx) = channel();
     let raw = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async move {
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+            let mut ws = connect_test_ws(&addr).await.unwrap();
             let hello = AgentHello {
                 agent_id: "silent".into(),
                 name: "Молчащий".into(),
@@ -844,6 +1439,7 @@ fn command_timeout_is_reported() {
                 os_version: "test".into(),
                 primary_screen: None,
                 capabilities: AgentCapabilities::default(),
+                manual: false,
             };
             ws.send(Message::Text(serde_json::to_string(&AgentToController::Hello(hello)).unwrap().into())).await.unwrap();
             let ack = ws.next().await.unwrap().unwrap();
@@ -872,8 +1468,16 @@ fn busy_port_reports_error_without_panic() {
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::sync_channel(controller::EVENT_QUEUE);
     let _h = controller::start(
-        ControllerSettings { listen: "127.0.0.1".into(), port, secret_blob: None },
-        SECRET.into(),
+        ControllerSettings {
+            listen: "127.0.0.1".into(),
+            port,
+            secret_blob: None,
+            manual_approval: Some(false),
+            certificate_validity_years: 0,
+            suppress_heartbeat_ack: false,
+        },
+        test_identity().clone(),
+        SecurityStore::new_in_memory(&test_identity().info.controller_id),
         tx,
         Arc::new(|| {}),
     );
@@ -881,12 +1485,396 @@ fn busy_port_reports_error_without_panic() {
 }
 
 #[test]
-fn classic_mode_and_old_config_are_preserved() {
-    let cfg: crate::Config = serde_json::from_str("{}").unwrap();
-    assert_eq!(cfg.app_mode, "classic");
-    assert_eq!(AppMode::parse("").unwrap_or(AppMode::Classic), AppMode::Classic);
+fn new_controller_defaults_are_indefinite_auto_and_limit_100() {
+    let ui = crate::fleet::ControllerUi::default();
+    assert_eq!(ui.export_max, 100);
+    assert!(ui.export_expiry_hours.is_none());
+    assert!(!ui.cfg.manual_approval());
+    assert_eq!(ui.cfg.certificate_validity_years, 0);
+    let cfg = crate::fleet::config::FleetConfig::default();
+    assert!(!cfg.controller.manual_approval());
+    assert_eq!(cfg.controller.certificate_validity_years, 0);
+    assert!(!cfg.agent.trusted);
+}
+
+#[test]
+fn trusted_agent_with_saved_token_uses_authenticate_after_drop() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    store.add_trusted_for_test("no-reroll", SECRET).unwrap();
+    let mut settings = agent_settings(port, "no-reroll", "NoReroll", true);
+    settings.trusted = true;
+    settings.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&"t".repeat(64)).unwrap());
+    let (tx, arx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
+    let ah = agent::start(settings, SECRET.into(), tx, Arc::new(|| {}));
+    assert!(wait_agent(&arx, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.enroll_calls(), 0, "доверенный Agent не отправляет EnrollmentRequest");
+    ah.simulate_drop();
+    assert!(wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.enroll_calls(), 0, "после разрыва используется Authenticate");
+    ah.stop();
+    h.stop();
+}
+
+#[test]
+fn operator_device_name_survives_hello_and_reconnect() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let (invite, token) = make_invite(port, false, 1);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let secret = "5".repeat(64);
+    let settings = configure_enrollment(agent_settings(port, "named", "Original", true), &file, &secret);
+    let (ah, arx) = start_agent(settings.clone(), &secret);
+    assert!(wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    h.rename("named".into(), "Имя оператора".into()).unwrap();
+    assert!(wait_snapshot(&h, 4.0, |s| s.agents.get("named").is_some_and(|r| r.name == "Имя оператора")).is_some());
+    ah.stop();
+    let mut settings = settings;
+    settings.trusted = true;
+    let (tx, arx2) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
+    let ah2 = agent::start(settings, secret, tx, Arc::new(|| {}));
+    assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert!(wait_snapshot(&h, 4.0, |s| s.agents.get("named").is_some_and(|r| r.name == "Имя оператора")).is_some());
+    ah2.stop();
+    h.stop();
+}
+
+#[test]
+fn deleted_agent_registers_again_with_new_secret_and_keeps_id() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 1);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let s1 = "1".repeat(64);
+    let settings = configure_enrollment(agent_settings(port, "re-del", "ReDel", true), &file, &s1);
+    let (ah, arx) = start_agent(settings, &s1);
+    assert!(wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.invites()[0].used, 1);
+    h.remove("re-del".into()).unwrap();
+    assert!(wait_agent(&arx, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Removed, .. })).is_some());
+    assert_eq!(store.trusted_count(), 0);
+    assert_eq!(store.invites()[0].used, 0);
+
+    // Повторная регистрация по сохранённому приглашению с новым секретом.
+    let s2 = "2".repeat(64);
+    let settings2 = configure_enrollment(agent_settings(port, "re-del", "ReDel", true), &file, &s2);
+    let (ah2, arx2) = start_agent(settings2, &s2);
+    assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.trusted_count(), 1);
+    assert_eq!(store.invites()[0].used, 1);
+    assert!(matches!(store.authenticated("re-del", &s1), crate::fleet::trust::AuthCheck::InvalidSecret));
+    assert!(matches!(store.authenticated("re-del", &s2), crate::fleet::trust::AuthCheck::Trusted(_)));
+    ah.stop();
+    ah2.stop();
+    h.stop();
+}
+
+#[test]
+fn old_stage2_fleet_file_connects_to_current_controller() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 2);
+    let mut old = enrollment_file_for(&addr, &invite, &token);
+    old.format_version = 1;
+    old.fleet_protocol_version = 3;
+    old.enrollment.expires_at = Some(crate::fleet::enrollment::now_unix() + 3600);
+    old.enrollment.require_approval = true; // не должен обходить auto-политику
+    let bytes = serde_json::to_vec(&old).unwrap();
+    let parsed = crate::fleet::enrollment::parse(&bytes).unwrap();
+    assert_eq!(parsed.format_version, 1);
+    assert_eq!(parsed.fleet_protocol_version, 3);
+    let mut settings = agent_settings(port, "old-file", "Old file", true);
+    crate::fleet::enrollment::apply_to_agent_settings(&mut settings, &parsed).unwrap();
+    let secret = settings.agent_secret().expect("секрет создан при импорте");
+    let (ah, arx) = start_agent(settings, &secret);
+    assert!(
+        wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some(),
+        "Agent с текущим протоколом подключился по файлу этапа 2"
+    );
+    assert_eq!(store.trusted_count(), 1);
+    assert_eq!(store.pending_count(), 0, "старый require_approval не обошёл auto-политику");
+    ah.stop();
+
+    let mut future = old;
+    future.format_version = 3;
+    future.fleet_protocol_version = 5;
+    assert!(crate::fleet::enrollment::parse(&serde_json::to_vec(&future).unwrap()).is_err());
+    h.stop();
+}
+
+#[test]
+fn global_manual_policy_overrides_invite_file() {
+    let (h, _rx, addr) = start_controller_with(0, false, true);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 1);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let secret = "3".repeat(64);
+    let settings = configure_enrollment(agent_settings(port, "manual-global", "Manual", true), &file, &secret);
+    let (ah, arx) = start_agent(settings, &secret);
+    assert!(wait_agent(&arx, 6.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::AwaitingApproval, .. })).is_some());
+    assert_eq!(store.trusted_count(), 0);
+    assert_eq!(store.pending_count(), 1);
+    let pending = store.pending();
+    store.approve(&pending[0].request_id, None).unwrap();
+    assert!(wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.trusted_count(), 1);
+    ah.stop();
+    h.stop();
+}
+
+#[test]
+fn manual_policy_save_error_reverts_gui_and_does_not_update_server() {
+    let mut app = crate::commands::flow_tests::test_app();
+    app.fleet.controller.cfg.manual_approval = Some(false);
+    app.fleet.cfg.controller.manual_approval = Some(false);
+    let dir = std::env::temp_dir().join(format!("presentator_policy_save_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("blocked");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    app.fleet.cfg_path = Some(blocker.join("fleet_settings.json"));
+    let err = app.fleet_apply_manual_policy(true).unwrap_err();
+    assert!(err.contains("не сохранена"), "{err}");
+    assert_eq!(app.fleet.controller.cfg.manual_approval, Some(false));
+    assert_eq!(app.fleet.cfg.controller.manual_approval, Some(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn running_controller_policy_changes_without_restart() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 5);
+    let file = enrollment_file_for(&addr, &invite, &token);
+
+    let s1 = "a1".repeat(32);
+    let (a1, arx1) = start_agent(
+        configure_enrollment(agent_settings(port, "policy-a", "A", true), &file, &s1),
+        &s1,
+    );
+    assert!(wait_agent(&arx1, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+
+    h.set_manual_approval(true);
+    let s2 = "b2".repeat(32);
+    let (a2, arx2) = start_agent(
+        configure_enrollment(agent_settings(port, "policy-b", "B", true), &file, &s2),
+        &s2,
+    );
+    assert!(wait_agent(&arx2, 6.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::AwaitingApproval, .. })).is_some());
+    assert_eq!(store.pending_count(), 1);
+
+    h.set_manual_approval(false);
+    let s3 = "c3".repeat(32);
+    let (a3, arx3) = start_agent(
+        configure_enrollment(agent_settings(port, "policy-c", "C", true), &file, &s3),
+        &s3,
+    );
+    assert!(wait_agent(&arx3, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.pending_count(), 1, "старый pending не подтверждён автоматически");
+    assert!(matches!(store.authenticated("policy-a", &s1), crate::fleet::trust::AuthCheck::Trusted(_)), "политика не отключила доверенного агента");
+
+    let pending = store.pending();
+    store.approve(&pending[0].request_id, None).unwrap();
+    assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.trusted_count(), 3);
+    a1.stop();
+    a2.stop();
+    a3.stop();
+    h.stop();
+}
+
+#[test]
+fn auto_policy_ignores_invite_require_approval_flag() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, true, 1);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let secret = "4".repeat(64);
+    let settings = configure_enrollment(agent_settings(port, "auto-global", "Auto", true), &file, &secret);
+    let (ah, arx) = start_agent(settings, &secret);
+    assert!(wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.trusted_count(), 1);
+    assert_eq!(store.pending_count(), 0);
+    ah.stop();
+    h.stop();
+}
+
+#[test]
+fn hundred_agents_enroll_sequentially_and_limit_frees_on_delete() {
+    let (h, _rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 100);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for i in 0..100u32 {
+        let secret = format!("{:064x}", i + 1);
+        rt.block_on(raw_enroll(&addr, &format!("load-{i}"), &token, &secret))
+            .unwrap_or_else(|e| panic!("агент {i}: {e}"));
+    }
+    assert_eq!(store.trusted_count(), 100);
+    assert_eq!(store.invites()[0].used, 100);
+    let over = rt.block_on(raw_enroll(&addr, "load-101", &token, &format!("{:064x}", 101)));
+    assert!(over.is_err(), "101-й агент должен получить отказ");
+    assert_eq!(store.trusted_count(), 100);
+    store.delete_device("load-0").unwrap();
+    assert_eq!(store.invites()[0].used, 99);
+    rt.block_on(raw_enroll(&addr, "load-101", &token, &format!("{:064x}", 101))).unwrap();
+    assert_eq!(store.trusted_count(), 100);
+    assert_eq!(store.invites()[0].used, 100);
+    assert_eq!(invite.max_registrations, 100);
+    h.stop();
+}
+
+#[test]
+fn identity_backup_survives_failed_recovery_then_restores_originals() {
+    let dir = std::env::temp_dir().join(format!("presentator_identity_backup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let identity_path = dir.join("fleet_identity.json");
+    let trust_path = dir.join("fleet_trust.json");
+    std::fs::write(&identity_path, b"damaged identity").unwrap();
+    std::fs::write(&trust_path, b"old trust registry").unwrap();
+    assert!(crate::fleet::backup_file(&identity_path).unwrap());
+    assert!(crate::fleet::backup_file(&trust_path).unwrap());
+    // Разрушительная часть: новая идентичность записана, новый реестр не создан.
+    std::fs::write(&identity_path, b"new identity").unwrap();
+    std::fs::remove_file(&trust_path).unwrap();
+    let blocker = dir.join("blocked");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    assert!(SecurityStore::create_empty(&blocker.join("fleet_trust.json"), "controller-1").is_err());
+    // Откат возвращает повреждённый оригинал и прежний реестр.
+    crate::fleet::restore_file(&identity_path).unwrap();
+    crate::fleet::restore_file(&trust_path).unwrap();
+    assert_eq!(std::fs::read(&identity_path).unwrap(), b"damaged identity");
+    assert_eq!(std::fs::read(&trust_path).unwrap(), b"old trust registry");
+    assert!(crate::fleet::backup_path(&identity_path).exists(), "резервная копия остаётся");
+    assert!(crate::fleet::backup_path(&trust_path).exists(), "резервная копия остаётся");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn successful_recovery_publishes_consistent_identity_and_empty_trust() {
+    let dir = std::env::temp_dir().join(format!("presentator_identity_recover_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let identity_path = dir.join("fleet_identity.json");
+    let trust_path = dir.join("fleet_trust.json");
+    let identity = crate::fleet::tls::generate("Recovered Controller", 0).unwrap();
+    crate::fleet::tls::save(&identity_path, &identity).unwrap();
+    SecurityStore::create_empty(&trust_path, &identity.info.controller_id).unwrap();
+    let loaded_identity = crate::fleet::tls::load(&identity_path).unwrap();
+    assert_eq!(loaded_identity.info.controller_id, identity.info.controller_id);
+    assert_eq!(loaded_identity.info.fingerprint, identity.info.fingerprint);
+    let store = SecurityStore::load(&trust_path, &identity.info.controller_id).unwrap();
+    assert_eq!(store.trusted_count(), 0);
+    assert!(store.pending().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn revoked_invite_does_not_disconnect_trusted_agent_or_allow_new_enrollment() {
+    let (h, rx, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let store = test_security(port);
+    let (invite, token) = make_invite(port, false, 2);
+    let file = enrollment_file_for(&addr, &invite, &token);
+    let secret = "bc".repeat(32);
+    let mut settings = configure_enrollment(agent_settings(port, "revoked-live", "Live", true), &file, &secret);
+    let (a1, arx1) = start_agent(settings.clone(), &secret);
+    assert!(wait_agent(&arx1, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+
+    store.revoke_invite(&invite.id).unwrap();
+    assert!(store.invites().is_empty());
+    // Активное подключение не прерывается.
+    h.send_command(vec!["revoked-live".into()], FleetCommand::Ping).unwrap();
+    assert!(wait_controller(&rx, 5.0, |e| matches!(
+        e,
+        FleetEvent::CommandResult { agent_id, outcome: CommandOutcome::Ok, .. } if agent_id == "revoked-live"
+    ))
+    .is_some());
+    a1.stop();
+    assert!(wait_controller(&rx, 6.0, |e| matches!(e, FleetEvent::AgentOffline { agent_id, .. } if agent_id == "revoked-live")).is_some());
+
+    // Доверенный Agent переподключается индивидуальным секретом без приглашения.
+    settings.trusted = true;
+    let (a2, arx2) = start_agent(settings, &secret);
+    assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
+    assert_eq!(store.trusted_count(), 1);
+    assert!(matches!(store.authenticated("revoked-live", &secret), crate::fleet::trust::AuthCheck::Trusted(_)));
+
+    // Старый файл/токен больше не создаёт новую регистрацию.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert!(rt.block_on(raw_enroll(&addr, "late-device", &token, &"cd".repeat(32))).is_err());
+    assert_eq!(store.trusted_count(), 1);
+    a2.stop();
+    h.stop();
+}
+
+#[test]
+fn legacy_classic_config_migrates_to_controller_without_losing_settings() {
+    let cfg: crate::Config = serde_json::from_str(
+        r#"{"app_mode":"classic","ip":"10.0.0.5","port":"16001","reserve":"10.0.0.6:14999","mirror":false,"audio_volume":42,"background":"bg.png","dark":true}"#,
+    )
+    .unwrap();
+    assert_eq!(AppMode::parse(&cfg.app_mode).unwrap(), AppMode::Controller);
+    assert_eq!(cfg.ip, "10.0.0.5");
+    assert_eq!(cfg.port, "16001");
+    assert_eq!(cfg.reserve, "10.0.0.6:14999");
+    assert!(!cfg.mirror);
+    assert_eq!(cfg.audio_volume, 42);
+    assert_eq!(cfg.background, "bg.png");
+    assert!(cfg.dark);
+
+    // Отсутствующая настройка и пустое значение означают Controller.
+    let missing: crate::Config = serde_json::from_str("{}").unwrap();
+    assert_eq!(missing.app_mode, "controller");
+    assert_eq!(AppMode::parse("").unwrap(), AppMode::Controller);
+    assert_eq!(AppMode::parse("classic").unwrap(), AppMode::Controller);
+    assert_eq!(AppMode::parse("controller").unwrap(), AppMode::Controller);
+    assert_eq!(AppMode::parse("agent").unwrap(), AppMode::Agent);
     assert!(AppMode::parse("unknown").is_err());
+
+    // Controller — основной интерфейс, но Fleet-сервер не стартует автоматически.
     let a = crate::commands::flow_tests::test_app();
-    assert!(a.fleet.controller.handle.is_none(), "Classic не открывает порт агентов");
-    assert!(a.mode == AppMode::Classic);
+    assert!(a.mode == AppMode::Controller);
+    assert_eq!(a.ui.tab, crate::Tab::List, "открывается привычный список презентаций");
+    assert!(a.fleet.controller.handle.is_none(), "Fleet запускается только вручную");
+}
+
+#[test]
+fn stopping_fleet_keeps_classic_subsystems_untouched() {
+    let mut a = crate::commands::flow_tests::test_app();
+    a.net.connected = true;
+    a.net.server_online = true;
+    a.cfg.port = "14999".into();
+    a.cfg.ip = "10.0.0.7".into();
+    a.session.items.push(crate::Item {
+        id: 77,
+        name: "Классическая презентация.pdf".into(),
+        kind: "PDF".into(),
+        src: std::path::PathBuf::from("not_created_77.pdf"),
+        pdf: None,
+        pages: 3,
+        status: crate::Status::Ready,
+        slides: None,
+        repeat: false,
+        linked: Vec::new(),
+    });
+    let items_before = a.session.items.len();
+    let port_before = a.cfg.port.clone();
+    let ip_before = a.cfg.ip.clone();
+
+    a.fleet_controller_stop();
+
+    assert!(a.net.connected, "остановка Fleet не рвёт классический клиент");
+    assert!(a.net.server_online, "остановка Fleet не останавливает классический сервер");
+    assert_eq!(a.cfg.port, port_before);
+    assert_eq!(a.cfg.ip, ip_before);
+    assert_eq!(a.session.items.len(), items_before);
 }

@@ -26,7 +26,7 @@ impl App {
         let bg_next = if self.stage.bg_shown { self.stage.bg.as_mut().and_then(background::Background::tick) } else { None };
         // Под слайд-шоу PowerPoint и под играющим видео фона не видно — анимацию не двигаем.
         let bg_hidden = self.session.show.as_ref().is_some_and(|s| match &s.kind {
-            ShowKind::Ppt(p) => matches!(p.phase, PptPhase::Lowered(_) | PptPhase::Shown),
+            ShowKind::Ppt(p) => p.phase.slideshow_on_screen() || matches!(p.phase, PptPhase::RestoreReveal(_)),
             ShowKind::Video(_) => s.video_on_screen(),
             ShowKind::Pdf(_) | ShowKind::Image(_) => false,
         });
@@ -83,6 +83,9 @@ impl App {
         let bg = self.stage.bg.as_ref().map(background::Background::texture);
         // Увеличение: видимая часть слайда; у PDF — ключ куска страницы, который нужен для экрана.
         let zoom = self.session.show.as_ref().map_or(1.0, |s| s.zoom);
+        // PPTX и видео получают Esc через единый глобальный обработчик: окно
+        // видео не активируется, а slideshow PowerPoint — чужой процесс.
+        let global_esc_show = self.show_uses_global_esc();
         let zview = self.slide_view();
         let zoomed = zoom > 1.0;
         // Устаревшие увеличенные куски (другой масштаб или место) не держим.
@@ -125,7 +128,9 @@ impl App {
                 }
             }
             cmds.extend(nav_keys(ctx, &view));
-            esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let esc_released = ctx.input(|i| i.key_released(egui::Key::Escape));
+            esc = !global_esc_show && crate::esc_key_edge(esc_pressed, esc_released, &mut self.stage.esc_held);
             typed = typed_digits(ctx);
             // Пока на экране сцена (фон или презентация), курсора не видно. С «Показать курсор» —
             // виден, пока мышь двигают, и ещё CURSOR_IDLE после (как в PowerPoint и проигрывателях).
@@ -264,7 +269,7 @@ impl App {
         self.stage.bg_shown = bg_drawn;
         // Уровень окна сцены дублируем напрямую через Windows: при смене, а пока PowerPoint
         // готовит показ за сценой — каждый кадр (его окно не должно вылезти поверх фона).
-        let ppt_loading = self.session.show.as_ref().is_some_and(|s| matches!(&s.kind, ShowKind::Ppt(p) if matches!(p.phase, PptPhase::Loading | PptPhase::Ready(_))));
+        let ppt_loading = self.session.show.as_ref().is_some_and(|s| matches!(&s.kind, ShowKind::Ppt(p) if p.phase.launching()));
         // Проверяем на каждой перерисовке: после показа PowerPoint сцена теряла «поверх всех»
         // и не получала его обратно — тогда подготовленное видео оказывалось над фоном.
         // Порядок пары «активное видео — сцена» держит поток видео: поднимать или
@@ -315,7 +320,12 @@ impl App {
     /// Действуем только при смене: если оператор сам развернул окно, оно так и останется.
     pub(crate) fn minimize_for_stage(&mut self, ctx: &egui::Context) {
         let stage = self.stage.visible && !self.net.connected && !self.cfg.windowed;
-        if stage && !self.stage.main_minimized && !self.stage.was_up {
+        // Сворачивание во время запуска PowerPoint ведёт координатор PptPhase:
+        // он ждёт IsIconic и исключает запоздавшие команды главному окну.
+        let coordinator_owns = self.session.show.as_ref().is_some_and(|s| {
+            matches!(&s.kind, ShowKind::Ppt(p) if p.phase.launching())
+        });
+        if stage && !self.stage.main_minimized && !self.stage.was_up && !coordinator_owns {
             let same = display::target(&self.cfg.monitor).is_some_and(|m| display::window_on(self.stage.main_hwnd, m.rect));
             if same {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
@@ -332,11 +342,21 @@ impl App {
     /// Esc на сцене или в слайд-шоу PowerPoint. Одиночное нажатие ничего не делает.
     /// Двойное: закрывает презентацию, а если её нет — убирает сцену с фоном.
     pub(crate) fn esc_press(&mut self) {
-        if !self.stage.esc_at.is_some_and(|t| t.elapsed() <= DOUBLE_ESC) {
+        let second = self.stage.esc_at.is_some_and(|t| t.elapsed() <= DOUBLE_ESC);
+        if !second {
             self.stage.esc_at = Some(Instant::now());
+            jlog!(
+                "[Esc] первое нажатие: показа нет={} materials={}",
+                self.session.show.is_none(),
+                self.session.show.as_ref().map_or(0, |s| s.id)
+            );
             return;
         }
         self.stage.esc_at = None;
+        jlog!(
+            "[Esc] второе нажатие: закрываем materials={}",
+            self.session.show.as_ref().map_or(0, |s| s.id)
+        );
         if self.session.show.is_some() {
             self.apply(Cmd::Close);
         } else if self.stage.screen != Screen::Background {

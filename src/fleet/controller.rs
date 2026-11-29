@@ -1,27 +1,27 @@
-//! Управляющий сервер агентов: один Tokio runtime на сервер, по задаче на
-//! соединение, ограниченные очереди, handshake + HMAC-авторизация, heartbeat,
-//! диагностические команды и тайм-ауты результатов.
-//!
-//! Лабораторный режим первого этапа: транспорт ws:// (без TLS), только для
-//! доверенной локальной сети. Сообщения ограничены по размеру.
+//! Управляющий сервер агентов: WSS/TLS, первичная регистрация по приглашению,
+//! индивидуальная HMAC-авторизация, heartbeat, диагностические команды.
 
 use super::auth;
 use super::protocol::{
-    encode, AgentToController, AuthRejectCode, CommandOutcome, ControllerToAgent, FleetCommand, FLEET_PROTOCOL_VERSION,
-    COMMAND_TIMEOUT_SECS, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
+    encode, AgentToController, AuthRejectCode, CommandOutcome, ControllerToAgent, DisconnectReason, FleetCommand,
+    FLEET_PROTOCOL_VERSION, COMMAND_TIMEOUT_SECS, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS,
+    MAX_MESSAGE_BYTES,
 };
 use super::registry::{AgentConnectionState, AgentRecord as Record};
+use super::tls::ControllerIdentity;
+use super::trust::{AuthCheck, EnrollmentAttempt, EnrollmentDecision, EnrollmentFailure, SecurityStore, SessionState};
 use super::ControllerSettings;
 use crate::jlog;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -36,6 +36,9 @@ const MAX_SESSIONS: usize = 256;
 /// Ограниченная очередь событий Controller → GUI. Потеря события не критична:
 /// GUI сверяется с `ControllerSnapshot`.
 pub const EVENT_QUEUE: usize = 1024;
+/// Верхняя граница именно оперативного снимка; постоянное доверие хранится
+/// отдельно и этой очисткой не затрагивается.
+pub const MAX_OPERATIONAL_AGENTS: usize = 512;
 /// Сколько IP с неудачными попытками помнить.
 const MAX_FAIL_IPS: usize = 1024;
 const FAIL_WINDOW: Duration = Duration::from_secs(60);
@@ -49,10 +52,17 @@ const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Очередь критических внутренних событий (регистрация, отключение, ошибки, результаты).
 const INTERNAL_QUEUE: usize = 2048;
+/// Ограниченная очередь управляющих операций GUI. Отдельный диспетчер
+/// перекладывает их в сервер, поэтому GUI никогда не ждёт освобождения очереди.
+const CONTROL_QUEUE: usize = 64;
+/// Отдельная очередь подтверждений управляющих операций. GUI вычитывает её
+/// каждый кадр, поэтому переполнение общего канала событий её не затрагивает.
+const CONTROL_RESULTS: usize = 256;
 /// Heartbeat-активность можно терять при переполнении — это не критическое событие.
 const ACTIVITY_QUEUE: usize = 256;
 
 /// События сервера → GUI.
+#[allow(clippy::large_enum_variant)]
 pub enum FleetEvent {
     ServerStarted { address: String },
     ServerError { message: String },
@@ -61,6 +71,14 @@ pub enum FleetEvent {
     AgentOffline { agent_id: String, session_id: u64, error: String },
     AgentActivity { agent_id: String, session_id: u64, heartbeat: bool },
     AgentRejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
+    AgentRemoved { agent_id: String },
+    ControlResult {
+        op_id: u64,
+        agent_id: String,
+        action: String,
+        ok: bool,
+        message: String,
+    },
     CommandResult {
         command_id: u64,
         agent_id: String,
@@ -84,7 +102,93 @@ pub struct ControllerSnapshot {
     pub results: HashMap<String, String>,
 }
 
+/// Итог управляющей операции. Хранится в отдельной ограниченной очереди
+/// результата, независимой от общего потока событий GUI, поэтому переполнение
+/// `FleetEvent` не теряет подтверждение.
+#[derive(Clone, Debug)]
+pub struct ControlResultRecord {
+    pub op_id: u64,
+    pub agent_id: String,
+    pub action: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+type SharedControlResults = Arc<Mutex<VecDeque<ControlResultRecord>>>;
+/// Незавершённые операции: op_id → (действие, AgentId). Нужны, чтобы при
+/// остановке сервера выдать конечный статус, а не оставить GUI в ожидании.
+type SharedControlOps = Arc<Mutex<HashMap<u64, (String, String)>>>;
+
 type SharedSnapshot = Arc<Mutex<ControllerSnapshot>>;
+
+fn push_control_result(
+    results: &SharedControlResults,
+    ops: &SharedControlOps,
+    record: ControlResultRecord,
+) {
+    ops.lock().unwrap_or_else(|e| e.into_inner()).remove(&record.op_id);
+    let mut q = results.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back(record);
+    while q.len() > CONTROL_RESULTS {
+        q.pop_front();
+    }
+}
+
+fn emit_control_result(
+    results: &SharedControlResults,
+    ops: &SharedControlOps,
+    ev: &SyncSender<FleetEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    record: ControlResultRecord,
+) {
+    let event = FleetEvent::ControlResult {
+        op_id: record.op_id,
+        agent_id: record.agent_id.clone(),
+        action: record.action.clone(),
+        ok: record.ok,
+        message: record.message.clone(),
+    };
+    push_control_result(results, ops, record);
+    emit(ev, wake, event);
+}
+
+/// Завершить все ещё не подтверждённые операции (остановка/авария сервера).
+fn finish_control_ops(
+    results: &SharedControlResults,
+    ops: &SharedControlOps,
+    ev: Option<&SyncSender<FleetEvent>>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    message: &str,
+) {
+    let pending: Vec<(u64, (String, String))> = {
+        let mut guard = ops.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().collect()
+    };
+    for (op_id, (action, agent_id)) in pending {
+        let record = ControlResultRecord {
+            op_id,
+            agent_id,
+            action,
+            ok: false,
+            message: message.to_string(),
+        };
+        push_control_result(results, ops, record.clone());
+        if let Some(ev) = ev {
+            emit(
+                ev,
+                wake,
+                FleetEvent::ControlResult {
+                    op_id: record.op_id,
+                    agent_id: record.agent_id,
+                    action: record.action,
+                    ok: record.ok,
+                    message: record.message,
+                },
+            );
+        }
+    }
+}
+
 
 fn snapshot_lock(shared: &SharedSnapshot) -> std::sync::MutexGuard<'_, ControllerSnapshot> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
@@ -119,6 +223,20 @@ fn snapshot_server_stopped(shared: &SharedSnapshot) {
 fn snapshot_upsert(shared: &SharedSnapshot, record: Record) {
     let mut s = snapshot_lock(shared);
     s.agents.insert(record.agent_id.clone(), record);
+    while s.agents.len() > MAX_OPERATIONAL_AGENTS {
+        let victim = s
+            .agents
+            .iter()
+            .filter(|(_, r)| r.state != AgentConnectionState::Online)
+            .min_by_key(|(_, r)| r.last_seen.or(r.connected_at).unwrap_or(Instant::now()))
+            .map(|(id, _)| id.clone());
+        match victim {
+            Some(id) => {
+                s.agents.remove(&id);
+            }
+            None => break,
+        }
+    }
 }
 
 fn snapshot_activity(shared: &SharedSnapshot, agent_id: &str, session_id: u64, heartbeat: bool) {
@@ -147,6 +265,19 @@ fn snapshot_offline(shared: &SharedSnapshot, agent_id: &str, session_id: u64, er
     }
 }
 
+fn snapshot_remove(shared: &SharedSnapshot, agent_id: &str) {
+    let mut s = snapshot_lock(shared);
+    s.agents.remove(agent_id);
+    s.results.remove(agent_id);
+}
+
+fn snapshot_rename(shared: &SharedSnapshot, agent_id: &str, name: &str) -> Option<Record> {
+    let mut s = snapshot_lock(shared);
+    let rec = s.agents.get_mut(agent_id)?;
+    rec.name = name.to_string();
+    Some(rec.clone())
+}
+
 fn snapshot_result(shared: &SharedSnapshot, agent_id: &str, session_id: u64, text: String) {
     let mut s = snapshot_lock(shared);
     if let Some(rec) = s.agents.get_mut(agent_id) {
@@ -158,6 +289,16 @@ fn snapshot_result(shared: &SharedSnapshot, agent_id: &str, session_id: u64, tex
     if s.results.len() > MAX_PENDING_COMMANDS {
         let known: std::collections::HashSet<String> = s.agents.keys().cloned().collect();
         s.results.retain(|id, _| known.contains(id));
+    }
+}
+
+fn snapshot_ping(shared: &SharedSnapshot, agent_id: &str, session_id: u64, rtt_ms: u64) {
+    let mut s = snapshot_lock(shared);
+    if let Some(rec) = s.agents.get_mut(agent_id) {
+        if rec.session_id == session_id {
+            rec.ping_ms = Some(rtt_ms);
+            rec.last_seen = Some(Instant::now());
+        }
     }
 }
 
@@ -174,11 +315,25 @@ fn emit(ev: &SyncSender<FleetEvent>, wake: &Arc<dyn Fn() + Send + Sync>, event: 
 
 enum ControllerReq {
     Send { agents: Vec<String>, command: FleetCommand },
+    Disconnect { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
+    Remove { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
+    Rename {
+        op_id: u64,
+        agent_id: String,
+        name: String,
+        reply: Option<oneshot::Sender<Result<(), String>>>,
+    },
+    ResetName { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
 }
 
 /// Ручка сервера для GUI. Отмена приоритетная (AtomicBool + Notify), без ожидания.
 pub struct ControllerHandle {
     req: mpsc::Sender<ControllerReq>,
+    control_tx: std::sync::mpsc::SyncSender<ControllerReq>,
+    control_results: SharedControlResults,
+    control_ops: SharedControlOps,
+    next_op: Arc<AtomicU64>,
+    manual_policy: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     notify: Arc<NotifyWrapper>,
     done: Arc<AtomicBool>,
@@ -196,13 +351,123 @@ impl ControllerHandle {
         self.req.try_send(ControllerReq::Send { agents, command }).map_err(|_| "очередь сервера заполнена".to_string())
     }
 
+    fn next_op(&self) -> u64 {
+        self.next_op.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn control_send(
+        &self,
+        op_id: u64,
+        action: &str,
+        agent_id: &str,
+        req: ControllerReq,
+    ) -> Result<(), String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("сервер остановлен".into());
+        }
+        self.control_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(op_id, (action.to_string(), agent_id.to_string()));
+        match self.control_tx.try_send(req) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.control_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&op_id);
+                Err("очередь управления заполнена; повторите операцию".into())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.control_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&op_id);
+                Err("очередь управления сервером закрыта".into())
+            }
+        }
+    }
+
+    /// Забрать все готовые подтверждения управляющих операций. Отдельная
+    /// очередь не зависит от переполнения `FleetEvent`.
+    pub fn drain_control_results(&self) -> Vec<ControlResultRecord> {
+        let mut q = self
+            .control_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.drain(..).collect()
+    }
+
+    /// Обновить политику приёма новых устройств без перезапуска сервера.
+    pub fn set_manual_approval(&self, manual: bool) {
+        self.manual_policy.store(manual, Ordering::SeqCst);
+    }
+
+    /// Надёжно поставить в очередь принудительное отключение. Результат
+    /// доступен через `drain_control_results()` и событие `ControlResult`.
+    pub fn disconnect(&self, agent_id: String) -> Result<(), String> {
+        let op_id = self.next_op();
+        self.control_send(
+            op_id,
+            "disconnect",
+            &agent_id,
+            ControllerReq::Disconnect { op_id, agent_id: agent_id.clone(), reply: None },
+        )
+    }
+
+    /// Удалить устройство: доверие и сессия удаляются сервером согласованно.
+    pub fn remove(&self, agent_id: String) -> Result<(), String> {
+        let op_id = self.next_op();
+        self.control_send(
+            op_id,
+            "remove",
+            &agent_id,
+            ControllerReq::Remove { op_id, agent_id: agent_id.clone(), reply: None },
+        )
+    }
+
+    pub fn rename(&self, agent_id: String, name: String) -> Result<(), String> {
+        let op_id = self.next_op();
+        self.control_send(
+            op_id,
+            "rename",
+            &agent_id,
+            ControllerReq::Rename { op_id, agent_id: agent_id.clone(), name, reply: None },
+        )
+    }
+
+    /// Сбросить пользовательское имя к последнему имени, полученному от Agent.
+    pub fn reset_name(&self, agent_id: String) -> Result<(), String> {
+        let op_id = self.next_op();
+        self.control_send(
+            op_id,
+            "reset_name",
+            &agent_id,
+            ControllerReq::ResetName { op_id, agent_id: agent_id.clone(), reply: None },
+        )
+    }
+
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        // Принятые, но ещё не выполненные операции получают конечный статус.
+        let noop: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        finish_control_ops(
+            &self.control_results,
+            &self.control_ops,
+            None,
+            &noop,
+            "сервер остановлен",
+        );
         self.notify.0.notify_waiters();
     }
 
     pub fn finished(&self) -> bool {
         self.done.load(Ordering::SeqCst)
+    }
+
+    /// Флаг фактического завершения потока — для неблокирующего ожидания при смене режима.
+    pub fn done_flag(&self) -> Arc<AtomicBool> {
+        self.done.clone()
     }
 
     /// Авторитетное состояние сервера и реестра для периодической сверки GUI.
@@ -220,16 +485,35 @@ impl Drop for ControllerHandle {
 /// Запустить сервер. Ошибка привязки порта приходит событием `ServerError`.
 pub fn start(
     settings: ControllerSettings,
-    secret: String,
+    identity: ControllerIdentity,
+    security: Arc<SecurityStore>,
     ev: SyncSender<FleetEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> ControllerHandle {
     let (req_tx, req_rx) = mpsc::channel(128);
+    let manual_policy = Arc::new(AtomicBool::new(settings.manual_approval()));
+    let (control_tx, control_rx) = std::sync::mpsc::sync_channel(CONTROL_QUEUE);
+    let control_results: SharedControlResults = Arc::new(Mutex::new(VecDeque::new()));
+    let control_ops: SharedControlOps = Arc::new(Mutex::new(HashMap::new()));
+    let next_op = Arc::new(AtomicU64::new(0));
+    let dispatcher_tx = req_tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(req) = control_rx.recv() {
+            if dispatcher_tx.blocking_send(req).is_err() {
+                break;
+            }
+        }
+    });
     let cancel = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(NotifyWrapper(tokio::sync::Notify::new()));
     let done = Arc::new(AtomicBool::new(false));
     let snapshot: SharedSnapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
     let (c, n, d, s) = (cancel.clone(), notify.clone(), done.clone(), snapshot.clone());
+    let policy = manual_policy.clone();
+    let results = control_results.clone();
+    let ops = control_ops.clone();
+    let ev_after = ev.clone();
+    let wake_after = wake.clone();
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(r) => r,
@@ -237,32 +521,50 @@ pub fn start(
                 let message = format!("не удалось создать runtime: {e}");
                 snapshot_server_failed(&s, &message);
                 emit(&ev, &wake, FleetEvent::ServerError { message });
+                finish_control_ops(&results, &ops, Some(&ev), &wake, "сервер не запущен");
                 d.store(true, Ordering::SeqCst);
                 return;
             }
         };
-        runtime.block_on(run_server(settings, secret, ev, wake, req_rx, c, n, s));
+        runtime.block_on(run_server(
+            settings, identity, security, ev, wake, req_rx, c, n, s, policy, results.clone(), ops.clone(),
+        ));
+        finish_control_ops(&results, &ops, Some(&ev_after), &wake_after, "сервер остановлен");
         d.store(true, Ordering::SeqCst);
     });
-    ControllerHandle { req: req_tx, cancel, notify, done, snapshot }
+    ControllerHandle {
+        req: req_tx,
+        control_tx,
+        control_results,
+        control_ops,
+        next_op,
+        manual_policy,
+        cancel,
+        notify,
+        done,
+        snapshot,
+    }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Internal {
     Register {
         record: Record,
+        generation: u64,
         tx: mpsc::Sender<ControllerToAgent>,
+        kick: oneshot::Sender<DisconnectReason>,
         reply: oneshot::Sender<Result<u64, (AuthRejectCode, String)>>,
     },
     Activity { agent_id: String, session_id: u64, heartbeat: bool },
     Closed { agent_id: String, session_id: u64, error: String },
     Result { agent_id: String, session_id: u64, command_id: u64, status: CommandOutcome, message: String },
     Rejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
-    AuthFail { ip: IpAddr },
 }
 
 struct Session {
     session_id: u64,
     tx: mpsc::Sender<ControllerToAgent>,
+    kick: Option<oneshot::Sender<DisconnectReason>>,
 }
 
 /// Слот одновременного handshake с одного IP: освобождается RAII-ом.
@@ -362,6 +664,20 @@ struct Pending {
 /// Учёт неудачных авторизаций по нормализованному IP. Ключ — `IpAddr`, поэтому
 /// смена исходящего TCP-порта не обходит ограничение. Хранится не больше
 /// `MAX_FAILS_PER_WINDOW` отметок на IP и не больше `MAX_FAIL_IPS` адресов.
+fn limiter_blocked(limiter: &Arc<Mutex<RateLimiter>>, ip: IpAddr) -> bool {
+    limiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .blocked_at(ip, Instant::now())
+}
+
+fn limiter_failure(limiter: &Arc<Mutex<RateLimiter>>, ip: IpAddr) {
+    limiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_failure_at(ip, Instant::now());
+}
+
 #[derive(Default)]
 pub(crate) struct RateLimiter {
     entries: HashMap<IpAddr, VecDeque<Instant>>,
@@ -432,14 +748,29 @@ impl RateLimiter {
 #[allow(clippy::too_many_arguments)]
 async fn run_server(
     settings: ControllerSettings,
-    secret: String,
+    identity: ControllerIdentity,
+    security: Arc<SecurityStore>,
     ev: SyncSender<FleetEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     mut req_rx: mpsc::Receiver<ControllerReq>,
     cancel: Arc<AtomicBool>,
     notify: Arc<NotifyWrapper>,
     snapshot: SharedSnapshot,
+    manual_policy: Arc<AtomicBool>,
+    control_results: SharedControlResults,
+    control_ops: SharedControlOps,
 ) {
+    let tls_config = match identity.server_config() {
+        Ok(c) => c,
+        Err(e) => {
+            let message = format!("TLS-идентичность Controller недоступна: {e}");
+            jlog!("[FleetController] {message}");
+            snapshot_server_failed(&snapshot, &message);
+            emit(&ev, &wake, FleetEvent::ServerError { message });
+            return;
+        }
+    };
+    let acceptor = TlsAcceptor::from(tls_config);
     let listen = if settings.listen.trim().is_empty() { "0.0.0.0".to_string() } else { settings.listen.trim().to_string() };
     let addr = format!("{listen}:{}", settings.port);
     let listener = match TcpListener::bind(&addr).await {
@@ -454,8 +785,8 @@ async fn run_server(
         }
     };
     let local = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr.clone());
-    jlog!("[FleetController] Сервер запущен на {local}");
-    jlog!("[FleetController] FLEET_SERVER_STARTED address={local}");
+    jlog!("[FleetController] WSS-сервер запущен на {local}");
+    jlog!("[FleetController] FLEET_SERVER_STARTED address={local} transport=wss");
     snapshot_server_started(&snapshot, &local);
     emit(&ev, &wake, FleetEvent::ServerStarted { address: local.clone() });
 
@@ -467,7 +798,8 @@ async fn run_server(
     let mut pending: HashMap<(String, u64), Pending> = HashMap::new();
     let mut next_session = 1u64;
     let mut next_command = 1u64;
-    let mut limiter = RateLimiter::default();
+    let limiter = Arc::new(Mutex::new(RateLimiter::default()));
+    let auth_gate = Arc::new(tokio::sync::Mutex::new(()));
     let mut sweep = tokio::time::interval(COMMAND_SWEEP);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -480,7 +812,7 @@ async fn run_server(
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
                 let ip = RateLimiter::normalize(peer.ip());
-                if limiter.blocked_at(ip, Instant::now()) {
+                if limiter_blocked(&limiter, ip) {
                     jlog!("[FleetController] Соединение отклонено (частые неудачные авторизации): {ip}");
                     drop(stream);
                     continue;
@@ -497,16 +829,20 @@ async fn run_server(
                 };
                 let tx = internal_tx.clone();
                 let activity = activity_tx.clone();
-                let secret = secret.clone();
+                let acceptor = acceptor.clone();
+                let security = security.clone();
                 let snapshot = snapshot.clone();
+                let limiter = limiter.clone();
+                let auth_gate = auth_gate.clone();
+                let suppress_ack = settings.suppress_heartbeat_ack;
+                let policy = manual_policy.clone();
                 tokio::spawn(async move {
-                    let _ = handle_conn(stream, peer.to_string(), ip, secret, tx, activity, permit, ip_slot, snapshot).await;
+                    let _ = handle_conn(stream, peer.to_string(), ip, acceptor, security, tx, activity, permit, ip_slot, snapshot, suppress_ack, policy, limiter, auth_gate).await;
                 });
             }
             Some(internal) = internal_rx.recv() => {
                 match internal {
-                    Internal::AuthFail { ip } => limiter.record_failure_at(ip, Instant::now()),
-                    Internal::Register { mut record, tx, reply } => {
+                    Internal::Register { mut record, generation, tx, kick, reply } => {
                         if sessions.contains_key(&record.agent_id) {
                             let reason = "этот AgentId уже подключён активной сессией".to_string();
                             emit(&ev, &wake, FleetEvent::AgentRejected {
@@ -525,6 +861,33 @@ async fn run_server(
                             let _ = reply.send(Err((AuthRejectCode::ServerUnavailable, reason)));
                             continue;
                         }
+                        // Повторная проверка актуальности доверия именно в
+                        // момент создания сессии: удаление/отключение могло
+                        // произойти после проверки HMAC.
+                        match security.session_state(&record.agent_id) {
+                            SessionState::Allowed => {
+                                if security.session_generation(&record.agent_id) != Some(generation) {
+                                    let reason = "поколение доверия изменилось; требуется повторная авторизация".to_string();
+                                    let _ = reply.send(Err((AuthRejectCode::TrustRevoked, reason)));
+                                    continue;
+                                }
+                            }
+                            SessionState::OperatorDisconnected => {
+                                let reason = "устройство отключено оператором".to_string();
+                                let _ = reply.send(Err((AuthRejectCode::OperatorDisconnected, reason)));
+                                continue;
+                            }
+                            SessionState::Removed => {
+                                let reason = "устройство удалено; требуется повторная регистрация".to_string();
+                                let _ = reply.send(Err((AuthRejectCode::DeviceRemoved, reason)));
+                                continue;
+                            }
+                            SessionState::Missing => {
+                                let reason = "индивидуальное доверие больше не существует".to_string();
+                                let _ = reply.send(Err((AuthRejectCode::NotRegistered, reason)));
+                                continue;
+                            }
+                        }
                         let sid = next_session;
                         next_session = next_session.saturating_add(1);
                         record.session_id = sid;
@@ -532,7 +895,7 @@ async fn run_server(
                         record.connected_at = Some(Instant::now());
                         record.last_seen = Some(Instant::now());
                         record.last_heartbeat = Some(Instant::now());
-                        sessions.insert(record.agent_id.clone(), Session { session_id: sid, tx });
+                        sessions.insert(record.agent_id.clone(), Session { session_id: sid, tx, kick: Some(kick) });
                         snapshot_upsert(&snapshot, record.clone());
                         jlog!("[FleetController] Агент зарегистрирован: {} ({})", record.agent_id, record.address);
                         jlog!("[FleetController] AGENT_ONLINE id={} addr={} session={}", record.agent_id, record.address, sid);
@@ -603,6 +966,9 @@ async fn run_server(
                             format!("{}: {} — {message}", p.command.label(), status.label())
                         };
                         snapshot_result(&snapshot, &agent_id, session_id, text);
+                        if status == CommandOutcome::Ok {
+                            snapshot_ping(&snapshot, &agent_id, session_id, rtt);
+                        }
                         emit(&ev, &wake, FleetEvent::CommandResult {
                             command_id, agent_id, session_id, command: p.command, outcome: status,
                             message, rtt_ms: Some(rtt),
@@ -631,8 +997,241 @@ async fn run_server(
             }
             Some(req) = req_rx.recv() => {
                 match req {
+                    ControllerReq::Disconnect { op_id, agent_id, reply } => {
+                        let result = security.set_operator_disconnected(&agent_id, true);
+                        if let Err(e) = &result {
+                            emit_control_result(
+                                &control_results,
+                                &control_ops,
+                                &ev,
+                                &wake,
+                                ControlResultRecord {
+                                    op_id,
+                                    agent_id: agent_id.clone(),
+                                    action: "disconnect".into(),
+                                    ok: false,
+                                    message: e.clone(),
+                                },
+                            );
+                            if let Some(reply) = reply { let _ = reply.send(Err(e.clone())); }
+                            continue;
+                        }
+                        if let Some(session) = sessions.remove(&agent_id) {
+                            if let Some(kick) = session.kick {
+                                let _ = kick.send(DisconnectReason::OperatorDisconnected);
+                            }
+                            let lost: Vec<(String, u64)> = pending.keys().filter(|(id, _)| id == &agent_id).cloned().collect();
+                            for key in lost {
+                                if let Some(p) = pending.remove(&key) {
+                                    let text = format!("{}: {} — отключено оператором", p.command.label(), CommandOutcome::Offline.label());
+                                    snapshot_result(&snapshot, &agent_id, session.session_id, text);
+                                    emit(&ev, &wake, FleetEvent::CommandResult {
+                                        command_id: key.1, agent_id: agent_id.clone(), session_id: session.session_id,
+                                        command: p.command, outcome: CommandOutcome::Offline,
+                                        message: "отключено оператором".into(), rtt_ms: None,
+                                    });
+                                }
+                            }
+                            snapshot_offline(&snapshot, &agent_id, session.session_id, "отключено оператором");
+                            jlog!("[FleetController] AGENT_OFFLINE id={agent_id} session={} reason=operator_disconnected", session.session_id);
+                            emit(&ev, &wake, FleetEvent::AgentOffline {
+                                agent_id: agent_id.clone(), session_id: session.session_id, error: "отключено оператором".into(),
+                            });
+                        }
+                        let message = "Устройство отключено. Доверие сохранено.".to_string();
+                        emit_control_result(
+                            &control_results,
+                            &control_ops,
+                            &ev,
+                            &wake,
+                            ControlResultRecord {
+                                op_id,
+                                agent_id: agent_id.clone(),
+                                action: "disconnect".into(),
+                                ok: true,
+                                message: message.clone(),
+                            },
+                        );
+                        if let Some(reply) = reply { let _ = reply.send(Ok(())); }
+                    }
+                    ControllerReq::Remove { op_id, agent_id, reply } => {
+                        let result = security.delete_device(&agent_id);
+                        if let Err(e) = &result {
+                            emit_control_result(
+                                &control_results,
+                                &control_ops,
+                                &ev,
+                                &wake,
+                                ControlResultRecord {
+                                    op_id,
+                                    agent_id: agent_id.clone(),
+                                    action: "remove".into(),
+                                    ok: false,
+                                    message: e.clone(),
+                                },
+                            );
+                            if let Some(reply) = reply { let _ = reply.send(Err(e.clone())); }
+                            continue;
+                        }
+                        if let Some(session) = sessions.remove(&agent_id) {
+                            if let Some(kick) = session.kick {
+                                let _ = kick.send(DisconnectReason::DeviceRemoved);
+                            }
+                            let lost: Vec<(String, u64)> = pending.keys().filter(|(id, _)| id == &agent_id).cloned().collect();
+                            for key in lost {
+                                if let Some(p) = pending.remove(&key) {
+                                    let text = format!("{}: {} — устройство удалено", p.command.label(), CommandOutcome::Offline.label());
+                                    snapshot_result(&snapshot, &agent_id, session.session_id, text);
+                                    emit(&ev, &wake, FleetEvent::CommandResult {
+                                        command_id: key.1, agent_id: agent_id.clone(), session_id: session.session_id,
+                                        command: p.command, outcome: CommandOutcome::Offline,
+                                        message: "устройство удалено".into(), rtt_ms: None,
+                                    });
+                                }
+                            }
+                            snapshot_offline(&snapshot, &agent_id, session.session_id, "устройство удалено");
+                            emit(&ev, &wake, FleetEvent::AgentOffline {
+                                agent_id: agent_id.clone(), session_id: session.session_id, error: "устройство удалено".into(),
+                            });
+                        }
+                        snapshot_remove(&snapshot, &agent_id);
+                        jlog!("[FleetController] AGENT_REMOVED id={agent_id}");
+                        emit(&ev, &wake, FleetEvent::AgentRemoved { agent_id: agent_id.clone() });
+                        let message = "Устройство удалено. Для подключения потребуется новая регистрация.".to_string();
+                        emit_control_result(
+                            &control_results,
+                            &control_ops,
+                            &ev,
+                            &wake,
+                            ControlResultRecord {
+                                op_id,
+                                agent_id: agent_id.clone(),
+                                action: "remove".into(),
+                                ok: true,
+                                message: message.clone(),
+                            },
+                        );
+                        if let Some(reply) = reply { let _ = reply.send(Ok(())); }
+                    }
+                    ControllerReq::Rename { op_id, agent_id, name, reply } => {
+                        match security.rename_device(&agent_id, &name) {
+                            Ok(summary) => {
+                                if let Some(rec) = snapshot_rename(&snapshot, &agent_id, &summary.name) {
+                                    emit(&ev, &wake, FleetEvent::AgentUpsert(rec));
+                                }
+                                let message = format!("Устройство переименовано: {}", summary.name);
+                                emit_control_result(
+                                    &control_results,
+                                    &control_ops,
+                                    &ev,
+                                    &wake,
+                                    ControlResultRecord {
+                                        op_id,
+                                        agent_id: agent_id.clone(),
+                                        action: "rename".into(),
+                                        ok: true,
+                                        message: message.clone(),
+                                    },
+                                );
+                                if let Some(reply) = reply { let _ = reply.send(Ok(())); }
+                            }
+                            Err(e) => {
+                                emit_control_result(
+                                    &control_results,
+                                    &control_ops,
+                                    &ev,
+                                    &wake,
+                                    ControlResultRecord {
+                                        op_id,
+                                        agent_id: agent_id.clone(),
+                                        action: "rename".into(),
+                                        ok: false,
+                                        message: e.clone(),
+                                    },
+                                );
+                                if let Some(reply) = reply { let _ = reply.send(Err(e)); }
+                            }
+                        }
+                    }
+                    ControllerReq::ResetName { op_id, agent_id, reply } => {
+                        match security.reset_device_name(&agent_id) {
+                            Ok(summary) => {
+                                if let Some(rec) = snapshot_rename(&snapshot, &agent_id, &summary.name) {
+                                    emit(&ev, &wake, FleetEvent::AgentUpsert(rec));
+                                }
+                                let message = format!("Имя сброшено к имени агента: {}", summary.name);
+                                emit_control_result(
+                                    &control_results,
+                                    &control_ops,
+                                    &ev,
+                                    &wake,
+                                    ControlResultRecord {
+                                        op_id,
+                                        agent_id: agent_id.clone(),
+                                        action: "reset_name".into(),
+                                        ok: true,
+                                        message: message.clone(),
+                                    },
+                                );
+                                if let Some(reply) = reply { let _ = reply.send(Ok(())); }
+                            }
+                            Err(e) => {
+                                emit_control_result(
+                                    &control_results,
+                                    &control_ops,
+                                    &ev,
+                                    &wake,
+                                    ControlResultRecord {
+                                        op_id,
+                                        agent_id: agent_id.clone(),
+                                        action: "reset_name".into(),
+                                        ok: false,
+                                        message: e.clone(),
+                                    },
+                                );
+                                if let Some(reply) = reply { let _ = reply.send(Err(e)); }
+                            }
+                        }
+                    }
                     ControllerReq::Send { agents, command } => {
                         for id in agents {
+                            if security.session_state(&id) != SessionState::Allowed {
+                                if let Some(session) = sessions.remove(&id) {
+                                    let reason = if security.session_state(&id) == SessionState::Removed {
+                                        DisconnectReason::DeviceRemoved
+                                    } else {
+                                        DisconnectReason::OperatorDisconnected
+                                    };
+                                    if let Some(kick) = session.kick {
+                                        let _ = kick.send(reason);
+                                    }
+                                    snapshot_offline(&snapshot, &id, session.session_id, "полномочия отозваны");
+                                    let lost: Vec<(String, u64)> = pending.keys().filter(|(agent, _)| agent == &id).cloned().collect();
+                                    for key in lost {
+                                        if let Some(p) = pending.remove(&key) {
+                                            let text = format!("{}: {} — полномочия отозваны", p.command.label(), CommandOutcome::Offline.label());
+                                            snapshot_result(&snapshot, &id, session.session_id, text);
+                                            emit(&ev, &wake, FleetEvent::CommandResult {
+                                                command_id: key.1, agent_id: id.clone(), session_id: session.session_id,
+                                                command: p.command, outcome: CommandOutcome::Offline,
+                                                message: "полномочия отозваны".into(), rtt_ms: None,
+                                            });
+                                        }
+                                    }
+                                    emit(&ev, &wake, FleetEvent::AgentOffline {
+                                        agent_id: id.clone(), session_id: session.session_id,
+                                        error: "полномочия отозваны".into(),
+                                    });
+                                }
+                                let text = format!("{}: {} — агент офлайн", command.label(), CommandOutcome::Offline.label());
+                                snapshot_result(&snapshot, &id, 0, text);
+                                emit(&ev, &wake, FleetEvent::CommandResult {
+                                    command_id: 0, agent_id: id, session_id: 0, command: command.clone(),
+                                    outcome: CommandOutcome::Offline, message: "агент офлайн".into(), rtt_ms: None,
+                                });
+                                (wake)();
+                                continue;
+                            }
                             let Some(session) = sessions.get(&id) else {
                                 let text = format!("{}: {} — агент офлайн", command.label(), CommandOutcome::Offline.label());
                                 snapshot_result(&snapshot, &id, 0, text);
@@ -702,6 +1301,9 @@ async fn run_server(
     sessions.clear();
     pending.clear();
     snapshot_server_stopped(&snapshot);
+    if let Err(e) = security.delete_all_lab_invites() {
+        jlog!("[FleetController] Не удалось очистить лабораторные приглашения: {e}");
+    }
     jlog!("[FleetController] Сервер остановлен");
     jlog!("[FleetController] FLEET_SERVER_STOPPED");
     emit(&ev, &wake, FleetEvent::ServerStopped);
@@ -712,7 +1314,7 @@ fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE_BYTES)).max_frame_size(Some(MAX_MESSAGE_BYTES))
 }
 
-type ServerWs = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+type ServerWs = tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>;
 type ServerSink = futures_util::stream::SplitSink<ServerWs, Message>;
 
 async fn sink_send(sink: &mut ServerSink, msg: Message) -> Result<(), String> {
@@ -735,43 +1337,94 @@ async fn handle_conn(
     stream: tokio::net::TcpStream,
     address: String,
     ip: IpAddr,
-    secret: String,
+    acceptor: TlsAcceptor,
+    security: Arc<SecurityStore>,
     internal: mpsc::Sender<Internal>,
     activity: mpsc::Sender<Internal>,
     permit: OwnedSemaphorePermit,
     ip_slot: IpSlot,
     snapshot: SharedSnapshot,
+    suppress_heartbeat_ack: bool,
+    manual_policy: Arc<AtomicBool>,
+    limiter: Arc<Mutex<RateLimiter>>,
+    auth_gate: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<(), String> {
     let established = tokio::time::timeout(
         Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
-        establish(stream, &address, ip, &secret, &internal, &snapshot),
+        establish(stream, &address, ip, acceptor, &security, &internal, &snapshot, manual_policy, &limiter, &auth_gate),
     )
     .await;
-    let (hello, session, ws, out_rx, lease) = match established {
+    let (hello, session, ws, out_rx, lease, kick_rx) = match established {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return Err(e),
         Err(_) => {
-            jlog!("[FleetController] Тайм-аут handshake: {address}");
-            return Err("тайм-аут handshake".into());
+            jlog!("[FleetController] Таймаут handshake: {address}");
+            return Err("таймаут handshake".into());
         }
     };
     // Авторизованная сессия больше не занимает слот неавторизованных.
     drop(permit);
     drop(ip_slot);
-    session_loop(hello, session, ws, out_rx, internal, activity, lease).await
+    session_loop(hello, session, ws, out_rx, internal, activity, lease, kick_rx, suppress_heartbeat_ack).await
 }
 
-/// WebSocket handshake, Hello, challenge, Authenticate, регистрация и отправка
-/// AuthResult/Registered — всё внутри одного внешнего timeout.
+fn auth_reject_for(check: &AuthCheck) -> Option<(AuthRejectCode, String)> {
+    match check {
+        AuthCheck::InvalidSecret => Some((AuthRejectCode::InvalidCredentials, "неверный индивидуальный секрет".into())),
+        AuthCheck::Unknown => Some((AuthRejectCode::NotRegistered, "устройство не зарегистрировано; требуется файл подключения".into())),
+        AuthCheck::Blocked => Some((AuthRejectCode::DeviceBlocked, "устройство заблокировано оператором".into())),
+        AuthCheck::OperatorDisconnected => {
+            Some((AuthRejectCode::OperatorDisconnected, "устройство отключено оператором".into()))
+        }
+        AuthCheck::Removed => Some((AuthRejectCode::DeviceRemoved, "устройство удалено; требуется повторная регистрация".into())),
+        AuthCheck::Pending { .. } | AuthCheck::Trusted(_) => None,
+    }
+}
+
+fn enrollment_reject(failure: &EnrollmentFailure) -> (AuthRejectCode, String) {
+    match failure {
+        EnrollmentFailure::Expired => (AuthRejectCode::EnrollmentExpired, failure.label().into()),
+        EnrollmentFailure::Limit => (AuthRejectCode::EnrollmentLimit, failure.label().into()),
+        EnrollmentFailure::Blocked => (AuthRejectCode::DeviceBlocked, failure.label().into()),
+        EnrollmentFailure::OperatorDisconnected => (AuthRejectCode::OperatorDisconnected, failure.label().into()),
+        EnrollmentFailure::DeviceRemoved => (AuthRejectCode::DeviceRemoved, failure.label().into()),
+        EnrollmentFailure::AttemptExpired => (AuthRejectCode::EnrollmentExpired, failure.label().into()),
+        EnrollmentFailure::TooManyPending => (AuthRejectCode::TemporarilyBusy, failure.label().into()),
+        EnrollmentFailure::BadRequest(_) => (AuthRejectCode::ProtocolError, failure.label().into()),
+        _ => (AuthRejectCode::EnrollmentRejected, failure.label().into()),
+    }
+}
+
+/// TLS → WebSocket → Hello → challenge → первичная регистрация или
+/// индивидуальная Authenticate → регистрация сессии.
+#[allow(clippy::too_many_arguments)]
 async fn establish(
     stream: tokio::net::TcpStream,
     address: &str,
     ip: IpAddr,
-    secret: &str,
+    acceptor: TlsAcceptor,
+    security: &Arc<SecurityStore>,
     internal: &mpsc::Sender<Internal>,
     snapshot: &SharedSnapshot,
-) -> Result<(super::protocol::AgentHello, u64, ServerWs, mpsc::Receiver<ControllerToAgent>, SessionLease), String> {
-    let mut ws = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config()))
+    manual_policy: Arc<AtomicBool>,
+    limiter: &Arc<Mutex<RateLimiter>>,
+    auth_gate: &Arc<tokio::sync::Mutex<()>>,
+) -> Result<
+    (
+        super::protocol::AgentHello,
+        u64,
+        ServerWs,
+        mpsc::Receiver<ControllerToAgent>,
+        SessionLease,
+        oneshot::Receiver<DisconnectReason>,
+    ),
+    String,
+> {
+    let tls = acceptor.accept(stream).await.map_err(|e| {
+        jlog!("[FleetController] TLS handshake отклонён: {e}");
+        format!("TLS: {e}")
+    })?;
+    let mut ws = tokio_tungstenite::accept_async_with_config(tls, Some(ws_config()))
         .await
         .map_err(|e| format!("websocket: {e}"))?;
 
@@ -821,32 +1474,222 @@ async fn establish(
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
-    let AgentToController::Authenticate { agent_id, proof } = super::protocol::decode_agent::<AgentToController>(&text)?
-    else {
-        return Err("ожидался Authenticate".into());
+    let first = super::protocol::decode_agent::<AgentToController>(&text)?;
+    let (agent_id, proof) = match first {
+        AgentToController::Authenticate { agent_id, proof } => {
+            if agent_id != hello.agent_id {
+                limiter_failure(limiter, ip);
+                let _ = send_msg(&mut ws, &ControllerToAgent::AuthResult {
+                    ok: false, code: Some(AuthRejectCode::ProtocolError), reason: "AgentId не совпадает с Hello".into(),
+                }).await;
+                return Err("AgentId не совпадает с Hello".into());
+            }
+            (agent_id, proof)
+        }
+        AgentToController::CancelEnrollment { agent_id, request_id, proof } => {
+            if agent_id != hello.agent_id {
+                limiter_failure(limiter, ip);
+                return Err("AgentId не совпадает для отмены".into());
+            }
+            match security.cancel_pending(&agent_id, &request_id, &proof, FLEET_PROTOCOL_VERSION) {
+                Ok(()) => {
+                    let _ = send_msg(&mut ws, &ControllerToAgent::EnrollmentCancelled { request_id }).await;
+                    return Err("ожидающий запрос отменён".into());
+                }
+                Err(e) => {
+                    limiter_failure(limiter, ip);
+                    let _ = send_msg(&mut ws, &ControllerToAgent::Error { reason: e }).await;
+                    return Err("отмена запроса отклонена".into());
+                }
+            }
+        }
+        AgentToController::EnrollmentRequest { agent_id, token, secret } => {
+            if agent_id != hello.agent_id || secret.len() < 32 || token.len() < 16 {
+                limiter_failure(limiter, ip);
+                let _ = send_msg(&mut ws, &ControllerToAgent::EnrollmentRejected {
+                    reason: "некорректный запрос регистрации".into(),
+                    code: Some(AuthRejectCode::ProtocolError),
+                }).await;
+                return Err("некорректный EnrollmentRequest".into());
+            }
+            let attempt = EnrollmentAttempt {
+                agent_id: agent_id.clone(),
+                name: hello.name.clone(),
+                address: address.to_string(),
+                computer: hello.computer.clone(),
+                app_version: hello.app_version.clone(),
+                os_version: hello.os_version.clone(),
+                arch: hello.arch.clone(),
+                primary_screen: hello.primary_screen.clone().unwrap_or_default(),
+                capabilities: hello.capabilities.clone(),
+                invite_token: token,
+                secret,
+            };
+            let enroll_result = {
+                let _gate = auth_gate.lock().await;
+                if limiter_blocked(limiter, ip) {
+                    None
+                } else {
+                    let result = security.enroll(
+                        attempt,
+                        manual_policy.load(Ordering::SeqCst),
+                        hello.manual,
+                    );
+                    if let Err(failure) = &result {
+                        if matches!(
+                            failure,
+                            EnrollmentFailure::InvalidToken
+                                | EnrollmentFailure::ExpectedDevice
+                                | EnrollmentFailure::Limit
+                                | EnrollmentFailure::Expired
+                                | EnrollmentFailure::Revoked
+                        ) {
+                            limiter_failure(limiter, ip);
+                        }
+                    }
+                    Some(result)
+                }
+            };
+            let Some(enroll_result) = enroll_result else {
+                let _ = send_msg(&mut ws, &ControllerToAgent::EnrollmentRejected {
+                    reason: "слишком много неудачных попыток; повторите позже".into(),
+                    code: Some(AuthRejectCode::TemporarilyBusy),
+                }).await;
+                return Err("rate limit регистрации".into());
+            };
+            match enroll_result {
+                Ok(EnrollmentDecision::Pending(summary)) => {
+                    jlog!(
+                        "[FleetController] ENROLLMENT_PENDING id={} code={} invite={}",
+                        summary.agent_id, summary.code, summary.invite_id
+                    );
+                    let _ = send_msg(&mut ws, &ControllerToAgent::EnrollmentPending {
+                        request_id: summary.request_id,
+                        code: summary.code,
+                        retry_after_secs: 3,
+                        expires_at: summary.expires_at,
+                    }).await;
+                    return Err("регистрация ожидает подтверждения".into());
+                }
+                Ok(EnrollmentDecision::Accepted { already_trusted }) => {
+                    jlog!(
+                        "[FleetController] ENROLLMENT_ACCEPTED id={} already_trusted={already_trusted}",
+                        agent_id
+                    );
+                    let _ = send_msg(&mut ws, &ControllerToAgent::EnrollmentAccepted { agent_id: agent_id.clone() }).await;
+                    // После принятия Agent обязан доказать владение новым
+                    // индивидуальным секретом обычной Authenticate.
+                    let text = recv_text(&mut ws).await?;
+                    let AgentToController::Authenticate { agent_id: next_id, proof } =
+                        super::protocol::decode_agent::<AgentToController>(&text)?
+                    else {
+                        return Err("после EnrollmentAccepted ожидался Authenticate".into());
+                    };
+                    if next_id != hello.agent_id {
+                        limiter_failure(limiter, ip);
+                        return Err("AgentId не совпадает после регистрации".into());
+                    }
+                    (next_id, proof)
+                }
+                Err(failure) => {
+                    let (code, reason) = enrollment_reject(&failure);
+                    jlog!(
+                        "[FleetController] ENROLLMENT_REJECTED id={} reason={}",
+                        hello.agent_id,
+                        match &failure {
+                            EnrollmentFailure::BadRequest(msg) => msg.clone(),
+                            other => other.label().to_string(),
+                        }
+                    );
+                    let _ = send_msg(&mut ws, &ControllerToAgent::EnrollmentRejected { reason, code: Some(code) }).await;
+                    return Err("регистрация отклонена".into());
+                }
+            }
+        }
+        _ => {
+            let _ = send_msg(&mut ws, &ControllerToAgent::AuthResult {
+                ok: false, code: Some(AuthRejectCode::ProtocolError),
+                reason: "ожидался Authenticate или EnrollmentRequest".into(),
+            }).await;
+            return Err("ожидался Authenticate/EnrollmentRequest".into());
+        }
     };
-    if agent_id != hello.agent_id {
-        let _ = internal.send(Internal::AuthFail { ip }).await;
-        let _ = send_msg(&mut ws, &ControllerToAgent::AuthResult {
-            ok: false, code: Some(AuthRejectCode::ProtocolError), reason: "AgentId не совпадает с Hello".into(),
-        }).await;
-        return Err("AgentId не совпадает с Hello".into());
-    }
-    if !auth::verify_proof(secret, &challenge, &agent_id, FLEET_PROTOCOL_VERSION, &proof) {
-        // Сначала учитываем неудачу, затем отвечаем: следующая попытка уже
-        // увидит обновлённый rate limit.
-        let _ = internal.send(Internal::AuthFail { ip }).await;
-        let _ = send_msg(&mut ws, &ControllerToAgent::AuthResult {
-            ok: false, code: Some(AuthRejectCode::InvalidCredentials), reason: "неверный секрет подключения".into(),
-        })
-        .await;
-        jlog!("[FleetController] Отказ авторизации агента {agent_id}");
-        return Err("авторизация".into());
+
+    let check = {
+        let _gate = auth_gate.lock().await;
+        if limiter_blocked(limiter, ip) {
+            drop(_gate);
+            let _ = send_msg(&mut ws, &ControllerToAgent::AuthResult {
+                ok: false,
+                code: Some(AuthRejectCode::TemporarilyBusy),
+                reason: "слишком много неудачных попыток; повторите позже".into(),
+            }).await;
+            return Err("rate limit авторизации".into());
+        }
+        let check = security.authenticate_proof(
+            &agent_id,
+            &challenge,
+            &proof,
+            FLEET_PROTOCOL_VERSION,
+            hello.manual,
+        );
+        if matches!(check, AuthCheck::InvalidSecret) {
+            limiter_failure(limiter, ip);
+        }
+        check
+    };
+    let trusted_info = match &check {
+        AuthCheck::Trusted(summary) => {
+            jlog!(
+                "[FleetController] AUTH_OK id={agent_id} name={} generation={} mode=individual",
+                summary.name,
+                summary.generation
+            );
+            Some((summary.name.clone(), summary.generation))
+        }
+        _ => None,
+    };
+    match &check {
+        AuthCheck::Trusted(_) => {}
+        AuthCheck::Pending { request_id, code } => {
+            let _ = send_msg(&mut ws, &ControllerToAgent::EnrollmentPending {
+                request_id: request_id.clone(),
+                code: code.clone(),
+                retry_after_secs: 3,
+                expires_at: 0,
+            }).await;
+            return Err("ожидается подтверждение регистрации".into());
+        }
+        _ => {
+            let (code, reason) = auth_reject_for(&check).unwrap_or((AuthRejectCode::InvalidCredentials, "авторизация".into()));
+            if code == AuthRejectCode::InvalidCredentials {
+                jlog!("[FleetController] AUTH_REJECT id={agent_id} reason=invalid_credentials");
+            } else {
+                jlog!("[FleetController] AUTH_REJECT id={agent_id} code={code:?}");
+            }
+            let _ = send_msg(&mut ws, &ControllerToAgent::AuthResult { ok: false, code: Some(code), reason }).await;
+            return Err("авторизация отклонена".into());
+        }
     }
 
-    // Регистрация: сервер решает, не занят ли AgentId.
+    // Регистрация сетевой сессии.
     let (out_tx, out_rx) = mpsc::channel::<ControllerToAgent>(32);
-    let mut record = Record::new(&hello.agent_id, &hello.name);
+    let (kick_tx, kick_rx) = oneshot::channel();
+    let trusted_generation = trusted_info.as_ref().map(|(_, g)| *g).unwrap_or(0);
+    // Актуальное имя Agent обновляется при каждом успешном подключении, но
+    // явное имя оператора Controller имеет приоритет.
+    let display_name = if let Some((_, generation)) = &trusted_info {
+        match security.update_agent_name(&hello.agent_id, *generation, &hello.name) {
+            Ok(name) => name,
+            Err(e) => {
+                jlog!("[FleetController] Имя Agent не обновлено: {e}");
+                trusted_info.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| hello.name.clone())
+            }
+        }
+    } else {
+        hello.name.clone()
+    };
+    let mut record = Record::new(&hello.agent_id, &display_name);
     record.address = address.to_string();
     record.app_version = hello.app_version.clone();
     record.protocol_version = hello.protocol_version;
@@ -856,7 +1699,17 @@ async fn establish(
     record.arch = hello.arch.clone();
     record.primary_screen = hello.primary_screen.clone().unwrap_or_default();
     let (reply_tx, reply_rx) = oneshot::channel();
-    if internal.send(Internal::Register { record, tx: out_tx, reply: reply_tx }).await.is_err() {
+    if internal
+        .send(Internal::Register {
+            record,
+            generation: trusted_generation,
+            tx: out_tx,
+            kick: kick_tx,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
         return Err("сервер остановлен".into());
     }
     let session = match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
@@ -888,7 +1741,6 @@ async fn establish(
         return Err(e);
     }
     if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS }).await {
-        // Сессия уже зарегистрирована в реестре — обязательно снимаем её.
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -898,9 +1750,10 @@ async fn establish(
         return Err(e);
     }
     jlog!("[FleetController] SESSION_OPEN id={} session={session}", hello.agent_id);
-    Ok((hello, session, ws, out_rx, lease))
+    Ok((hello, session, ws, out_rx, lease, kick_rx))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session_loop(
     hello: super::protocol::AgentHello,
     session: u64,
@@ -909,6 +1762,8 @@ async fn session_loop(
     internal: mpsc::Sender<Internal>,
     activity: mpsc::Sender<Internal>,
     mut lease: SessionLease,
+    mut kick_rx: oneshot::Receiver<DisconnectReason>,
+    suppress_heartbeat_ack: bool,
 ) -> Result<(), String> {
     let (mut sink, mut stream) = ws.split();
     let mut last_seen = Instant::now();
@@ -917,6 +1772,18 @@ async fn session_loop(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let result = loop {
         tokio::select! {
+            biased;
+            _ = &mut kick_rx => {
+                // Приоритетно отправляем типизированное завершение. Ещё не
+                // отправленные команды этой сессии отбрасываются: после начала
+                // принудительного завершения они не должны уходить агенту.
+                let reason = kick_rx.await.unwrap_or(DisconnectReason::OperatorDisconnected);
+                let msg = ControllerToAgent::Disconnect { reason };
+                if let Ok(text) = encode(&msg) {
+                    let _ = sink_send(&mut sink, Message::Text(text.into())).await;
+                }
+                break Err(format!("сессия завершена: {}", reason.label()));
+            }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
@@ -930,7 +1797,9 @@ async fn session_loop(
                                     });
                                     last_activity_sent = Some(now);
                                 }
-                                if let Err(e) = sink_send(&mut sink, Message::Text(encode(&ControllerToAgent::HeartbeatAck).unwrap_or_default().into())).await {
+                                if suppress_heartbeat_ack {
+                                    // Диагностика: сервер читает heartbeat, но не отвечает.
+                                } else if let Err(e) = sink_send(&mut sink, Message::Text(encode(&ControllerToAgent::HeartbeatAck).unwrap_or_default().into())).await {
                                     break Err(format!("heartbeat ack: {e}"));
                                 }
                             }
@@ -945,7 +1814,9 @@ async fn session_loop(
                                 // Чужой AgentId в сообщении авторизованной сессии.
                                 break Err("некорректный AgentId в сообщении".to_string());
                             }
-                            Ok(AgentToController::Hello(_)) | Ok(AgentToController::Authenticate { .. }) => {
+                            Ok(AgentToController::Hello(_)) | Ok(AgentToController::Authenticate { .. })
+                            | Ok(AgentToController::EnrollmentRequest { .. })
+                            | Ok(AgentToController::CancelEnrollment { .. }) => {
                                 break Err("повторный handshake в сессии".to_string());
                             }
                             Err(_) => break Err("некорректное сообщение".to_string()),
@@ -1068,6 +1939,88 @@ mod tests {
         assert!(r.tracked_ips() <= 1);
     }
 
+    fn handle_for_test(control_tx: std::sync::mpsc::SyncSender<ControllerReq>) -> ControllerHandle {
+        ControllerHandle {
+            req: mpsc::channel(1).0,
+            control_tx,
+            control_results: Arc::new(Mutex::new(VecDeque::new())),
+            control_ops: Arc::new(Mutex::new(HashMap::new())),
+            next_op: Arc::new(AtomicU64::new(0)),
+            manual_policy: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(NotifyWrapper(tokio::sync::Notify::new())),
+            done: Arc::new(AtomicBool::new(false)),
+            snapshot: Arc::new(Mutex::new(ControllerSnapshot::default())),
+        }
+    }
+
+    #[test]
+    fn full_control_queue_returns_error_without_blocking() {
+        let (control_tx, _control_rx) = std::sync::mpsc::sync_channel(1);
+        control_tx
+            .try_send(ControllerReq::Disconnect { op_id: 0, agent_id: "a".into(), reply: None })
+            .unwrap();
+        let h = handle_for_test(control_tx);
+        assert!(h
+            .control_send(
+                1,
+                "disconnect",
+                "b",
+                ControllerReq::Disconnect { op_id: 1, agent_id: "b".into(), reply: None }
+            )
+            .is_err());
+        assert!(h.drain_control_results().is_empty(), "отклонённая операция не оставляет ожидания");
+    }
+
+    #[test]
+    fn control_result_survives_full_gui_event_queue() {
+        let (control_tx, _control_rx) = std::sync::mpsc::sync_channel(1);
+        let h = handle_for_test(control_tx);
+        let (ev_tx, ev_rx) = std::sync::mpsc::sync_channel(1);
+        ev_tx.try_send(FleetEvent::ServerStopped).unwrap(); // очередь событий заполнена
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        h.control_ops
+            .lock()
+            .unwrap()
+            .insert(7, ("disconnect".into(), "agent".into()));
+        emit_control_result(
+            &h.control_results,
+            &h.control_ops,
+            &ev_tx,
+            &wake,
+            ControlResultRecord {
+                op_id: 7,
+                agent_id: "agent".into(),
+                action: "disconnect".into(),
+                ok: true,
+                message: "готово".into(),
+            },
+        );
+        assert!(ev_rx.try_recv().is_ok());
+        assert!(ev_rx.try_recv().is_err(), "событие не доставлено из-за переполнения");
+        let drained = h.drain_control_results();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].op_id, 7);
+        assert!(drained[0].ok);
+        assert!(h.control_ops.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stop_gives_pending_control_operation_terminal_status() {
+        let (control_tx, _control_rx) = std::sync::mpsc::sync_channel(1);
+        let h = handle_for_test(control_tx);
+        h.control_ops
+            .lock()
+            .unwrap()
+            .insert(3, ("remove".into(), "agent".into()));
+        h.stop();
+        let drained = h.drain_control_results();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].op_id, 3);
+        assert!(!drained[0].ok);
+        assert!(drained[0].message.contains("остановлен"));
+    }
+
     #[test]
     fn session_guard_marks_snapshot_offline_even_when_cleanup_channel_is_closed() {
         let snapshot: SharedSnapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
@@ -1083,5 +2036,23 @@ mod tests {
         let rec = s.agents.get("guard-agent").unwrap();
         assert_eq!(rec.state, AgentConnectionState::Offline);
         assert_eq!(rec.session_id, 0);
+    }
+
+    #[test]
+    fn operational_snapshot_is_bounded_and_keeps_online() {
+        let snapshot: SharedSnapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
+        let mut online = Record::new("online", "Online");
+        online.state = AgentConnectionState::Online;
+        online.session_id = 1;
+        snapshot_upsert(&snapshot, online);
+        for i in 0..(MAX_OPERATIONAL_AGENTS + 100) {
+            let mut r = Record::new(&format!("off-{i}"), &format!("off-{i:05}"));
+            r.state = AgentConnectionState::Offline;
+            r.last_seen = Some(Instant::now());
+            snapshot_upsert(&snapshot, r);
+        }
+        let s = snapshot_lock(&snapshot);
+        assert!(s.agents.len() <= MAX_OPERATIONAL_AGENTS);
+        assert!(s.agents.contains_key("online"), "Online-запись не вытесняется");
     }
 }

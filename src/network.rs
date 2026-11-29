@@ -104,6 +104,7 @@ impl App {
     }
 
     /// Отключиться от текущего сервера и подключиться к резервному.
+    #[allow(dead_code)] // Резервный сервер отключён от UI, код сохранён для будущего Fleet.
     pub(crate) fn switch_to_reserve(&mut self) {
         let Some(srv) = self.reserve_server() else { return };
         // Что было на экране основного сервера — откроем то же на резерве (по имени файла).
@@ -148,6 +149,7 @@ impl App {
     }
 
     /// Подтянуть в список серверы, которые запомнила другая копия программы после нашего запуска.
+    #[allow(dead_code)] // Старый список серверов больше не показывается в UI.
     pub(crate) fn merge_servers_from_disk(&mut self) {
         let disk: Option<Config> = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str(&s).ok());
         merge_servers(&mut self.cfg.servers, disk.map(|c| c.servers).unwrap_or_default(), &self.session.forgotten);

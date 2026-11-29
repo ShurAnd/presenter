@@ -12,6 +12,7 @@ use super::protocol::{
     decode_controller, encode, AgentCapabilities, AgentHello, AgentToController, AuthRejectCode, Capability, CommandOutcome,
     ControllerToAgent, FleetCommand, FLEET_PROTOCOL_VERSION, INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
 };
+use super::tls;
 use crate::jlog;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -28,6 +30,11 @@ pub enum AgentLinkState {
     Disconnected,
     Connecting,
     Connected,
+    AwaitingApproval,
+    /// Controller принудительно отключил устройство; нужен явный Connect.
+    StoppedByServer,
+    /// Устройство удалено; нужна повторная регистрация по сохранённому приглашению.
+    Removed,
     Error,
     Incompatible,
 }
@@ -41,6 +48,15 @@ pub enum AgentEvent {
     Activity,
     /// Команда Identify: показать заметное временное уведомление.
     Identify { name: String },
+    /// Индивидуальное доверие подтверждено; токен приглашения сохраняется.
+    EnrollmentTrusted { controller_id: String },
+    /// Новый индивидуальный секрет создан после удаления устройства.
+    /// GUI должен сохранить его как DPAPI-blob.
+    SecretRotated { secret_blob: String },
+    /// Controller типизированно завершил сессию.
+    RemoteStop { reason: super::protocol::DisconnectReason },
+    /// Авторитетное состояние доверия изменилось.
+    TrustChanged { trusted: bool },
 }
 
 /// Авторитетное состояние Agent для GUI: даже если ограниченная очередь
@@ -51,11 +67,20 @@ pub struct AgentSnapshot {
     pub note: String,
     pub last_activity: Option<Instant>,
     pub identify: Option<(String, Instant)>,
+    pub trusted: bool,
+    pub remote_stop: Option<super::protocol::DisconnectReason>,
 }
 
 impl Default for AgentSnapshot {
     fn default() -> Self {
-        Self { state: AgentLinkState::Disconnected, note: "не подключено".into(), last_activity: None, identify: None }
+        Self {
+            state: AgentLinkState::Disconnected,
+            note: "не подключено".into(),
+            last_activity: None,
+            identify: None,
+            trusted: false,
+            remote_stop: None,
+        }
     }
 }
 
@@ -89,6 +114,23 @@ fn emit_agent_event(
             AgentEvent::Identify { name } => {
                 s.identify = Some((name.clone(), Instant::now() + Duration::from_secs(4)));
             }
+            AgentEvent::EnrollmentTrusted { .. } => {
+                s.trusted = true;
+                s.remote_stop = None;
+            }
+            AgentEvent::TrustChanged { trusted } => {
+                s.trusted = *trusted;
+            }
+            AgentEvent::RemoteStop { reason } => {
+                s.remote_stop = Some(*reason);
+                if *reason == super::protocol::DisconnectReason::DeviceRemoved {
+                    s.trusted = false;
+                    s.state = AgentLinkState::Removed;
+                } else if *reason == super::protocol::DisconnectReason::OperatorDisconnected {
+                    s.state = AgentLinkState::StoppedByServer;
+                }
+            }
+            AgentEvent::SecretRotated { .. } => {}
         }
     }
     let _ = ev.try_send(event);
@@ -136,6 +178,11 @@ impl AgentHandle {
 
     pub fn finished(&self) -> bool {
         self.done.load(Ordering::SeqCst)
+    }
+
+    /// Флаг фактического завершения потока — для неблокирующего ожидания при смене режима.
+    pub fn done_flag(&self) -> Arc<AtomicBool> {
+        self.done.clone()
     }
 
     pub fn snapshot(&self) -> AgentSnapshot {
@@ -194,7 +241,20 @@ enum Failure {
     Network(String),
     Auth(String),
     Incompatible(String),
+    Tls(String),
+    Config(String),
+    EnrollmentPending {
+        request_id: String,
+        code: String,
+        retry_after: u64,
+        expires_at: u64,
+    },
+    EnrollmentRejected(String),
+    OperatorDisconnected(String),
+    DeviceRemoved(String),
+    NeedsInvite(String),
     Busy(AuthRejectCode, String),
+    RemoteStop(super::protocol::DisconnectReason),
     Cancelled,
 }
 
@@ -204,6 +264,12 @@ struct RunOutcome {
     /// Ручная остановка оператором, а не сетевой сбой.
     manual_stop: bool,
     failure: Option<Failure>,
+    /// Доверие после попытки. Сетевой клиент не зависит от GUI-события.
+    trusted: bool,
+    /// Следующая попытка должна быть явной (повторная регистрация).
+    manual_next: bool,
+    /// Немедленно перейти к регистрации без backoff.
+    reregister: bool,
 }
 
 /// Сигналы от GUI во время сетевых ожиданий.
@@ -235,10 +301,46 @@ impl Signals {
 }
 
 const BACKOFF: [u64; 6] = [1, 2, 4, 8, 15, 30];
+/// Ограниченный запасной срок для старого EnrollmentPending без `expires_at`.
+/// Бессрочное приглашение не означает бессрочное ожидание.
+const PENDING_FALLBACK: Duration = Duration::from_secs(600);
+const PENDING_EXPIRED_MESSAGE: &str =
+    "Время ожидания разрешения истекло. Нажмите «Подключиться», чтобы отправить новый запрос";
 /// Ограниченное время сетевой записи Agent: Close/Heartbeat/Result не должны
 /// навсегда блокировать проверку отмены.
 const AGENT_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const AGENT_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Предельный срок именно этой попытки. `expires_at == 0` — старый протокол,
+/// для него используется ограниченный запасной интервал.
+fn pending_deadline_candidate(expires_at: u64, now: Instant, unix_now: u64) -> Instant {
+    if expires_at == 0 {
+        now + PENDING_FALLBACK
+    } else if expires_at <= unix_now {
+        now
+    } else {
+        now + Duration::from_secs(expires_at - unix_now)
+    }
+}
+
+/// Повторные Pending не продлевают попытку: сохраняется самый ранний срок.
+fn merge_pending_deadline(current: Option<Instant>, candidate: Instant) -> Instant {
+    match current {
+        Some(d) => d.min(candidate),
+        None => candidate,
+    }
+}
+
+fn pending_wait_expired(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.is_some_and(|d| now >= d)
+}
 
 fn backoff_delay(attempt: usize) -> Duration {
     let base = BACKOFF[attempt.min(BACKOFF.len() - 1)];
@@ -249,7 +351,7 @@ fn backoff_delay(attempt: usize) -> Duration {
 
 async fn run_agent(
     settings: AgentSettings,
-    secret: String,
+    mut secret: String,
     ev: SyncSender<AgentEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     signals: Signals,
@@ -257,22 +359,59 @@ async fn run_agent(
 ) {
     let mut attempt = 0usize;
     let mut busy_streak = 0u32;
+    let mut trusted = settings.trusted;
+    let mut manual_next = true;
+    let mut pending_request: Option<String> = None;
+    let mut pending_deadline: Option<Instant> = None;
     let mut final_state: Option<(AgentLinkState, String)> = None;
     loop {
         if signals.cancel.load(Ordering::SeqCst) {
             break;
         }
+        if pending_wait_expired(pending_deadline, Instant::now()) {
+            // Срок именно этой попытки регистрации истёк. Не переподключаемся
+            // автоматически: новый запрос создаётся только явным Connect.
+            jlog!("[FleetAgent] ENROLLMENT_PENDING_EXPIRED");
+            emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
+                state: AgentLinkState::Disconnected,
+                note: PENDING_EXPIRED_MESSAGE.into(),
+            });
+            final_state = Some((AgentLinkState::Disconnected, PENDING_EXPIRED_MESSAGE.into()));
+            break;
+        }
         final_state = None;
+        let mut delay_override: Option<Duration> = None;
         emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::Connecting, note: "подключение…".into() });
         (wake)();
-        let outcome = run_once(&settings, &secret, &ev, &wake, &signals, &snapshot).await;
+        let manual = manual_next;
+        let outcome = run_once(
+            &settings,
+            &mut secret,
+            trusted,
+            manual,
+            &ev,
+            &wake,
+            &signals,
+            &snapshot,
+            &mut pending_request,
+        )
+        .await;
+        trusted = outcome.trusted;
+        manual_next = outcome.manual_next;
+        emit_agent_event(&snapshot, &ev, &wake, AgentEvent::TrustChanged { trusted });
         if outcome.connected {
-            // Успешный handshake и регистрация сбрасывают backoff.
+            // Успешный handshake и регистрация сбрасывают backoff и срок
+            // ожидания предыдущей попытки.
             attempt = 0;
             busy_streak = 0;
+            pending_deadline = None;
         }
         if signals.cancel.load(Ordering::SeqCst) || outcome.manual_stop {
             break;
+        }
+        if outcome.reregister {
+            // Явный Connect после удаления: сразу новая регистрация, без backoff.
+            continue;
         }
         match outcome.failure {
             None => {
@@ -288,11 +427,94 @@ async fn run_agent(
                 final_state = Some((AgentLinkState::Error, reason));
                 break;
             }
-            Some(Failure::Incompatible(reason)) => {
+            Some(Failure::Incompatible(reason)) | Some(Failure::Tls(reason)) => {
                 emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::Incompatible, note: reason.clone() });
                 jlog!("[FleetAgent] {reason}");
                 final_state = Some((AgentLinkState::Incompatible, reason));
                 break;
+            }
+            Some(Failure::Config(reason)) | Some(Failure::NeedsInvite(reason)) => {
+                emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::Error, note: reason.clone() });
+                jlog!("[FleetAgent] Конфигурация: {reason}");
+                final_state = Some((AgentLinkState::Error, reason));
+                break;
+            }
+            Some(Failure::EnrollmentRejected(reason)) => {
+                emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::Error, note: reason.clone() });
+                jlog!("[FleetAgent] Регистрация отклонена: {reason}");
+                final_state = Some((AgentLinkState::Error, reason));
+                break;
+            }
+            Some(Failure::OperatorDisconnected(reason)) => {
+                emit_agent_event(&snapshot, &ev, &wake, AgentEvent::RemoteStop {
+                    reason: super::protocol::DisconnectReason::OperatorDisconnected,
+                });
+                emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::StoppedByServer, note: reason.clone() });
+                final_state = Some((AgentLinkState::StoppedByServer, reason));
+                break;
+            }
+            Some(Failure::DeviceRemoved(reason)) => {
+                mark_untrusted(&settings);
+                if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot) {
+                    emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
+                        state: AgentLinkState::Error,
+                        note: e,
+                    });
+                }
+                emit_agent_event(&snapshot, &ev, &wake, AgentEvent::TrustChanged { trusted: false });
+                emit_agent_event(&snapshot, &ev, &wake, AgentEvent::RemoteStop {
+                    reason: super::protocol::DisconnectReason::DeviceRemoved,
+                });
+                emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::Removed, note: reason.clone() });
+                final_state = Some((AgentLinkState::Removed, reason));
+                break;
+            }
+            Some(Failure::RemoteStop(reason)) => match reason {
+                super::protocol::DisconnectReason::ServerStopping => {
+                    emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
+                        state: AgentLinkState::Disconnected,
+                        note: "сервер остановлен, переподключение".into(),
+                    });
+                    final_state = Some((AgentLinkState::Disconnected, "сервер остановлен, переподключение".into()));
+                    // Обычный сетевой сценарий: ниже сработает backoff.
+                }
+                super::protocol::DisconnectReason::OperatorDisconnected => {
+                    emit_agent_event(&snapshot, &ev, &wake, AgentEvent::RemoteStop { reason });
+                    emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::StoppedByServer, note: reason.label().into() });
+                    final_state = Some((AgentLinkState::StoppedByServer, reason.label().into()));
+                    break;
+                }
+                super::protocol::DisconnectReason::DeviceRemoved => {
+                    mark_untrusted(&settings);
+                    if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot) {
+                        emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
+                            state: AgentLinkState::Error,
+                            note: e,
+                        });
+                    }
+                    emit_agent_event(&snapshot, &ev, &wake, AgentEvent::TrustChanged { trusted: false });
+                    emit_agent_event(&snapshot, &ev, &wake, AgentEvent::RemoteStop { reason });
+                    emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::Removed, note: reason.label().into() });
+                    final_state = Some((AgentLinkState::Removed, reason.label().into()));
+                    break;
+                }
+            },
+            Some(Failure::EnrollmentPending { request_id, code, retry_after, expires_at }) => {
+                pending_request = Some(request_id.clone());
+                let candidate = pending_deadline_candidate(expires_at, Instant::now(), now_unix());
+                pending_deadline = Some(merge_pending_deadline(pending_deadline, candidate));
+                let note = format!(
+                    "Запрос регистрации отправлен. Ожидается разрешение оператора (код {code})"
+                );
+                emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::AwaitingApproval, note: note.clone() });
+                jlog!("[FleetAgent] ENROLLMENT_PENDING code={code} request={request_id}");
+                final_state = Some((AgentLinkState::AwaitingApproval, note));
+                let retry = Duration::from_secs(retry_after.clamp(2, 30));
+                // Не спим дольше оставшегося срока попытки.
+                delay_override = Some(match pending_deadline {
+                    Some(d) => retry.min(d.saturating_duration_since(Instant::now()).max(Duration::from_millis(200))),
+                    None => retry,
+                });
             }
             Some(Failure::Busy(code, reason)) => {
                 busy_streak = busy_streak.saturating_add(1);
@@ -315,8 +537,20 @@ async fn run_agent(
         if !settings.auto_reconnect {
             break;
         }
-        let delay = backoff_delay(attempt);
-        attempt = attempt.saturating_add(1);
+        let delay = match delay_override {
+            Some(d) => d,
+            None => {
+                let d = backoff_delay(attempt);
+                attempt = attempt.saturating_add(1);
+                d
+            }
+        };
+        // Не ждём дольше известного срока попытки: просроченный pending не
+        // должен возобновляться автоматическим backoff.
+        let delay = match pending_deadline {
+            Some(d) => delay.min(d.saturating_duration_since(Instant::now())),
+            None => delay,
+        };
         emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
             state: AgentLinkState::Disconnected,
             note: format!("повтор через {:.1} с", delay.as_secs_f64()),
@@ -346,76 +580,153 @@ async fn run_agent(
             break;
         }
     }
+    if signals.cancel.load(Ordering::SeqCst) {
+        if let Some(request_id) = pending_request {
+            let _ = cancel_pending_request(&settings, &secret, &request_id).await;
+        }
+    }
     if let Some((state, note)) = final_state {
         // Не заменяем конкретную причину (неверный секрет, несовместимость)
         // общей надписью «отключено».
         emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state, note });
     } else {
-        emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::Disconnected, note: "отключено".into() });
+        emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State { state: AgentLinkState::Disconnected, note: "отключено пользователем".into() });
     }
     jlog!("[FleetAgent] Агент остановлен");
     jlog!("[FleetAgent] AGENT_STOPPED");
     (wake)();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE_BYTES)).max_frame_size(Some(MAX_MESSAGE_BYTES))
 }
 
+fn parse_server(settings: &AgentSettings) -> Result<(String, u16), Failure> {
+    let raw = settings.server.trim().trim_end_matches('/');
+    if raw.starts_with("ws://") {
+        return Err(Failure::Config("незашифрованный ws:// запрещён; требуется wss://".into()));
+    }
+    let rest = raw.strip_prefix("wss://").unwrap_or(raw);
+    if rest.is_empty() {
+        return Err(Failure::Config("не указан адрес Controller".into()));
+    }
+    if let Some(after) = rest.strip_prefix('[') {
+        let (host, tail) = after
+            .split_once(']')
+            .ok_or_else(|| Failure::Config("некорректный IPv6-адрес Controller".into()))?;
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| Failure::Config("некорректный порт Controller".into()))?
+        } else {
+            settings.port
+        };
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, p)) = rest.rsplit_once(':') {
+        if !host.contains(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return Ok((host.to_string(), port));
+            }
+        }
+    }
+    Ok((rest.to_string(), settings.port))
+}
+
 fn url(settings: &AgentSettings) -> String {
-    let server = settings.server.trim().trim_end_matches('/');
-    let (scheme, rest) = if let Some(rest) = server.strip_prefix("ws://") {
-        ("ws", rest)
-    } else if let Some(rest) = server.strip_prefix("wss://") {
-        ("wss", rest)
-    } else {
-        ("ws", server)
-    };
-    // Явный порт в поле «сервер» не дублируем. IPv6 без скобок оборачиваем.
-    let has_port = if let Some(r) = rest.strip_prefix('[') {
-        r.split_once("]:").is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-    } else {
-        rest.rsplit_once(':').is_some_and(|(h, p)| !h.contains(':') && p.parse::<u16>().is_ok())
-    };
-    let host = if rest.starts_with('[') || !rest.contains(':') || has_port {
-        rest.to_string()
-    } else {
-        format!("[{rest}]")
-    };
-    if has_port {
-        format!("{scheme}://{host}")
-    } else {
-        format!("{scheme}://{host}:{}", settings.port)
+    match parse_server(settings) {
+        Ok((host, port)) => {
+            if host.contains(':') {
+                format!("wss://[{host}]:{port}")
+            } else {
+                format!("wss://{host}:{port}")
+            }
+        }
+        Err(_) => "wss://invalid.invalid:1".into(),
     }
 }
 
-async fn run_once(
-    settings: &AgentSettings,
-    secret: &str,
-    ev: &SyncSender<AgentEvent>,
-    wake: &Arc<dyn Fn() + Send + Sync>,
-    signals: &Signals,
-    snapshot: &SharedAgentSnapshot,
-) -> RunOutcome {
-    // Подключение можно отменить на любом этапе, не дожидаясь системного
-    // тайм-аута TCP/DNS.
-    let mut connect = Box::pin(tokio_tungstenite::connect_async_with_config(url(settings), Some(ws_config()), false));
-    let (mut ws, _) = loop {
-        if let Some(f) = signals.poll() {
-            return failure(f);
-        }
-        tokio::select! {
-            res = &mut connect => {
-                match res {
-                    Ok(v) => break v,
-                    Err(e) => return failure(Failure::Network(format!("connect: {e}"))),
+async fn connect_wss(settings: &AgentSettings) -> Result<AgentWs, Failure> {
+    let cert = settings
+        .certificate_der()
+        .ok_or_else(|| Failure::Config("профиль Agent не содержит сертификат Controller; импортируйте файл подключения".into()))?;
+    if settings.certificate_sha256.len() != 64 {
+        return Err(Failure::Config("в профиле отсутствует SHA-256 fingerprint Controller".into()));
+    }
+    let config = tls::client_config(&cert, &settings.certificate_sha256).map_err(Failure::Config)?;
+    let (host, port) = parse_server(settings)?;
+    let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| Failure::Network(format!("тайм-аут TCP {host}:{port}")))?
+        .map_err(|e| Failure::Network(format!("TCP {host}:{port}: {e}")))?;
+    let connector = TlsConnector::from(config);
+    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(tls::server_name(), tcp))
+        .await
+        .map_err(|_| Failure::Network("тайм-аут TLS handshake".into()))?
+        .map_err(|e| {
+            let cert_error = e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<tokio_rustls::rustls::Error>())
+                .is_some_and(|err| matches!(err, tokio_rustls::rustls::Error::InvalidCertificate(_)));
+            if cert_error {
+                Failure::Tls(format!("сертификат Controller не совпал с закреплённым: {e}"))
+            } else {
+                Failure::Network(format!("TLS handshake: {e}"))
+            }
+        })?;
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::client_async_with_config(url(settings), tls, Some(ws_config())),
+    )
+    .await
+    .map_err(|_| Failure::Network("тайм-аут WebSocket handshake".into()))?
+    .map_err(|e| Failure::Network(format!("websocket: {e}")))?;
+    jlog!("[FleetAgent] TLS/WSS handshake завершён");
+    Ok(ws)
+}
+
+/// Короткая попытка аутентифицированно отменить pending-запрос при ручном
+/// отключении. Ошибка сети не отменяет локальную остановку: Controller всё
+/// равно освободит резерв по TTL.
+async fn cancel_pending_request(settings: &AgentSettings, secret: &str, request_id: &str) -> Result<(), String> {
+    let work = async {
+        let mut ws = connect_wss(settings).await.map_err(|_| "нет соединения".to_string())?;
+        let text = encode(&AgentToController::Hello(build_hello(settings, false))).map_err(|e| e.to_string())?;
+        ws.send(Message::Text(text.into())).await.map_err(|e| e.to_string())?;
+        let ack = ws.next().await.ok_or_else(|| "нет HelloAck".to_string())?.map_err(|e| e.to_string())?;
+        match ack {
+            Message::Text(text) => {
+                if !matches!(decode_controller::<ControllerToAgent>(&text), Ok(ControllerToAgent::HelloAck { .. })) {
+                    return Err("ожидался HelloAck".into());
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-            _ = signals.notify.notified() => {}
+            _ => return Err("ожидался HelloAck".into()),
         }
+        let proof = auth::cancel_proof(secret, request_id, &settings.agent_id, FLEET_PROTOCOL_VERSION);
+        let msg = AgentToController::CancelEnrollment {
+            agent_id: settings.agent_id.clone(),
+            request_id: request_id.into(),
+            proof,
+        };
+        ws.send(Message::Text(encode(&msg).map_err(|e| e.to_string())?.into()))
+            .await
+            .map_err(|e| e.to_string())?;
+        let reply = ws.next().await.ok_or_else(|| "нет ответа на отмену".to_string())?.map_err(|e| e.to_string())?;
+        if let Message::Text(text) = reply {
+            match decode_controller::<ControllerToAgent>(&text) {
+                Ok(ControllerToAgent::EnrollmentCancelled { .. }) => return Ok(()),
+                Ok(ControllerToAgent::Error { reason }) => return Err(reason),
+                _ => {}
+            }
+        }
+        Err("отмена не подтверждена".into())
     };
-    let hello = AgentHello {
+    tokio::time::timeout(Duration::from_secs(3), work)
+        .await
+        .map_err(|_| "тайм-аут отмены ожидающего запроса".to_string())?
+}
+
+fn build_hello(settings: &AgentSettings, manual: bool) -> AgentHello {
+    AgentHello {
         agent_id: settings.agent_id.clone(),
         name: if settings.name.trim().is_empty() { "Агент".into() } else { settings.name.clone() },
         computer: std::env::var("COMPUTERNAME").unwrap_or_default(),
@@ -425,57 +736,234 @@ async fn run_once(
         os_version: os_version(),
         primary_screen: primary_screen(),
         capabilities: capabilities(),
+        manual,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_once(
+    settings: &AgentSettings,
+    secret: &mut String,
+    trusted: bool,
+    manual: bool,
+    ev: &SyncSender<AgentEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    signals: &Signals,
+    snapshot: &SharedAgentSnapshot,
+    pending_request: &mut Option<String>,
+) -> RunOutcome {
+    if secret.len() < 32 {
+        return fail(Failure::Config(
+            "нет индивидуального секрета Agent; импортируйте файл подключения заново".into(),
+        ), trusted);
+    }
+    if !settings.has_pinned_controller() {
+        return fail(Failure::Config(
+            "Controller не настроен; импортируйте файл подключения .fleet".into(),
+        ), trusted);
+    }
+    // Подключение (TCP + TLS + WebSocket) можно отменить на любом этапе.
+    let mut connect = Box::pin(connect_wss(settings));
+    let mut ws: AgentWs = loop {
+        if let Some(f) = signals.poll() {
+            return fail(f, trusted);
+        }
+        tokio::select! {
+            res = &mut connect => {
+                match res {
+                    Ok(v) => break v,
+                    Err(f) => return fail(f, trusted),
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            _ = signals.notify.notified() => {}
+        }
     };
+    emit_agent_event(snapshot, ev, wake, AgentEvent::State {
+        state: AgentLinkState::Connecting,
+        note: "защищённое соединение установлено, проверка Controller".into(),
+    });
+    (wake)();
+    let hello = build_hello(settings, manual);
     if let Err(f) = send_full(&mut ws, &AgentToController::Hello(hello), signals).await {
-        return failure(f);
+        return fail(f, trusted);
     }
     let ack = match recv_full(&mut ws, signals).await {
         Ok(v) => v,
-        Err(f) => return failure(f),
+        Err(f) => return fail(f, trusted),
     };
     let challenge = match ack {
         ControllerToAgent::HelloAck { protocol_version, challenge } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
-                return failure(Failure::Incompatible(format!(
+                return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
-                )));
+                )), trusted);
             }
             challenge
         }
-        ControllerToAgent::Error { reason } => return failure(Failure::Incompatible(reason)),
-        _ => return failure(Failure::Network("ожидался HelloAck".into())),
+        ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
+        _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
     };
+
+    let token = settings.enrollment_token();
+    let had_token = token.is_some();
+    emit_agent_event(snapshot, ev, wake, AgentEvent::State {
+        state: AgentLinkState::Connecting,
+        note: if trusted { "проверка индивидуального доступа".into() } else { "регистрация устройства".into() },
+    });
+    (wake)();
+    if !trusted {
+        // Незарегистрированное/удалённое устройство использует сохранённое
+        // приглашение. Доверенный Agent этот блок не выполняет.
+        let Some(token) = token else {
+            return fail(Failure::NeedsInvite(
+                "нет сохранённого приглашения; импортируйте файл подключения .fleet".into(),
+            ), false);
+        };
+        if let Err(f) = send_full(
+            &mut ws,
+            &AgentToController::EnrollmentRequest {
+                agent_id: settings.agent_id.clone(),
+                token,
+                secret: secret.clone(),
+            },
+            signals,
+        )
+        .await
+        {
+            return fail(f, false);
+        }
+        match recv_full(&mut ws, signals).await {
+            Ok(ControllerToAgent::EnrollmentPending { request_id, code, retry_after_secs, expires_at }) => {
+                *pending_request = Some(request_id.clone());
+                return fail(Failure::EnrollmentPending { request_id, code, retry_after: retry_after_secs, expires_at }, false);
+            }
+            Ok(ControllerToAgent::EnrollmentAccepted { .. }) => {}
+            Ok(ControllerToAgent::EnrollmentRejected { reason, code }) => {
+                return fail(enrollment_failure(reason, code), false);
+            }
+            Ok(ControllerToAgent::Error { reason }) => return fail(Failure::Incompatible(reason), false),
+            Ok(_) => return fail(Failure::Network("ожидался ответ на регистрацию".into()), false),
+            Err(f) => return fail(f, false),
+        }
+    }
+
     let proof = auth::proof(secret, &challenge, &settings.agent_id, FLEET_PROTOCOL_VERSION);
-    if let Err(f) = send_full(&mut ws, &AgentToController::Authenticate { agent_id: settings.agent_id.clone(), proof }, signals).await {
-        return failure(f);
+    if let Err(f) = send_full(
+        &mut ws,
+        &AgentToController::Authenticate { agent_id: settings.agent_id.clone(), proof },
+        signals,
+    )
+    .await
+    {
+        return fail(f, trusted);
     }
     let auth = match recv_full(&mut ws, signals).await {
         Ok(v) => v,
-        Err(f) => return failure(f),
+        Err(f) => return fail(f, trusted),
     };
     match auth {
         ControllerToAgent::AuthResult { ok: true, .. } => {}
         ControllerToAgent::AuthResult { ok: false, reason, code } => {
-            return failure(match code {
-                Some(AuthRejectCode::InvalidCredentials) | None => Failure::Auth(reason),
-                Some(AuthRejectCode::UnsupportedProtocol) | Some(AuthRejectCode::ProtocolError) => Failure::Incompatible(reason),
-                Some(code) if code.retryable() => Failure::Busy(code, reason),
-                // Новые коды, которых нет в этой сборке, безопаснее считать
-                // окончательным отказом, чем зацикливать переподключение.
-                Some(code) => Failure::Incompatible(format!("{reason} ({})", code.label())),
-            });
+            return match code {
+                Some(AuthRejectCode::InvalidCredentials) | None => fail(Failure::Auth(reason), trusted),
+                Some(AuthRejectCode::UnsupportedProtocol) | Some(AuthRejectCode::ProtocolError) => {
+                    fail(Failure::Incompatible(reason), trusted)
+                }
+                Some(AuthRejectCode::OperatorDisconnected) => {
+                    fail(Failure::OperatorDisconnected(reason), trusted)
+                }
+                Some(AuthRejectCode::DeviceRemoved) => {
+                    if manual && had_token {
+                        mark_untrusted(settings);
+                        match rotate_secret(settings, secret, ev, wake, snapshot) {
+                            Ok(()) => RunOutcome {
+                                connected: false,
+                                manual_stop: false,
+                                failure: None,
+                                trusted: false,
+                                manual_next: true,
+                                reregister: true,
+                            },
+                            Err(e) => fail(Failure::Config(e), false),
+                        }
+                    } else {
+                        fail(Failure::DeviceRemoved(reason), false)
+                    }
+                }
+                Some(AuthRejectCode::NotRegistered) => {
+                    if manual && had_token {
+                        // Доверие удалено/потеряно, но сохранённое приглашение
+                        // позволяет сразу пройти регистрацию заново.
+                        RunOutcome {
+                            connected: false,
+                            manual_stop: false,
+                            failure: None,
+                            trusted: false,
+                            manual_next: true,
+                            reregister: true,
+                        }
+                    } else {
+                        fail(Failure::NeedsInvite(
+                            "устройство не зарегистрировано; импортируйте новый файл подключения".into(),
+                        ), false)
+                    }
+                }
+                Some(AuthRejectCode::EnrollmentPending) => fail(Failure::EnrollmentPending {
+                    request_id: String::new(),
+                    code: String::new(),
+                    retry_after: 3,
+                    expires_at: 0,
+                }, trusted),
+                Some(AuthRejectCode::EnrollmentRejected)
+                | Some(AuthRejectCode::EnrollmentExpired)
+                | Some(AuthRejectCode::EnrollmentLimit)
+                | Some(AuthRejectCode::DeviceBlocked)
+                | Some(AuthRejectCode::TrustRevoked) => {
+                    fail(Failure::EnrollmentRejected(format!("{reason} ({})", code.unwrap().label())), trusted)
+                }
+                Some(code) if code.retryable() => fail(Failure::Busy(code, reason), trusted),
+                Some(code) => fail(Failure::Incompatible(format!("{reason} ({})", code.label())), trusted),
+            };
         }
-        ControllerToAgent::Error { reason } => return failure(Failure::Incompatible(reason)),
-        _ => return failure(Failure::Network("ожидался AuthResult".into())),
+        ControllerToAgent::EnrollmentPending { request_id, code, retry_after_secs, expires_at } => {
+            *pending_request = Some(request_id.clone());
+            return fail(
+                Failure::EnrollmentPending { request_id, code, retry_after: retry_after_secs, expires_at },
+                trusted,
+            );
+        }
+        ControllerToAgent::EnrollmentRejected { reason, code } => {
+            return fail(enrollment_failure(reason, code), trusted);
+        }
+        ControllerToAgent::Disconnect { reason } => {
+            return fail(Failure::RemoteStop(reason), trusted);
+        }
+        ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
+        _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
         Ok(ControllerToAgent::Registered { session_id, heartbeat_secs }) => (session_id, heartbeat_secs),
-        Ok(_) => return failure(Failure::Network("ожидался Registered".into())),
-        Err(f) => return failure(f),
+        Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
+        Ok(_) => return fail(Failure::Network("ожидался Registered".into()), trusted),
+        Err(f) => return fail(f, trusted),
     };
+    *pending_request = None;
+    if let Some(path) = settings.source_path.as_deref() {
+        if let Err(e) = crate::fleet::config::persist_agent_trusted(path, true) {
+            jlog!("[FleetAgent] Не удалось сохранить состояние Trusted: {e}");
+        }
+    }
     jlog!("[FleetAgent] Подключено к серверу, сессия {session_id}");
     jlog!("[FleetAgent] AGENT_CONNECTED session={session_id}");
+    emit_agent_event(snapshot, ev, wake, AgentEvent::TrustChanged { trusted: true });
     emit_agent_event(snapshot, ev, wake, AgentEvent::State { state: AgentLinkState::Connected, note: format!("сессия {session_id}") });
+    emit_agent_event(
+        snapshot,
+        ev,
+        wake,
+        AgentEvent::EnrollmentTrusted { controller_id: settings.controller_id.clone() },
+    );
     (wake)();
 
     let (mut sink, mut stream) = ws.split();
@@ -490,13 +978,20 @@ async fn run_once(
         if let Some(f) = signals.poll() {
             jlog!("[FleetAgent] MANUAL_TRANSPORT_CLOSE session={session_id}");
             close_agent_sink(&mut sink).await;
-            return RunOutcome { connected: true, manual_stop: matches!(f, Failure::Cancelled), failure: Some(f) };
+            return RunOutcome {
+                connected: true,
+                manual_stop: matches!(f, Failure::Cancelled),
+                failure: Some(f),
+                trusted: true,
+                manual_next: false,
+                reregister: false,
+            };
         }
         tokio::select! {
             _ = tick.tick() => {
                 let msg = AgentToController::Heartbeat { agent_id: settings.agent_id.clone() };
                 if send_split(&mut sink, &msg).await.is_err() {
-                    return RunOutcome { connected: true, manual_stop: false, failure: Some(Failure::Network("heartbeat не отправлен".into())) };
+                    return session_outcome(Failure::Network("heartbeat не отправлен".into()), true);
                 }
             }
             incoming = stream.next() => {
@@ -532,33 +1027,52 @@ async fn run_once(
                                 emit_agent_event(snapshot, ev, wake, AgentEvent::HeartbeatAck);
                                 (wake)();
                             }
+                            Ok(ControllerToAgent::Disconnect { reason }) => {
+                                close_agent_sink(&mut sink).await;
+                                let trusted = reason != super::protocol::DisconnectReason::DeviceRemoved;
+                                return RunOutcome {
+                                    connected: true,
+                                    manual_stop: false,
+                                    failure: Some(Failure::RemoteStop(reason)),
+                                    trusted,
+                                    manual_next: false,
+                                    reregister: false,
+                                };
+                            }
                             Ok(ControllerToAgent::Error { reason }) => {
-                                return RunOutcome { connected: true, manual_stop: false, failure: Some(Failure::Network(reason)) };
+                                return session_outcome(Failure::Network(reason), true);
                             }
                             Ok(_) => {
-                                return RunOutcome { connected: true, manual_stop: false, failure: Some(Failure::Network("неожиданное сообщение сервера".into())) };
+                                return session_outcome(Failure::Network("неожиданное сообщение сервера".into()), true);
                             }
                             Err(e) => {
-                                return RunOutcome { connected: true, manual_stop: false, failure: Some(Failure::Network(format!("некорректное сообщение: {e}"))) };
+                                return session_outcome(Failure::Network(format!("некорректное сообщение: {e}")), true);
                             }
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
                         let _ = tokio::time::timeout(AGENT_WRITE_TIMEOUT, sink.send(Message::Pong(p))).await;
                     }
-                    Some(Ok(Message::Close(_))) | None => return RunOutcome { connected: true, manual_stop: false, failure: None },
+                    Some(Ok(Message::Close(_))) | None => return session_outcome_none(true),
                     Some(Ok(_)) => {}
-                    Some(Err(e)) => return RunOutcome { connected: true, manual_stop: false, failure: Some(Failure::Network(format!("соединение: {e}"))) },
+                    Some(Err(e)) => return session_outcome(Failure::Network(format!("соединение: {e}")), true),
                 }
             }
             _ = tick_cancel.tick() => {
                 if signals.cancel.load(Ordering::SeqCst) {
                     jlog!("[FleetAgent] MANUAL_TRANSPORT_CLOSE session={session_id}");
                     close_agent_sink(&mut sink).await;
-                    return RunOutcome { connected: true, manual_stop: true, failure: None };
+                    return RunOutcome {
+                        connected: true,
+                        manual_stop: true,
+                        failure: None,
+                        trusted: true,
+                        manual_next: false,
+                        reregister: false,
+                    };
                 }
                 if last_rx.elapsed() > Duration::from_secs(INACTIVITY_TIMEOUT_SECS) {
-                    return RunOutcome { connected: true, manual_stop: false, failure: Some(Failure::Network("сервер не отвечает".into())) };
+                    return session_outcome(Failure::Network("сервер не отвечает".into()), true);
                 }
             }
             _ = signals.notify.notified() => {}
@@ -566,9 +1080,83 @@ async fn run_once(
     }
 }
 
-fn failure(f: Failure) -> RunOutcome {
+fn fail(f: Failure, trusted: bool) -> RunOutcome {
     let manual_stop = matches!(f, Failure::Cancelled);
-    RunOutcome { connected: false, manual_stop, failure: Some(f) }
+    RunOutcome {
+        connected: false,
+        manual_stop,
+        failure: Some(f),
+        trusted,
+        manual_next: false,
+        reregister: false,
+    }
+}
+
+fn session_outcome(f: Failure, trusted: bool) -> RunOutcome {
+    RunOutcome {
+        connected: true,
+        manual_stop: false,
+        failure: Some(f),
+        trusted,
+        manual_next: false,
+        reregister: false,
+    }
+}
+
+fn session_outcome_none(trusted: bool) -> RunOutcome {
+    RunOutcome {
+        connected: true,
+        manual_stop: false,
+        failure: None,
+        trusted,
+        manual_next: false,
+        reregister: false,
+    }
+}
+
+fn mark_untrusted(settings: &AgentSettings) {
+    if let Some(path) = settings.source_path.as_deref() {
+        if let Err(e) = crate::fleet::config::persist_agent_trusted(path, false) {
+            jlog!("[FleetAgent] Не удалось сохранить состояние Untrusted: {e}");
+        }
+    }
+}
+
+fn rotate_secret(
+    settings: &AgentSettings,
+    secret: &mut String,
+    ev: &SyncSender<AgentEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    snapshot: &SharedAgentSnapshot,
+) -> Result<(), String> {
+    let new_secret = auth::generate_secret();
+    let secret_blob = crate::vinteo::credentials::protect(&new_secret)
+        .map_err(|e| format!("не удалось защитить новый индивидуальный секрет: {e}"))?;
+    // Критично: сохранить секрет до отправки EnrollmentRequest. При ошибке
+    // Controller не должен узнать новый секрет.
+    if let Some(path) = settings.source_path.as_deref() {
+        crate::fleet::config::persist_agent_secret(path, &secret_blob, false, &settings.controller_id)
+            .map_err(|e| format!("не удалось сохранить новый индивидуальный секрет: {e}"))?;
+    }
+    *secret = new_secret;
+    emit_agent_event(snapshot, ev, wake, AgentEvent::SecretRotated { secret_blob });
+    Ok(())
+}
+
+fn enrollment_failure(reason: String, code: Option<AuthRejectCode>) -> Failure {
+    match code {
+        Some(AuthRejectCode::TemporarilyBusy) => Failure::Busy(AuthRejectCode::TemporarilyBusy, reason),
+        Some(AuthRejectCode::EnrollmentPending) => Failure::EnrollmentPending {
+            request_id: String::new(),
+            code: String::new(),
+            retry_after: 3,
+            expires_at: 0,
+        },
+        _ => Failure::EnrollmentRejected(format!(
+            "{reason}{}",
+            code.map(|c| format!(" ({})", c.label())).unwrap_or_default()
+        )),
+    }
 }
 
 fn execute(
@@ -601,7 +1189,7 @@ fn execute(
 /// Отправка на этапе handshake с проверкой отмены (без ожидания системного
 /// тайм-аута, если оператор отключился).
 async fn send_full(
-    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ws: &mut AgentWs,
     msg: &AgentToController,
     signals: &Signals,
 ) -> Result<(), Failure> {
@@ -625,7 +1213,7 @@ async fn send_full(
 }
 
 async fn recv_full(
-    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ws: &mut AgentWs,
     signals: &Signals,
 ) -> Result<ControllerToAgent, Failure> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -652,10 +1240,8 @@ async fn recv_full(
     }
 }
 
-type AgentSink = futures_util::stream::SplitSink<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    Message,
->;
+type AgentWs = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+type AgentSink = futures_util::stream::SplitSink<AgentWs, Message>;
 
 async fn close_agent_sink(sink: &mut AgentSink) {
     let _ = tokio::time::timeout(AGENT_CLOSE_TIMEOUT, sink.close()).await;
@@ -718,6 +1304,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_deadline_uses_expires_at_fallback_and_never_extends() {
+        let base = Instant::now();
+        let unix = 1_000_000u64;
+        // Текущий протокол: срок из Controller.
+        assert_eq!(
+            pending_deadline_candidate(unix + 120, base, unix),
+            base + Duration::from_secs(120)
+        );
+        // Старый Pending без expires_at получает ограниченный запас.
+        assert_eq!(pending_deadline_candidate(0, base, unix), base + PENDING_FALLBACK);
+        // Уже истёкший срок — немедленно.
+        assert_eq!(pending_deadline_candidate(unix.saturating_sub(1), base, unix), base);
+        // Повторные Pending не продлевают исходную попытку.
+        let first = base + Duration::from_secs(60);
+        let later = base + Duration::from_secs(600);
+        assert_eq!(merge_pending_deadline(Some(first), later), first);
+        // Более ранний срок сокращает ожидание.
+        let earlier = base + Duration::from_secs(30);
+        assert_eq!(merge_pending_deadline(Some(first), earlier), earlier);
+        assert_eq!(merge_pending_deadline(None, first), first);
+    }
+
+    #[test]
+    fn pending_wait_stops_at_known_deadline() {
+        let now = Instant::now();
+        assert!(!pending_wait_expired(None, now));
+        assert!(!pending_wait_expired(Some(now + Duration::from_secs(1)), now));
+        assert!(pending_wait_expired(Some(now), now));
+        assert!(pending_wait_expired(Some(now - Duration::from_secs(1)), now));
+    }
+
+    #[test]
+    fn expired_pending_message_is_exact() {
+        assert_eq!(
+            PENDING_EXPIRED_MESSAGE,
+            "Время ожидания разрешения истекло. Нажмите «Подключиться», чтобы отправить новый запрос"
+        );
+    }
+
+    #[test]
     fn backoff_sequence_is_capped_and_bounded() {
         let expected = [1u64, 2, 4, 8, 15, 30, 30, 30];
         for (attempt, secs) in expected.into_iter().enumerate() {
@@ -736,16 +1362,41 @@ mod tests {
     }
 
     #[test]
+    fn secret_rotation_is_persisted_before_event_delivery() {
+        let dir = std::env::temp_dir().join(format!("presentator_agent_rotate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet_settings.json");
+        let settings = AgentSettings {
+            agent_id: "rotate".into(),
+            source_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let cfg = crate::fleet::config::FleetConfig { agent: settings.clone(), ..Default::default() };
+        crate::fleet::config::save_to(&path, &cfg).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        tx.try_send(AgentEvent::Activity).unwrap(); // очередь событий заполнена
+        let snapshot = Arc::new(std::sync::Mutex::new(AgentSnapshot::default()));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut secret = "old".repeat(16);
+        rotate_secret(&settings, &mut secret, &tx, &wake, &snapshot).unwrap();
+        let disk = crate::fleet::config::load_from(&path);
+        assert!(disk.agent.agent_secret_blob.is_some(), "секрет сохранён до события");
+        assert!(!disk.agent.trusted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn urls_handle_ipv4_ipv6_and_explicit_ports() {
         let mut s = AgentSettings { server: "127.0.0.1".into(), port: 15900, ..AgentSettings::default() };
-        assert_eq!(url(&s), "ws://127.0.0.1:15900");
+        assert_eq!(url(&s), "wss://127.0.0.1:15900");
         s.server = "127.0.0.1:15901".into();
-        assert_eq!(url(&s), "ws://127.0.0.1:15901");
+        assert_eq!(url(&s), "wss://127.0.0.1:15901");
         s.server = "::1".into();
         s.port = 15900;
-        assert_eq!(url(&s), "ws://[::1]:15900");
+        assert_eq!(url(&s), "wss://[::1]:15900");
         s.server = "[::1]:15902".into();
-        assert_eq!(url(&s), "ws://[::1]:15902");
+        assert_eq!(url(&s), "wss://[::1]:15902");
         s.server = "wss://controller.example".into();
         s.port = 443;
         assert_eq!(url(&s), "wss://controller.example:443");

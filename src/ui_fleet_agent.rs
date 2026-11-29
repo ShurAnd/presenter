@@ -13,12 +13,25 @@ pub(crate) struct AgentApp {
     lab_mode: bool,
     /// Лабораторная авто-остановка сети: проверка статуса Offline в Controller.
     lab_disconnect_at: Option<Instant>,
+    /// Разобранный файл подключения до явного подтверждения импорта.
+    import_candidate: Option<fleet::enrollment::EnrollmentFile>,
+    import_warning: String,
+    manual_mode: bool,
+    manual_fleet_text: String,
+    /// Запрос перехода в Controller; обрабатывается общей оболочкой процесса.
+    pub(crate) switch_to: Option<fleet::AppMode>,
 }
 
 impl AgentApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_ctx(&cc.egui_ctx, crate::profile::auto_connect())
+    }
+
+    /// Создать Agent внутри работающего процесса. При смене режима
+    /// `auto_connect` выключен: стартовые CLI-действия не повторяются.
+    pub(crate) fn new_with_ctx(ctx: &egui::Context, auto_connect: bool) -> Self {
         set_dark(false);
-        theme::configure(&cc.egui_ctx);
+        theme::configure(ctx);
         let path = fleet::config::settings_path();
         let mut cfg = fleet::config::load_for_profile(&path, false);
         if cfg.ensure_agent_id() {
@@ -26,14 +39,42 @@ impl AgentApp {
         }
         Self {
             fleet: FleetState::new(cfg, Some(path)),
-            auto_connect_pending: crate::profile::auto_connect(),
+            auto_connect_pending: auto_connect,
             lab_mode: crate::profile::is_lab(),
             lab_disconnect_at: if crate::profile::is_lab() {
                 crate::profile::cli().lab_disconnect_after.map(|s| Instant::now() + Duration::from_secs(s))
             } else {
                 None
             },
+            import_candidate: None,
+            import_warning: String::new(),
+            manual_mode: false,
+            manual_fleet_text: String::new(),
+            switch_to: None,
         }
+    }
+
+    pub(crate) fn request_mode_switch(&mut self, target: fleet::AppMode) {
+        if target != fleet::AppMode::Agent {
+            self.switch_to = Some(target);
+            self.fleet.agent.status = "Переключение режима…".into();
+        }
+    }
+
+    pub(crate) fn mode_switch_needs_confirmation(&self) -> bool {
+        self.fleet.agent.handle.is_some()
+    }
+
+    pub(crate) fn shutdown_agent(&mut self) {
+        self.disconnect();
+        self.auto_connect_pending = false;
+        self.lab_disconnect_at = None;
+    }
+
+    /// Начать остановку Agent и вернуть флаги фактического завершения потока.
+    pub(crate) fn begin_shutdown_agent(&mut self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.shutdown_agent();
+        self.fleet.agent.closing.drain(..).map(|h| h.done_flag()).collect()
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -61,6 +102,33 @@ impl AgentApp {
                     self.fleet.agent.identify_name = if name.trim().is_empty() { "Агент".into() } else { name };
                     self.fleet.agent.identify_until = Some(Instant::now() + Duration::from_secs(4));
                 }
+                AgentEvent::EnrollmentTrusted { controller_id } => {
+                    self.fleet.agent.cfg.trusted = true;
+                    let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+                    self.fleet.agent.status = format!(
+                        "Индивидуальное доверие подтверждено (Controller {})",
+                        controller_id.chars().take(8).collect::<String>()
+                    );
+                    jlog!("[FleetAgent] Индивидуальное доверие подтверждено; приглашение сохранено");
+                }
+                AgentEvent::TrustChanged { trusted } => {
+                    self.fleet.agent.cfg.trusted = trusted;
+                    let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+                }
+                AgentEvent::SecretRotated { secret_blob } => {
+                    self.fleet.agent.cfg.agent_secret_blob = Some(secret_blob);
+                    self.fleet.agent.cfg.trusted = false;
+                    let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+                    self.fleet.agent.status = "Создан новый индивидуальный секрет для повторной регистрации".into();
+                }
+                AgentEvent::RemoteStop { reason } => {
+                    if reason == fleet::protocol::DisconnectReason::DeviceRemoved {
+                        // Новый секрет уже сохранён сетевым клиентом до события.
+                        self.fleet.agent.cfg.trusted = false;
+                        let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+                    }
+                    self.fleet.agent.status = reason.label().into();
+                }
             }
         }
         if self.fleet.agent.identify_until.is_some_and(|t| Instant::now() >= t) {
@@ -73,6 +141,10 @@ impl AgentApp {
             self.fleet.agent.state = s.state;
             self.fleet.agent.note = s.note;
             self.fleet.agent.last_activity = s.last_activity;
+            if self.fleet.agent.cfg.trusted != s.trusted {
+                self.fleet.agent.cfg.trusted = s.trusted;
+                let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
+            }
             if let Some((name, until)) = s.identify {
                 if until > Instant::now() {
                     self.fleet.agent.identify_name = name;
@@ -88,17 +160,51 @@ impl AgentApp {
         }
     }
 
-    fn secret(&mut self) -> Option<String> {
-        if !self.fleet.agent.secret_plain.is_empty() {
-            return Some(self.fleet.agent.secret_plain.clone());
+    fn ensure_agent_secret(&mut self) -> Option<String> {
+        // Сетевой клиент — авторитетный владелец индивидуального секрета:
+        // сначала подхватываем значение с диска, чтобы не сгенерировать
+        // секрет поверх уже сохранённого сетью.
+        self.refresh_agent_secret_from_disk();
+        if let Some(secret) = self.fleet.agent.cfg.agent_secret() {
+            return Some(secret);
         }
-        let blob = self.fleet.agent.cfg.secret_blob.as_deref()?;
-        match crate::vinteo::credentials::unprotect(blob) {
-            Ok(s) => Some(s),
+        let secret = fleet::auth::generate_secret();
+        let blob = match crate::vinteo::credentials::protect(&secret) {
+            Ok(blob) => blob,
             Err(e) => {
-                self.fleet.agent.status = format!("секрет не расшифрован: {e}");
-                None
+                self.fleet.agent.status = format!("секрет не сохранён: {e}");
+                return None;
             }
+        };
+        // Секрет обязан быть на диске до отправки EnrollmentRequest. Обычное
+        // сохранение Agent-раздела намеренно не трогает секрет и доверие.
+        let Some(path) = self.fleet.agent.cfg.source_path.clone() else {
+            self.fleet.agent.status = "секрет не сохранён: профиль не найден".into();
+            return None;
+        };
+        if let Err(e) = fleet::config::persist_agent_secret(
+            &path,
+            &blob,
+            false,
+            &self.fleet.agent.cfg.controller_id,
+        ) {
+            self.fleet.agent.status = format!("секрет не сохранён: {e}");
+            return None;
+        }
+        self.fleet.agent.cfg.agent_secret_blob = Some(blob);
+        self.fleet.agent.cfg.secret_blob = None;
+        self.fleet.agent.cfg.trusted = false;
+        Some(secret)
+    }
+
+    fn refresh_agent_secret_from_disk(&mut self) {
+        let Some(path) = self.fleet.agent.cfg.source_path.as_deref() else { return };
+        let disk = fleet::config::load_from(path);
+        if disk.agent.agent_secret_blob.is_some() {
+            // Сетевой клиент мог сохранить новый секрет раньше, чем GUI
+            // получил событие. Не теряем его при следующем Connect.
+            self.fleet.agent.cfg.agent_secret_blob = disk.agent.agent_secret_blob;
+            self.fleet.agent.cfg.trusted = disk.agent.trusted;
         }
     }
 
@@ -107,31 +213,21 @@ impl AgentApp {
         if self.fleet.agent.handle.is_some() || !self.fleet.agent.closing.is_empty() {
             return;
         }
-        if self.fleet.agent.cfg.server.trim().is_empty() {
-            self.fleet.agent.status = "укажите адрес управляющего сервера".into();
+        self.refresh_agent_secret_from_disk();
+        if !self.fleet.agent.cfg.has_pinned_controller() {
+            self.fleet.agent.status =
+                "Controller не настроен: импортируйте файл подключения .fleet (нужны адрес, сертификат и fingerprint)"
+                    .into();
             return;
         }
-        let secret = match self.secret() {
+        let secret = match self.ensure_agent_secret() {
             Some(s) => s,
-            None => {
-                self.fleet.agent.status = "введите секрет подключения".into();
-                return;
-            }
+            None => return,
         };
         if self.fleet.agent.cfg.name.trim().is_empty() {
             self.fleet.agent.cfg.name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Агент".into());
         }
-        if !self.fleet.agent.secret_plain.is_empty() {
-            match crate::vinteo::credentials::protect(&self.fleet.agent.secret_plain) {
-                Ok(blob) => self.fleet.agent.cfg.secret_blob = Some(blob),
-                Err(e) => {
-                    self.fleet.agent.status = format!("секрет не сохранён: {e}");
-                    return;
-                }
-            }
-        }
         let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
-        self.fleet.agent.secret_plain.clear();
         let (tx, rx) = std::sync::mpsc::sync_channel(fleet::agent::AGENT_EVENT_QUEUE);
         let c = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
@@ -142,6 +238,92 @@ impl AgentApp {
         self.fleet.agent.status.clear();
         self.fleet.agent.last_activity = Some(Instant::now());
         jlog!("[FleetAgent] Оператор запросил подключение");
+    }
+
+    fn set_import_candidate(&mut self, file: fleet::enrollment::EnrollmentFile, source: &str) {
+        self.import_warning.clear();
+        if !self.fleet.agent.cfg.controller_id.is_empty() && self.fleet.agent.cfg.controller_id != file.controller.id {
+            self.import_warning =
+                "Файл принадлежит другому Controller. Импорт заменит текущее доверие и потребует новой регистрации."
+                    .into();
+        }
+        if file.enrollment.expires_at.is_some_and(|e| e <= fleet::enrollment::now_unix())
+            && self.import_warning.is_empty()
+        {
+            self.import_warning =
+                "По локальным часам срок приглашения уже истёк. Controller выполнит окончательную проверку и, вероятно, отклонит регистрацию."
+                    .into();
+        }
+        if let Some(der) = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(file.controller.certificate_der_base64.as_bytes())
+                .ok()
+        } {
+            if let Some(days) = fleet::tls::certificate_days_left(&der) {
+                if days < 30 {
+                    self.import_warning =
+                        format!("{} Сертификат Controller истекает через {days} дн.", self.import_warning);
+                }
+            }
+        }
+        self.import_candidate = Some(file);
+        self.fleet.agent.status = format!("Файл подключения прочитан: {source}");
+        jlog!("[FleetAgent] Файл подключения прочитан (без содержимого токена)");
+    }
+
+    fn import_connection_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Presentator Fleet", &["fleet"])
+            .set_title("Файл подключения Presentator")
+            .pick_file()
+        else {
+            return;
+        };
+        match fleet::enrollment::read(&path) {
+            Ok(file) => self.set_import_candidate(file, &path.display().to_string()),
+            Err(e) => {
+                self.import_candidate = None;
+                self.fleet.agent.status = format!("Файл подключения отклонён: {e}");
+                jlog!("[FleetAgent] Ошибка импорта файла подключения: {e}");
+            }
+        }
+    }
+
+    fn import_connection_text(&mut self) {
+        let bytes = self.manual_fleet_text.as_bytes().to_vec();
+        match fleet::enrollment::parse(&bytes) {
+            Ok(file) => self.set_import_candidate(file, "вставленный текст"),
+            Err(e) => {
+                self.import_candidate = None;
+                self.fleet.agent.status = format!("Вставленный файл отклонён: {e}");
+            }
+        }
+    }
+
+    fn apply_import(&mut self) -> bool {
+        let Some(file) = self.import_candidate.clone() else { return false };
+        if self.fleet.agent.handle.is_some() {
+            self.disconnect();
+        }
+        let previous = self.fleet.agent.cfg.clone();
+        if let Err(e) = fleet::enrollment::apply_to_agent_settings(&mut self.fleet.agent.cfg, &file) {
+            self.fleet.agent.status = format!("настройки не применены: {e}");
+            return false;
+        }
+        if let Err(e) = self.fleet.save_agent_with_secrets() {
+            self.fleet.agent.cfg = previous;
+            self.fleet.agent.status = format!("настройки не сохранены: {e}");
+            return false;
+        }
+        self.import_candidate = None;
+        self.import_warning.clear();
+        self.fleet.agent.status = format!(
+            "Импортировано: {} ({}). Политика подтверждения определяется Controller.",
+            file.controller.name, file.controller.address
+        );
+        jlog!("[FleetAgent] Конфигурация Controller импортирована (токен не записан в журнал)");
+        true
     }
 
     fn disconnect(&mut self) {
@@ -172,11 +354,22 @@ impl eframe::App for AgentApp {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("Presentator Agent").size(20.0).strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Presentator Agent").size(20.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.lab_mode {
+                        ui.label(RichText::new("Режим Agent (лабораторный)").size(10.5).color(ui_muted()));
+                    } else if ui.add(cbutton("Перейти в Controller", GRAY)).clicked() {
+                        self.request_mode_switch(fleet::AppMode::Controller);
+                    }
+                });
+            });
             ui.label(RichText::new(format!("версия {}", env!("CARGO_PKG_VERSION"))).size(11.5).color(ui_muted()));
             ui.add_space(10.0);
             let color = match self.fleet.agent.state {
                 AgentLinkState::Connected => GREEN,
+                AgentLinkState::AwaitingApproval => BLUE,
+                AgentLinkState::StoppedByServer | AgentLinkState::Removed => INSERT,
                 AgentLinkState::Error | AgentLinkState::Incompatible => RED,
                 _ => GRAY,
             };
@@ -184,6 +377,9 @@ impl eframe::App for AgentApp {
                 AgentLinkState::Disconnected => "не подключено",
                 AgentLinkState::Connecting => "подключение…",
                 AgentLinkState::Connected => "подключено",
+                AgentLinkState::AwaitingApproval => "ожидается разрешение оператора",
+                AgentLinkState::StoppedByServer => "отключено управляющим сервером",
+                AgentLinkState::Removed => "устройство удалено",
                 AgentLinkState::Error => "ошибка",
                 AgentLinkState::Incompatible => "несовместимая версия",
             };
@@ -198,44 +394,132 @@ impl eframe::App for AgentApp {
                     ui.label(RichText::new(&self.fleet.agent.note).size(12.0).color(ui_muted()));
                 }
                 ui.add_space(6.0);
+                if let Some(file) = self.import_candidate.clone() {
+                    ui.separator();
+                    ui.label(RichText::new("Импорт файла подключения").strong().size(13.0));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}:{} · WSS",
+                            file.controller.name, file.controller.address, file.controller.port
+                        ))
+                        .size(12.0),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Fingerprint: {}\nСертификат: {}\nПриглашение: {} · срок: {} · до {} устройств",
+                            file.controller.certificate_sha256,
+                            if file.controller.certificate_not_after.contains("9999") {
+                                "бессрочный".to_string()
+                            } else {
+                                fleet::tls::format_not_after(&file.controller.certificate_not_after)
+                            },
+                            file.enrollment.name,
+                            file.enrollment
+                                .expires_at
+                                .map(|e| format!("до {}", e))
+                                .unwrap_or_else(|| "бессрочное".into()),
+                            file.enrollment.max_registrations
+                        ))
+                        .size(10.5)
+                        .color(ui_muted()),
+                    );
+                    if !self.import_warning.is_empty() {
+                        ui.label(RichText::new(&self.import_warning).size(11.5).color(INSERT));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add(cbutton("Импортировать", BLUE)).clicked() && self.apply_import() {
+                            let ctx = ui.ctx().clone();
+                            self.connect(&ctx);
+                        }
+                        if btn(ui, "Отмена", GRAY).clicked() {
+                            self.import_candidate = None;
+                            self.import_warning.clear();
+                        }
+                    });
+                    ui.separator();
+                }
                 ui.add_enabled_ui(self.fleet.agent.handle.is_none(), |ui| {
                     egui::Grid::new("agent_cfg").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        ui.label("Имя:");
+                        ui.label("Имя устройства:");
                         ui.add(egui::TextEdit::singleline(&mut self.fleet.agent.cfg.name).desired_width(260.0));
                         ui.end_row();
-                        ui.label("Сервер:");
-                        ui.add(egui::TextEdit::singleline(&mut self.fleet.agent.cfg.server).hint_text("192.0.2.100").desired_width(260.0));
-                        ui.end_row();
-                        ui.label("Порт:");
-                        ui.add(egui::DragValue::new(&mut self.fleet.agent.cfg.port).range(1..=65535));
-                        ui.end_row();
-                        ui.label("Секрет:");
-                        ui.add(egui::TextEdit::singleline(&mut self.fleet.agent.secret_plain).password(true).desired_width(260.0));
-                        ui.end_row();
+                        if self.manual_mode {
+                            ui.label("Адрес Controller:");
+                            ui.add(egui::TextEdit::singleline(&mut self.fleet.agent.cfg.server).hint_text("192.0.2.100").desired_width(260.0));
+                            ui.end_row();
+                            ui.label("Порт:");
+                            ui.add(egui::DragValue::new(&mut self.fleet.agent.cfg.port).range(1..=65535));
+                            ui.end_row();
+                        }
                     });
-                    ui.label(
-                        RichText::new("Секрет хранится только в защищённом виде (DPAPI); на сервере открытым текстом не передаётся.")
+                    if self.manual_mode {
+                        ui.label(
+                            RichText::new("Ручной режим: вставьте содержимое проверенного .fleet либо импортируйте файл. Параметры сертификата и токена вводятся только через формат подключения.")
+                                .size(10.5)
+                                .color(ui_muted()),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.manual_fleet_text)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("{ \"format\": \"presentator-fleet-enrollment\", ... }"),
+                        );
+                        if ui.add(cbutton("Проверить вставленный файл", BLUE)).clicked() {
+                            self.import_connection_text();
+                        }
+                    }
+                    if self.fleet.agent.cfg.has_pinned_controller() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Controller: {} · {}:{} · WSS",
+                                if self.fleet.agent.cfg.controller_name.is_empty() {
+                                    "Controller"
+                                } else {
+                                    &self.fleet.agent.cfg.controller_name
+                                },
+                                self.fleet.agent.cfg.server,
+                                self.fleet.agent.cfg.port
+                            ))
                             .size(11.0)
                             .color(ui_muted()),
-                    );
-                    ui.checkbox(&mut self.fleet.agent.cfg.auto_reconnect, "Автоматически восстанавливать соединение");
-                });
-                ui.horizontal(|ui| {
-                    if self.fleet.agent.handle.is_some() {
-                        if btn(ui, "Отключиться", RED).clicked() {
-                            self.disconnect();
-                        }
-                    } else if ui.add(cbutton("Подключиться", BLUE)).clicked() {
-                        let ctx = ui.ctx().clone();
-                        self.connect(&ctx);
-                    }
-                    if self.fleet.agent.handle.is_none() && btn(ui, "Сохранить настройки", GRAY).clicked() {
-                        if !self.fleet.agent.secret_plain.is_empty() {
-                            match crate::vinteo::credentials::protect(&self.fleet.agent.secret_plain) {
-                                Ok(blob) => self.fleet.agent.cfg.secret_blob = Some(blob),
-                                Err(e) => self.fleet.agent.status = format!("секрет не сохранён: {e}"),
+                        );
+                        if let Some(der) = self.fleet.agent.cfg.certificate_der() {
+                            if let Some(days) = fleet::tls::certificate_days_left(&der) {
+                                if days < 30 {
+                                    ui.label(
+                                        RichText::new(format!("Внимание: сертификат Controller истекает через {days} дн."))
+                                            .size(11.0)
+                                            .color(INSERT),
+                                    );
+                                }
                             }
                         }
+                    } else {
+                        ui.label(
+                            RichText::new("Импортируйте файл подключения .fleet: адрес, сертификат и приглашение будут настроены автоматически.")
+                                .size(11.0)
+                                .color(INSERT),
+                        );
+                    }
+                    ui.checkbox(&mut self.fleet.agent.cfg.auto_reconnect, "Автоматически восстанавливать соединение");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if self.fleet.agent.handle.is_some() && btn(ui, "Отключиться", RED).clicked() {
+                        self.disconnect();
+                    }
+                    if ui.add(cbutton("Импортировать файл подключения", BLUE)).clicked() {
+                        self.import_connection_file();
+                    }
+                    if self.fleet.agent.handle.is_none() {
+                        if ui.add(cbutton("Настроить вручную", GRAY)).clicked() {
+                            self.manual_mode = !self.manual_mode;
+                        }
+                        if ui.add_enabled(self.fleet.agent.cfg.has_pinned_controller(), cbutton("Подключиться", GREEN)).clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.connect(&ctx);
+                        }
+                    }
+                    if self.fleet.agent.handle.is_none() && btn(ui, "Сохранить настройки", GRAY).clicked() {
                         let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
                         self.fleet.agent.status = "настройки сохранены".into();
                     }
@@ -243,6 +527,24 @@ impl eframe::App for AgentApp {
                 if !self.fleet.agent.status.is_empty() {
                     ui.label(RichText::new(&self.fleet.agent.status).size(12.0).color(ui_ink()));
                 }
+                egui::CollapsingHeader::new("Диагностика")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!("AgentId: {}", self.fleet.agent.cfg.agent_id)).monospace().size(10.0).color(ui_muted()));
+                        ui.label(
+                            RichText::new(format!(
+                                "Доверие: {} · приглашение сохранено: {}",
+                                if self.fleet.agent.cfg.trusted { "подтверждено" } else { "не подтверждено" },
+                                if self.fleet.agent.cfg.enrollment_token_blob.is_some() { "да" } else { "нет" }
+                            ))
+                            .size(10.5)
+                            .color(ui_muted()),
+                        );
+                        if self.fleet.agent.cfg.has_pinned_controller() {
+                            ui.label(RichText::new(format!("Fingerprint: {}", self.fleet.agent.cfg.certificate_sha256)).monospace().size(10.0).color(ui_muted()));
+                            ui.label(RichText::new(format!("Сертификат notAfter: {}", self.fleet.agent.cfg.certificate_not_after)).size(10.0).color(ui_muted()));
+                        }
+                    });
                 if self.lab_mode {
                     ui.add_space(4.0);
                     ui.separator();
@@ -299,7 +601,7 @@ impl eframe::App for AgentApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.disconnect();
+        self.shutdown_agent();
         jlog!("Выход из Presentator Agent");
     }
 }

@@ -87,6 +87,7 @@ impl AgentRecord {
 
 /// Неудачная попытка подключения не должна менять данные активной сессии.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // Внутренняя ограниченная история для диагностики, не показывается в UI.
 pub struct Rejection {
     pub agent_id: String,
     pub name: String,
@@ -106,12 +107,23 @@ impl AgentRegistry {
         &self.agents
     }
 
+    #[allow(dead_code)] // История отказов хранится для журнала/будущей диагностики.
     pub fn rejections(&self) -> &[Rejection] {
         &self.rejections
     }
 
     pub fn get(&self, id: &str) -> Option<&AgentRecord> {
         self.agents.iter().find(|a| a.agent_id == id)
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.agents.retain(|a| a.agent_id != id);
+    }
+
+    pub fn rename(&mut self, id: &str, name: &str) {
+        if let Some(a) = self.agents.iter_mut().find(|a| a.agent_id == id) {
+            a.name = name.into();
+        }
     }
 
     /// Новая сессия того же AgentId обновляет запись, а не добавляет дубликат.
@@ -155,7 +167,7 @@ impl AgentRegistry {
 
     /// Отказ второго подключения с тем же AgentId. Если запись уже Online,
     /// её состояние, сессия и результаты не меняются — отказ виден отдельно.
-    pub fn note_rejection(&mut self, agent_id: &str, name: &str, address: &str, reason: &str, incompatible: bool) {
+    fn push_rejection(&mut self, agent_id: &str, name: &str, address: &str, reason: &str) {
         if self.rejections.len() >= MAX_REJECTIONS {
             self.rejections.remove(0);
         }
@@ -166,6 +178,17 @@ impl AgentRegistry {
             reason: reason.into(),
             at: Instant::now(),
         });
+    }
+
+    /// Только диагностическая история, без появления отклонённого устройства
+    /// в оперативном списке Controller.
+    pub fn note_rejection_history(&mut self, agent_id: &str, name: &str, address: &str, reason: &str) {
+        self.push_rejection(agent_id, name, address, reason);
+    }
+
+    #[allow(dead_code)] // Полная запись отказа сохранена для будущей диагностики; UI использует history-only.
+    pub fn note_rejection(&mut self, agent_id: &str, name: &str, address: &str, reason: &str, incompatible: bool) {
+        self.push_rejection(agent_id, name, address, reason);
         match self.agents.iter_mut().find(|a| a.agent_id == agent_id) {
             Some(a) if a.state == AgentConnectionState::Online => {}
             Some(a) => {

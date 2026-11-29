@@ -2,5 +2,14 @@
 .venv-testfiles/
 presentator_settings.json
 presentator_files/
+fleet_settings.json
+fleet_identity.json
+fleet_trust.json
+fleet_identity.json.bak
+fleet_trust.json.bak
+*.fleet
+profiles/
+*.log
+*.dpapi
 
 /review_packages/

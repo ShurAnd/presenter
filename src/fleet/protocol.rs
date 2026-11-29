@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 /// Версия протокола агентов. Не зависит от версии приложения.
 ///
-/// 2 — типизированная причина отказа авторизации (`AuthResult.code`). Проводной
-/// формат изменился несовместимо: агент и Controller версии 1 не смогут
-/// договориться, поэтому обе стороны обязаны использовать одну версию.
-pub const FLEET_PROTOCOL_VERSION: u32 = 2;
+/// 4 — явное намерение подключения (`manual`), типизированное принудительное
+/// отключение/удаление и разделение обычной авторизации и повторной регистрации.
+/// Проводной формат несовместим с версией 3.
+pub const FLEET_PROTOCOL_VERSION: u32 = 4;
 /// Порт по умолчанию (классический сервер использует 14999).
 pub const DEFAULT_PORT: u16 = 15900;
 /// Верхний предел одного входящего сообщения.
@@ -21,8 +21,8 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const HEARTBEAT_SECS: u64 = 5;
 /// Через сколько секунд без активности агент считается потерянным.
 pub const INACTIVITY_TIMEOUT_SECS: u64 = 15;
-/// Тайм-аут handshake (Hello -> Authenticate).
-pub const HANDSHAKE_TIMEOUT_SECS: u64 = 6;
+/// Тайм-аут полного handshake (TLS + WebSocket + Hello/challenge/регистрация).
+pub const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 /// Тайм-аут результата диагностической команды.
 pub const COMMAND_TIMEOUT_SECS: u64 = 6;
 
@@ -62,6 +62,34 @@ pub struct AgentHello {
     /// Разрешение основного экрана, если удалось получить.
     pub primary_screen: Option<String>,
     pub capabilities: AgentCapabilities,
+    /// Явное действие пользователя «Подключиться». Одноразовый флаг: он
+    /// позволяет снять состояние «отключено оператором» или начать повторную
+    /// регистрацию после удаления. Автоматический backoff всегда отправляет
+    /// `false`, чтобы старая попытка не отменяла действие оператора.
+    #[serde(default)]
+    pub manual: bool,
+}
+
+/// Типизированная причина принудительного завершения сессии.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DisconnectReason {
+    /// Оператор нажал «Отключить»; доверие и место в лимите сохраняются.
+    OperatorDisconnected,
+    /// Устройство удалено; для подключения нужна новая регистрация.
+    DeviceRemoved,
+    /// Controller останавливается; повтор разрешён после перезапуска.
+    ServerStopping,
+}
+
+impl DisconnectReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            DisconnectReason::OperatorDisconnected => "Отключено управляющим сервером",
+            DisconnectReason::DeviceRemoved => "Устройство удалено. Подключитесь повторно",
+            DisconnectReason::ServerStopping => "Сервер остановлен. Переподключение",
+        }
+    }
 }
 
 /// Агент → управляющий сервер.
@@ -70,6 +98,12 @@ pub struct AgentHello {
 pub enum AgentToController {
     Hello(AgentHello),
     Authenticate { agent_id: String, proof: String },
+    /// Первичная регистрация: временный токен приглашения и НОВЫЙ индивидуальный
+    /// секрет Agent. Передаётся только внутри проверенного TLS.
+    EnrollmentRequest { agent_id: String, token: String, secret: String },
+    /// Аутентифицированная отмена ожидающего запроса. HMAC привязан к
+    /// request_id и AgentId; чужой запрос отменить нельзя.
+    CancelEnrollment { agent_id: String, request_id: String, proof: String },
     Heartbeat { agent_id: String },
     CommandResult {
         command_id: u64,
@@ -96,6 +130,24 @@ pub enum AuthRejectCode {
     ProtocolError,
     /// Сервер останавливается или перегружен.
     ServerUnavailable,
+    /// Индивидуальное доверие для AgentId отсутствует.
+    NotRegistered,
+    /// Запрос регистрации ожидает подтверждения оператором.
+    EnrollmentPending,
+    /// Запрос регистрации окончательно отклонён.
+    EnrollmentRejected,
+    /// Срок действия приглашения истёк.
+    EnrollmentExpired,
+    /// Исчерпан лимит регистраций приглашения.
+    EnrollmentLimit,
+    /// Устройство заблокировано оператором (совместимость со старыми записями).
+    DeviceBlocked,
+    /// Доверие устройства отозвано (совместимость со старыми записями).
+    TrustRevoked,
+    /// Оператор принудительно отключил устройство; нужен явный Connect.
+    OperatorDisconnected,
+    /// Устройство удалено; нужна повторная регистрация по сохранённому приглашению.
+    DeviceRemoved,
 }
 
 impl AuthRejectCode {
@@ -107,12 +159,28 @@ impl AuthRejectCode {
             AuthRejectCode::DuplicateAgentId => "AgentId уже подключён",
             AuthRejectCode::ProtocolError => "ошибка протокола",
             AuthRejectCode::ServerUnavailable => "сервер недоступен",
+            AuthRejectCode::NotRegistered => "устройство не зарегистрировано",
+            AuthRejectCode::EnrollmentPending => "ожидается подтверждение регистрации",
+            AuthRejectCode::EnrollmentRejected => "регистрация отклонена",
+            AuthRejectCode::EnrollmentExpired => "приглашение истекло",
+            AuthRejectCode::EnrollmentLimit => "исчерпан лимит регистраций",
+            AuthRejectCode::DeviceBlocked => "устройство заблокировано",
+            AuthRejectCode::TrustRevoked => "доверие устройства отозвано",
+            AuthRejectCode::OperatorDisconnected => "отключено управляющим сервером",
+            AuthRejectCode::DeviceRemoved => "устройство удалено; требуется повторная регистрация",
         }
     }
 
     /// Имеет ли смысл повторять попытку автоматически.
     pub fn retryable(self) -> bool {
-        matches!(self, AuthRejectCode::TemporarilyBusy | AuthRejectCode::DuplicateAgentId | AuthRejectCode::ServerUnavailable)
+        matches!(
+            self,
+            AuthRejectCode::TemporarilyBusy
+                | AuthRejectCode::DuplicateAgentId
+                | AuthRejectCode::ServerUnavailable
+                | AuthRejectCode::NotRegistered
+                | AuthRejectCode::EnrollmentPending
+        )
     }
 }
 
@@ -128,9 +196,24 @@ pub enum ControllerToAgent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<AuthRejectCode>,
     },
+    EnrollmentPending {
+        request_id: String,
+        code: String,
+        retry_after_secs: u64,
+        /// Unix-время окончания именно этой попытки. Бессрочное приглашение
+        /// не делает pending-запрос бессрочным.
+        #[serde(default)]
+        expires_at: u64,
+    },
+    EnrollmentAccepted { agent_id: String },
+    EnrollmentRejected { reason: String, code: Option<AuthRejectCode> },
+    EnrollmentCancelled { request_id: String },
     Registered { session_id: u64, heartbeat_secs: u64 },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
+    /// Принудительное завершение: Agent должен прекратить автоматические
+    /// попытки до явного действия пользователя.
+    Disconnect { reason: DisconnectReason },
     Error { reason: String },
 }
 
@@ -210,6 +293,7 @@ mod tests {
             os_version: "Windows 10".into(),
             primary_screen: Some("1920x1080".into()),
             capabilities: AgentCapabilities::default(),
+            manual: false,
         });
         let text = encode(&hello).unwrap();
         let back: AgentToController = decode_agent(&text).unwrap();
@@ -236,6 +320,23 @@ mod tests {
     fn command_outcomes_are_stable() {
         assert_eq!(CommandOutcome::Ok.label(), "выполнено");
         assert_eq!(FleetCommand::Identify.label(), "Идентифицировать");
+    }
+
+    #[test]
+    fn enrollment_messages_roundtrip() {
+        let req = AgentToController::EnrollmentRequest {
+            agent_id: "id".into(), token: "a".repeat(64), secret: "b".repeat(64),
+        };
+        let text = encode(&req).unwrap();
+        assert_eq!(decode_agent::<AgentToController>(&text).unwrap(), req);
+        for msg in [
+            ControllerToAgent::EnrollmentPending { request_id: "r".into(), code: "123456".into(), retry_after_secs: 3, expires_at: 0 },
+            ControllerToAgent::EnrollmentAccepted { agent_id: "id".into() },
+            ControllerToAgent::EnrollmentRejected { reason: "no".into(), code: Some(AuthRejectCode::EnrollmentRejected) },
+        ] {
+            let text = encode(&msg).unwrap();
+            assert_eq!(decode_controller::<ControllerToAgent>(&text).unwrap(), msg);
+        }
     }
 
     #[test]

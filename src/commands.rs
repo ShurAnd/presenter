@@ -145,8 +145,8 @@ impl App {
                 if !matches!(it.status, Status::Ready) {
                     return;
                 }
-                let (pages, pdf, src, name, is_video, slides, repeat) =
-                    (it.pages, it.pdf.clone(), it.src.clone(), it.name.clone(), it.kind == "ВИДЕО", it.slides.clone(), it.repeat);
+                let (pages, pdf, src, is_video, repeat) =
+                    (it.pages, it.pdf.clone(), it.src.clone(), it.kind == "ВИДЕО", it.repeat);
                 let is_image = it.kind == KIND_IMAGE;
                 jlog!("Открыть «{}» ({}, {} стр.)", it.name, it.kind, it.pages);
                 if !it.linked.is_empty() {
@@ -157,6 +157,7 @@ impl App {
                 // Прежний показ закрываем: на экране остаётся сцена с фоном,
                 // новый показ появится на ней, только когда будет готов.
                 self.close_show();
+                self.stage.esc_at = None;
                 self.stage.visible = true;
                 self.stage.screen = Screen::Background;
                 self.session.show_gen += 1;
@@ -181,25 +182,16 @@ impl App {
                         ShowKind::Video(VideoShow { player, state: VideoState::Loading, pos: 0.0, dur: 0.0 })
                     }
                     None => {
-                        let (tx, c) = (self.bus.tx.clone(), self.ctx.clone());
-                        ppt::install_esc_hook(move || {
-                            let _ = tx.send(Out::ShowEsc);
-                            c.request_repaint();
-                        });
-                        // Прежний показ мост закрывает сам, перед открытием нового — в том же PowerPoint.
-                        // PowerPoint получает монитор, на который реально пойдёт показ: выбранный, а если его
-                        // отключили — основной. Монитор не выбран — его собственную настройку не трогаем.
-                        let monitor = if self.cfg.monitor.is_empty() || self.cfg.windowed {
-                            String::new()
-                        } else {
-                            display::target(&self.cfg.monitor).map(|m| m.device).unwrap_or_default()
-                        };
-                        if let Err(e) = self.ppt.host.open(gen, &src, self.cfg.windowed, &monitor, slides.as_deref(), THUMB_W) {
-                            self.ui.status = format!("PowerPoint: {e}");
-                            return;
-                        }
-                        self.ui.status = format!("Открытие в PowerPoint: «{name}»…");
-                        ShowKind::Ppt(PptShow { phase: PptPhase::Loading, hwnd: 0, zoom_img: None, zoom_busy: None, zoom_up: false, media: (0, Vec::new()) })
+                        // Сам PowerPoint запускает координатор PptPhase: только после
+                        // подтверждённой готовности фона и главного окна.
+                        ShowKind::Ppt(PptShow {
+                            phase: PptPhase::PreparingBackground,
+                            hwnd: 0,
+                            zoom_img: None,
+                            zoom_busy: None,
+                            zoom_up: false,
+                            media: (0, Vec::new()),
+                        })
                     }
                 };
                 self.session.show = Some(Show { id, page: 0, pages, kind, gen: self.session.show_gen, opened: Instant::now(), zoom: 1.0, center: (0.5, 0.5) });
@@ -211,6 +203,20 @@ impl App {
                     self.ppt.focus = PptFocus::Unknown;
                     self.ppt.focus_candidate = None;
                     self.ppt.focus_restore_deadline = None;
+                    self.ppt.focus_stable_since = None;
+                }
+                // Новый показ PowerPoint начинает запуск с чистого состояния фокуса:
+                // старые сроки восстановления не должны активировать новое окно.
+                if self.session.show.as_ref().is_some_and(Show::is_ppt) {
+                    self.ppt.focus = PptFocus::Unknown;
+                    self.ppt.focus_candidate = None;
+                    self.ppt.focus_restore_deadline = None;
+                    self.ppt.focus_stable_since = None;
+                    self.ppt.activation_in_flight = None;
+                    self.ppt.auto_attempts = 0;
+                    self.ppt.lost_since = None;
+                    self.ppt.focus_ok_since = None;
+                    self.ppt.auto_defer = None;
                 }
                 if let Some(w) = linked_warn {
                     self.ui.status = w;
@@ -345,35 +351,13 @@ impl App {
             Cmd::RestoreFocus => {
                 self.apply(if self.show_uses_stage_focus() { Cmd::RestoreStageFocus } else { Cmd::RestorePptFocus });
             }
-            Cmd::RestorePptFocus => {
-                // Работает только в режиме обычного показа: при увеличении сцена
-                // намеренно перекрывает PowerPoint, поэтому восстанавливать нечего.
-                let hwnd = self.session.show.as_ref().and_then(|s| match &s.kind {
-                    ShowKind::Ppt(p) if p.phase == PptPhase::Shown && s.zoom <= 1.0 && p.hwnd != 0 => Some(p.hwnd),
-                    _ => None,
-                });
-                if let Some(hwnd) = hwnd {
-                    let window = match &self.ppt.focus {
-                        PptFocus::Lost { window } | PptFocus::RestoreFailed { window } => window.clone(),
-                        _ => "другое окно".into(),
-                    };
-                    self.ppt.focus = PptFocus::Restoring { window };
-                    self.ppt.focus_restore_deadline = Some(Instant::now() + Duration::from_secs(2));
-                    self.ppt.focus_candidate = None;
-                    self.ppt.focus_polled = Instant::now() - Duration::from_secs(1);
-                    // Ни Close, ни Open, ни GoTo: только активация существующего окна.
-                    ppt::request_focus(hwnd);
-                    self.ppt.host.activate();
-                    jlog!("Оператор запросил восстановление фокуса PowerPoint");
-                } else {
-                    self.ui.status = "Фокус недоступен: слайд-шоу PowerPoint не готово или увеличено".into();
-                }
-            }
+            Cmd::RestorePptFocus => self.restore_ppt_focus(false),
             Cmd::RestoreStageFocus => {
                 let stage_active = self.show_uses_stage_focus();
                 if stage_active {
                     self.ppt.focus = PptFocus::Restoring { window: "окно показа".into() };
                     self.ppt.focus_restore_deadline = Some(Instant::now() + Duration::from_secs(2));
+                    self.ppt.focus_stable_since = None;
                     self.stage.sent = None;
                     self.ppt.focus_candidate = None;
                     self.ppt.focus_polled = Instant::now() - Duration::from_secs(1);
@@ -455,49 +439,454 @@ impl App {
         if self.session.show.take().is_some_and(|s| s.is_ppt()) {
             // Сцена лежит прямо под слайд-шоу, поэтому при его закрытии сразу виден фон.
             self.ppt.host.close();
+            // Незавершённая активация относилась к закрытому показу: признак занятости
+            // снимаем, новый показ получит своё поколение и свой request_id.
+            self.ppt.activation_in_flight = None;
+            // Показа больше нет: горячая клавиша Esc не должна считать его своим.
+            ppt::set_show_hwnd(0);
             // Окно слайд-шоу исчезло — сцена должна заново забрать фокус.
             self.stage.sent = None;
             self.ctx.request_repaint();
         }
         self.ui.goto_buf.clear();
         self.render.thumb_failed.clear();
+        self.stage.esc_at = None;
+        self.stage.esc_held = false;
+        self.ppt.auto_attempts = 0;
+        self.ppt.lost_since = None;
+        self.ppt.focus_ok_since = None;
+        self.ppt.auto_defer = None;
         self.reset_pages(true);
     }
 
-    /// Вывод слайд-шоу на экран — по шагам, чтобы запуск не был виден, плюс сторож зависаний.
+    /// Единственный координатор запуска PowerPoint: один этап за тик, следующий
+    /// разрешается только после подтверждения предыдущего. Все переходы привязаны
+    /// к generation показа, чтобы запоздавшие события старого показа ничего не меняли.
     pub(crate) fn tick_ppt(&mut self, ctx: &egui::Context) {
-        let Some(show) = &mut self.session.show else { return };
-        let ShowKind::Ppt(ps) = &mut show.kind else { return };
-        match ps.phase {
-            PptPhase::Loading => {
-                if show.opened.elapsed() >= PPT_TIMEOUT {
-                    // PowerPoint не отвечает (завис, висит его диалог) — перезапускаем мост.
-                    self.ppt.host.restart();
-                    self.ui.status = "PowerPoint не отвечает — он перезапущен, откройте презентацию ещё раз".into();
-                    self.close_show();
-                    self.session.dirty = true;
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(500));
-                }
-            }
-            PptPhase::Ready(t) => {
-                if t.elapsed() >= PPT_SETTLE && show.opened.elapsed() >= SWITCH_BG {
-                    ps.phase = PptPhase::Lowered(Instant::now()); // сцена опустится в stage_window
-                }
+        let Some((gen, opened, phase, id, hwnd)) = self.session.show.as_ref().and_then(|s| match &s.kind {
+            ShowKind::Ppt(p) => Some((s.gen, s.opened, p.phase, s.id, p.hwnd)),
+            _ => None,
+        }) else { return };
+        let now = Instant::now();
+        let input = LaunchInput {
+            now,
+            opened,
+            background_ready: self.ppt_background_ready(opened),
+            minimize_needed: self.ppt_minimize_needed(),
+            main_minimized: ppt::main_window_minimized(self.stage.main_hwnd),
+            slideshow_ready: ppt::slideshow_window_valid(hwnd),
+            focus_ok: matches!(ppt::probe_focus(hwnd, false), ppt::FocusProbe::Focused),
+            background_hold_ok: opened.elapsed() >= SWITCH_BG,
+        };
+        match launch_step(phase, input) {
+            LaunchStep::Wait(ms) => ctx.request_repaint_after(Duration::from_millis(ms)),
+            LaunchStep::Idle => {}
+            LaunchStep::RequestMinimize => {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
+                self.stage.main_minimized = true;
+                jlog!(
+                    "[PptLaunch] gen={gen} BackgroundReady elapsed={}ms",
+                    opened.elapsed().as_millis()
+                );
+                jlog!(
+                    "[PptLaunch] gen={gen} MainWindowMinimizeRequested elapsed={}ms",
+                    opened.elapsed().as_millis()
+                );
+                self.set_ppt_phase(gen, PptPhase::WaitingMainWindow(Instant::now()));
                 ctx.request_repaint_after(Duration::from_millis(30));
             }
-            PptPhase::Lowered(t) => {
-                if t.elapsed() >= PPT_LOWER {
-                    let target = if self.cfg.windowed { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
-                    self.ppt.host.reveal(ps.hwnd, target);
-                    ps.phase = PptPhase::Shown;
+            LaunchStep::StartPowerPoint => {
+                if matches!(phase, PptPhase::PreparingBackground) {
+                    jlog!(
+                        "[PptLaunch] gen={gen} BackgroundReady elapsed={}ms",
+                        opened.elapsed().as_millis()
+                    );
                 } else {
-                    ctx.request_repaint_after(Duration::from_millis(30));
+                    jlog!(
+                        "[PptLaunch] gen={gen} MainWindowMinimized confirmed={} elapsed={}ms",
+                        input.main_minimized,
+                        opened.elapsed().as_millis()
+                    );
+                }
+                self.start_ppt_launch(gen, id, opened);
+            }
+            LaunchStep::PositionSlideshow => {
+                if hwnd == 0 {
+                    self.ppt_fail(gen, "WaitingSlideshow", "нет HWND окна показа");
+                    return;
+                }
+                let target = if self.cfg.windowed { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
+                if let Some(rect) = target {
+                    display::fit_hwnd(hwnd, rect, 0);
+                }
+                // Окно уже создано, но до финального вывода остаётся за сценой.
+                ppt::hide_slideshow(hwnd);
+                ppt::set_show_hwnd(hwnd);
+                jlog!(
+                    "[PptLaunch] gen={gen} SlideshowReady hwnd={hwnd:#x} elapsed={}ms",
+                    opened.elapsed().as_millis()
+                );
+                jlog!(
+                    "[PptLaunch] gen={gen} PositionReady hwnd={hwnd:#x} elapsed={}ms",
+                    opened.elapsed().as_millis()
+                );
+                self.set_ppt_phase(gen, PptPhase::Revealing(Instant::now()));
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            LaunchStep::Reveal => {
+                let target = if self.cfg.windowed { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
+                // Финальный порядок окон — один раз, без активации клавиатуры.
+                self.ppt.host.reveal_windows(hwnd, target);
+                jlog!(
+                    "[PptLaunch] gen={gen} Revealed hwnd={hwnd:#x} elapsed={}ms",
+                    opened.elapsed().as_millis()
+                );
+                // Дальше — только подтверждаемая COM-активация; Win32 до ответа нельзя.
+                let stage = if matches!(phase, PptPhase::RestoreReveal(_)) { "restore" } else { "launch" };
+                if !self.request_com_activation(gen, opened, stage) {
+                    // COM занят предыдущей операцией: не ждём и не запускаем Win32.
+                    // Показ уже выведен на экран; остаётся честное состояние фокуса.
+                    self.set_ppt_phase(gen, PptPhase::Shown);
+                    self.update_ppt_focus(PptFocus::RestoreFailed {
+                        window: "PowerPoint: предыдущая активация ещё выполняется".into(),
+                    });
+                    jlog!(
+                        "[PptLaunch] gen={gen} Shown elapsed={}ms focus_unconfirmed=true com_busy=true",
+                        opened.elapsed().as_millis()
+                    );
+                }
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            LaunchStep::ComActivationTimeout => {
+                let (request_id, since) = match phase {
+                    PptPhase::WaitingComActivation { request_id, since } => (request_id, since),
+                    _ => (0, now),
+                };
+                // Вызов COM технически не отменяем и Win32 параллельно не запускаем.
+                jlog!(
+                    "[PptLaunch] gen={gen} ComActivationTimeout request={request_id} waited={}ms still_running=true",
+                    since.elapsed().as_millis()
+                );
+                if self.ppt.auto_attempts > 0 {
+                    jlog!("[Focus] AutoRestoreFailed gen={gen} reason=com_timeout");
+                }
+                self.update_ppt_focus(PptFocus::RestoreFailed {
+                    window: "PowerPoint: COM-активация не завершилась".into(),
+                });
+                self.set_ppt_phase(gen, PptPhase::Shown);
+                jlog!(
+                    "[PptLaunch] gen={gen} Shown elapsed={}ms focus_unconfirmed=true",
+                    opened.elapsed().as_millis()
+                );
+            }
+            LaunchStep::ActivateFocus => {
+                // Повторные попытки — только здесь, в координаторе.
+                ppt::request_focus(hwnd);
+                let since = match phase {
+                    PptPhase::ActivatingFocus { since, .. } => since,
+                    _ => now,
+                };
+                self.set_ppt_phase(gen, PptPhase::ActivatingFocus { since, next: now + FOCUS_RETRY });
+                ctx.request_repaint_after(FOCUS_RETRY);
+            }
+            LaunchStep::ConfirmFocus => {
+                self.update_ppt_focus(PptFocus::Ok);
+                self.set_ppt_phase(gen, PptPhase::Shown);
+                self.ui.status.clear();
+                jlog!(
+                    "[PptLaunch] gen={gen} KeyboardReady hwnd={hwnd:#x} {}",
+                    ppt::focus_diagnostics(hwnd)
+                );
+                jlog!(
+                    "[PptLaunch] gen={gen} FocusConfirmed elapsed={}ms",
+                    opened.elapsed().as_millis()
+                );
+                jlog!(
+                    "[PptLaunch] gen={gen} Shown elapsed={}ms",
+                    opened.elapsed().as_millis()
+                );
+            }
+            LaunchStep::Fail(reason) => {
+                // hwnd уже был подтверждён на этапе WaitingSlideshow; если окно
+                // закроется, мост пришлёт Ended и показ вернётся на фон.
+                if matches!(phase, PptPhase::ActivatingFocus { .. }) && hwnd != 0 {
+                    // Показ уже виден: не выбрасываем оператора на фон из-за того,
+                    // что Windows не подтвердила клавиатурную цель. Честно показываем
+                    // состояние и оставляем кнопку «Фокус».
+                    jlog!(
+                        "[PptLaunch] gen={gen} FocusFailed hwnd={hwnd:#x} reason={reason} {}",
+                        ppt::focus_diagnostics(hwnd)
+                    );
+                    if self.ppt.auto_attempts > 0 {
+                        jlog!("[Focus] AutoRestoreFailed gen={gen} reason=focus_unconfirmed");
+                    }
+                    let window = match &self.ppt.focus {
+                        PptFocus::Lost { window } | PptFocus::RestoreFailed { window } => window.clone(),
+                        _ => "PowerPoint".into(),
+                    };
+                    self.update_ppt_focus(PptFocus::RestoreFailed { window });
+                    self.set_ppt_phase(gen, PptPhase::Shown);
+                    jlog!(
+                        "[PptLaunch] gen={gen} Shown elapsed={}ms focus_unconfirmed=true",
+                        opened.elapsed().as_millis()
+                    );
+                } else {
+                    self.ppt_fail(gen, phase.label(), reason);
                 }
             }
-            PptPhase::Shown => {}
         }
         self.tick_ppt_zoom();
+    }
+
+    /// Фон действительно готов: окно сцены существует, видимо, кадр отрисован
+    /// и (если задан фон) картинка фона уже на экране.
+    fn ppt_background_ready(&self, opened: Instant) -> bool {
+        if !self.stage.visible || self.stage.sent.is_none() || !ppt::stage_window_ready() {
+            return false;
+        }
+        if self.cfg.background.trim().is_empty() {
+            return true;
+        }
+        // Фон не загрузился (нет файла) — не держим показ бесконечно.
+        self.stage.bg_shown || (self.stage.bg.is_none() && opened.elapsed() >= Duration::from_millis(900))
+    }
+
+    /// Сворачивать главное окно нужно только если оно на мониторе показа.
+    fn ppt_minimize_needed(&self) -> bool {
+        self.stage.visible
+            && !self.net.connected
+            && !self.cfg.windowed
+            && display::target(&self.cfg.monitor)
+                .is_some_and(|m| display::window_on(self.stage.main_hwnd, m.rect))
+    }
+
+    /// Переход разрешён, только если показ всё ещё тот же (generation совпал).
+    fn set_ppt_phase(&mut self, gen: u64, phase: PptPhase) {
+        if let Some(s) = self.session.show.as_mut().filter(|s| s.gen == gen) {
+            if let ShowKind::Ppt(p) = &mut s.kind {
+                p.phase = phase;
+            }
+        }
+    }
+
+    fn next_activate_request(&mut self) -> u64 {
+        self.ppt.activate_seq = self.ppt.activate_seq.wrapping_add(1).max(1);
+        self.ppt.activate_seq
+    }
+
+    /// Один подтверждаемый COM-запрос активации. До `ActivateCompleted` координатор
+    /// не запускает Win32-активацию и не отправляет второй запрос. Возвращает `false`,
+    /// если COM занят предыдущей операцией (тогда ничего не отправлено и не запущено).
+    fn request_com_activation(&mut self, gen: u64, opened: Instant, stage: &str) -> bool {
+        if let Some(in_flight) = self.ppt.activation_in_flight {
+            jlog!(
+                "[PptLaunch] gen={gen} ActivationBusy request={in_flight} stage={stage}"
+            );
+            return false;
+        }
+        let request_id = self.next_activate_request();
+        match self.ppt.host.activate(gen, request_id) {
+            Ok(()) => {
+                self.ppt.activation_in_flight = Some(request_id);
+                jlog!(
+                    "[PptLaunch] gen={gen} ComActivationRequested request={request_id} stage={stage} elapsed={}ms",
+                    opened.elapsed().as_millis()
+                );
+                self.set_ppt_phase(
+                    gen,
+                    PptPhase::WaitingComActivation { request_id, since: Instant::now() },
+                );
+                true
+            }
+            Err(e) => {
+                // Запрос даже не поставлен в очередь: COM-вызова нет, Win32 безопасен.
+                self.ppt.activation_in_flight = None;
+                jlog!(
+                    "[PptLaunch] gen={gen} ComActivationFailed request={request_id} stage={stage} reason={e}"
+                );
+                let now = Instant::now();
+                self.set_ppt_phase(gen, PptPhase::ActivatingFocus { since: now, next: now });
+                jlog!(
+                    "[PptLaunch] gen={gen} Win32ActivationRequested request={request_id} fallback=true"
+                );
+                true
+            }
+        }
+    }
+
+    /// Ручное или автоматическое восстановление фокуса PowerPoint — одна и та же
+    /// подтверждаемая последовательность. При занятом COM ничего не отправляем
+    /// и Win32 не запускаем.
+    fn restore_ppt_focus(&mut self, auto: bool) {
+        if let Some(request_id) = self.ppt.activation_in_flight {
+            if auto {
+                self.log_auto_defer("com_busy");
+            } else {
+                jlog!("[PptLaunch] ActivationBusy request={request_id} manual=true");
+                self.ui.status = "PowerPoint ещё выполняет предыдущую операцию активации".into();
+            }
+            return;
+        }
+        let info = self.session.show.as_ref().and_then(|s| match &s.kind {
+            ShowKind::Ppt(p) if p.phase == PptPhase::Shown && s.zoom <= 1.0 && p.hwnd != 0 => Some((s.gen, s.opened)),
+            _ => None,
+        });
+        let Some((gen, opened)) = info else {
+            if auto {
+                self.log_auto_defer("not_shown");
+            } else {
+                let busy = self.session.show.as_ref().is_some_and(|s| {
+                    matches!(&s.kind, ShowKind::Ppt(p) if matches!(p.phase, PptPhase::WaitingComActivation { .. } | PptPhase::ActivatingFocus { .. }))
+                });
+                self.ui.status = if busy {
+                    "Активация PowerPoint уже выполняется".into()
+                } else {
+                    "Фокус недоступен: слайд-шоу PowerPoint не готово или увеличено".into()
+                };
+            }
+            return;
+        };
+        let window = match &self.ppt.focus {
+            PptFocus::Lost { window } | PptFocus::RestoreFailed { window } => window.clone(),
+            _ => "другое окно".into(),
+        };
+        self.ppt.focus = PptFocus::Restoring { window };
+        self.ppt.focus_stable_since = None;
+        self.ppt.focus_candidate = None;
+        self.ppt.focus_polled = Instant::now();
+        if !auto {
+            jlog!("Оператор запросил восстановление фокуса PowerPoint");
+        }
+        if !self.request_com_activation(gen, opened, if auto { "auto" } else { "manual" }) {
+            self.update_ppt_focus(PptFocus::RestoreFailed {
+                window: "PowerPoint: предыдущая активация ещё выполняется".into(),
+            });
+            if auto {
+                self.log_auto_defer("com_busy");
+            }
+        }
+    }
+
+    /// Полноэкранный показ в состоянии, когда автоматическое восстановление уместно.
+    pub(crate) fn show_auto_focus_eligible(&self) -> bool {
+        if self.cfg.windowed || !self.stage.visible || !self.stage.auto_focus_allowed() {
+            return false;
+        }
+        let Some(s) = &self.session.show else { return false };
+        match &s.kind {
+            ShowKind::Ppt(p) => p.phase == PptPhase::Shown && s.zoom <= 1.0,
+            ShowKind::Pdf(_) | ShowKind::Image(_) => s.zoom <= 1.0,
+            ShowKind::Video(v) => matches!(v.state, VideoState::Playing | VideoState::Paused) && s.zoom <= 1.0,
+        }
+    }
+
+    /// Не повторять одну и ту же причину отсрочки на каждом опросе.
+    fn log_auto_defer(&mut self, reason: &'static str) {
+        if self.ppt.auto_defer != Some(reason) {
+            self.ppt.auto_defer = Some(reason);
+            let gen = self.session.show.as_ref().map_or(0, |s| s.gen);
+            jlog!("[Focus] AutoRestoreDeferred gen={gen} reason={reason}");
+        }
+    }
+
+    /// Полноэкранный показ потерял фокус — одна ограниченная попытка восстановления.
+    fn maybe_auto_restore(&mut self, now: Instant, title: &str) {
+        #[cfg(test)]
+        let own = self.ppt.auto_foreground_override.unwrap_or_else(ppt::foreground_is_own_process);
+        #[cfg(not(test))]
+        let own = ppt::foreground_is_own_process();
+        self.maybe_auto_restore_with(now, title, own);
+    }
+
+    fn maybe_auto_restore_with(&mut self, _now: Instant, title: &str, own_foreground: bool) {
+        let gen = self.session.show.as_ref().map_or(0, |s| s.gen);
+        let decision = auto_focus_decision(AutoFocusContext {
+            windowed: self.cfg.windowed,
+            eligible: self.show_auto_focus_eligible(),
+            com_busy: self.ppt.activation_in_flight.is_some(),
+            restoring: self.ppt.focus_restore_deadline.is_some()
+                || matches!(self.ppt.focus, PptFocus::Restoring { .. }),
+            own_foreground,
+            attempts: self.ppt.auto_attempts,
+        });
+        match decision {
+            AutoFocusDecision::Deferred(reason) => self.log_auto_defer(reason),
+            AutoFocusDecision::Failed => {
+                if !matches!(self.ppt.focus, PptFocus::RestoreFailed { .. }) {
+                    jlog!("[Focus] AutoRestoreFailed gen={gen} reason=attempts");
+                    self.update_ppt_focus(PptFocus::RestoreFailed { window: title.to_string() });
+                }
+            }
+            AutoFocusDecision::Request => {
+                self.ppt.auto_defer = None;
+                self.ppt.auto_attempts = self.ppt.auto_attempts.saturating_add(1);
+                jlog!(
+                    "[Focus] AutoRestoreRequested gen={gen} attempt={} mode=fullscreen",
+                    self.ppt.auto_attempts
+                );
+                if self.show_uses_stage_focus() {
+                    self.apply(Cmd::RestoreStageFocus);
+                } else {
+                    self.restore_ppt_focus(true);
+                }
+            }
+        }
+    }
+
+    /// Этап 3: открыть файл в уже подготовленном COM-мосте.
+    fn start_ppt_launch(&mut self, gen: u64, id: u64, opened: Instant) {
+        // Сворачивание главного окна не должно спрятать и фон.
+        if !self.ppt_background_ready(opened) {
+            self.ppt_fail(gen, "WaitingMainWindow", "фоновая сцена пропала");
+            return;
+        }
+        let item = self.session.items.iter().find(|i| i.id == id);
+        let Some(path) = item.map(|i| i.src.clone()) else {
+            self.ppt_fail(gen, "PreparingPowerPoint", "файл больше не найден в списке");
+            return;
+        };
+        let slides = item.and_then(|i| i.slides.clone());
+        let name = item.map(|i| i.name.clone()).unwrap_or_default();
+        let monitor = if self.cfg.monitor.is_empty() || self.cfg.windowed {
+            String::new()
+        } else {
+            display::target(&self.cfg.monitor).map(|m| m.device).unwrap_or_default()
+        };
+        match self.ppt.host.open(gen, &path, self.cfg.windowed, &monitor, slides.as_deref(), THUMB_W) {
+            Ok(()) => {
+                self.ui.status = format!("Открытие в PowerPoint: «{name}»…");
+                jlog!(
+                    "[PptLaunch] gen={gen} ComReady elapsed={}ms file={} monitor={monitor}",
+                    opened.elapsed().as_millis(),
+                    path.display()
+                );
+                self.set_ppt_phase(gen, PptPhase::PreparingPowerPoint);
+            }
+            Err(e) => self.ppt_fail(gen, "PreparingPowerPoint", &e),
+        }
+    }
+
+    /// Ошибка этапа: вернуться на фон и объяснить причину.
+    fn ppt_fail(&mut self, gen: u64, stage: &str, reason: &str) {
+        jlog!("[PptLaunch] gen={gen} Failed stage={stage} reason={reason}");
+        if self.session.show.as_ref().is_none_or(|s| s.gen != gen) {
+            return;
+        }
+        let opened = self.session.show.as_ref().map(|s| s.opened);
+        if let Some(opened) = opened {
+            jlog!(
+                "[PptLaunch] gen={gen} Failed elapsed={}ms",
+                opened.elapsed().as_millis()
+            );
+        }
+        if stage == "PreparingPowerPoint" && reason.contains("не отвечает") {
+            self.ppt.host.restart();
+            self.ui.status = "PowerPoint не отвечает — он перезапущен, откройте презентацию ещё раз".into();
+        } else {
+            self.ui.status = format!("PowerPoint: {reason}. Остаёмся на фоне.");
+        }
+        self.close_show();
+        self.session.dirty = true;
     }
 
     /// Клавиатурная цель для PDF, картинок и видео — сцена (окно видео само не активируется).
@@ -514,11 +903,25 @@ impl App {
         if self.session.show.is_none() {
             self.ppt.focus_candidate = None;
             self.ppt.focus_restore_deadline = None;
+            self.ppt.focus_stable_since = None;
+            self.ppt.lost_since = None;
+            self.ppt.focus_ok_since = None;
+            self.ppt.auto_attempts = 0;
+            self.ppt.auto_defer = None;
             self.update_ppt_focus(PptFocus::Unknown);
             return;
         }
+        // Пока координатор ведёт подтверждаемую активацию, фоновый опрос не
+        // вмешивается: иначе он мог бы запустить конкурирующую Win32-активацию.
+        let activating = self.session.show.as_ref().is_some_and(|s| {
+            matches!(&s.kind, ShowKind::Ppt(p) if matches!(p.phase, PptPhase::WaitingComActivation { .. } | PptPhase::ActivatingFocus { .. }))
+        });
+        if activating {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
         let now = Instant::now();
-        let interval = Duration::from_millis(if self.ppt.focus_restore_deadline.is_some() { 200 } else { 500 });
+        let interval = Duration::from_millis(if self.ppt.focus_restore_deadline.is_some() || self.ppt.focus_candidate.is_some() { 200 } else { 500 });
         let elapsed = now.saturating_duration_since(self.ppt.focus_polled);
         if elapsed < interval {
             ctx.request_repaint_after(interval - elapsed);
@@ -534,7 +937,7 @@ impl App {
                 _ => None,
             }).unwrap_or(0)
         };
-        let probe = ppt::probe_focus(hwnd);
+        let probe = ppt::probe_focus(hwnd, stage_target);
         self.handle_focus_probe(probe, now, hwnd, stage_target);
         ctx.request_repaint_after(interval);
     }
@@ -542,42 +945,71 @@ impl App {
     fn handle_focus_probe(&mut self, probe: ppt::FocusProbe, now: Instant, hwnd: isize, stage_target: bool) {
         if matches!(&probe, ppt::FocusProbe::Focused) {
             self.ppt.focus_candidate = None;
+            self.ppt.lost_since = None;
+            self.ppt.auto_defer = None;
+            let ok_since = *self.ppt.focus_ok_since.get_or_insert(now);
+            if now.saturating_duration_since(ok_since) >= FOCUS_OK_RESET {
+                self.ppt.auto_attempts = 0;
+            }
+            if self.ppt.focus_restore_deadline.is_some() {
+                // Не считаем первый успешный замер окончательным: сцена может
+                // запоздало вернуть себе фокус. Нужна короткая стабильность.
+                let since = *self.ppt.focus_stable_since.get_or_insert(now);
+                if now.saturating_duration_since(since) < Duration::from_millis(300) {
+                    return;
+                }
+            }
+            self.ppt.focus_stable_since = None;
             self.ppt.focus_restore_deadline = None;
             self.update_ppt_focus(PptFocus::Ok);
         } else if let Some(deadline) = self.ppt.focus_restore_deadline {
+            self.ppt.focus_ok_since = None;
+            self.ppt.focus_stable_since = None;
             if now >= deadline {
                 self.ppt.focus_restore_deadline = None;
                 let window = match &self.ppt.focus {
                     PptFocus::Restoring { window } => window.clone(),
                     _ => "другое окно".into(),
                 };
+                if self.ppt.auto_attempts > 0 {
+                    let gen = self.session.show.as_ref().map_or(0, |s| s.gen);
+                    jlog!("[Focus] AutoRestoreFailed gen={gen} reason=timeout");
+                }
                 self.update_ppt_focus(PptFocus::RestoreFailed { window });
-            } else {
-                // Пока PowerPoint запускается, активацию могут отвергать — повторяем в коротком
-                // окне проверки, не расходуя единственный щелчок оператора.
+            } else if stage_target {
+                // Повторные Win32-попытки — только для сцены/видео. PowerPoint
+                // восстанавливает координатор PptLaunch с подтверждением COM.
                 ppt::request_focus(hwnd);
-                if stage_target {
-                    if let Some(video) = self.session.show.as_ref().and_then(Show::video) {
-                        video.player.raise();
-                    }
-                } else {
-                    self.ppt.host.activate();
+                if let Some(video) = self.session.show.as_ref().and_then(Show::video) {
+                    video.player.raise();
                 }
             }
         } else {
+            self.ppt.focus_ok_since = None;
             match probe {
                 ppt::FocusProbe::Away { hwnd: front, title } => {
                     if self.ppt.focus_candidate == Some(front) {
+                        // Потеря подтверждается только спустя короткий интервал:
+                        // случайное переключение окон не запускает активацию.
+                        let since = *self.ppt.lost_since.get_or_insert(now);
+                        if now.saturating_duration_since(since) < FOCUS_LOST_CONFIRM {
+                            return;
+                        }
                         // Не сбрасываем неудачную попытку, пока окно не вернуло фокус.
-                        if !matches!(&self.ppt.focus, PptFocus::RestoreFailed { .. }) {
-                            self.update_ppt_focus(PptFocus::Lost { window: title });
+                        if !matches!(self.ppt.focus, PptFocus::Lost { .. } | PptFocus::RestoreFailed { .. }) {
+                            self.update_ppt_focus(PptFocus::Lost { window: title.clone() });
+                        }
+                        if !matches!(self.ppt.focus, PptFocus::RestoreFailed { .. }) {
+                            self.maybe_auto_restore(now, &title);
                         }
                     } else {
                         self.ppt.focus_candidate = Some(front);
+                        self.ppt.lost_since = Some(now);
                     }
                 }
                 ppt::FocusProbe::Unknown => {
                     self.ppt.focus_candidate = None;
+                    self.ppt.lost_since = None;
                     self.update_ppt_focus(PptFocus::Unknown);
                 }
                 ppt::FocusProbe::Focused => {}
@@ -588,10 +1020,19 @@ impl App {
     fn update_ppt_focus(&mut self, state: PptFocus) {
         if self.ppt.focus != state {
             match &state {
-                PptFocus::Lost { window } => jlog!("Окно показа потеряло фокус: {window}"),
+                PptFocus::Lost { window } => {
+                    jlog!("Окно показа потеряло фокус: {window}");
+                    let gen = self.session.show.as_ref().map_or(0, |s| s.gen);
+                    let mode = if self.cfg.windowed { "windowed" } else { "fullscreen" };
+                    jlog!("[Focus] Lost gen={gen} mode={mode}");
+                }
                 PptFocus::RestoreFailed { .. } => jlog!("Не удалось восстановить фокус окна показа"),
                 PptFocus::Ok if matches!(&self.ppt.focus, PptFocus::Lost { .. } | PptFocus::Restoring { .. } | PptFocus::RestoreFailed { .. }) => {
                     jlog!("Фокус окна показа восстановлен");
+                    if self.ppt.auto_attempts > 0 {
+                        let gen = self.session.show.as_ref().map_or(0, |s| s.gen);
+                        jlog!("[Focus] AutoRestoreCompleted gen={gen} result=ok");
+                    }
                 }
                 _ => {}
             }
@@ -632,7 +1073,7 @@ impl App {
         // Увеличение сняли — сцена опускается и слайд-шоу выходит наверх (как при открытии показа).
         // Пока это происходит, сцена показывает тот же слайд целиком — фон не мелькает.
         if p.zoom_up && !on && p.phase == PptPhase::Shown {
-            p.phase = PptPhase::Lowered(Instant::now());
+            p.phase = PptPhase::RestoreReveal(Instant::now());
         }
         p.zoom_up = on;
     }
@@ -746,9 +1187,6 @@ impl App {
 
     /// Сохранить список (порядок, имена, файлы) — он переживает перезапуск программы и сбой.
     pub(crate) fn save_list(&mut self) {
-        if !self.net.server_online {
-            return;
-        }
         let list: Vec<SavedItem> = self.session.items.iter().map(|i| SavedItem { name: i.name.clone(), src: i.src.clone(), repeat: i.repeat }).collect();
         let audio: Vec<SavedItem> = self.player.engine.tracks.iter().map(|t| SavedItem { name: t.name.clone(), src: t.src.clone(), repeat: false }).collect();
         let (list_path, audio_path) = (self.list_path(), self.audio_path());
@@ -776,8 +1214,12 @@ impl App {
         }
     }
 
-    /// Восстановить список при запуске сервера. Файлы, которых больше нет, пропускаются; файлы
-    /// в рабочей папке, на которые не ссылается ни один список (недокачанные при сбое), удаляются.
+    /// Восстановить список при запуске сервера.
+    ///
+    /// Только читает сохранённые списки и возвращает материалы в сессию. Ничего в рабочей
+    /// папке не удаляет: load_list вызывается при каждом создании Controller (в том числе
+    /// при переключении Agent → Controller), а файлы пользователя удалять нельзя. Управляемая
+    /// очистка кэша будет отдельным этапом.
     pub(crate) fn load_list(&mut self, ctx: &egui::Context) {
         // list.json — файл первой сборки с сохранением списка (до раздельных файлов по портам).
         let list: Vec<SavedItem> = match std::fs::read_to_string(self.list_path())
@@ -786,8 +1228,8 @@ impl App {
             Ok(s) => match serde_json::from_str(&s) {
                 Ok(v) => v,
                 Err(e) => {
-                    jlog!("Список не прочитан: {e} — файлы в рабочей папке не удаляем");
-                    self.ui.status = "Список не прочитан (повреждён) — файлы не удалялись.".into();
+                    jlog!("Список не прочитан: {e}");
+                    self.ui.status = "Список не прочитан (повреждён).".into();
                     Vec::new()
                 }
             },
@@ -795,54 +1237,12 @@ impl App {
         };
         let audio: Vec<SavedItem> = match std::fs::read_to_string(self.audio_path()) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-                jlog!("Список плеера не прочитан: {e} — файлы в рабочей папке не удаляем");
-                self.ui.status = "Список плеера не прочитан (повреждён) — файлы не удалялись.".into();
+                jlog!("Список плеера не прочитан: {e}");
+                self.ui.status = "Список плеера не прочитан (повреждён).".into();
                 Vec::new()
             }),
             Err(_) => Vec::new(),
         };
-        let is_list = |name: &str| name.starts_with("list_") || name.starts_with("list.json") || name.starts_with("audio_");
-        let mut keep: HashSet<PathBuf> = HashSet::new();
-        let mut corrupt = false;
-        if let Ok(dir) = std::fs::read_dir(&self.work_dir) {
-            for e in dir.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if is_list(&name) && name.ends_with(".json") {
-                    // Повреждённый файл списка — не повод удалять чужие файлы: уборку отменяем.
-                    match std::fs::read_to_string(e.path()).ok().and_then(|s| serde_json::from_str::<Vec<SavedItem>>(&s).ok()) {
-                        Some(other) => keep.extend(other.into_iter().map(|i| i.src)),
-                        None => {
-                            corrupt = true;
-                            jlog!("Файл списка {name} не прочитан — уборка файлов отменена");
-                        }
-                    }
-                }
-            }
-        }
-        if corrupt {
-            if !self.ui.status.contains("повреждён") {
-                self.ui.status = "Один из файлов списка повреждён — файлы в рабочей папке не удалялись.".into();
-            }
-        } else {
-            if let Ok(dir) = std::fs::read_dir(&self.work_dir) {
-                for e in dir.flatten() {
-                    let p = e.path();
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if p.is_file() && !is_list(&name) && !keep.contains(&p) {
-                        let _ = std::fs::remove_file(&p);
-                    }
-                }
-            }
-            // Картинки слайдов файлов, которых нет ни в одном списке, тоже не нужны.
-            let used: HashSet<PathBuf> = keep.iter().map(|p| self.slides_dir(p)).collect();
-            if let Ok(dir) = std::fs::read_dir(self.work_dir.join(SLIDES_DIR)) {
-                for e in dir.flatten() {
-                    if !used.contains(&e.path()) {
-                        let _ = std::fs::remove_dir_all(e.path());
-                    }
-                }
-            }
-        }
         let mut missing = 0;
         for it in list.into_iter().chain(audio) {
             if it.src.is_file() {
@@ -972,20 +1372,43 @@ impl App {
                     }
                 }
                 Out::Ppt { gen, ev } => {
-                    if self.session.show.as_ref().is_some_and(|s| s.gen == gen) {
+                    if !self.session.show.as_ref().is_some_and(|s| s.gen == gen) {
+                        // Подтверждение закрытого/заменённого показа не должно ничего двигать.
+                        if let ppt::PptEvent::ActivateCompleted { request_id, .. } = &ev {
+                            jlog!(
+                                "[PptLaunch] gen={gen} StaleActivationIgnored request={request_id} reason=generation"
+                            );
+                        }
+                        continue;
+                    }
+                    {
                         // Позиция без изменений и сохранённые слайды рассылки не требуют.
-                        self.session.dirty |= !matches!(ev, ppt::PptEvent::Pos(..) | ppt::PptEvent::Slide(_));
+                        self.session.dirty |= !matches!(
+                            ev,
+                            ppt::PptEvent::Pos(..) | ppt::PptEvent::Slide(_) | ppt::PptEvent::ActivateCompleted { .. }
+                        );
                         match ev {
                             ppt::PptEvent::Ready(total, hwnd) => {
-                                jlog!("PowerPoint: показ готов, слайдов {total}");
+                                jlog!(
+                                    "PowerPoint: показ готов, слайдов {total}, slideshow HWND={hwnd}, {}",
+                                    ppt::focus_diagnostics(hwnd)
+                                );
                                 self.ui.status.clear();
+                                // Горячая клавиша Esc привязывается к текущему слайд-шоу:
+                                // полноэкранному (screenClass) и оконному (PPTFrameClass).
+                                ppt::set_show_hwnd(hwnd);
                                 if let Some(s) = &mut self.session.show {
                                     s.pages = total.max(1);
                                     if let ShowKind::Ppt(p) = &mut s.kind {
-                                        p.phase = PptPhase::Ready(Instant::now());
+                                        p.phase = PptPhase::WaitingSlideshow(Instant::now());
                                         p.hwnd = hwnd;
                                     }
                                 }
+                                // Сырой кадр slideshow не должен мелькать раньше фона.
+                                ppt::hide_slideshow(hwnd);
+                                jlog!(
+                                    "[PptLaunch] gen={gen} SlideshowCreated hwnd={hwnd:#x}"
+                                );
                             }
                             ppt::PptEvent::Pos(cur, total) => {
                                 if let Some(s) = &mut self.session.show {
@@ -1022,6 +1445,67 @@ impl App {
                                 }
                                 self.ui.status = format!("PowerPoint: не удалось увеличить слайд: {e}");
                             }
+                            ppt::PptEvent::ActivateCompleted { request_id, result } => {
+                                let in_flight = self.ppt.activation_in_flight;
+                                let pending = match self.session.show.as_ref().map(|s| &s.kind) {
+                                    Some(ShowKind::Ppt(p)) => match p.phase {
+                                        PptPhase::WaitingComActivation { request_id: pending, since } => Some((pending, since)),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                match pending {
+                                    Some((pending, since)) if pending == request_id => {
+                                        // Фактическое завершение: признак занятости свободен.
+                                        self.ppt.activation_in_flight = None;
+                                        let waited = since.elapsed().as_millis();
+                                        match result {
+                                            Ok(()) => {
+                                                jlog!(
+                                                    "[PptLaunch] gen={gen} ComActivationCompleted request={request_id} result=ok wait={waited}ms"
+                                                );
+                                                let now = Instant::now();
+                                                self.set_ppt_phase(gen, PptPhase::ActivatingFocus { since: now, next: now });
+                                                jlog!(
+                                                    "[PptLaunch] gen={gen} Win32ActivationRequested request={request_id}"
+                                                );
+                                            }
+                                            Err(e) => {
+                                                jlog!(
+                                                    "[PptLaunch] gen={gen} ComActivationFailed request={request_id} result=err reason={e} wait={waited}ms"
+                                                );
+                                                // Вызов завершился ошибкой — Win32 fallback безопасен.
+                                                let now = Instant::now();
+                                                self.set_ppt_phase(gen, PptPhase::ActivatingFocus { since: now, next: now });
+                                                jlog!(
+                                                    "[PptLaunch] gen={gen} Win32ActivationRequested request={request_id} fallback=true"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ if in_flight == Some(request_id) => {
+                                        // Таймаут уже перевёл показ в Shown, но COM-вызов
+                                        // завершился позже: освобождаем занятость, не активируем.
+                                        self.ppt.activation_in_flight = None;
+                                        let outcome = match &result {
+                                            Ok(()) => "ok".to_string(),
+                                            Err(e) => format!("err reason={e}"),
+                                        };
+                                        jlog!(
+                                            "[PptLaunch] gen={gen} ComActivationCompleted request={request_id} late=true result={outcome} released=true"
+                                        );
+                                    }
+                                    _ => {
+                                        let phase = self.session.show.as_ref().map_or("none", |s| match &s.kind {
+                                            ShowKind::Ppt(p) => p.phase.label(),
+                                            _ => "other",
+                                        });
+                                        jlog!(
+                                            "[PptLaunch] gen={gen} StaleActivationIgnored request={request_id} phase={phase}"
+                                        );
+                                    }
+                                }
+                            }
                             ppt::PptEvent::Ended => {
                                 jlog!("PowerPoint: показ закончился (закрыт в PowerPoint)");
                                 self.close_show();
@@ -1045,7 +1529,10 @@ impl App {
                         }
                     }
                 }
-                Out::ShowEsc => self.esc_press(),
+                Out::ShowEsc => {
+                    jlog!("[Esc] глобальный обработчик -> esc_press");
+                    self.esc_press();
+                }
                 Out::Image { gen, result } => {
                     if let Some(s) = self.session.show.as_mut().filter(|s| s.gen == gen) {
                         match result {

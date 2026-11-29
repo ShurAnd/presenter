@@ -13,6 +13,7 @@ pub fn set(sub: &str, name: &str, value: &str) -> Result<(), String> {
 }
 
 /// Удалить значение; если его и так нет — не ошибка.
+#[allow(dead_code)] // Используется тестами и будущей настройкой автозапуска.
 pub fn delete(sub: &str, name: &str) -> Result<(), String> {
     imp::delete(sub, name)
 }
@@ -27,6 +28,7 @@ mod imp {
         fn RegCreateKeyExW(key: isize, sub: *const u16, reserved: u32, class: *const u16, opts: u32, sam: u32, sec: *const c_void, out: *mut isize, disp: *mut u32) -> i32;
         fn RegQueryValueExW(key: isize, name: *const u16, reserved: *mut u32, kind: *mut u32, data: *mut u8, len: *mut u32) -> i32;
         fn RegSetValueExW(key: isize, name: *const u16, reserved: u32, kind: u32, data: *const u8, len: u32) -> i32;
+        #[allow(dead_code)]
         fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
         fn RegCloseKey(key: isize) -> i32;
     }
@@ -37,6 +39,7 @@ mod imp {
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
+    #[allow(dead_code)]
     const ERROR_FILE_NOT_FOUND: i32 = 2;
 
     fn wide(s: &str) -> Vec<u16> {
@@ -98,6 +101,7 @@ mod imp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn delete(sub: &str, name: &str) -> Result<(), String> {
         let key = match open(sub, KEY_SET_VALUE) {
             Ok(k) => k,
@@ -119,6 +123,7 @@ mod imp {
     pub fn set(_: &str, _: &str, _: &str) -> Result<(), String> {
         Err("нет реестра".into())
     }
+    #[allow(dead_code)]
     pub fn delete(_: &str, _: &str) -> Result<(), String> {
         Ok(())
     }

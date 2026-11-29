@@ -44,7 +44,7 @@ pub fn hex(data: &[u8]) -> String {
 }
 
 pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("некорректный hex".into());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -56,9 +56,9 @@ pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Секрет подключения: 24 случайных байта в hex (достаточная энтропия).
+/// Секрет подключения/временный токен: 32 случайных байта в hex (256 бит).
 pub fn generate_secret() -> String {
-    hex(&random_bytes(24))
+    hex(&random_bytes(32))
 }
 
 /// Постоянный AgentId: UUID v4 из системного генератора.
@@ -107,6 +107,12 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 /// Подтверждение привязано к протоколу, AgentId и одноразовому challenge.
 pub fn proof(secret: &str, challenge_hex: &str, agent_id: &str, protocol_version: u32) -> String {
     let msg = format!("fleet|{protocol_version}|{agent_id}|{challenge_hex}");
+    hex(&hmac_sha256(secret.as_bytes(), msg.as_bytes()))
+}
+
+/// Доказательство владения секретом для отмены конкретного pending-запроса.
+pub fn cancel_proof(secret: &str, request_id: &str, agent_id: &str, protocol_version: u32) -> String {
+    let msg = format!("fleet-cancel|{protocol_version}|{agent_id}|{request_id}");
     hex(&hmac_sha256(secret.as_bytes(), msg.as_bytes()))
 }
 
