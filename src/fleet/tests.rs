@@ -118,6 +118,41 @@ fn start_controller_with(
     (h, rx, addr)
 }
 
+fn start_controller_sync(
+    port: u16,
+    sync: Option<std::sync::mpsc::Sender<sync::Input>>,
+) -> (ControllerHandle, Receiver<FleetEvent>, String, Arc<SecurityStore>) {
+    let settings = ControllerSettings {
+        listen: "127.0.0.1".into(),
+        port,
+        secret_blob: None,
+        manual_approval: Some(false),
+        certificate_validity_years: 0,
+        suppress_heartbeat_ack: false,
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(controller::EVENT_QUEUE);
+    let security = if port == 0 {
+        SecurityStore::new_in_memory(&test_identity().info.controller_id)
+    } else {
+        test_security(port)
+    };
+    let h = controller::start_with_sync(
+        settings,
+        test_identity().clone(),
+        security.clone(),
+        tx,
+        Arc::new(|| {}),
+        sync,
+    );
+    let addr = match wait_controller(&rx, 5.0, |e| matches!(e, FleetEvent::ServerStarted { .. })) {
+        Some(FleetEvent::ServerStarted { address }) => address,
+        _ => panic!("сервер не запустился"),
+    };
+    let actual = addr_port(&addr);
+    register_security(actual, security.clone());
+    (h, rx, addr, security)
+}
+
 fn addr_port(addr: &str) -> u16 {
     addr.rsplit(':').next().unwrap().parse().unwrap()
 }
@@ -208,6 +243,37 @@ fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Recei
     let (tx, rx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
     let h = agent::start(settings, secret.into(), tx, Arc::new(|| {}));
     (h, rx)
+}
+
+fn start_agent_cached(
+    mut settings: AgentSettings,
+    secret: &str,
+    cache: crate::fleet::transfer::SharedCache,
+) -> (AgentHandle, Receiver<AgentEvent>) {
+    if settings.enrollment_token_blob.is_none() {
+        let store = test_security(settings.port);
+        store.add_trusted_for_test(&settings.agent_id, SECRET).expect("trusted test device");
+        settings.trusted = true;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
+    let h = agent::start_with_cache(settings, secret.into(), tx, Arc::new(|| {}), Some(cache));
+    (h, rx)
+}
+
+fn wait_sync(
+    handle: &sync::Handle,
+    secs: f64,
+    f: impl Fn(&sync::Snapshot) -> bool,
+) -> Option<sync::Snapshot> {
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    while Instant::now() < end {
+        let s = handle.snapshot();
+        if f(&s) {
+            return Some(s);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    None
 }
 
 type ClientWs = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
@@ -1877,4 +1943,285 @@ fn stopping_fleet_keeps_classic_subsystems_untouched() {
     assert_eq!(a.cfg.port, port_before);
     assert_eq!(a.cfg.ip, ip_before);
     assert_eq!(a.session.items.len(), items_before);
+}
+
+#[test]
+fn cancelled_during_finish_waits_for_ack_then_transfers_next_file() {
+    use crate::fleet::transfer::{hex, Cache};
+    use sha2::{Digest, Sha256};
+
+    agent::test_reset_finish_delay();
+    let root = std::env::temp_dir().join(format!("presentator_finish_cancel_{}", crate::net::unique_prefix()));
+    std::fs::create_dir_all(&root).unwrap();
+    let a = root.join("finish_delay_source.pptx");
+    let b = root.join("next.pdf");
+    let a_data: Vec<u8> = (0..30_000).map(|i| (i % 199) as u8).collect();
+    let b_data = b"next file payload".to_vec();
+    std::fs::write(&a, &a_data).unwrap();
+    std::fs::write(&b, &b_data).unwrap();
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let sync = sync::Handle::start(Arc::new(|| {}));
+    let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
+    let port = addr_port(&addr);
+    sync.set_materials(vec![sync::MaterialSource {
+        key: "i:1".into(),
+        name: "__finish_delay__.pptx".into(),
+        path: a,
+    }]);
+    let cfg = agent_settings(port, "finish-cancel-agent", "Finish Cancel Agent", false);
+    let (agent, _rx) = start_agent_cached(cfg, SECRET, cache.clone());
+    let end = Instant::now() + Duration::from_secs(10);
+    while !agent::test_finish_delay_started() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(agent::test_finish_delay_started(), "Finish не начался");
+
+    // Отменяем A во время sync_all/проверки и сразу ставим B.
+    sync.set_materials(vec![sync::MaterialSource {
+        key: "i:2".into(),
+        name: "next.pdf".into(),
+        path: b,
+    }]);
+    let early = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < early {
+        let snap = sync.snapshot();
+        assert!(
+            snap.files.get("i:2").is_none_or(|f| f.ready == 0),
+            "B не должен начаться до подтверждения освобождения Agent"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let snap = wait_sync(&sync, 15.0, |s| s.files.get("i:2").is_some_and(|f| f.ready == 1 && !f.active))
+        .expect("B не передан после отмены Finish");
+    assert_eq!(snap.errors, 0);
+    let b_sha = hex(&Sha256::digest(&b_data));
+    {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(c.is_ready(&b_sha, b_data.len() as u64));
+    }
+
+    agent.stop();
+    controller.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !controller.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if let Some(done) = sync.stop_async() {
+        let _ = done.recv_timeout(Duration::from_secs(5));
+    }
+    agent::test_reset_finish_delay();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancelled_during_verify_allows_next_file_and_keeps_valid_cache() {
+    use crate::fleet::transfer::{hex, Cache};
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("presentator_verify_cancel_{}", crate::net::unique_prefix()));
+    std::fs::create_dir_all(&root).unwrap();
+    let a = root.join("cached.pptx");
+    let b = root.join("next.pdf");
+    let a_data = b"cached valid payload".to_vec();
+    let b_data = b"next payload".to_vec();
+    std::fs::write(&a, &a_data).unwrap();
+    std::fs::write(&b, &b_data).unwrap();
+    let a_sha = hex(&Sha256::digest(&a_data));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    {
+        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inc = c.begin(1, &a_sha, a_data.len() as u64, "cached.pptx").unwrap();
+        inc.append(0, &a_data).unwrap();
+        inc.verify().unwrap().publish(&mut c).unwrap();
+    }
+    agent::test_set_verify_delay(Some(a_sha.clone()));
+    let sync = sync::Handle::start(Arc::new(|| {}));
+    let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
+    let port = addr_port(&addr);
+    sync.set_materials(vec![
+        sync::MaterialSource { key: "i:1".into(), name: "cached.pptx".into(), path: a },
+        sync::MaterialSource { key: "i:2".into(), name: "next.pdf".into(), path: b },
+    ]);
+    let cfg = agent_settings(port, "verify-cancel-agent", "Verify Cancel Agent", false);
+    let (agent, _rx) = start_agent_cached(cfg, SECRET, cache.clone());
+    let end = Instant::now() + Duration::from_secs(10);
+    while !agent::test_verify_delay_started() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(agent::test_verify_delay_started(), "Verify не начался");
+
+    // Убираем A во время проверки кэша; B должен передаться без ожидания 1,5 с.
+    sync.set_materials(vec![sync::MaterialSource {
+        key: "i:2".into(),
+        name: "next.pdf".into(),
+        path: root.join("next.pdf"),
+    }]);
+    let snap = wait_sync(&sync, 10.0, |s| s.files.get("i:2").is_some_and(|f| f.ready == 1 && !f.active))
+        .expect("B не передан после отмены Verify");
+    assert_eq!(snap.errors, 0);
+    {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(c.is_ready(&a_sha, a_data.len() as u64), "валидный объект A не удалён");
+    }
+    agent::test_set_verify_delay(None);
+    agent.stop();
+    controller.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !controller.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if let Some(done) = sync.stop_async() {
+        let _ = done.recv_timeout(Duration::from_secs(5));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agent_cache_verifies_sha_and_repairs_corruption_after_reconnect() {
+    use crate::fleet::transfer::{hex, Cache};
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+
+    let root = std::env::temp_dir().join(format!("presentator_cache_verify_e2e_{}", crate::net::unique_prefix()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("deck.pptx");
+    let data: Vec<u8> = (0..20_000).map(|i| (i % 233) as u8).collect();
+    std::fs::write(&source, &data).unwrap();
+    let sha = hex(&Sha256::digest(&data));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let sync = sync::Handle::start(Arc::new(|| {}));
+    let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
+    let port = addr_port(&addr);
+    sync.set_materials(vec![sync::MaterialSource {
+        key: "i:1".into(),
+        name: "deck.pptx".into(),
+        path: source.clone(),
+    }]);
+    let cfg = agent_settings(port, "verify-agent", "Verify Agent", false);
+    let (agent, _rx) = start_agent_cached(cfg.clone(), SECRET, cache.clone());
+    wait_sync(&sync, 15.0, |s| s.files.get("i:1").is_some_and(|f| f.ready == 1 && !f.active))
+        .expect("первичная передача");
+
+    let object = {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.object_path(&sha, "pptx")
+    };
+    let first_mtime = std::fs::metadata(&object).unwrap().modified().unwrap();
+
+    // Повторное подключение: Cached только после фактической проверки SHA-256.
+    agent.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !agent.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let (agent2, _rx2) = start_agent_cached(cfg.clone(), SECRET, cache.clone());
+    wait_sync(&sync, 15.0, |s| s.files.get("i:1").is_some_and(|f| f.ready == 1 && !f.active))
+        .expect("Cached после переподключения");
+    assert_eq!(std::fs::metadata(&object).unwrap().modified().unwrap(), first_mtime, "валидный объект не перезаписан");
+
+    // Порча с сохранением размера и mtime; новый Agent должен не поверить индексу.
+    let original_mtime = std::fs::metadata(&object).unwrap().modified().unwrap();
+    let mut broken: Vec<u8> = data.clone();
+    broken[0] ^= 0xff;
+    let mut f = std::fs::OpenOptions::new().write(true).open(&object).unwrap();
+    f.write_all(&broken).unwrap();
+    f.set_modified(original_mtime).unwrap();
+    drop(f);
+    agent2.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !agent2.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let (agent3, _rx3) = start_agent_cached(cfg, SECRET, cache.clone());
+    wait_sync(&sync, 15.0, |s| {
+        s.files.get("i:1").is_some_and(|f| f.ready == 1 && !f.active) && s.errors == 0
+    })
+    .expect("повреждённый кэш не восстановлен");
+    assert_eq!(std::fs::read(&object).unwrap(), data, "повреждённый объект заменён источником");
+
+    agent3.stop();
+    controller.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !controller.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if let Some(done) = sync.stop_async() {
+        let _ = done.recv_timeout(Duration::from_secs(5));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn automatic_file_sync_delivers_verified_materials_to_agent_cache() {
+    use crate::fleet::transfer::{hex, Cache};
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("presentator_sync_e2e_{}", crate::net::unique_prefix()));
+    std::fs::create_dir_all(&root).unwrap();
+    let deck = root.join("Доклад.pptx");
+    let deck_data: Vec<u8> = (0..(crate::fleet::transfer::CHUNK_BYTES * 3 + 17)).map(|i| (i % 239) as u8).collect();
+    std::fs::write(&deck, &deck_data).unwrap();
+    let pdf = root.join("Плакат.pdf");
+    let pdf_data: Vec<u8> = (0..70_000).map(|i| (i % 241) as u8).collect();
+    std::fs::write(&pdf, &pdf_data).unwrap();
+
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let sync = sync::Handle::start(Arc::new(|| {}));
+    let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
+    let port = addr_port(&addr);
+    sync.set_materials(vec![sync::MaterialSource {
+        key: "i:1".into(),
+        name: "Доклад.pptx".into(),
+        path: deck.clone(),
+    }]);
+    let agent_cfg = agent_settings(port, "file-agent", "File Agent", false);
+    let (agent, _agent_events) = start_agent_cached(agent_cfg, SECRET, cache.clone());
+
+    let snap = wait_sync(&sync, 15.0, |s| {
+        s.files.get("i:1").is_some_and(|f| f.ready == 1 && !f.active)
+    })
+    .expect("первый материал не синхронизирован");
+    assert_eq!(snap.capable_agents, 1);
+
+    let deck_sha = hex(&Sha256::digest(&deck_data));
+    {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(c.is_ready(&deck_sha, deck_data.len() as u64));
+        let path = c.object_path(&deck_sha, "pptx");
+        assert_eq!(std::fs::read(&path).unwrap(), deck_data, "содержимое кэша совпадает с источником");
+    }
+
+    // Второй материал добавляется в тот же список — передача начинается сама.
+    sync.set_materials(vec![
+        sync::MaterialSource { key: "i:1".into(), name: "Доклад.pptx".into(), path: deck },
+        sync::MaterialSource { key: "i:2".into(), name: "Плакат.pdf".into(), path: pdf },
+    ]);
+    let snap = wait_sync(&sync, 15.0, |s| {
+        s.files.get("i:1").is_some_and(|f| f.ready == 1)
+            && s.files.get("i:2").is_some_and(|f| f.ready == 1 && !f.active)
+    })
+    .expect("второй материал не синхронизирован");
+    assert_eq!(snap.files.get("i:2").unwrap().ready, 1);
+    let pdf_sha = hex(&Sha256::digest(&pdf_data));
+    {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(c.is_ready(&pdf_sha, pdf_data.len() as u64));
+        assert_eq!(std::fs::read(c.object_path(&pdf_sha, "pdf")).unwrap(), pdf_data);
+        assert_eq!(c.stats().0, 2);
+    }
+
+    agent.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !agent.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    controller.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !controller.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if let Some(done) = sync.stop_async() {
+        let _ = done.recv_timeout(Duration::from_secs(5));
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

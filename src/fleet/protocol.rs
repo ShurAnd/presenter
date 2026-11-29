@@ -48,6 +48,9 @@ pub struct AgentCapabilities {
     pub image: bool,
     /// Удалённое управление показом ещё не реализовано — всегда false на этапе 1.
     pub remote_show: bool,
+    /// Приём файлов в локальный кэш Agent (Fleet, этап 3).
+    #[serde(default)]
+    pub file_transfer: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -105,6 +108,25 @@ pub enum AgentToController {
     /// request_id и AgentId; чужой запрос отменить нельзя.
     CancelEnrollment { agent_id: String, request_id: String, proof: String },
     Heartbeat { agent_id: String },
+    /// Ответ на предложение файла: кэш уже содержит проверенный объект,
+    /// требуется передача или предложение отклонено.
+    FileOfferResult {
+        transfer_id: u64,
+        agent_id: String,
+        result: FileOfferResult,
+    },
+    /// Файл полностью получен, размер и SHA-256 проверены, объект опубликован.
+    FileReady {
+        transfer_id: u64,
+        agent_id: String,
+        sha256: String,
+    },
+    /// Передача не завершена; причина — в журнале и компактном уведомлении.
+    FileFailed {
+        transfer_id: u64,
+        agent_id: String,
+        reason: String,
+    },
     CommandResult {
         command_id: u64,
         agent_id: String,
@@ -184,11 +206,36 @@ impl AuthRejectCode {
     }
 }
 
+/// Метаданные файла для автоматической синхронизации.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileMeta {
+    /// SHA-256 содержимого в hex — идентификатор объекта.
+    pub sha256: String,
+    pub size: u64,
+    /// Исходное имя (только метаданные, не путь назначения).
+    pub name: String,
+}
+
+/// Ответ Agent на предложение файла.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOfferResult {
+    Cached,
+    NeedUpload,
+    Rejected(String),
+}
+
 /// Управляющий сервер → агент.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t")]
 pub enum ControllerToAgent {
-    HelloAck { protocol_version: u32, challenge: String },
+    HelloAck {
+        protocol_version: u32,
+        challenge: String,
+        /// Контроллер умеет принимать файлы Agent (этап 3).
+        #[serde(default)]
+        file_transfer: bool,
+    },
     AuthResult {
         ok: bool,
         reason: String,
@@ -208,9 +255,21 @@ pub enum ControllerToAgent {
     EnrollmentAccepted { agent_id: String },
     EnrollmentRejected { reason: String, code: Option<AuthRejectCode> },
     EnrollmentCancelled { request_id: String },
-    Registered { session_id: u64, heartbeat_secs: u64 },
+    Registered {
+        session_id: u64,
+        heartbeat_secs: u64,
+        /// Контроллер поддерживает передачу файлов (этап 3).
+        #[serde(default)]
+        file_transfer: bool,
+    },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
+    /// Предложение файла: Agent проверяет кэш и отвечает FileOfferResult.
+    FileOffer { transfer_id: u64, file: FileMeta },
+    /// Все блоки переданы; Agent проверяет размер/SHA-256 и отвечает FileReady.
+    FileFinish { transfer_id: u64 },
+    /// Отмена передачи (удаление материала, обрыв, остановка).
+    FileCancel { transfer_id: u64, reason: String },
     /// Принудительное завершение: Agent должен прекратить автоматические
     /// попытки до явного действия пользователя.
     Disconnect { reason: DisconnectReason },
@@ -320,6 +379,47 @@ mod tests {
     fn command_outcomes_are_stable() {
         assert_eq!(CommandOutcome::Ok.label(), "выполнено");
         assert_eq!(FleetCommand::Identify.label(), "Идентифицировать");
+    }
+
+    #[test]
+    fn old_controller_messages_default_file_transfer_to_false() {
+        // Сборка без расширения не присылает поле — новый Agent видит false
+        // и не ждёт предложений файлов.
+        let ack: ControllerToAgent =
+            decode_controller(r#"{"t":"HelloAck","protocol_version":4,"challenge":"x"}"#).unwrap();
+        match ack {
+            ControllerToAgent::HelloAck { file_transfer, .. } => assert!(!file_transfer),
+            other => panic!("ожидался HelloAck: {other:?}"),
+        }
+        let reg: ControllerToAgent =
+            decode_controller(r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#).unwrap();
+        match reg {
+            ControllerToAgent::Registered { file_transfer, .. } => assert!(!file_transfer),
+            other => panic!("ожидался Registered: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn old_agent_capabilities_default_file_transfer_to_false() {
+        let caps: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"unknown","pdf":true,"video":true,"image":true,"remote_show":false}"#,
+        )
+        .unwrap();
+        assert!(!caps.file_transfer);
+    }
+
+    #[test]
+    fn file_offer_roundtrip() {
+        let msg = ControllerToAgent::FileOffer {
+            transfer_id: 42,
+            file: FileMeta {
+                sha256: "a".repeat(64),
+                size: 12345,
+                name: "Доклад.pptx".into(),
+            },
+        };
+        let text = encode(&msg).unwrap();
+        assert_eq!(decode_controller::<ControllerToAgent>(&text).unwrap(), msg);
     }
 
     #[test]

@@ -6,6 +6,7 @@ impl App {
     /// Вкладка «Плеер»: режим и громкость, список треков, позиция и кнопки.
     pub(crate) fn player_panel(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
         let a = view.audio.clone();
+        let sync_view = self.fleet.controller.sync.as_ref().map(|h| h.snapshot());
         // Режим и громкость.
         ui.horizontal(|ui| {
             if ui.selectable_label(!a.list, "Один трек").on_hover_text("Сыграть трек и остановиться").clicked() && a.list {
@@ -72,6 +73,23 @@ impl App {
                         } else {
                             None
                         };
+                        let info = info.or_else(|| {
+                            let st = sync_view
+                                .as_ref()
+                                .and_then(|s| s.files.get(&format!("a:{}", t.id)))
+                                .filter(|s| s.total > 0 || s.local_error)?;
+                            Some(if st.local_error {
+                                ("ошибка источника".to_string(), RED)
+                            } else if st.failed > 0 {
+                                (format!("ошибка {}/{}", st.ready, st.total), RED)
+                            } else if st.active {
+                                (format!("{}/{} · {}%", st.ready, st.total, st.percent), ui_accent())
+                            } else if st.hashing {
+                                ("подготовка".to_string(), GRAY)
+                            } else {
+                                (format!("{}/{}", st.ready, st.total), GRAY)
+                            })
+                        });
                         let status_width = if info.is_some() { (rect.width() * 0.38).min(260.0) } else { 0.0 };
                         let title_rect = egui::Rect::from_min_max(
                             rect.left_top() + egui::vec2(8.0, 0.0),

@@ -20,6 +20,20 @@ pub(crate) struct AgentApp {
     manual_fleet_text: String,
     /// Запрос перехода в Controller; обрабатывается общей оболочкой процесса.
     pub(crate) switch_to: Option<fleet::AppMode>,
+    /// Локальный кэш полученных материалов (этап 3). `None` — каталог кэша
+    /// недоступен или имеет недопустимый тип; передачи отклоняются.
+    cache: Option<fleet::transfer::SharedCache>,
+    transfer: Option<(String, u64, u64)>,
+    cache_count: usize,
+    cache_bytes: u64,
+    cache_error: String,
+    cache_clear_confirm: bool,
+    /// Очистка ждёт остановки Agent/запуска worker.
+    cache_clear_requested: bool,
+    /// После очистки нужно восстановить соединение.
+    cache_clear_reconnect: bool,
+    cache_clear_rx: Option<std::sync::mpsc::Receiver<CacheClearOutcome>>,
+    cache_clear_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl AgentApp {
@@ -37,6 +51,17 @@ impl AgentApp {
         if cfg.ensure_agent_id() {
             let _ = fleet::config::save_section(&path, &cfg, fleet::config::FleetSection::Agent);
         }
+        let (cache, cache_error, cache_count, cache_bytes) = match fleet::transfer::Cache::open_with_limits(
+            &crate::profile::data_dir().join("cache"),
+            lab_cache_limit(),
+            fleet::transfer::MAX_FILE_BYTES,
+        ) {
+            Ok(c) => {
+                let (count, bytes) = c.stats();
+                (Some(std::sync::Arc::new(std::sync::Mutex::new(c))), String::new(), count, bytes)
+            }
+            Err(e) => (None, format!("Локальный кэш недоступен: {e}"), 0, 0),
+        };
         Self {
             fleet: FleetState::new(cfg, Some(path)),
             auto_connect_pending: auto_connect,
@@ -51,6 +76,16 @@ impl AgentApp {
             manual_mode: false,
             manual_fleet_text: String::new(),
             switch_to: None,
+            cache,
+            transfer: None,
+            cache_count,
+            cache_bytes,
+            cache_error,
+            cache_clear_confirm: false,
+            cache_clear_requested: false,
+            cache_clear_reconnect: false,
+            cache_clear_rx: None,
+            cache_clear_done: None,
         }
     }
 
@@ -74,7 +109,13 @@ impl AgentApp {
     /// Начать остановку Agent и вернуть флаги фактического завершения потока.
     pub(crate) fn begin_shutdown_agent(&mut self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         self.shutdown_agent();
-        self.fleet.agent.closing.drain(..).map(|h| h.done_flag()).collect()
+        let mut flags: Vec<_> = self.fleet.agent.closing.drain(..).map(|h| h.done_flag()).collect();
+        if let Some(done) = &self.cache_clear_done {
+            if !done.load(std::sync::atomic::Ordering::SeqCst) {
+                flags.push(done.clone());
+            }
+        }
+        flags
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -129,6 +170,25 @@ impl AgentApp {
                     }
                     self.fleet.agent.status = reason.label().into();
                 }
+                AgentEvent::Transfer { name, sent, total } => {
+                    self.transfer = Some((name, sent, total));
+                    self.fleet.agent.last_activity = Some(Instant::now());
+                }
+                AgentEvent::TransferDone { name } => {
+                    self.transfer = None;
+                    self.cache_error.clear();
+                    self.fleet.agent.status = format!("Получен «{name}»");
+                }
+                AgentEvent::TransferCancelled => self.transfer = None,
+                AgentEvent::TransferFailed { reason } => {
+                    self.transfer = None;
+                    self.cache_error = reason.clone();
+                    self.fleet.agent.status = format!("Ошибка приёма файла: {reason}");
+                }
+                AgentEvent::CacheStats { count, bytes } => {
+                    self.cache_count = count;
+                    self.cache_bytes = bytes;
+                }
             }
         }
         if self.fleet.agent.identify_until.is_some_and(|t| Instant::now() >= t) {
@@ -141,6 +201,8 @@ impl AgentApp {
             self.fleet.agent.state = s.state;
             self.fleet.agent.note = s.note;
             self.fleet.agent.last_activity = s.last_activity;
+            self.cache_count = s.cache_count;
+            self.cache_bytes = s.cache_bytes;
             if self.fleet.agent.cfg.trusted != s.trusted {
                 self.fleet.agent.cfg.trusted = s.trusted;
                 let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
@@ -155,8 +217,90 @@ impl AgentApp {
                 self.fleet.agent.handle = None;
             }
         }
+        self.poll_cache_clear(ctx);
         if self.fleet.agent.handle.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Очистка кэша выполняется только после остановки Agent (файловые
+    /// дескрипторы закрыты) и в отдельном worker-потоке, без mutex в GUI.
+    fn poll_cache_clear(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.cache_clear_rx.take() {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.cache_clear_done = None;
+                    self.cache_count = outcome.stats.0;
+                    self.cache_bytes = outcome.stats.1;
+                    let reconnect = self.cache_clear_reconnect;
+                    self.cache_clear_reconnect = false;
+                    match outcome.result {
+                        Ok(()) => {
+                            self.cache_error.clear();
+                            self.fleet.agent.status = "Локальный кэш очищен".into();
+                        }
+                        Err(e) => {
+                            self.cache_error = e.clone();
+                            self.fleet.agent.status = format!("Очистка кэша завершилась с ошибкой: {e}");
+                        }
+                    }
+                    if reconnect {
+                        self.connect(ctx);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.fleet.agent.status = "Очистка кэша…".into();
+                    self.cache_clear_rx = Some(rx);
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(done) = self.cache_clear_done.take() {
+                        done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    self.cache_clear_reconnect = false;
+                    self.cache_error = "worker очистки кэша завершился без результата".into();
+                }
+            }
+        }
+        if self.cache_clear_requested
+            && self.cache_clear_rx.is_none()
+            && self.fleet.agent.handle.is_none()
+            && self.fleet.agent.closing.is_empty()
+        {
+            self.cache_clear_requested = false;
+            self.start_cache_clear();
+        }
+    }
+
+    fn start_cache_clear(&mut self) {
+        let Some(cache) = self.cache.clone() else {
+            self.cache_clear_reconnect = false;
+            self.cache_error = "локальный кэш недоступен".into();
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<CacheClearOutcome>();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_worker = done.clone();
+        self.cache_clear_rx = Some(rx);
+        self.cache_clear_done = Some(done);
+        self.fleet.agent.status = "Очистка кэша…".into();
+        let spawned = std::thread::Builder::new()
+            .name("agent-cache-clear".into())
+            .spawn(move || {
+                let (result, stats) = {
+                    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let result = c.clear();
+                    let stats = c.stats();
+                    (result, stats)
+                };
+                let _ = tx.send(CacheClearOutcome { result, stats });
+                done_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        if let Err(e) = spawned {
+            self.cache_clear_rx = None;
+            self.cache_clear_done = None;
+            self.cache_clear_reconnect = false;
+            self.cache_error = format!("worker очистки кэша не запущен: {e}");
         }
     }
 
@@ -231,7 +375,9 @@ impl AgentApp {
         let (tx, rx) = std::sync::mpsc::sync_channel(fleet::agent::AGENT_EVENT_QUEUE);
         let c = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
-        self.fleet.agent.handle = Some(fleet::agent::start(self.fleet.agent.cfg.clone(), secret, tx, wake));
+        self.fleet.agent.handle = Some(fleet::agent::start_with_cache(
+            self.fleet.agent.cfg.clone(), secret, tx, wake, self.cache.clone(),
+        ));
         self.fleet.agent.rx = Some(rx);
         self.fleet.agent.state = AgentLinkState::Connecting;
         self.fleet.agent.note = "подключение…".into();
@@ -337,6 +483,40 @@ impl AgentApp {
         self.fleet.agent.identify_until = None;
         jlog!("[FleetAgent] Оператор отключился");
         jlog!("[FleetAgent] AGENT_MANUAL_DISCONNECT requested");
+    }
+}
+
+struct CacheClearOutcome {
+    result: Result<(), String>,
+    stats: (usize, u64),
+}
+
+/// Лабораторный лимит кэша для контролируемой проверки нехватки места.
+/// В обычном профиле переменная окружения игнорируется.
+fn lab_cache_limit() -> u64 {
+    if !crate::profile::is_lab() {
+        return fleet::transfer::MAX_CACHE_BYTES;
+    }
+    std::env::var("PRESENTATOR_LAB_CACHE_LIMIT_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(fleet::transfer::MAX_CACHE_BYTES)
+}
+
+fn size_text(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} ГиБ", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} МиБ", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} КиБ", b / KIB)
+    } else {
+        format!("{bytes} Б")
     }
 }
 
@@ -514,7 +694,12 @@ impl eframe::App for AgentApp {
                         if ui.add(cbutton("Настроить вручную", GRAY)).clicked() {
                             self.manual_mode = !self.manual_mode;
                         }
-                        if ui.add_enabled(self.fleet.agent.cfg.has_pinned_controller(), cbutton("Подключиться", GREEN)).clicked() {
+                        if ui.add_enabled(
+                            self.fleet.agent.cfg.has_pinned_controller()
+                                && !self.cache_clear_requested
+                                && self.cache_clear_rx.is_none(),
+                            cbutton("Подключиться", GREEN),
+                        ).clicked() {
                             let ctx = ui.ctx().clone();
                             self.connect(&ctx);
                         }
@@ -582,7 +767,95 @@ impl eframe::App for AgentApp {
                     );
                 }
                 ui.label(RichText::new(format!("AgentId: {}", self.fleet.agent.cfg.agent_id)).size(10.5).color(ui_muted()));
-                ui.label(RichText::new(format!("Heartbeat {HEARTBEAT_SECS} с; этап 1 — только подключение и диагностика.")).size(11.0).color(ui_muted()));
+                ui.label(RichText::new(format!("Heartbeat {HEARTBEAT_SECS} с; этап 3 — приём материалов, показ — этап 4.")).size(11.0).color(ui_muted()));
+            });
+            ui.add_space(8.0);
+            ui_card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Локальный кэш материалов").size(14.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_clear = self.cache.is_some()
+                            && !self.cache_clear_requested
+                            && self.cache_clear_rx.is_none();
+                        let tip = if self.cache.is_none() {
+                            "локальный кэш недоступен"
+                        } else if self.cache_clear_requested || self.cache_clear_rx.is_some() {
+                            "идёт очистка кэша"
+                        } else {
+                            "остановить Agent, отменить передачу и очистить управляемый кэш"
+                        };
+                        if ui
+                            .add_enabled(can_clear, cbutton("Очистить кэш…", GRAY))
+                            .on_disabled_hover_text(tip)
+                            .clicked()
+                        {
+                            self.cache_clear_confirm = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(if self.cache.is_some() {
+                        format!("Файлов: {} · занято {}", self.cache_count, size_text(self.cache_bytes))
+                    } else {
+                        "Локальный кэш недоступен; приём материалов отключён".to_string()
+                    })
+                    .size(12.0)
+                    .color(ui_muted()),
+                );
+                if let Some((name, sent, total)) = &self.transfer {
+                    let frac = if *total == 0 { 0.0 } else { (*sent as f32 / *total as f32).clamp(0.0, 1.0) };
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Приём: {name}")).size(12.0).color(ui_ink()));
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(f32::INFINITY)
+                            .text(format!("{}% · {} из {}", (frac * 100.0).round() as u32, size_text(*sent), size_text(*total))),
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                }
+                if self.cache_clear_requested {
+                    ui.label(
+                        RichText::new("Остановка Agent перед очисткой кэша…")
+                            .size(11.5)
+                            .color(INSERT),
+                    );
+                }
+                if !self.cache_error.is_empty() {
+                    ui.label(RichText::new(&self.cache_error).size(11.5).color(RED));
+                }
+                if self.cache_clear_confirm {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Остановить Agent, отменить текущую передачу и удалить все полученные материалы из управляемого кэша? Исходные файлы Controller не затрагиваются.")
+                            .size(11.5)
+                            .color(INSERT),
+                    );
+                    ui.horizontal(|ui| {
+                        if btn(ui, "Удалить кэш", RED).clicked() {
+                            self.cache_clear_confirm = false;
+                            if self.cache.is_none() {
+                                self.cache_error = "локальный кэш недоступен".into();
+                            } else {
+                                self.cache_clear_requested = true;
+                                self.transfer = None;
+                                self.cache_clear_reconnect = self.fleet.agent.handle.is_some();
+                                if self.cache_clear_reconnect {
+                                    // Останавливаем сессию: новые передачи запрещены,
+                                    // активная отменяется, дескрипторы закрываются до очистки.
+                                    self.disconnect();
+                                }
+                            }
+                        }
+                        if btn(ui, "Отмена", GRAY).clicked() {
+                            self.cache_clear_confirm = false;
+                        }
+                    });
+                }
+                ui.label(
+                    RichText::new("Agent только принимает, проверяет и хранит материалы; показ выполняет Controller на этапе 4.")
+                        .size(10.5)
+                        .color(ui_muted()),
+                );
             });
             if let Some(until) = self.fleet.agent.identify_until {
                 ui.add_space(24.0);

@@ -26,6 +26,10 @@ impl App {
         self.fleet_lab_poll();
         self.fleet_lab_accept_spawned();
         self.fleet.controller.closing.retain(|h| !h.finished());
+        self.fleet
+            .controller
+            .sync_closing
+            .retain(|f| !f.load(std::sync::atomic::Ordering::SeqCst));
         self.fleet.agent.closing.retain(|h| !h.finished());
         if !self.fleet.controller.closing.is_empty() && self.fleet.controller.handle.is_none() {
             self.fleet.controller.status = "остановка сервера…".into();
@@ -208,6 +212,11 @@ impl App {
                     self.fleet.agent.identify_name = if name.trim().is_empty() { "Агент".into() } else { name };
                     self.fleet.agent.identify_until = Some(Instant::now() + Duration::from_secs(4));
                 }
+                AgentEvent::Transfer { .. }
+                | AgentEvent::TransferDone { .. }
+                | AgentEvent::TransferCancelled
+                | AgentEvent::TransferFailed { .. }
+                | AgentEvent::CacheStats { .. } => {}
             }
         }
         if self.fleet.agent.identify_until.is_some_and(|t| Instant::now() >= t) {
@@ -251,6 +260,12 @@ impl App {
         for h in &self.fleet.controller.closing {
             flags.push(("FleetController", h.done_flag()));
         }
+        if let Some(h) = &self.fleet.controller.sync {
+            flags.push(("FleetSync", h.done_flag()));
+        }
+        for flag in &self.fleet.controller.sync_closing {
+            flags.push(("FleetSync", flag.clone()));
+        }
         if let Some(h) = &self.fleet.agent.handle {
             flags.push(("FleetAgent", h.done_flag()));
         }
@@ -260,7 +275,18 @@ impl App {
         flags
     }
 
-    pub(crate) fn fleet_stop_all(&mut self) {        if let Some(h) = self.fleet.controller.handle.take() {
+    /// Остановить менеджер синхронизации и запомнить флаг фактического завершения.
+    fn fleet_sync_stop(&mut self) {
+        if let Some(sync) = self.fleet.controller.sync.take() {
+            let done = sync.done_flag();
+            self.fleet.controller.sync_closing.push(done);
+            let _ = sync.stop_async();
+        }
+    }
+
+    pub(crate) fn fleet_stop_all(&mut self) {
+        self.fleet_sync_stop();
+        if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
             for r in h.drain_control_results() {
                 self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
@@ -273,14 +299,98 @@ impl App {
         self.fleet.agent.rx = None;
     }
 
+    /// Опубликовать актуальный набор материалов Controller менеджеру синхронизации.
+    /// Списки презентаций и аудио остаются единственным источником истины.
+    pub(crate) fn fleet_publish_materials(&mut self) {
+        let Some(sync) = &self.fleet.controller.sync else { return };
+        let mut materials: Vec<fleet::sync::MaterialSource> = Vec::new();
+        for it in &self.session.items {
+            let Some(name) = material_name(&it.name, &it.src) else { continue };
+            materials.push(fleet::sync::MaterialSource {
+                key: format!("i:{}", it.id),
+                name,
+                path: it.src.clone(),
+            });
+        }
+        for t in &self.player.engine.tracks {
+            let Some(name) = material_name(&t.name, &t.src) else { continue };
+            materials.push(fleet::sync::MaterialSource {
+                key: format!("a:{}", t.id),
+                name,
+                path: t.src.clone(),
+            });
+        }
+        if materials != self.fleet_last_materials {
+            sync.set_materials(materials.clone());
+            self.fleet_last_materials = materials;
+        }
+    }
+
+    /// Компактное верхнее уведомление об ошибках передачи и повторная отправка
+    /// только неудачных материалов. Обычный прогресс ошибкой не считается.
+    pub(crate) fn fleet_sync_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(sync) = &self.fleet.controller.sync else { return };
+        let snap = sync.snapshot();
+        let failed_files = snap
+            .files
+            .values()
+            .filter(|s| s.failed > 0 || s.local_error)
+            .count();
+        if failed_files == 0 {
+            if snap.unsupported_agents > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} не поддерживают передачу файлов (старая сборка Agent)",
+                        devices_phrase(snap.unsupported_agents)
+                    ))
+                    .size(11.0)
+                    .color(INSERT),
+                );
+                ui.add_space(2.0);
+            }
+            return;
+        }
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(82, 32, 32))
+            .stroke(egui::Stroke::new(1.0_f32, RED))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let text = if snap.error_agents > 0 {
+                        format!(
+                            "Не удалось передать {} на {}",
+                            files_phrase(failed_files),
+                            devices_phrase(snap.error_agents)
+                        )
+                    } else {
+                        format!("Не удалось подготовить {} к отправке", files_phrase(failed_files))
+                    };
+                    ui.label(RichText::new(text).size(12.0).color(egui::Color32::WHITE))
+                        .on_hover_text(
+                            "Подробные причины — в журнале. Повторная отправка затрагивает \
+                             только неудачные материалы и не дублирует активные передачи.",
+                        );
+                    if btn(ui, "Отправить повторно", RED).clicked() {
+                        sync.retry();
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
     // ------------------------------------------------------------ Controller
 
     pub(crate) fn fleet_controller_start(&mut self, ctx: &egui::Context) {
         self.fleet.controller.closing.retain(|h| !h.finished());
+        self.fleet
+            .controller
+            .sync_closing
+            .retain(|f| !f.load(std::sync::atomic::Ordering::SeqCst));
         if self.fleet.controller.handle.is_some() {
             return;
         }
-        if !self.fleet.controller.closing.is_empty() {
+        if !self.fleet.controller.closing.is_empty() || !self.fleet.controller.sync_closing.is_empty() {
             self.fleet.controller.status = "дождитесь остановки предыдущего сервера".into();
             return;
         }
@@ -321,14 +431,27 @@ impl App {
         self.fleet.registry.clear();
         self.fleet.controller.results.clear();
         self.fleet.controller.selected.clear();
-        self.fleet.controller.handle =
-            Some(fleet::controller::start(self.fleet.controller.cfg.clone(), identity, security, tx, wake));
+        let sync = fleet::sync::Handle::start(wake.clone());
+        let sync_tx = sync.sender();
+        self.fleet.controller.sync = Some(sync);
+        self.fleet.controller.handle = Some(fleet::controller::start_with_sync(
+            self.fleet.controller.cfg.clone(),
+            identity,
+            security,
+            tx,
+            wake,
+            Some(sync_tx),
+        ));
         self.fleet.controller.rx = Some(rx);
         self.fleet.controller.status = "запуск WSS-сервера…".into();
+        // Списки Controller — источник истины; менеджер сразу получает их.
+        self.fleet_last_materials.clear();
+        self.fleet_publish_materials();
         jlog!("[FleetController] Оператор запустил WSS-сервер");
     }
 
     pub(crate) fn fleet_controller_stop(&mut self) {
+        self.fleet_sync_stop();
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
             for r in h.drain_control_results() {
@@ -1560,7 +1683,7 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(RichText::new("Агенты показа").size(18.0).strong());
                 ui.label(
-                    RichText::new("WSS/TLS, автоматическая регистрация по файлу подключения и диагностические команды. Передача презентаций ещё не реализована.")
+                    RichText::new("WSS/TLS, автоматическая регистрация по файлу подключения, диагностика и автоматическая передача материалов из списков Controller в локальный кэш Agent. Удалённый показ — следующий этап.")
                         .size(11.5)
                         .color(ui_muted()),
                 );
@@ -1673,12 +1796,21 @@ impl App {
                                     yn(rec.capabilities.pdf),
                                     yn(rec.capabilities.video),
                                     yn(rec.capabilities.image),
-                                    if rec.capabilities.remote_show { "да" } else { "нет (этап 1)" }
+                                    if rec.capabilities.remote_show { "да" } else { "нет (этап 4)" }
                                 ))
                                 .size(11.0)
                                 .color(ui_muted()),
                             );
                         });
+                        if rec.capabilities.file_transfer {
+                            ui.label(RichText::new("Передача файлов: поддерживается").size(11.0).color(ui_muted()));
+                        } else {
+                            ui.label(
+                                RichText::new("Передача файлов: не поддерживается этой сборкой Agent — материалы на устройство не отправляются")
+                                    .size(11.0)
+                                    .color(INSERT),
+                            );
+                        }
                         if !rec.last_error.is_empty() {
                             ui.label(RichText::new(format!("Ошибка: {}", rec.last_error)).size(11.5).color(RED));
                         }
@@ -1909,7 +2041,7 @@ impl App {
                 }
                 ui.label(RichText::new(format!("AgentId: {}", self.fleet.agent.cfg.agent_id)).size(10.5).color(ui_muted()));
                 ui.label(
-                    RichText::new("Этап 1: только подключение и диагностика. Показ презентаций на агенте появится позже.")
+                    RichText::new("Этап 3: приём и хранение материалов в локальном кэше. Показ презентаций на агенте появится на этапе 4.")
                         .size(11.0)
                         .color(ui_muted()),
                 );
@@ -2013,6 +2145,40 @@ fn capability_label(c: fleet::protocol::Capability) -> &'static str {
         fleet::protocol::Capability::Unavailable => "нет",
         fleet::protocol::Capability::Unknown => "неизвестно",
     }
+}
+
+/// Исходное имя материала с поддерживаемым расширением. Отображаемое имя
+/// может быть без расширения — тогда берём имя исходного файла.
+fn material_name(name: &str, path: &std::path::Path) -> Option<String> {
+    if fleet::transfer::is_supported_name(name) {
+        return Some(name.to_string());
+    }
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    fleet::transfer::is_supported_name(&file_name).then_some(file_name)
+}
+
+fn files_phrase(n: usize) -> String {
+    let word = match n % 100 {
+        11..=14 => "файлов",
+        _ => match n % 10 {
+            1 => "файл",
+            2..=4 => "файла",
+            _ => "файлов",
+        },
+    };
+    format!("{n} {word}")
+}
+
+fn devices_phrase(n: usize) -> String {
+    let word = match n % 100 {
+        11..=14 => "устройств",
+        _ => match n % 10 {
+            1 => "устройство",
+            2..=4 => "устройства",
+            _ => "устройств",
+        },
+    };
+    format!("{n} {word}")
 }
 
 #[cfg(test)]

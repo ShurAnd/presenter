@@ -1,0 +1,1121 @@
+//! Этап 3: потоковая передача материалов и локальный кэш Agent.
+//!
+//! Управляющие сообщения идут JSON-сообщениями Fleet, содержимое — бинарными
+//! блоками с компактным заголовком. На диске Agent хранит только проверенные
+//! объекты `<sha256>.<ext>`; незавершённые копии лежат в `incoming/*.part`.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+/// Один блок данных. Заголовок 20 байт, поэтому 32 КиБ гарантированно
+/// укладываются в лимит Fleet 64 КиБ вместе с WebSocket-обвязкой.
+pub const CHUNK_BYTES: usize = 32 * 1024;
+pub const HEADER_BYTES: usize = 20;
+const MAGIC: &[u8; 4] = b"PFT1";
+/// Максимальный размер одного файла.
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Максимальный суммарный объём кэша одного Agent.
+pub const MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Поддерживаемые расширения — те же материалы, что и в локальном Presentator.
+const ALLOWED_EXT: &[&str] = &[
+    "pptx", "ppt", "ppsx", "pps", "pdf",
+    "jpg", "jpeg", "png", "bmp", "gif", "webp",
+    "mp4", "m4v", "mov", "wmv", "avi", "mkv", "mpg", "mpeg", "ts", "m2ts", "webm", "3gp",
+    "mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "wma", "aif", "aiff", "mka",
+];
+
+/// Заголовок бинарного блока: magic, transfer_id, offset (little-endian).
+pub fn encode_chunk(transfer_id: u64, offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_BYTES + data.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&transfer_id.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+pub fn decode_chunk(buf: &[u8]) -> Result<(u64, u64, &[u8]), String> {
+    if buf.len() < HEADER_BYTES {
+        return Err("блок короче заголовка".into());
+    }
+    if &buf[..4] != MAGIC {
+        return Err("неизвестный формат блока".into());
+    }
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&buf[4..12]);
+    let mut off = [0u8; 8];
+    off.copy_from_slice(&buf[12..20]);
+    let data = &buf[HEADER_BYTES..];
+    if data.is_empty() {
+        return Err("пустой блок".into());
+    }
+    if data.len() > CHUNK_BYTES {
+        return Err("блок больше допустимого размера".into());
+    }
+    Ok((u64::from_le_bytes(id), u64::from_le_bytes(off), data))
+}
+
+/// Потоковый SHA-256 с проверкой отмены между блоками: завершение Fleet
+/// не должно ждать полного хеширования многогигабайтного файла.
+pub fn sha256_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("не удалось открыть файл: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("хеширование отменено".into());
+        }
+        let n = f.read(&mut buf).map_err(|e| format!("ошибка чтения файла: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Проверить, что объект кэша — обычный файл заявленного размера и его
+/// фактический SHA-256 совпадает. Длительная операция: вызывать только
+/// из worker-потока, не из GUI и не из сетевого session loop.
+pub fn verify_object_file(
+    path: &Path,
+    sha: &str,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    let Ok(md) = std::fs::symlink_metadata(path) else { return Ok(false) };
+    if !md.file_type().is_file() || md.len() != size {
+        return Ok(false);
+    }
+    let actual = sha256_file_cancellable(path, cancel)?;
+    Ok(actual.eq_ignore_ascii_case(sha))
+}
+
+fn mtime_ms(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Обычный каталог, а не symlink/reparse point: кэш не должен уводить запись
+/// за пределы управляемого каталога профиля.
+fn plain_dir(path: &Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(path) else { return false };
+    if !md.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt as _;
+        if md.file_type().is_symlink_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+fn plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn safe_ext(name: &str) -> String {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ALLOWED_EXT.contains(&ext.as_str()) {
+        ext
+    } else {
+        String::new()
+    }
+}
+
+/// Разрешено ли передавать файл с таким именем (по расширению).
+pub fn is_supported_name(name: &str) -> bool {
+    !safe_ext(name).is_empty()
+}
+
+fn is_valid_sha(sha: &str) -> bool {
+    sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_allowed_ext(ext: &str) -> bool {
+    ext.is_empty() || ALLOWED_EXT.contains(&ext)
+}
+
+/// Имя файла — только метаданные. В путь оно не попадает, но приводим его
+/// к безопасному виду: без ADS/зарезервированных имён и чрезмерной длины.
+fn meta_name(name: &str) -> String {
+    let mut n = crate::net::safe_name(name).replace("..", "_");
+    let stem = Path::new(&n)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_uppercase())
+        .unwrap_or_default();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        n = format!("_{n}");
+    }
+    if n.chars().count() > 180 {
+        let ext = Path::new(&n)
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let stem = Path::new(&n)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let keep = 180usize.saturating_sub(ext.chars().count() + usize::from(!ext.is_empty()));
+        let stem: String = stem.chars().take(keep).collect();
+        n = if ext.is_empty() { stem } else { format!("{stem}.{ext}") };
+    }
+    n
+}
+
+/// Разобрать имя готового объекта `<sha256>[.<ext>]` и проверить его.
+fn split_object_name(fname: &str) -> Option<(String, String)> {
+    let (sha, ext) = match fname.split_once('.') {
+        Some((s, e)) => (s, e),
+        None => (fname, ""),
+    };
+    if sha.len() != 64 || !is_valid_sha(sha) {
+        return None;
+    }
+    let ext = ext.to_ascii_lowercase();
+    if !is_allowed_ext(&ext) {
+        return None;
+    }
+    Some((sha.to_ascii_lowercase(), ext))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct CacheIndex {
+    pub objects: HashMap<String, CacheObject>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CacheObject {
+    pub name: String,
+    pub size: u64,
+    pub ext: String,
+    /// Время изменения файла на момент публикации: позволяет заметить подмену.
+    pub mtime_ms: u64,
+}
+
+pub type SharedCache = Arc<std::sync::Mutex<Cache>>;
+
+/// Локальный кэш проверенных файлов Agent.
+pub struct Cache {
+    root: PathBuf,
+    objects: PathBuf,
+    incoming: PathBuf,
+    index_path: PathBuf,
+    index: CacheIndex,
+    max_bytes: u64,
+    max_file: u64,
+}
+
+impl Cache {
+    /// Открыть кэш с обычными лимитами (используется тестами и как значения
+    /// по умолчанию для профиля без лабораторных ограничений).
+    #[allow(dead_code)]
+    pub fn open(root: &Path) -> Result<Self, String> {
+        Self::open_with_limits(root, MAX_CACHE_BYTES, MAX_FILE_BYTES)
+    }
+
+    pub fn open_with_limits(root: &Path, max_bytes: u64, max_file: u64) -> Result<Self, String> {
+        std::fs::create_dir_all(root)
+            .map_err(|e| format!("не удалось создать каталог кэша: {e}"))?;
+        if !plain_dir(root) {
+            return Err("корневой каталог кэша имеет недопустимый тип (symlink/reparse point)".into());
+        }
+        let objects = root.join("objects");
+        let incoming = root.join("incoming");
+        std::fs::create_dir_all(&objects)
+            .map_err(|e| format!("не удалось создать objects кэша: {e}"))?;
+        std::fs::create_dir_all(&incoming)
+            .map_err(|e| format!("не удалось создать incoming кэша: {e}"))?;
+        if !plain_dir(&objects) || !plain_dir(&incoming) {
+            return Err("управляемый каталог кэша имеет недопустимый тип (symlink/reparse point)".into());
+        }
+        let index_path = root.join("index.json");
+        if std::fs::symlink_metadata(&index_path).is_ok() && !plain_file(&index_path) {
+            return Err("index.json кэша не является обычным файлом".into());
+        }
+        let mut index: CacheIndex = std::fs::read_to_string(&index_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        // Не доверяем содержимому повреждённого/подменённого JSON: путь объекта
+        // строится только из валидного SHA-256 и разрешённого расширения.
+        index.objects.retain(|sha, obj| {
+            is_valid_sha(sha) && is_allowed_ext(&obj.ext)
+        });
+        for obj in index.objects.values_mut() {
+            obj.name = meta_name(&obj.name);
+        }
+        let mut cache = Self {
+            root: root.to_path_buf(),
+            objects,
+            incoming,
+            index_path,
+            index,
+            max_bytes,
+            max_file,
+        };
+        // Индекс мог быть повреждён или потерян — готовые объекты на диске
+        // остаются кандидатами, но их SHA-256 будет проверен перед Cached.
+        cache.rebuild_index_from_objects();
+        // Незавершённые копии после аварии готовыми не считаются.
+        if plain_dir(&cache.incoming) {
+            if let Ok(dir) = std::fs::read_dir(&cache.incoming) {
+                for e in dir.flatten() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        cache.prune_invalid();
+        Ok(cache)
+    }
+
+    fn rebuild_index_from_objects(&mut self) {
+        if !plain_dir(&self.objects) {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(&self.objects) else { return };
+        let mut changed = false;
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let Some((sha, ext)) = split_object_name(&fname) else { continue };
+            if self.index.objects.contains_key(&sha) {
+                continue;
+            }
+            let Ok(md) = entry.metadata() else { continue };
+            // Имя в индексе — только метаданные; при первом предложении
+            // Controller заменит его исходным именем без повторной передачи.
+            self.index.objects.insert(
+                sha.clone(),
+                CacheObject {
+                    name: fname,
+                    size: md.len(),
+                    ext,
+                    mtime_ms: mtime_ms(&entry.path()),
+                },
+            );
+            changed = true;
+        }
+        if changed {
+            let _ = self.save_index();
+        }
+    }
+
+    fn prune_invalid(&mut self) {
+        if !plain_dir(&self.objects) {
+            self.index.objects.clear();
+            let _ = self.save_index();
+            return;
+        }
+        let objects = &self.objects;
+        self.index.objects.retain(|sha, obj| {
+            if !is_valid_sha(sha) || !is_allowed_ext(&obj.ext) {
+                return false;
+            }
+            let path = object_path_in(objects, sha, &obj.ext);
+            plain_file(&path) && std::fs::metadata(&path).is_ok_and(|m| m.len() == obj.size)
+        });
+        let _ = self.save_index();
+    }
+
+    pub fn object_path(&self, sha: &str, ext: &str) -> PathBuf {
+        object_path_in(&self.objects, sha, ext)
+    }
+
+    /// Обновить исходное имя в метаданных, если содержимое уже готово.
+    /// Повторная передача байтов при переименовании не требуется.
+    pub fn note_name(&mut self, sha: &str, name: &str) -> Result<(), String> {
+        let safe = meta_name(name);
+        let sha = sha.to_ascii_lowercase();
+        let Some(obj) = self.index.objects.get_mut(&sha) else { return Ok(()) };
+        let path = object_path_in(&self.objects, &sha, &obj.ext);
+        let current_mtime = mtime_ms(&path);
+        if obj.name == safe && obj.mtime_ms == current_mtime {
+            return Ok(());
+        }
+        obj.name = safe;
+        if current_mtime != 0 {
+            obj.mtime_ms = current_mtime;
+        }
+        self.save_index()
+    }
+
+    /// Быстрый кандидат: запись в индексе, обычный файл нужного размера и mtime.
+    /// Это НЕ доказательство целостности: перед ответом Cached обязательна
+    /// фактическая проверка SHA-256 (в worker, не в GUI/сессии).
+    pub fn cached_candidate(&self, sha: &str, size: u64) -> bool {
+        if !plain_dir(&self.objects) {
+            return false;
+        }
+        let Some(obj) = self.index.objects.get(sha) else { return false };
+        if obj.size != size {
+            return false;
+        }
+        let path = self.object_path(sha, &obj.ext);
+        let Ok(md) = std::fs::symlink_metadata(&path) else { return false };
+        md.file_type().is_file() && md.len() == size
+    }
+
+    /// Путь объекта-кандидата для проверки SHA-256 внешним worker-потоком.
+    pub fn candidate_path(&self, sha: &str) -> Option<PathBuf> {
+        let obj = self.index.objects.get(sha)?;
+        Some(self.object_path(sha, &obj.ext))
+    }
+
+    /// Полная проверка готовности (размер + фактический SHA-256). Блокирующая:
+    /// только для тестов/диагностики, не для GUI и сетевого потока.
+    #[cfg(test)]
+    pub fn is_ready(&self, sha: &str, size: u64) -> bool {
+        if !self.cached_candidate(sha, size) {
+            return false;
+        }
+        self.candidate_path(sha)
+            .map(|p| verify_object_file(&p, sha, size, &AtomicBool::new(false)).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    /// Убрать запись индекса и повреждённый объект. Повторная передача
+    /// восстановит правильную копию.
+    pub fn invalidate(&mut self, sha: &str) -> Result<(), String> {
+        let sha = sha.to_ascii_lowercase();
+        let Some(obj) = self.index.objects.remove(&sha) else { return Ok(()) };
+        let path = self.object_path(&sha, &obj.ext);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            if let Err(e) = std::fs::remove_file(&path) {
+                // Индекс уже очищен: объект не будет считаться готовым даже
+                // если файл не удалось удалить (например, он открыт).
+                let _ = self.save_index();
+                return Err(format!("повреждённый объект не удалён: {e}"));
+            }
+        }
+        self.save_index()
+    }
+
+    pub fn stats(&self) -> (usize, u64) {
+        (self.index.objects.len(), self.index.objects.values().map(|o| o.size).sum())
+    }
+
+    pub fn begin(&mut self, transfer_id: u64, sha: &str, size: u64, name: &str) -> Result<Incoming, String> {
+        if size > self.max_file {
+            return Err(format!("файл больше лимита {} ГиБ", self.max_file / (1024 * 1024 * 1024)));
+        }
+        if !plain_dir(&self.incoming) {
+            return Err("каталог incoming кэша имеет недопустимый тип".into());
+        }
+        let sha = sha.to_ascii_lowercase();
+        let (_, used) = self.stats();
+        let pending = dir_bytes(&self.incoming);
+        let total = used.saturating_add(pending);
+        if total.saturating_add(size) > self.max_bytes {
+            return Err(format!(
+                "кэш заполнен: {} из {} ГиБ",
+                total / (1024 * 1024 * 1024),
+                self.max_bytes / (1024 * 1024 * 1024)
+            ));
+        }
+        if let Some(free) = free_space(&self.incoming) {
+            // Небольшой запас на индекс и служебные файлы.
+            if free < size.saturating_add(16 * 1024 * 1024) {
+                return Err("на диске Agent недостаточно свободного места".into());
+            }
+        }
+        let part = self.incoming.join(format!("{transfer_id}.part"));
+        // create_new: не следуем за заранее подложенным symlink/reparse point
+        // и не перезаписываем чужой файл. Остаток прошлой аварии удаляется.
+        let _ = std::fs::remove_file(&part);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&part)
+            .map_err(|e| format!("не удалось создать временный файл: {e}"))?;
+        // Резервируем место заранее: незавершённая передача тоже учитывается
+        // в лимите кэша, даже пока в неё не записан ни один байт.
+        if let Err(e) = file.set_len(size) {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("не удалось зарезервировать место в кэше: {e}"));
+        }
+        Ok(Incoming {
+            part: Some(part),
+            file: Some(file),
+            hasher: Sha256::new(),
+            received: 0,
+            sha,
+            size,
+            name: meta_name(name),
+            ext: safe_ext(name),
+        })
+    }
+
+    fn save_index(&self) -> Result<(), String> {
+        if !plain_dir(&self.root) {
+            return Err("корневой каталог кэша имеет недопустимый тип".into());
+        }
+        let text = serde_json::to_string_pretty(&self.index).map_err(|e| e.to_string())?;
+        let tmp = self.root.join("index.json.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| format!("не удалось создать временный индекс кэша: {e}"))?;
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("не удалось записать индекс кэша: {e}"));
+        }
+        drop(f);
+        if let Ok(md) = std::fs::symlink_metadata(&self.index_path) {
+            if md.file_type().is_dir() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("index.json кэша занят каталогом".into());
+            }
+        }
+        let _ = std::fs::remove_file(&self.index_path);
+        std::fs::rename(&tmp, &self.index_path)
+            .map_err(|e| format!("не удалось опубликовать индекс кэша: {e}"))
+    }
+
+    /// Ручная очистка управляемого кэша (исходные файлы Controller не затрагиваются).
+    /// Возвращает ошибку, если хотя бы один файл остался; успех не заявляется ложно.
+    pub fn clear(&mut self) -> Result<(), String> {
+        if !plain_dir(&self.root) || !plain_dir(&self.objects) || !plain_dir(&self.incoming) {
+            return Err("каталог кэша имеет недопустимый тип (symlink/reparse point); очистка отменена".into());
+        }
+        let mut errors: Vec<String> = Vec::new();
+        for dir in [&self.objects, &self.incoming] {
+            match std::fs::read_dir(dir) {
+                Ok(rd) => {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        let is_plain_directory = plain_dir(&p);
+                        let result = if is_plain_directory {
+                            std::fs::remove_dir_all(&p)
+                        } else {
+                            std::fs::remove_file(&p)
+                        };
+                        if let Err(err) = result {
+                            errors.push(format!("{}: {err}", p.display()));
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", dir.display())),
+            }
+        }
+        if errors.is_empty() {
+            self.index = CacheIndex::default();
+            self.save_index()?;
+            return Ok(());
+        }
+        // Частичная очистка: оставляем в индексе только реально существующие
+        // объекты, чтобы интерфейс не показывал удалённые файлы готовыми.
+        self.index.objects.retain(|sha, obj| {
+            is_valid_sha(sha)
+                && is_allowed_ext(&obj.ext)
+                && plain_file(&object_path_in(&self.objects, sha, &obj.ext))
+        });
+        let _ = self.save_index();
+        Err(format!(
+            "не удалось удалить {} объект(ов); первый: {}",
+            errors.len(),
+            errors[0]
+        ))
+    }
+}
+
+fn object_path_in(objects: &Path, sha: &str, ext: &str) -> PathBuf {
+    if ext.is_empty() {
+        objects.join(sha)
+    } else {
+        objects.join(format!("{sha}.{ext}"))
+    }
+}
+
+pub struct Incoming {
+    part: Option<PathBuf>,
+    file: Option<File>,
+    hasher: Sha256,
+    received: u64,
+    sha: String,
+    size: u64,
+    name: String,
+    ext: String,
+}
+
+impl Incoming {
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    pub fn append(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Err("пустой блок".into());
+        }
+        if offset != self.received {
+            return Err(format!("неверное смещение блока: {offset}, ожидалось {}", self.received));
+        }
+        if data.len() as u64 > self.size.saturating_sub(self.received) {
+            return Err("блок выходит за заявленный размер файла".into());
+        }
+        self.file
+            .as_mut()
+            .ok_or_else(|| "временный файл уже закрыт".to_string())?
+            .write_all(data)
+            .map_err(|e| format!("ошибка записи файла: {e}"))?;
+        self.hasher.update(data);
+        self.received += data.len() as u64;
+        Ok(())
+    }
+
+    /// Закрыть и проверить временный файл. Длительные disk I/O (flush,
+    /// sync_all, SHA-256) выполняются без блокировки `Cache`.
+    pub fn verify(mut self) -> Result<VerifiedObject, String> {
+        let part = self.part.take().ok_or_else(|| "передача уже закрыта".to_string())?;
+        let mut file = self.file.take().ok_or_else(|| "временный файл уже закрыт".to_string())?;
+        let flush = file.flush().and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = flush {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("ошибка сохранения файла: {e}"));
+        }
+        if self.received != self.size {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("получено {} из {} байт", self.received, self.size));
+        }
+        let actual = hex(&std::mem::replace(&mut self.hasher, Sha256::new()).finalize());
+        if actual != self.sha {
+            let _ = std::fs::remove_file(&part);
+            return Err("SHA-256 полученного файла не совпадает".into());
+        }
+        Ok(VerifiedObject {
+            part: Some(part),
+            sha: std::mem::take(&mut self.sha),
+            size: self.size,
+            name: std::mem::take(&mut self.name),
+            ext: std::mem::take(&mut self.ext),
+        })
+    }
+}
+
+/// Проверенный временный объект: публикация в кэше — короткая операция
+/// (rename + запись индекса) без длительного I/O.
+pub struct VerifiedObject {
+    part: Option<PathBuf>,
+    sha: String,
+    size: u64,
+    name: String,
+    ext: String,
+}
+
+impl VerifiedObject {
+    pub fn publish(mut self, cache: &mut Cache) -> Result<PathBuf, String> {
+        let part = self.part.take().ok_or_else(|| "объект уже опубликован".to_string())?;
+        if !plain_dir(&cache.objects) {
+            let _ = std::fs::remove_file(&part);
+            return Err("каталог objects кэша имеет недопустимый тип".into());
+        }
+        let object = cache.object_path(&self.sha, &self.ext);
+        if std::fs::symlink_metadata(&object).is_ok() {
+            if let Err(e) = std::fs::remove_file(&object) {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("не удалось заменить объект кэша: {e}"));
+            }
+        }
+        std::fs::rename(&part, &object).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("не удалось опубликовать файл в кэше: {e}")
+        })?;
+        cache.index.objects.insert(
+            self.sha.clone(),
+            CacheObject {
+                name: self.name.clone(),
+                size: self.size,
+                ext: self.ext.clone(),
+                mtime_ms: mtime_ms(&object),
+            },
+        );
+        cache.save_index()?;
+        Ok(object)
+    }
+}
+
+impl Drop for VerifiedObject {
+    fn drop(&mut self) {
+        if let Some(part) = self.part.take() {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        // Если передача не была завершена, .part не остаётся на диске.
+        if let Some(part) = self.part.take() {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+}
+
+/// Суммарный размер незавершённых файлов: они тоже занимают диск и лимит кэша.
+fn dir_bytes(path: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else { return 0 };
+    rd.flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+#[cfg(windows)]
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    unsafe {
+        if GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+            Some(free)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+}
+
+#[cfg(not(windows))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "presentator_cache_{tag}_{}",
+            crate::net::unique_prefix()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn ingest(cache: &mut Cache, id: u64, name: &str, data: &[u8]) -> Result<PathBuf, String> {
+        let sha = hex(&Sha256::digest(data));
+        let mut inc = cache.begin(id, &sha, data.len() as u64, name)?;
+        for (i, chunk) in data.chunks(CHUNK_BYTES).enumerate() {
+            inc.append((i * CHUNK_BYTES) as u64, chunk)?;
+        }
+        finish(cache, inc)
+    }
+
+    fn finish(cache: &mut Cache, inc: Incoming) -> Result<PathBuf, String> {
+        inc.verify()?.publish(cache)
+    }
+
+    #[test]
+    fn cache_publishes_verified_object_and_survives_reopen() {
+        let root = scratch("publish");
+        let data = b"hello cache";
+        let path = {
+            let mut c = Cache::open(&root).unwrap();
+            ingest(&mut c, 1, "Доклад.pptx", data).unwrap()
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(path.file_name().unwrap().to_string_lossy().ends_with(".pptx"));
+        let c = Cache::open(&root).unwrap();
+        let sha = hex(&Sha256::digest(data));
+        assert!(c.is_ready(&sha, data.len() as u64));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_rejects_bad_hash_and_removes_part() {
+        let root = scratch("badhash");
+        let mut c = Cache::open(&root).unwrap();
+        let data = b"payload";
+        let sha = hex(&Sha256::digest(b"other"));
+        let mut inc = c.begin(7, &sha, data.len() as u64, "x.pdf").unwrap();
+        inc.append(0, data).unwrap();
+        assert!(finish(&mut c, inc).is_err());
+        assert!(!root.join("incoming/7.part").exists());
+        assert_eq!(c.stats().0, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_rejects_offset_and_overflow() {
+        let root = scratch("offset");
+        let mut c = Cache::open(&root).unwrap();
+        let data = b"123456";
+        let sha = hex(&Sha256::digest(data));
+        let mut inc = c.begin(3, &sha, data.len() as u64, "a.bin").unwrap();
+        assert!(inc.append(1, b"x").is_err());
+        assert!(inc.append(0, b"1234567").is_err());
+        inc.append(0, data).unwrap();
+        assert!(finish(&mut c, inc).unwrap().exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_enforces_file_and_total_limits() {
+        let root = scratch("limits");
+        let mut c = Cache::open_with_limits(&root, 5, 5).unwrap();
+        assert!(c.begin(1, "aa", 6, "big.pdf").is_err());
+        let mut inc = c.begin(2, "bb", 5, "ok.pdf").unwrap();
+        inc.append(0, b"12345").unwrap();
+        // 5 байт уже заняты незавершённой передачей — второй файл не помещается.
+        let err = match c.begin(3, "cc", 5, "second.pdf") {
+            Ok(_) => panic!("лимит кэша не сработал"),
+            Err(e) => e,
+        };
+        assert!(err.contains("кэш заполнен"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_cleans_stale_parts_and_detects_missing_object() {
+        let root = scratch("stale");
+        let mut c = Cache::open(&root).unwrap();
+        let path = ingest(&mut c, 1, "x.pdf", b"data").unwrap();
+        std::fs::write(root.join("incoming/99.part"), b"partial").unwrap();
+        let c = Cache::open(&root).unwrap();
+        assert!(!root.join("incoming/99.part").exists());
+        assert!(c.is_ready(&hex(&Sha256::digest(b"data")), 4));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!c.is_ready(&hex(&Sha256::digest(b"data")), 4));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_manual_clear_only_touches_managed_directory() {
+        let root = scratch("clear");
+        let outside = scratch("clear_src");
+        let src = outside.join("user.pdf");
+        std::fs::write(&src, b"user data").unwrap();
+        let mut c = Cache::open(&root).unwrap();
+        ingest(&mut c, 1, "x.pdf", b"cached").unwrap();
+        c.clear().unwrap();
+        assert_eq!(c.stats().0, 0);
+        assert!(src.exists(), "исходный пользовательский файл не удаляется");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn chunk_header_roundtrip_and_validation() {
+        let buf = encode_chunk(42, 1024, b"abc");
+        let (id, off, data) = decode_chunk(&buf).unwrap();
+        assert_eq!((id, off, data), (42, 1024, &b"abc"[..]));
+        assert!(decode_chunk(b"PFT1").is_err());
+        assert!(decode_chunk(b"XXXX\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0x").is_err());
+        let empty = encode_chunk(1, 0, b"");
+        assert!(decode_chunk(&empty).is_err());
+        let too_big = encode_chunk(1, 0, &vec![0u8; CHUNK_BYTES + 1]);
+        assert!(decode_chunk(&too_big).is_err());
+    }
+
+    #[test]
+    fn only_supported_extensions_are_used_in_object_names() {
+        assert_eq!(safe_ext("deck.pptx"), "pptx");
+        assert_eq!(safe_ext("clip.MP4"), "mp4");
+        assert_eq!(safe_ext("script.exe"), "");
+        assert_eq!(safe_ext("../../evil.pdf"), "pdf");
+        let root = scratch("ext");
+        let c = Cache::open(&root).unwrap();
+        let p = c.object_path("deadbeef", &safe_ext("run.exe"));
+        assert_eq!(p.file_name().unwrap(), "deadbeef");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_content_different_name_reuses_object_without_bytes() {
+        let root = scratch("same_content");
+        let data = b"identical payload";
+        let sha = hex(&Sha256::digest(data));
+        {
+            let mut c = Cache::open(&root).unwrap();
+            let path = ingest(&mut c, 1, "Первый.pptx", data).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+            // Второе имя с тем же содержимым: готовый объект уже существует.
+            let mut inc = c.begin(2, &sha, data.len() as u64, "Второй.pptx").unwrap();
+            inc.append(0, data).unwrap();
+            let same = finish(&mut c, inc).unwrap();
+            assert_eq!(same, path);
+            c.note_name(&sha, "Второй.pptx").unwrap();
+        }
+        let c = Cache::open(&root).unwrap();
+        assert_eq!(c.stats(), (1, data.len() as u64));
+        assert!(c.index.objects[&sha].name.ends_with("Второй.pptx"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_name_different_content_creates_new_object() {
+        let root = scratch("same_name");
+        let mut c = Cache::open(&root).unwrap();
+        let a = ingest(&mut c, 1, "Доклад.pdf", b"version one").unwrap();
+        let b = ingest(&mut c, 2, "Доклад.pdf", b"version two").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(c.stats().0, 2);
+        assert_eq!(std::fs::read(&a).unwrap(), b"version one");
+        assert_eq!(std::fs::read(&b).unwrap(), b"version two");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unicode_name_is_kept_as_metadata() {
+        let root = scratch("unicode");
+        let mut c = Cache::open(&root).unwrap();
+        let name = "Презентация «Отчёт» 2026.pptx";
+        let path = ingest(&mut c, 1, name, b"unicode").unwrap();
+        let sha = hex(&Sha256::digest(b"unicode"));
+        assert!(path.starts_with(root.join("objects")));
+        let c = Cache::open(&root).unwrap();
+        assert_eq!(c.index.objects[&sha].name, name);
+        assert_eq!(c.index.objects[&sha].ext, "pptx");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incomplete_part_is_never_ready_and_is_removed() {
+        let root = scratch("partial");
+        let data = b"0123456789";
+        let sha = hex(&Sha256::digest(data));
+        {
+            let mut c = Cache::open(&root).unwrap();
+            let mut inc = c.begin(5, &sha, data.len() as u64, "x.pdf").unwrap();
+            inc.append(0, &data[..4]).unwrap();
+            assert!(!c.is_ready(&sha, data.len() as u64));
+            assert!(root.join("incoming/5.part").exists());
+        }
+        assert!(!root.join("incoming/5.part").exists());
+        let c = Cache::open(&root).unwrap();
+        assert!(!c.is_ready(&sha, data.len() as u64));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_or_duplicate_block_fails_finish() {
+        let root = scratch("missing");
+        let data = b"abcdef";
+        let sha = hex(&Sha256::digest(data));
+        let mut c = Cache::open(&root).unwrap();
+        {
+            let mut inc = c.begin(6, &sha, data.len() as u64, "x.pdf").unwrap();
+            inc.append(0, b"abc").unwrap();
+            assert!(inc.append(0, b"abc").is_err(), "повторный блок отклоняется");
+            assert!(finish(&mut c, inc).is_err(), "недостающие байты не готовы");
+        }
+        assert_eq!(c.stats().0, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incoming_bytes_count_against_cache_limit() {
+        let root = scratch("incoming_limit");
+        let mut c = Cache::open_with_limits(&root, 10, 10).unwrap();
+        let inc = c.begin(1, "aa", 8, "a.pdf").unwrap();
+        // 8 из 10 заняты незавершённой передачей — второй файл не помещается.
+        let err = match c.begin(2, "bb", 5, "b.pdf") {
+            Ok(_) => panic!("лимит с учётом incoming не сработал"),
+            Err(e) => e,
+        };
+        assert!(err.contains("кэш заполнен"));
+        drop(inc);
+        assert!(c.begin(2, "bb", 5, "b.pdf").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malicious_name_cannot_escape_objects_directory() {
+        let root = scratch("traversal");
+        let mut c = Cache::open(&root).unwrap();
+        let path = ingest(&mut c, 1, "../../../Windows/System32/evil.pdf", b"safe").unwrap();
+        assert!(path.starts_with(root.join("objects")));
+        assert!(!path.to_string_lossy().contains(".."));
+        assert_eq!(path.file_name().unwrap().to_string_lossy().len(), 64 + 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn index_recovers_from_objects_after_loss() {
+        let root = scratch("recover");
+        let data = b"recover me";
+        let sha = hex(&Sha256::digest(data));
+        {
+            let mut c = Cache::open(&root).unwrap();
+            ingest(&mut c, 1, "Доклад.pptx", data).unwrap();
+        }
+        std::fs::remove_file(root.join("index.json")).unwrap();
+        let c = Cache::open(&root).unwrap();
+        assert!(c.is_ready(&sha, data.len() as u64));
+        assert_eq!(c.stats(), (1, data.len() as u64));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn corrupt_with_same_metadata(path: &Path, replacement: &[u8]) {
+        let original_mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+        let mut f = OpenOptions::new().write(true).open(path).unwrap();
+        f.write_all(replacement).unwrap();
+        f.set_modified(original_mtime).unwrap();
+        drop(f);
+    }
+
+    #[test]
+    fn corrupted_object_with_same_size_and_mtime_is_not_ready() {
+        let root = scratch("corrupt_same_meta");
+        let data = b"valid data";
+        let sha = hex(&Sha256::digest(data));
+        let path = {
+            let mut c = Cache::open(&root).unwrap();
+            ingest(&mut c, 1, "deck.pptx", data).unwrap()
+        };
+        corrupt_with_same_metadata(&path, b"EVIL DATA!");
+        let c = Cache::open(&root).unwrap();
+        assert!(c.cached_candidate(&sha, data.len() as u64), "метаданные выглядят валидно");
+        assert!(!c.is_ready(&sha, data.len() as u64), "фактический SHA-256 должен выявить порчу");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lost_index_does_not_turn_corruption_into_ready() {
+        let root = scratch("lost_index_corrupt");
+        let data = b"cached payload";
+        let sha = hex(&Sha256::digest(data));
+        let path = {
+            let mut c = Cache::open(&root).unwrap();
+            ingest(&mut c, 1, "deck.pptx", data).unwrap()
+        };
+        corrupt_with_same_metadata(&path, b"BROKEN DATA!!!");
+        std::fs::remove_file(root.join("index.json")).unwrap();
+        let c = Cache::open(&root).unwrap();
+        assert!(c.cached_candidate(&sha, data.len() as u64));
+        assert!(!c.is_ready(&sha, data.len() as u64));
+
+        // Валидный объект после восстановления индекса остаётся Cached-кандидатом.
+        let root2 = scratch("lost_index_valid");
+        let sha2 = hex(&Sha256::digest(data));
+        {
+            let mut c = Cache::open(&root2).unwrap();
+            ingest(&mut c, 1, "deck.pptx", data).unwrap();
+        }
+        std::fs::remove_file(root2.join("index.json")).unwrap();
+        let c = Cache::open(&root2).unwrap();
+        assert!(c.is_ready(&sha2, data.len() as u64));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn invalid_index_entries_are_dropped_before_paths_are_used() {
+        let root = scratch("invalid_index");
+        std::fs::create_dir_all(root.join("objects")).unwrap();
+        std::fs::create_dir_all(root.join("incoming")).unwrap();
+        let malicious = format!(
+            r#"{{"objects":{{"../../escape":{{"name":"x.pdf","size":1,"ext":"pdf","mtime_ms":0}},"{}":{{"name":"ok.pdf","size":1,"ext":"pdf","mtime_ms":0}}}}}}"#,
+            "a".repeat(64)
+        );
+        std::fs::write(root.join("index.json"), malicious).unwrap();
+        let c = Cache::open(&root).unwrap();
+        assert_eq!(c.stats().0, 0, "записи без существующих объектов удалены");
+        assert!(!root.join("../../escape").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn index_path_directory_is_rejected() {
+        let root = scratch("index_dir");
+        std::fs::create_dir_all(root.join("objects")).unwrap();
+        std::fs::create_dir_all(root.join("incoming")).unwrap();
+        std::fs::create_dir_all(root.join("index.json")).unwrap();
+        assert!(Cache::open(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_reports_error_when_file_cannot_be_removed() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = scratch("clear_error");
+        let mut c = Cache::open(&root).unwrap();
+        let path = ingest(&mut c, 1, "x.pdf", b"locked").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let err = c.clear().unwrap_err();
+        assert!(err.contains("не удалось удалить"));
+        assert!(path.exists(), "открытый файл остался");
+        assert_eq!(c.stats().0, 1, "запись индекса для оставшегося файла сохранена");
+        drop(lock);
+        c.clear().unwrap();
+        assert_eq!(c.stats().0, 0);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_name_rejects_reserved_and_ads_forms() {
+        assert_eq!(meta_name("CON.pdf"), "_CON.pdf");
+        assert_eq!(meta_name("report.pdf:stream"), "report.pdf_stream");
+        assert!(!meta_name("../../evil.pdf").contains(".."));
+        let long = format!("{}.pptx", "я".repeat(400));
+        let safe = meta_name(&long);
+        assert!(safe.chars().count() <= 180);
+        assert!(safe.ends_with(".pptx"));
+    }
+
+    #[test]
+    fn different_cache_roots_are_isolated() {
+        let a_root = scratch("profile_a");
+        let b_root = scratch("profile_b");
+        let mut a = Cache::open(&a_root).unwrap();
+        let b = Cache::open(&b_root).unwrap();
+        let sha = ingest(&mut a, 1, "a.pptx", b"profile a").unwrap();
+        assert!(a.is_ready(&hex(&Sha256::digest(b"profile a")), 9));
+        assert!(!b.is_ready(&hex(&Sha256::digest(b"profile a")), 9));
+        assert!(!sha.starts_with(&b_root));
+        assert_eq!(b.stats().0, 0);
+        let _ = std::fs::remove_dir_all(&a_root);
+        let _ = std::fs::remove_dir_all(&b_root);
+    }
+}

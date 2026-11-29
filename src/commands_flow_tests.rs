@@ -141,6 +141,7 @@ pub(crate) fn test_app() -> App {
         switch_to: None,
         fleet: fleet::FleetState::default(),
         shutdown_begun: false,
+        fleet_last_materials: Vec::new(),
     }
 }
 

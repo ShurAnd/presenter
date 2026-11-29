@@ -869,6 +869,8 @@ struct App {
     fleet: fleet::FleetState,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
+    /// Последний опубликованный набор материалов Fleet (этап 3).
+    fleet_last_materials: Vec<fleet::sync::MaterialSource>,
 }
 
 impl App {
@@ -1073,6 +1075,7 @@ impl App {
             switch_to: None,
             fleet,
             shutdown_begun: false,
+            fleet_last_materials: Vec::new(),
         };
         // Постоянная TLS-идентичность и реестр доверия нужны только Controller.
         if app.mode == fleet::AppMode::Controller {
@@ -1313,6 +1316,7 @@ impl eframe::App for App {
         // Основной режим: события Fleet и классических подсистем разбираются
         // одновременно, независимо от выбранной вкладки.
         self.fleet_poll(ctx);
+        self.fleet_publish_materials();
         if self.mode == fleet::AppMode::Agent {
             // На случай встроенного запуска: компактный интерфейс агента.
             self.fleet_agent_ui(ctx);
@@ -1361,6 +1365,7 @@ impl eframe::App for App {
             egui::TopBottomPanel::bottom("preview").frame(preview_margin).show(ctx, |ui| self.preview_bar(ui, &view));
         }
         egui::CentralPanel::default().frame(margin).show(ctx, |ui| {
+            self.fleet_sync_notice(ui);
             self.tab_row(ui, &view);
             ui.add_space(6.0);
             match self.ui.tab {

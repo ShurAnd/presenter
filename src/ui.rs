@@ -952,6 +952,7 @@ impl App {
     }
 
     pub(crate) fn list(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
+        let sync_view = self.fleet.controller.sync.as_ref().map(|h| h.snapshot());
         egui::Frame::new()
             .fill(ui_surface())
             .stroke(egui::Stroke::new(1.0_f32, ui_line()))
@@ -1032,6 +1033,25 @@ impl App {
                         } else {
                             (format!("{info} · видео по ссылке: {}", it.linked.len()), INSERT)
                         };
+                        // Компактная готовность материала на подключённых Agent.
+                        let (info, col) = match sync_view
+                            .as_ref()
+                            .and_then(|s| s.files.get(&format!("i:{}", it.id)))
+                            .filter(|s| s.total > 0 || s.local_error)
+                        {
+                            Some(st) if st.local_error => {
+                                (format!("{info} · ошибка источника"), RED)
+                            }
+                            Some(st) if st.failed > 0 => {
+                                (format!("{info} · ошибка {}/{}", st.ready, st.total), RED)
+                            }
+                            Some(st) if st.active => {
+                                (format!("{info} · {}/{} · {}%", st.ready, st.total, st.percent), ui_accent())
+                            }
+                            Some(st) if st.hashing => (format!("{info} · подготовка"), col),
+                            Some(st) => (format!("{info} · {}/{}", st.ready, st.total), col),
+                            None => (info, col),
+                        };
                         let state_label = if is_active && is_sel {
                             "Текущий показ · Выбрано · "
                         } else if is_active {
@@ -1057,6 +1077,15 @@ impl App {
                             }
                         }
                         let resp = resp.on_hover_text(&it.name);
+                        let resp = if let Some(err) = sync_view
+                            .as_ref()
+                            .and_then(|s| s.files.get(&format!("i:{}", it.id)))
+                            .and_then(|s| s.last_error.clone())
+                        {
+                            resp.on_hover_text(format!("Передача файла: {err}"))
+                        } else {
+                            resp
+                        };
                         let resp = if !it.status.is_empty() {
                             resp.on_hover_text(&it.status)
                         } else if !it.linked.is_empty() {

@@ -13,7 +13,9 @@ pub mod enrollment;
 pub mod lab;
 pub mod protocol;
 pub mod registry;
+pub mod sync;
 pub mod tls;
+pub mod transfer;
 pub mod trust;
 #[cfg(test)]
 mod tests;
@@ -106,6 +108,10 @@ pub struct ControllerUi {
     pub delete_armed: Option<String>,
     pub control_pending: HashSet<String>,
     pub replace_identity_armed: bool,
+    /// Менеджер автоматической передачи материалов (этап 3).
+    pub sync: Option<sync::Handle>,
+    /// Остановленные менеджеры, ещё завершающие worker-потоки.
+    pub sync_closing: Vec<Arc<AtomicBool>>,
 }
 
 impl Default for ControllerUi {
@@ -143,6 +149,8 @@ impl Default for ControllerUi {
             delete_armed: None,
             control_pending: HashSet::new(),
             replace_identity_armed: false,
+            sync: None,
+            sync_closing: Vec::new(),
         }
     }
 }

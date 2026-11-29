@@ -483,12 +483,25 @@ impl Drop for ControllerHandle {
 }
 
 /// Запустить сервер. Ошибка привязки порта приходит событием `ServerError`.
+#[allow(dead_code)] // используется тестами; UI запускает сервер с менеджером синхронизации
 pub fn start(
     settings: ControllerSettings,
     identity: ControllerIdentity,
     security: Arc<SecurityStore>,
     ev: SyncSender<FleetEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
+) -> ControllerHandle {
+    start_with_sync(settings, identity, security, ev, wake, None)
+}
+
+/// Запуск сервера с менеджером автоматической синхронизации файлов (этап 3).
+pub fn start_with_sync(
+    settings: ControllerSettings,
+    identity: ControllerIdentity,
+    security: Arc<SecurityStore>,
+    ev: SyncSender<FleetEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
 ) -> ControllerHandle {
     let (req_tx, req_rx) = mpsc::channel(128);
     let manual_policy = Arc::new(AtomicBool::new(settings.manual_approval()));
@@ -527,7 +540,7 @@ pub fn start(
             }
         };
         runtime.block_on(run_server(
-            settings, identity, security, ev, wake, req_rx, c, n, s, policy, results.clone(), ops.clone(),
+            settings, identity, security, ev, wake, req_rx, c, n, s, policy, results.clone(), ops.clone(), sync,
         ));
         finish_control_ops(&results, &ops, Some(&ev_after), &wake_after, "сервер остановлен");
         d.store(true, Ordering::SeqCst);
@@ -759,6 +772,7 @@ async fn run_server(
     manual_policy: Arc<AtomicBool>,
     control_results: SharedControlResults,
     control_ops: SharedControlOps,
+    sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
 ) {
     let tls_config = match identity.server_config() {
         Ok(c) => c,
@@ -836,8 +850,9 @@ async fn run_server(
                 let auth_gate = auth_gate.clone();
                 let suppress_ack = settings.suppress_heartbeat_ack;
                 let policy = manual_policy.clone();
+                let sync = sync.clone();
                 tokio::spawn(async move {
-                    let _ = handle_conn(stream, peer.to_string(), ip, acceptor, security, tx, activity, permit, ip_slot, snapshot, suppress_ack, policy, limiter, auth_gate).await;
+                    let _ = handle_conn(stream, peer.to_string(), ip, acceptor, security, tx, activity, permit, ip_slot, snapshot, suppress_ack, policy, limiter, auth_gate, sync).await;
                 });
             }
             Some(internal) = internal_rx.recv() => {
@@ -1348,13 +1363,14 @@ async fn handle_conn(
     manual_policy: Arc<AtomicBool>,
     limiter: Arc<Mutex<RateLimiter>>,
     auth_gate: Arc<tokio::sync::Mutex<()>>,
+    sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
 ) -> Result<(), String> {
     let established = tokio::time::timeout(
         Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
-        establish(stream, &address, ip, acceptor, &security, &internal, &snapshot, manual_policy, &limiter, &auth_gate),
+        establish(stream, &address, ip, acceptor, &security, &internal, &snapshot, manual_policy, &limiter, &auth_gate, sync.is_some()),
     )
     .await;
-    let (hello, session, ws, out_rx, lease, kick_rx) = match established {
+    let (hello, session, ws, out_rx, out_tx, lease, kick_rx) = match established {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return Err(e),
         Err(_) => {
@@ -1365,7 +1381,7 @@ async fn handle_conn(
     // Авторизованная сессия больше не занимает слот неавторизованных.
     drop(permit);
     drop(ip_slot);
-    session_loop(hello, session, ws, out_rx, internal, activity, lease, kick_rx, suppress_heartbeat_ack).await
+    session_loop(hello, session, ws, out_rx, out_tx, internal, activity, lease, kick_rx, suppress_heartbeat_ack, sync).await
 }
 
 fn auth_reject_for(check: &AuthCheck) -> Option<(AuthRejectCode, String)> {
@@ -1409,12 +1425,14 @@ async fn establish(
     manual_policy: Arc<AtomicBool>,
     limiter: &Arc<Mutex<RateLimiter>>,
     auth_gate: &Arc<tokio::sync::Mutex<()>>,
+    controller_file_transfer: bool,
 ) -> Result<
     (
         super::protocol::AgentHello,
         u64,
         ServerWs,
         mpsc::Receiver<ControllerToAgent>,
+        mpsc::Sender<ControllerToAgent>,
         SessionLease,
         oneshot::Receiver<DisconnectReason>,
     ),
@@ -1470,7 +1488,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone() };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -1703,7 +1721,7 @@ async fn establish(
         .send(Internal::Register {
             record,
             generation: trusted_generation,
-            tx: out_tx,
+            tx: out_tx.clone(),
             kick: kick_tx,
             reply: reply_tx,
         })
@@ -1740,7 +1758,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -1750,7 +1768,67 @@ async fn establish(
         return Err(e);
     }
     jlog!("[FleetController] SESSION_OPEN id={} session={session}", hello.agent_id);
-    Ok((hello, session, ws, out_rx, lease, kick_rx))
+    Ok((hello, session, ws, out_rx, out_tx, lease, kick_rx))
+}
+
+/// Ограниченный набор отменённых transfer_id текущей сессии. Нужен, чтобы
+/// FileCancel не обгонял уже стоящий в очереди FileOffer/FileFinish/блоки.
+#[derive(Default)]
+struct CancelledTransfers {
+    entries: VecDeque<(u64, Instant)>,
+}
+
+impl CancelledTransfers {
+    fn mark(&mut self, transfer_id: u64) {
+        self.mark_at(transfer_id, Instant::now());
+    }
+
+    fn mark_at(&mut self, transfer_id: u64, now: Instant) {
+        self.prune_at(now);
+        self.entries.retain(|(id, _)| *id != transfer_id);
+        self.entries.push_back((transfer_id, now));
+        while self.entries.len() > super::sync::CANCELLED_MAX {
+            self.entries.pop_front();
+        }
+    }
+
+    fn contains(&mut self, transfer_id: u64) -> bool {
+        self.contains_at(transfer_id, Instant::now())
+    }
+
+    fn contains_at(&mut self, transfer_id: u64, now: Instant) -> bool {
+        self.prune_at(now);
+        self.entries.iter().any(|(id, _)| *id == transfer_id)
+    }
+
+    fn prune_at(&mut self, now: Instant) {
+        while self
+            .entries
+            .front()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) > super::sync::CANCELLED_TTL)
+        {
+            self.entries.pop_front();
+        }
+    }
+
+    fn drops_message(&mut self, msg: &ControllerToAgent) -> bool {
+        match msg {
+            ControllerToAgent::FileOffer { transfer_id, .. } => self.contains(*transfer_id),
+            _ => false,
+        }
+    }
+
+    fn drops_data(&mut self, data: &super::sync::SessionData) -> bool {
+        match data {
+            super::sync::SessionData::Chunk(bytes) => super::transfer::decode_chunk(bytes)
+                .map(|(id, _, _)| self.contains(id))
+                .unwrap_or(false),
+            super::sync::SessionData::Control(ControllerToAgent::FileFinish { transfer_id }) => {
+                self.contains(*transfer_id)
+            }
+            super::sync::SessionData::Control(_) => false,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1759,13 +1837,35 @@ async fn session_loop(
     session: u64,
     ws: ServerWs,
     mut out_rx: mpsc::Receiver<ControllerToAgent>,
+    out_tx: mpsc::Sender<ControllerToAgent>,
     internal: mpsc::Sender<Internal>,
     activity: mpsc::Sender<Internal>,
     mut lease: SessionLease,
     mut kick_rx: oneshot::Receiver<DisconnectReason>,
     suppress_heartbeat_ack: bool,
+    sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
 ) -> Result<(), String> {
     let (mut sink, mut stream) = ws.split();
+    // Данные файлов идут отдельным ограниченным каналом: управляющие
+    // сообщения не стоят за многогигабайтной передачей.
+    let (data_tx, mut data_rx) = mpsc::channel::<super::sync::SessionData>(8);
+    let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<super::sync::CancelRequest>();
+    let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<()>();
+    let mut cancelled = CancelledTransfers::default();
+    if let Some(sync) = &sync {
+        let _ = sync.send(super::sync::Input::AgentOnline {
+            agent_id: hello.agent_id.clone(),
+            session_id: session,
+            file_transfer: hello.capabilities.file_transfer,
+            io: super::sync::SessionIo {
+                ctrl: out_tx,
+                data: data_tx,
+                cancel: cancel_tx,
+                reset: reset_tx,
+                session_id: session,
+            },
+        });
+    }
     let mut last_seen = Instant::now();
     let mut last_activity_sent: Option<Instant> = None;
     let mut interval = tokio::time::interval(Duration::from_millis(500));
@@ -1783,6 +1883,9 @@ async fn session_loop(
                     let _ = sink_send(&mut sink, Message::Text(text.into())).await;
                 }
                 break Err(format!("сессия завершена: {}", reason.label()));
+            }
+            Some(()) = reset_rx.recv() => {
+                break Err("сессия сброшена: отмена не подтверждена Agent".to_string());
             }
             incoming = stream.next() => {
                 match incoming {
@@ -1814,6 +1917,38 @@ async fn session_loop(
                                 // Чужой AgentId в сообщении авторизованной сессии.
                                 break Err("некорректный AgentId в сообщении".to_string());
                             }
+                            Ok(AgentToController::FileOfferResult { transfer_id, agent_id, result }) if agent_id == hello.agent_id => {
+                                if let Some(sync) = &sync {
+                                    let _ = sync.send(super::sync::Input::Response {
+                                        agent_id,
+                                        session_id: session,
+                                        response: super::sync::TransferResponse::OfferResult { transfer_id, result },
+                                    });
+                                }
+                            }
+                            Ok(AgentToController::FileReady { transfer_id, agent_id, sha256 }) if agent_id == hello.agent_id => {
+                                if let Some(sync) = &sync {
+                                    let _ = sync.send(super::sync::Input::Response {
+                                        agent_id,
+                                        session_id: session,
+                                        response: super::sync::TransferResponse::Ready { transfer_id, sha256 },
+                                    });
+                                }
+                            }
+                            Ok(AgentToController::FileFailed { transfer_id, agent_id, reason }) if agent_id == hello.agent_id => {
+                                if let Some(sync) = &sync {
+                                    let _ = sync.send(super::sync::Input::Response {
+                                        agent_id,
+                                        session_id: session,
+                                        response: super::sync::TransferResponse::Failed { transfer_id, reason },
+                                    });
+                                }
+                            }
+                            Ok(AgentToController::FileOfferResult { .. })
+                            | Ok(AgentToController::FileReady { .. })
+                            | Ok(AgentToController::FileFailed { .. }) => {
+                                break Err("некорректный AgentId в сообщении передачи".to_string());
+                            }
                             Ok(AgentToController::Hello(_)) | Ok(AgentToController::Authenticate { .. })
                             | Ok(AgentToController::EnrollmentRequest { .. })
                             | Ok(AgentToController::CancelEnrollment { .. }) => {
@@ -1832,11 +1967,40 @@ async fn session_loop(
                     Some(Err(e)) => break Err(format!("соединение: {e}")),
                 }
             }
-            Some(msg) = out_rx.recv() => {
+            Some(req) = cancel_rx.recv() => {
+                cancelled.mark(req.transfer_id);
+                let msg = ControllerToAgent::FileCancel {
+                    transfer_id: req.transfer_id,
+                    reason: req.reason,
+                };
                 if let Ok(text) = encode(&msg) {
                     if let Err(e) = sink_send(&mut sink, Message::Text(text.into())).await {
-                        break Err(format!("не удалось отправить команду: {e}"));
+                        break Err(format!("не удалось отправить отмену передачи: {e}"));
                     }
+                }
+            }
+            Some(msg) = out_rx.recv() => {
+                if !cancelled.drops_message(&msg) {
+                    if let Ok(text) = encode(&msg) {
+                        if let Err(e) = sink_send(&mut sink, Message::Text(text.into())).await {
+                            break Err(format!("не удалось отправить команду: {e}"));
+                        }
+                    }
+                }
+            }
+            Some(data) = data_rx.recv() => {
+                if cancelled.drops_data(&data) {
+                    continue;
+                }
+                let out = match data {
+                    super::sync::SessionData::Chunk(bytes) => Message::Binary(bytes.into()),
+                    super::sync::SessionData::Control(msg) => match encode(&msg) {
+                        Ok(text) => Message::Text(text.into()),
+                        Err(_) => continue,
+                    },
+                };
+                if let Err(e) = sink_send(&mut sink, out).await {
+                    break Err(format!("не удалось отправить данные сессии: {e}"));
                 }
             }
             _ = interval.tick() => {
@@ -1848,6 +2012,16 @@ async fn session_loop(
             }
         }
     };
+    // Прежде чем менеджер начнёт ждать завершения worker-потока, освобождаем
+    // приёмники: заблокированная отправка разблокируется и не оставит поток.
+    drop(data_rx);
+    drop(out_rx);
+    if let Some(sync) = &sync {
+        let _ = sync.send(super::sync::Input::AgentOffline {
+            agent_id: hello.agent_id.clone(),
+            session_id: session,
+        });
+    }
     let reason = result.err().unwrap_or_else(|| "соединение закрыто".to_string());
     lease.set_reason(&reason);
     lease.mark_offline();
@@ -1892,6 +2066,42 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn cancelled_offer_is_dropped_and_next_transfer_proceeds() {
+        use crate::fleet::protocol::FileMeta;
+        use crate::fleet::sync::SessionData;
+        let t = Instant::now();
+        let mut cancelled = CancelledTransfers::default();
+        cancelled.mark_at(7, t);
+        let meta = FileMeta { sha256: "a".repeat(64), size: 3, name: "x.pdf".into() };
+        assert!(cancelled.drops_message(&ControllerToAgent::FileOffer {
+            transfer_id: 7,
+            file: meta.clone(),
+        }));
+        // Следующая передача не должна отбрасываться.
+        assert!(!cancelled.drops_message(&ControllerToAgent::FileOffer {
+            transfer_id: 8,
+            file: meta,
+        }));
+        let old_chunk = crate::fleet::transfer::encode_chunk(7, 0, b"abc");
+        assert!(cancelled.drops_data(&SessionData::Chunk(old_chunk)));
+        let next_chunk = crate::fleet::transfer::encode_chunk(8, 0, b"abc");
+        assert!(!cancelled.drops_data(&SessionData::Chunk(next_chunk)));
+        assert!(cancelled.drops_data(&SessionData::Control(ControllerToAgent::FileFinish {
+            transfer_id: 7,
+        })));
+        assert!(!cancelled.drops_data(&SessionData::Control(ControllerToAgent::FileFinish {
+            transfer_id: 8,
+        })));
+        // Срок и объём служебного состояния ограничены.
+        assert!(cancelled.contains_at(7, t + crate::fleet::sync::CANCELLED_TTL));
+        assert!(!cancelled.contains_at(7, t + crate::fleet::sync::CANCELLED_TTL + Duration::from_millis(1)));
+        for i in 0..(crate::fleet::sync::CANCELLED_MAX + 20) {
+            cancelled.mark_at(1000 + i as u64, t);
+        }
+        assert!(cancelled.entries.len() <= crate::fleet::sync::CANCELLED_MAX);
     }
 
     #[test]
