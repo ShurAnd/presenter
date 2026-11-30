@@ -260,3 +260,59 @@ fn stale_queued_open_from_previous_session_is_not_executed_after_reconnect() {
     agent.stop();
     controller.stop();
 }
+
+#[test]
+fn slide_goto_and_actual_position_use_current_session() {
+    let (controller, _events, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let (agent, _agent_events) = start_agent(agent_settings(port, "slide-agent", "Slide Agent", false), SECRET);
+    wait_snapshot(&controller, 5.0, |s| s.agents.get("slide-agent").is_some_and(|a| a.state == AgentConnectionState::Online))
+        .expect("Agent не подключился");
+    let session = agent.current_session();
+    controller.go_to_slide(vec![("slide-agent".into(), session)], 201, 40, 7).unwrap();
+    let command = wait_presentation_command(&agent);
+    assert_eq!(command, (session, PresentationCommand::GoToSlide { operation_id: 201, show_id: 40, slide_number: 7 }));
+    let mut status = presentation_status(201, 40, PresentationPhase::Shown, presentation_file("deck.pptx"));
+    status.session_id = session;
+    status.current_slide = Some(7);
+    status.total_slides = Some(24);
+    status.state_seq = 4;
+    agent.publish_presentation(status);
+    wait_snapshot(&controller, 5.0, |s| {
+        s.presentations.get("slide-agent").is_some_and(|presentation| {
+            presentation.current_slide == Some(7)
+                && presentation.total_slides == Some(24)
+                && presentation.state_seq == 4
+                && presentation.session_id == session
+        })
+    })
+    .expect("фактическая позиция не доставлена Controller");
+    agent.stop();
+    controller.stop();
+}
+
+#[test]
+fn legacy_agent_does_not_receive_slide_commands() {
+    let (controller, events, addr) = start_controller(0);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let raw = rt.block_on(raw_auth(&addr, "legacy-slide", SECRET)).unwrap();
+    controller.go_to_slide(vec![("legacy-slide".into(), raw.session)], 202, 41, 2).unwrap();
+    let rejected = wait_controller(&events, 5.0, |event| {
+        matches!(event, FleetEvent::PresentationRejected { operation_id: 202, error, .. } if error.contains("синхронизацию"))
+    });
+    assert!(rejected.is_some(), "старый Agent не отклонён по slide_sync");
+    wait_snapshot(&controller, 5.0, |s| {
+        s.agents.get("legacy-slide").is_some_and(|a| a.state == AgentConnectionState::Online)
+    })
+    .expect("legacy Agent не подключился");
+    let mut ws = raw.ws.unwrap();
+    let result = rt.block_on(async {
+        tokio::time::timeout(Duration::from_millis(300), ws.next()).await
+    });
+    if let Ok(Some(Ok(Message::Text(text)))) = result {
+        let message: AgentToController = serde_json::from_str(text.as_str()).unwrap();
+        assert!(!matches!(message, AgentToController::PresentationState { .. }));
+    }
+    drop(ws);
+    controller.stop();
+}

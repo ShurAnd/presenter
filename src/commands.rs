@@ -113,6 +113,27 @@ impl App {
 
     /// Единая точка управления: клиент отправляет команду на сервер, иначе выполняем у себя.
     pub(crate) fn act(&mut self, cmd: Cmd) {
+        if self.show_control.active().is_some() {
+            match cmd {
+                Cmd::Next => {
+                    self.show_next();
+                    return;
+                }
+                Cmd::Prev => {
+                    self.show_prev();
+                    return;
+                }
+                Cmd::GoTo { page } => {
+                    self.show_go_to(page as u32 + 1);
+                    return;
+                }
+                Cmd::Close => {
+                    self.fleet_close_presentations();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.net.connected {
             if let Some(c) = &self.net.client {
                 c.send(CliReq::Cmd(cmd));

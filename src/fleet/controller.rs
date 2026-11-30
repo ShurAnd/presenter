@@ -397,6 +397,10 @@ impl ControllerHandle {
         self.send_presentation(targets, PresentationCommand::Close { operation_id, show_id })
     }
 
+    pub fn go_to_slide(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64, slide_number: u32) -> Result<(), String> {
+        self.send_presentation(targets, PresentationCommand::GoToSlide { operation_id, show_id, slide_number })
+    }
+
     fn next_op(&self) -> u64 {
         self.next_op.fetch_add(1, Ordering::SeqCst)
     }
@@ -618,6 +622,7 @@ enum Internal {
     Closed { agent_id: String, session_id: u64, error: String },
     Result { agent_id: String, session_id: u64, command_id: u64, status: CommandOutcome, message: String },
     Presentation { agent_id: String, session_id: u64, status: PresentationStatus },
+    PresentationRejected { agent_id: String, session_id: u64, operation_id: u64, show_id: u64, error: String },
     Rejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
 }
 
@@ -1045,6 +1050,11 @@ async fn run_server(
                         snapshot_presentation(&snapshot, &agent_id, session_id, status.clone());
                         emit(&ev, &wake, FleetEvent::PresentationState { agent_id, status });
                     }
+                    Internal::PresentationRejected { agent_id, session_id, operation_id, show_id, error } => {
+                        emit(&ev, &wake, FleetEvent::PresentationRejected {
+                            agent_id, session_id, operation_id, show_id, error,
+                        });
+                    }
                     Internal::Rejected { agent_id, name, address, reason, incompatible } => {
                         jlog!("[FleetController] Агент отклонён: {agent_id} — {reason}");
                         emit(&ev, &wake, FleetEvent::AgentRejected { agent_id, name, address, reason, incompatible });
@@ -1267,10 +1277,15 @@ async fn run_server(
                         for (id, bound_session) in targets {
                             let session = sessions.get(&id);
                             let current_session = session.map_or(0, |s| s.session_id);
+                            let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
                             let supported = snapshot_lock(&snapshot)
                                 .agents
                                 .get(&id)
-                                .is_some_and(|rec| rec.capabilities.remote_show && rec.session_id == current_session);
+                                .is_some_and(|rec| {
+                                    rec.capabilities.remote_show
+                                        && (!needs_slide_sync || rec.capabilities.slide_sync)
+                                        && rec.session_id == current_session
+                                });
                             let rejection = if bound_session == 0 || session.is_none() {
                                 Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
                             } else if current_session != bound_session {
@@ -1278,7 +1293,11 @@ async fn run_server(
                             } else if security.session_state(&id) != SessionState::Allowed {
                                 Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
                             } else if !supported {
-                                Some("эта сборка Agent не поддерживает удалённый показ".to_string())
+                                Some(if needs_slide_sync {
+                                    "эта сборка Agent не поддерживает синхронизацию слайдов".into()
+                                } else {
+                                    "эта сборка Agent не поддерживает удалённый показ".into()
+                                })
                             } else {
                                 None
                             };
@@ -1585,7 +1604,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -1855,7 +1874,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -2015,6 +2034,15 @@ async fn session_loop(
                                     status.confirmed = true;
                                     if internal.send(Internal::Presentation {
                                         agent_id: hello.agent_id.clone(), session_id: session, status,
+                                    }).await.is_err() {
+                                        break Err("сервер остановлен".to_string());
+                                    }
+                                }
+                            }
+                            Ok(AgentToController::PresentationRejected { session_id, operation_id, show_id, error }) => {
+                                if session_id == session {
+                                    if internal.send(Internal::PresentationRejected {
+                                        agent_id: hello.agent_id.clone(), session_id, operation_id, show_id, error,
                                     }).await.is_err() {
                                         break Err("сервер остановлен".to_string());
                                     }

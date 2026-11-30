@@ -4,6 +4,8 @@ use fleet::protocol::{
     FileMeta, PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
 };
 
+const GOTO_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
 enum AgentShowEvent {
     Ppt(u64, ppt::PptEvent),
     Esc,
@@ -58,6 +60,13 @@ struct QueuedOpen {
     file: FileMeta,
     resolve: Receiver<Result<PathBuf, String>>,
     pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GotoRequest {
+    operation_id: u64,
+    show_id: u64,
+    slide: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +147,9 @@ pub(crate) struct AgentShow {
     finishing: Option<AgentPresentation>,
     queued_open: Option<QueuedOpen>,
     resolving: Option<(u64, Receiver<Result<PathBuf, String>>)>,
+    /// Последняя цель заменяет ожидающую более старую, не создавая серию COM-переходов.
+    desired_goto: Option<GotoRequest>,
+    goto_in_flight: Option<(GotoRequest, Instant)>,
     com_seq: u64,
     status: PresentationStatus,
     dirty: bool,
@@ -155,6 +167,8 @@ pub(crate) struct AgentShow {
     main_minimized: bool,
     activate_seq: u64,
     activation_in_flight: Option<u64>,
+    /// Последняя Close сохраняется до освобождения и предыдущего, и нового показа.
+    last_close_operation: u64,
     focus_polled: Instant,
     esc_at: Option<Instant>,
 }
@@ -179,6 +193,8 @@ impl AgentShow {
             finishing: None,
             queued_open: None,
             resolving: None,
+            desired_goto: None,
+            goto_in_flight: None,
             com_seq: 0,
             status: PresentationStatus::idle(),
             dirty: true,
@@ -196,6 +212,7 @@ impl AgentShow {
             main_minimized: false,
             activate_seq: 0,
             activation_in_flight: None,
+            last_close_operation: 0,
             focus_polled: Instant::now(),
             esc_at: None,
         }
@@ -235,7 +252,11 @@ impl AgentShow {
     }
 
     pub(crate) fn take_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.dirty)
+        let dirty = std::mem::take(&mut self.dirty);
+        if dirty {
+            self.status.state_seq = self.status.state_seq.wrapping_add(1).max(1);
+        }
+        dirty
     }
 
     pub(crate) fn handle(&mut self, session_id: u64, command: PresentationCommand, agent: &AgentHandle) {
@@ -254,7 +275,41 @@ impl AgentShow {
                 self.open(operation_id, show_id, file, agent);
             }
             PresentationCommand::Close { operation_id, show_id } => self.close(operation_id, show_id),
+            PresentationCommand::GoToSlide { operation_id, show_id, slide_number } => {
+                self.go_to_slide(session_id, operation_id, show_id, slide_number, agent)
+            }
         }
+    }
+
+    fn go_to_slide(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+        agent: &AgentHandle,
+    ) {
+        let current = self.current.as_ref();
+        let available = current.is_some_and(|current| current.show_id == show_id && !current.closing)
+            || self.queued_open.as_ref().is_some_and(|queued| queued.show_id == show_id);
+        if !available {
+            agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к активному показу".into());
+            return;
+        }
+        if slide_number == 0 || self.status.total_slides.is_some_and(|total| slide_number > total) {
+            agent.reject_presentation(session_id, operation_id, show_id, "номер слайда вне допустимого диапазона".into());
+            return;
+        }
+        let request = GotoRequest { operation_id, show_id, slide: slide_number };
+        if self.desired_goto == Some(request) || self.goto_in_flight.is_some_and(|(current, _)| current == request) {
+            return;
+        }
+        self.desired_goto = Some(request);
+        self.status.operation_id = operation_id;
+        self.status.show_id = show_id;
+        self.status.error = None;
+        self.dirty = true;
+        jlog!("[AgentShow] GOTO_ACCEPTED operation={operation_id} show={show_id} slide={slide_number}");
     }
 
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
@@ -312,6 +367,7 @@ impl AgentShow {
     }
 
     fn ack_existing(&mut self, operation_id: u64, show_id: u64, file: FileMeta) {
+        self.reset_goto();
         let matches = |candidate: &FileMeta| same_material(candidate, &file);
         let target_queued = self
             .queued_open
@@ -404,6 +460,10 @@ impl AgentShow {
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
     ) {
+        self.reset_goto();
+        if self.current.is_none() && self.finishing.is_none() {
+            self.last_close_operation = 0;
+        }
         if self.current.is_some() {
             self.retire_current();
         }
@@ -477,6 +537,8 @@ impl AgentShow {
             return;
         }
         let Some(queued) = self.queued_open.take() else { return };
+        self.last_close_operation = 0;
+        self.reset_goto();
         let com_gen = self.next_com_gen();
         let mut current = AgentPresentation::new(
             queued.operation_id,
@@ -509,8 +571,10 @@ impl AgentShow {
     }
 
     fn close(&mut self, operation_id: u64, show_id: u64) {
+        self.reset_goto();
         self.dirty = true;
         if show_id == 0 {
+            self.last_close_operation = operation_id;
             if let Some(queued) = self.queued_open.take() {
                 self.unpin_file(&queued.file, queued.pinned);
             }
@@ -526,6 +590,7 @@ impl AgentShow {
         }
         let queued_matches = self.queued_open.as_ref().is_some_and(|q| q.show_id == show_id);
         if queued_matches {
+            self.last_close_operation = operation_id;
             if let Some(queued) = self.queued_open.take() {
                 self.unpin_file(&queued.file, queued.pinned);
             }
@@ -543,6 +608,7 @@ impl AgentShow {
         }
         let finishing_matches = self.finishing.as_ref().is_some_and(|f| f.show_id == show_id);
         if finishing_matches {
+            self.last_close_operation = operation_id;
             if let Some(finishing) = self.finishing.as_mut() {
                 finishing.close_posted = false;
                 if self.current.is_none() {
@@ -564,6 +630,7 @@ impl AgentShow {
     }
 
     pub(crate) fn close_local(&mut self) {
+        self.reset_goto();
         if let Some(queued) = self.queued_open.take() {
             self.unpin_file(&queued.file, queued.pinned);
         }
@@ -571,6 +638,7 @@ impl AgentShow {
             let (op, show) = (current.operation_id, current.show_id);
             self.begin_close(op, show);
         } else if self.finishing.is_some() {
+            self.last_close_operation = self.finishing.as_ref().map_or(0, |finishing| finishing.operation_id);
             if let Some(finishing) = self.finishing.as_mut() {
                 finishing.close_posted = false;
             }
@@ -581,6 +649,7 @@ impl AgentShow {
     fn begin_close(&mut self, operation_id: u64, show_id: u64) {
         let Some(current) = self.current.as_mut() else { return };
         self.resolving = None;
+        self.last_close_operation = operation_id;
         current.closing = true;
         current.close_operation = operation_id;
         let net_show = current.show_id;
@@ -627,7 +696,11 @@ impl AgentShow {
         self.clear_stage();
         if let Some(finishing) = &self.finishing {
             self.status = PresentationStatus::idle();
-            self.status.operation_id = finishing.operation_id;
+            self.status.operation_id = if self.last_close_operation != 0 {
+                self.last_close_operation
+            } else {
+                finishing.operation_id
+            };
             self.status.show_id = finishing.show_id;
             self.status.file = Some(finishing.file.clone());
             self.status.phase = if finishing.failure.is_some() {
@@ -657,7 +730,11 @@ impl AgentShow {
         if self.current.is_none() {
             self.clear_stage();
             self.status = PresentationStatus::idle();
-            self.status.operation_id = old.operation_id;
+            self.status.operation_id = if self.last_close_operation != 0 {
+                self.last_close_operation
+            } else {
+                old.operation_id
+            };
             self.status.show_id = old.show_id;
             self.status.file = Some(old.file);
             if let Some(error) = old.failure {
@@ -668,7 +745,15 @@ impl AgentShow {
         self.dirty = true;
     }
 
+    fn reset_goto(&mut self) {
+        self.desired_goto = None;
+        self.goto_in_flight = None;
+    }
+
     fn clear_stage(&mut self) {
+        self.reset_goto();
+        self.status.current_slide = None;
+        self.status.total_slides = None;
         self.stage_visible = false;
         self.stage_sent = false;
         self.stage_top = None;
@@ -800,7 +885,10 @@ impl AgentShow {
         };
         match launch_step(phase, input) {
             LaunchStep::Wait(ms) => ctx.request_repaint_after(Duration::from_millis(ms)),
-            LaunchStep::Idle => self.poll_focus(),
+            LaunchStep::Idle => {
+                self.poll_focus();
+                self.poll_goto();
+            }
             LaunchStep::RequestMinimize => {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
                 self.main_minimized = true;
@@ -941,9 +1029,11 @@ impl AgentShow {
             return;
         }
         match event {
-            ppt::PptEvent::Ready(_, hwnd) => {
+            ppt::PptEvent::Ready(total, hwnd) => {
                 if let Some(current) = self.current.as_mut().filter(|current| current.com_gen == gen) {
                     current.hwnd = hwnd;
+                    self.status.total_slides = u32::try_from(total).ok();
+                    self.dirty = true;
                     if current.closing {
                         return;
                     }
@@ -1029,12 +1119,82 @@ impl AgentShow {
                     }
                 }
             }
-            ppt::PptEvent::Pos(..)
-            | ppt::PptEvent::Slide(_)
+            ppt::PptEvent::Pos(current, total) => self.update_position(current, total),
+            ppt::PptEvent::Slide(_)
             | ppt::PptEvent::Zoom(_)
             | ppt::PptEvent::ZoomFailed(_)
             | ppt::PptEvent::Media(..)
             | ppt::PptEvent::ActivateCompleted { .. } => {}
+        }
+    }
+
+    fn update_position(&mut self, current: usize, total: usize) {
+        let current = u32::try_from(current).ok();
+        let total = u32::try_from(total).ok();
+        let changed = self.status.current_slide != current || self.status.total_slides != total;
+        self.status.current_slide = current;
+        self.status.total_slides = total;
+        if let Some((pending, _)) = self.goto_in_flight {
+            if current == Some(pending.slide) {
+                self.goto_in_flight = None;
+                self.status.operation_id = pending.operation_id;
+                self.status.error = None;
+                if self.desired_goto == Some(pending) {
+                    self.desired_goto = None;
+                }
+            }
+        }
+        if changed || self.goto_in_flight.is_none() {
+            self.dirty = true;
+        }
+    }
+
+    fn poll_goto(&mut self) {
+        let now = Instant::now();
+        if let Some((pending, deadline)) = self.goto_in_flight {
+            if now >= deadline {
+                self.goto_in_flight = None;
+                self.status.operation_id = pending.operation_id;
+                self.status.error = if self.desired_goto.is_some() {
+                    None
+                } else {
+                    Some("фактический переход PowerPoint не подтверждён".into())
+                };
+                self.dirty = true;
+            } else {
+                return;
+            }
+        }
+        let Some(request) = self.desired_goto else { return };
+        let Some(current) = self.current.as_ref() else { return };
+        if current.closing || current.phase != PptPhase::Shown || current.show_id != request.show_id {
+            return;
+        }
+        if self.status.current_slide == Some(request.slide) {
+            self.desired_goto = None;
+            self.goto_in_flight = None;
+            self.status.operation_id = request.operation_id;
+            self.status.error = None;
+            self.dirty = true;
+            return;
+        }
+        self.desired_goto = None;
+        match self.host.goto_checked(current.com_gen, request.slide as usize) {
+            Ok(()) => {
+                self.goto_in_flight = Some((request, now + GOTO_CONFIRM_TIMEOUT));
+                self.status.operation_id = request.operation_id;
+                self.status.error = None;
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] GOTO_POSTED operation={} show={} slide={} com_gen={}",
+                    request.operation_id, request.show_id, request.slide, current.com_gen
+                );
+            }
+            Err(error) => {
+                self.status.operation_id = request.operation_id;
+                self.status.error = Some(format!("переход не поставлен: {error}"));
+                self.dirty = true;
+            }
         }
     }
 
@@ -1133,6 +1293,7 @@ impl AgentShow {
 
     pub(crate) fn stop_async(&mut self) -> Option<Receiver<()>> {
         self.stopping = true;
+        self.reset_goto();
         self.resolving = None;
         if let Some(queued) = self.queued_open.take() {
             self.unpin_file(&queued.file, queued.pinned);
@@ -1416,6 +1577,9 @@ mod tests {
         assert!(show.current.is_none(), "B без COM можно снять сразу");
         assert!(show.finishing.is_some(), "ресурсы A не освобождаются закрытием B");
         assert_eq!(show.status.phase, PresentationPhase::Closing, "нельзя показывать ложный Idle");
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.operation_id, 3, "Close B подтверждается после полного освобождения A");
     }
 
     #[test]
@@ -1452,5 +1616,42 @@ mod tests {
         assert_eq!(show.current.as_ref().unwrap().show_id, 10);
         assert_ne!(first, second, "локальное поколение COM не должно повторяться");
         assert!(second > first);
+    }
+
+    #[test]
+    fn actual_slide_is_not_invented_and_state_sequence_is_monotonic() {
+        let mut show = empty_show();
+        assert_eq!(show.status.current_slide, None);
+        show.status.state_seq = 9;
+        assert!(show.take_dirty());
+        assert_eq!(show.status.state_seq, 10);
+        show.update_position(3, 12);
+        assert_eq!(show.status.current_slide, Some(3));
+        assert_eq!(show.status.total_slides, Some(12));
+    }
+
+    #[test]
+    fn goto_confirmation_requires_actual_target_not_older_position() {
+        let mut show = empty_show();
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5 };
+        show.goto_in_flight = Some((request, Instant::now() + GOTO_CONFIRM_TIMEOUT));
+        show.update_position(4, 10);
+        assert!(show.goto_in_flight.is_some());
+        show.update_position(5, 10);
+        assert!(show.goto_in_flight.is_none());
+        assert_eq!(show.status.operation_id, 44);
+        assert_eq!(show.status.error, None);
+    }
+
+    #[test]
+    fn transition_while_starting_is_deferred_and_close_clears_it() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.desired_goto = Some(GotoRequest { operation_id: 7, show_id: 10, slide: 4 });
+        show.poll_goto();
+        assert!(show.desired_goto.is_some(), "Preparing не вызывает COM");
+        show.close(2, 10);
+        assert_eq!(show.desired_goto, None);
+        assert_eq!(show.goto_in_flight, None);
     }
 }

@@ -22,6 +22,7 @@ mod registry;
 mod pdfium_bundle;
 mod render;
 mod screen;
+mod show_coordinator;
 mod stage;
 mod theme;
 mod ui;
@@ -868,6 +869,8 @@ struct App {
     switch_to: Option<fleet::AppMode>,
     /// Подсистема агентов показа (изолирована от классической сети и Vinteo).
     fleet: fleet::FleetState,
+    /// Выбор целей и активная группа синхронного показа.
+    show_control: show_coordinator::ShowCoordinator,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
     /// Последний опубликованный набор материалов Fleet (этап 3).
@@ -1075,6 +1078,7 @@ impl App {
             mode,
             switch_to: None,
             fleet,
+            show_control: show_coordinator::ShowCoordinator::default(),
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
         };
@@ -1318,6 +1322,7 @@ impl eframe::App for App {
         // одновременно, независимо от выбранной вкладки.
         self.fleet_poll(ctx);
         self.fleet_publish_materials();
+        self.show_control_tick();
         if self.mode == fleet::AppMode::Agent {
             // На случай встроенного запуска: компактный интерфейс агента.
             self.fleet_agent_ui(ctx);
@@ -1369,6 +1374,9 @@ impl eframe::App for App {
             self.fleet_sync_notice(ui);
             self.tab_row(ui, &view);
             ui.add_space(6.0);
+            if self.ui.tab == Tab::List {
+                self.show_target_panel(ui);
+            }
             match self.ui.tab {
                 Tab::List => self.list(ui, &view),
                 Tab::Player => self.player_panel(ui, &view),

@@ -141,6 +141,7 @@ pub(crate) fn test_app() -> App {
         mode: fleet::AppMode::Controller,
         switch_to: None,
         fleet: fleet::FleetState::default(),
+        show_control: show_coordinator::ShowCoordinator::default(),
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),
     }

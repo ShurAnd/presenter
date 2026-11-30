@@ -44,10 +44,17 @@ fn preserves_shown_state(
     })
 }
 
+#[cfg(test)]
 fn close_presentation_target(
     status: Option<&fleet::protocol::PresentationStatus>,
     pending: Option<&fleet::PendingPresentation>,
 ) -> Option<(u64, u64)> {
+    if let Some(pending) = pending.filter(|pending| {
+        pending.kind == fleet::PendingPresentationKind::Open && pending.show_id != 0 && pending.error.is_none()
+    }) {
+        // A → Open B → Close должен отменить ожидающий B, а не закрывать только A.
+        return Some((pending.session_id, pending.show_id));
+    }
     if let Some(status) = status {
         if status.phase.is_active()
             || status.phase == fleet::protocol::PresentationPhase::Failed
@@ -195,6 +202,7 @@ impl App {
                     if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
                         pending.error.get_or_insert_with(|| "соединение прервано до подтверждения".into());
                     }
+                    self.show_control.on_offline(&agent_id, session_id);
                     jlog!("[FleetController] REGISTRY_OFFLINE id={agent_id} session={session_id} reason={error}");
                 }
                 FleetEvent::AgentRejected { agent_id, name, address, reason, incompatible } => {
@@ -227,6 +235,7 @@ impl App {
                                 pending.error = Some(error.clone());
                             }
                         }
+                        self.show_control.on_reject(&agent_id, session_id, operation_id, error.clone());
                         jlog!(
                             "[FleetController] PRESENTATION_REJECTED_UI agent={agent_id} operation={operation_id} show={show_id} reason={error}"
                         );
@@ -241,6 +250,8 @@ impl App {
                         .find(|a| a.agent_id == agent_id)
                         .map(|a| a.session_id);
                     if current == Some(status.session_id) {
+                        let navigation = self.show_control.on_status(&agent_id, &status, Instant::now());
+                        self.dispatch_navigation_plan(navigation);
                         let mut resolve_pending = false;
                         if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
                             if pending_matches(pending, status.session_id, status.operation_id, status.show_id) {
@@ -659,20 +670,14 @@ impl App {
         }
     }
 
-    fn next_presentation_ids(&mut self) -> (u64, u64) {
-        (next_presentation_id(), next_presentation_id())
-    }
-
     pub(crate) fn fleet_open_selected_presentation(&mut self) {
         let Some(id) = self.ui.selected else {
             self.ui.status = "Выберите презентацию PowerPoint".into();
-            jlog!("[FleetController] PRESENTATION_OPEN_SKIPPED no_selection");
             return;
         };
         let Some(item) = self.session.items.iter().find(|it| it.id == id) else { return };
         if !fleet::transfer::is_powerpoint_name(&item.name) {
-            self.ui.status = "Удалённый показ на этом этапе поддерживает только PowerPoint".into();
-            jlog!("[FleetController] PRESENTATION_OPEN_SKIPPED not_powerpoint item={id}");
+            self.ui.status = "Групповой показ поддерживает только PowerPoint".into();
             return;
         }
         let Some(sync) = &self.fleet.controller.sync else {
@@ -681,97 +686,129 @@ impl App {
         };
         let snapshot = sync.snapshot();
         let material = snapshot.materials.get(&format!("i:{id}"));
-        let file = material.and_then(|m| m.file.clone());
-        let mut recipients: Vec<(String, u64)> = Vec::new();
+        let Some(file) = material.and_then(|m| m.file.clone()) else {
+            self.ui.status = "Материал ещё не подготовлен: дождитесь вычисления SHA-256".into();
+            return;
+        };
+        let selected = self.show_control.selected_targets().clone();
+        let mut seeds = Vec::new();
+        let mut skipped = 0usize;
         for agent in self.fleet.registry.agents() {
-            if agent.state != fleet::registry::AgentConnectionState::Online || !agent.capabilities.remote_show {
+            if !selected.contains(&agent.agent_id) {
                 continue;
             }
-            if file.is_some() && material.and_then(|m| m.agents.get(&agent.agent_id)).is_some_and(|s| s.ready) {
-                recipients.push((agent.agent_id.clone(), agent.session_id));
+            let ready = material.and_then(|m| m.agents.get(&agent.agent_id)).is_some_and(|s| s.ready);
+            if agent.state != AgentConnectionState::Online
+                || !agent.capabilities.remote_show
+                || agent.capabilities.powerpoint == fleet::protocol::Capability::Unavailable
+                || !ready
+            {
+                skipped += 1;
+                continue;
             }
+            seeds.push(show_coordinator::ParticipantSeed {
+                agent_id: agent.agent_id.clone(),
+                session_id: agent.session_id,
+                show_id: next_presentation_id(),
+                slide_sync: agent.capabilities.slide_sync,
+            });
         }
-        let known = self.fleet.registry.agents().len();
-        let skipped = known.saturating_sub(recipients.len());
-        let Some(file) = file else {
-            self.ui.status = "Материал ещё не подготовлен: дождитесь вычисления SHA-256".into();
-            jlog!("[FleetController] PRESENTATION_OPEN_SKIPPED material_not_prepared item={id}");
-            return;
-        };
-        if recipients.is_empty() {
-            self.ui.status = "Нет подключённых Agent с поддержкой показа и готовым материалом".into();
-            jlog!("[FleetController] PRESENTATION_OPEN_SKIPPED no_ready_agents item={id}");
+        let local = self.show_control.local_selected();
+        if local {
+            seeds.push(show_coordinator::ParticipantSeed {
+                agent_id: show_coordinator::LOCAL_TARGET.into(),
+                session_id: 0,
+                show_id: self.session.show_gen.saturating_add(1),
+                slide_sync: true,
+            });
+        }
+        if seeds.is_empty() {
+            self.ui.status = if selected.is_empty() && !local {
+                "Выберите устройства на панели «Цели показа»".into()
+            } else {
+                "Ни одно выбранное устройство не готово к показу".into()
+            };
             return;
         }
-        let sent = recipients.len();
-        let (operation_id, show_id) = self.next_presentation_ids();
-        let Some(handle) = &self.fleet.controller.handle else {
+        let remote_count = seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET).count();
+        if remote_count > 0 && self.fleet.controller.handle.is_none() {
             self.ui.status = "Fleet-сервер не запущен".into();
             return;
-        };
-        let targets = recipients.clone();
-        match handle.open_presentation(targets, operation_id, show_id, file) {
-            Ok(()) => {
-                let now = Instant::now();
-                for (agent_id, session_id) in recipients {
-                    jlog!(
-                        "[FleetController] PRESENTATION_OPEN_SENT agent={agent_id} session={session_id} operation={operation_id} show={show_id}"
-                    );
-                    self.fleet.controller.pending_presentations.insert(agent_id, fleet::PendingPresentation {
-                        session_id,
-                        operation_id,
-                        show_id,
-                        kind: fleet::PendingPresentationKind::Open,
-                        accepted: false,
-                        ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
-                        result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
-                        error: None,
-                    });
-                }
-                self.ui.status = if skipped == 0 {
-                    format!("Запуск отправлен: {sent} Agent; ожидается подтверждение приёма и показа")
-                } else {
-                    format!(
-                        "Запуск отправлен: {sent} Agent; пропущено {skipped} (офлайн, нет поддержки или материал не готов)"
-                    )
-                };
-            }
-            Err(e) => {
-                jlog!("[FleetController] PRESENTATION_OPEN_FAILED operation={operation_id} show={show_id} reason={e}");
-                self.ui.status = format!("Удалённый запуск не отправлен: {e}");
+        }
+        let group_id = next_presentation_id();
+        let plan = self.show_control.start(group_id, file.clone(), seeds.clone());
+        if plan.close_local {
+            self.close_show();
+        }
+        for old in plan.close {
+            if let Some(handle) = &self.fleet.controller.handle {
+                let operation_id = next_presentation_id();
+                let _ = handle.close_presentation(vec![(old.agent_id.clone(), old.session_id)], operation_id, old.show_id);
             }
         }
+        let now = Instant::now();
+        let mut sent = 0usize;
+        for seed in seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET) {
+            let operation_id = next_presentation_id();
+            if let Some(handle) = &self.fleet.controller.handle {
+                match handle.open_presentation(vec![(seed.agent_id.clone(), seed.session_id)], operation_id, seed.show_id, file.clone()) {
+                    Ok(()) => sent += 1,
+                    Err(error) => {
+                        skipped += 1;
+                        jlog!("[FleetController] PRESENTATION_OPEN_FAILED agent={} reason={error}", seed.agent_id);
+                    }
+                }
+            }
+            self.fleet.controller.pending_presentations.insert(seed.agent_id.clone(), fleet::PendingPresentation {
+                session_id: seed.session_id,
+                operation_id,
+                show_id: seed.show_id,
+                kind: fleet::PendingPresentationKind::Open,
+                accepted: false,
+                ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
+                result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
+                error: None,
+            });
+        }
+        if local {
+            self.act(Cmd::Open { id });
+            if let Some(show) = &self.session.show {
+                self.show_control.on_local_position(Some(show.page as u32 + 1), Some(show.pages.max(1) as u32), now);
+            }
+        }
+        self.ui.status = if skipped == 0 {
+            format!("Группа {group_id}: запуск отправлен на {sent} Agent; локальный показ: {}", if local { "да" } else { "нет" })
+        } else {
+            format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}")
+        };
     }
 
     pub(crate) fn fleet_close_presentations(&mut self) {
-        let mut close: HashMap<String, (u64, u64)> = HashMap::new();
-        for agent in self.fleet.registry.agents() {
-            if agent.state != fleet::registry::AgentConnectionState::Online || !agent.capabilities.remote_show {
-                continue;
-            }
-            let status = self.fleet.controller.presentations.get(&agent.agent_id);
-            let pending = self.fleet.controller.pending_presentations.get(&agent.agent_id);
-            if let Some(target) = close_presentation_target(status, pending) {
-                close.insert(agent.agent_id.clone(), target);
-            }
-        }
-        if close.is_empty() {
-            self.ui.status = "На подключённых Agent нет активного или ожидающего удалённого показа".into();
+        let plan = self.show_control.close_active();
+        if plan.close.is_empty() && !plan.close_local {
+            self.ui.status = "Нет активной группы показа".into();
             return;
         }
-        let Some(handle) = &self.fleet.controller.handle else { return };
+        if plan.close_local {
+            self.close_show();
+        }
         let operation_id = next_presentation_id();
         let mut sent = 0usize;
         let mut failed = 0usize;
         let now = Instant::now();
-        for (agent_id, (session_id, show_id)) in close {
-            match handle.close_presentation(vec![(agent_id.clone(), session_id)], operation_id, show_id) {
+        for target in plan.close {
+            let Some(handle) = &self.fleet.controller.handle else { continue };
+            match handle.close_presentation(
+                vec![(target.agent_id.clone(), target.session_id)],
+                operation_id,
+                target.show_id,
+            ) {
                 Ok(()) => {
                     sent += 1;
-                    self.fleet.controller.pending_presentations.insert(agent_id, fleet::PendingPresentation {
-                        session_id,
+                    self.fleet.controller.pending_presentations.insert(target.agent_id.clone(), fleet::PendingPresentation {
+                        session_id: target.session_id,
                         operation_id,
-                        show_id,
+                        show_id: target.show_id,
                         kind: fleet::PendingPresentationKind::Close,
                         accepted: false,
                         ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
@@ -783,13 +820,192 @@ impl App {
             }
         }
         self.ui.status = if failed == 0 {
-            format!("Закрытие отправлено: {sent} Agent; ожидается подтверждение")
+            format!("Закрытие группы отправлено: {sent} Agent; локальное закрытие: {}", if plan.close_local { "да" } else { "нет" })
         } else {
-            format!("Закрытие отправлено: {sent}; ошибок очереди: {failed}")
+            format!("Закрытие группы: {sent}; ошибок очереди: {failed}")
         };
     }
 
+    fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
+        let mut failed = 0usize;
+        for command in plan.commands {
+            if let Some(handle) = &self.fleet.controller.handle {
+                if handle
+                    .go_to_slide(
+                        vec![(command.agent_id.clone(), command.session_id)],
+                        command.operation_id,
+                        command.show_id,
+                        command.slide_number,
+                    )
+                    .is_err()
+                {
+                    failed += 1;
+                }
+            }
+        }
+        if let Some(number) = plan.local_target {
+            if self.session.show.as_ref().is_some_and(Show::is_ppt) {
+                self.ppt.host.goto(number as usize);
+            }
+        }
+        if failed > 0 {
+            self.ui.status = format!("Не удалось отправить переход {failed} устройствам");
+        }
+    }
+
+    pub(crate) fn show_next(&mut self) {
+        let now = Instant::now();
+        let mut next = || next_presentation_id();
+        match self.show_control.next(now, &mut next) {
+            Ok(plan) => self.dispatch_navigation_plan(plan),
+            Err(error) => self.ui.status = error,
+        }
+    }
+
+    pub(crate) fn show_prev(&mut self) {
+        let now = Instant::now();
+        let mut next = || next_presentation_id();
+        match self.show_control.prev(now, &mut next) {
+            Ok(plan) => self.dispatch_navigation_plan(plan),
+            Err(error) => self.ui.status = error,
+        }
+    }
+
+    pub(crate) fn show_go_to(&mut self, number: u32) {
+        let now = Instant::now();
+        let mut next = || next_presentation_id();
+        match self.show_control.go_to(number, now, &mut next) {
+            Ok(plan) => self.dispatch_navigation_plan(plan),
+            Err(error) => self.ui.status = error,
+        }
+    }
+
+    pub(crate) fn show_synchronize(&mut self) {
+        let now = Instant::now();
+        let mut next = || next_presentation_id();
+        match self.show_control.synchronize(now, &mut next) {
+            Ok(plan) => {
+                let count = plan.commands.len();
+                self.dispatch_navigation_plan(plan);
+                self.ui.status = format!("Синхронизация запрошена: {count} Agent");
+            }
+            Err(error) => self.ui.status = error,
+        }
+    }
+
+    pub(crate) fn show_target_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.ui.selected else { return };
+        let Some(item) = self.session.items.iter().find(|item| item.id == id) else { return };
+        if !fleet::transfer::is_powerpoint_name(&item.name) {
+            return;
+        }
+        let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
+        let material_key = format!("i:{id}");
+        let material = snapshot.as_ref().and_then(|snapshot| snapshot.materials.get(&material_key));
+        let records = self.fleet.registry.agents().to_vec();
+        egui::CollapsingHeader::new("Цели показа")
+            .default_open(false)
+            .show(ui, |ui| {
+                let mut local = self.show_control.local_selected();
+                if ui.checkbox(&mut local, "Этот компьютер").changed() {
+                    self.show_control.set_local_selected(local);
+                }
+                let all = !records.is_empty() && records.iter().all(|record| self.show_control.selected_targets().contains(&record.agent_id));
+                let mut select_all = all;
+                if ui.checkbox(&mut select_all, "Выбрать всех Agent").changed() {
+                    self.show_control.select_all(records.iter().map(|record| record.agent_id.clone()), select_all);
+                }
+                ui.separator();
+                for record in records {
+                    let mut selected = self.show_control.selected_targets().contains(&record.agent_id);
+                    let ready = material.and_then(|material| material.agents.get(&record.agent_id)).is_some_and(|state| state.ready);
+                    let reason: String = if record.state != AgentConnectionState::Online {
+                        "офлайн".into()
+                    } else if !record.capabilities.remote_show {
+                        "устаревший Agent: нет удалённого показа".into()
+                    } else if record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable {
+                        "PowerPoint не установлен".into()
+                    } else if ready {
+                        if record.capabilities.slide_sync {
+                            "материал готов; синхронизация поддерживается".into()
+                        } else {
+                            "материал готов; синхронизация слайдов не поддерживается".into()
+                        }
+                    } else if material.and_then(|material| material.agents.get(&record.agent_id)).is_some_and(|state| state.error.is_some()) {
+                        "ошибка передачи материала".into()
+                    } else if material.is_some_and(|material| material.file.is_none()) {
+                        "материал готовится".into()
+                    } else {
+                        "материал отсутствует или передаётся".into()
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut selected, &record.name).changed() {
+                            self.show_control.set_target_selected(&record.agent_id, selected);
+                        }
+                        ui.label(
+                            RichText::new(format!("{} · {reason}", record.state.label()))
+                                .size(10.5)
+                                .color(if ready && record.state == AgentConnectionState::Online { GREEN } else { ui_muted() }),
+                        );
+                    });
+                }
+                if let Some(active) = self.show_control.active() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "Активная группа {} · целевой слайд {} / {}",
+                            active.group_id,
+                            active.target_slide,
+                            active.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
+                        ))
+                        .size(11.0)
+                        .color(ui_ink()),
+                    );
+                    for participant in active.participants.values() {
+                        let name = if participant.agent_id == show_coordinator::LOCAL_TARGET {
+                            "Этот компьютер"
+                        } else {
+                            self.fleet.registry.get(&participant.agent_id).map(|record| record.name.as_str()).unwrap_or(&participant.agent_id)
+                        };
+                        let state = match participant.state(active.target_slide) {
+                            show_coordinator::SlideSyncState::Synchronized => "синхронизирован",
+                            show_coordinator::SlideSyncState::OutOfSync => "рассинхронизация",
+                            show_coordinator::SlideSyncState::Pending => "ожидание подтверждения",
+                            show_coordinator::SlideSyncState::Unknown => "позиция неизвестна",
+                            show_coordinator::SlideSyncState::Offline => "нет соединения",
+                            show_coordinator::SlideSyncState::Unsupported => "без синхронизации",
+                        };
+                        let current = participant.current_slide.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into());
+                        let total = participant.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into());
+                        ui.label(
+                            RichText::new(format!("{name} — {current}/{total} · {state}"))
+                                .size(10.5)
+                                .color(if participant.state(active.target_slide) == show_coordinator::SlideSyncState::Synchronized { GREEN } else { INSERT }),
+                        );
+                        if let Some(error) = &participant.error {
+                            ui.label(RichText::new(error).size(10.0).color(RED));
+                        }
+                    }
+                    if ui.add(cbutton("Синхронизировать", BLUE)).clicked() {
+                        self.show_synchronize();
+                    }
+                }
+            });
+    }
+
+    pub(crate) fn show_control_tick(&mut self) {
+        self.show_control.expire(Instant::now());
+        if let Some(show) = &self.session.show {
+            self.show_control.on_local_position(
+                Some(show.page as u32 + 1),
+                Some(show.pages.max(1) as u32),
+                Instant::now(),
+            );
+        }
+    }
+
     fn fleet_presentation_pending_tick(&mut self) {
+        self.show_control.expire(Instant::now());
         let now = Instant::now();
         for pending in self.fleet.controller.pending_presentations.values_mut() {
             if let Some(error) = pending_timeout_error(pending, now) {
@@ -823,6 +1039,9 @@ impl App {
         if pending > 0 { parts.push(format!("ожидает подтверждения: {pending}")); }
         if pending_errors > 0 { parts.push(format!("не подтверждено: {pending_errors}")); }
         if unconfirmed > 0 { parts.push(format!("состояние не подтверждено: {unconfirmed}")); }
+        if let Some((synced, total)) = self.show_control.sync_summary() {
+            parts.push(format!("синхронизировано {synced} из {total}"));
+        }
         (!parts.is_empty()).then(|| format!("Agent PowerPoint — {}", parts.join(" · ")))
     }
 
@@ -2153,6 +2372,17 @@ impl App {
                                 format!("{} · не подтверждено", presentation.phase.label())
                             };
                             ui.label(RichText::new(format!("PowerPoint: {state}")).size(11.5).color(ui_ink()));
+                            if presentation.phase == fleet::protocol::PresentationPhase::Shown {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Слайд: {} / {}",
+                                        presentation.current_slide.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into()),
+                                        presentation.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
+                                    ))
+                                    .size(11.0)
+                                    .color(ui_muted()),
+                                );
+                            }
                             if let Some(file) = &presentation.file {
                                 let ready = sync_snapshot.as_ref().is_some_and(|snapshot| {
                                     snapshot.materials.values().any(|material| {
@@ -2653,19 +2883,13 @@ mod tests {
     }
 
     #[test]
-    fn close_after_failed_new_open_targets_the_real_shown_a() {
+    fn close_during_replacement_cancels_pending_b_instead_of_leaving_it_queued() {
         let now = Instant::now();
         let a = presentation(10, PresentationPhase::Shown, true);
         let b_pending = pending(PendingPresentationKind::Open, 1, 200, now);
-        assert_eq!(
-            close_presentation_target(Some(&a), Some(&b_pending)),
-            Some((1, 10)),
-            "Close должен закрыть фактический A, а не ожидающий B"
-        );
-        // A завершается, B ещё в очереди: закрывать нужно фактический A.
+        assert_eq!(close_presentation_target(Some(&a), Some(&b_pending)), Some((1, 9)));
         let closing_a = presentation(10, PresentationPhase::Closing, true);
-        assert_eq!(close_presentation_target(Some(&closing_a), Some(&b_pending)), Some((1, 10)));
-        // Фактического показа нет — Close может отменить ожидающий B.
+        assert_eq!(close_presentation_target(Some(&closing_a), Some(&b_pending)), Some((1, 9)));
         assert_eq!(close_presentation_target(None, Some(&b_pending)), Some((1, 9)));
     }
 

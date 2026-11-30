@@ -1168,6 +1168,15 @@ impl Host {
         self.post(Req::Goto(n));
     }
 
+    /// Абсолютный переход только для текущего поколения; постановка не означает
+    /// фактическую смену позиции, которая подтверждается отдельным `Pos`.
+    pub fn goto_checked(&self, gen: u64, n: usize) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже закрыт или заменён".into());
+        }
+        self.post_checked(Req::Goto(n))
+    }
+
     /// Курсор в слайд-шоу: `true` — стрелка при движении мыши (PowerPoint прячет её сам),
     /// `false` — всегда скрыт. Действует сразу и на следующие показы.
     pub fn set_cursor(&self, on: bool) {

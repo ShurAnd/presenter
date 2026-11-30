@@ -177,6 +177,7 @@ pub struct AgentHandle {
     /// Текущая авторизованная сессия; 0 — соединения нет.
     session_id: Arc<std::sync::atomic::AtomicU64>,
     cache_jobs: Option<tokio::sync::mpsc::UnboundedSender<CacheJob>>,
+    rejections: tokio::sync::mpsc::UnboundedSender<AgentToController>,
 }
 
 impl AgentHandle {
@@ -236,6 +237,15 @@ impl AgentHandle {
 
     pub fn publish_presentation(&self, status: PresentationStatus) {
         self.presentation_status.send_replace(status);
+    }
+
+    pub fn reject_presentation(&self, session_id: u64, operation_id: u64, show_id: u64, error: String) {
+        let _ = self.rejections.send(AgentToController::PresentationRejected {
+            session_id,
+            operation_id,
+            show_id,
+            error,
+        });
     }
 
     /// Проверка и подготовка пути выполняются существующим `agent-cache` worker.
@@ -514,6 +524,7 @@ pub fn start_with_cache(
     let session_id = Arc::new(AtomicU64::new(0));
     let (command_tx, command_rx) = tokio::sync::mpsc::channel::<(u64, PresentationCommand)>(16);
     let (presentation_status, presentation_rx) = tokio::sync::watch::channel(PresentationStatus::idle());
+    let (rejections, rejection_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToController>();
     let (cache_jobs, job_rx) = tokio::sync::mpsc::unbounded_channel::<CacheJob>();
     if let Some(shared) = &cache {
         let (count, bytes) = {
@@ -559,7 +570,7 @@ pub fn start_with_cache(
         });
         runtime.block_on(run_agent(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
-            presentation_rx, session_thread,
+            presentation_rx, session_thread, rejection_rx,
         ));
         done_thread.store(true, Ordering::SeqCst);
     });
@@ -575,6 +586,7 @@ pub fn start_with_cache(
         presentation_status,
         session_id,
         cache_jobs: cache_jobs_handle,
+        rejections,
     }
 }
 
@@ -703,6 +715,7 @@ async fn run_agent(
     command_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
     presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_id: Arc<AtomicU64>,
+    mut rejection_rx: tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
 ) {
     let mut attempt = 0usize;
     let mut busy_streak = 0u32;
@@ -746,6 +759,7 @@ async fn run_agent(
             command_tx.clone(),
             presentation.clone(),
             &session_id,
+            &mut rejection_rx,
         )
         .await;
         trusted = outcome.trusted;
@@ -1117,8 +1131,10 @@ async fn run_once(
     command_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
     mut presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_shared: &Arc<AtomicU64>,
+    rejection_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
 ) -> RunOutcome {
     session_shared.store(0, Ordering::SeqCst);
+    while rejection_rx.try_recv().is_ok() {}
     if secret.len() < 32 {
         return fail(Failure::Config(
             "нет индивидуального секрета Agent; импортируйте файл подключения заново".into(),
@@ -1159,14 +1175,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show)
+            (challenge, file_transfer, remote_show, slide_sync)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1310,8 +1326,9 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync }) => {
             controller_remote_show &= remote_show;
+            controller_slide_sync &= slide_sync;
             (session_id, heartbeat_secs)
         }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
@@ -1394,6 +1411,11 @@ async fn run_once(
                     return session_outcome(Failure::Network("не удалось отправить состояние показа".into()), true);
                 }
             }
+            Some(rejection) = rejection_rx.recv() => {
+                if controller_remote_show && send_split(&mut sink, &rejection).await.is_err() {
+                    return session_outcome(Failure::Network("не удалось отклонить команду показа".into()), true);
+                }
+            }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
@@ -1430,6 +1452,20 @@ async fn run_once(
                                         "[FleetAgent] STALE_PRESENTATION_COMMAND session={command_session} current={session_id} operation={}",
                                         command.operation_id()
                                     );
+                                    continue;
+                                }
+                                if matches!(command, PresentationCommand::GoToSlide { .. }) && !controller_slide_sync {
+                                    if controller_remote_show {
+                                        let rejection = AgentToController::PresentationRejected {
+                                            session_id,
+                                            operation_id: command.operation_id(),
+                                            show_id: command.show_id(),
+                                            error: "Controller не поддерживает синхронизацию слайдов".into(),
+                                        };
+                                        if send_split(&mut sink, &rejection).await.is_err() {
+                                            return session_outcome(Failure::Network("не удалось отклонить GoToSlide".into()), true);
+                                        }
+                                    }
                                     continue;
                                 }
                                 if command_tx.try_send((session_id, command.clone())).is_err() {
@@ -2048,6 +2084,7 @@ fn capabilities() -> AgentCapabilities {
         // Поддержка программы объявляется отдельно от фактического наличия PowerPoint.
         remote_show: true,
         file_transfer: true,
+        slide_sync: true,
     }
 }
 

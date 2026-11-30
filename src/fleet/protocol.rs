@@ -51,6 +51,9 @@ pub struct AgentCapabilities {
     /// Приём файлов в локальный кэш Agent (Fleet, этап 3).
     #[serde(default)]
     pub file_transfer: bool,
+    /// Абсолютные переходы и фактическая позиция PowerPoint (этап 5).
+    #[serde(default)]
+    pub slide_sync: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -129,6 +132,13 @@ pub enum AgentToController {
     },
     /// Последнее фактическое состояние долгой операции показа PowerPoint.
     PresentationState { status: PresentationStatus },
+    /// Команда отклонена без изменения фактического показа.
+    PresentationRejected {
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        error: String,
+    },
     CommandResult {
         command_id: u64,
         agent_id: String,
@@ -271,6 +281,14 @@ pub struct PresentationStatus {
     /// Controller сбрасывает признак при Offline: прошлое состояние не считается подтверждённым.
     #[serde(default = "default_true")]
     pub confirmed: bool,
+    /// Фактическая позиция PowerPoint с единицы; None — Unknown.
+    #[serde(default)]
+    pub current_slide: Option<u32>,
+    #[serde(default)]
+    pub total_slides: Option<u32>,
+    /// Монотонная версия состояния внутри Agent; защита от запоздалых сообщений.
+    #[serde(default)]
+    pub state_seq: u64,
 }
 
 fn default_true() -> bool {
@@ -294,6 +312,9 @@ impl PresentationStatus {
             error: None,
             focus: PresentationFocus::NotApplicable,
             confirmed: true,
+            current_slide: None,
+            total_slides: None,
+            state_seq: 0,
         }
     }
 }
@@ -311,18 +332,28 @@ pub enum PresentationCommand {
         /// 0 — закрыть текущий показ; ненулевой ID защищает новый показ от старого Close.
         show_id: u64,
     },
+    /// Абсолютный переход PowerPoint с единицы; относительные нажатия не используются.
+    GoToSlide {
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+    },
 }
 
 impl PresentationCommand {
     pub fn operation_id(&self) -> u64 {
         match self {
-            PresentationCommand::Open { operation_id, .. } | PresentationCommand::Close { operation_id, .. } => *operation_id,
+            PresentationCommand::Open { operation_id, .. }
+            | PresentationCommand::Close { operation_id, .. }
+            | PresentationCommand::GoToSlide { operation_id, .. } => *operation_id,
         }
     }
 
     pub fn show_id(&self) -> u64 {
         match self {
-            PresentationCommand::Open { show_id, .. } | PresentationCommand::Close { show_id, .. } => *show_id,
+            PresentationCommand::Open { show_id, .. }
+            | PresentationCommand::Close { show_id, .. }
+            | PresentationCommand::GoToSlide { show_id, .. } => *show_id,
         }
     }
 }
@@ -349,6 +380,8 @@ pub enum ControllerToAgent {
         /// Controller понимает состояния удалённого показа; у старой сборки false.
         #[serde(default)]
         remote_show: bool,
+        #[serde(default)]
+        slide_sync: bool,
     },
     AuthResult {
         ok: bool,
@@ -377,6 +410,8 @@ pub enum ControllerToAgent {
         file_transfer: bool,
         #[serde(default)]
         remote_show: bool,
+        #[serde(default)]
+        slide_sync: bool,
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -605,6 +640,36 @@ mod tests {
             command: PresentationCommand::Close { operation_id: 72, show_id: 9 },
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&close).unwrap()).unwrap(), close);
+    }
+
+    #[test]
+    fn slide_navigation_roundtrip_and_legacy_defaults() {
+        let command = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: PresentationCommand::GoToSlide { operation_id: 81, show_id: 9, slide_number: 7 },
+        };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&command).unwrap()).unwrap(), command);
+        let mut status = PresentationStatus::idle();
+        status.session_id = 4;
+        status.show_id = 9;
+        status.phase = PresentationPhase::Shown;
+        status.current_slide = Some(7);
+        status.total_slides = Some(24);
+        status.state_seq = 42;
+        let state = AgentToController::PresentationState { status };
+        assert_eq!(decode_agent::<AgentToController>(&encode(&state).unwrap()).unwrap(), state);
+        let legacy: PresentationStatus = serde_json::from_str(
+            r#"{"session_id":4,"operation_id":1,"show_id":9,"phase":"shown","file":null,"error":null,"focus":"unknown","confirmed":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.current_slide, None);
+        assert_eq!(legacy.total_slides, None);
+        assert_eq!(legacy.state_seq, 0);
+        let caps: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"file_transfer":true}"#,
+        )
+        .unwrap();
+        assert!(!caps.slide_sync);
     }
 
     #[test]

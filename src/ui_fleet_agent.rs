@@ -815,6 +815,17 @@ impl eframe::App for AgentApp {
                     });
                 });
                 ui.label(RichText::new(presentation.phase.label()).size(12.0).color(ui_ink()));
+                if presentation.phase == fleet::protocol::PresentationPhase::Shown {
+                    ui.label(
+                        RichText::new(format!(
+                            "Слайд: {} / {}",
+                            presentation.current_slide.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into()),
+                            presentation.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
+                        ))
+                        .size(11.0)
+                        .color(ui_muted()),
+                    );
+                }
                 if let Some(file) = presentation.file {
                     ui.label(RichText::new(file.name).size(12.0).color(ui_muted()));
                 }
