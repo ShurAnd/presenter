@@ -132,6 +132,9 @@ pub(crate) fn configure(ctx: &egui::Context) {
         for w in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
             w.corner_radius = egui::CornerRadius::same(8);
         }
+        // Разделители панелей не должны рисоваться чёрной линией по умолчанию.
+        widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, ui_line());
+        widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, ui_ink());
         widgets.inactive.bg_fill = ui_surface_alt();
         widgets.inactive.weak_bg_fill = ui_surface_alt();
         widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, ui_line());

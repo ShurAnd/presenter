@@ -899,6 +899,9 @@ struct App {
     /// Текущий и вытесненные проверенные снимки (удаляются после Closed).
     preview_snapshot: Option<PathBuf>,
     preview_retired_snapshots: Vec<PathBuf>,
+    /// Пути, которые этот процесс действительно создал и ещё не удалил.
+    /// Удаление разрешено только для них, а не по одному совпадению имени.
+    preview_created_snapshots: HashMap<PathBuf, SnapshotIdentity>,
     /// Материал активной группы, выбранный для предпросмотра.
     preview_group_source: Option<PreviewGroupSource>,
     /// Явная ошибка проверки исходника (не подменяет удалённое управление).
@@ -926,6 +929,15 @@ pub(crate) struct PreviewHashJob {
 pub(crate) enum PreviewHashPurpose {
     Diagnostic { item_id: u64 },
     Group { sha256: String, name: String },
+}
+
+/// Отпечаток файла, созданного Presentator. Удаление разрешено только пока
+/// текущий файл совпадает с этим отпечатком; подменённый обычный файл
+/// сохраняется.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotIdentity {
+    len: u64,
+    modified: SystemTime,
 }
 
 #[derive(Clone)]
@@ -1179,6 +1191,7 @@ impl App {
             preview_verified: None,
             preview_snapshot: None,
             preview_retired_snapshots: Vec::new(),
+            preview_created_snapshots: HashMap::new(),
             preview_group_source: None,
             preview_material_error: None,
             preview_selected: None,

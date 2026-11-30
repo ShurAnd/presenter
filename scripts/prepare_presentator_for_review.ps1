@@ -47,6 +47,7 @@ try {
     Copy-SourceTree 'docs\testing\stage4_artifacts' @('.log','.png')
     Copy-SourceTree 'docs\testing\stage5_2_1_artifacts' @('.log','.txt')
     Copy-SourceTree 'docs\testing\stage5_2_2_artifacts' @('.log','.txt')
+    Copy-SourceTree 'docs\testing\stage5_2_3_artifacts' @('.log','.txt')
     Copy-SourceTree '.cargo' @('.toml')
     foreach ($file in @('Cargo.toml','Cargo.lock','rust-toolchain.toml','rust-toolchain','build.rs','README.md','PROJECT.md','CLAUDE.md','AGENTS.md','.gitignore')) { Copy-RelativeFile $file }
 

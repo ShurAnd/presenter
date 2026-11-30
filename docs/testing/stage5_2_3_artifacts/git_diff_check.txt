@@ -1,0 +1,2 @@
+git diff --check: PASS. Ошибок пробелов/EOF нет; Git предупреждает о LF→CRLF
+для AGENTS.md, PROJECT.md и docs/README.md (нормализация при checkout).

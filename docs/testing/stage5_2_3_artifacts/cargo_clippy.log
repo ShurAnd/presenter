@@ -1,0 +1,731 @@
+cargo :     Checking presentator v3.2.0 (D:\rust_projects\presenter)
+строка:1 знак:1
++ cargo clippy --all-targets 2>&1 | Out-File -Encoding utf8 "$env:TEMP\ ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking pr...ects\presenter):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+warning: manual checked division
+    --> src\commands.rs:1921:34
+     |
+1921 |                     let pct = if total > 0 { sent * 100 / total } else { 100 };
+     |                                  ^^^^^^^^^   ------------------ division performed here
+     |                                  |
+     |                                  check performed here
+     |
+     = help: consider using `checked_div`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#manual_checke
+d_ops
+     = note: `#[warn(clippy::manual_checked_ops)]` on by default
+
+warning: this `if` statement can be collapsed
+    --> src\fleet\controller.rs:2047:33
+     |
+2047 | / ...                   if session_id == session {
+2048 | | ...                       if internal.send(Internal::PresentationRejected {
+2049 | | ...                           agent_id: hello.agent_id.clone(), session_id, operation_id, show_id, error,
+2050 | | ...                       }).await.is_err() {
+...    |
+2053 | | ...                   }
+     | |_______________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_i
+f
+     = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+     |
+2047 ~                                 if session_id == session
+2048 ~                                     && internal.send(Internal::PresentationRejected {
+2049 |                                         agent_id: hello.agent_id.clone(), session_id, operation_id, show_id, err
+or,
+2050 |                                     }).await.is_err() {
+2051 |                                         break Err("╤Б╨╡╤А╨▓╨╡╤А ╨╛╤Б╤В╨░╨╜╨╛╨▓╨╗╨╡╨╜".to_string());
+2052 ~                                     }
+     |
+
+warning: transmute used without annotations
+   --> src\mpv.rs:118:31
+    |
+118 |             create: std::mem::transmute(sym(s!("mpv_create"))?),
+    |                               ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsafe extern "sy
+stem" fn() -> isize, unsafe extern "C" fn() -> *mut std::ffi::c_void>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+    = note: `#[warn(clippy::missing_transmute_annotations)]` on by default
+
+warning: transmute used without annotations
+   --> src\mpv.rs:119:35
+    |
+119 |             initialize: std::mem::transmute(sym(s!("mpv_initialize"))?),
+    |                                   ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsafe extern
+ "system" fn() -> isize, unsafe extern "C" fn(*mut std::ffi::c_void) -> i32>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+
+warning: transmute used without annotations
+   --> src\mpv.rs:120:42
+    |
+120 |             set_option_string: std::mem::transmute(sym(s!("mpv_set_option_string"))?),
+    |                                          ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsafe
+ extern "system" fn() -> isize, unsafe extern "C" fn(*mut std::ffi::c_void, *const i8, *const i8) -> i32>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+
+warning: transmute used without annotations
+   --> src\mpv.rs:121:44
+    |
+121 |             set_property_string: std::mem::transmute(sym(s!("mpv_set_property_string"))?),
+    |                                            ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsa
+fe extern "system" fn() -> isize, unsafe extern "C" fn(*mut std::ffi::c_void, *const i8, *const i8) -> i32>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+
+warning: transmute used without annotations
+   --> src\mpv.rs:122:37
+    |
+122 |             get_property: std::mem::transmute(sym(s!("mpv_get_property"))?),
+    |                                     ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsafe exte
+rn "system" fn() -> isize, unsafe extern "C" fn(*mut std::ffi::c_void, *const i8, i32, *mut std::ffi::c_void) -> i32>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+
+warning: transmute used without annotations
+   --> src\mpv.rs:123:32
+    |
+123 |             command: std::mem::transmute(sym(s!("mpv_command"))?),
+    |                                ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsafe extern "s
+ystem" fn() -> isize, unsafe extern "C" fn(*mut std::ffi::c_void, *const *const i8) -> i32>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+
+warning: transmute used without annotations
+   --> src\mpv.rs:124:35
+    |
+124 |             wait_event: std::mem::transmute(sym(s!("mpv_wait_event"))?),
+    |                                   ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsafe extern
+ "system" fn() -> isize, unsafe extern "C" fn(*mut std::ffi::c_void, f64) -> *mut mpv::Event>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+
+warning: transmute used without annotations
+   --> src\mpv.rs:125:42
+    |
+125 |             terminate_destroy: std::mem::transmute(sym(s!("mpv_terminate_destroy"))?),
+    |                                          ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsafe
+ extern "system" fn() -> isize, unsafe extern "C" fn(*mut std::ffi::c_void)>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+
+warning: transmute used without annotations
+   --> src\mpv.rs:126:37
+    |
+126 |             error_string: std::mem::transmute(sym(s!("mpv_error_string"))?),
+    |                                     ^^^^^^^^^ help: consider adding missing annotations: `transmute::<unsafe exte
+rn "system" fn() -> isize, unsafe extern "C" fn(i32) -> *const i8>`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#missing_transm
+ute_annotations
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> src\mpv.rs:197:29
+    |
+197 |     pub fn events(&self) -> Vec<(i32, i32, Option<(i32, i32)>)> {
+    |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#type_complexit
+y
+    = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: this function has too many arguments (10/7)
+   --> src\net.rs:485:1
+    |
+485 | / async fn serve_client(
+486 | |     stream: TcpStream,
+487 | |     password: String,
+488 | |     dir: PathBuf,
+...   |
+495 | |     silence: Duration,
+496 | | ) {
+    | |_^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#too_many_argum
+ents
+    = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: unneeded `return` statement
+   --> src\ppt.rs:525:9
+    |
+525 |         return FocusProbe::Away { hwnd: foreground, title };
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#needless_retur
+n
+    = note: `#[warn(clippy::needless_return)]` on by default
+help: remove `return`
+    |
+525 -         return FocusProbe::Away { hwnd: foreground, title };
+525 +         FocusProbe::Away { hwnd: foreground, title }
+    |
+
+warning: this `if` statement can be collapsed
+   --> src\ui.rs:660:21
+    |
+660 | /                     if can_restore || matches!(view.ppt_focus, PptFocus::Restoring { .. }) {
+661 | |                         if ui.add_enabled(can_restore, cbutton("╨д╨╛╨║╤Г╤Б", BLUE)).clicked() {
+662 | |                             self.act(Cmd::RestoreFocus);
+663 | |                         }
+664 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+660 ~                     if (can_restore || matches!(view.ppt_focus, PptFocus::Restoring { .. })) {
+661 ~                         && ui.add_enabled(can_restore, cbutton("╨д╨╛╨║╤Г╤Б", BLUE)).clicked() {
+662 |                             self.act(Cmd::RestoreFocus);
+663 ~                         }
+    |
+
+warning: this function has too many arguments (8/7)
+   --> src\vinteo\mod.rs:124:1
+    |
+124 | / fn spawn<F>(gen: u64, cfg: config::VinteoConfig, secret: Option<String>, once: bool, unresolved: Option<(u64, V
+inteoWhat)>, make_...
+125 | | where
+126 | |     F: FnOnce(&config::VinteoConfig, Arc<AtomicBool>) -> Result<Box<dyn VinteoApi>, String> + Send + 'static,
+    | |_____________________________________________________________________________________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#too_many_argum
+ents
+
+warning: this `if` can be collapsed into the outer `match`
+   --> src\vinteo\mod.rs:630:29
+    |
+630 | / ...                   if self.vinteo.unresolved.get(&origin).is_some_and(|u| u.op == op) {
+631 | | ...                       self.vinteo.unresolved.remove(&origin);
+632 | | ...                   }
+    | |_______________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_ma
+tch
+    = note: `#[warn(clippy::collapsible_match)]` on by default
+help: collapse nested if block
+    |
+629 ~                         PendingOp::None
+630 ~                             if self.vinteo.unresolved.get(&origin).is_some_and(|u| u.op == op) => {
+631 |                                 self.vinteo.unresolved.remove(&origin);
+632 ~                             }
+    |
+
+warning: unneeded `return` statement
+  --> src\watchdog.rs:59:9
+   |
+59 |         return format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSe
+cond);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#needless_return
+help: remove `return`
+   |
+59 -         return format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSe
+cond);
+59 +         format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+   |
+
+warning: `presentator` (bin "presentator") generated 18 warnings (run `cargo clippy --fix --bin "presentator" -p presen
+tator -- ` to apply 5 suggestions)
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:1079:5
+     |
+1079 | /     input.screen_rect = Some(egui::Rect::from_min_size(
+1080 | |         egui::Pos2::ZERO, egui::vec2(1400.0, 950.0),
+1081 | |     ));
+     | |_______^
+     |
+note: consider initializing the variable with `eframe::egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(
+              egui::Pos2::ZERO, egui::vec2(1400.0, 950.0),
+          )), ..Default::default() }` and removing relevant reassignments
+    --> src\commands_flow_tests.rs:1078:5
+     |
+1078 |     let mut input = egui::RawInput::default();
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+     = note: `#[warn(clippy::field_reassign_with_default)]` on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:1131:5
+     |
+1131 |     a.current = Some(9);
+     |     ^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `net::AudioInfo { current: Some(9), ..Default::default() }` and removing
+relevant reassignments
+    --> src\commands_flow_tests.rs:1130:5
+     |
+1130 |     let mut a = AudioInfo::default();
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:1148:5
+     |
+1148 | /     a.tracks = vec![
+1149 | |         net::TrackInfo { id: 1, name: "╨д╨╛╨╜".into() },
+1150 | |         net::TrackInfo { id: 2, name: "╨д╨░╨╜╤Д╨░╤А╤Л".into() },
+1151 | |     ];
+     | |______^
+     |
+note: consider initializing the variable with `net::AudioInfo { tracks: vec![
+              net::TrackInfo { id: 1, name: "╨д╨╛╨╜".into() },
+              net::TrackInfo { id: 2, name: "╨д╨░╨╜╤Д╨░╤А╤Л".into() },
+          ], current: Some(1), state: AudioState::Playing, insert: Some(2), insert_state: AudioState::Playing, insert_p
+os: 4, insert_dur: 20, ..Default::default() }` and removing relevant reassignments
+    --> src\commands_flow_tests.rs:1147:5
+     |
+1147 |     let mut a = AudioInfo::default();
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:1168:5
+     |
+1168 |     a.current = Some(999);
+     |     ^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `net::AudioInfo { current: Some(999), state: AudioState::Playing, ..Defau
+lt::default() }` and removing relevant reassignments
+    --> src\commands_flow_tests.rs:1167:5
+     |
+1167 |     let mut a = AudioInfo::default();
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:1660:5
+     |
+1660 |     raw.modifiers = modifiers;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `eframe::egui::RawInput { modifiers: modifiers, events: keys.iter().map(|
+&key| egui::Event::Key {
+              key, physical_key: None, pressed: true, repeat: false, modifiers,
+          }).collect(), ..Default::default() }` and removing relevant reassignments
+    --> src\commands_flow_tests.rs:1659:5
+     |
+1659 |     let mut raw = egui::RawInput::default();
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:1693:5
+     |
+1693 | /     raw.events = [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Home].iter().map(|&key| {
+1694 | |         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::
+NONE }
+1695 | |     }).collect();
+     | |_________________^
+     |
+note: consider initializing the variable with `eframe::egui::RawInput { events: [egui::Key::ArrowRight, egui::Key::Arro
+wLeft, egui::Key::Home].iter().map(|&key| {
+              egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NON
+E }
+          }).collect(), ..Default::default() }` and removing relevant reassignments
+    --> src\commands_flow_tests.rs:1692:5
+     |
+1692 |     let mut raw = egui::RawInput::default();
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:1735:5
+     |
+1735 |     state.screen = Screen::Timer;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `net::StateMsg { screen: Screen::Timer, ..Default::default() }` and remov
+ing relevant reassignments
+    --> src\commands_flow_tests.rs:1734:5
+     |
+1734 |     let mut state = StateMsg::default();
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:1765:9
+     |
+1765 |         input.modifiers = mods;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `eframe::egui::RawInput { modifiers: mods, events: vec![
+                  egui::Event::Text("a1b2c3".into()),
+                  egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers
+: mods },
+              ], ..Default::default() }` and removing relevant reassignments
+    --> src\commands_flow_tests.rs:1764:9
+     |
+1764 |         let mut input = egui::RawInput::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> src\commands_flow_tests.rs:2831:5
+     |
+2831 | /     input.screen_rect = Some(egui::Rect::from_min_size(
+2832 | |         egui::Pos2::ZERO, egui::vec2(1280.0, 720.0),
+2833 | |     ));
+     | |_______^
+     |
+note: consider initializing the variable with `eframe::egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(
+              egui::Pos2::ZERO, egui::vec2(1280.0, 720.0),
+          )), ..Default::default() }` and removing relevant reassignments
+    --> src\commands_flow_tests.rs:2830:5
+     |
+2830 |     let mut input = egui::RawInput::default();
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassig
+n_with_default
+
+warning: manually constructing a nul-terminated string
+   --> src\mpv.rs:289:9
+    |
+289 |         b"fake mpv error\0".as_ptr().cast::<c_char>()
+    |         ^^^^^^^^^^^^^^^^^^^ help: use a `c""` literal: `c"fake mpv error"`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#manual_c_str_l
+iterals
+    = note: `#[warn(clippy::manual_c_str_literals)]` on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> src\net_loopback_tests.rs:173:5
+    |
+173 |     state.active = Some(8);
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `net::StateMsg { active: Some(8), page: 2, pages: 11, ppt_focus: PptFocus
+::Lost { window: "Update".into() }, ..Default::default() }` and removing relevant reassignments
+   --> src\net_loopback_tests.rs:172:5
+    |
+172 |     let mut state = StateMsg::default();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassign
+_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> src\net_loopback_tests.rs:316:5
+    |
+316 |     state.pages = 4;
+    |     ^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `net::StateMsg { pages: 4, ppt_focus: PptFocus::Lost { window: "Office".i
+nto() }, ..Default::default() }` and removing relevant reassignments
+   --> src\net_loopback_tests.rs:315:5
+    |
+315 |     let mut state = StateMsg::default();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassign
+_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> src\net_loopback_tests.rs:344:5
+    |
+344 |     state.active = Some(515);
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `net::StateMsg { active: Some(515), page: 3, pages: 9, ..Default::default
+() }` and removing relevant reassignments
+   --> src\net_loopback_tests.rs:343:5
+    |
+343 |     let mut state = StateMsg::default();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassign
+_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> src\net_loopback_tests.rs:545:5
+    |
+545 |     state.pages = 3;
+    |     ^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `net::StateMsg { pages: 3, ..Default::default() }` and removing relevant
+reassignments
+   --> src\net_loopback_tests.rs:544:5
+    |
+544 |     let mut state = StateMsg::default();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassign
+_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> src\net_loopback_tests.rs:574:5
+    |
+574 |     health.ui_ok = true;
+    |     ^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `health::HealthInfo { ui_ok: true, cpu: 18.5, ..Default::default() }` and
+ removing relevant reassignments
+   --> src\net_loopback_tests.rs:573:5
+    |
+573 |     let mut health = HealthInfo::default();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassign
+_with_default
+
+warning: unnecessary use of `clone` to create a slice from a reference
+   --> src\ppt.rs:400:61
+    |
+400 |         assert_eq!(unique_slideshow_window(42, "deck.pptx", &[show.clone()]), 30);
+    |                                                             ^^^^^^^^^^^^^^^ help: try: `std::slice::from_ref(&sho
+w)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#cloned_ref_to_
+slice_refs
+    = note: `#[warn(clippy::cloned_ref_to_slice_refs)]` on by default
+
+warning: unnecessary use of `clone` to create a slice from a reference
+   --> src\ppt.rs:401:62
+    |
+401 |         assert_eq!(unique_slideshow_window(42, "other.pptx", &[show.clone()]), 0);
+    |                                                              ^^^^^^^^^^^^^^^ help: try: `std::slice::from_ref(&sh
+ow)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#cloned_ref_to_
+slice_refs
+
+warning: unnecessary use of `clone` to create a slice from a reference
+   --> src\ppt.rs:402:60
+    |
+402 |         assert_eq!(unique_slideshow_window(42, "deck.ppt", &[show.clone()]), 0);
+    |                                                            ^^^^^^^^^^^^^^^ help: try: `std::slice::from_ref(&show
+)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#cloned_ref_to_
+slice_refs
+
+warning: unnecessary use of `clone` to create a slice from a reference
+   --> src\ppt.rs:403:52
+    |
+403 |         assert_eq!(unique_slideshow_window(42, "", &[show.clone()]), 0);
+    |                                                    ^^^^^^^^^^^^^^^ help: try: `std::slice::from_ref(&show)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#cloned_ref_to_
+slice_refs
+
+warning: items after a test module
+   --> src\video.rs:405:5
+    |
+405 |     mod layer_tests {
+    |     ^^^^^^^^^^^^^^^
+...
+452 |     pub fn wake(thread: u32) {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^
+...
+458 |     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+476 |     unsafe fn create_window(windowed: bool, rect: Option<(i32, i32, i32, i32)>) -> windows::core::Result<HWND> {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+496 |     struct Player {
+    |     ^^^^^^^^^^^^^
+...
+502 |     impl Drop for Player {
+    |     ^^^^^^^^^^^^^^^^^^^^
+...
+514 |     struct NoEngine;
+    |     ^^^^^^^^^^^^^^^
+515 |
+516 |     impl Engine for NoEngine {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^
+...
+527 |     unsafe fn open_player(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>) -> Result<Player, Strin
+g> {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^
+...
+550 |     pub fn run(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, rx: Receiver<VCmd>, id_tx: Sender<
+u32>, on_event: impl Fn(VideoEvent)) {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+570 |     unsafe fn event_loop(mut main: Player, open_spare: &dyn Fn() -> Result<Player, String>, rx: &Receiver<VCmd>,
+on_event: &impl Fn(VideoEvent)) {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#items_after_te
+st_module
+    = note: `#[warn(clippy::items_after_test_module)]` on by default
+    = help: move the items to before the test module was defined
+
+warning: unnecessary use of `get(&origin).is_some()`
+    --> src\vinteo\tests.rs:1887:33
+     |
+1887 |     assert!(a.vinteo.unresolved.get(&origin).is_some(), "╨╜╨╡╨┐╨╛╨┤╤В╨▓╨╡╤А╨╢╨┤╤С╨╜╨╜╤Л╨╣ ╨▓╤Л╨╖╨╛╨▓ ╤Б╨╛╤Е╤А╨░╨
+╜╤С╨╜");
+     |                                 ^^^^^^^^^^^^^^^^^^^^^^ help: replace it with: `contains_key(&origin)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unnecessary_g
+et_then_check
+     = note: `#[warn(clippy::unnecessary_get_then_check)]` on by default
+
+warning: unnecessary use of `get(&client::origin_key(&a.vinteo.cfg.base_url).unwrap()).is_some()`
+    --> src\vinteo\tests.rs:1915:33
+     |
+1915 |     assert!(a.vinteo.unresolved.get(&client::origin_key(&a.vinteo.cfg.base_url).unwrap()).is_some());
+     |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replac
+e it with: `contains_key(&client::origin_key(&a.vinteo.cfg.base_url).unwrap())`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unnecessary_g
+et_then_check
+
+warning: unnecessary use of `get(&client::origin_key(&a.vinteo.cfg.base_url).unwrap()).is_some()`
+    --> src\vinteo\tests.rs:1936:33
+     |
+1936 | ...t!(a.vinteo.unresolved.get(&client::origin_key(&a.vinteo.cfg.base_url).unwrap()).is_some(), "╤А╨╡╨╖╤Г╨╗╤М╤В╨░
+╤В ╨▒╨╗╨╛╨║╨╕╤А╤Г╤О╤Й╨╡╨│╨╛ POST ╨╜╨╡╨╕╨╖╨▓╨╡...
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace it w
+ith: `contains_key(&client::origin_key(&a.vinteo.cfg.base_url).unwrap())`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unnecessary_g
+et_then_check
+
+warning: unnecessary use of `get(&origin).is_some()`
+    --> src\vinteo\tests.rs:1962:33
+     |
+1962 |     assert!(a.vinteo.unresolved.get(&origin).is_some(), "╨┤╨╕╨░╨│╨╜╨╛╤Б╤В╨╕╨║╨░ ╨╜╨╡ ╤Б╨╜╨╕╨╝╨░╨╡╤В ╨╜╨╡╨╛╨┐╤А╨╡
+╨┤╨╡╨╗╤С╨╜╨╜╨╛╤Б╤В╤М");
+     |                                 ^^^^^^^^^^^^^^^^^^^^^^ help: replace it with: `contains_key(&origin)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unnecessary_g
+et_then_check
+
+warning: unnecessary use of `get(&origin_a).is_none()`
+    --> src\vinteo\tests.rs:2083:33
+     |
+2083 |     assert!(a.vinteo.unresolved.get(&origin_a).is_none());
+     |             --------------------^^^^^^^^^^^^^^^^^^^^^^^^
+     |             |
+     |             help: replace it with: `!a.vinteo.unresolved.contains_key(&origin_a)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unnecessary_g
+et_then_check
+
+warning: unnecessary use of `get(&origin_b).is_some()`
+    --> src\vinteo\tests.rs:2084:33
+     |
+2084 |     assert!(a.vinteo.unresolved.get(&origin_b).is_some(), "╨╖╨░╨┐╨╕╤Б╤М B ╤Б╨╛╤Е╤А╨░╨╜╨╡╨╜╨░");
+     |                                 ^^^^^^^^^^^^^^^^^^^^^^^^ help: replace it with: `contains_key(&origin_b)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unnecessary_g
+et_then_check
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> src\vinteo\mod.rs:271:26
+    |
+271 |     pub(crate) test_api: Option<Arc<dyn Fn(&VinteoConfig, Arc<AtomicBool>) -> Result<Box<dyn VinteoApi>, String>
++ Send + Sync>>,
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#type_complexit
+y
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> src\tests.rs:543:32
+    |
+543 |     let wait = |what: &str, f: &dyn Fn(&StateMsg, &HashSet<(u64, usize)>) -> bool| -> StateMsg {
+    |                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#type_complexit
+y
+
+warning: this `if` can be collapsed into the outer `match`
+   --> src\tests.rs:553:21
+    |
+553 | /                     if f(&s, &thumbs.borrow()) {
+554 | |                         println!("{:>6} ms OK {what}", t0.elapsed().as_millis());
+555 | |                         return s;
+556 | |                     }
+    | |_____________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_ma
+tch
+help: collapse nested if block
+    |
+552 ~                 CliEvent::State(s)
+553 ~                     if f(&s, &thumbs.borrow()) => {
+554 |                         println!("{:>6} ms OK {what}", t0.elapsed().as_millis());
+555 |                         return s;
+556 ~                     }
+    |
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> src\tests.rs:701:5
+    |
+701 |     msg.ppt_focus = state.clone();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `net::StateMsg { ppt_focus: state.clone(), ..Default::default() }` and re
+moving relevant reassignments
+   --> src\tests.rs:700:5
+    |
+700 |     let mut msg = StateMsg::default();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassign
+_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+  --> src\regression_tests.rs:30:5
+   |
+30 |     c.pdf_engine = "hayro".into();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: consider initializing the variable with `config::Config { pdf_engine: "hayro".into(), reserve: "192.168.1.30:1500
+0".into(), audio_volume: 27, ..Default::default() }` and removing relevant reassignments
+  --> src\regression_tests.rs:29:5
+   |
+29 |     let mut c = Config::default();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassign_
+with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> src\regression_tests.rs:109:5
+    |
+109 |     msg.active = Some(99);
+    |     ^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `net::StateMsg { active: Some(99), page: 3, pages: 8, zoom: 2.5, view: [0
+.1, 0.2, 0.7, 0.8], screen: Screen::Timer, timer: net::TimerInfo { countdown: true, total: 95, elapsed: 1100, running:
+true }, media: vec![MediaInfo {
+              id: 14, name: "clip.mp4".into(), video: true, state: 0,
+              pos: 3, dur: 20, rect: [0.1, 0.1, 0.8, 0.8],
+          }], ppt_focus: PptFocus::Lost { window: "Microsoft Office".into() }, ..Default::default() }` and removing rel
+evant reassignments
+   --> src\regression_tests.rs:108:5
+    |
+108 |     let mut msg = StateMsg::default();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#field_reassign
+_with_default
+
+warning: `presentator` (bin "presentator" test) generated 50 warnings (18 duplicates) (run `cargo clippy --fix --bin "p
+resentator" -p presentator --tests -- ` to apply 6 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 13.25s

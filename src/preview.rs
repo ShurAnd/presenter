@@ -47,6 +47,13 @@ const CLOSE_RETRY_DELAYS: [Duration; 3] = [
 const CACHE_DIR: &str = "preview-cache";
 const CACHE_VERSION_DIR: &str = "v1";
 const PART_SUFFIX: &str = ".part.jpg";
+/// Собственный префикс снимков исходника. Полное имя обязательно содержит
+/// уникальное пространство имён процесса/профиля и номер запроса, поэтому
+/// два экземпляра Presentator и разные профили не пересекаются.
+pub(crate) const SNAPSHOT_PREFIX: &str = ".presentator-preview-";
+// Автоматическая очистка снимков в каталоге пользовательской презентации
+// намеренно отсутствует: файл может принадлежать другому компьютеру/профилю
+// или использоваться COM. Удаляются только файлы, созданные этим процессом.
 
 /// Проверенный неизменяемый снимок исходника. `source_fingerprint` снят после
 /// копирования: по нему диагностический предпросмотр замечает замену исходника.
@@ -54,6 +61,12 @@ const PART_SUFFIX: &str = ".part.jpg";
 pub struct PreparedSnapshot {
     pub sha256: String,
     pub source_fingerprint: Option<(u64, SystemTime)>,
+    /// Отпечаток опубликованного файла в момент создания. Позволяет отличить
+    /// свой снимок от другого обычного файла, подставленного по тому же пути.
+    pub snapshot_fingerprint: Option<(u64, SystemTime)>,
+    /// Файл снимка создан этим worker-запросом. Только такие файлы разрешено
+    /// удалять обработчику результата.
+    pub created: bool,
 }
 
 /// Размер рамки, в которую вписывается слайд с сохранением пропорций.
@@ -2010,28 +2023,39 @@ fn prepare_snapshot(
     expected: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<PreparedSnapshot, String> {
-    if let Some(expected) = expected {
-        if std::fs::symlink_metadata(snapshot).is_ok_and(|m| m.is_file()) {
-            if let Ok(existing) = crate::fleet::transfer::sha256_file_cancellable(snapshot, cancel) {
-                if existing.eq_ignore_ascii_case(expected) {
-                    return Ok(PreparedSnapshot {
-                        sha256: existing,
-                        source_fingerprint: source_fingerprint(source),
-                    });
-                }
-            }
-        }
-    }
     let meta = std::fs::symlink_metadata(source)
         .map_err(|e| format!("исходник предпросмотра недоступен: {e}"))?;
-    if !meta.is_file() {
-        return Err("исходник предпросмотра не является файлом".into());
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("исходник предпросмотра не является обычным файлом".into());
     }
+    // Никогда не перезаписываем существующий путь: имя снимка уникально, но
+    // чужой файл или symlink/reparse point с тем же именем не наш ресурс.
+    if std::fs::symlink_metadata(snapshot).is_ok() {
+        return Err("снимок предпросмотра уже существует; чужой файл не перезаписывается".into());
+    }
+
     let before = source_fingerprint(source)
         .ok_or_else(|| "не удалось прочитать отпечаток исходника".to_string())?;
-    let part = PathBuf::from(format!("{}.part", snapshot.display()));
-    let _ = std::fs::remove_file(&part);
-    std::fs::copy(source, &part).map_err(|e| format!("не удалось создать снимок исходника: {e}"))?;
+    let part = snapshot_part_path(snapshot);
+    let mut src = std::fs::File::open(source)
+        .map_err(|e| format!("не удалось открыть исходник предпросмотра: {e}"))?;
+    // create_new: если имя занято (в том числе symlink), ничего не трогаем.
+    let mut dst = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return Err(format!("не удалось создать временный снимок: {error}"));
+        }
+    };
+    let copied = std::io::copy(&mut src, &mut dst);
+    drop(dst);
+    if let Err(error) = copied {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("не удалось скопировать исходник: {error}"));
+    }
     if cancel.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(&part);
         return Err("создание снимка отменено".into());
@@ -2057,15 +2081,58 @@ fn prepare_snapshot(
             return Err("SHA-256 исходника изменился при создании снимка".into());
         }
     }
-    let _ = std::fs::remove_file(snapshot);
-    std::fs::rename(&part, snapshot).map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        format!("не удалось опубликовать снимок исходника: {e}")
-    })?;
+    publish_snapshot(&part, snapshot)?;
+    // Опубликованный путь обязан остаться обычным файлом: symlink/reparse
+    // point не считается достоверным снимком.
+    let published = std::fs::symlink_metadata(snapshot)
+        .map_err(|e| format!("снимок предпросмотра недоступен после публикации: {e}"))?;
+    if !published.is_file() || published.file_type().is_symlink() {
+        let _ = std::fs::remove_file(snapshot);
+        return Err("опубликованный снимок не является обычным файлом".into());
+    }
     Ok(PreparedSnapshot {
         sha256: sha,
         source_fingerprint: after,
+        snapshot_fingerprint: source_fingerprint(snapshot),
+        created: true,
     })
+}
+
+fn snapshot_part_path(snapshot: &Path) -> PathBuf {
+    let mut part = snapshot.as_os_str().to_owned();
+    part.push(".part");
+    PathBuf::from(part)
+}
+
+/// Публикация без перезаписи. `hard_link` на Windows атомарно отказывает,
+/// если имя уже занято; `rename` — запасной путь для файловых систем без
+/// жёстких ссылок, но только после повторной проверки отсутствия цели.
+fn publish_snapshot(part: &Path, snapshot: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(snapshot).is_ok() {
+        let _ = std::fs::remove_file(part);
+        return Err("снимок предпросмотра уже существует; чужой файл не перезаписывается".into());
+    }
+    // Только атомарная публикация без перезаписи. rename после проверки
+    // существования цели небезопасен: конкурентный файл может появиться между
+    // проверкой и переименованием.
+    match std::fs::hard_link(part, snapshot) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(part);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(part);
+            Err(format!(
+                "безопасная публикация снимка без перезаписи невозможна: {error}"
+            ))
+        }
+    }
+}
+
+/// Удалять можно только обычный файл, а не symlink/reparse point.
+pub(crate) fn snapshot_is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
 }
 
 fn decode_preview_image(path: &Path) -> Result<ColorImage, String> {
@@ -2541,11 +2608,17 @@ mod tests {
         let dir = temp_dir("limit");
         let oldest = PreviewKey::new(&sha('a'), 1, THUMB_SIZE, PREVIEW_CACHE_VERSION);
         let newest = PreviewKey::new(&sha('a'), 2, THUMB_SIZE, PREVIEW_CACHE_VERSION);
-        for (key, delay_ms) in [(&oldest, 0u64), (&newest, 30u64)] {
+        let now = SystemTime::now();
+        for (key, modified) in [
+            (&oldest, now - Duration::from_secs(10)),
+            (&newest, now),
+        ] {
             let cache = PreviewCache::open(&dir).unwrap();
             let path = cache.prepare_path(key).unwrap();
             std::fs::write(&path, vec![1u8; 100]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(modified).unwrap();
+            drop(file);
         }
         let mut cache = PreviewCache::open_with_limits(&dir, 150, 10).unwrap();
         assert!(cache.stats().bytes <= 150, "лимит выдержан при открытии кэша");
@@ -3308,6 +3381,118 @@ mod tests {
         assert_eq!(result.source_fingerprint, source_fingerprint(&source));
         assert_eq!(std::fs::read(&snapshot).unwrap(), b"presentation bytes");
         worker.stop();
+    }
+
+    #[test]
+    fn snapshot_does_not_overwrite_existing_foreign_file() {
+        let dir = temp_dir("snapshot-foreign");
+        let source = dir.join("deck.pptx");
+        write_bytes(&source, b"source bytes");
+        let snapshot = dir.join(".presentator-preview-ns-1-a-deck.pptx");
+        write_bytes(&snapshot, b"user bytes");
+        let result = prepare_snapshot(&source, &snapshot, None, &AtomicBool::new(false));
+        assert!(result.is_err(), "чужой файл не перезаписывается");
+        assert_eq!(std::fs::read(&snapshot).unwrap(), b"user bytes");
+        assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
+    }
+
+    #[test]
+    fn canceled_snapshot_removes_only_its_part_file() {
+        let dir = temp_dir("snapshot-cancel");
+        let source = dir.join("deck.pptx");
+        write_bytes(&source, b"source bytes");
+        let snapshot = dir.join(".presentator-preview-ns-2-a-deck.pptx");
+        let cancel = AtomicBool::new(true);
+        let result = prepare_snapshot(&source, &snapshot, None, &cancel);
+        assert!(result.is_err());
+        assert!(!snapshot.exists(), "отменённый снимок не публикуется");
+        assert!(!snapshot_part_path(&snapshot).exists(), "временный файл убран");
+        assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
+    }
+
+    #[test]
+    fn failed_snapshot_does_not_publish_and_keeps_source() {
+        let dir = temp_dir("snapshot-missing-parent");
+        let source = dir.join("deck.pptx");
+        write_bytes(&source, b"source bytes");
+        let missing = dir.join("missing-subdir");
+        let snapshot = missing.join(".presentator-preview-ns-3-a-deck.pptx");
+        let result = prepare_snapshot(&source, &snapshot, None, &AtomicBool::new(false));
+        assert!(result.is_err(), "недоступный каталог не считается успехом");
+        assert!(!snapshot.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
+    }
+
+    #[test]
+    fn publish_snapshot_never_overwrites_existing_destination() {
+        let dir = temp_dir("snapshot-publish-race");
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("snapshot.part");
+        let dest = dir.join("snapshot.pptx");
+        write_bytes(&part, b"ours");
+        write_bytes(&dest, b"foreign");
+        let error = publish_snapshot(&part, &dest).expect_err("перезапись запрещена");
+        assert!(
+            error.contains("не перезаписывается") || error.contains("невозможна"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"foreign");
+        assert!(!part.exists(), "свой временный файл убран");
+    }
+
+    #[test]
+    fn foreign_snapshot_and_part_are_never_removed_automatically() {
+        let dir = temp_dir("snapshot-foreign-leftovers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("deck.pptx");
+        write_bytes(&source, b"source bytes");
+        let foreign_snapshot = dir.join(
+            ".presentator-preview-0123abcd-999999-deadbeef-1-a-other.pptx",
+        );
+        let foreign_part = dir.join(
+            ".presentator-preview-0123abcd-999999-deadbeef-2-b-other.pptx.part",
+        );
+        write_bytes(&foreign_snapshot, b"other snapshot");
+        write_bytes(&foreign_part, b"other part");
+        let old = std::fs::File::options()
+            .write(true)
+            .open(&foreign_part)
+            .unwrap();
+        old.set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        drop(old);
+        let own = dir.join(".presentator-preview-ns-7-c-deck.pptx");
+        prepare_snapshot(&source, &own, None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            std::fs::read(&foreign_snapshot).unwrap(),
+            b"other snapshot",
+            "чужой снимок не удаляется автоматически"
+        );
+        assert_eq!(
+            std::fs::read(&foreign_part).unwrap(),
+            b"other part",
+            "чужой .part не удаляется автоматически, даже старый"
+        );
+        assert!(own.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_does_not_follow_or_delete_symlink() {
+        use std::os::windows::fs::symlink_file;
+        let dir = temp_dir("snapshot-symlink");
+        let source = dir.join("deck.pptx");
+        write_bytes(&source, b"source bytes");
+        let target = dir.join("user-file.pptx");
+        write_bytes(&target, b"user bytes");
+        let snapshot = dir.join(".presentator-preview-ns-5-a-deck.pptx");
+        if symlink_file(&target, &snapshot).is_err() {
+            return; // Windows без прав на symlink — сценарий не применим.
+        }
+        let result = prepare_snapshot(&source, &snapshot, None, &AtomicBool::new(false));
+        assert!(result.is_err(), "symlink не считается готовым снимком");
+        assert!(snapshot.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"user bytes");
     }
 
     #[test]

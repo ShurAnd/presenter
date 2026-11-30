@@ -13,6 +13,7 @@ profiles/
 !docs/testing/stage4_artifacts/*.log
 !docs/testing/stage5_2_1_artifacts/*.log
 !docs/testing/stage5_2_2_artifacts/*.log
+!docs/testing/stage5_2_3_artifacts/*.log
 *.dpapi
 .presentator-preview-*
 

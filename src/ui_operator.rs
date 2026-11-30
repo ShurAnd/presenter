@@ -19,10 +19,13 @@ pub(crate) struct OperatorState {
     materials_open: bool,
     devices_open: bool,
     goto_buf: String,
+    goto_error: Option<String>,
     timer: OperatorTimer,
     scroll_target: Option<u32>,
     last_target: Option<u32>,
-    last_result: Option<String>,
+    /// Позиция задаётся один раз при открытии, чтобы окно не уезжало за
+    /// нижний край экрана; затем пользователь может двигать его сам.
+    positioned: bool,
 }
 
 impl Default for OperatorState {
@@ -34,10 +37,11 @@ impl Default for OperatorState {
             materials_open: true,
             devices_open: false,
             goto_buf: String::new(),
+            goto_error: None,
             timer: OperatorTimer::default(),
             scroll_target: None,
             last_target: None,
-            last_result: None,
+            positioned: false,
         }
     }
 }
@@ -152,6 +156,138 @@ fn fmt_duration(duration: Duration) -> String {
     )
 }
 
+/// Геометрия окна оператора считается по доступным логическим точкам, а не
+/// по физическому разрешению монитора. Сначала резервируются шапка, лента и
+/// навигация, затем текущий слайд получает основную площадь.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OperatorLayout {
+    compact: bool,
+    header_h: f32,
+    thumbs_h: f32,
+    side_w: f32,
+    next_h: f32,
+}
+
+fn operator_layout(size: egui::Vec2) -> OperatorLayout {
+    // 900×500 — минимальное окно; компактным считается и 1366×768 при 150 %.
+    let compact = size.x < 1180.0 || size.y < 720.0;
+    let header_h = if compact { 78.0 } else { 66.0 };
+    let thumbs_h = (size.y * 0.15).clamp(78.0, 120.0);
+    let central_h = (size.y - header_h - thumbs_h).max(120.0);
+    let side_w = (size.x * if compact { 0.30 } else { 0.26 }).clamp(238.0, 380.0);
+    // Следующий слайд заведомо меньше текущего: не выше 30 % оставшейся
+    // площади и не шире правой панели с сохранением пропорций.
+    let next_h = (central_h * 0.30).clamp(78.0, 170.0).min(side_w * 0.62);
+    OperatorLayout {
+        compact,
+        header_h,
+        thumbs_h,
+        side_w,
+        next_h,
+    }
+}
+
+/// Вписать изображение в прямоугольник с сохранением пропорций.
+fn fit_rect(outer: egui::Rect, image: egui::Vec2) -> egui::Rect {
+    let k = (outer.width() / image.x.max(1.0))
+        .min(outer.height() / image.y.max(1.0))
+        .max(0.0);
+    egui::Rect::from_center_size(outer.center(), image * k)
+}
+
+/// Контрастный цвет таймера: `ui_live()` — фоновая заливка, а не цвет текста.
+fn timer_color(running: bool) -> Color32 {
+    if running {
+        ui_ink()
+    } else {
+        ui_muted()
+    }
+}
+
+/// Постоянная техническая строка не показывается, но важные ошибки и
+/// предупреждения остаются видимыми оператору.
+fn status_is_critical(status: &str) -> bool {
+    let lower = status.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "ошиб",
+        "не удалось",
+        "недоступ",
+        "не отвеч",
+        "отклон",
+        "занят",
+        "тайм-аут",
+        "не подтвержд",
+        "провал",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextSlideKind {
+    Unknown,
+    Last,
+    Exists,
+}
+
+/// Наличие следующего слайда определяется целевой позицией и общим числом
+/// слайдов, а не наличием готовой текстуры. Отсутствие изображения — это
+/// placeholder, а не «нет следующего слайда».
+fn next_slide_kind(total: Option<u32>, target: u32) -> NextSlideKind {
+    match total {
+        None => NextSlideKind::Unknown,
+        Some(total) if target >= total => NextSlideKind::Last,
+        Some(_) => NextSlideKind::Exists,
+    }
+}
+
+/// Номер в заголовке «Следующий слайд»: именно следующего, не текущего.
+fn next_slide_label(total: Option<u32>, target: u32) -> String {
+    match total {
+        Some(total) if target < total => format!("{} / {}", target + 1, total),
+        _ => "-".to_string(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreviewUiState {
+    NoGroup,
+    Ready,
+    Preparing,
+    Deferred,
+    Unavailable,
+    Failed,
+}
+
+impl PreviewUiState {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::NoGroup => "Показ не запущен",
+            Self::Ready => "готов",
+            Self::Preparing => "готовится",
+            Self::Deferred => "отложен",
+            Self::Unavailable => "недоступен",
+            Self::Failed => "ошибка подготовки",
+        }
+    }
+
+    fn color(&self) -> Color32 {
+        match self {
+            Self::Ready => ok_text_color(),
+            Self::Preparing => warn_text_color(),
+            Self::Deferred | Self::NoGroup => ui_muted(),
+            Self::Unavailable | Self::Failed => RED,
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        matches!(self, Self::Unavailable | Self::Failed)
+    }
+}
+
 fn phase_label(phase: PresentationPhase) -> &'static str {
     match phase {
         PresentationPhase::Idle => "нет показа",
@@ -163,12 +299,28 @@ fn phase_label(phase: PresentationPhase) -> &'static str {
     }
 }
 
+/// Зелёный текст статуса: в тёмной теме светлее, чтобы читаться на фоне панели.
+fn ok_text_color() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(0x6f, 0xd9, 0x8a)
+    } else {
+        GREEN
+    }
+}
+
+/// Жёлтый/оранжевый текст предупреждения: в тёмной теме светлее.
+fn warn_text_color() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(0xff, 0xc4, 0x5c)
+    } else {
+        INSERT
+    }
+}
+
 fn sync_color(state: SlideSyncState) -> Color32 {
     match state {
-        SlideSyncState::Synchronized => GREEN,
-        SlideSyncState::Pending | SlideSyncState::OutOfSync => {
-            Color32::from_rgb(0xd8, 0xa0, 0x2a)
-        }
+        SlideSyncState::Synchronized => ok_text_color(),
+        SlideSyncState::Pending | SlideSyncState::OutOfSync => warn_text_color(),
         // Offline и неподтверждённое состояние — серые, цвет всегда дополнен
         // текстовой подписью.
         SlideSyncState::Unknown | SlideSyncState::Offline | SlideSyncState::Unsupported => GRAY,
@@ -199,7 +351,9 @@ struct ParticipantView {
 
 #[derive(Clone)]
 struct GroupView {
+    group_id: u64,
     material: String,
+    sha256: String,
     target: u32,
     total: Option<u32>,
     closing: bool,
@@ -218,6 +372,7 @@ struct MaterialReadiness {
 impl App {
     pub(crate) fn operator_open(&mut self) {
         self.operator.open = true;
+        self.operator.positioned = false;
         // Повторное открытие показывает текущую цель, а не начало ленты.
         if let Some(target) = self.show_control.active().map(|active| active.target_slide) {
             self.operator.scroll_target = Some(target);
@@ -306,7 +461,9 @@ impl App {
             })
             .collect();
         Some(GroupView {
+            group_id: active.group_id,
             material: active.material.name.clone(),
+            sha256: active.material.sha256.clone(),
             target: active.target_slide,
             total: active.total_slides,
             closing: active.closing,
@@ -333,14 +490,26 @@ impl App {
             (monitor.x * 0.92).clamp(900.0, 1800.0),
             (monitor.y * 0.90).clamp(500.0, 1000.0),
         );
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title("Presentator — режим оператора")
             .with_icon(app_icon())
-            .with_inner_size(size)
             .with_min_inner_size(egui::vec2(900.0, 500.0))
             .with_resizable(true)
             // Обычное окно: не TopMost, чтобы не перекрывать локальный показ.
             .with_window_level(egui::WindowLevel::Normal);
+        if !self.operator.positioned {
+            // Размер и положение задаются только при создании окна: повторное
+            // применение размера каждый кадр конфликтует с ручным изменением
+            // размера и оставляет непрокрашенную область поверхности.
+            builder = builder.with_inner_size(size);
+            // Центрируем по монитору, чтобы окно не оказалось ниже панели
+            // задач; после первого показа пользователь может двигать его сам.
+            let position = egui::pos2(
+                ((monitor.x - size.x) * 0.5).max(0.0),
+                ((monitor.y - size.y) * 0.5).max(0.0),
+            );
+            builder = builder.with_position(position);
+        }
         let mut close = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of(OPERATOR_VIEWPORT),
@@ -362,6 +531,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(250));
             },
         );
+        self.operator.positioned = true;
         if close {
             self.operator.open = false;
             crate::ppt::set_operator_focus(false);
@@ -386,187 +556,540 @@ impl App {
             .as_ref()
             .map(|group| group.material.clone())
             .unwrap_or_else(|| self.operator.timer.material.clone());
+        let alert = self.operator_alert_text().map(str::to_owned);
+        // `screen_rect()` в immediate viewport может ещё отражать корневое окно;
+        // компоновка обязана считаться по фактическому внутреннему размеру
+        // окна оператора в логических точках.
+        let viewport_size = ctx.input(|i| {
+            i.viewport()
+                .inner_rect
+                .map_or_else(|| i.screen_rect.size(), |rect| rect.size())
+        });
+        {
+            use std::sync::atomic::AtomicBool as LogOnce;
+            static LOGGED: LogOnce = LogOnce::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                crate::jlog!(
+                    "[Operator] viewport={:?} screen={:?} monitor={:?}",
+                    viewport_size,
+                    ctx.screen_rect().size(),
+                    ctx.input(|i| i.viewport().monitor_size)
+                );
+            }
+        }
+        let layout = operator_layout(viewport_size);
+        let header_h = layout.header_h + if alert.is_some() { 18.0 } else { 0.0 };
+        // Закрашиваем всю область окна до панелей: это исключает чёрную
+        // полосу/непрокрашенный стык между верхней панелью и содержимым.
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(ctx.screen_rect(), 0.0, ui_bg());
 
         egui::TopBottomPanel::top("operator_header")
-            .frame(egui::Frame::new().fill(ui_surface()).inner_margin(egui::Margin::symmetric(14, 8)))
+            .show_separator_line(false)
+            .exact_height(header_h)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui_surface())
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let title = if material_name.is_empty() {
-                            "Режим оператора".to_string()
-                        } else {
-                            material_name.clone()
-                        };
-                        ui.label(RichText::new(title).size(18.0).strong().color(ui_ink()));
-                        let subtitle = match &group {
-                            Some(group) if group.closing => "Завершение показа".to_string(),
-                            Some(group) => format!("Целевой слайд {} / {}", group.target, group.total.map_or_else(|| "?".into(), |t| t.to_string())),
-                            None if self.operator.timer.frozen.is_some() => "Показ завершён".into(),
-                            None => "Показ не запущен".into(),
-                        };
-                        ui.label(RichText::new(subtitle).size(11.0).color(ui_muted()));
-                    });
-                    ui.add_space(18.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&timer).monospace().size(24.0).color(if timer_running { ui_live() } else { ui_muted() }));
-                        let caption = if self.operator.timer.frozen.is_some() && !timer_running {
-                            "Продолжительность группы (завершена)"
-                        } else {
-                            "Продолжительность группы"
-                        };
-                        ui.label(RichText::new(caption).size(10.0).color(ui_muted()));
-                    });
-                });
-                // Кнопки отдельной строкой: при 1366×768 и масштабе 150 %
-                // заголовок и таймер не перекрываются действиями.
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(cbutton("Закрыть", GRAY)).clicked() {
-                            *close_window = true;
-                        }
-                        let can_close = group.is_some();
-                        let close_label = if group.as_ref().is_some_and(|group| group.closing) {
-                            "Повторить закрытие"
-                        } else {
-                            "Завершить показ"
-                        };
-                        if ui
-                            .add_enabled(can_close, cbutton(close_label, RED))
-                            .on_hover_text(
-                                "Закрыть групповой показ; окно оператора останется открытым",
-                            )
-                            .clicked()
-                        {
-                            self.fleet_close_presentations();
-                        }
-                        let can_sync = group.as_ref().is_some_and(|group| !group.closing);
-                        if ui
-                            .add_enabled(can_sync, cbutton("Синхронизировать", BLUE))
-                            .clicked()
-                        {
-                            self.show_synchronize();
-                        }
-                        if let Some((synced, total)) = group.as_ref().and_then(|group| group.synced) {
-                            ui.label(
-                                RichText::new(format!("Синхронизировано {synced} из {total}"))
-                                    .size(12.0)
-                                    .color(if synced == total { GREEN } else { INSERT }),
-                            );
-                        }
-                    });
-                });
-                if !self.ui.status.trim().is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&self.ui.status).size(10.5).color(ui_muted()),
-                        )
-                        .truncate(),
-                    );
-                }
+                self.operator_header(
+                    ui,
+                    group.as_ref(),
+                    close_window,
+                    &timer,
+                    timer_running,
+                    &material_name,
+                    alert.as_deref(),
+                    layout.compact,
+                );
             });
 
         egui::SidePanel::right("operator_side")
+            .show_separator_line(false)
             .resizable(true)
-            .default_width(340.0)
-            .width_range(280.0..=560.0)
-            .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(10, 8)))
+            .default_width(layout.side_w)
+            .width_range(230.0..=460.0)
+            .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(9, 7)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().id_salt("operator_side_scroll").show(ui, |ui| {
-                    self.operator_next_preview(ui, group.as_ref());
-                    ui.separator();
-                    self.operator_participants(ui, group.as_ref());
-                    ui.separator();
-                    self.operator_devices(ui);
-                    ui.separator();
-                    self.operator_materials(ui);
-                });
+                // Следующий слайд закреплён: прокрутка материалов и участников
+                // его не скрывает.
+                self.operator_next_preview(ui, group.as_ref(), layout.next_h);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("operator_side_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.operator_participants(ui, group.as_ref());
+                        ui.separator();
+                        self.operator_devices(ui);
+                        ui.separator();
+                        self.operator_materials(ui);
+                        ui.separator();
+                        self.operator_diagnostics(ui, group.as_ref());
+                    });
             });
 
         egui::TopBottomPanel::bottom("operator_thumbs")
-            .frame(egui::Frame::new().fill(ui_surface()).inner_margin(egui::Margin::symmetric(10, 6)))
-            .exact_height(136.0)
-            .show(ctx, |ui| self.operator_thumbnails(ui, group.as_ref()));
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui_surface())
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .exact_height(layout.thumbs_h)
+            .show(ctx, |ui| self.operator_thumbnails(ui, group.as_ref(), layout.thumbs_h));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(12, 8)))
-            .show(ctx, |ui| self.operator_current(ui, group.as_ref()));
+            .frame(
+                egui::Frame::new()
+                    .fill(ui_bg())
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| self.operator_current(ui, group.as_ref(), layout));
     }
 
-    fn operator_current(&mut self, ui: &mut egui::Ui, group: Option<&GroupView>) {
+    /// Компактная шапка: две строки вместо трёх. Технические идентификаторы и
+    /// подробные служебные сообщения остаются в «Диагностике».
+    #[allow(clippy::too_many_arguments)]
+    fn operator_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: Option<&GroupView>,
+        close_window: &mut bool,
+        timer: &str,
+        timer_running: bool,
+        material_name: &str,
+        alert: Option<&str>,
+        compact: bool,
+    ) {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+        ui.horizontal(|ui| {
+            let timer_w = if compact { 104.0 } else { 128.0 };
+            let title_w = (ui.available_width() - timer_w - 10.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(title_w, 26.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let title = if material_name.is_empty() {
+                        "Режим оператора"
+                    } else {
+                        material_name
+                    };
+                    let badge_w = if group.is_some() { 76.0 } else { 0.0 };
+                    ui.scope(|ui| {
+                        ui.set_max_width((title_w - badge_w - 4.0).max(60.0));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .size(if compact { 17.0 } else { 19.0 })
+                                    .strong()
+                                    .color(ui_ink()),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(title);
+                    });
+                    if let Some(group) = group {
+                        let total = self
+                            .operator_total(group)
+                            .map_or_else(|| "?".into(), |total| total.to_string());
+                        ui.label(
+                            RichText::new(format!("{} / {}", group.target, total))
+                                .size(13.0)
+                                .strong()
+                                .color(ui_accent()),
+                        );
+                    }
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(timer)
+                        .monospace()
+                        .size(if compact { 21.0 } else { 24.0 })
+                        .strong()
+                        .color(timer_color(timer_running)),
+                )
+                .on_hover_text(if timer_running {
+                    "Продолжительность группы с первого подтверждённого показа"
+                } else if self.operator.timer.frozen.is_some() {
+                    "Показ завершён; таймер остановлен"
+                } else {
+                    "Таймер начнётся с первого подтверждённого показа"
+                });
+            });
+        });
+        ui.horizontal(|ui| {
+            let subtitle = match group {
+                Some(group) if group.closing => "Завершение показа",
+                Some(_) => "Показ идёт",
+                None if self.operator.timer.frozen.is_some() => "Показ завершён",
+                None => "Показ не запущен",
+            };
+            ui.label(RichText::new(subtitle).size(10.5).color(ui_muted()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(cbutton("Закрыть", GRAY)).clicked() {
+                    *close_window = true;
+                }
+                let can_close = group.is_some();
+                let close_label = if group.is_some_and(|group| group.closing) {
+                    "Повторить закрытие"
+                } else {
+                    "Завершить показ"
+                };
+                if ui
+                    .add_enabled(can_close, cbutton(close_label, RED))
+                    .on_hover_text("Закрыть групповой показ; окно оператора останется открытым")
+                    .clicked()
+                {
+                    self.fleet_close_presentations();
+                }
+                let desync = group.is_some_and(|group| {
+                    group
+                        .synced
+                        .is_none_or(|(synced, total)| synced != total)
+                        || group.participants.iter().any(|participant| {
+                            matches!(
+                                participant.sync,
+                                SlideSyncState::Pending | SlideSyncState::OutOfSync
+                            )
+                        })
+                });
+                let can_sync = group.is_some_and(|group| !group.closing);
+                let sync_color = if desync { INSERT } else { BLUE };
+                if ui
+                    .add_enabled(can_sync, cbutton("Синхронизировать", sync_color))
+                    .on_hover_text(if desync {
+                        "Есть рассинхронизация: выровнять участников по целевому слайду"
+                    } else {
+                        "Выровнять участников по целевому слайду"
+                    })
+                    .clicked()
+                {
+                    self.show_synchronize();
+                }
+                if let Some((synced, total)) = group.and_then(|group| group.synced) {
+                    ui.label(
+                        RichText::new(format!("{synced} из {total}"))
+                            .size(11.5)
+                            .color(if synced == total {
+                                ok_text_color()
+                            } else {
+                                warn_text_color()
+                            }),
+                    )
+                    .on_hover_text("Синхронизировано участников / всего в группе");
+                }
+            });
+        });
+        if let Some(alert) = alert {
+            ui.add(
+                egui::Label::new(RichText::new(alert).size(10.0).color(RED)).truncate(),
+            )
+            .on_hover_text(alert);
+        }
+    }
+
+    /// Единственный блок состояния предпросмотра и единственная кнопка повтора.
+    fn operator_preview_status(&mut self, ui: &mut egui::Ui, group: &GroupView) {
+        let state = self.operator_preview_state(Some(group));
+        let detail = match state {
+            PreviewUiState::Deferred => Some("идёт локальный показ PowerPoint".to_string()),
+            PreviewUiState::Unavailable => self
+                .preview_material_error
+                .clone()
+                .or_else(|| self.preview.unavailable_reason().map(str::to_owned)),
+            PreviewUiState::Failed => self
+                .preview
+                .last_error()
+                .map(str::to_owned)
+                .or_else(|| self.preview.close_error().map(str::to_owned)),
+            _ => None,
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Предпросмотр")
+                    .size(10.5)
+                    .strong()
+                    .color(ui_muted()),
+            )
+            .on_hover_text(
+                "Статический снимок материала по SHA-256, а не трансляция экрана Agent",
+            );
+            ui.label(
+                RichText::new(state.label())
+                    .size(10.5)
+                    .strong()
+                    .color(state.color()),
+            );
+            if let Some(detail) = &detail {
+                if state == PreviewUiState::Deferred {
+                    ui.label(RichText::new(detail).size(10.0).color(ui_muted()));
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(detail).size(10.0).color(RED))
+                            .truncate(),
+                    )
+                    .on_hover_text(detail);
+                }
+            }
+            if state.retryable() && ui.add(cbutton("Повторить", GRAY)).clicked() {
+                self.preview.retry_failed();
+                self.preview_retry_material();
+            }
+            if self.preview.close_error().is_some()
+                && ui
+                    .add(cbutton("Повторить закрытие", GRAY))
+                    .clicked()
+            {
+                self.preview.retry_close();
+            }
+        });
+    }
+
+    fn operator_preview_state(&self, group: Option<&GroupView>) -> PreviewUiState {
+        let Some(group) = group else {
+            return PreviewUiState::NoGroup;
+        };
+        if self
+            .session
+            .show
+            .as_ref()
+            .is_some_and(|show| matches!(show.kind, ShowKind::Ppt(_)))
+        {
+            return PreviewUiState::Deferred;
+        }
+        if self.preview_material_error.is_some() || self.preview.unavailable_reason().is_some() {
+            return PreviewUiState::Unavailable;
+        }
+        if self.preview.close_error().is_some() {
+            return PreviewUiState::Failed;
+        }
+        let Some(key) = self.operator_current_key(group) else {
+            return PreviewUiState::Preparing;
+        };
+        match self.preview.state(&key) {
+            PreviewState::Ready => PreviewUiState::Ready,
+            PreviewState::Failed(_) => PreviewUiState::Failed,
+            PreviewState::Unavailable(_) => PreviewUiState::Unavailable,
+            _ => PreviewUiState::Preparing,
+        }
+    }
+
+    fn operator_total(&self, group: &GroupView) -> Option<u32> {
+        group.total.or_else(|| {
+            self.preview
+                .material()
+                .filter(|material| material.sha256.eq_ignore_ascii_case(&group.sha256))?;
+            self.preview.total_slides()
+        })
+    }
+
+    /// Текущая текстура принимается только при совпадении SHA-256 материала,
+    /// номера целевого слайда и актуального запроса движка.
+    fn operator_current_key(&self, group: &GroupView) -> Option<crate::preview::PreviewKey> {
+        let key = self.preview.current_key()?;
+        (key.sha256.eq_ignore_ascii_case(&group.sha256) && key.slide == group.target)
+            .then_some(key)
+    }
+
+    fn operator_next_key(&self, group: &GroupView) -> Option<crate::preview::PreviewKey> {
+        let total = self.operator_total(group)?;
+        if group.target >= total {
+            return None;
+        }
+        let key = self.preview.next_key()?;
+        (key.sha256.eq_ignore_ascii_case(&group.sha256) && key.slide == group.target + 1)
+            .then_some(key)
+    }
+
+    fn operator_alert_text(&self) -> Option<&str> {
+        let status = self.ui.status.trim();
+        status_is_critical(status).then_some(status)
+    }
+
+    fn operator_goto_from_buffer(&mut self, group: &GroupView) {
+        let text = self.operator.goto_buf.trim().to_string();
+        self.operator.goto_buf.clear();
+        let Ok(number) = text.parse::<u32>() else {
+            self.operator.goto_error = Some("Введите номер слайда".into());
+            return;
+        };
+        let before = self
+            .show_control
+            .active()
+            .map(|active| active.target_slide)
+            .unwrap_or(group.target);
+        self.show_go_to(number);
+        let after = self
+            .show_control
+            .active()
+            .map(|active| active.target_slide)
+            .unwrap_or(before);
+        if after == before && number != before {
+            let total = self
+                .operator_total(group)
+                .map_or_else(|| "?".into(), |total| total.to_string());
+            self.operator.goto_error = Some(format!("Номер вне диапазона 1–{total}"));
+        } else {
+            self.operator.goto_error = None;
+        }
+    }
+
+    fn operator_diagnostics(&mut self, ui: &mut egui::Ui, group: Option<&GroupView>) {
+        egui::CollapsingHeader::new(RichText::new("Диагностика").size(12.0))
+            .default_open(false)
+            .show(ui, |ui| {
+                if let Some(group) = group {
+                    ui.label(
+                        RichText::new(format!(
+                            "Группа {} · материал {}",
+                            group.group_id,
+                            group.sha256.chars().take(12).collect::<String>()
+                        ))
+                        .size(10.0)
+                        .color(ui_muted()),
+                    );
+                }
+                if !self.ui.status.trim().is_empty() {
+                    ui.label(
+                        RichText::new(&self.ui.status)
+                            .size(10.0)
+                            .color(if status_is_critical(&self.ui.status) {
+                                RED
+                            } else {
+                                ui_muted()
+                            }),
+                    );
+                }
+                let stats = self.preview.stats();
+                ui.label(
+                    RichText::new(format!(
+                        "Кэш: {} попаданий, {} промахов, {} файлов, {:.1} МиБ; текстур {} ({:.1} МиБ)",
+                        stats.cache_hits,
+                        stats.cache_misses,
+                        stats.cache.files,
+                        stats.cache.bytes as f64 / (1024.0 * 1024.0),
+                        stats.textures,
+                        stats.texture_bytes as f64 / (1024.0 * 1024.0)
+                    ))
+                    .size(10.0)
+                    .color(ui_muted()),
+                );
+                if let Some(error) = self
+                    .preview_material_error
+                    .as_deref()
+                    .or_else(|| self.preview.last_error())
+                    .or_else(|| self.preview.close_error())
+                {
+                    ui.label(RichText::new(error).size(10.0).color(RED));
+                }
+            });
+    }
+
+    fn operator_current(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: Option<&GroupView>,
+        _layout: OperatorLayout,
+    ) {
         let Some(group) = group else {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new("Групповой показ не запущен.\nВыберите материал справа и запустите его на устройствах.")
-                        .size(18.0)
+                        .size(17.0)
                         .color(ui_muted()),
                 );
             });
             return;
         };
+        self.operator_preview_status(ui, group);
         let target = group.target;
-        let total = group.total;
+        let total = self.operator_total(group);
         let mut nav = None;
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             let enabled = !group.closing;
-            if ui.add_enabled(enabled && target > 1, cbutton("Первый", GRAY)).clicked() {
+            if ui
+                .add_enabled(enabled && target > 1, cbutton("«", GRAY))
+                .on_hover_text("Первый слайд (Home)")
+                .clicked()
+            {
                 nav = Some(1);
             }
-            if ui.add_enabled(enabled && target > 1, cbutton("Назад", BLUE)).clicked() {
+            if ui
+                .add_enabled(enabled && target > 1, cbutton("Назад", BLUE))
+                .on_hover_text("Предыдущий слайд (Left, PageUp)")
+                .clicked()
+            {
                 nav = Some(target.saturating_sub(1).max(1));
             }
-            if ui.add_enabled(enabled && total.is_none_or(|total| target < total), cbutton("Вперёд", BLUE)).clicked() {
+            if ui
+                .add_enabled(
+                    enabled && total.is_none_or(|total| target < total),
+                    cbutton("Вперёд", BLUE),
+                )
+                .on_hover_text("Следующий слайд (Right, PageDown, Space)")
+                .clicked()
+            {
                 nav = Some(target.saturating_add(1));
             }
-            if ui.add_enabled(enabled && total.is_some_and(|total| target < total), cbutton("Последний", GRAY)).clicked() {
-                if let Some(total) = total {
-                    nav = Some(total);
-                }
+            if ui
+                .add_enabled(
+                    enabled && total.is_some_and(|total| target < total),
+                    cbutton("»", GRAY),
+                )
+                .on_hover_text("Последний слайд (End)")
+                .clicked()
+            {
+                nav = total;
             }
-            ui.label(RichText::new(format!("Слайд {target} / {}", total.map_or_else(|| "?".into(), |t| t.to_string()))).size(13.0));
-            ui.add_space(12.0);
+            ui.label(
+                RichText::new(format!(
+                    "{target} / {}",
+                    total.map_or_else(|| "?".into(), |total| total.to_string())
+                ))
+                .size(13.0)
+                .strong(),
+            );
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.operator.goto_buf)
-                    .hint_text("№ слайда")
-                    .desired_width(70.0),
+                    .hint_text("№")
+                    .desired_width(54.0),
             );
-            if (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.add_enabled(!self.operator.goto_buf.trim().is_empty(), cbutton("Перейти", GRAY)).clicked()
-            {
-                if let Ok(number) = self.operator.goto_buf.trim().parse::<u32>() {
-                    nav = Some(number);
-                }
-                self.operator.goto_buf.clear();
-                response.surrender_focus();
+            if response.changed() {
+                self.operator.goto_error = None;
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Статический предпросмотр по SHA-256 · не захват экрана Agent")
-                    .size(10.0)
-                    .color(ui_muted()),
-            );
-            if let Some(error) = self
-                .preview_material_error
-                .as_deref()
-                .or_else(|| self.preview.close_error())
-                .or_else(|| self.preview.unavailable_reason())
-            {
-                ui.label(RichText::new(format!("· {error}")).size(10.0).color(RED));
-                if ui.add(cbutton("Повторить подготовку", GRAY)).clicked() {
-                    self.preview.retry_failed();
-                    self.preview_retry_material();
-                }
+            let submitted =
+                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let clicked = ui
+                .add_enabled(
+                    !self.operator.goto_buf.trim().is_empty(),
+                    cbutton(">", GRAY),
+                )
+                .on_hover_text("Перейти по номеру (Enter)")
+                .clicked();
+            if submitted || clicked {
+                self.operator_goto_from_buffer(group);
+            }
+            if let Some(error) = &self.operator.goto_error {
+                ui.label(RichText::new(error).size(10.0).color(RED));
             }
         });
         if let Some(number) = nav {
+            self.operator.goto_error = None;
             self.show_go_to(number);
         }
         self.operator_handle_keys_idle(ui.ctx(), group);
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         let frame = ui.available_rect_before_wrap();
         let (rect, _) = ui.allocate_exact_size(frame.size(), egui::Sense::hover());
+        if rect.width() < 2.0 || rect.height() < 2.0 {
+            return;
+        }
         let painter = ui.painter();
         painter.rect_filled(rect, 4.0, ui_surface_alt());
-        let key = self.preview.current_key();
+        let key = self.operator_current_key(group);
         let texture = key
             .as_ref()
             .and_then(|key| self.preview.texture(key))
@@ -577,26 +1100,26 @@ impl App {
             .as_ref()
             .map(|key| self.preview.state(key))
             .unwrap_or(PreviewState::NotRequested);
-        let material_error = self
-            .preview_material_error
-            .clone()
-            .or_else(|| self.preview.last_error().map(str::to_owned))
-            .or_else(|| self.preview.unavailable_reason().map(str::to_owned));
         if let Some((id, size)) = texture {
-            let k = (rect.width() / size.x.max(1.0)).min(rect.height() / size.y.max(1.0));
-            let image_rect = egui::Rect::from_center_size(rect.center(), size * k);
+            let image_rect = fit_rect(rect, size);
             painter.image(
                 id,
                 image_rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
-            painter.rect_stroke(image_rect, 3.0, egui::Stroke::new(1.0_f32, ui_line()), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                image_rect,
+                3.0,
+                egui::Stroke::new(1.0_f32, ui_line()),
+                egui::StrokeKind::Outside,
+            );
         } else {
-            let text = match &state {
-                PreviewState::Failed(error) | PreviewState::Unavailable(error) => error.as_str(),
+            let text = match state {
+                PreviewState::Failed(_) | PreviewState::Unavailable(_) => {
+                    "Изображение недоступно"
+                }
                 PreviewState::Ready => "Загрузка изображения из дискового кэша…",
-                _ if material_error.is_some() => "Предпросмотр недоступен",
                 PreviewState::NotRequested => "Предпросмотр ещё не подготовлен",
                 _ => "Подготовка изображения…",
             };
@@ -604,85 +1127,163 @@ impl App {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 text,
-                egui::FontId::proportional(15.0),
-                GRAY,
+                egui::FontId::proportional(14.0),
+                ui_muted(),
             );
         }
     }
 
-    fn operator_next_preview(&mut self, ui: &mut egui::Ui, _group: Option<&GroupView>) {
-        ui.label(RichText::new("Следующий слайд").size(12.0).strong().color(ui_muted()));
-        let frame = egui::vec2(ui.available_width(), (ui.available_width() * 9.0 / 16.0).min(210.0));
+    fn operator_next_preview(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: Option<&GroupView>,
+        max_h: f32,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Следующий слайд")
+                    .size(12.0)
+                    .strong()
+                    .color(ui_muted()),
+            );
+            if let Some(group) = group {
+                if let Some(total) = self.operator_total(group) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // В заголовке «Следующий слайд» — номер следующего
+                        // слайда, а не текущего: при 1/3 должно быть 2/3.
+                        ui.label(
+                            RichText::new(next_slide_label(Some(total), group.target))
+                                .size(10.0)
+                                .color(ui_muted()),
+                        );
+                    });
+                }
+            }
+        });
+        let Some(group) = group else {
+            ui.label(
+                RichText::new("Появится после запуска группы")
+                    .size(10.5)
+                    .color(ui_muted()),
+            );
+            return;
+        };
+        let total = self.operator_total(group);
+        match next_slide_kind(total, group.target) {
+            NextSlideKind::Last => {
+                let frame = egui::vec2(ui.available_width(), max_h.max(72.0));
+                let (rect, _) = ui.allocate_exact_size(frame, egui::Sense::hover());
+                ui.painter().rect_filled(rect, 4.0, ui_surface_alt());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Последний слайд",
+                    egui::FontId::proportional(12.0),
+                    ui_muted(),
+                );
+                return;
+            }
+            NextSlideKind::Unknown => {
+                ui.label(
+                    RichText::new("Количество слайдов уточняется")
+                        .size(10.5)
+                        .color(ui_muted()),
+                );
+                return;
+            }
+            NextSlideKind::Exists => {}
+        }
+        let frame = egui::vec2(ui.available_width(), max_h.max(72.0));
         let (rect, _) = ui.allocate_exact_size(frame, egui::Sense::hover());
-        ui.painter().rect_filled(rect, 4.0, ui_surface_alt());
-        let key = self.preview.next_key();
-        if let Some(key) = key.clone() {
-            let texture = self.preview.texture(&key).map(|texture| (texture.id(), texture.size_vec2()));
+        let painter = ui.painter();
+        painter.rect_filled(rect, 4.0, ui_surface_alt());
+        let key = self.operator_next_key(group);
+        let mut state = None;
+        if let Some(key) = key {
+            let texture = self
+                .preview
+                .texture(&key)
+                .map(|texture| (texture.id(), texture.size_vec2()));
+            state = Some(self.preview.state(&key));
             if let Some((id, size)) = texture {
-                let k = (rect.width() / size.x.max(1.0)).min(rect.height() / size.y.max(1.0));
-                let image_rect = egui::Rect::from_center_size(rect.center(), size * k);
-                ui.painter().image(
+                let image_rect = fit_rect(rect, size);
+                painter.image(
                     id,
                     image_rect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
-                ui.painter().rect_stroke(image_rect, 3.0, egui::Stroke::new(1.0_f32, ui_line()), egui::StrokeKind::Outside);
+                painter.rect_stroke(
+                    image_rect,
+                    3.0,
+                    egui::Stroke::new(1.0_f32, ui_line()),
+                    egui::StrokeKind::Outside,
+                );
             } else {
-                ui.painter().text(
+                let text = match state.as_ref() {
+                    Some(PreviewState::Failed(_) | PreviewState::Unavailable(_)) => {
+                        "Изображение недоступно"
+                    }
+                    Some(PreviewState::Ready) => "Загрузка из кэша…",
+                    _ => "Готовится…",
+                };
+                painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Подготовка…",
-                    egui::FontId::proportional(12.0),
-                    GRAY,
+                    text,
+                    egui::FontId::proportional(11.0),
+                    ui_muted(),
                 );
             }
         } else {
-            ui.painter().text(
+            // Слайд существует (target < total), но проверенной текстуры нет:
+            // это не «нет следующего слайда», а честный placeholder.
+            painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Нет следующего слайда",
-                egui::FontId::proportional(12.0),
-                GRAY,
+                "Изображение недоступно",
+                egui::FontId::proportional(11.0),
+                ui_muted(),
             );
         }
-        if let Some(key) = key {
-            let state = self.preview.state(&key);
-            ui.label(RichText::new(state.label()).size(10.0).color(if state == PreviewState::Ready { GREEN } else { ui_muted() }));
-        }
-        if let Some(error) = self
-            .preview
-            .last_error()
-            .or_else(|| self.preview.close_error())
-            .or(self.preview_material_error.as_deref())
-        {
-            ui.label(RichText::new(error).size(10.0).color(RED));
-            if ui.add(cbutton("Повторить подготовку", GRAY)).clicked() {
-                self.preview.retry_failed();
-                self.preview_retry_material();
+        ui.horizontal(|ui| {
+            if let Some(state) = state {
+                ui.label(
+                    RichText::new(state.label())
+                        .size(9.5)
+                        .color(if state == PreviewState::Ready {
+                            ok_text_color()
+                        } else {
+                            ui_muted()
+                        }),
+                );
+            } else {
+                ui.label(
+                    RichText::new("слайд существует; изображение ещё не готово")
+                        .size(9.5)
+                        .color(ui_muted()),
+                );
             }
-        }
-        if self.preview.unavailable_reason().is_some() {
-            ui.label(RichText::new("Предпросмотр недоступен; удалённое управление работает").size(10.0).color(INSERT));
-        }
-        if self.preview.close_error().is_some()
-            && ui.add(cbutton("Повторить закрытие предпросмотра", GRAY)).clicked()
-        {
-            self.preview.retry_close();
-        }
+        });
     }
 
     fn operator_participants(&mut self, ui: &mut egui::Ui, group: Option<&GroupView>) {
         let open = self.operator.participants_open;
         let header = format!(
             "Участники{}",
-            group.map(|group| format!(" · {}", group.participants.len())).unwrap_or_default()
+            group
+                .map(|group| format!(" · {}", group.participants.len()))
+                .unwrap_or_default()
         );
-        let response = egui::CollapsingHeader::new(RichText::new(header).size(13.0))
+        let response = egui::CollapsingHeader::new(RichText::new(header).size(12.5))
             .open(Some(open))
             .show(ui, |ui| {
                 let Some(group) = group else {
-                    ui.label(RichText::new("Групповой показ не запущен").size(11.0).color(ui_muted()));
+                    ui.label(
+                        RichText::new("Групповой показ не запущен")
+                            .size(11.0)
+                            .color(ui_muted()),
+                    );
                     return;
                 };
                 ui.label(
@@ -691,12 +1292,16 @@ impl App {
                         group.synced.map_or(0, |(s, _)| s),
                         group.synced.map_or(0, |(_, t)| t)
                     ))
-                    .size(11.0)
-                    .color(if group.synced.is_some_and(|(s, t)| s == t) { GREEN } else { INSERT }),
+                    .size(10.5)
+                    .color(if group.synced.is_some_and(|(s, t)| s == t) {
+                        ok_text_color()
+                    } else {
+                        warn_text_color()
+                    }),
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("operator_participants_scroll")
-                    .max_height(260.0)
+                    .max_height(220.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for participant in &group.participants {
@@ -704,7 +1309,11 @@ impl App {
                         }
                         if !group.retired.is_empty() {
                             ui.add_space(4.0);
-                            ui.label(RichText::new("Прежние показы, ожидают закрытия").size(11.0).color(INSERT));
+                            ui.label(
+                                RichText::new("Прежние показы, ожидают закрытия")
+                                    .size(10.5)
+                                    .color(warn_text_color()),
+                            );
                             for participant in &group.retired {
                                 self.operator_participant_row(ui, participant);
                             }
@@ -727,44 +1336,96 @@ impl App {
             .error
             .as_deref()
             .is_some_and(|error| error.contains("фокус") || error.contains("активац"));
+        let actual = participant
+            .actual
+            .map_or_else(|| "слайд ?".into(), |slide| format!("слайд {slide}"));
+        let tooltip = format!(
+            "{}{}\n{}\nсинхронизация: {}\nфокус: {}",
+            if participant.retired { "прежний показ\n" } else { "" },
+            phase_label(participant.phase),
+            actual,
+            sync_label(participant.sync),
+            match participant.focus {
+                PresentationFocus::Confirmed => "подтверждён",
+                PresentationFocus::Unconfirmed => "не подтверждён",
+                PresentationFocus::NotApplicable => "не требуется",
+                PresentationFocus::Unknown => "неизвестен",
+            }
+        );
         ui.horizontal(|ui| {
-            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter().circle_filled(dot.center(), 4.0, phase_color);
-            ui.vertical(|ui| {
-                ui.label(RichText::new(&participant.name).size(11.0).color(ui_ink()));
-                let actual = participant
-                    .actual
-                    .map_or_else(|| "позиция ?".into(), |slide| format!("слайд {slide}"));
-                ui.label(
-                    RichText::new(format!(
-                        "{}{} · {}",
-                        if participant.retired { "прежний · " } else { "" },
-                        phase_label(participant.phase),
-                        actual
-                    ))
-                    .size(9.5)
-                    .color(ui_muted()),
-                );
-                ui.label(RichText::new(sync_label(participant.sync)).size(9.5).color(sync_state_color));
-                if participant.focus == PresentationFocus::Unconfirmed && !focus_error {
-                    ui.label(
-                        RichText::new("клавиатурный фокус не подтверждён")
-                            .size(9.0)
-                            .color(INSERT),
-                    );
-                }
-                if let Some(error) = &participant.error {
-                    let error_color = if participant.focus == PresentationFocus::Unconfirmed
-                        && focus_error
-                    {
-                        INSERT
-                    } else {
-                        RED
+            let (dot, _) =
+                ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.5, phase_color);
+            let available = ui.available_width();
+            // Фиксированная область статуса не даёт тексту уйти под полосу
+            // прокрутки на узкой правой панели; имя при необходимости
+            // сокращается, а полный текст остаётся в подсказке.
+            let status_w = 118.0_f32.min((available - 90.0).max(64.0));
+            let name_w = (available - status_w - 12.0).max(56.0);
+            let mut name = participant.name.clone();
+            if participant.retired {
+                name.push_str(" · прежний");
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(name_w, 18.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(name_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(name).size(11.0).color(ui_ink()),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&tooltip);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(status_w, 18.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let sync_short = match participant.sync {
+                        SlideSyncState::Synchronized => "синхр.",
+                        SlideSyncState::OutOfSync => "рассинхр.",
+                        SlideSyncState::Pending => "переход",
+                        SlideSyncState::Offline => "offline",
+                        SlideSyncState::Unsupported => "без синхр.",
+                        SlideSyncState::Unknown => "нет подтв.",
                     };
-                    ui.label(RichText::new(error).size(9.0).color(error_color));
-                }
-            });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{actual} · {sync_short}"))
+                                .size(9.0)
+                                .color(sync_state_color),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&tooltip);
+                },
+            );
         });
+        if let Some(error) = &participant.error {
+            let error_color = if participant.focus == PresentationFocus::Unconfirmed
+                && focus_error
+            {
+                warn_text_color()
+            } else {
+                RED
+            };
+            ui.add(
+                egui::Label::new(RichText::new(error).size(9.0).color(error_color)).truncate(),
+            )
+            .on_hover_text(error);
+        } else if participant.focus == PresentationFocus::Unconfirmed {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("клавиатурный фокус не подтверждён")
+                        .size(9.0)
+                        .color(warn_text_color()),
+                )
+                .truncate(),
+            );
+        }
     }
 
     fn operator_devices(&mut self, ui: &mut egui::Ui) {
@@ -829,7 +1490,6 @@ impl App {
                             let selected = self.operator.selected_material == Some(id);
                             if ui.selectable_label(selected, format!("{name} · {pages} сл.")).clicked() {
                                 self.operator.selected_material = Some(id);
-                                self.operator.last_result = None;
                             }
                         }
                     });
@@ -849,7 +1509,7 @@ impl App {
                     ui.label(RichText::new(text).size(10.0).color(ui_muted()));
                     if let Some(readiness) = &readiness {
                         for reason in readiness.reasons.iter().take(4) {
-                            ui.label(RichText::new(reason).size(9.5).color(INSERT));
+                            ui.label(RichText::new(reason).size(9.5).color(warn_text_color()));
                         }
                         if readiness.reasons.len() > 4 {
                             ui.label(
@@ -864,11 +1524,9 @@ impl App {
                     }
                     if ui.add(cbutton("Запустить выбранный материал", GREEN)).clicked() {
                         self.fleet_start_presentation(id);
-                        self.operator.last_result = Some(self.ui.status.clone());
                     }
-                    if let Some(result) = &self.operator.last_result {
-                        ui.label(RichText::new(result).size(9.5).color(ui_muted()));
-                    }
+                    // Подробный служебный текст запуска (включая group_id)
+                    // доступен в «Диагностике», а не в рабочей области.
                 } else {
                     ui.label(RichText::new("Выберите материал, затем запустите его явно").size(10.0).color(ui_muted()));
                 }
@@ -940,20 +1598,38 @@ impl App {
         Some(result)
     }
 
-    fn operator_thumbnails(&mut self, ui: &mut egui::Ui, group: Option<&GroupView>) {
+    fn operator_thumbnails(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: Option<&GroupView>,
+        thumb_h: f32,
+    ) {
         let Some(group) = group else {
-            ui.label(RichText::new("Лента миниатюр появится после запуска группы").size(11.0).color(ui_muted()));
+            ui.label(
+                RichText::new("Лента миниатюр появится после запуска группы")
+                    .size(11.0)
+                    .color(ui_muted()),
+            );
             return;
         };
-        let total = group.total.unwrap_or(0);
+        let total = self.operator_total(group).unwrap_or(0);
         if total == 0 {
-            ui.label(RichText::new("Количество слайдов ещё не подтверждено").size(11.0).color(ui_muted()));
+            ui.label(
+                RichText::new("Количество слайдов ещё не подтверждено")
+                    .size(11.0)
+                    .color(ui_muted()),
+            );
             return;
         }
         let target = group.target;
-        let cell_w = 132.0;
-        let gap = 8.0;
-        let height = 94.0;
+        let gap = 6.0;
+        // Высота ленты адаптивная: на компактном окне остаются читаемые
+        // миниатюры и номера, но лента не отнимает площадь у текущего слайда.
+        let content_h = (thumb_h - 8.0).max(56.0);
+        let number_h = 15.0;
+        let image_h = (content_h - number_h).max(34.0);
+        let cell_w = (image_h * 4.0 / 3.0).clamp(84.0, 150.0);
+        let height = image_h + number_h;
         let content_w = total as f32 * cell_w + (total.saturating_sub(1)) as f32 * gap;
         let available = ui.available_width();
         let scroll_offset = self.operator.scroll_target.take().map(|slide| {
@@ -969,10 +1645,8 @@ impl App {
             area = area.horizontal_scroll_offset(offset);
         }
         area.show_viewport(ui, |ui, viewport| {
-            let (content_rect, _) = ui.allocate_exact_size(
-                egui::vec2(content_w, height),
-                egui::Sense::hover(),
-            );
+            let (content_rect, _) =
+                ui.allocate_exact_size(egui::vec2(content_w, height), egui::Sense::hover());
             let (first, last) = visible_thumbnail_indices(
                 viewport.min.x,
                 viewport.max.x,
@@ -989,8 +1663,12 @@ impl App {
                     content_rect.min + egui::vec2(index as f32 * (cell_w + gap), 0.0),
                     egui::vec2(cell_w, height),
                 );
-                let response = ui.interact(rect, ui.id().with(("operator_thumb", index)), egui::Sense::click());
-                let image_rect = egui::Rect::from_min_size(rect.min, egui::vec2(cell_w, 74.0));
+                let response = ui.interact(
+                    rect,
+                    ui.id().with(("operator_thumb", index)),
+                    egui::Sense::click(),
+                );
+                let image_rect = egui::Rect::from_min_size(rect.min, egui::vec2(cell_w, image_h));
                 let painter = ui.painter();
                 painter.rect_filled(image_rect, 3.0, ui_bg());
                 let key = preview.thumbnail_key(slide);
@@ -1000,15 +1678,19 @@ impl App {
                     .and_then(|key| preview.texture(key))
                     .map(|texture| (texture.id(), texture.size_vec2()));
                 if let Some((id, size)) = texture {
-                    let k = (image_rect.width() / size.x.max(1.0)).min(image_rect.height() / size.y.max(1.0));
-                    let image = egui::Rect::from_center_size(image_rect.center(), size * k);
+                    let image = fit_rect(image_rect, size);
                     painter.image(
                         id,
                         image,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
-                    painter.rect_stroke(image, 2.0, egui::Stroke::new(1.0_f32, ui_line()), egui::StrokeKind::Outside);
+                    painter.rect_stroke(
+                        image,
+                        2.0,
+                        egui::Stroke::new(1.0_f32, ui_line()),
+                        egui::StrokeKind::Outside,
+                    );
                 } else {
                     let text = state.as_ref().map_or("—", |state| state.label());
                     painter.text(
@@ -1016,30 +1698,58 @@ impl App {
                         egui::Align2::CENTER_CENTER,
                         text,
                         egui::FontId::proportional(9.0),
-                        GRAY,
+                        ui_muted(),
+                    );
+                }
+                if key
+                    .as_ref()
+                    .is_some_and(|key| !key.sha256.eq_ignore_ascii_case(&group.sha256))
+                {
+                    // Текстура другого материала не выдаётся за текущую.
+                    painter.rect_filled(image_rect, 3.0, ui_bg());
+                    painter.text(
+                        image_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "—",
+                        egui::FontId::proportional(11.0),
+                        ui_muted(),
                     );
                 }
                 if slide == target {
-                    painter.rect_stroke(image_rect, 3.0, egui::Stroke::new(3.0_f32, GREEN), egui::StrokeKind::Outside);
+                    painter.rect_stroke(
+                        image_rect,
+                        3.0,
+                        egui::Stroke::new(3.0_f32, ok_text_color()),
+                        egui::StrokeKind::Outside,
+                    );
                 } else if response.hovered() {
-                    painter.rect_stroke(image_rect, 3.0, egui::Stroke::new(1.0_f32, ui_accent()), egui::StrokeKind::Outside);
+                    painter.rect_stroke(
+                        image_rect,
+                        3.0,
+                        egui::Stroke::new(1.0_f32, ui_accent()),
+                        egui::StrokeKind::Outside,
+                    );
                 }
                 let state_color = state.as_ref().map_or(GRAY, |state| match state {
-                    PreviewState::Ready => GREEN,
+                    PreviewState::Ready => ok_text_color(),
                     PreviewState::Failed(_) | PreviewState::Unavailable(_) => RED,
-                    _ => INSERT,
+                    _ => warn_text_color(),
                 });
                 painter.circle_filled(
-                    egui::pos2(rect.left() + 7.0, rect.top() + 7.0),
-                    3.0,
+                    egui::pos2(rect.left() + 6.0, rect.top() + 6.0),
+                    2.5,
                     state_color,
                 );
                 painter.text(
-                    egui::pos2(rect.center().x, rect.bottom() - 8.0),
+                    egui::pos2(rect.center().x, rect.bottom() - 7.0),
                     egui::Align2::CENTER_CENTER,
                     format!("{slide}"),
                     egui::FontId::proportional(10.0),
-                    if slide == target { GREEN } else { ui_muted() },
+                    if slide == target {
+                        ok_text_color()
+                    } else {
+                        ui_muted()
+                    },
                 );
                 if response.clicked() {
                     clicked = Some(slide);
@@ -1427,7 +2137,11 @@ mod tests {
             .all(|participant| participant.sync == SlideSyncState::Offline));
         assert_eq!(sync_color(SlideSyncState::Offline), GRAY);
         assert_eq!(sync_color(SlideSyncState::Unknown), GRAY);
-        assert_eq!(sync_color(SlideSyncState::OutOfSync), Color32::from_rgb(0xd8, 0xa0, 0x2a));
+        assert_ne!(
+            sync_color(SlideSyncState::OutOfSync),
+            GRAY,
+            "рассинхронизация не должна сливаться с offline"
+        );
     }
 
     #[test]
@@ -1653,6 +2367,198 @@ mod tests {
             "в очередь попали только видимые миниатюры, а не все 100: {range:?}"
         );
         assert!(range.0 <= 50 && range.1 >= 50);
+    }
+
+    #[test]
+    fn compact_layout_current_slide_dominates_next() {
+        for (w, h) in [
+            (900.0_f32, 500.0_f32),
+            (1177.0, 648.0),
+            (1280.0, 720.0),
+            (1366.0, 768.0),
+            (1920.0, 1080.0),
+        ] {
+            let layout = operator_layout(egui::vec2(w, h));
+            assert!(
+                layout.next_h <= layout.thumbs_h.max(78.0) * 2.2,
+                "следующий слайд не должен резервировать основную площадь: {w}x{h}"
+            );
+            // После шапки, ленты, строки состояния и навигации.
+            let central_w = (w - layout.side_w - 20.0).max(200.0);
+            let central_h = (h - layout.header_h - layout.thumbs_h - 20.0 - 34.0 - 16.0)
+                .max(100.0);
+            for aspect in [4.0_f32 / 3.0, 16.0_f32 / 9.0] {
+                let current = fit_rect(
+                    egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(central_w, central_h),
+                    ),
+                    egui::vec2(aspect, 1.0),
+                );
+                let next = fit_rect(
+                    egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2((layout.side_w - 18.0).max(120.0), layout.next_h),
+                    ),
+                    egui::vec2(aspect, 1.0),
+                );
+                assert!(
+                    current.height() > next.height() * 1.4,
+                    "текущий слайд должен быть заметно выше следующего: {w}x{h} {aspect}: {current:?} vs {next:?}"
+                );
+                assert!(
+                    current.width() > next.width() * 1.4,
+                    "текущий слайд должен быть заметно шире следующего: {w}x{h} {aspect}: {current:?} vs {next:?}"
+                );
+                let ratio = current.width() / current.height();
+                assert!(
+                    (ratio - aspect).abs() < 0.01,
+                    "пропорции текущего слайда сохранены: {ratio} vs {aspect}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn next_slide_header_uses_next_number() {
+        assert_eq!(next_slide_label(Some(3), 1), "2 / 3");
+        assert_eq!(next_slide_label(Some(3), 2), "3 / 3");
+        assert_eq!(next_slide_label(Some(3), 3), "-");
+        assert_eq!(next_slide_label(None, 1), "-");
+    }
+
+    #[test]
+    fn next_slide_is_not_confused_with_missing_image() {
+        assert_eq!(next_slide_kind(Some(3), 1), NextSlideKind::Exists);
+        assert_eq!(next_slide_kind(Some(3), 2), NextSlideKind::Exists);
+        assert_eq!(next_slide_kind(Some(3), 3), NextSlideKind::Last);
+        assert_eq!(next_slide_kind(None, 1), NextSlideKind::Unknown);
+
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a"]);
+        shown(&mut app, &handles, 1, 3, Instant::now());
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(app.operator_total(&group), Some(3));
+        assert!(
+            app.operator_next_key(&group).is_none(),
+            "изображение ещё не подготовлено"
+        );
+        assert_eq!(next_slide_kind(Some(3), 1), NextSlideKind::Exists);
+    }
+
+    #[test]
+    fn stale_material_texture_is_not_shown_as_current() {
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a"]);
+        shown(&mut app, &handles, 1, 3, Instant::now());
+        let group = app.operator_group_view().unwrap();
+        let path = std::env::temp_dir().join("operator-other.pptx");
+        app.preview.select_material(OTHER_SHA, "other.pptx", &path);
+        app.preview.set_target(1);
+        assert!(
+            app.operator_current_key(&group).is_none(),
+            "текстура другого материала не должна выдаваться за текущую"
+        );
+        app.preview
+            .select_material(SHA, NAME, std::env::temp_dir().join("operator-own.pptx"));
+        app.preview.set_target(1);
+        assert!(
+            app.operator_current_key(&group).is_some(),
+            "текстура совпадающего SHA-256 и целевого слайда принимается"
+        );
+    }
+
+    #[test]
+    fn preview_state_distinguishes_preparing_and_unavailable() {
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a"]);
+        shown(&mut app, &handles, 1, 3, Instant::now());
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(
+            app.operator_preview_state(Some(&group)),
+            PreviewUiState::Preparing,
+            "без готовой текстуры предпросмотр ещё готовится, а не недоступен"
+        );
+        app.preview_worker_unavailable("тестовая недоступность");
+        assert_eq!(
+            app.operator_preview_state(Some(&group)),
+            PreviewUiState::Unavailable
+        );
+    }
+
+    #[test]
+    fn invalid_goto_is_rejected_without_changing_target() {
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a"]);
+        shown(&mut app, &handles, 1, 3, Instant::now());
+        let group = app.operator_group_view().unwrap();
+        app.operator.goto_buf = "99".into();
+        app.operator_goto_from_buffer(&group);
+        assert_eq!(app.show_control.active().unwrap().target_slide, 1);
+        assert!(app.operator.goto_error.is_some());
+
+        app.operator.goto_buf = "2".into();
+        app.operator_goto_from_buffer(&group);
+        assert_eq!(app.show_control.active().unwrap().target_slide, 2);
+        assert!(app.operator.goto_error.is_none());
+    }
+
+    #[test]
+    fn technical_sync_message_is_not_a_visible_error() {
+        assert!(!status_is_critical("Синхронизация запрошена: 2 Agent"));
+        assert!(!status_is_critical(""));
+        assert!(status_is_critical("PowerPoint недоступен"));
+        assert!(status_is_critical("Не удалось закрыть показ"));
+    }
+
+    #[test]
+    fn timer_text_contrasts_with_header_in_both_themes() {
+        static THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        fn channel(value: u8) -> f32 {
+            let value = value as f32 / 255.0;
+            if value <= 0.039_28 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(color: Color32) -> f32 {
+            0.2126 * channel(color.r())
+                + 0.7152 * channel(color.g())
+                + 0.0722 * channel(color.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f32 {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        let _guard = THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for dark in [false, true] {
+            set_dark(dark);
+            let background = ui_surface();
+            for running in [false, true] {
+                let ratio = contrast(timer_color(running), background);
+                assert!(
+                    ratio >= 4.5,
+                    "таймер должен читаться: dark={dark} running={running} contrast={ratio:.2}"
+                );
+            }
+            if dark {
+                for (name, color) in [
+                    ("ok", ok_text_color()),
+                    ("warn", warn_text_color()),
+                ] {
+                    for bg_name in ["surface", "bg"] {
+                        let bg = if bg_name == "surface" { ui_surface() } else { ui_bg() };
+                        let ratio = contrast(color, bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "статус {name} должен читаться в тёмной теме на {bg_name}: {ratio:.2}"
+                        );
+                    }
+                }
+            }
+        }
+        set_dark(false);
     }
 
     #[test]

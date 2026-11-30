@@ -1,0 +1,161 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running unittests src\main.rs (target\debug\deps\presentator-a40975515a7ceef3.exe)
+
+running 58 tests
+test preview::tests::cache_key_contains_sha_slide_size_and_version ... ok
+test preview::tests::close_failed_during_replacement_blocks_new_open_until_retry ... ok
+test preview::tests::canceled_snapshot_removes_only_its_part_file ... ok
+test preview::tests::canceled_hash_a_does_not_kill_worker_and_b_succeeds ... ok
+test preview::tests::a_b_a_during_export_reuses_late_file_without_publishing_it ... ok
+test preview::tests::decode_dimensions_are_bounded_before_allocation ... ok
+test preview::tests::cache_lookup_updates_size_accounting_after_file_replacement ... ok
+test preview::tests::clear_cache_during_export_is_deferred_and_safe ... ok
+test preview::tests::closing_during_generation_ignores_late_result ... ok
+test preview::tests::corrupted_cached_image_is_deleted_and_regenerated_once ... ok
+test preview::tests::export_size_preserves_slide_aspect ... ok
+test preview::tests::export_error_marks_failed_without_false_ready ... ok
+test preview::tests::failed_snapshot_does_not_publish_and_keeps_source ... ok
+test preview::tests::local_show_open_error_can_be_retried_after_show_ends ... ok
+test preview::tests::current_slide_has_priority_over_next_and_thumbnails ... ok
+test preview::tests::different_profile_caches_are_isolated ... ok
+test preview::tests::changed_material_sha_creates_a_new_key_and_export ... ok
+test preview::tests::local_show_priority_closes_and_resumes_preview_after_confirmation ... ok
+test preview::tests::disk_cache_limit_removes_oldest_and_protects_working_files ... ok
+test preview::tests::material_change_while_open_a_in_flight_closes_late_document_before_b ... ok
+test preview::tests::cache_clear_removes_only_preview_cache ... ok
+test preview::tests::clear_cache_during_decode_is_deferred_and_safe ... ok
+test preview::tests::evicted_preview_texture_reloads_from_disk_without_export ... ok
+test preview::tests::open_a_in_flight_then_local_show_priority_closes_after_result ... ok
+test preview::tests::current_and_next_textures_are_not_evicted ... ok
+test preview::tests::material_change_after_export_before_decode_ignores_old_decode ... ok
+test preview::tests::preview_close_requires_matching_generation_and_request ... ok
+test preview::tests::priority_demotes_former_current_to_next ... ok
+test preview::tests::preview_worker_stops_during_queued_hash ... ok
+test preview::tests::old_decode_a_does_not_complete_new_a_after_a_b_a ... ok
+test preview::tests::partially_written_file_is_not_ready_and_is_cleaned ... ok
+test preview::tests::bounded_eviction_never_removes_more_than_requested ... ok
+test preview::tests::reset_selection_during_open_a_closes_late_document ... ok
+test preview::tests::shutdown_closes_document_and_does_not_reopen ... ok
+test preview::tests::foreign_snapshot_and_part_are_never_removed_automatically ... ok
+test preview::tests::rapid_target_change_ignores_stale_export_and_starts_new_current ... ok
+test preview::tests::rapid_material_a_b_a_reuses_a_cached_image ... ok
+test preview::tests::publish_snapshot_never_overwrites_existing_destination ... ok
+test preview::tests::retry_failed_requeues_export_without_reselecting_material ... ok
+test preview::tests::stale_generation_results_do_not_change_new_material_state ... ok
+test preview::tests::repeated_request_uses_disk_cache_after_restart_without_second_export ... ok
+test preview::tests::rapid_three_hash_requests_merge_to_latest ... ok
+test preview::tests::snapshot_worker_copies_and_verifies_source ... ok
+test preview::tests::stale_successful_export_is_accounted_in_disk_cache ... ok
+test preview::tests::snapshot_does_not_overwrite_existing_foreign_file ... ok
+test preview::tests::textures_are_limited_by_count_and_bytes ... ok
+test preview::tests::snapshot_worker_rejects_source_changed_during_copy ... ok
+test preview::tests::snapshot_does_not_follow_or_delete_symlink ... ok
+test preview::tests::unavailable_powerpoint_marks_images_unavailable ... ok
+test preview::tests::unconfirmed_close_is_retried_and_never_reopens_on_unknown_state ... ok
+test preview::tests::symlinked_cache_bucket_is_rejected_when_symlinks_are_available ... ok
+test preview::tests::visible_thumbnail_range_is_replaced_not_accumulated ... ok
+test preview::tests::unexpected_worker_channel_close_reports_unavailable ... ok
+test preview::tests::worker_unavailable_fails_inflight_decode ... ok
+test preview::tests::two_rapid_exports_both_finish_decoding ... ok
+test preview::tests::thumbnail_texture_eviction_reloads_from_disk ... ok
+test preview::tests::cancel_during_hash_keeps_worker_available_for_decode ... ok
+test preview::tests::queue_is_bounded_and_keeps_current_slide ... ok
+
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 1023 filtered out; finished in 0.18s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.49s
+     Running unittests src\main.rs (target\debug\deps\presentator-a40975515a7ceef3.exe)
+
+running 14 tests
+test preview_app::tests::snapshot_name_is_unique_per_profile_request_and_instance ... ok
+test preview_app::tests::same_content_in_different_paths_uses_same_preview_key ... ok
+test preview_app::tests::deleted_source_without_snapshot_is_reported ... ok
+test preview_app::tests::canceled_stale_snapshot_does_not_remove_running_job ... ok
+test preview_app::tests::foreign_file_at_snapshot_path_survives_full_worker_path ... ok
+test preview_app::tests::diagnostic_snapshot_is_invalidated_when_source_is_replaced ... ok
+test preview_app::tests::changed_group_snapshot_is_not_shown_as_active_material ... ok
+test preview_app::tests::group_snapshot_survives_source_replacement ... ok
+test preview_app::tests::cleanup_never_removes_foreign_file_or_active_snapshot ... ok
+test preview_app::tests::replaced_created_snapshot_is_not_deleted ... ok
+test preview_app::tests::late_diagnostic_snapshot_does_not_replace_active_group_a ... ok
+test preview_app::tests::matching_group_snapshot_selects_material ... ok
+test preview_app::tests::stale_snapshot_result_does_not_remove_new_job_a_b_c ... ok
+test preview_app::tests::snapshot_namespaces_differ_for_two_profiles ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 1067 filtered out; finished in 2.61s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.46s
+     Running unittests src\main.rs (target\debug\deps\presentator-a40975515a7ceef3.exe)
+
+running 26 tests
+test ppt::flow_tests::end_guard_does_not_accept_release_of_previous_generation_for_new_show ... ok
+test ppt::flow_tests::current_zero_without_release_does_not_confirm_shutdown ... ok
+test ppt::flow_tests::end_guard_does_not_send_false_alarm_after_show_closed ... ok
+test ppt::flow_tests::host_async_stop_returns_completion_and_is_not_repeated ... ok
+test ppt::flow_tests::end_guard_emits_error_for_current_live_presentation ... ok
+test ppt::flow_tests::host_close_of_stale_generation_does_not_clear_the_new_one ... ok
+test ppt::flow_tests::host_close_retry_after_failed_keeps_generation_and_posts_again ... ok
+test ppt::flow_tests::end_guard_does_not_signal_success_without_confirmed_close ... ok
+test ppt::flow_tests::host_close_generation_addresses_old_show_without_changing_current_b ... ok
+test ppt::flow_tests::host_close_keeps_generation_until_confirmed_closed_event ... ok
+test ppt::flow_tests::end_guard_ignores_stale_worker_after_restart ... ok
+test ppt::flow_tests::host_does_not_reopen_worker_for_commands_without_open ... ok
+test ppt::flow_tests::host_checked_goto_carries_generation_operation_and_slide ... ok
+test ppt::flow_tests::host_close_with_no_presentation_sends_nothing ... ok
+test ppt::flow_tests::host_lag_probe_is_none_until_show_is_active ... ok
+test ppt::flow_tests::host_queues_navigation_in_order_without_com ... ok
+test ppt::flow_tests::host_sends_media_cursor_and_zoom_parameters_unmodified ... ok
+test ppt::flow_tests::stage8_host_open_sends_cursor_and_all_open_parameters ... ok
+test ppt::flow_tests::stage8_host_open_without_slide_export_retains_none ... ok
+test ppt::flow_tests::stage9_host_monotonic_clock_is_nonzero ... ok
+test ppt::flow_tests::stage8_host_shutdown_sends_quit_and_discards_mock_worker ... ok
+test ppt::flow_tests::stage9_host_open_default_cursor_and_no_slide_cache ... ok
+test ppt::flow_tests::stage9_host_open_forwards_all_options_and_cursor_setting ... ok
+test ppt::flow_tests::stage9_host_show_close_then_open_reuses_fake_worker ... ok
+test ppt::flow_tests::host_restart_discards_stale_queue_without_killing_process ... ok
+test ppt::flow_tests::stage9_host_shutdown_sends_quit_and_clears_worker ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 1055 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.46s
+     Running unittests src\main.rs (target\debug\deps\presentator-a40975515a7ceef3.exe)
+
+running 15 tests
+test ppt::placement_tests::document_probe_separates_alive_closed_and_unknown ... ok
+test ppt::placement_tests::invalid_slideshow_hwnd_is_not_confirmed ... ok
+test ppt::placement_tests::restart_reason_keeps_preview_unavailable_until_acknowledged ... ok
+test ppt::placement_tests::new_bridge_is_blocked_while_previous_thread_is_alive ... ok
+test ppt::placement_tests::placement_requires_matching_monitor_geometry ... ok
+test ppt::placement_tests::preview_release_requires_its_own_generation ... ok
+test ppt::placement_tests::restart_exit_distinguishes_release_from_channel_close ... ok
+test ppt::placement_tests::stale_bridge_cannot_change_new_bridge_flags ... ok
+test ppt::placement_tests::preview_release_flag_starts_confirmed_and_paths_compare_case_insensitively ... ok
+test ppt::placement_tests::shutdown_barrier_requires_both_documents_released ... ok
+test ppt::placement_tests::only_known_missing_object_messages_mean_closed ... ok
+test ppt::placement_tests::stop_async_includes_pending_exit_and_requires_ok ... ok
+test ppt::placement_tests::unconfirmed_restart_keeps_new_bridge_blocked ... ok
+test ppt::placement_tests::restart_does_not_confirm_preview_release_and_never_kills_foreign_process ... ok
+test ppt::placement_tests::stop_async_waits_for_worker_and_pending_confirmation ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 1066 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running unittests src\main.rs (target\debug\deps\presentator-a40975515a7ceef3.exe)
+
+running 14 tests
+test ppt::stage12_native_tests::stage5_2_native_preview_shutdown_with_active_document ... ignored, requires real PowerPoint and explicit opt-in: PRESENTATOR_STAGE12_NATIVE=I_UNDERSTAND
+test ppt::placement_tests::shutdown_barrier_requires_both_documents_released ... ok
+test ppt::flow_tests::current_zero_without_release_does_not_confirm_shutdown ... ok
+test tests::shutdown_status_timeout_never_creates_new_runtime ... ok
+test ppt::flow_tests::stage8_host_shutdown_sends_quit_and_discards_mock_worker ... ok
+test ppt::flow_tests::stage9_host_shutdown_sends_quit_and_clears_worker ... ok
+test tests::shutdown_barrier_requires_preview_release_separately ... ok
+test preview::tests::shutdown_closes_document_and_does_not_reopen ... ok
+test tests::shutdown_barrier_waits_for_flags_and_threads ... ok
+test tests::shutdown_barrier_timeout_is_not_completion_and_can_finish_later ... ok
+test tests::shutdown_barrier_disconnected_channel_is_not_success ... ok
+test fleet::lab::tests::finish_shutdown_waits_for_background_lab_preparation ... ok
+test ui_operator::tests::controller_shutdown_with_operator_open_is_idempotent ... ok
+test tests::controller_shutdown_is_idempotent_and_seen_by_focus_policy ... ok
+
+test result: ok. 13 passed; 0 failed; 1 ignored; 0 measured; 1067 filtered out; finished in 1.15s

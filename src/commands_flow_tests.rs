@@ -164,6 +164,7 @@ pub(crate) fn test_app() -> App {
         preview_verified: None,
         preview_snapshot: None,
         preview_retired_snapshots: Vec::new(),
+        preview_created_snapshots: HashMap::new(),
         preview_group_source: None,
         preview_material_error: None,
         preview_selected: None,

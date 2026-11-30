@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::preview::{PreviewAction, PreviewState};
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 impl App {
     /// Обработать событие COM, относящееся к предпросмотру. Возвращает true,
@@ -228,7 +230,14 @@ impl App {
         }
         self.preview_hash_seq = self.preview_hash_seq.saturating_add(1);
         let request_id = self.preview_hash_seq;
-        let dest = preview_snapshot_path(&source, expected.as_deref(), &purpose, request_id);
+        let namespace = self.preview_snapshot_namespace();
+        let dest = preview_snapshot_path(
+            &source,
+            expected.as_deref(),
+            &purpose,
+            request_id,
+            &namespace,
+        );
         let cancel = Arc::new(AtomicBool::new(false));
         let accepted = self.preview_worker.snapshot(
             request_id,
@@ -400,14 +409,23 @@ impl App {
             job.request_id == request_id && job.path == source && job.dest == snapshot
         });
         if !current {
-            // Устаревший результат A не может снять с учёта B, но и его
-            // собственный снимок не должен остаться мусором рядом с исходником.
-            self.discard_unused_snapshot(&snapshot);
+            // Устаревший результат A не может снять с учёта B. Удаляем только
+            // файл, который этот worker действительно создал; ошибка ничего
+            // не разрешает удалять.
+            if let Ok(prepared) = result {
+                if prepared.created {
+                    self.record_created_snapshot(&snapshot, prepared.snapshot_fingerprint);
+                    self.discard_unused_snapshot(&snapshot);
+                }
+            }
             return;
         }
         let Some(job) = self.preview_hash.take() else { return };
         match result {
             Ok(prepared) => {
+                if prepared.created {
+                    self.record_created_snapshot(&snapshot, prepared.snapshot_fingerprint);
+                }
                 let actual = prepared.sha256;
                 let Some(fingerprint) = preview_material_fingerprint(&snapshot) else {
                     self.discard_unused_snapshot(&snapshot);
@@ -417,6 +435,19 @@ impl App {
                         Some("проверенный снимок предпросмотра не найден".into());
                     return;
                 };
+                if let Some(expected) = prepared.snapshot_fingerprint {
+                    if Some(expected) != Some(fingerprint) {
+                        // Файл подменён между публикацией и обработкой события:
+                        // не удаляем его и не выдаём за проверенный снимок.
+                        self.preview.clear_material();
+                        self.preview_verified = None;
+                        self.preview_material_error = Some(
+                            "снимок предпросмотра изменён после создания; подготовка остановлена"
+                                .into(),
+                        );
+                        return;
+                    }
+                }
                 match &job.purpose {
                     PreviewHashPurpose::Group { sha256, name } => {
                         if self.show_control.active().is_none()
@@ -500,11 +531,12 @@ impl App {
                 }
             }
             Err(error) => {
+                // Ошибка не даёт права удалять путь: там мог быть чужой файл,
+                // который prepare_snapshot отказался перезаписывать. Свой
+                // временный файл worker уже убрал сам.
                 if error.contains("отменено") {
-                    self.discard_unused_snapshot(&snapshot);
                     return;
                 }
-                self.discard_unused_snapshot(&snapshot);
                 self.preview.clear_material();
                 self.preview_verified = None;
                 self.preview_material_error =
@@ -514,21 +546,109 @@ impl App {
         }
     }
 
-    fn discard_unused_snapshot(&self, snapshot: &Path) {
+    fn record_created_snapshot(
+        &mut self,
+        snapshot: &Path,
+        fingerprint: Option<(u64, SystemTime)>,
+    ) {
+        let Some((len, modified)) = fingerprint.or_else(|| preview_material_fingerprint(snapshot))
+        else {
+            return;
+        };
+        self.preview_created_snapshots.insert(
+            snapshot.to_path_buf(),
+            SnapshotIdentity { len, modified },
+        );
+    }
+
+    fn discard_unused_snapshot(&mut self, snapshot: &Path) {
+        // Удалять можно только путь, созданный этим процессом и учтённый в
+        // наборе. Проверка по имени профиля/PID недостаточна: чужой файл мог
+        // случайно получить такое же имя.
+        if !self.preview_created_snapshots.contains_key(snapshot) {
+            return;
+        }
         let active = self.preview_snapshot.as_deref() == Some(snapshot);
         let retired = self
             .preview_retired_snapshots
             .iter()
             .any(|path| path == snapshot);
-        // Текущий запрос может использовать тот же детерминированный путь
-        // (повторная подготовка того же материала), его файл не трогаем.
         let pending = self
             .preview_hash
             .as_ref()
             .is_some_and(|job| job.dest == snapshot);
-        if !active && !retired && !pending {
-            let _ = std::fs::remove_file(snapshot);
+        let selected = self
+            .preview
+            .material()
+            .is_some_and(|material| material.path == snapshot);
+        if !active && !retired && !pending && !selected {
+            self.remove_owned_snapshot(snapshot);
         }
+    }
+
+    /// Удалить снимок только если он был создан этим процессом (учтён в
+    /// `preview_created_snapshots`) и является обычным файлом. Чужие файлы,
+    /// symlink/reparse point и файлы неизвестного происхождения не трогаются.
+    fn remove_owned_snapshot(&mut self, snapshot: &Path) -> bool {
+        let Some(expected) = self.preview_created_snapshots.get(snapshot).copied() else {
+            return false;
+        };
+        if !snapshot.exists() {
+            self.preview_created_snapshots.remove(snapshot);
+            return true;
+        }
+        if self
+            .preview
+            .material()
+            .is_some_and(|material| material.path == snapshot)
+        {
+            return false;
+        }
+        if !crate::preview::snapshot_is_regular_file(snapshot) {
+            return false;
+        }
+        let Some(current) = preview_material_fingerprint(snapshot) else {
+            return false;
+        };
+        if current != (expected.len, expected.modified) {
+            // По этому пути уже другой файл: принадлежность не подтверждена,
+            // оставляем его на диске.
+            return false;
+        }
+        if std::fs::remove_file(snapshot).is_ok() {
+            self.preview_created_snapshots.remove(snapshot);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Уникальное пространство имён снимков: профиль (каталог дискового кэша)
+    /// плюс одноразовый идентификатор процесса. Два экземпляра и два профиля
+    /// не используют одинаковые имена файлов.
+    fn preview_snapshot_namespace(&self) -> String {
+        static PROCESS_NONCE: OnceLock<String> = OnceLock::new();
+        let nonce = PROCESS_NONCE.get_or_init(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            format!(
+                "{:x}",
+                (nanos as u64) ^ ((u64::from(std::process::id())) << 40)
+            )
+        });
+        let root = self
+            .preview
+            .cache()
+            .root()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let digest = Sha256::digest(root.as_bytes());
+        let profile = crate::fleet::transfer::hex(&digest);
+        // PID и nonce нужны только для уникальности имён; автоматическая
+        // очистка чужих снимков по ним не выполняется.
+        format!("{}-{}-{}", &profile[..8], std::process::id(), nonce)
     }
 
     fn retire_preview_snapshot(&mut self, new_snapshot: &Path) {
@@ -541,13 +661,22 @@ impl App {
 
     pub(crate) fn preview_cleanup_retired_snapshots(&mut self) {
         let mut keep = Vec::new();
-        for path in self.preview_retired_snapshots.drain(..) {
+        let retired = std::mem::take(&mut self.preview_retired_snapshots);
+        for path in retired {
             if path == self.preview_snapshot.as_deref().unwrap_or(Path::new("")) {
                 continue;
             }
-            if std::fs::remove_file(&path).is_err() && path.exists() {
-                keep.push(path);
+            if !self.preview_created_snapshots.contains_key(&path) {
+                // Не наш/неизвестный путь: файл не удаляем и больше не держим
+                // в списке, чтобы не пытаться снова.
+                continue;
             }
+            if self.remove_owned_snapshot(&path) || !path.exists() {
+                continue;
+            }
+            // Не подтверждённое удаление (файл занят) оставляем до следующей
+            // подтверждённой попытки.
+            keep.push(path);
         }
         self.preview_retired_snapshots = keep;
     }
@@ -555,10 +684,26 @@ impl App {
     /// Best-effort удаление собственных снимков при завершении Controller.
     /// Пользовательские файлы и дисковый кэш предпросмотра не затрагиваются.
     pub(crate) fn preview_cleanup_all_snapshots(&mut self) {
+        // Снимок нельзя удалять, пока не подтверждено физическое освобождение
+        // документа предпросмотра в COM. Тайм-аут не считается закрытием.
+        if !self
+            .ppt
+            .host
+            .preview_release_flag()
+            .load(Ordering::SeqCst)
+        {
+            crate::jlog!(
+                "[Preview] снимки оставлены: освобождение документа предпросмотра не подтверждено"
+            );
+            return;
+        }
         self.preview_cleanup_retired_snapshots();
         if let Some(snapshot) = self.preview_snapshot.take() {
-            let _ = std::fs::remove_file(snapshot);
+            self.remove_owned_snapshot(&snapshot);
         }
+        // Убираем из учёта только пути, которых уже нет; оставшиеся файлы
+        // сохраняем и не удаляем при следующем запуске автоматически.
+        self.preview_created_snapshots.retain(|path, _| path.exists());
     }
 
     /// Временная диагностическая панель этапа 5.2.1.
@@ -838,28 +983,53 @@ impl App {
 /// Размер и время изменения исходника: дешёвая проверка, что проверенный
 /// SHA-256 всё ещё относится к тому же файлу. Полный SHA-256 проверяется
 /// отдельно worker-потоком.
+///
 /// Путь проверенного снимка рядом с исходником: сохраняет относительные ссылки
-/// PowerPoint и не меняет оригинал. Для группы имя детерминировано по SHA-256.
+/// PowerPoint и не меняет оригинал. Имя содержит пространство имён процесса и
+/// профиля, номер запроса и тег материала, поэтому два экземпляра, два профиля
+/// и повторные подготовки не сталкиваются между собой. Существующий файл по
+/// этому пути никогда не удаляется и не перезаписывается.
 fn preview_snapshot_path(
     source: &Path,
     expected: Option<&str>,
     purpose: &PreviewHashPurpose,
     request_id: u64,
+    namespace: &str,
 ) -> PathBuf {
     let file = source
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("presentation.pptx");
+    let extension = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("pptx");
+    let stem = file
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(file);
+    let stem: String = stem.chars().take(64).collect();
     let tag = expected
-        .map(|sha| sha.chars().take(16).collect::<String>())
+        .map(|sha| sha.chars().take(12).collect::<String>())
         .unwrap_or_else(|| match purpose {
             PreviewHashPurpose::Diagnostic { item_id } => format!("diag-{item_id}"),
-            PreviewHashPurpose::Group { .. } => format!("req-{request_id}"),
+            PreviewHashPurpose::Group { .. } => "group".to_string(),
         });
-    source
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".presentator-preview-{tag}-{file}"))
+    let parent = source.parent().unwrap_or_else(|| Path::new("."));
+    let long = parent.join(format!(
+        "{}{namespace}-{request_id}-{tag}-{stem}.{extension}",
+        crate::preview::SNAPSHOT_PREFIX
+    ));
+    if long.as_os_str().len() <= 240 {
+        long
+    } else {
+        // Длинный путь рядом с исходником не помещается в типичный MAX_PATH:
+        // сохраняем ту же папку, но сокращаем имя до уникального префикса.
+        parent.join(format!(
+            "{}{namespace}-{request_id}-{tag}.{extension}",
+            crate::preview::SNAPSHOT_PREFIX
+        ))
+    }
 }
 
 fn preview_material_fingerprint(path: &Path) -> Option<(u64, SystemTime)> {
@@ -943,6 +1113,8 @@ mod tests {
         crate::preview::PreparedSnapshot {
             sha256: sha.into(),
             source_fingerprint: preview_material_fingerprint(source),
+            snapshot_fingerprint: None,
+            created: true,
         }
     }
 
@@ -1139,6 +1311,65 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_name_is_unique_per_profile_request_and_instance() {
+        let source = temp_file("deck.pptx", b"bytes");
+        let sha = sha_of(&source);
+        let group = PreviewHashPurpose::Group {
+            sha256: sha.clone(),
+            name: "deck.pptx".into(),
+        };
+        let a = preview_snapshot_path(&source, Some(&sha), &group, 1, "instance-a");
+        let b = preview_snapshot_path(&source, Some(&sha), &group, 2, "instance-a");
+        let c = preview_snapshot_path(&source, Some(&sha), &group, 1, "instance-b");
+        assert_ne!(a, b, "повторная подготовка получает новое имя");
+        assert_ne!(a, c, "два экземпляра/профиля не используют одно имя");
+        let name = a.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(".presentator-preview-instance-a-1-"), "{name}");
+        assert_eq!(a.parent(), source.parent(), "снимок остаётся рядом с исходником");
+    }
+
+    #[test]
+    fn snapshot_namespaces_differ_for_two_profiles() {
+        let a = crate::commands::flow_tests::test_app();
+        let b = crate::commands::flow_tests::test_app();
+        assert_ne!(
+            a.preview_snapshot_namespace(),
+            b.preview_snapshot_namespace(),
+            "изолированные кэши профилей дают разные пространства имён"
+        );
+    }
+
+    #[test]
+    fn cleanup_never_removes_foreign_file_or_active_snapshot() {
+        let mut app = crate::commands::flow_tests::test_app();
+        let source = temp_file("deck.pptx", b"bytes");
+        let namespace = app.preview_snapshot_namespace();
+        let owned = source.parent().unwrap().join(format!(
+            ".presentator-preview-{namespace}-1-a-deck.pptx"
+        ));
+        std::fs::write(&owned, b"snapshot").unwrap();
+        let foreign = source.parent().unwrap().join("user-deck.pptx");
+        std::fs::write(&foreign, b"user").unwrap();
+        let sha = sha_of(&source);
+        let identity = preview_material_fingerprint(&owned).unwrap();
+        app.preview_created_snapshots.insert(
+            owned.clone(),
+            SnapshotIdentity {
+                len: identity.0,
+                modified: identity.1,
+            },
+        );
+        app.preview_snapshot = Some(owned.clone());
+        app.preview.select_material(&sha, "deck.pptx", &owned);
+        // Активный снимок COM не удаляется даже при очистке.
+        app.preview_cleanup_all_snapshots();
+        assert!(owned.exists(), "снимок, выбранный движком, ещё используется");
+        // Чужой файл не принадлежит пространству имён и не удаляется.
+        app.discard_unused_snapshot(&foreign);
+        assert!(foreign.exists(), "чужой пользовательский файл не трогается");
+    }
+
+    #[test]
     fn deleted_source_without_snapshot_is_reported() {
         let path = temp_file("deleted.pptx", b"data");
         let (mut app, id) = app_with_item("deleted.pptx", &path);
@@ -1146,6 +1377,71 @@ mod tests {
         app.preview_select_item(id);
         assert!(app.preview.material().is_none());
         assert!(app.preview_material_error.is_some());
+    }
+
+    #[test]
+    fn replaced_created_snapshot_is_not_deleted() {
+        let mut app = crate::commands::flow_tests::test_app();
+        let source = temp_file("replaced-own.pptx", b"source");
+        let snapshot = source.parent().unwrap().join(".presentator-preview-owned.pptx");
+        std::fs::write(&snapshot, b"our snapshot").unwrap();
+        let identity = preview_material_fingerprint(&snapshot).unwrap();
+        app.preview_created_snapshots.insert(
+            snapshot.clone(),
+            SnapshotIdentity {
+                len: identity.0,
+                modified: identity.1,
+            },
+        );
+        app.preview_snapshot = Some(snapshot.clone());
+        // Другой обычный файл с тем же путём и другим содержимым.
+        std::fs::write(&snapshot, b"another user file with other bytes").unwrap();
+        app.preview_cleanup_all_snapshots();
+        assert_eq!(
+            std::fs::read(&snapshot).unwrap(),
+            b"another user file with other bytes",
+            "подменённый файл не удаляется: принадлежность не подтверждена"
+        );
+    }
+
+    #[test]
+    fn foreign_file_at_snapshot_path_survives_full_worker_path() {
+        let path = temp_file("foreign-full.pptx", b"source bytes");
+        let (mut app, id) = app_with_item("foreign-full.pptx", &path);
+        app.preview_hash_seq = 0;
+        let purpose = PreviewHashPurpose::Diagnostic { item_id: id };
+        let namespace = app.preview_snapshot_namespace();
+        let dest = preview_snapshot_path(&path, None, &purpose, 1, &namespace);
+        std::fs::write(&dest, b"user file").unwrap();
+
+        app.start_preview_snapshot(path.clone(), None, purpose);
+        let (request_id, source, snapshot, result) = loop {
+            match app.bus.rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(crate::render::Out::PreviewSnapshot {
+                    request_id,
+                    source,
+                    snapshot,
+                    result,
+                }) => break (request_id, source, snapshot, result),
+                Ok(_) => continue,
+                Err(error) => panic!("timeout waiting for snapshot event: {error}"),
+            }
+        };
+        assert!(
+            result.as_ref().is_err(),
+            "существующий чужой файл не должен становиться снимком"
+        );
+        app.preview_handle_snapshot(request_id, source, snapshot, result);
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"user file",
+            "ошибка worker не даёт права удалить существовавший файл"
+        );
+        assert!(
+            app.preview_created_snapshots.is_empty(),
+            "чужой файл не попал в учёт созданных"
+        );
+        app.preview_worker.stop();
     }
 
     #[test]

@@ -886,11 +886,15 @@ struct Ctx {
     /// Актуальное поколение показа: по нему мост проверяет запрос перед COM Activate,
     /// даже если Req::Open нового показа ещё не обработан.
     current: Arc<AtomicU64>,
-    /// Закрытие управляемого документа действительно подтверждено; иначе
-    /// ShutdownBarrier не получает ложный успех.
-    release_confirmed: Arc<AtomicU64>,
     /// Документ предпросмотра освобождён (или его никогда не было).
     preview_released: Arc<AtomicBool>,
+    /// Освобождение документов именно этого моста. Не зависят от `current`,
+    /// который обнуляется при restart, и не переиспользуются новым мостом.
+    local_show_released: Arc<AtomicBool>,
+    local_preview_released: Arc<AtomicBool>,
+    /// Поколение моста: старый поток не может менять флаги нового.
+    bridge_token: u64,
+    active_bridge: Arc<AtomicU64>,
 }
 
 struct Worker {
@@ -920,8 +924,15 @@ pub struct Host {
     cursor: AtomicBool,
     pid: Arc<AtomicU32>,
     pid_owned: Arc<AtomicBool>,
-    release_confirmed: Arc<AtomicU64>,
     preview_released: Arc<AtomicBool>,
+    /// Поколение активного моста. Старый поток COM не имеет права менять
+    /// общие флаги нового моста.
+    active_bridge: Arc<AtomicU64>,
+    /// Предыдущий мост, который ещё не подтвердил выход. Новый мост не
+    /// запускается, пока этот приёмник не закроется.
+    pending_exit: Mutex<Option<Receiver<()>>>,
+    /// Понятная причина временной недоступности после неудачного restart.
+    restart_blocked: Mutex<Option<String>>,
     #[cfg(test)]
     pub(crate) test_reveal_ok: AtomicBool,
 }
@@ -967,14 +978,57 @@ fn missing_object_message(message: &str) -> bool {
     .any(|needle| m.contains(needle))
 }
 
-/// Закрытие считается подтверждённым только при фактическом отсутствии
-/// документа. Если COM не дал однозначного ответа, ресурсы не освобождаются.
-fn shutdown_release_confirmed(current: u64, released_gen: u64) -> bool {
-    current == 0 || current == released_gen
+/// Поток может подтвердить завершение только когда оба принадлежащих ему
+/// документа фактически освобождены. `current == 0` после restart не является
+/// доказательством: документ мог остаться открытым в старом мосте.
+fn end_guard_release_confirmed(show_released: bool, preview_released: bool) -> bool {
+    show_released && preview_released
 }
 
 fn restart_may_kill(pid: u32, owned: bool, visible_user_documents: usize) -> bool {
     pid != 0 && owned && visible_user_documents == 0
+}
+
+/// Итог ожидания старого моста. Закрытие канала/выход потока без сигнала
+/// `Ok(())` не является подтверждением освобождения COM-документов.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartExit {
+    Confirmed,
+    Unconfirmed,
+    Running,
+}
+
+fn restart_exit(result: Result<(), mpsc::RecvTimeoutError>) -> RestartExit {
+    match result {
+        Ok(()) => RestartExit::Confirmed,
+        Err(mpsc::RecvTimeoutError::Disconnected) => RestartExit::Unconfirmed,
+        Err(mpsc::RecvTimeoutError::Timeout) => RestartExit::Running,
+    }
+}
+
+/// Объединить несколько подтверждений в одно. Сигнал отправляется только если
+/// каждый канал прислал `Ok(())`; разрыв любого канала означает «не подтверждено»
+/// и не должен выглядеть успешным завершением.
+fn combine_confirmations(receivers: Vec<Receiver<()>>) -> Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("ppt-stop-wait".into())
+        .spawn(move || {
+            for done in receivers {
+                match done.recv() {
+                    Ok(()) => {}
+                    Err(_) => return,
+                }
+            }
+            let _ = tx.send(());
+        });
+    rx
+}
+
+/// Запись общего флага разрешена только активному поколению моста. Позднее
+/// событие старого потока не должно подтверждать освобождение нового документа.
+fn bridge_owns_flags(token: u64, active: u64) -> bool {
+    token != 0 && token == active
 }
 
 /// Видимые окна редактора PowerPoint этого процесса. Скрытый документ
@@ -1156,12 +1210,21 @@ mod placement_tests {
     }
 
     #[test]
-    fn shutdown_barrier_needs_release_of_the_same_generation() {
-        use super::shutdown_release_confirmed;
-        assert!(shutdown_release_confirmed(0, 0), "документа нет — завершение допустимо");
-        assert!(!shutdown_release_confirmed(7, 0), "живой документ не считается освобождённым");
-        assert!(shutdown_release_confirmed(7, 7), "закрытие этого поколения освобождает");
-        assert!(!shutdown_release_confirmed(8, 7), "освобождение A не подтверждает новый B");
+    fn shutdown_barrier_requires_both_documents_released() {
+        use super::end_guard_release_confirmed;
+        assert!(end_guard_release_confirmed(true, true));
+        assert!(
+            !end_guard_release_confirmed(false, true),
+            "открытый документ показа не подтверждает завершение"
+        );
+        assert!(
+            !end_guard_release_confirmed(true, false),
+            "открытый документ предпросмотра не подтверждает завершение"
+        );
+        assert!(
+            !end_guard_release_confirmed(false, false),
+            "ни один документ не освобождён"
+        );
     }
 
     #[test]
@@ -1180,6 +1243,120 @@ mod placement_tests {
         assert!(host.preview_release_flag().load(Ordering::SeqCst));
         assert!(same_presentation_path(r"C:\Data\Deck.PPTX", std::path::Path::new(r"c:\data\deck.pptx")));
         assert!(!same_presentation_path(r"C:\Data\Other.pptx", std::path::Path::new(r"c:\data\deck.pptx")));
+    }
+
+    #[test]
+    fn stale_bridge_cannot_change_new_bridge_flags() {
+        use super::bridge_owns_flags;
+        assert!(bridge_owns_flags(2, 2), "активный мост обновляет флаги");
+        assert!(!bridge_owns_flags(1, 2), "позднее событие A не подтверждает B");
+        assert!(!bridge_owns_flags(0, 0), "нулевое поколение не является мостом");
+    }
+
+    #[test]
+    fn restart_exit_distinguishes_release_from_channel_close() {
+        use super::{restart_exit, RestartExit};
+        use std::sync::mpsc;
+        assert_eq!(restart_exit(Ok(())), RestartExit::Confirmed);
+        assert_eq!(
+            restart_exit(Err(mpsc::RecvTimeoutError::Disconnected)),
+            RestartExit::Unconfirmed,
+            "закрытие канала не подтверждает освобождение COM"
+        );
+        assert_eq!(
+            restart_exit(Err(mpsc::RecvTimeoutError::Timeout)),
+            RestartExit::Running
+        );
+    }
+
+    #[test]
+    fn stop_async_includes_pending_exit_and_requires_ok() {
+        use super::Host;
+        use std::sync::mpsc;
+        use std::sync::mpsc::TryRecvError;
+        let host = Host::new(|_, _| {});
+        let (tx, rx) = mpsc::channel::<()>();
+        *host.pending_exit.lock().unwrap() = Some(rx);
+        let done = host
+            .stop_async()
+            .expect("pending_exit должен попасть в ожидание");
+        assert!(matches!(done.try_recv(), Err(TryRecvError::Empty)));
+        drop(tx);
+        assert!(
+            matches!(done.try_recv(), Err(TryRecvError::Disconnected)),
+            "выход без Ok не выглядит подтверждённым"
+        );
+    }
+
+    #[test]
+    fn stop_async_waits_for_worker_and_pending_confirmation() {
+        use super::{Host, Worker};
+        use std::sync::mpsc;
+        use std::sync::mpsc::TryRecvError;
+        use std::time::Duration;
+        let host = Host::new(|_, _| {});
+        let (worker_tx, _worker_rx) = mpsc::channel();
+        let (worker_done_tx, worker_done_rx) = mpsc::channel();
+        *host.worker.lock().unwrap() = Some(Worker {
+            tx: worker_tx,
+            epoch: 1,
+            done: worker_done_rx,
+        });
+        let (pending_tx, pending_rx) = mpsc::channel();
+        *host.pending_exit.lock().unwrap() = Some(pending_rx);
+        let done = host.stop_async().expect("оба моста должны ждаться");
+        assert!(matches!(done.try_recv(), Err(TryRecvError::Empty)));
+        worker_done_tx.send(()).unwrap();
+        assert!(
+            matches!(done.try_recv(), Err(TryRecvError::Empty)),
+            "одного подтверждения недостаточно"
+        );
+        pending_tx.send(()).unwrap();
+        assert_eq!(done.recv_timeout(Duration::from_millis(100)), Ok(()));
+    }
+
+    #[test]
+    fn unconfirmed_restart_keeps_new_bridge_blocked() {
+        use super::Host;
+        use std::sync::mpsc;
+        let host = Host::new(|_, _| {});
+        let (tx, rx) = mpsc::channel::<()>();
+        *host.pending_exit.lock().unwrap() = Some(rx);
+        drop(tx);
+        let error = host.ensure().expect_err("неподтверждённое освобождение блокирует мост");
+        assert!(error.contains("без подтверждения"), "{error}");
+        assert!(host
+            .restart_blocked
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|reason| reason.contains("без подтверждения")));
+        *host.pending_exit.lock().unwrap() = None;
+        *host.restart_blocked.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn new_bridge_is_blocked_while_previous_thread_is_alive() {
+        use super::Host;
+        let host = Host::new(|_, _| {});
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        *host.pending_exit.lock().unwrap() = Some(rx);
+        let error = host.ensure().expect_err("новый мост при живом старом запрещён");
+        assert!(error.contains("ещё завершается"), "{error}");
+        // Убираем искусственный приёмник, чтобы не влиять на последующие тесты.
+        let _ = host.pending_exit.lock().unwrap().take();
+        drop(tx);
+    }
+
+    #[test]
+    fn restart_reason_keeps_preview_unavailable_until_acknowledged() {
+        use super::Host;
+        let host = Host::new(|_, _| {});
+        *host.restart_blocked.lock().unwrap() =
+            Some("предыдущий мост PowerPoint не завершился".into());
+        let error = host.ensure().expect_err("причина блокировки должна быть видимой");
+        assert!(error.contains("не завершился"), "{error}");
+        *host.restart_blocked.lock().unwrap() = None;
     }
 
     #[test]
@@ -1229,8 +1406,10 @@ impl Host {
             cursor: AtomicBool::new(false),
             pid: Arc::new(AtomicU32::new(0)),
             pid_owned: Arc::new(AtomicBool::new(false)),
-            release_confirmed: Arc::new(AtomicU64::new(0)),
             preview_released: Arc::new(AtomicBool::new(true)),
+            active_bridge: Arc::new(AtomicU64::new(0)),
+            pending_exit: Mutex::new(None),
+            restart_blocked: Mutex::new(None),
             #[cfg(test)]
             test_reveal_ok: AtomicBool::new(false),
         }
@@ -1257,24 +1436,69 @@ impl Host {
         if g.is_some() {
             return Ok(());
         }
+        // Не запускаем новый мост, пока старый поток COM не завершился.
+        {
+            let mut pending = self.pending_exit.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(done) = pending.as_ref() {
+                match done.try_recv() {
+                    Ok(()) => {
+                        *pending = None;
+                        *self.restart_blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        return Err(
+                            "предыдущий мост PowerPoint ещё завершается; новый мост не запускается"
+                                .into(),
+                        );
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // Поток закончился, но освобождение COM не подтверждено.
+                        // Новый мост не запускаем: это могло бы открыть второй
+                        // документ поверх неосвобождённого.
+                        *pending = None;
+                        let reason = "предыдущий мост PowerPoint завершился без подтверждения освобождения COM; предпросмотр временно недоступен";
+                        *self
+                            .restart_blocked
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+                        return Err(reason.into());
+                    }
+                }
+            }
+        }
+        if let Some(reason) = self
+            .restart_blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(reason);
+        }
         let (tx, rx) = mpsc::channel();
         let (done_tx, done) = mpsc::channel::<()>();
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.active_bridge.store(epoch, Ordering::SeqCst);
+        let local_show_released = Arc::new(AtomicBool::new(true));
+        let local_preview_released = Arc::new(AtomicBool::new(true));
         let ctx = Ctx {
             on_event: self.on_event.clone(),
             waiting: self.waiting.clone(),
             pid: self.pid.clone(),
             pid_owned: self.pid_owned.clone(),
             current: self.current.clone(),
-            release_confirmed: self.release_confirmed.clone(),
             preview_released: self.preview_released.clone(),
+            local_show_released: local_show_released.clone(),
+            local_preview_released: local_preview_released.clone(),
+            bridge_token: epoch,
+            active_bridge: self.active_bridge.clone(),
         };
         let guard = EndGuard {
             _done: done_tx,
             epoch,
             worker: Arc::downgrade(&self.worker),
             current: self.current.clone(),
-            release_confirmed: self.release_confirmed.clone(),
+            show_released: local_show_released,
+            preview_released: local_preview_released,
             on_event: self.on_event.clone(),
         };
         std::thread::Builder::new()
@@ -1309,7 +1533,6 @@ impl Host {
     pub fn open(&self, sid: u64, src: &Path, windowed: bool, monitor: &str, slides: Option<&Path>, width: u32) -> Result<(), String> {
         self.ensure()?;
         self.current.store(sid, Ordering::SeqCst);
-        self.release_confirmed.store(0, Ordering::SeqCst);
         // Мост мог перезапуститься — режим указателя напоминаем перед каждым показом.
         self.post(Req::Cursor(if self.cursor.load(Ordering::SeqCst) { 4 } else { 3 }));
         self.post(Req::Open { sid, path: src.to_path_buf(), windowed, monitor: monitor.to_string(), slides: slides.map(Path::to_path_buf), width });
@@ -1446,10 +1669,17 @@ impl Host {
     pub fn restart(&self) {
         self.current.store(0, Ordering::SeqCst);
         self.waiting.store(0, Ordering::SeqCst);
+        // Старый мост теряет право менять флаги нового ещё до возможного
+        // запуска: поколение моста сдвигается.
+        self.active_bridge.fetch_add(1, Ordering::SeqCst);
         // Процесс завершается вместе с документами, но освобождение
         // предпросмотра не подтверждается фактом restart/выхода процесса.
         // Без канала поток моста завершится сам, как только PowerPoint ответит или умрёт.
-        self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let pid = self.pid.swap(0, Ordering::SeqCst);
         let owned = self.pid_owned.swap(false, Ordering::SeqCst);
         let user_documents = visible_powerpoint_documents(pid);
@@ -1460,6 +1690,45 @@ impl Host {
             crate::jlog!(
                 "PowerPoint не отвечает; процесс {pid} не завершаем (наш: {owned}, видимых пользовательских документов: {user_documents})"
             );
+        }
+        if let Some(worker) = worker {
+            let Worker { tx, done, .. } = worker;
+            drop(tx);
+            match restart_exit(done.recv_timeout(Duration::from_millis(750))) {
+                RestartExit::Confirmed => {
+                    *self.restart_blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                RestartExit::Unconfirmed => {
+                    // Поток завершился, но COM-документы не подтвердили
+                    // освобождение. Новый мост не запускаем.
+                    *self
+                        .restart_blocked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(
+                        "предыдущий мост PowerPoint завершился без подтверждения освобождения COM; предпросмотр временно недоступен"
+                            .into(),
+                    );
+                    crate::jlog!(
+                        "PowerPoint: старый мост завершился без подтверждения освобождения COM; новый мост заблокирован"
+                    );
+                }
+                RestartExit::Running => {
+                    // Мост ещё жив (например, COM-вызов завис, а процесс нельзя
+                    // завершать). Новый мост не запускаем: предпросмотр честно
+                    // недоступен, удалённое управление группой не зависит от него.
+                    *self.pending_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
+                    *self
+                        .restart_blocked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(
+                        "предыдущий мост PowerPoint не завершился; предпросмотр временно недоступен"
+                            .into(),
+                    );
+                    crate::jlog!(
+                        "PowerPoint: старый мост не завершился за 750 мс; новый мост заблокирован"
+                    );
+                }
+            }
         }
     }
 
@@ -1504,11 +1773,31 @@ impl Host {
     /// Начать остановку моста, не дожидаясь COM-потока: возвращает сигнал завершения.
     /// Нужно для неблокирующего переключения режимов и закрытия окна.
     pub fn stop_async(&self) -> Option<Receiver<()>> {
-        let w = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        w.map(|w| {
-            let _ = w.tx.send(Req::Quit);
-            w.done
-        })
+        let mut confirmations = Vec::new();
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = worker.tx.send(Req::Quit);
+            confirmations.push(worker.done);
+        }
+        // Старый мост из restart тоже должен быть дождаться, иначе барьер
+        // подтвердит завершение только нового/отсутствующего worker.
+        if let Some(done) = self
+            .pending_exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            confirmations.push(done);
+        }
+        match confirmations.len() {
+            0 => None,
+            1 => confirmations.pop(),
+            _ => Some(combine_confirmations(confirmations)),
+        }
     }
 
     /// Выход из программы: мост закрывает показ и PowerPoint (если в нём нет чужих файлов).
@@ -1516,7 +1805,17 @@ impl Host {
     /// останется висеть с открытым файлом.
     pub fn shutdown(&self) {
         if let Some(done) = self.stop_async() {
-            let _ = done.recv_timeout(Duration::from_secs(4));
+            match done.recv_timeout(Duration::from_secs(4)) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    crate::jlog!("PowerPoint: завершение моста не подтверждено за 4 с");
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    crate::jlog!(
+                        "PowerPoint: мост завершился без подтверждения освобождения COM-документов"
+                    );
+                }
+            }
         }
     }
 }
@@ -1534,20 +1833,24 @@ struct EndGuard {
     epoch: u64,
     worker: Weak<Mutex<Option<Worker>>>,
     current: Arc<AtomicU64>,
-    release_confirmed: Arc<AtomicU64>,
+    show_released: Arc<AtomicBool>,
+    preview_released: Arc<AtomicBool>,
     on_event: Callback,
 }
 
 impl Drop for EndGuard {
     fn drop(&mut self) {
         // Подтверждаем штатное завершение только при обычном выходе потока и
-        // подтверждённом освобождении документа. При ошибке закрытия сигнал не
-        // отправляется: ShutdownBarrier завершится по тайм-ауту, а не ложным успехом.
-        let sid = self.current.load(Ordering::SeqCst);
-        let released = self.release_confirmed.load(Ordering::SeqCst);
-        if !std::thread::panicking() && shutdown_release_confirmed(sid, released) {
+        // фактическом освобождении обоих документов этого моста. `current == 0`
+        // после restart, закрытие канала и завершение потока сами по себе не
+        // являются доказательством освобождения COM.
+        let show_released = self.show_released.load(Ordering::SeqCst);
+        let preview_released = self.preview_released.load(Ordering::SeqCst);
+        if !std::thread::panicking() && end_guard_release_confirmed(show_released, preview_released)
+        {
             let _ = self._done.send(());
         }
+        let sid = self.current.load(Ordering::SeqCst);
         let Some(worker) = self.worker.upgrade() else { return };
         let mine = {
             let mut g = worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -1978,15 +2281,21 @@ mod bridge {
                     }
                 }
             });
-            if release_ok {
-                ctx.release_confirmed.store(b.sid, Ordering::SeqCst);
-            } else if let Some(e) = release_error {
-                crate::jlog!("PowerPoint: завершение моста без подтверждённого закрытия: {e}");
-                b.emit(PptEvent::CloseFailed(e));
+            b.set_local_show_released(release_ok);
+            if !release_ok {
+                if let Some(e) = release_error {
+                    crate::jlog!("PowerPoint: завершение моста без подтверждённого закрытия: {e}");
+                    if b.owns_flags() {
+                        b.emit(PptEvent::CloseFailed(e));
+                    }
+                }
             }
+            b.set_local_preview_released(preview_error.is_none());
             if let Some(e) = preview_error {
                 crate::jlog!("PowerPoint: документ предпросмотра не освобождён при завершении: {e}");
-                b.emit(PptEvent::PreviewClosed { request_id: 0, result: Err(e) });
+                if b.owns_flags() {
+                    b.emit(PptEvent::PreviewClosed { request_id: 0, result: Err(e) });
+                }
             }
         }
         if inited {
@@ -2003,6 +2312,30 @@ mod bridge {
         /// подтверждение должно нести исходный `gen`, чтобы координатор его отбросил.
         fn emit_for(&self, gen: u64, ev: PptEvent) {
             (self.ctx.on_event)(gen, ev);
+        }
+
+        /// Только активное поколение моста имеет право менять общие флаги.
+        fn owns_flags(&self) -> bool {
+            super::bridge_owns_flags(
+                self.ctx.bridge_token,
+                self.ctx.active_bridge.load(Ordering::SeqCst),
+            )
+        }
+
+        fn set_preview_released(&self, value: bool) {
+            if self.owns_flags() {
+                self.ctx.preview_released.store(value, Ordering::SeqCst);
+            }
+        }
+
+        fn set_local_show_released(&self, value: bool) {
+            self.ctx.local_show_released.store(value, Ordering::SeqCst);
+        }
+
+        fn set_local_preview_released(&self, value: bool) {
+            self.ctx
+                .local_preview_released
+                .store(value, Ordering::SeqCst);
         }
 
         /// Выполнить COM Activate и сообщить о фактическом завершении вызова.
@@ -2039,9 +2372,13 @@ mod bridge {
 
         /// Пока PowerPoint выполняет запрос — для показателя «PowerPoint не отвечает».
         fn busy(&mut self, f: impl FnOnce(&mut Self)) {
-            self.ctx.waiting.store(now_ms(), Ordering::SeqCst);
+            if self.owns_flags() {
+                self.ctx.waiting.store(now_ms(), Ordering::SeqCst);
+            }
             f(self);
-            self.ctx.waiting.store(0, Ordering::SeqCst);
+            if self.owns_flags() {
+                self.ctx.waiting.store(0, Ordering::SeqCst);
+            }
         }
 
         /// Живой PowerPoint; если его закрыли или он упал — запускаем заново.
@@ -2059,9 +2396,13 @@ mod bridge {
             // Номер процесса — чтобы завершить PowerPoint, если он зависнет. PowerPoint один на
             // пользователя, поэтому ищем его по имени: Application.HWND через IDispatch недоступен.
             let pid = crate::health::powerpoint_pid().unwrap_or(0);
-            self.ctx.pid_owned.store(existing_pid == 0, Ordering::SeqCst);
+            if self.owns_flags() {
+                self.ctx.pid_owned.store(existing_pid == 0, Ordering::SeqCst);
+            }
             crate::jlog!("PowerPoint запущен (процесс {pid})");
-            self.ctx.pid.store(pid, Ordering::SeqCst);
+            if self.owns_flags() {
+                self.ctx.pid.store(pid, Ordering::SeqCst);
+            }
             self.app = Some(a.clone());
             Ok(a)
         }
@@ -2109,7 +2450,6 @@ mod bridge {
                                 // подтверждается явно, иначе Controller не узнает
                                 // об освобождении прежнего поколения.
                                 if previous_sid != 0 && previous_sid != sid {
-                                    self.ctx.release_confirmed.store(previous_sid, Ordering::SeqCst);
                                     self.emit_for(previous_sid, PptEvent::Closed);
                                 }
                             }
@@ -2130,10 +2470,15 @@ mod bridge {
                     }
                     self.sid = sid;
                     self.last_pos = None;
+                    // Новый документ пока не освобождён. Если Open не удался и
+                    // закрытие подтверждено, флаг вернётся в true ниже.
+                    self.set_local_show_released(false);
                     if let Err(e) = self.open(&path, windowed, &monitor, slides, width) {
                         self.emit(PptEvent::Error(e.message()));
                         if let Err(close) = self.close_show_confirmed() {
                             self.emit_for(sid, PptEvent::CloseFailed(close));
+                        } else {
+                            self.set_local_show_released(true);
                         }
                     }
                 }
@@ -2142,7 +2487,7 @@ mod bridge {
                         match self.close_show_confirmed() {
                             Ok(()) => {
                                 self.sid = 0;
-                                self.ctx.release_confirmed.store(sid, Ordering::SeqCst);
+                                self.set_local_show_released(true);
                                 self.emit_for(sid, PptEvent::Closed);
                             }
                             Err(e) => {
@@ -2605,7 +2950,8 @@ mod bridge {
                         self.preview_total = total;
                         self.preview_size = (width, height);
                         self.preview_owned = false;
-                        self.ctx.preview_released.store(false, Ordering::SeqCst);
+                        self.set_preview_released(false);
+                        self.set_local_preview_released(false);
                         crate::jlog!(
                             "[Preview] attach existing user presentation gen={generation} slides={total} elapsed={}ms",
                             started.elapsed().as_millis()
@@ -2636,7 +2982,8 @@ mod bridge {
                 self.preview_total = pres.obj("Slides")?.int("Count")?.max(0) as usize;
                 let ps = pres.obj("PageSetup")?;
                 self.preview_size = (ps.num("SlideWidth")?.max(1.0), ps.num("SlideHeight")?.max(1.0));
-                self.ctx.preview_released.store(false, Ordering::SeqCst);
+                self.set_preview_released(false);
+                self.set_local_preview_released(false);
                 // Открытый только для чтения документ не должен давать запрос
                 // о сохранении при закрытии.
                 Self::soft(
@@ -2772,7 +3119,8 @@ mod bridge {
                 self.preview_generation = 0;
                 self.preview_total = 0;
                 self.preview_owned = false;
-                self.ctx.preview_released.store(true, Ordering::SeqCst);
+                self.set_preview_released(true);
+                self.set_local_preview_released(true);
                 return Ok(());
             };
             if !self.preview_owned {
@@ -2783,7 +3131,8 @@ mod bridge {
                 self.preview_total = 0;
                 self.preview_size = (4.0, 3.0);
                 self.preview_owned = false;
-                self.ctx.preview_released.store(true, Ordering::SeqCst);
+                self.set_preview_released(true);
+                self.set_local_preview_released(true);
                 return Ok(());
             }
             let doc_before = Self::probe_document(Some(&pres));
@@ -2792,11 +3141,11 @@ mod bridge {
                 if let Err(error) = pres.call("Close", &[]) {
                     let after = Self::probe_document(Some(&pres));
                     if after == DocumentState::Alive {
-                        self.ctx.preview_released.store(false, Ordering::SeqCst);
+                        self.set_preview_released(false);
                         return Err(format!("Close: {}", error.message()));
                     }
                     if after == DocumentState::Unknown {
-                        self.ctx.preview_released.store(false, Ordering::SeqCst);
+                        self.set_preview_released(false);
                         return Err(format!(
                             "Close: {} (состояние документа предпросмотра не определено)",
                             error.message()
@@ -2817,15 +3166,16 @@ mod bridge {
                     self.preview_total = 0;
                     self.preview_size = (4.0, 3.0);
                     self.preview_owned = false;
-                    self.ctx.preview_released.store(true, Ordering::SeqCst);
+                    self.set_preview_released(true);
+                    self.set_local_preview_released(true);
                     Ok(())
                 }
                 DocumentState::Alive => {
-                    self.ctx.preview_released.store(false, Ordering::SeqCst);
+                    self.set_preview_released(false);
                     Err("документ предпросмотра ещё открыт".into())
                 }
                 DocumentState::Unknown => {
-                    self.ctx.preview_released.store(false, Ordering::SeqCst);
+                    self.set_preview_released(false);
                     Err("состояние документа предпросмотра не определено; ресурсы сохранены".into())
                 }
             }
