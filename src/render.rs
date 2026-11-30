@@ -97,6 +97,24 @@ pub enum Out {
     Thumb { id: u64, page: usize, image: ColorImage, jpg: Vec<u8> },
     /// Слайд PowerPoint крупной картинкой (для увеличения) прочитан с диска.
     PptZoom { gen: u64, page: usize, image: Result<ColorImage, String> },
+    /// Изображение предпросмотра оператора прочитано/декодировано.
+    PreviewDecoded {
+        generation: u64,
+        request_id: u64,
+        key: crate::preview::PreviewKey,
+        result: Result<ColorImage, String>,
+    },
+    /// SHA-256 исходного материала для ключа дискового кэша предпросмотра.
+    PreviewHash { request_id: u64, path: PathBuf, result: Result<String, String> },
+    /// Проверенный неизменяемый снимок исходника для предпросмотра.
+    PreviewSnapshot {
+        request_id: u64,
+        source: PathBuf,
+        snapshot: PathBuf,
+        result: Result<crate::preview::PreparedSnapshot, String>,
+    },
+    /// Worker предпросмотра неожиданно завершился.
+    PreviewWorkerDown { reason: String },
     ThumbErr { id: u64, page: usize },
 }
 

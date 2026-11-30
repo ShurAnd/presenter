@@ -575,7 +575,7 @@ impl App {
                         opened.elapsed().as_millis()
                     );
                 }
-                self.start_ppt_launch(gen, id, opened);
+                self.start_ppt_launch(ctx, gen, id, opened);
             }
             LaunchStep::PositionSlideshow => {
                 if hwnd == 0 {
@@ -904,7 +904,10 @@ impl App {
     }
 
     /// Этап 3: открыть файл в уже подготовленном COM-мосте.
-    fn start_ppt_launch(&mut self, gen: u64, id: u64, opened: Instant) {
+    fn start_ppt_launch(&mut self, ctx: &egui::Context, gen: u64, id: u64, opened: Instant) {
+        // Сначала уступаем COM локальному показу: документ предпросмотра
+        // закрывается до Open, чтобы не мешать слайд-шоу.
+        self.preview_pause_for_local_show(ctx);
         // Сворачивание главного окна не должно спрятать и фон.
         if !self.ppt_background_ready(opened) {
             self.ppt_fail(gen, "WaitingMainWindow", "фоновая сцена пропала");
@@ -1443,6 +1446,17 @@ impl App {
                     }
                 }
                 Out::Ppt { gen, ev } => {
+                    // Предпросмотр использует тот же COM-мост, но не показ:
+                    // его события не должны менять состояние show_gen.
+                    if matches!(
+                        &ev,
+                        ppt::PptEvent::PreviewOpened { .. }
+                            | ppt::PptEvent::PreviewExported { .. }
+                            | ppt::PptEvent::PreviewClosed { .. }
+                    ) {
+                        self.preview_on_ppt(gen, ev);
+                        continue;
+                    }
                     let current_show = self.session.show.as_ref().is_some_and(|s| s.gen == gen);
                     if !current_show {
                         // Подтверждения закрытого/заменённого показа не должны
@@ -1638,6 +1652,11 @@ impl App {
                                 self.close_show();
                                 self.ui.status = format!("PowerPoint: {e}");
                             }
+                            ppt::PptEvent::PreviewOpened { .. }
+                            | ppt::PptEvent::PreviewExported { .. }
+                            | ppt::PptEvent::PreviewClosed { .. } => {
+                                // Обработаны до фильтра текущего показа.
+                            }
                         }
                     }
                 }
@@ -1745,6 +1764,19 @@ impl App {
                 Out::ThumbErr { id, page } => {
                     self.render.thumb_busy.remove(&(id, page));
                     self.render.thumb_failed.insert((id, page));
+                }
+                Out::PreviewDecoded { generation, request_id, key, result } => {
+                    self.preview
+                        .on_decode(generation, request_id, ctx, &key, result);
+                }
+                Out::PreviewSnapshot { request_id, source, snapshot, result } => {
+                    self.preview_handle_snapshot(request_id, source, snapshot, result);
+                }
+                Out::PreviewWorkerDown { reason } => {
+                    self.preview_worker_unavailable(&reason);
+                }
+                Out::PreviewHash { request_id, path, result } => {
+                    let _ = (request_id, path, result);
                 }
             }
         }

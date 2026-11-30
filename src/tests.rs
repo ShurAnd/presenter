@@ -757,6 +757,18 @@ fn shutdown_barrier_disconnected_channel_is_not_success() {
 }
 
 #[test]
+fn shutdown_barrier_requires_preview_release_separately() {
+    let mut barrier = ShutdownBarrier::new_with_timeout(Duration::from_secs(1));
+    let show = Arc::new(AtomicBool::new(true));
+    let preview = Arc::new(AtomicBool::new(false));
+    barrier.add_flag("PowerPoint", show);
+    barrier.add_flag("PreviewPowerPoint", preview.clone());
+    assert_eq!(barrier.poll(), ShutdownStatus::Pending, "показ закрыт, предпросмотр — нет");
+    preview.store(true, Ordering::SeqCst);
+    assert_eq!(barrier.poll(), ShutdownStatus::Completed);
+}
+
+#[test]
 fn repeated_close_is_cancelled_without_new_barrier() {
     assert_eq!(close_step(false, true, false), CloseStep::CancelAndBegin);
     assert_eq!(

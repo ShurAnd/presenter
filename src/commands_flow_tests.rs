@@ -16,6 +16,15 @@ pub(crate) fn test_app() -> App {
     let ppt_host = ppt::Host::new(|_, _| {});
     ppt_host.test_reveal_ok.store(true, std::sync::atomic::Ordering::SeqCst);
     let player = player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, |_| {});
+    let preview_cache = {
+        static NEXT_PREVIEW_DIR: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT_PREVIEW_DIR.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("presentator_preview_test_{}_{n}", std::process::id()));
+        preview::PreviewCache::open_with_limits(&dir, 4 * 1024 * 1024, 128)
+            .expect("тестовый кэш предпросмотра")
+    };
+    let preview = preview::PreviewEngine::new(preview_cache);
+    let preview_worker = preview::PreviewWorker::new(out_tx.clone(), || {});
     App {
         cfg,
         ctx: ctx.clone(),
@@ -146,8 +155,21 @@ pub(crate) fn test_app() -> App {
         switch_to: None,
         fleet: fleet::FleetState::default(),
         show_control: show_coordinator::ShowCoordinator::default(),
+        operator: ui_operator::OperatorState::default(),
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),
+        preview,
+        preview_worker,
+        preview_hash: None,
+        preview_verified: None,
+        preview_snapshot: None,
+        preview_retired_snapshots: Vec::new(),
+        preview_group_source: None,
+        preview_material_error: None,
+        preview_selected: None,
+        preview_lab_auto: false,
+        preview_hash_seq: 0,
+        preview_cache_error: None,
     }
 }
 

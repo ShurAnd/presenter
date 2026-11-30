@@ -1,0 +1,50 @@
+Stage 5.2.2 operator real scenarios
+Date: 2026-11-30
+Build: target\debug\presentator.exe (final source)
+Profile: <lab-controller-profile>, one lab Agent, port 15922
+Desktop: Windows 150%, 1920x1080 physical
+
+Controller command:
+  presentator.exe --mode controller --profile <lab-controller-profile> --lab --lab-agents 1 --lab-port 15922
+
+Materials:
+  tests\fixtures\stage12_three_slides.pptx (4:3, 3 slides)
+  %TEMP%\presentator_stage5_2_100.pptx (16:9, 100 slides)
+  tests\fixtures\3.0\pptx_5_slides.pptx (16:9, 5 slides)
+
+Observed:
+- Auto-open after group start: PASS. Operator window appeared without local slideshow.
+- 3-slide group: current slide 1, next slide 2, 3 thumbnails, timer running: PASS.
+- 1920x1080 screenshot: pass, current and next preserve aspect.
+- 1366x768 screenshot at Windows 150%: pass; header buttons on separate row, nav wraps.
+- 100-slide group: "Слайд 1 / 100"; strip virtualized, 6-8 visible; PASS.
+- GoTo 50: target 50, current slide 50, strip centered 47-53; PASS.
+- Real Agent manual PgDn to slide 2 with Controller target 1:
+  participant actual slide 2, "рассинхронизация", aggregate 0 из 1; PASS.
+- Manual "Синхронизировать": Agent returned to slide 1, aggregate 1 из 1; PASS.
+- Focus warning from Agent shown separately in orange and did not make a
+  matching slide OutOfSync; PASS.
+- Material panel: 100-slide selected, "Готов на 1 из 1 выбранных устройств";
+  explicit "Запустить выбранный материал"; old 3-slide show replaced; PASS.
+- Deleted Controller preview snapshot: explicit error, "Повторить подготовку",
+  remote group still 1 из 1; PASS.
+- Repeated preparation: slide 50 and thumbnails restored; PASS.
+- Finish show: after fix, Agent sent Idle with monotonic state_seq; group
+  completed, header "Показ завершён", timer frozen 00:00:17, window remained
+  open with materials; PASS.
+- Close operator with Esc: group continued; reopening restored target; PASS.
+
+Not executed / SKIP:
+- Windows scaling 100% and 125% (desktop scaling was not changed).
+- Two or more physical Agents/tablets (one lab Agent only).
+- Remote PDF/video/audio and speaker notes (not implemented/required).
+- Resume after a real local PowerPoint slideshow (previous stage SKIP).
+
+Evidence:
+  docs/screenshots/stage5_2_2_operator_main_1920x1080.png
+  docs/screenshots/stage5_2_2_operator_1366x768.png
+  docs/screenshots/stage5_2_2_operator_desync.png
+  docs/screenshots/stage5_2_2_operator_long_strip.png
+  docs/screenshots/stage5_2_2_operator_materials.png
+  docs/screenshots/stage5_2_2_operator_preview_unavailable.png
+  docs/screenshots/stage5_2_2_operator_closed.png

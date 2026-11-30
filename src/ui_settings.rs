@@ -126,6 +126,20 @@ impl App {
                     self.ui.goto_buf.clear();
                     self.save_cfg();
                 }
+                let mut auto_operator = self.cfg.operator_auto_open;
+                if ui
+                    .checkbox(
+                        &mut auto_operator,
+                        "Автоматически открывать режим оператора при запуске группы",
+                    )
+                    .on_hover_text(
+                        "Окно оператора откроется после успешной отправки группового показа; закрытие окна не завершает показ",
+                    )
+                    .changed()
+                {
+                    self.cfg.operator_auto_open = auto_operator;
+                    self.save_cfg();
+                }
 
                 section(ui, "Видеоконференцсвязь (Vinteo)");
                 self.vinteo_settings(ui);

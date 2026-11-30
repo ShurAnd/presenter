@@ -691,6 +691,12 @@ impl App {
             self.ui.status = "Выберите презентацию PowerPoint".into();
             return;
         };
+        self.fleet_start_presentation(id);
+    }
+
+    /// Запуск выбранного материала на выбранных устройствах. Используется
+    /// основным интерфейсом и окном оператора; отдельных Open/Close команд нет.
+    pub(crate) fn fleet_start_presentation(&mut self, id: u64) {
         let Some(item) = self.session.items.iter().find(|it| it.id == id) else { return };
         if !fleet::transfer::is_powerpoint_name(&item.name) {
             self.ui.status = "Групповой показ поддерживает только PowerPoint".into();
@@ -756,6 +762,18 @@ impl App {
         // участник прежней группы, а не независимый материал.
         let old_local_group = self.local_group_show_gen();
         let plan = self.show_control.start(group_id, file.clone(), seeds.clone());
+        // Предпросмотр получает идентичность материала из проверенного FileMeta.
+        // Перед экспортом SHA-256 исходника перепроверяется; если исходник
+        // изменился, удалённый показ продолжается без подмены предпросмотра.
+        if let Some(item) = self.session.items.iter().find(|item| item.id == id) {
+            self.preview_group_source = Some(crate::PreviewGroupSource {
+                sha256: file.sha256.clone(),
+                name: file.name.clone(),
+                path: item.src.clone(),
+            });
+            self.preview_material_error = None;
+            self.preview_selected = None;
+        }
         if plan.close_local
             && old_local_group.is_some_and(|gen| self.session.show.as_ref().is_some_and(|show| show.gen == gen))
         {
@@ -813,6 +831,7 @@ impl App {
         } else {
             format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
         };
+        self.operator_auto_open_after_start(sent > 0 || local);
     }
 
     fn dispatch_close_targets(&mut self, targets: Vec<show_coordinator::SlideCommand>, now: Instant) -> (usize, usize) {

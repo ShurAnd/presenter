@@ -16,6 +16,8 @@ mod net;
 mod network;
 mod player;
 mod ppt;
+mod preview;
+mod preview_app;
 mod profile;
 mod registry;
 #[cfg(target_os = "windows")]
@@ -28,6 +30,7 @@ mod theme;
 mod ui;
 #[allow(dead_code)] // Старый транспорт временно сохранён для будущего переноса прикладной логики.
 mod ui_net;
+mod ui_operator;
 mod ui_player;
 mod ui_preview;
 mod ui_fleet;
@@ -43,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32, RichText};
 use net::{MediaAction, MediaInfo, AudioInfo, AudioState, CliEvent, CliReq, ClientHandle, Cmd, ItemInfo, PptFocus, Screen, ServerHandle, SrvEvent, StateMsg, VideoInfo, VideoState};
@@ -879,10 +882,70 @@ struct App {
     fleet: fleet::FleetState,
     /// Выбор целей и активная группа синхронного показа.
     show_control: show_coordinator::ShowCoordinator,
+    /// Окно режима оператора (один immediate viewport общего App).
+    operator: ui_operator::OperatorState,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
     /// Последний опубликованный набор материалов Fleet (этап 3).
     fleet_last_materials: Vec<fleet::sync::MaterialSource>,
+    /// Предпросмотр оператора без локального показа (этап 5.2.1).
+    preview: preview::PreviewEngine,
+    /// Фоновое чтение картинок и SHA-256 для предпросмотра.
+    preview_worker: preview::PreviewWorker,
+    /// Текущее фоновое вычисление SHA-256/снимка для предпросмотра.
+    preview_hash: Option<PreviewHashJob>,
+    /// Последний проверенный SHA-256 и отпечаток снимка.
+    preview_verified: Option<PreviewVerified>,
+    /// Текущий и вытесненные проверенные снимки (удаляются после Closed).
+    preview_snapshot: Option<PathBuf>,
+    preview_retired_snapshots: Vec<PathBuf>,
+    /// Материал активной группы, выбранный для предпросмотра.
+    preview_group_source: Option<PreviewGroupSource>,
+    /// Явная ошибка проверки исходника (не подменяет удалённое управление).
+    preview_material_error: Option<String>,
+    /// Презентация, выбранная в диагностической панели.
+    preview_selected: Option<u64>,
+    /// Лабораторный автовыбор уже сработал: «Сбросить» не запускает его снова.
+    preview_lab_auto: bool,
+    /// Номер запроса хеширования — поздние результаты отбрасываются.
+    preview_hash_seq: u64,
+    /// Ошибка открытия дискового кэша предпросмотра.
+    preview_cache_error: Option<String>,
+}
+
+/// Фоновое вычисление SHA-256 выбранного материала для диагностики.
+pub(crate) struct PreviewHashJob {
+    request_id: u64,
+    path: PathBuf,
+    dest: PathBuf,
+    cancel: Arc<AtomicBool>,
+    purpose: PreviewHashPurpose,
+}
+
+#[derive(Clone)]
+pub(crate) enum PreviewHashPurpose {
+    Diagnostic { item_id: u64 },
+    Group { sha256: String, name: String },
+}
+
+#[derive(Clone)]
+pub(crate) struct PreviewVerified {
+    sha256: String,
+    source_path: PathBuf,
+    path: PathBuf,
+    /// Отпечаток проверенного снимка: он неизменяем и не зависит от исходника.
+    fingerprint: (u64, SystemTime),
+    /// Отпечаток исходника после создания снимка. Для диагностического
+    /// предпросмотра замена исходника делает снимок устаревшим; активная
+    /// группа продолжает показывать снимок своего SHA-256.
+    source_fingerprint: Option<(u64, SystemTime)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreviewGroupSource {
+    sha256: String,
+    name: String,
+    path: PathBuf,
 }
 
 impl App {
@@ -959,6 +1022,22 @@ impl App {
                 let _ = tx.send(Out::Audio(ev));
                 ctx.request_repaint();
             })
+        };
+        // Предпросмотр оператора: отдельный дисковый кэш профиля, не кэш Agent.
+        let (preview_cache, preview_cache_error) = match preview::PreviewCache::open(preview::cache_dir_for_profile()) {
+            Ok(cache) => (cache, None),
+            Err(error) => {
+                jlog!("Не удалось открыть кэш предпросмотра: {error}");
+                let fallback = std::env::temp_dir().join(format!("presentator-preview-cache-{}", std::process::id()));
+                let cache = preview::PreviewCache::open(&fallback)
+                    .unwrap_or_else(|e| panic!("кэш предпросмотра недоступен: {error}; {e}"));
+                (cache, Some(error))
+            }
+        };
+        let preview = preview::PreviewEngine::new(preview_cache);
+        let preview_worker = {
+            let ctx = ctx.clone();
+            preview::PreviewWorker::new(out_tx.clone(), move || ctx.request_repaint())
         };
         let mut app = Self {
             cfg,
@@ -1091,8 +1170,21 @@ impl App {
             switch_to: None,
             fleet,
             show_control: show_coordinator::ShowCoordinator::default(),
+            operator: ui_operator::OperatorState::default(),
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
+            preview,
+            preview_worker,
+            preview_hash: None,
+            preview_verified: None,
+            preview_snapshot: None,
+            preview_retired_snapshots: Vec::new(),
+            preview_group_source: None,
+            preview_material_error: None,
+            preview_selected: None,
+            preview_lab_auto: false,
+            preview_hash_seq: 0,
+            preview_cache_error,
         };
         // Постоянная TLS-идентичность и реестр доверия нужны только Controller.
         if app.mode == fleet::AppMode::Controller {
@@ -1202,6 +1294,17 @@ impl App {
         keep_awake(false);
         ppt::grab_esc(false);
 
+        // Предпросмотр: отменить подготовку снимка, закрыть собственный
+        // COM-документ и подтверждаемо остановить фоновый worker.
+        self.preview_cancel_pending();
+        self.preview.shutdown();
+        let preview_actions = self.preview.tick();
+        let preview_ctx = self.ctx.clone();
+        self.preview_dispatch(&preview_ctx, preview_actions);
+        if let Some(done) = self.preview_worker.stop_async() {
+            barrier.add_done("PreviewWorker", done);
+        }
+
         let t = Instant::now();
         self.close_show();
         jlog!("[Shutdown] Show elapsed={}ms", t.elapsed().as_millis());
@@ -1217,6 +1320,9 @@ impl App {
         } else {
             jlog!("[Shutdown] PowerPoint elapsed={}ms (мост не запущен)", t.elapsed().as_millis());
         }
+        // Отдельное подтверждение освобождения документа предпросмотра:
+        // завершение потока PowerPoint само по себе не доказывает Closed.
+        barrier.add_flag("PreviewPowerPoint", self.ppt.host.preview_release_flag());
 
         let t = Instant::now();
         self.vinteo_stop();
@@ -1277,10 +1383,17 @@ impl App {
         self.shutdown_begun = true;
         keep_awake(false);
         ppt::grab_esc(false);
+        self.preview_cancel_pending();
+        self.preview.shutdown();
+        let preview_actions = self.preview.tick();
+        let preview_ctx = self.ctx.clone();
+        self.preview_dispatch(&preview_ctx, preview_actions);
+        self.preview_worker.stop();
         self.close_show();
         self.act(Cmd::AudioStop);
         // PowerPoint закрываем до выхода: скрытый процесс не должен остаться с файлом.
         self.ppt.host.shutdown();
+        self.preview_cleanup_all_snapshots();
         // Vinteo: только локальный исполнитель; разговор на физическом кодеке не трогаем.
         self.vinteo_stop();
         self.fleet.controller.lab_spawn_cancel.store(true, Ordering::SeqCst);
@@ -1335,12 +1448,16 @@ impl eframe::App for App {
         self.fleet_poll(ctx);
         self.fleet_publish_materials();
         self.show_control_tick();
+        self.operator_tick(Instant::now());
         if self.mode == fleet::AppMode::Agent {
             // На случай встроенного запуска: компактный интерфейс агента.
             self.fleet_agent_ui(ctx);
             return;
         }
         self.poll(ctx);
+        // Предпросмотр оператора: целевой слайд берётся из ShowCoordinator,
+        // экспорт идёт через тот же COM-мост без запуска показа.
+        self.preview_tick(ctx);
         // ВКС: события исполнителя разбираем всегда (не только на вкладке), старт и
         // остановка — по роли окна и настройкам.
         self.poll_vinteo(ctx);
@@ -1388,6 +1505,11 @@ impl eframe::App for App {
             ui.add_space(6.0);
             if self.ui.tab == Tab::List {
                 self.show_target_panel(ui);
+                // Диагностика движка — только в lab-режиме; рабочее место
+                // оператора использует те же API без технической панели.
+                if crate::profile::is_lab() && !self.operator.open {
+                    self.preview_diagnostic_panel(ui);
+                }
             }
             match self.ui.tab {
                 Tab::List => self.list(ui, &view),
@@ -1400,9 +1522,15 @@ impl eframe::App for App {
 
         self.tick_ppt(ctx);
         self.minimize_for_stage(ctx);
-        ppt::grab_esc(self.show_uses_global_esc());
         if !self.net.connected {
             self.stage_window(ctx);
+        }
+        self.operator_window(ctx);
+        // Флаг ставится и после окна оператора: его фокус подавляет глобальный
+        // Esc локального показа, не отключая перехват для самого показа.
+        ppt::grab_esc(self.show_uses_global_esc());
+        if self.operator.open || self.show_control.active().is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         if self.session.dirty {
@@ -1417,6 +1545,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         jlog!("Выход из программы");
         self.shutdown_controller();
+        // При асинхронном ShutdownBarrier синхронная ветка могла уже выйти
+        // по shutdown_begun; собственные снимки всё равно убираем best-effort.
+        self.preview_cleanup_all_snapshots();
     }
 }
 

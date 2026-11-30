@@ -183,6 +183,14 @@ pub(crate) struct AgentShow {
 }
 
 impl AgentShow {
+    /// Сбросить состояние к Idle, сохранив монотонную версию. Иначе Controller
+    /// отбросит подтверждённый Idle как устаревший и группа останется Closing.
+    fn reset_status_preserving_seq(&mut self) {
+        let state_seq = self.status.state_seq;
+        self.status = PresentationStatus::idle();
+        self.status.state_seq = state_seq;
+    }
+
     pub(crate) fn new(main_hwnd: isize, cache: Option<fleet::transfer::SharedCache>) -> Self {
         let (tx, rx) = channel();
         let event_tx = tx.clone();
@@ -487,7 +495,7 @@ impl AgentShow {
             // получает собственное подтверждение ошибки.
             self.push_released(operation_id, show_id, file, Some(error));
         } else {
-            self.status = PresentationStatus::idle();
+            self.reset_status_preserving_seq();
             self.status.operation_id = operation_id;
             self.status.show_id = show_id;
             self.status.file = Some(file);
@@ -517,7 +525,7 @@ impl AgentShow {
         let current = AgentPresentation::new(operation_id, show_id, com_gen, file.clone(), pinned);
         self.current = Some(current);
         self.resolving = Some((com_gen, resolve));
-        self.status = PresentationStatus::idle();
+        self.reset_status_preserving_seq();
         self.status.operation_id = operation_id;
         self.status.show_id = show_id;
         self.status.file = Some(file);
@@ -596,7 +604,7 @@ impl AgentShow {
         current.opened = Instant::now();
         self.current = Some(current);
         self.resolving = Some((com_gen, queued.resolve));
-        self.status = PresentationStatus::idle();
+        self.reset_status_preserving_seq();
         self.status.operation_id = queued.operation_id;
         self.status.show_id = queued.show_id;
         self.status.file = Some(queued.file);
@@ -645,7 +653,7 @@ impl AgentShow {
                 self.push_released(operation_id, show_id, queued.file, None);
             }
             if self.current.is_none() && self.finishing.is_none() {
-                self.status = PresentationStatus::idle();
+                self.reset_status_preserving_seq();
                 self.status.operation_id = operation_id;
                 self.status.show_id = show_id;
             }
@@ -675,7 +683,7 @@ impl AgentShow {
         }
         if self.current.is_none() && self.finishing.is_none() && self.queued_open.is_none() {
             // Идемпотентный повтор Close: ресурсов уже нет.
-            self.status = PresentationStatus::idle();
+            self.reset_status_preserving_seq();
             self.status.operation_id = operation_id;
             self.status.show_id = show_id;
         } else {
@@ -755,23 +763,31 @@ impl AgentShow {
         self.resolving = None;
         self.unpin_file(&old.file, old.pinned);
         self.clear_stage();
-        if let Some(finishing) = &self.finishing {
-            self.status = PresentationStatus::idle();
+        let finishing = self.finishing.as_ref().map(|finishing| {
+            (
+                finishing.operation_id,
+                finishing.show_id,
+                finishing.file.clone(),
+                finishing.failure.clone(),
+            )
+        });
+        if let Some((operation_id, show_id, file, failure)) = finishing {
+            self.reset_status_preserving_seq();
             self.status.operation_id = if self.last_close_operation != 0 {
                 self.last_close_operation
             } else {
-                finishing.operation_id
+                operation_id
             };
-            self.status.show_id = finishing.show_id;
-            self.status.file = Some(finishing.file.clone());
-            self.status.phase = if finishing.failure.is_some() {
+            self.status.show_id = show_id;
+            self.status.file = Some(file);
+            self.status.phase = if failure.is_some() {
                 PresentationPhase::Failed
             } else {
                 PresentationPhase::Closing
             };
-            self.status.error = finishing.failure.clone();
+            self.status.error = failure;
         } else {
-            self.status = PresentationStatus::idle();
+            self.reset_status_preserving_seq();
             self.status.operation_id = if old.close_operation != 0 {
                 old.close_operation
             } else {
@@ -796,7 +812,7 @@ impl AgentShow {
         );
         if self.current.is_none() {
             self.clear_stage();
-            self.status = PresentationStatus::idle();
+            self.reset_status_preserving_seq();
             self.status.operation_id = if self.last_close_operation != 0 {
                 self.last_close_operation
             } else {
@@ -841,7 +857,7 @@ impl AgentShow {
         jlog!("[AgentShow] FAILED show={} reason={error}", current.show_id);
         self.resolving = None;
         self.clear_stage();
-        self.status = PresentationStatus::idle();
+        self.reset_status_preserving_seq();
         self.status.operation_id = current.operation_id;
         self.status.show_id = current.show_id;
         self.status.file = Some(current.file.clone());
@@ -1210,7 +1226,10 @@ impl AgentShow {
             | ppt::PptEvent::ZoomFailed(_)
             | ppt::PptEvent::Media(..)
             | ppt::PptEvent::ActivateCompleted { .. }
-            | ppt::PptEvent::GotoCompleted { .. } => {}
+            | ppt::PptEvent::GotoCompleted { .. }
+            | ppt::PptEvent::PreviewOpened { .. }
+            | ppt::PptEvent::PreviewExported { .. }
+            | ppt::PptEvent::PreviewClosed { .. } => {}
         }
     }
 
@@ -1723,6 +1742,22 @@ mod tests {
         assert_eq!(show.current.as_ref().unwrap().show_id, 10);
         assert_ne!(first, second, "локальное поколение COM не должно повторяться");
         assert!(second > first);
+    }
+
+    #[test]
+    fn idle_after_close_keeps_monotonic_state_sequence() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.status.phase = PresentationPhase::Shown;
+        show.status.show_id = 10;
+        show.status.state_seq = 7;
+        show.finish_current();
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert!(show.take_dirty());
+        assert_eq!(
+            show.status.state_seq, 8,
+            "Idle не должен откатывать версию состояния"
+        );
     }
 
     #[test]

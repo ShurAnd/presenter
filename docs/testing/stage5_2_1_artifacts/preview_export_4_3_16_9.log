@@ -1,0 +1,12 @@
+﻿
+running 1 test
+Preview: slides=3 page=720x540
+Preview exported 1440x1080, 40260 bytes
+Preview: slides=5 page=960x540
+Preview exported 1920x1080, 52379 bytes
+test ppt::stage12_native_tests::stage5_2_native_preview_exports_without_slideshow ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1027 filtered out; finished in 2.01s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.85s
+     Running unittests src\main.rs (target\debug\deps\presentator-a40975515a7ceef3.exe)

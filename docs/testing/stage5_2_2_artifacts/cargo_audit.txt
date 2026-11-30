@@ -1,0 +1,3 @@
+﻿SKIP: cargo-audit is not installed.
+Command: cargo audit --version
+Output: no such command: audit

@@ -32,6 +32,8 @@ pub(crate) struct Config {
     pub(crate) background: String,
     /// Тёмная тема операторского окна (3.0). Светлая — по умолчанию.
     pub(crate) dark: bool,
+    /// Автоматически открывать окно режима оператора после запуска группы.
+    pub(crate) operator_auto_open: bool,
     /// Режим приложения: controller / agent (применяется после перезапуска).
     /// Устаревшее значение classic читается как controller.
     pub(crate) app_mode: String,
@@ -62,6 +64,7 @@ impl Default for Config {
             audio_volume: 100,
             background: String::new(),
             dark: false,
+            operator_auto_open: true,
             app_mode: "controller".into(),
         }
     }

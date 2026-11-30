@@ -1,4 +1,4 @@
-use crate::fleet::protocol::{FileMeta, PresentationPhase, PresentationStatus};
+use crate::fleet::protocol::{FileMeta, PresentationFocus, PresentationPhase, PresentationStatus};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,8 @@ pub struct Participant {
     pub phase: PresentationPhase,
     pub current_slide: Option<u32>,
     pub total_slides: Option<u32>,
+    /// Клавиатурный фокус Agent — отдельное от синхронизации слайда состояние.
+    pub focus: PresentationFocus,
     pub state_seq: u64,
     pub pending: Option<PendingSlide>,
     /// Последний реально отправленный переход: может ещё изменить позицию.
@@ -61,6 +63,7 @@ impl Participant {
             phase: PresentationPhase::Preparing,
             current_slide: None,
             total_slides: None,
+            focus: PresentationFocus::NotApplicable,
             state_seq: 0,
             pending: None,
             inflight: None,
@@ -82,9 +85,9 @@ impl Participant {
             | PresentationPhase::Starting
             | PresentationPhase::Closing => SlideSyncState::Pending,
             PresentationPhase::Shown => {
-                if self.pending.as_ref().is_some_and(|pending| pending.error.is_some())
-                    || self.error.is_some()
-                {
+                // Ошибка перехода важна, но предупреждение о клавиатурном
+                // фокусе не делает показанный слайд рассинхронизированным.
+                if self.pending.as_ref().is_some_and(|pending| pending.error.is_some()) {
                     return SlideSyncState::OutOfSync;
                 }
                 if self.pending.is_some() || self.inflight.is_some() {
@@ -137,6 +140,8 @@ pub struct ActiveShow {
     pub participants: BTreeMap<String, Participant>,
     pub target_slide: u32,
     pub total_slides: Option<u32>,
+    /// Первый подтверждённый Shown участник этой группы.
+    pub started_at: Option<Instant>,
     pub closing: bool,
 }
 
@@ -240,6 +245,10 @@ impl ShowCoordinator {
         self.active.as_ref()
     }
 
+    pub fn started_at(&self) -> Option<Instant> {
+        self.active.as_ref().and_then(|active| active.started_at)
+    }
+
     pub fn retired(&self) -> impl Iterator<Item = &RetiredShow> {
         self.retired.values()
     }
@@ -274,6 +283,7 @@ impl ShowCoordinator {
             participants: seeds.into_iter().map(|seed| (seed.agent_id.clone(), Participant::new(seed))).collect(),
             target_slide: 1,
             total_slides: None,
+            started_at: None,
             closing: false,
         });
         plan
@@ -393,7 +403,7 @@ impl ShowCoordinator {
         Ok(plan)
     }
 
-    pub fn on_status(&mut self, agent_id: &str, status: &PresentationStatus, _now: Instant) -> NavigationPlan {
+    pub fn on_status(&mut self, agent_id: &str, status: &PresentationStatus, now: Instant) -> NavigationPlan {
         let mut plan = NavigationPlan::default();
         // Статус принимается только от текущей авторизованной сессии. Это
         // отсекает запоздавшие сообщения прежнего соединения.
@@ -447,6 +457,9 @@ impl ShowCoordinator {
             }
             if !apply_status(participant, status) {
                 return plan;
+            }
+            if status.confirmed && status.phase == PresentationPhase::Shown {
+                active.started_at.get_or_insert(now);
             }
             if let Some(total) = status.total_slides {
                 if active.total_slides.is_some_and(|current| current != total) {
@@ -505,6 +518,7 @@ impl ShowCoordinator {
         local.online = true;
         if phase == PresentationPhase::Shown && current_slide.is_some() {
             local.error = None;
+            active.started_at.get_or_insert(now);
         }
         if let Some(total) = total_slides {
             if active.total_slides.is_some_and(|current| current != total) {
@@ -683,6 +697,7 @@ impl ShowCoordinator {
             participant.phase = PresentationPhase::Failed;
             participant.pending = None;
             participant.inflight = None;
+            participant.focus = PresentationFocus::NotApplicable;
             participant.error = Some(error);
         }
     }
@@ -779,6 +794,7 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus) -> b
     participant.online = status.confirmed;
     participant.current_slide = status.current_slide;
     participant.total_slides = status.total_slides;
+    participant.focus = status.focus;
     participant.error = status.error.clone();
     if let Some(pending) = participant.pending.as_mut() {
         if pending.operation_id == status.operation_id {
@@ -1540,7 +1556,21 @@ mod tests {
         shown.current_slide = None;
         assert_eq!(shown.state(1), SlideSyncState::Unknown);
         shown.current_slide = Some(1);
-        shown.error = Some("slide sync failed".into());
+        shown.error = Some("клавиатурный фокус не подтверждён".into());
+        shown.focus = PresentationFocus::Unconfirmed;
+        assert_eq!(
+            shown.state(1),
+            SlideSyncState::Synchronized,
+            "предупреждение о фокусе не является рассинхронизацией"
+        );
+        shown.pending = Some(PendingSlide {
+            operation_id: 1,
+            target_slide: 2,
+            sent: true,
+            accepted: false,
+            deadline: Instant::now(),
+            error: Some("slide sync failed".into()),
+        });
         assert_eq!(shown.state(1), SlideSyncState::OutOfSync);
         shown.error = None;
         shown.pending = Some(PendingSlide {

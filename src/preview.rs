@@ -1,0 +1,3335 @@
+//! Движок предпросмотра Controller (этап 5.2.1).
+//!
+//! Слайды экспортирует существующий COM-мост `ppt::Host`, но без запуска
+//! слайд-шоу: документ открывается в PowerPoint без окна и только читается.
+//! Здесь живёт независимая от показа очередь, дисковый кэш и состояния
+//! изображений. Состояние группового показа не дублируется: целевой слайд
+//! задаёт `ShowCoordinator`, движок лишь готовит картинки для него.
+
+use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+/// Версия формата кэша. Входит в ключ, чтобы старые картинки не смешивались
+/// с новыми правилами экспорта.
+pub const PREVIEW_CACHE_VERSION: u32 = 1;
+
+pub const LARGE_SIZE: PreviewSize = PreviewSize { width: 1920, height: 1080 };
+pub const THUMB_SIZE: PreviewSize = PreviewSize { width: 320, height: 180 };
+
+/// Ограничение очереди незапущенных запросов.
+pub const MAX_QUEUE: usize = 64;
+/// Ограничение одновременно загруженных текстур.
+pub const MAX_TEXTURES: usize = 40;
+/// Ограничение памяти текстур (RGBA, приблизительно).
+pub const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+/// Ограничение дискового кэша предпросмотра Controller.
+pub const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_CACHE_FILES: usize = 5000;
+/// Сколько файлов максимум удаляем за один тик GUI, чтобы не блокировать кадр.
+pub const CACHE_EVICT_PER_TICK: usize = 4;
+/// Ограничение декодирования: до 64 Мпикс и стороны 8192.
+pub const MAX_DECODE_PIXELS: u64 = 64 * 1024 * 1024;
+pub const MAX_DECODE_SIDE: u32 = 8192;
+const PREVIEW_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CLOSE_RETRIES: u8 = 3;
+const CLOSE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+
+const CACHE_DIR: &str = "preview-cache";
+const CACHE_VERSION_DIR: &str = "v1";
+const PART_SUFFIX: &str = ".part.jpg";
+
+/// Проверенный неизменяемый снимок исходника. `source_fingerprint` снят после
+/// копирования: по нему диагностический предпросмотр замечает замену исходника.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedSnapshot {
+    pub sha256: String,
+    pub source_fingerprint: Option<(u64, SystemTime)>,
+}
+
+/// Размер рамки, в которую вписывается слайд с сохранением пропорций.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PreviewSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PreviewSize {
+    #[allow(dead_code)]
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+}
+
+/// Идентичность изображения. SHA-256 исходного материала, номер слайда,
+/// размер рамки и версия формата кэша.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PreviewKey {
+    pub sha256: String,
+    pub slide: u32,
+    pub size: PreviewSize,
+    pub version: u32,
+}
+
+impl PreviewKey {
+    pub fn new(sha256: &str, slide: u32, size: PreviewSize, version: u32) -> Self {
+        Self {
+            sha256: normalize_sha(sha256),
+            slide: slide.max(1),
+            size,
+            version,
+        }
+    }
+
+    /// Имя файла не содержит путей и не зависит от платформы.
+    pub fn cache_stem(&self) -> String {
+        format!(
+            "{}-s{:05}-{}x{}-v{}",
+            self.sha256, self.slide, self.size.width, self.size.height, self.version
+        )
+    }
+}
+
+/// Проверенный SHA-256 либо детерминированное имя для тестового/неполного
+/// значения. Рабочие материалы всегда приходят с настоящим SHA-256.
+fn normalize_sha(value: &str) -> String {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.len() == 64 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        lower
+    } else {
+        let digest = Sha256::digest(value.as_bytes());
+        crate::fleet::transfer::hex(&digest)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewState {
+    NotRequested,
+    Queued,
+    Generating,
+    Ready,
+    Failed(String),
+    Unavailable(String),
+}
+
+impl PreviewState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NotRequested => "не запрошено",
+            Self::Queued => "в очереди",
+            Self::Generating => "готовится",
+            Self::Ready => "готово",
+            Self::Failed(_) => "ошибка",
+            Self::Unavailable(_) => "недоступно",
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(e) | Self::Unavailable(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Активный материал предпросмотра. Список презентаций остаётся у Controller;
+/// здесь только идентичность и путь уже выбранного материала.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewMaterial {
+    pub sha256: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewPriority {
+    Current = 0,
+    Next = 1,
+    Thumbnail = 2,
+}
+
+impl PreviewPriority {
+    fn rank(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewAction {
+    /// Открыть документ без слайд-шоу.
+    Open {
+        generation: u64,
+        request_id: u64,
+        path: PathBuf,
+    },
+    /// Экспортировать слайд в `path` через COM (мост сам пишет `.part.jpg`).
+    Export {
+        generation: u64,
+        request_id: u64,
+        slide: u32,
+        width: u32,
+        height: u32,
+        path: PathBuf,
+    },
+    /// Закрыть принадлежащий предпросмотру документ.
+    Close {
+        generation: u64,
+        request_id: u64,
+    },
+    /// Прочитать готовый файл в фоновом worker.
+    Decode {
+        generation: u64,
+        request_id: u64,
+        key: PreviewKey,
+        path: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewCacheStats {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewStats {
+    pub cache: PreviewCacheStats,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub textures: usize,
+    pub texture_bytes: usize,
+}
+
+/// Путь дискового кэша текущего профиля. Он отделён от кэша материалов
+/// Agent (`cache/objects`, `cache/incoming`).
+pub fn cache_dir_for_profile() -> PathBuf {
+    crate::profile::data_dir().join(CACHE_DIR)
+}
+
+/// Ограниченный дисковый кэш изображений предпросмотра.
+pub struct PreviewCache {
+    root: PathBuf,
+    max_bytes: u64,
+    max_files: usize,
+    files: HashMap<PathBuf, CacheFile>,
+    total_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CacheFile {
+    size: u64,
+    modified: SystemTime,
+}
+
+impl PreviewCache {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::open_with_limits(root, MAX_CACHE_BYTES, MAX_CACHE_FILES)
+    }
+
+    pub fn open_with_limits(
+        root: impl Into<PathBuf>,
+        max_bytes: u64,
+        max_files: usize,
+    ) -> Result<Self, String> {
+        let root = root.into();
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("не удалось создать кэш предпросмотра {}: {e}", root.display()))?;
+        if !plain_dir(&root) {
+            return Err(format!(
+                "кэш предпросмотра не является обычным каталогом: {}",
+                root.display()
+            ));
+        }
+        // Кэш другого формата не используется: ключ уже содержит версию,
+        // но старые каталоги только занимают место.
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let plain_entry_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                if plain_entry_dir
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('v') && n != CACHE_VERSION_DIR)
+                {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+        let mut cache = Self {
+            root,
+            max_bytes,
+            max_files,
+            files: HashMap::new(),
+            total_bytes: 0,
+        };
+        cache.scan()?;
+        cache.remove_part_files();
+        // Стартовое вытеснение ограничено, чтобы не задерживать запуск GUI;
+        // остаток добирается короткими порциями в tick().
+        cache.enforce_limits_bounded(&HashSet::new(), 128);
+        Ok(cache)
+    }
+
+    fn scan(&mut self) -> Result<(), String> {
+        let mut stack = vec![self.root.clone()];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if dir == self.root => {
+                    return Err(format!("не удалось прочитать кэш предпросмотра: {e}"));
+                }
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if kind.is_file() && is_preview_file(&path) {
+                    let Ok(meta) = entry.metadata() else { continue };
+                    if meta.len() == 0 {
+                        continue;
+                    }
+                    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    self.total_bytes = self.total_bytes.saturating_add(meta.len());
+                    self.files.insert(path, CacheFile { size: meta.len(), modified });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_part_files(&mut self) {
+        let mut stack = vec![self.root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if kind.is_file() && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(PART_SUFFIX))
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn path(&self, key: &PreviewKey) -> PathBuf {
+        let bucket = &key.sha256[..2.min(key.sha256.len())];
+        self.root
+            .join(CACHE_VERSION_DIR)
+            .join(bucket)
+            .join(format!("{}.jpg", key.cache_stem()))
+    }
+
+    /// Создать каталог и вернуть итоговый путь. Мост сам пишет временный
+    /// `.part.jpg` и переименовывает его только после успешного экспорта.
+    /// Вложенные symlink/reparse-каталоги не допускаются.
+    pub fn prepare_path(&self, key: &PreviewKey) -> Result<PathBuf, String> {
+        let path = self.path(key);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("не удалось создать каталог кэша предпросмотра: {e}"))?;
+            let mut current = Some(parent);
+            while let Some(dir) = current {
+                if !plain_dir(dir) {
+                    return Err(format!(
+                        "каталог кэша предпросмотра не является обычным: {}",
+                        dir.display()
+                    ));
+                }
+                if dir == self.root {
+                    break;
+                }
+                current = dir.parent();
+            }
+        }
+        Ok(path)
+    }
+
+    /// Готовый файл. `.part.jpg` никогда не считается изображением.
+    pub fn lookup(&mut self, key: &PreviewKey) -> Option<PathBuf> {
+        let path = self.path(key);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                self.forget(&path);
+                return None;
+            }
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
+            self.forget(&path);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        let size = meta.len();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Some(old) = self.files.get(&path) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.files.insert(path.clone(), CacheFile { size, modified });
+        Some(path)
+    }
+
+    /// Отметить фактически записанный файл и выдержать лимиты.
+    pub fn note_written(&mut self, key: &PreviewKey) -> Option<PathBuf> {
+        let path = self.path(key);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                self.forget(&path);
+                return None;
+            }
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
+            return None;
+        }
+        self.forget(&path);
+        let size = meta.len();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.files.insert(path.clone(), CacheFile { size, modified });
+        self.enforce_limits_bounded(&HashSet::new(), CACHE_EVICT_PER_TICK);
+        Some(path)
+    }
+
+    pub fn remove(&mut self, key: &PreviewKey) {
+        let path = self.path(key);
+        match std::fs::remove_file(&path) {
+            Ok(()) => self.forget(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.forget(&path),
+            Err(_) => {}
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn contains(&mut self, key: &PreviewKey) -> bool {
+        self.lookup(key).is_some()
+    }
+
+    fn forget(&mut self, path: &Path) {
+        if let Some(old) = self.files.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size);
+        }
+    }
+
+    /// Удалить самые старые файлы, кроме защищённых (текущий/следующий).
+    /// Возвращает число удалённых файлов.
+    #[allow(dead_code)]
+    pub fn enforce_limits(&mut self, protected: &HashSet<PathBuf>) -> usize {
+        self.enforce_limits_bounded(protected, usize::MAX)
+    }
+
+    /// Ограниченная порция вытеснения: не блокирует GUI на тысячах файлов.
+    /// Политика диска — самый старый mtime (не LRU); LRU действует для текстур.
+    pub fn enforce_limits_bounded(
+        &mut self,
+        protected: &HashSet<PathBuf>,
+        max_remove: usize,
+    ) -> usize {
+        let mut removed = 0;
+        let mut skipped: HashSet<PathBuf> = HashSet::new();
+        while (self.total_bytes > self.max_bytes || self.files.len() > self.max_files)
+            && removed < max_remove
+        {
+            let victim = self
+                .files
+                .iter()
+                .filter(|(path, _)| !protected.contains(*path) && !skipped.contains(*path))
+                .min_by_key(|(_, file)| file.modified)
+                .map(|(path, _)| path.clone());
+            let Some(path) = victim else { break };
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    removed += 1;
+                    self.forget(&path);
+                }
+                Err(_) => {
+                    // Занятый файл не считается удалённым и не занижает учёт.
+                    skipped.insert(path);
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn is_over_limit(&self) -> bool {
+        self.total_bytes > self.max_bytes || self.files.len() > self.max_files
+    }
+
+    #[allow(dead_code)]
+    pub fn set_limits(&mut self, max_bytes: u64, max_files: usize) {
+        self.max_bytes = max_bytes;
+        self.max_files = max_files;
+    }
+
+    /// Безопасно очистить только управляемый каталог кэша предпросмотра.
+    pub fn clear(&mut self) -> Result<(), String> {
+        self.files.clear();
+        self.total_bytes = 0;
+        if self.root.exists() {
+            if !plain_dir(&self.root) {
+                return Err(format!(
+                    "кэш предпросмотра не является обычным каталогом: {}",
+                    self.root.display()
+                ));
+            }
+            std::fs::remove_dir_all(&self.root)
+                .map_err(|e| format!("не удалось очистить кэш предпросмотра: {e}"))?;
+        }
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| format!("не удалось создать кэш предпросмотра: {e}"))?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> PreviewCacheStats {
+        PreviewCacheStats {
+            files: self.files.len(),
+            bytes: self.total_bytes,
+        }
+    }
+}
+
+fn is_preview_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+}
+
+/// Обычный каталог, а не symlink/reparse point: очистка кэша не должна
+/// уводить удаление за пределы управляемого профиля.
+fn plain_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt as _;
+        if meta.file_type().is_symlink_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Размер экспорта: вписать слайд с сохранением пропорций в рамку.
+pub fn fit_size(box_size: PreviewSize, aspect: f32) -> (u32, u32) {
+    let aspect = if aspect.is_finite() && aspect > 0.01 {
+        aspect
+    } else {
+        box_size.width as f32 / box_size.height.max(1) as f32
+    };
+    let box_aspect = box_size.width as f32 / box_size.height.max(1) as f32;
+    if aspect >= box_aspect {
+        let width = box_size.width.max(1);
+        let height = ((width as f32 / aspect).round() as u32).max(1);
+        (width, height)
+    } else {
+        let height = box_size.height.max(1);
+        let width = ((height as f32 * aspect).round() as u32).max(1);
+        (width, height)
+    }
+}
+
+struct TextureEntry {
+    handle: TextureHandle,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RequestMeta {
+    priority: PreviewPriority,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct InflightExport {
+    generation: u64,
+    request_id: u64,
+    key: PreviewKey,
+}
+
+#[derive(Clone)]
+struct InflightDecode {
+    generation: u64,
+    request_id: u64,
+    key: PreviewKey,
+}
+
+#[derive(Clone)]
+struct PendingDecode {
+    generation: u64,
+    request_id: u64,
+    key: PreviewKey,
+    path: PathBuf,
+}
+
+/// Физически открытый/закрываемый COM-документ предпросмотра. Живёт отдельно
+/// от желаемого материала: смена материала не забывает незавершённую операцию.
+enum PreviewDocument {
+    Opening {
+        generation: u64,
+        request_id: u64,
+        sent_at: Instant,
+    },
+    Open {
+        generation: u64,
+        total: u32,
+        aspect: f32,
+    },
+    Closing {
+        generation: u64,
+        request_id: u64,
+        attempts: u8,
+        sent_at: Instant,
+    },
+    Unconfirmed {
+        generation: u64,
+        error: String,
+        attempts: u8,
+        retry_at: Instant,
+    },
+}
+
+impl PreviewDocument {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Opening { generation, .. }
+            | Self::Open { generation, .. }
+            | Self::Closing { generation, .. }
+            | Self::Unconfirmed { generation, .. } => *generation,
+        }
+    }
+}
+
+enum OpenState {
+    Idle,
+    Queued,
+    Ready,
+    Unavailable(String),
+}
+
+/// Движок предпросмотра. Не запускает показ и не хранит состояние группы:
+/// только выбранный материал, целевой слайд и готовность изображений.
+pub struct PreviewEngine {
+    cache: PreviewCache,
+    material: Option<PreviewMaterial>,
+    generation: u64,
+    target_slide: u32,
+    total_slides: Option<u32>,
+    aspect: Option<f32>,
+    /// Желаемое состояние материала (не физического документа).
+    open: OpenState,
+    /// Физический документ: сохраняется до подтверждённого закрытия своего поколения.
+    document: Option<PreviewDocument>,
+    com_available: bool,
+    request_seq: u64,
+    export_inflight: Option<InflightExport>,
+    decode_inflight: Option<InflightDecode>,
+    pending_decode: Option<PendingDecode>,
+    close_error: Option<String>,
+    cache_clear_pending: bool,
+    cache_clear_done: bool,
+    requests: BTreeMap<PreviewKey, RequestMeta>,
+    states: HashMap<PreviewKey, PreviewState>,
+    textures: HashMap<PreviewKey, TextureEntry>,
+    texture_clock: u64,
+    /// Только видимый диапазон прокручиваемой ленты, не накопительный список.
+    thumbnail_range: Option<(u32, u32)>,
+    retries: HashMap<PreviewKey, u8>,
+    cache_hits: u64,
+    cache_misses: u64,
+    last_cache_hit: Option<PreviewKey>,
+    last_error: Option<String>,
+}
+
+impl PreviewEngine {
+    pub fn new(cache: PreviewCache) -> Self {
+        Self {
+            cache,
+            material: None,
+            generation: 0,
+            target_slide: 1,
+            total_slides: None,
+            aspect: None,
+            open: OpenState::Idle,
+            document: None,
+            com_available: true,
+            request_seq: 0,
+            export_inflight: None,
+            decode_inflight: None,
+            pending_decode: None,
+            close_error: None,
+            cache_clear_pending: false,
+            cache_clear_done: false,
+            requests: BTreeMap::new(),
+            states: HashMap::new(),
+            textures: HashMap::new(),
+            texture_clock: 0,
+            thumbnail_range: None,
+            retries: HashMap::new(),
+            cache_hits: 0,
+            cache_misses: 0,
+            last_cache_hit: None,
+            last_error: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn cache(&self) -> &PreviewCache {
+        &self.cache
+    }
+
+    pub fn material(&self) -> Option<&PreviewMaterial> {
+        self.material.as_ref()
+    }
+
+    pub fn target_slide(&self) -> Option<u32> {
+        self.material.as_ref().map(|_| self.target_slide)
+    }
+
+    pub fn total_slides(&self) -> Option<u32> {
+        self.total_slides
+    }
+
+    pub fn next_slide(&self) -> Option<u32> {
+        let total = self.total_slides?;
+        (self.target_slide < total).then_some(self.target_slide + 1)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(
+            self.document.as_ref(),
+            Some(PreviewDocument::Open { generation, .. }) if *generation == self.generation
+        ) && matches!(self.open, OpenState::Ready)
+    }
+
+    /// Дисковое изображение готово, но текстура могла быть вытеснена.
+    #[allow(dead_code)]
+    pub fn image_cached(&mut self, key: &PreviewKey) -> bool {
+        self.cache.contains(key)
+    }
+
+    pub fn cache_clear_pending(&self) -> bool {
+        self.cache_clear_pending
+    }
+
+    pub fn take_cache_clear_done(&mut self) -> bool {
+        std::mem::take(&mut self.cache_clear_done)
+    }
+
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        match &self.open {
+            OpenState::Unavailable(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn close_error(&self) -> Option<&str> {
+        self.close_error.as_deref().or(match &self.document {
+            Some(PreviewDocument::Unconfirmed { error, .. }) => Some(error.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn last_cache_hit(&self) -> Option<&PreviewKey> {
+        self.last_cache_hit.as_ref()
+    }
+
+    pub fn stats(&self) -> PreviewStats {
+        PreviewStats {
+            cache: self.cache.stats(),
+            cache_hits: self.cache_hits,
+            cache_misses: self.cache_misses,
+            textures: self.textures.len(),
+            texture_bytes: self.textures.values().map(|t| t.bytes).sum(),
+        }
+    }
+
+    pub fn state(&self, key: &PreviewKey) -> PreviewState {
+        self.states
+            .get(key)
+            .cloned()
+            .unwrap_or(PreviewState::NotRequested)
+    }
+
+    pub fn key_for(&self, slide: u32, size: PreviewSize) -> Option<PreviewKey> {
+        let material = self.material.as_ref()?;
+        Some(PreviewKey::new(
+            &material.sha256,
+            slide,
+            size,
+            PREVIEW_CACHE_VERSION,
+        ))
+    }
+
+    pub fn current_key(&self) -> Option<PreviewKey> {
+        self.key_for(self.target_slide, LARGE_SIZE)
+    }
+
+    pub fn next_key(&self) -> Option<PreviewKey> {
+        self.next_slide()
+            .and_then(|slide| self.key_for(slide, LARGE_SIZE))
+    }
+
+    pub fn thumbnail_key(&self, slide: u32) -> Option<PreviewKey> {
+        self.key_for(slide, THUMB_SIZE)
+    }
+
+    /// Текстурa с обновлением LRU. Вызывается GUI при отрисовке. Если текстура
+    /// вытеснена, `Ready` понижается: изображение остаётся в дисковом кэше и
+    /// будет загружено снова без COM-экспорта.
+    pub fn texture(&mut self, key: &PreviewKey) -> Option<&TextureHandle> {
+        self.texture_clock = self.texture_clock.saturating_add(1);
+        let clock = self.texture_clock;
+        if let Some(entry) = self.textures.get_mut(key) {
+            entry.last_used = clock;
+        } else if self.states.get(key) == Some(&PreviewState::Ready) {
+            if self.requests.contains_key(key) {
+                self.states.insert(key.clone(), PreviewState::Queued);
+            } else {
+                self.states.remove(key);
+            }
+        }
+        self.textures.get(key).map(|entry| &entry.handle)
+    }
+
+    #[allow(dead_code)]
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
+    pub fn texture_bytes(&self) -> usize {
+        self.textures.values().map(|t| t.bytes).sum()
+    }
+
+    /// Выбрать материал. Тот же материал с тем же путём не сбрасывает кэш
+    /// и уже готовые изображения. Физический COM-документ не забывается:
+    /// при смене материала он будет подтверждённо закрыт.
+    pub fn select_material(&mut self, sha256: &str, name: &str, path: impl Into<PathBuf>) {
+        let sha256 = normalize_sha(sha256);
+        let path = path.into();
+        if let Some(current) = &self.material {
+            if current.sha256 == sha256 && current.path == path && current.name == name {
+                if matches!(self.open, OpenState::Unavailable(_)) {
+                    self.open = OpenState::Queued;
+                    self.last_error = None;
+                }
+                return;
+            }
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.material = Some(PreviewMaterial {
+            sha256,
+            name: name.to_string(),
+            path,
+        });
+        self.target_slide = 1;
+        self.total_slides = None;
+        self.aspect = None;
+        self.open = OpenState::Queued;
+        // export_inflight относится к прежнему поколению: его результат будет
+        // учтён в кэше, но не опубликован для нового материала.
+        self.decode_inflight = None;
+        self.pending_decode = None;
+        self.requests.clear();
+        self.states.clear();
+        self.textures.clear();
+        self.thumbnail_range = None;
+        self.retries.clear();
+        self.cache_hits = 0;
+        self.cache_misses = 0;
+        self.last_cache_hit = None;
+        self.last_error = None;
+    }
+
+    pub fn clear_material(&mut self) {
+        if self.material.is_none() {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.material = None;
+        self.total_slides = None;
+        self.aspect = None;
+        self.open = OpenState::Idle;
+        self.decode_inflight = None;
+        self.pending_decode = None;
+        self.requests.clear();
+        self.states.clear();
+        self.textures.clear();
+        self.thumbnail_range = None;
+        self.retries.clear();
+    }
+
+    pub fn set_target(&mut self, slide: u32) {
+        let slide = slide.max(1);
+        let slide = self
+            .total_slides
+            .map_or(slide, |total| slide.min(total.max(1)));
+        if slide != self.target_slide {
+            self.target_slide = slide;
+            self.refresh_requests();
+        }
+    }
+
+    /// Текущий видимый диапазон ленты (для виртуализации и диагностики).
+    #[allow(dead_code)] // используется тестами окна оператора
+    pub fn thumbnail_range(&self) -> Option<(u32, u32)> {
+        self.thumbnail_range
+    }
+
+    /// Видимый диапазон прокручиваемой ленты. Заменяет прежний, не накапливается.
+    pub fn set_thumbnail_range(&mut self, from: u32, to: u32) {
+        let (from, to) = (from.max(1), to.max(from));
+        let (from, to) = match self.total_slides {
+            Some(total) => (from.min(total.max(1)), to.min(total.max(1))),
+            None => (from, to),
+        };
+        if self.thumbnail_range == Some((from, to)) {
+            return;
+        }
+        self.thumbnail_range = Some((from, to));
+        self.refresh_requests();
+    }
+
+    /// Запросить только один видимый слайд (удобно для точечной диагностики).
+    #[allow(dead_code)]
+    pub fn request_thumbnail(&mut self, slide: u32) {
+        self.set_thumbnail_range(slide, slide);
+    }
+
+    /// Локальный показ имеет приоритет. Предпросмотр закрывает свой документ
+    /// и ждёт подтверждения освобождения.
+    pub fn set_com_available(&mut self, available: bool) {
+        if self.com_available == available {
+            return;
+        }
+        self.com_available = available;
+        if available && self.material.is_some() {
+            if matches!(self.open, OpenState::Unavailable(_)) {
+                // Локальный показ завершился: даём предпросмотру новую попытку.
+                self.open = OpenState::Queued;
+                self.last_error = None;
+            }
+            if self.document.is_none() && !matches!(self.open, OpenState::Unavailable(_)) {
+                self.open = OpenState::Queued;
+            }
+        }
+    }
+
+    /// Закрыть документ и забыть материал (закрытие группы/программы).
+    /// Физический документ остаётся учтённым до подтверждённого Closed.
+    pub fn shutdown(&mut self) {
+        self.com_available = false;
+        self.clear_material();
+    }
+
+    /// Очистить дисковый кэш. При активном Export/Decode очистка откладывается
+    /// до завершения, чтобы не удалить файл под записью.
+    pub fn clear_cache(&mut self) -> Result<(), String> {
+        if self.export_inflight.is_some() || self.decode_inflight.is_some() || self.pending_decode.is_some() {
+            self.cache_clear_pending = true;
+            return Ok(());
+        }
+        self.cache.clear()?;
+        self.after_cache_clear();
+        Ok(())
+    }
+
+    fn after_cache_clear(&mut self) {
+        self.cache_hits = 0;
+        self.cache_misses = 0;
+        self.last_cache_hit = None;
+        self.pending_decode = None;
+        self.decode_inflight = None;
+        for state in self.states.values_mut() {
+            if matches!(state, PreviewState::Ready | PreviewState::Generating) {
+                *state = PreviewState::NotRequested;
+            }
+        }
+        self.textures.clear();
+        self.cache_clear_pending = false;
+        self.cache_clear_done = true;
+    }
+
+    fn finish_pending_cache_clear(&mut self) {
+        if !self.cache_clear_pending {
+            return;
+        }
+        if self.export_inflight.is_none() && self.decode_inflight.is_none() && self.pending_decode.is_none() {
+            if let Err(error) = self.cache.clear() {
+                self.last_error = Some(format!("не удалось очистить кэш предпросмотра: {error}"));
+                self.cache_clear_pending = false;
+            } else {
+                self.after_cache_clear();
+            }
+        }
+    }
+
+    pub fn on_open(
+        &mut self,
+        generation: u64,
+        request_id: u64,
+        result: Result<(usize, f64, f64), String>,
+    ) {
+        let matches_opening = matches!(
+            self.document,
+            Some(PreviewDocument::Opening {
+                generation: doc_generation,
+                request_id: doc_request,
+                ..
+            }) if doc_generation == generation && doc_request == request_id
+        );
+        let no_tracked_document = self.document.is_none();
+        if !matches_opening && !(no_tracked_document && result.is_ok()) {
+            return;
+        }
+        match result {
+            Ok((slides, width, height)) => {
+                let slides = slides.max(1) as u32;
+                let aspect = if width > 0.0 && height > 0.0 {
+                    (width / height) as f32
+                } else {
+                    16.0 / 9.0
+                };
+                self.document = Some(PreviewDocument::Open { generation, total: slides, aspect });
+                if generation == self.generation {
+                    self.total_slides = Some(slides);
+                    self.aspect = Some(aspect);
+                    self.target_slide = self.target_slide.min(slides);
+                    self.open = OpenState::Ready;
+                    self.close_error = None;
+                    self.last_error = None;
+                    self.refresh_requests();
+                }
+                // Иначе это позднее открытие уже неактуального материала:
+                // документ сохранён в учёте и будет закрыт tick().
+            }
+            Err(error) => {
+                // Ошибка Open не доказывает, что частично открытый документ
+                // освобождён. Сохраняем неопределённое состояние и пробуем
+                // подтверждённое Close, а не начинаем новый Open.
+                self.document = Some(PreviewDocument::Unconfirmed {
+                    generation,
+                    error: error.clone(),
+                    attempts: 0,
+                    retry_at: Instant::now(),
+                });
+                if generation == self.generation {
+                    self.total_slides = None;
+                    self.aspect = None;
+                    self.open = OpenState::Unavailable(error.clone());
+                    self.last_error = Some(error.clone());
+                    if let Some(key) = self.key_for(self.target_slide, LARGE_SIZE) {
+                        self.states.insert(key, PreviewState::Unavailable(error.clone()));
+                    }
+                    for key in self.requests.keys() {
+                        self.states
+                            .insert(key.clone(), PreviewState::Unavailable(error.clone()));
+                    }
+                    self.requests.clear();
+                }
+            }
+        }
+    }
+
+    pub fn on_export(
+        &mut self,
+        generation: u64,
+        request_id: u64,
+        result: Result<(), String>,
+    ) {
+        let Some(inflight) = self.export_inflight.clone() else { return };
+        if inflight.generation != generation || inflight.request_id != request_id {
+            return;
+        }
+        self.export_inflight = None;
+
+        // Файл завершившегося экспорта учитывается в кэше даже если цель
+        // успела смениться: иначе лимит диска и статистика становятся ложными.
+        let written = if result.is_ok() {
+            self.cache.note_written(&inflight.key)
+        } else {
+            None
+        };
+        if self.cache_clear_pending {
+            self.finish_pending_cache_clear();
+            self.states.remove(&inflight.key);
+            return;
+        }
+
+        if generation != self.generation || !self.is_wanted(&inflight.key) {
+            self.states.remove(&inflight.key);
+            return;
+        }
+        match result {
+            Ok(()) => match written {
+                Some(path) => {
+                    if self.cache_clear_pending {
+                        self.states.remove(&inflight.key);
+                        return;
+                    }
+                    let request_id = self.next_request_id();
+                    self.states
+                        .insert(inflight.key.clone(), PreviewState::Generating);
+                    self.pending_decode = Some(PendingDecode {
+                        generation,
+                        request_id,
+                        key: inflight.key,
+                        path,
+                    });
+                }
+                None => {
+                    self.fail(&inflight.key, "экспортированный файл не найден");
+                }
+            },
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.fail(&inflight.key, &error);
+            }
+        }
+    }
+
+    pub fn on_decode(
+        &mut self,
+        generation: u64,
+        request_id: u64,
+        ctx: &Context,
+        key: &PreviewKey,
+        result: Result<ColorImage, String>,
+    ) {
+        let Some(inflight) = self.decode_inflight.clone() else { return };
+        if inflight.generation != generation
+            || inflight.request_id != request_id
+            || inflight.key != *key
+        {
+            return;
+        }
+        self.decode_inflight = None;
+        if self.cache_clear_pending {
+            self.finish_pending_cache_clear();
+            return;
+        }
+        if generation != self.generation
+            || self.material.as_ref().is_none_or(|m| m.sha256 != key.sha256)
+        {
+            return;
+        }
+        if !self.is_wanted(key) {
+            self.states.remove(key);
+            return;
+        }
+        match result {
+            Ok(image) => {
+                if self.insert_texture(ctx, key.clone(), image) {
+                    self.states.insert(key.clone(), PreviewState::Ready);
+                    self.retries.remove(key);
+                } else {
+                    self.fail(key, "изображение предпросмотра больше лимита памяти");
+                }
+            }
+            Err(error) => {
+                self.cache.remove(key);
+                let attempt = self.retries.entry(key.clone()).or_insert(0);
+                if *attempt == 0 {
+                    *attempt = 1;
+                    self.states.insert(key.clone(), PreviewState::Queued);
+                    if self.is_wanted(key) {
+                        let priority = self.priority_for(key);
+                        self.queue_request(key.slide, key.size, priority);
+                    }
+                    self.last_error = Some(format!(
+                        "изображение предпросмотра повреждено, повторная подготовка: {error}"
+                    ));
+                } else {
+                    self.fail(key, &error);
+                }
+            }
+        }
+        self.finish_pending_cache_clear();
+    }
+
+    /// Worker предпросмотра недоступен: незавершённое декодирование не должно
+    /// навсегда остаться в Generating.
+    pub fn on_worker_down(&mut self, reason: &str) {
+        self.pending_decode = None;
+        if let Some(inflight) = self.decode_inflight.take() {
+            self.fail(&inflight.key, reason);
+        }
+        self.last_error = Some(reason.to_string());
+    }
+
+    /// Явный повтор подготовки изображений после ошибки экспорта/декодирования.
+    pub fn retry_failed(&mut self) {
+        if self.material.is_none() {
+            return;
+        }
+        let failed: Vec<PreviewKey> = self
+            .states
+            .iter()
+            .filter(|(_, state)| matches!(state, PreviewState::Failed(_)))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in failed {
+            self.states.remove(&key);
+            self.retries.remove(&key);
+        }
+        self.last_error = None;
+        self.refresh_requests();
+    }
+
+    /// Ручной повтор закрытия зависшего документа (после исчерпания попыток).
+    pub fn retry_close(&mut self) {
+        if let Some(PreviewDocument::Unconfirmed {
+            generation,
+            error,
+            ..
+        }) = &self.document
+        {
+            self.document = Some(PreviewDocument::Unconfirmed {
+                generation: *generation,
+                error: error.clone(),
+                attempts: 0,
+                retry_at: Instant::now(),
+            });
+            self.close_error = None;
+        }
+    }
+
+    pub(self) fn fail(&mut self, key: &PreviewKey, error: &str) {
+        self.states
+            .insert(key.clone(), PreviewState::Failed(error.to_string()));
+    }
+
+    fn insert_texture(&mut self, ctx: &Context, key: PreviewKey, image: ColorImage) -> bool {
+        let bytes = image.size[0]
+            .saturating_mul(image.size[1])
+            .saturating_mul(4);
+        if bytes > MAX_TEXTURE_BYTES {
+            return false;
+        }
+        let name = format!("preview-{}", key.cache_stem());
+        let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
+        self.texture_clock = self.texture_clock.saturating_add(1);
+        self.textures.insert(
+            key.clone(),
+            TextureEntry {
+                handle,
+                bytes,
+                last_used: self.texture_clock,
+            },
+        );
+        self.enforce_texture_limits(&key);
+        true
+    }
+
+    fn enforce_texture_limits(&mut self, protect: &PreviewKey) {
+        let current = self.current_key();
+        let next = self.next_key();
+        let mut evicted = Vec::new();
+        while self.textures.len() > MAX_TEXTURES || self.texture_bytes() > MAX_TEXTURE_BYTES {
+            let victim = self
+                .textures
+                .iter()
+                .filter(|(key, _)| {
+                    *key != protect
+                        && current.as_ref() != Some(*key)
+                        && next.as_ref() != Some(*key)
+                })
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else { break };
+            self.textures.remove(&victim);
+            evicted.push(victim);
+        }
+        for key in evicted {
+            if self.states.get(&key) == Some(&PreviewState::Ready) {
+                if self.requests.contains_key(&key) {
+                    self.states.insert(key, PreviewState::Queued);
+                } else {
+                    self.states.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn refresh_requests(&mut self) {
+        if self.material.is_none() {
+            return;
+        }
+        let total = self.total_slides;
+        let target = self.target_slide;
+        let next = total.and_then(|total| (target < total).then_some(target + 1));
+        let thumb_from = target.saturating_sub(2).max(1);
+        let thumb_to = total.map_or(target.saturating_add(2), |total| {
+            target.saturating_add(2).min(total)
+        });
+        let visible = self.thumbnail_range;
+
+        self.requests.retain(|key, _| {
+            if key.size == LARGE_SIZE {
+                key.slide == target || next == Some(key.slide)
+            } else {
+                (key.slide >= thumb_from && key.slide <= thumb_to)
+                    || visible.is_some_and(|(from, to)| key.slide >= from && key.slide <= to)
+            }
+        });
+        // Запросы, которые ещё не начинали готовиться, снимаем при смене цели.
+        self.states.retain(|key, state| {
+            *state != PreviewState::Queued || self.requests.contains_key(key)
+        });
+        self.queue_request(target, LARGE_SIZE, PreviewPriority::Current);
+        if let Some(next) = next {
+            self.queue_request(next, LARGE_SIZE, PreviewPriority::Next);
+        }
+        // Небольшой диапазон вокруг текущего и отдельно видимая область ленты.
+        for slide in thumb_from..=thumb_to {
+            self.queue_request(slide, THUMB_SIZE, PreviewPriority::Thumbnail);
+        }
+        if let Some((from, to)) = visible {
+            for slide in from..=to {
+                self.queue_request(slide, THUMB_SIZE, PreviewPriority::Thumbnail);
+            }
+        }
+        self.enforce_queue_limit();
+    }
+
+    fn queue_request(&mut self, slide: u32, size: PreviewSize, priority: PreviewPriority) {
+        let Some(key) = self.key_for(slide, size) else { return };
+        if let OpenState::Unavailable(reason) = &self.open {
+            self.states.insert(key, PreviewState::Unavailable(reason.clone()));
+            return;
+        }
+        if matches!(
+            self.states.get(&key),
+            Some(PreviewState::Ready | PreviewState::Failed(_) | PreviewState::Unavailable(_))
+        ) {
+            return;
+        }
+        match self.requests.get_mut(&key) {
+            Some(meta) => {
+                // Приоритет должен и повышаться, и понижаться: бывший Current
+                // при переходе назад становится Next, а не остаётся первым.
+                meta.priority = priority;
+            }
+            None => {
+                self.request_seq = self.request_seq.saturating_add(1);
+                self.requests.insert(key.clone(), RequestMeta { priority, seq: self.request_seq });
+                self.states.entry(key).or_insert(PreviewState::Queued);
+            }
+        }
+    }
+
+    fn enforce_queue_limit(&mut self) {
+        while self.requests.len() > MAX_QUEUE {
+            let victim = self
+                .requests
+                .iter()
+                .filter(|(key, _)| {
+                    self.current_key().as_ref() != Some(*key)
+                        && self.next_key().as_ref() != Some(*key)
+                })
+                .max_by_key(|(key, meta)| {
+                    (
+                        meta.priority.rank(),
+                        key.slide.abs_diff(self.target_slide),
+                        std::cmp::Reverse(meta.seq),
+                    )
+                })
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else { break };
+            self.requests.remove(&victim);
+            if self.states.get(&victim) == Some(&PreviewState::Queued) {
+                self.states.remove(&victim);
+            }
+        }
+    }
+
+    fn is_wanted(&self, key: &PreviewKey) -> bool {
+        if key.size == LARGE_SIZE {
+            key.slide == self.target_slide
+                || self.next_slide() == Some(key.slide)
+        } else {
+            let near = key.slide.abs_diff(self.target_slide) <= 2;
+            let visible = self
+                .thumbnail_range
+                .is_some_and(|(from, to)| key.slide >= from && key.slide <= to);
+            near || visible
+        }
+    }
+
+    fn priority_for(&self, key: &PreviewKey) -> PreviewPriority {
+        if key.size == LARGE_SIZE {
+            if key.slide == self.target_slide {
+                PreviewPriority::Current
+            } else {
+                PreviewPriority::Next
+            }
+        } else {
+            PreviewPriority::Thumbnail
+        }
+    }
+
+    fn next_queued(&self) -> Option<(PreviewKey, RequestMeta)> {
+        self.requests
+            .iter()
+            .filter(|(key, _)| matches!(self.states.get(*key), None | Some(PreviewState::Queued)))
+            .min_by_key(|(key, meta)| {
+                (
+                    meta.priority.rank(),
+                    key.slide.abs_diff(self.target_slide),
+                    meta.seq,
+                )
+            })
+            .map(|(key, meta)| (key.clone(), *meta))
+    }
+
+    /// Следующее действие для Controller. `tick_at` нужен детерминированным
+    /// тестам тайм-аутов и повторных закрытий.
+    pub fn tick(&mut self) -> Vec<PreviewAction> {
+        self.tick_at(Instant::now())
+    }
+
+    pub fn tick_at(&mut self, now: Instant) -> Vec<PreviewAction> {
+        let mut actions = Vec::new();
+        self.finish_pending_cache_clear();
+
+        // Физический документ имеет приоритет перед желаемым материалом.
+        match &self.document {
+            Some(PreviewDocument::Opening { sent_at, .. }) if now.saturating_duration_since(*sent_at) >= PREVIEW_CLOSE_TIMEOUT => {
+                let generation = self.document.as_ref().map_or(0, PreviewDocument::generation);
+                self.document = Some(PreviewDocument::Unconfirmed {
+                    generation,
+                    error: "нет подтверждения открытия документа предпросмотра".into(),
+                    attempts: 0,
+                    retry_at: now,
+                });
+            }
+            Some(PreviewDocument::Closing { generation, attempts, sent_at, .. })
+                if now.saturating_duration_since(*sent_at) >= PREVIEW_CLOSE_TIMEOUT =>
+            {
+                let generation = *generation;
+                let attempts = *attempts;
+                self.document = Some(PreviewDocument::Unconfirmed {
+                    generation,
+                    error: "нет подтверждения закрытия документа предпросмотра".into(),
+                    attempts,
+                    retry_at: now,
+                });
+            }
+            _ => {}
+        }
+
+        if let Some(PreviewDocument::Unconfirmed { generation, attempts, retry_at, .. }) = &self.document {
+            let generation = *generation;
+            let attempts = *attempts;
+            let retry_at = *retry_at;
+            if attempts < MAX_CLOSE_RETRIES && now >= retry_at {
+                let request_id = self.next_request_id();
+                let attempts = attempts.saturating_add(1);
+                self.document = Some(PreviewDocument::Closing {
+                    generation,
+                    request_id,
+                    attempts,
+                    sent_at: now,
+                });
+                actions.push(PreviewAction::Close { generation, request_id });
+                return actions;
+            }
+            // Исчерпаны попытки или ещё рано: новый Open запрещён.
+            return actions;
+        }
+
+        if matches!(
+            self.document.as_ref(),
+            Some(PreviewDocument::Opening { .. } | PreviewDocument::Closing { .. })
+        ) {
+            return actions;
+        }
+
+        if let Some(PreviewDocument::Open { generation, total, aspect }) = &self.document {
+            let generation = *generation;
+            let total = *total;
+            let aspect = *aspect;
+            let desired = self.material.is_some() && self.com_available && generation == self.generation;
+            if !desired {
+                let request_id = self.next_request_id();
+                self.document = Some(PreviewDocument::Closing {
+                    generation,
+                    request_id,
+                    attempts: 1,
+                    sent_at: now,
+                });
+                if self.material.is_none() {
+                    self.open = OpenState::Idle;
+                }
+                actions.push(PreviewAction::Close { generation, request_id });
+                return actions;
+            }
+            if generation == self.generation && !matches!(self.open, OpenState::Unavailable(_)) {
+                self.total_slides = Some(total);
+                self.aspect = Some(aspect);
+                self.open = OpenState::Ready;
+            }
+        }
+
+        if self.document.is_none() {
+            if !self.com_available || self.material.is_none() {
+                self.open = OpenState::Idle;
+                return actions;
+            }
+            if matches!(self.open, OpenState::Unavailable(_)) {
+                return actions;
+            }
+            let generation = self.generation;
+            let request_id = self.next_request_id();
+            let path = self.material.as_ref().map(|m| m.path.clone()).unwrap_or_default();
+            self.document = Some(PreviewDocument::Opening { generation, request_id, sent_at: now });
+            self.open = OpenState::Queued;
+            actions.push(PreviewAction::Open { generation, request_id, path });
+            return actions;
+        }
+
+        if !self.is_ready() {
+            return actions;
+        }
+
+        // Декодирование не блокирует новый COM-экспорт, но одновременно
+        // выполняется только один Decode: иначе более новый запрос перекрывал
+        // бы результат предыдущего и оставлял его в Generating навсегда.
+        if let Some(pending) = self.pending_decode.take() {
+            if self.decode_inflight.is_some() {
+                self.pending_decode = Some(pending);
+                return actions;
+            }
+            self.decode_inflight = Some(InflightDecode {
+                generation: pending.generation,
+                request_id: pending.request_id,
+                key: pending.key.clone(),
+            });
+            actions.push(PreviewAction::Decode {
+                generation: pending.generation,
+                request_id: pending.request_id,
+                key: pending.key,
+                path: pending.path,
+            });
+            return actions;
+        }
+
+        if self.export_inflight.is_some() {
+            return actions;
+        }
+
+        let Some((key, _meta)) = self.next_queued() else {
+            self.evict_cache_bounded();
+            return actions;
+        };
+        if let Some(path) = self.cache.lookup(&key) {
+            if self.decode_inflight.is_some() {
+                return actions;
+            }
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            self.last_cache_hit = Some(key.clone());
+            crate::jlog!(
+                "[Preview] cache hit slide={} {}x{}",
+                key.slide,
+                key.size.width,
+                key.size.height
+            );
+            let request_id = self.next_request_id();
+            let generation = self.generation;
+            self.states.insert(key.clone(), PreviewState::Generating);
+            self.decode_inflight = Some(InflightDecode {
+                generation,
+                request_id,
+                key: key.clone(),
+            });
+            actions.push(PreviewAction::Decode { generation, request_id, key, path });
+            return actions;
+        }
+
+        let aspect = self.aspect.unwrap_or(16.0 / 9.0);
+        let (width, height) = fit_size(key.size, aspect);
+        let path = match self.cache.prepare_path(&key) {
+            Ok(path) => path,
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.fail(&key, &error);
+                return actions;
+            }
+        };
+        let request_id = self.next_request_id();
+        let generation = self.generation;
+        self.cache_misses = self.cache_misses.saturating_add(1);
+        crate::jlog!(
+            "[Preview] queue export slide={} {}x{} misses={}",
+            key.slide,
+            width,
+            height,
+            self.cache_misses
+        );
+        self.states.insert(key.clone(), PreviewState::Generating);
+        self.export_inflight = Some(InflightExport {
+            generation,
+            request_id,
+            key: key.clone(),
+        });
+        actions.push(PreviewAction::Export {
+            generation,
+            request_id,
+            slide: key.slide,
+            width,
+            height,
+            path,
+        });
+        actions
+    }
+
+    fn evict_cache_bounded(&mut self) {
+        if !self.cache.is_over_limit() {
+            return;
+        }
+        let mut protected = HashSet::new();
+        if let Some(key) = self.current_key() {
+            protected.insert(self.cache.path(&key));
+        }
+        if let Some(key) = self.next_key() {
+            protected.insert(self.cache.path(&key));
+        }
+        self.cache
+            .enforce_limits_bounded(&protected, CACHE_EVICT_PER_TICK);
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        self.request_seq = self.request_seq.saturating_add(1);
+        self.request_seq
+    }
+
+    pub fn on_close(&mut self, generation: u64, request_id: u64, result: Result<(), String>) {
+        let Some(PreviewDocument::Closing {
+            generation: doc_generation,
+            request_id: doc_request,
+            attempts,
+            ..
+        }) = self.document.as_ref()
+        else {
+            return;
+        };
+        let doc_generation = *doc_generation;
+        let doc_request = *doc_request;
+        let attempts = *attempts;
+        if doc_generation != generation || doc_request != request_id {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.document = None;
+                self.close_error = None;
+                if self.material.is_none() {
+                    self.open = OpenState::Idle;
+                } else if generation == self.generation
+                    && self.com_available
+                    && !matches!(self.open, OpenState::Unavailable(_))
+                {
+                    self.open = OpenState::Queued;
+                }
+            }
+            Err(error) => {
+                let attempts = attempts.saturating_add(1);
+                let delay = CLOSE_RETRY_DELAYS
+                    .get(attempts.saturating_sub(1) as usize)
+                    .copied()
+                    .unwrap_or(Duration::from_secs(3600));
+                self.close_error = Some(error.clone());
+                self.last_error = Some(error.clone());
+                self.document = Some(PreviewDocument::Unconfirmed {
+                    generation,
+                    error,
+                    attempts,
+                    retry_at: Instant::now() + delay,
+                });
+            }
+        }
+    }
+}
+
+enum WorkerJob {
+    Decode {
+        generation: u64,
+        request_id: u64,
+        key: PreviewKey,
+        path: PathBuf,
+    },
+    #[allow(dead_code)] // используется unit-тестами отмены worker
+    Hash { request_id: u64, path: PathBuf, cancel: Arc<AtomicBool> },
+    Snapshot {
+        request_id: u64,
+        source: PathBuf,
+        snapshot: PathBuf,
+        expected: Option<String>,
+        cancel: Arc<AtomicBool>,
+    },
+    Stop,
+}
+
+const WORKER_QUEUE: usize = 8;
+
+struct WorkerExitGuard {
+    out: Sender<crate::render::Out>,
+    normal: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if !self.normal.load(Ordering::SeqCst) {
+            let _ = self.out.send(crate::render::Out::PreviewWorkerDown {
+                reason: "worker предпросмотра завершился неожиданно".into(),
+            });
+        }
+    }
+}
+
+/// Один фоновый поток для чтения/декодирования картинок и SHA-256. Канал
+/// ограничен; отмена отдельного хеширования не завершает поток, а лишь
+/// пропускает задачу. Новое хеширование вытесняет устаревшие запросы.
+pub struct PreviewWorker {
+    tx: Option<mpsc::SyncSender<WorkerJob>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    latest_hash: Arc<std::sync::Mutex<Option<u64>>>,
+    alive: Arc<AtomicBool>,
+    out: Sender<crate::render::Out>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl PreviewWorker {
+    pub fn new(
+        out: Sender<crate::render::Out>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            tx: None,
+            join: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            latest_hash: Arc::new(std::sync::Mutex::new(None)),
+            alive: Arc::new(AtomicBool::new(false)),
+            out,
+            wake: Arc::new(wake),
+        }
+    }
+
+    fn ensure(&mut self) {
+        if self.tx.is_some() {
+            let finished = self.join.as_ref().is_some_and(|join| join.is_finished());
+            if !finished {
+                return;
+            }
+            // Поток завершился неожиданно: подтверждаем join и запускаем новый
+            // worker, иначе запросы навсегда оставались бы без результата.
+            self.tx = None;
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+            self.alive.store(false, Ordering::SeqCst);
+        }
+        if self.join.is_some() {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE);
+        let out = self.out.clone();
+        let wake = self.wake.clone();
+        let cancel = self.cancel.clone();
+        let latest_hash = self.latest_hash.clone();
+        let alive = self.alive.clone();
+        self.alive.store(true, Ordering::SeqCst);
+        let join = std::thread::Builder::new()
+            .name("preview-worker".into())
+            .spawn(move || {
+                let normal = Arc::new(AtomicBool::new(false));
+                let _guard = WorkerExitGuard {
+                    out: out.clone(),
+                    normal: normal.clone(),
+                    alive,
+                };
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        normal.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    let job = match rx.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    };
+                    match job {
+                        WorkerJob::Stop => {
+                            normal.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        WorkerJob::Decode { generation, request_id, key, path } => {
+                            if cancel.load(Ordering::SeqCst) {
+                                normal.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            let image = decode_preview_image(&path);
+                            let _ = out.send(crate::render::Out::PreviewDecoded {
+                                generation,
+                                request_id,
+                                key,
+                                result: image,
+                            });
+                            wake();
+                        }
+                        WorkerJob::Hash { request_id, path, cancel: job_cancel } => {
+                            if cancel.load(Ordering::SeqCst) {
+                                normal.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            let stale = latest_hash
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some_and(|latest| latest != request_id);
+                            if stale || job_cancel.load(Ordering::SeqCst) {
+                                // Отмена одной задачи: worker продолжает жить.
+                                let _ = out.send(crate::render::Out::PreviewHash {
+                                    request_id,
+                                    path,
+                                    result: Err("хеширование отменено".into()),
+                                });
+                                wake();
+                                continue;
+                            }
+                            let result =
+                                crate::fleet::transfer::sha256_file_cancellable(&path, &job_cancel);
+                            let _ = out.send(crate::render::Out::PreviewHash {
+                                request_id,
+                                path,
+                                result,
+                            });
+                            wake();
+                        }
+                        WorkerJob::Snapshot {
+                            request_id,
+                            source,
+                            snapshot,
+                            expected,
+                            cancel: job_cancel,
+                        } => {
+                            if cancel.load(Ordering::SeqCst) {
+                                normal.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            let stale = latest_hash
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some_and(|latest| latest != request_id);
+                            if stale || job_cancel.load(Ordering::SeqCst) {
+                                let _ = out.send(crate::render::Out::PreviewSnapshot {
+                                    request_id,
+                                    source,
+                                    snapshot,
+                                    result: Err("проверка исходника отменена".into()),
+                                });
+                                wake();
+                                continue;
+                            }
+                            let result = prepare_snapshot(
+                                &source,
+                                &snapshot,
+                                expected.as_deref(),
+                                &job_cancel,
+                            );
+                            let _ = out.send(crate::render::Out::PreviewSnapshot {
+                                request_id,
+                                source,
+                                snapshot,
+                                result,
+                            });
+                            wake();
+                        }
+                    }
+                }
+            });
+        match join {
+            Ok(join) => {
+                self.tx = Some(tx);
+                self.join = Some(join);
+            }
+            Err(error) => {
+                self.alive.store(false, Ordering::SeqCst);
+                let _ = self.out.send(crate::render::Out::PreviewWorkerDown {
+                    reason: format!("не удалось запустить worker предпросмотра: {error}"),
+                });
+                (self.wake)();
+            }
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn decode(
+        &mut self,
+        generation: u64,
+        request_id: u64,
+        key: PreviewKey,
+        path: PathBuf,
+    ) -> bool {
+        self.ensure();
+        self.tx.as_ref().is_some_and(|tx| {
+            tx.try_send(WorkerJob::Decode {
+                generation,
+                request_id,
+                key,
+                path,
+            })
+            .is_ok()
+        })
+    }
+
+    #[allow(dead_code)] // используется unit-тестами отмены worker
+    pub fn hash(&mut self, request_id: u64, path: PathBuf, cancel: Arc<AtomicBool>) -> bool {
+        self.ensure();
+        *self
+            .latest_hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(request_id);
+        self.tx.as_ref().is_some_and(|tx| {
+            tx.try_send(WorkerJob::Hash { request_id, path, cancel }).is_ok()
+        })
+    }
+
+    /// Создать проверенный неизменяемый снимок рядом с исходником. Снимок
+    /// сохраняет относительные ссылки PowerPoint (та же папка) и не меняет оригинал.
+    pub fn snapshot(
+        &mut self,
+        request_id: u64,
+        source: PathBuf,
+        snapshot: PathBuf,
+        expected: Option<String>,
+        cancel: Arc<AtomicBool>,
+    ) -> bool {
+        self.ensure();
+        *self
+            .latest_hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(request_id);
+        self.tx.as_ref().is_some_and(|tx| {
+            tx.try_send(WorkerJob::Snapshot {
+                request_id,
+                source,
+                snapshot,
+                expected,
+                cancel,
+            })
+            .is_ok()
+        })
+    }
+
+    /// Завершить worker и подтвердить фактический выход. Используется
+    /// `ShutdownBarrier`: GUI не ждёт поток синхронно.
+    pub fn stop_async(&mut self) -> Option<Receiver<()>> {
+        self.cancel.store(true, Ordering::SeqCst);
+        *self
+            .latest_hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(WorkerJob::Stop);
+        }
+        let join = self.join.take()?;
+        let (done_tx, done) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("preview-stop".into())
+            .spawn(move || {
+                let _ = join.join();
+                let _ = done_tx.send(());
+            });
+        Some(done)
+    }
+
+    /// Синхронное завершение для тестов и `on_exit`.
+    pub fn stop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        *self
+            .latest_hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(WorkerJob::Stop);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn source_fingerprint(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn prepare_snapshot(
+    source: &Path,
+    snapshot: &Path,
+    expected: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<PreparedSnapshot, String> {
+    if let Some(expected) = expected {
+        if std::fs::symlink_metadata(snapshot).is_ok_and(|m| m.is_file()) {
+            if let Ok(existing) = crate::fleet::transfer::sha256_file_cancellable(snapshot, cancel) {
+                if existing.eq_ignore_ascii_case(expected) {
+                    return Ok(PreparedSnapshot {
+                        sha256: existing,
+                        source_fingerprint: source_fingerprint(source),
+                    });
+                }
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|e| format!("исходник предпросмотра недоступен: {e}"))?;
+    if !meta.is_file() {
+        return Err("исходник предпросмотра не является файлом".into());
+    }
+    let before = source_fingerprint(source)
+        .ok_or_else(|| "не удалось прочитать отпечаток исходника".to_string())?;
+    let part = PathBuf::from(format!("{}.part", snapshot.display()));
+    let _ = std::fs::remove_file(&part);
+    std::fs::copy(source, &part).map_err(|e| format!("не удалось создать снимок исходника: {e}"))?;
+    if cancel.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_file(&part);
+        return Err("создание снимка отменено".into());
+    }
+    // Снимок достоверен только для того состояния файла, которое было до и
+    // после копирования. Иначе PowerPoint может показать несохранённые или
+    // частично записанные данные под чужим SHA-256.
+    let after = source_fingerprint(source);
+    if after != Some(before) {
+        let _ = std::fs::remove_file(&part);
+        return Err("исходник изменился во время создания снимка".into());
+    }
+    let sha = match crate::fleet::transfer::sha256_file_cancellable(&part, cancel) {
+        Ok(sha) => sha,
+        Err(error) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(error);
+        }
+    };
+    if let Some(expected) = expected {
+        if !sha.eq_ignore_ascii_case(expected) {
+            let _ = std::fs::remove_file(&part);
+            return Err("SHA-256 исходника изменился при создании снимка".into());
+        }
+    }
+    let _ = std::fs::remove_file(snapshot);
+    std::fs::rename(&part, snapshot).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("не удалось опубликовать снимок исходника: {e}")
+    })?;
+    Ok(PreparedSnapshot {
+        sha256: sha,
+        source_fingerprint: after,
+    })
+}
+
+fn decode_preview_image(path: &Path) -> Result<ColorImage, String> {
+    let (width, height) =
+        image::image_dimensions(path).map_err(|e| format!("не удалось прочитать изображение: {e}"))?;
+    if !preview_dimensions_allowed(width, height) {
+        return Err(format!(
+            "недопустимый размер изображения {width}x{height} ({} пикселей)",
+            u64::from(width) * u64::from(height)
+        ));
+    }
+    let image = image::open(path).map_err(|e| format!("не удалось прочитать изображение: {e}"))?;
+    let rgba = image.to_rgba8();
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
+}
+
+pub(crate) fn preview_dimensions_allowed(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_DECODE_SIDE
+        && height <= MAX_DECODE_SIDE
+        && u64::from(width) * u64::from(height) <= MAX_DECODE_PIXELS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::ColorImage;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "presentator_preview_{tag}_{}_{n}",
+            std::process::id()
+        ))
+    }
+
+    fn test_engine(tag: &str) -> PreviewEngine {
+        let cache = PreviewCache::open_with_limits(temp_dir(tag), 8 * 1024 * 1024, 200).unwrap();
+        PreviewEngine::new(cache)
+    }
+
+    fn sha(ch: char) -> String {
+        ch.to_string().repeat(64)
+    }
+
+    fn image() -> ColorImage {
+        ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4])
+    }
+
+    fn write_jpeg(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([210, 20, 20]))
+            .save(path)
+            .unwrap();
+    }
+
+    /// Выбрать материал и подтверждённо заменить/открыть документ.
+    fn open(engine: &mut PreviewEngine, sha: &str, total: usize) -> u64 {
+        engine.select_material(sha, "deck.pptx", "deck.pptx");
+        for _ in 0..8 {
+            let action = engine.tick().into_iter().next().expect("Open action");
+            match action {
+                PreviewAction::Open { generation, request_id, .. } => {
+                    engine.on_open(generation, request_id, Ok((total, 10.0, 5.625)));
+                    return generation;
+                }
+                PreviewAction::Close { generation, request_id } => {
+                    engine.on_close(generation, request_id, Ok(()));
+                }
+                other => panic!("expected Open, got {other:?}"),
+            }
+        }
+        panic!("document did not open");
+    }
+
+    fn next_export(engine: &mut PreviewEngine) -> (u64, u64, PreviewKey, PathBuf) {
+        match engine.tick().into_iter().next().expect("Export action") {
+            PreviewAction::Export { generation, request_id, slide: _, width, height, path } => {
+                assert!(width > 0 && height > 0);
+                let key = engine
+                    .export_inflight
+                    .as_ref()
+                    .expect("inflight export")
+                    .key
+                    .clone();
+                (generation, request_id, key, path)
+            }
+            other => panic!("expected Export, got {other:?}"),
+        }
+    }
+
+    fn export_and_ready(engine: &mut PreviewEngine, ctx: &Context) -> PreviewKey {
+        let (generation, request_id, key, path) = next_export(engine);
+        write_jpeg(&path);
+        engine.on_export(generation, request_id, Ok(()));
+        let action = engine.tick().into_iter().next().expect("Decode action");
+        match action {
+            PreviewAction::Decode { generation, request_id, key: decoded, .. } => {
+                assert_eq!(decoded, key);
+                engine.on_decode(generation, request_id, ctx, &decoded, Ok(image()));
+                key
+            }
+            other => panic!("expected Decode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cache_key_contains_sha_slide_size_and_version() {
+        let base = PreviewKey::new(&sha('a'), 1, LARGE_SIZE, PREVIEW_CACHE_VERSION);
+        let other_sha = PreviewKey::new(&sha('b'), 1, LARGE_SIZE, PREVIEW_CACHE_VERSION);
+        let other_slide = PreviewKey::new(&sha('a'), 2, LARGE_SIZE, PREVIEW_CACHE_VERSION);
+        let other_size = PreviewKey::new(&sha('a'), 1, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+        let other_version = PreviewKey::new(&sha('a'), 1, LARGE_SIZE, PREVIEW_CACHE_VERSION + 1);
+        assert_ne!(base, other_sha);
+        assert_ne!(base, other_slide);
+        assert_ne!(base, other_size);
+        assert_ne!(base, other_version);
+        assert_eq!(PreviewSize::new(1920, 1080), LARGE_SIZE);
+        assert!(base.cache_stem().contains("s00001"));
+        assert!(base.cache_stem().contains("1920x1080"));
+        assert!(base.cache_stem().contains("-v1"));
+        assert_eq!(base.sha256, sha('a'));
+    }
+
+    #[test]
+    fn export_size_preserves_slide_aspect() {
+        assert_eq!(fit_size(LARGE_SIZE, 16.0 / 9.0), (1920, 1080));
+        assert_eq!(fit_size(LARGE_SIZE, 4.0 / 3.0), (1440, 1080));
+        assert_eq!(fit_size(THUMB_SIZE, 4.0 / 3.0), (240, 180));
+        assert_eq!(fit_size(THUMB_SIZE, 16.0 / 9.0), (320, 180));
+    }
+
+    #[test]
+    fn repeated_request_uses_disk_cache_after_restart_without_second_export() {
+        let dir = temp_dir("restart");
+        let key = PreviewKey::new(&sha('a'), 1, LARGE_SIZE, PREVIEW_CACHE_VERSION);
+        {
+            let mut cache = PreviewCache::open(&dir).unwrap();
+            let path = cache.prepare_path(&key).unwrap();
+            write_jpeg(&path);
+            assert!(cache.note_written(&key).is_some());
+        }
+        // «Перезапуск»: новый экземпляр кэша видит готовый файл.
+        let mut engine = PreviewEngine::new(PreviewCache::open(&dir).unwrap());
+        open(&mut engine, &sha('a'), 1);
+        let action = engine.tick().into_iter().next().expect("Decode action");
+        let (decode_generation, decode_request) = match action {
+            PreviewAction::Decode { generation, request_id, key: decoded, .. } => {
+                assert_eq!(decoded, key);
+                (generation, request_id)
+            }
+            other => panic!("expected cache Decode, got {other:?}"),
+        };
+        assert_eq!(engine.stats().cache_hits, 1);
+        assert_eq!(engine.stats().cache_misses, 0);
+        assert_eq!(engine.last_cache_hit(), Some(&key));
+        engine.on_decode(decode_generation, decode_request, &Context::default(), &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+        let actions = engine.tick();
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                PreviewAction::Decode { key: decoded, .. } if decoded == &key
+            )),
+            "повторный запрос не читает текущий слайд заново"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                PreviewAction::Export { width, .. } if *width == LARGE_SIZE.width
+            )),
+            "текущий слайд не экспортируется повторно"
+        );
+    }
+
+    #[test]
+    fn changed_material_sha_creates_a_new_key_and_export() {
+        let mut engine = test_engine("sha");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let first = export_and_ready(&mut engine, &ctx);
+        open(&mut engine, &sha('b'), 10);
+        let (_, _, changed, _) = next_export(&mut engine);
+        assert_ne!(first, changed);
+        assert_eq!(changed.sha256, sha('b'));
+        assert_eq!(engine.stats().cache_misses, 1);
+    }
+
+    #[test]
+    fn corrupted_cached_image_is_deleted_and_regenerated_once() {
+        let mut engine = test_engine("corrupt");
+        engine.select_material(&sha('a'), "deck.pptx", "deck.pptx");
+        let key = engine.current_key().unwrap();
+        let path = engine.cache().prepare_path(&key).unwrap();
+        std::fs::write(&path, b"not a jpeg").unwrap();
+        open(&mut engine, &sha('a'), 10);
+        let action = engine.tick().into_iter().next().expect("Decode action");
+        let (decode_generation, decode_request) = match action {
+            PreviewAction::Decode { generation, request_id, path: decoded_path, .. } => {
+                assert_eq!(decoded_path, path);
+                (generation, request_id)
+            }
+            other => panic!("expected cached Decode, got {other:?}"),
+        };
+        engine.on_decode(
+            decode_generation,
+            decode_request,
+            &Context::default(),
+            &key,
+            Err("повреждено".into()),
+        );
+        assert_eq!(engine.state(&key), PreviewState::Queued);
+        assert!(!path.exists(), "повреждённый файл удалён");
+        let (_, _, regenerated, _) = next_export(&mut engine);
+        assert_eq!(regenerated, key);
+    }
+
+    #[test]
+    fn partially_written_file_is_not_ready_and_is_cleaned() {
+        let dir = temp_dir("part");
+        let key = PreviewKey::new(&sha('a'), 1, LARGE_SIZE, PREVIEW_CACHE_VERSION);
+        let path = {
+            let cache = PreviewCache::open(&dir).unwrap();
+            cache.prepare_path(&key).unwrap()
+        };
+        let part = PathBuf::from(format!("{}.part.jpg", path.display()));
+        std::fs::write(&part, b"incomplete").unwrap();
+        let mut cache = PreviewCache::open(&dir).unwrap();
+        assert!(!cache.contains(&key), ".part не считается готовым изображением");
+        assert!(!part.exists(), "частичный файл удалён при открытии кэша");
+    }
+
+    #[test]
+    fn current_slide_has_priority_over_next_and_thumbnails() {
+        let mut engine = test_engine("priority");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let current = export_and_ready(&mut engine, &ctx);
+        assert_eq!(current.slide, 1);
+        let (_, _, next, _) = next_export(&mut engine);
+        assert_eq!((next.slide, next.size), (2, LARGE_SIZE));
+    }
+
+    #[test]
+    fn rapid_target_change_ignores_stale_export_and_starts_new_current() {
+        let mut engine = test_engine("rapid-target");
+        open(&mut engine, &sha('a'), 10);
+        let (generation, request_id, stale, _) = next_export(&mut engine);
+        assert_eq!(stale.slide, 1);
+        engine.set_target(3);
+        engine.on_export(generation, request_id, Ok(()));
+        assert_ne!(engine.state(&stale), PreviewState::Ready);
+        let (_, _, fresh, _) = next_export(&mut engine);
+        assert_eq!(fresh.slide, 3);
+        assert_eq!(engine.state(&fresh), PreviewState::Generating);
+    }
+
+    #[test]
+    fn rapid_material_a_b_a_reuses_a_cached_image() {
+        let mut engine = test_engine("aba");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let a_key = export_and_ready(&mut engine, &ctx);
+        open(&mut engine, &sha('b'), 10);
+        // B ещё не готов, оператор уже вернулся к A.
+        open(&mut engine, &sha('a'), 10);
+        let action = engine.tick().into_iter().next().expect("Decode action");
+        match action {
+            PreviewAction::Decode { key, .. } => assert_eq!(key, a_key),
+            other => panic!("expected cached Decode for A, got {other:?}"),
+        }
+        assert_eq!(engine.stats().cache_hits, 1);
+    }
+
+    #[test]
+    fn stale_generation_results_do_not_change_new_material_state() {
+        let mut engine = test_engine("stale");
+        engine.select_material(&sha('a'), "deck.pptx", "deck.pptx");
+        let (old_generation, old_request) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open, got {other:?}"),
+        };
+        engine.select_material(&sha('b'), "deck.pptx", "deck.pptx");
+        assert!(
+            engine.tick().is_empty(),
+            "новый материал не открывается, пока Open A не завершён"
+        );
+        engine.on_open(old_generation, old_request, Ok((20, 10.0, 5.625)));
+        assert_eq!(engine.total_slides(), None, "старый Open не задаёт слайды B");
+        let close = engine.tick().into_iter().next().expect("Close A");
+        let (close_generation, close_request) = match close {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close A, got {other:?}"),
+        };
+        assert_eq!(close_generation, old_generation);
+        engine.on_close(close_generation, close_request, Ok(()));
+        let (new_generation, new_request) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open B, got {other:?}"),
+        };
+        assert_ne!(old_generation, new_generation);
+        engine.on_open(new_generation, new_request, Ok((5, 10.0, 5.625)));
+        assert_eq!(engine.total_slides(), Some(5));
+        let key = engine.current_key().unwrap();
+        assert_eq!(key.sha256, sha('b'));
+    }
+
+    #[test]
+    fn queue_is_bounded_and_keeps_current_slide() {
+        let mut engine = test_engine("queue");
+        open(&mut engine, &sha('a'), 300);
+        engine.set_thumbnail_range(1, 300);
+        assert_eq!(engine.thumbnail_range, Some((1, 300)), "диапазон заменяется, не накапливается");
+        assert!(engine.requests.len() <= MAX_QUEUE, "очередь ограничена");
+        let current = engine.current_key().unwrap();
+        assert!(engine.requests.contains_key(&current), "текущий слайд не вытесняется");
+    }
+
+    #[test]
+    fn textures_are_limited_by_count_and_bytes() {
+        let mut engine = test_engine("textures");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        for slide in 1..=100 {
+            let key = engine.key_for(slide, THUMB_SIZE).unwrap();
+            engine.insert_texture(&ctx, key, image());
+        }
+        assert!(engine.texture_count() <= MAX_TEXTURES);
+        assert!(engine.texture_bytes() <= MAX_TEXTURE_BYTES);
+    }
+
+    #[test]
+    fn cache_clear_removes_only_preview_cache() {
+        let mut engine = test_engine("clear");
+        open(&mut engine, &sha('a'), 10);
+        let ctx = Context::default();
+        let key = export_and_ready(&mut engine, &ctx);
+        assert!(engine.cache().path(&key).exists());
+        assert!(engine.stats().cache.files > 0);
+        engine.clear_cache().unwrap();
+        assert_eq!(engine.stats().cache.files, 0);
+        assert!(!engine.cache().path(&key).exists());
+    }
+
+    #[test]
+    fn different_profile_caches_are_isolated() {
+        let dir_a = temp_dir("profile-a");
+        let dir_b = temp_dir("profile-b");
+        let key = PreviewKey::new(&sha('a'), 1, LARGE_SIZE, PREVIEW_CACHE_VERSION);
+        let mut cache_a = PreviewCache::open(&dir_a).unwrap();
+        let mut cache_b = PreviewCache::open(&dir_b).unwrap();
+        let path = cache_a.prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        cache_a.note_written(&key);
+        assert!(cache_a.contains(&key));
+        assert!(!cache_b.contains(&key), "другой профиль не видит кэш");
+        let path_a = cache_a.path(&key);
+        cache_a.clear().unwrap();
+        assert!(!path_a.exists());
+        // B не затронут очисткой A (в нём нет файла, но каталог жив).
+        assert!(cache_b.root().exists());
+    }
+
+    #[test]
+    fn export_error_marks_failed_without_false_ready() {
+        let mut engine = test_engine("export-error");
+        open(&mut engine, &sha('a'), 10);
+        let (generation, request_id, key, _) = next_export(&mut engine);
+        engine.on_export(generation, request_id, Err("PowerPoint занят".into()));
+        assert!(matches!(engine.state(&key), PreviewState::Failed(_)));
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+        let next = engine.tick().into_iter().next().expect("next request");
+        assert!(
+            matches!(next, PreviewAction::Export { .. }),
+            "ошибка одного слайда не останавливает очередь"
+        );
+    }
+
+    #[test]
+    fn unavailable_powerpoint_marks_images_unavailable() {
+        let mut engine = test_engine("unavailable");
+        engine.select_material(&sha('a'), "deck.pptx", "deck.pptx");
+        let (generation, request_id) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open, got {other:?}"),
+        };
+        engine.on_open(generation, request_id, Err("PowerPoint недоступен".into()));
+        let key = engine.current_key().unwrap();
+        assert!(matches!(engine.state(&key), PreviewState::Unavailable(_)));
+        assert_eq!(engine.unavailable_reason(), Some("PowerPoint недоступен"));
+        let close = engine.tick().into_iter().next().expect("Close after failed Open");
+        let (close_generation, close_request) = match close {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        engine.on_close(close_generation, close_request, Ok(()));
+        assert!(engine.tick().is_empty(), "без PowerPoint экспорт не начинается");
+        // Повторный выбор того же материала — новая явная попытка.
+        engine.select_material(&sha('a'), "deck.pptx", "deck.pptx");
+        assert!(matches!(
+            engine.tick().into_iter().next(),
+            Some(PreviewAction::Open { .. })
+        ));
+    }
+
+    #[test]
+    fn closing_during_generation_ignores_late_result() {
+        let mut engine = test_engine("shutdown");
+        open(&mut engine, &sha('a'), 10);
+        let (generation, request_id, key, _) = next_export(&mut engine);
+        engine.clear_material();
+        engine.on_export(generation, request_id, Ok(()));
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+        let actions = engine.tick();
+        assert!(
+            actions.iter().any(|action| matches!(action, PreviewAction::Close { .. })),
+            "при закрытии принадлежащий предпросмотру документ закрывается"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_close_is_retried_and_never_reopens_on_unknown_state() {
+        let mut engine = test_engine("close-retry");
+        open(&mut engine, &sha('a'), 10);
+        engine.set_com_available(false);
+        let (generation, request_id) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        engine.on_close(generation, request_id, Err("COM занят".into()));
+        assert!(engine.close_error().is_some());
+        engine.retry_close();
+        engine.set_com_available(true);
+        let action = engine.tick().into_iter().next().expect("Close retry");
+        assert!(matches!(action, PreviewAction::Close { .. }), "повторный Close, не Open");
+        let (generation, request_id) = match action {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            _ => unreachable!(),
+        };
+        engine.on_close(generation, request_id, Ok(()));
+        assert!(engine.close_error().is_none());
+        let action = engine.tick().into_iter().next().expect("Open after close");
+        assert!(matches!(action, PreviewAction::Open { .. }));
+    }
+
+    #[test]
+    fn preview_close_requires_matching_generation_and_request() {
+        let mut engine = test_engine("close-generation");
+        let generation = open(&mut engine, &sha('a'), 10);
+        engine.set_com_available(false);
+        let (close_gen, request_id) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        assert_eq!(close_gen, generation);
+        engine.on_close(close_gen + 1, request_id, Ok(()));
+        assert!(engine.close_error().is_none(), "чужое поколение не подтверждает закрытие");
+        engine.on_close(close_gen, request_id + 1, Ok(()));
+        assert!(engine.close_error().is_none(), "чужой request_id не подтверждает закрытие");
+        engine.on_close(close_gen, request_id, Ok(()));
+        assert!(engine.close_error().is_none());
+    }
+
+    #[test]
+    fn disk_cache_limit_removes_oldest_and_protects_working_files() {
+        let dir = temp_dir("limit");
+        let oldest = PreviewKey::new(&sha('a'), 1, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+        let newest = PreviewKey::new(&sha('a'), 2, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+        for (key, delay_ms) in [(&oldest, 0u64), (&newest, 30u64)] {
+            let cache = PreviewCache::open(&dir).unwrap();
+            let path = cache.prepare_path(key).unwrap();
+            std::fs::write(&path, vec![1u8; 100]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let mut cache = PreviewCache::open_with_limits(&dir, 150, 10).unwrap();
+        assert!(cache.stats().bytes <= 150, "лимит выдержан при открытии кэша");
+        assert!(cache.path(&newest).exists(), "самый новый файл сохранён");
+        assert!(!cache.path(&oldest).exists(), "самый старый файл удалён");
+        let protected: HashSet<PathBuf> = [cache.path(&newest)].into_iter().collect();
+        cache.enforce_limits(&protected);
+        assert!(cache.path(&newest).exists(), "защищённый файл не удаляется");
+    }
+
+    #[test]
+    fn preview_worker_stops_during_queued_hash() {
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = PreviewWorker::new(tx, || {});
+        let path = temp_dir("worker-hash").join("material.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![7u8; 4 * 1024 * 1024]).unwrap();
+        assert!(worker.hash(
+            1,
+            path,
+            Arc::new(AtomicBool::new(false))
+        ));
+        let started = std::time::Instant::now();
+        worker.stop();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "worker завершается при закрытии программы"
+        );
+    }
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn wait_worker_hash(
+        rx: &mpsc::Receiver<crate::render::Out>,
+        wanted: u64,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let until = Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(crate::render::Out::PreviewHash { request_id, result, .. }) if request_id == wanted => {
+                    return result;
+                }
+                Ok(crate::render::Out::PreviewWorkerDown { reason }) => panic!("worker down: {reason}"),
+                Ok(_) => continue,
+                Err(error) => panic!("timeout waiting for hash {wanted}: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn canceled_hash_a_does_not_kill_worker_and_b_succeeds() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = PreviewWorker::new(tx, || {});
+        let a = temp_dir("worker-cancel-a").join("a.pptx");
+        let b = temp_dir("worker-cancel-b").join("b.pptx");
+        write_bytes(&a, b"a");
+        write_bytes(&b, b"b");
+        let cancel_a = Arc::new(AtomicBool::new(true));
+        assert!(worker.hash(1, a, cancel_a));
+        assert!(worker.hash(2, b, Arc::new(AtomicBool::new(false))));
+        let result = wait_worker_hash(&rx, 2, Duration::from_secs(5));
+        assert!(result.is_ok(), "B must succeed after canceled A: {result:?}");
+        assert!(worker.is_alive());
+        worker.stop();
+        assert!(!worker.is_alive());
+    }
+
+    #[test]
+    fn cancel_during_hash_keeps_worker_available_for_decode() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = PreviewWorker::new(tx, || {});
+        let big = temp_dir("worker-cancel-big").join("big.bin");
+        write_bytes(&big, &vec![7u8; 32 * 1024 * 1024]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(worker.hash(10, big, cancel.clone()));
+        std::thread::sleep(Duration::from_millis(2));
+        cancel.store(true, Ordering::SeqCst);
+        let result = wait_worker_hash(&rx, 10, Duration::from_secs(10));
+        assert!(result.is_err(), "cancellation must be reported as error");
+        assert!(worker.is_alive(), "per-job cancellation must not stop worker");
+
+        let image_path = temp_dir("worker-after-cancel").join("ok.jpg");
+        write_jpeg(&image_path);
+        let key = PreviewKey::new(&sha('k'), 1, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+        assert!(worker.decode(3, 4, key.clone(), image_path));
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(crate::render::Out::PreviewDecoded { request_id: 4, key: got, result: Ok(_), .. }) => {
+                    assert_eq!(got, key);
+                    break;
+                }
+                Ok(crate::render::Out::PreviewWorkerDown { reason }) => panic!("worker down: {reason}"),
+                Ok(_) => continue,
+                Err(error) => panic!("decode after cancellation timed out: {error}"),
+            }
+        }
+        worker.stop();
+    }
+
+    #[test]
+    fn rapid_three_hash_requests_merge_to_latest() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = PreviewWorker::new(tx, || {});
+        let a = temp_dir("worker-abc-a").join("a.bin");
+        let b = temp_dir("worker-abc-b").join("b.bin");
+        let c = temp_dir("worker-abc-c").join("c.bin");
+        write_bytes(&a, &vec![1u8; 1024 * 1024]);
+        write_bytes(&b, &vec![2u8; 1024 * 1024]);
+        write_bytes(&c, b"c");
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(worker.hash(21, a, cancel.clone()));
+        assert!(worker.hash(22, b, cancel.clone()));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(worker.hash(23, c, Arc::new(AtomicBool::new(false))));
+        let result = wait_worker_hash(&rx, 23, Duration::from_secs(5));
+        assert!(result.is_ok(), "latest request must succeed: {result:?}");
+        worker.stop();
+    }
+
+
+    #[test]
+    fn material_change_while_open_a_in_flight_closes_late_document_before_b() {
+        let mut engine = test_engine("open-a-then-b");
+        engine.select_material(&sha('a'), "a.pptx", "a.pptx");
+        let (old_gen, old_req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open A, got {other:?}"),
+        };
+        engine.select_material(&sha('b'), "b.pptx", "b.pptx");
+        assert!(engine.tick().is_empty(), "B waits for Open A result");
+        engine.on_open(old_gen, old_req, Ok((20, 10.0, 5.625)));
+        assert_eq!(engine.total_slides(), None, "A must not define B");
+        let (close_gen, close_req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close A, got {other:?}"),
+        };
+        assert_eq!(close_gen, old_gen);
+        engine.on_close(close_gen, close_req, Ok(()));
+        let (new_gen, new_req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open B, got {other:?}"),
+        };
+        engine.on_open(new_gen, new_req, Ok((5, 10.0, 5.625)));
+        assert_eq!(engine.total_slides(), Some(5));
+    }
+
+    #[test]
+    fn reset_selection_during_open_a_closes_late_document() {
+        let mut engine = test_engine("reset-open-a");
+        engine.select_material(&sha('a'), "a.pptx", "a.pptx");
+        let (old_gen, old_req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open A, got {other:?}"),
+        };
+        engine.clear_material();
+        engine.on_open(old_gen, old_req, Ok((10, 10.0, 5.625)));
+        let close = engine.tick().into_iter().next().expect("Close late A");
+        let (gen, req) = match close {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        assert_eq!(gen, old_gen);
+        engine.on_close(gen, req, Ok(()));
+        assert!(engine.tick().is_empty(), "nothing to reopen after reset");
+        assert!(engine.document.is_none());
+    }
+
+    #[test]
+    fn a_b_a_during_export_reuses_late_file_without_publishing_it() {
+        let mut engine = test_engine("aba-export");
+        open(&mut engine, &sha('a'), 10);
+        let (gen, req, key, path) = next_export(&mut engine);
+        engine.select_material(&sha('b'), "b.pptx", "b.pptx");
+        let close = engine.tick().into_iter().next().expect("Close A");
+        let (cg, cr) = match close {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close A, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Ok(()));
+        let (bg, br) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open B, got {other:?}"),
+        };
+        engine.on_open(bg, br, Ok((10, 10.0, 5.625)));
+        engine.select_material(&sha('a'), "a.pptx", "a.pptx");
+        let close = engine.tick().into_iter().next().expect("Close B");
+        let (cg, cr) = match close {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close B, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Ok(()));
+        let (ag, ar) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open A again, got {other:?}"),
+        };
+        engine.on_open(ag, ar, Ok((10, 10.0, 5.625)));
+        write_jpeg(&path);
+        engine.on_export(gen, req, Ok(()));
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+        let action = engine.tick().into_iter().next().expect("cache decode for A");
+        match action {
+            PreviewAction::Decode { key: decoded, .. } => assert_eq!(decoded, key),
+            other => panic!("late export must be reused from cache, got {other:?}"),
+        }
+        assert!(engine.stats().cache_hits >= 1);
+    }
+
+    #[test]
+    fn close_failed_during_replacement_blocks_new_open_until_retry() {
+        let mut engine = test_engine("replacement-close-failed");
+        open(&mut engine, &sha('a'), 10);
+        engine.select_material(&sha('b'), "b.pptx", "b.pptx");
+        let (cg, cr) = match engine.tick().into_iter().next().expect("Close A") {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Err("COM занят".into()));
+        assert!(engine.close_error().is_some());
+        assert!(engine.tick().is_empty(), "no Open B on unconfirmed close");
+        engine.retry_close();
+        let (cg, cr) = match engine.tick().into_iter().next().expect("Close retry") {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close retry, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Ok(()));
+        assert!(matches!(
+            engine.tick().into_iter().next(),
+            Some(PreviewAction::Open { .. })
+        ));
+    }
+
+    #[test]
+    fn shutdown_closes_document_and_does_not_reopen() {
+        let mut engine = test_engine("shutdown-doc");
+        open(&mut engine, &sha('a'), 10);
+        engine.shutdown();
+        let (cg, cr) = match engine.tick().into_iter().next().expect("Close on shutdown") {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Ok(()));
+        assert!(engine.document.is_none());
+        assert!(engine.tick().is_empty());
+    }
+
+    #[test]
+    fn local_show_priority_closes_and_resumes_preview_after_confirmation() {
+        let mut engine = test_engine("local-priority");
+        open(&mut engine, &sha('a'), 10);
+        engine.set_com_available(false);
+        let (cg, cr) = match engine.tick().into_iter().next().expect("Close for local show") {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        assert!(engine.tick().is_empty(), "no exports while local show is active");
+        engine.on_close(cg, cr, Ok(()));
+        assert!(engine.tick().is_empty(), "preview remains paused");
+        engine.set_com_available(true);
+        let (og, or) = match engine.tick().into_iter().next().expect("Reopen preview") {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open, got {other:?}"),
+        };
+        engine.on_open(og, or, Ok((10, 10.0, 5.625)));
+        assert!(engine.is_ready());
+    }
+
+    #[test]
+    fn material_change_after_export_before_decode_ignores_old_decode() {
+        let mut engine = test_engine("decode-after-export");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let (gen, req, key, path) = next_export(&mut engine);
+        write_jpeg(&path);
+        engine.on_export(gen, req, Ok(()));
+        let pending = engine.pending_decode.clone().expect("pending decode");
+        engine.select_material(&sha('b'), "b.pptx", "b.pptx");
+        assert!(engine.pending_decode.is_none());
+        engine.on_decode(
+            pending.generation,
+            pending.request_id,
+            &ctx,
+            &pending.key,
+            Ok(image()),
+        );
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+    }
+
+    #[test]
+    fn old_decode_a_does_not_complete_new_a_after_a_b_a() {
+        let mut engine = test_engine("decode-aba");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let key = engine.current_key().unwrap();
+        let path = engine.cache().prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        let (old_gen, old_req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, key: decoded, .. } => {
+                assert_eq!(decoded, key);
+                (generation, request_id)
+            }
+            other => panic!("expected Decode A, got {other:?}"),
+        };
+        engine.select_material(&sha('b'), "b.pptx", "b.pptx");
+        let close = engine.tick().into_iter().next().expect("Close A");
+        let (cg, cr) = match close {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close A, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Ok(()));
+        let (bg, br) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open B, got {other:?}"),
+        };
+        engine.on_open(bg, br, Ok((10, 10.0, 5.625)));
+        engine.select_material(&sha('a'), "a.pptx", "a.pptx");
+        let close = engine.tick().into_iter().next().expect("Close B");
+        let (cg, cr) = match close {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close B, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Ok(()));
+        let (ag, ar) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open A again, got {other:?}"),
+        };
+        engine.on_open(ag, ar, Ok((10, 10.0, 5.625)));
+        let (new_gen, new_req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, key: decoded, .. } => {
+                assert_eq!(decoded, key);
+                (generation, request_id)
+            }
+            other => panic!("expected new Decode, got {other:?}"),
+        };
+        engine.on_decode(old_gen, old_req, &ctx, &key, Ok(image()));
+        assert_ne!(engine.state(&key), PreviewState::Ready, "old request ignored");
+        engine.on_decode(new_gen, new_req, &ctx, &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+    }
+
+    #[test]
+    fn evicted_preview_texture_reloads_from_disk_without_export() {
+        let mut engine = test_engine("texture-reload-large");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let key = engine.current_key().unwrap();
+        let path = engine.cache().prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        let (gen, req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, key: decoded, .. } => {
+                assert_eq!(decoded, key);
+                (generation, request_id)
+            }
+            other => panic!("expected Decode, got {other:?}"),
+        };
+        engine.on_decode(gen, req, &ctx, &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+        engine.set_target(5);
+        for slide in 100..160 {
+            let other = PreviewKey::new(&sha('z'), slide, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+            engine.insert_texture(&ctx, other, image());
+        }
+        assert!(engine.texture(&key).is_none(), "old large texture evicted");
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+        engine.set_target(1);
+        let action = engine.tick().into_iter().next().expect("reload from cache");
+        match action {
+            PreviewAction::Decode { key: decoded, .. } => assert_eq!(decoded, key),
+            other => panic!("expected Decode, got {other:?}"),
+        }
+        assert!(engine.stats().cache_hits >= 2);
+    }
+
+    #[test]
+    fn visible_thumbnail_range_is_replaced_not_accumulated() {
+        let mut engine = test_engine("thumb-range");
+        open(&mut engine, &sha('a'), 100);
+        engine.set_thumbnail_range(1, 10);
+        assert_eq!(engine.thumbnail_range, Some((1, 10)));
+        engine.set_thumbnail_range(50, 60);
+        assert_eq!(engine.thumbnail_range, Some((50, 60)));
+        assert!(
+            engine.requests.keys().all(|key| {
+                key.size == LARGE_SIZE
+                    || key.slide <= 3
+                    || (50..=60).contains(&key.slide)
+            }),
+            "no intermediate thumbnail tasks for invisible slides"
+        );
+        assert!(engine.requests.len() <= MAX_QUEUE);
+        engine.set_target(100);
+        engine.set_target(1);
+        assert!(engine.current_key().is_some());
+    }
+
+    #[test]
+    fn current_and_next_textures_are_not_evicted() {
+        let mut engine = test_engine("texture-protect");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let current = engine.current_key().unwrap();
+        let next = engine.next_key().unwrap();
+        engine.insert_texture(&ctx, current.clone(), image());
+        engine.insert_texture(&ctx, next.clone(), image());
+        for slide in 100..200 {
+            let other = PreviewKey::new(&sha('z'), slide, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+            engine.insert_texture(&ctx, other, image());
+        }
+        assert!(engine.texture(&current).is_some());
+        assert!(engine.texture(&next).is_some());
+        assert!(engine.texture_count() <= MAX_TEXTURES);
+    }
+
+    #[test]
+    fn stale_successful_export_is_accounted_in_disk_cache() {
+        let mut engine = test_engine("stale-export-cache");
+        open(&mut engine, &sha('a'), 10);
+        let (gen, req, key, path) = next_export(&mut engine);
+        engine.set_target(5);
+        write_jpeg(&path);
+        engine.on_export(gen, req, Ok(()));
+        assert_eq!(engine.stats().cache.files, 1, "stale file counted");
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+    }
+
+    #[test]
+    fn cache_lookup_updates_size_accounting_after_file_replacement() {
+        let mut engine = test_engine("cache-size-adjust");
+        let key = PreviewKey::new(&sha('a'), 1, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+        let path = engine.cache().prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        engine.cache.note_written(&key);
+        let before = engine.stats().cache.bytes;
+        std::fs::write(&path, vec![0u8; 12345]).unwrap();
+        assert!(engine.cache.lookup(&key).is_some());
+        let after = engine.stats().cache.bytes;
+        assert_ne!(before, after);
+        assert_eq!(after, 12345);
+    }
+
+    #[test]
+    fn clear_cache_during_export_is_deferred_and_safe() {
+        let mut engine = test_engine("clear-during-export");
+        open(&mut engine, &sha('a'), 10);
+        let (gen, req, key, path) = next_export(&mut engine);
+        write_jpeg(&path);
+        engine.clear_cache().unwrap();
+        assert!(engine.cache_clear_pending());
+        assert!(path.exists(), "active export file must not be deleted");
+        engine.on_export(gen, req, Ok(()));
+        assert!(!engine.cache_clear_pending());
+        assert_eq!(engine.stats().cache.files, 0);
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+    }
+
+    #[test]
+    fn retry_failed_requeues_export_without_reselecting_material() {
+        let mut engine = test_engine("retry-failed");
+        open(&mut engine, &sha('a'), 10);
+        let (gen, req, key, _) = next_export(&mut engine);
+        engine.on_export(gen, req, Err("PowerPoint занят".into()));
+        assert!(matches!(engine.state(&key), PreviewState::Failed(_)));
+        engine.retry_failed();
+        let action = engine.tick().into_iter().next().expect("retry export");
+        match action {
+            PreviewAction::Export { .. } => {}
+            other => panic!("expected Export retry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn priority_demotes_former_current_to_next() {
+        let mut engine = test_engine("priority-demote");
+        open(&mut engine, &sha('a'), 10);
+        engine.set_target(2);
+        let current = engine.current_key().unwrap();
+        assert_eq!(engine.requests.get(&current).map(|m| m.priority), Some(PreviewPriority::Current));
+        engine.set_target(1);
+        let old = engine.key_for(2, LARGE_SIZE).unwrap();
+        assert_eq!(engine.requests.get(&old).map(|m| m.priority), Some(PreviewPriority::Next));
+    }
+
+
+    #[test]
+    fn decode_dimensions_are_bounded_before_allocation() {
+        assert!(preview_dimensions_allowed(1920, 1080));
+        assert!(!preview_dimensions_allowed(0, 100));
+        assert!(!preview_dimensions_allowed(9000, 10));
+        assert!(!preview_dimensions_allowed(9000, 9000));
+    }
+
+    #[test]
+    fn bounded_eviction_never_removes_more_than_requested() {
+        let dir = temp_dir("bounded-evict");
+        let mut cache = PreviewCache::open_with_limits(&dir, 1000, 100).unwrap();
+        for slide in 1..=6 {
+            let key = PreviewKey::new(&sha('b'), slide, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+            let path = cache.prepare_path(&key).unwrap();
+            std::fs::write(&path, vec![0u8; 40]).unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+            cache.lookup(&key);
+        }
+        cache.set_limits(100, 100);
+        assert!(cache.is_over_limit());
+        let removed = cache.enforce_limits_bounded(&HashSet::new(), 2);
+        assert_eq!(removed, 2);
+        assert!(cache.is_over_limit(), "remaining files evicted in later ticks");
+        let more = cache.enforce_limits_bounded(&HashSet::new(), 2);
+        assert_eq!(more, 2);
+    }
+
+    #[test]
+    fn worker_unavailable_fails_inflight_decode() {
+        let mut engine = test_engine("worker-down");
+        open(&mut engine, &sha('a'), 10);
+        let key = engine.current_key().unwrap();
+        let path = engine.cache().prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        let (gen, req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Decode, got {other:?}"),
+        };
+        let _ = (gen, req);
+        engine.on_worker_down("worker завершился");
+        assert!(matches!(engine.state(&key), PreviewState::Failed(_)));
+        assert!(engine.decode_inflight.is_none());
+    }
+
+    #[test]
+    fn thumbnail_texture_eviction_reloads_from_disk() {
+        let mut engine = test_engine("thumb-reload");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let large_current = engine.key_for(1, LARGE_SIZE).unwrap();
+        let large_next = engine.key_for(2, LARGE_SIZE).unwrap();
+        engine.insert_texture(&ctx, large_current.clone(), image());
+        engine.insert_texture(&ctx, large_next.clone(), image());
+        engine.states.insert(large_current, PreviewState::Ready);
+        engine.states.insert(large_next, PreviewState::Ready);
+        engine.set_thumbnail_range(1, 1);
+        let key = engine.thumbnail_key(1).unwrap();
+        let path = engine.cache().prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        let action = engine.tick().into_iter().next().expect("thumb decode");
+        let (gen, req) = match action {
+            PreviewAction::Decode { generation, request_id, key: decoded, .. } => {
+                assert_eq!(decoded, key);
+                (generation, request_id)
+            }
+            other => panic!("expected Decode, got {other:?}"),
+        };
+        engine.on_decode(gen, req, &ctx, &key, Ok(image()));
+        engine.set_target(8);
+        for slide in 100..170 {
+            let other = PreviewKey::new(&sha('q'), slide, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+            engine.insert_texture(&ctx, other, image());
+        }
+        assert!(engine.texture(&key).is_none());
+        let large_current = engine.key_for(1, LARGE_SIZE).unwrap();
+        let large_next = engine.key_for(2, LARGE_SIZE).unwrap();
+        engine.insert_texture(&ctx, large_current.clone(), image());
+        engine.insert_texture(&ctx, large_next.clone(), image());
+        engine.states.insert(large_current, PreviewState::Ready);
+        engine.states.insert(large_next, PreviewState::Ready);
+        engine.set_target(1);
+        engine.set_thumbnail_range(1, 1);
+        let action = engine.tick().into_iter().next().expect("thumb reload");
+        match action {
+            PreviewAction::Decode { key: decoded, .. } => assert_eq!(decoded, key),
+            other => panic!("expected Decode, got {other:?}"),
+        }
+    }
+
+
+    #[test]
+    fn unexpected_worker_channel_close_reports_unavailable() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = PreviewWorker::new(tx, || {});
+        let file = temp_dir("worker-channel-down").join("x.bin");
+        write_bytes(&file, b"x");
+        assert!(worker.hash(31, file, Arc::new(AtomicBool::new(false))));
+        let _ = wait_worker_hash(&rx, 31, Duration::from_secs(5));
+        worker.tx.take(); // имитируем неожиданную потерю канала
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(crate::render::Out::PreviewWorkerDown { reason }) => {
+                    assert!(!reason.is_empty());
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("worker down event missing: {error}"),
+            }
+        }
+        assert!(!worker.is_alive());
+        worker.stop();
+    }
+
+
+    #[cfg(windows)]
+    #[test]
+    fn symlinked_cache_bucket_is_rejected_when_symlinks_are_available() {
+        use std::os::windows::fs::symlink_dir;
+        let dir = temp_dir("symlink-cache");
+        let outside = temp_dir("symlink-outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let cache = PreviewCache::open(&dir).unwrap();
+        let bucket = cache.root().join(CACHE_VERSION_DIR).join("aa");
+        std::fs::create_dir_all(cache.root().join(CACHE_VERSION_DIR)).unwrap();
+        if symlink_dir(&outside, &bucket).is_err() {
+            return; // Windows без прав на symlink — сценарий не применим.
+        }
+        let key = PreviewKey::new(&sha('a'), 1, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+        assert!(cache.prepare_path(&key).is_err(), "symlink bucket must be rejected");
+        assert!(outside.exists(), "outside directory untouched");
+    }
+
+    #[test]
+    fn local_show_open_error_can_be_retried_after_show_ends() {
+        let mut engine = test_engine("local-open-retry");
+        engine.select_material(&sha('a'), "a.pptx", "a.pptx");
+        let (gen, req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open, got {other:?}"),
+        };
+        engine.set_com_available(false);
+        engine.on_open(gen, req, Err("локальный показ PowerPoint активен".into()));
+        let close = engine.tick().into_iter().next().expect("Close after rejected Open");
+        let (cg, cr) = match close {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Ok(()));
+        engine.set_com_available(true);
+        assert!(matches!(
+            engine.tick().into_iter().next(),
+            Some(PreviewAction::Open { .. })
+        ));
+    }
+
+    #[test]
+    fn open_a_in_flight_then_local_show_priority_closes_after_result() {
+        let mut engine = test_engine("local-open-inflight");
+        engine.select_material(&sha('a'), "a.pptx", "a.pptx");
+        let (gen, req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open, got {other:?}"),
+        };
+        engine.set_com_available(false);
+        engine.on_open(gen, req, Ok((10, 10.0, 5.625)));
+        let (cg, cr) = match engine.tick().into_iter().next().expect("Close after Open") {
+            PreviewAction::Close { generation, request_id } => (generation, request_id),
+            other => panic!("expected Close, got {other:?}"),
+        };
+        engine.on_close(cg, cr, Ok(()));
+        assert!(engine.tick().is_empty());
+    }
+
+
+    #[test]
+    fn clear_cache_during_decode_is_deferred_and_safe() {
+        let mut engine = test_engine("clear-during-decode");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let key = engine.current_key().unwrap();
+        let path = engine.cache().prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        let (gen, req) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Decode, got {other:?}"),
+        };
+        engine.clear_cache().unwrap();
+        assert!(engine.cache_clear_pending());
+        assert!(path.exists(), "file must survive while decode is in flight");
+        engine.on_decode(gen, req, &ctx, &key, Ok(image()));
+        assert!(!engine.cache_clear_pending());
+        assert_eq!(engine.stats().cache.files, 0);
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+    }
+
+
+    #[test]
+    fn two_rapid_exports_both_finish_decoding() {
+        let mut engine = test_engine("double-decode");
+        let ctx = Context::default();
+        open(&mut engine, &sha('a'), 10);
+        let (gen1, req1, key1, path1) = next_export(&mut engine);
+        write_jpeg(&path1);
+        engine.on_export(gen1, req1, Ok(()));
+        let (dg1, dr1) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, key: decoded, .. } => {
+                assert_eq!(decoded, key1);
+                (generation, request_id)
+            }
+            other => panic!("expected first Decode, got {other:?}"),
+        };
+        // Второй экспорт завершается, пока первое изображение ещё декодируется.
+        let (gen2, req2, key2, path2) = next_export(&mut engine);
+        write_jpeg(&path2);
+        engine.on_export(gen2, req2, Ok(()));
+        assert!(
+            engine.tick().is_empty(),
+            "second decode waits for the first result"
+        );
+        engine.on_decode(dg1, dr1, &ctx, &key1, Ok(image()));
+        assert_eq!(engine.state(&key1), PreviewState::Ready);
+        let (dg2, dr2) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, key: decoded, .. } => {
+                assert_eq!(decoded, key2);
+                (generation, request_id)
+            }
+            other => panic!("expected second Decode, got {other:?}"),
+        };
+        engine.on_decode(dg2, dr2, &ctx, &key2, Ok(image()));
+        assert_eq!(engine.state(&key2), PreviewState::Ready);
+    }
+
+
+    fn wait_worker_snapshot(
+        rx: &mpsc::Receiver<crate::render::Out>,
+        wanted: u64,
+        timeout: Duration,
+    ) -> Result<PreparedSnapshot, String> {
+        let until = Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(crate::render::Out::PreviewSnapshot { request_id, result, .. }) if request_id == wanted => {
+                    return result;
+                }
+                Ok(crate::render::Out::PreviewWorkerDown { reason }) => panic!("worker down: {reason}"),
+                Ok(_) => continue,
+                Err(error) => panic!("timeout waiting for snapshot {wanted}: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_worker_copies_and_verifies_source() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = PreviewWorker::new(tx, || {});
+        let source = temp_dir("snapshot-source").join("deck.pptx");
+        write_bytes(&source, b"presentation bytes");
+        let sha = crate::fleet::transfer::sha256_file_cancellable(&source, &AtomicBool::new(false)).unwrap();
+        let snapshot = source.parent().unwrap().join(".copy.pptx");
+        assert!(worker.snapshot(
+            41,
+            source.clone(),
+            snapshot.clone(),
+            Some(sha.clone()),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let result = wait_worker_snapshot(&rx, 41, Duration::from_secs(5)).unwrap();
+        assert_eq!(result.sha256, sha);
+        assert_eq!(result.source_fingerprint, source_fingerprint(&source));
+        assert_eq!(std::fs::read(&snapshot).unwrap(), b"presentation bytes");
+        worker.stop();
+    }
+
+    #[test]
+    fn snapshot_worker_rejects_source_changed_during_copy() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = PreviewWorker::new(tx, || {});
+        let source = temp_dir("snapshot-changed").join("deck.pptx");
+        write_bytes(&source, b"old bytes");
+        let old_sha = crate::fleet::transfer::sha256_file_cancellable(&source, &AtomicBool::new(false)).unwrap();
+        write_bytes(&source, b"new bytes after hash");
+        let snapshot = source.parent().unwrap().join(".copy.pptx");
+        assert!(worker.snapshot(
+            42,
+            source,
+            snapshot.clone(),
+            Some(old_sha),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let result = wait_worker_snapshot(&rx, 42, Duration::from_secs(5));
+        assert!(result.is_err());
+        assert!(!snapshot.exists(), "rejected snapshot must not be published");
+        worker.stop();
+    }
+
+}

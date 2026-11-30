@@ -32,6 +32,13 @@ pub enum PptEvent {
     ActivateCompleted { request_id: u64, result: Result<(), String> },
     /// Вызов COM GotoSlide завершился; только после этого ожидание снимается.
     GotoCompleted { request_id: u64, result: Result<(), String> },
+    /// Документ открыт без слайд-шоу для предпросмотра оператора.
+    /// `(слайдов, ширина в пунктах, высота в пунктах)`.
+    PreviewOpened { request_id: u64, result: Result<(usize, f64, f64), String> },
+    /// Слайд предпросмотра экспортирован в файл; вызов COM действительно завершился.
+    PreviewExported { request_id: u64, slide: usize, result: Result<(), String> },
+    /// Принадлежащий предпросмотру COM-документ закрыт (или закрытие не подтверждено).
+    PreviewClosed { request_id: u64, result: Result<(), String> },
     Error(String),
 }
 
@@ -68,6 +75,12 @@ enum Req {
     Activate { gen: u64, request_id: u64 },
     /// Сохранить слайд крупной картинкой: слайд, ширина, файл.
     Zoom(usize, u32, PathBuf),
+    /// Открыть документ для предпросмотра без запуска слайд-шоу.
+    PreviewOpen { generation: u64, request_id: u64, path: PathBuf },
+    /// Экспортировать слайд предпросмотра в файл; поколение проверяется мостом.
+    PreviewExport { generation: u64, request_id: u64, slide: usize, width: u32, height: u32, path: PathBuf },
+    /// Закрыть только документ предпросмотра, не затрагивая показ.
+    PreviewClose { generation: u64, request_id: u64 },
     /// Указатель мыши в слайд-шоу: 3 — всегда скрыт, 4 — стрелка при движении.
     Cursor(i32),
     /// Видео на слайде: `Play` / `Pause` / `Stop` и номер фигуры.
@@ -603,6 +616,9 @@ mod esc_hook {
     /// HWND текущего показа PowerPoint (0 — показа нет). Нужен, чтобы не путать
     /// своё слайд-шоу с чужим окном PowerPoint и не перехватывать Esc в редакторе.
     static SHOW: AtomicIsize = AtomicIsize::new(0);
+    /// Фокус в окне оператора: Esc там закрывает только это окно и не должен
+    /// через глобальный перехват завершать локальный показ PowerPoint/видео.
+    static OPERATOR_FOCUSED: AtomicBool = AtomicBool::new(false);
 
     const VK_ESCAPE: u32 = 0x1B;
     const GA_ROOT: u32 = 2;
@@ -650,7 +666,11 @@ mod esc_hook {
         fg_owner: u32,
         fg_root: isize,
         fg_is_screen_class: bool,
+        operator_focused: bool,
     ) -> bool {
+        if operator_focused {
+            return false;
+        }
         if own_process {
             return true;
         }
@@ -688,11 +708,16 @@ mod esc_hook {
             owner,
             root,
             screen_class,
+            OPERATOR_FOCUSED.load(Ordering::SeqCst),
         )
     }
 
     pub fn set_show(hwnd: isize) {
         SHOW.store(hwnd, Ordering::SeqCst);
+    }
+
+    pub fn set_operator_focus(focused: bool) {
+        OPERATOR_FOCUSED.store(focused, Ordering::SeqCst);
     }
 
     pub fn install(cb: Callback) {
@@ -779,27 +804,36 @@ mod esc_hook {
         #[test]
         fn hotkey_accepts_own_process_and_child_of_current_show() {
             // Передний план — окно Presentator (сцена).
-            assert!(esc_belongs_to_show(true, 0, 0, 7, 0, false));
+            assert!(esc_belongs_to_show(true, 0, 0, 7, 0, false, false));
             // Полноэкранное слайд-шоу: корень совпадает с текущим показом.
-            assert!(esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, SHOW, true));
+            assert!(esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, SHOW, true, false));
             // Оконный показ: foreground — дочернее окно, корень — окно показа.
-            assert!(esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, SHOW, false));
+            assert!(esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, SHOW, false, false));
         }
 
         #[test]
         fn hotkey_rejects_editor_foreign_show_and_previous_generation() {
             // Окно редактора того же PowerPoint — Esc не перехватываем.
-            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, 0x2000, false));
+            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, 0x2000, false, false));
             // Чужая презентация другого процесса.
-            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, 99, SHOW, true));
+            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, 99, SHOW, true, false));
             // Окно предыдущего показа (другой HWND) уже не наше.
-            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, 0x3000, true));
+            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, 0x3000, true, false));
         }
 
         #[test]
         fn hotkey_without_known_show_falls_back_to_screen_class_only() {
-            assert!(esc_belongs_to_show(false, 0, 0, 42, 0, true));
-            assert!(!esc_belongs_to_show(false, 0, 0, 42, 0, false));
+            assert!(esc_belongs_to_show(false, 0, 0, 42, 0, true, false));
+            assert!(!esc_belongs_to_show(false, 0, 0, 42, 0, false, false));
+        }
+
+        #[test]
+        fn operator_escape_never_closes_local_show() {
+            assert!(
+                !esc_belongs_to_show(true, 0, 0, 7, 0, false, true),
+                "Esc в окне оператора закрывает только окно"
+            );
+            assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, SHOW, true, true));
         }
     }
 }
@@ -829,6 +863,15 @@ pub fn set_show_hwnd(hwnd: isize) {
     let _ = hwnd;
 }
 
+/// Esc в окне оператора не должен попадать в глобальный перехват локального
+/// показа. Вызывается каждый кадр окна оператора по фактическому фокусу.
+pub fn set_operator_focus(focused: bool) {
+    #[cfg(windows)]
+    esc_hook::set_operator_focus(focused);
+    #[cfg(not(windows))]
+    let _ = focused;
+}
+
 type Callback = Arc<dyn Fn(u64, PptEvent) + Send + Sync>;
 
 /// Общее у `Host` и потока моста.
@@ -838,12 +881,16 @@ struct Ctx {
     waiting: Arc<AtomicU64>,
     /// Процесс PowerPoint — чтобы завершить его, если он завис.
     pid: Arc<AtomicU32>,
+    /// Процесс запущен этой программой, а не был открыт пользователем заранее.
+    pid_owned: Arc<AtomicBool>,
     /// Актуальное поколение показа: по нему мост проверяет запрос перед COM Activate,
     /// даже если Req::Open нового показа ещё не обработан.
     current: Arc<AtomicU64>,
     /// Закрытие управляемого документа действительно подтверждено; иначе
     /// ShutdownBarrier не получает ложный успех.
     release_confirmed: Arc<AtomicU64>,
+    /// Документ предпросмотра освобождён (или его никогда не было).
+    preview_released: Arc<AtomicBool>,
 }
 
 struct Worker {
@@ -872,7 +919,9 @@ pub struct Host {
     /// Курсор в слайд-шоу виден при движении («Показать курсор»).
     cursor: AtomicBool,
     pid: Arc<AtomicU32>,
+    pid_owned: Arc<AtomicBool>,
     release_confirmed: Arc<AtomicU64>,
+    preview_released: Arc<AtomicBool>,
     #[cfg(test)]
     pub(crate) test_reveal_ok: AtomicBool,
 }
@@ -922,6 +971,73 @@ fn missing_object_message(message: &str) -> bool {
 /// документа. Если COM не дал однозначного ответа, ресурсы не освобождаются.
 fn shutdown_release_confirmed(current: u64, released_gen: u64) -> bool {
     current == 0 || current == released_gen
+}
+
+fn restart_may_kill(pid: u32, owned: bool, visible_user_documents: usize) -> bool {
+    pid != 0 && owned && visible_user_documents == 0
+}
+
+/// Видимые окна редактора PowerPoint этого процесса. Скрытый документ
+/// предпросмотра (`WithWindow=0`) и наше слайд-шоу сюда не входят.
+#[cfg(windows)]
+#[derive(Default)]
+struct VisiblePowerPointDocuments {
+    pid: u32,
+    count: usize,
+}
+
+#[cfg(windows)]
+fn visible_powerpoint_documents(pid: u32) -> usize {
+    unsafe extern "system" fn count_window(hwnd: isize, data: isize) -> i32 {
+        let state = unsafe { &mut *(data as *mut VisiblePowerPointDocuments) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        if owner == state.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+            let mut buf = [0u16; 32];
+            let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if n > 0
+                && String::from_utf16_lossy(&buf[..n as usize]) == "PPTFrameClass"
+            {
+                state.count = state.count.saturating_add(1);
+            }
+        }
+        1
+    }
+    let mut state = VisiblePowerPointDocuments {
+        pid,
+        count: 0,
+    };
+    unsafe {
+        EnumWindows(
+            count_window,
+            (&mut state as *mut VisiblePowerPointDocuments) as isize,
+        );
+    }
+    state.count
+}
+
+#[cfg(not(windows))]
+fn visible_powerpoint_documents(_pid: u32) -> usize {
+    0
+}
+
+/// Закрытие предпросмотра подтверждает только запрос своего поколения.
+/// Если документ уже отсутствует, подтверждение допустимо: закрывать нечего.
+fn preview_close_matches_request(request_gen: u64, doc_gen: u64, has_doc: bool) -> bool {
+    !has_doc || request_gen == doc_gen
+}
+
+/// Сравнение путей PowerPoint без учёта регистра и `\\?\`-префикса.
+fn same_presentation_path(left: &str, right: &Path) -> bool {
+    let normalize = |path: &Path| -> String {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    normalize(Path::new(left)) == normalize(right)
 }
 
 /// Проверка геометрии окна относительно целевого монитора. Чистая функция для
@@ -1047,6 +1163,47 @@ mod placement_tests {
         assert!(shutdown_release_confirmed(7, 7), "закрытие этого поколения освобождает");
         assert!(!shutdown_release_confirmed(8, 7), "освобождение A не подтверждает новый B");
     }
+
+    #[test]
+    fn preview_release_requires_its_own_generation() {
+        use super::preview_close_matches_request;
+        assert!(preview_close_matches_request(7, 7, true));
+        assert!(!preview_close_matches_request(7, 8, true), "A не подтверждает закрытие B");
+        assert!(preview_close_matches_request(7, 8, false), "закрывать нечего — подтверждение допустимо");
+    }
+
+    #[test]
+    fn preview_release_flag_starts_confirmed_and_paths_compare_case_insensitively() {
+        use super::{same_presentation_path, Host};
+        use std::sync::atomic::Ordering;
+        let host = Host::new(|_, _| {});
+        assert!(host.preview_release_flag().load(Ordering::SeqCst));
+        assert!(same_presentation_path(r"C:\Data\Deck.PPTX", std::path::Path::new(r"c:\data\deck.pptx")));
+        assert!(!same_presentation_path(r"C:\Data\Other.pptx", std::path::Path::new(r"c:\data\deck.pptx")));
+    }
+
+    #[test]
+    fn restart_does_not_confirm_preview_release_and_never_kills_foreign_process() {
+        use super::{restart_may_kill, Host};
+        use std::sync::atomic::Ordering;
+        assert!(!restart_may_kill(123, false, 0), "чужой процесс не завершается");
+        assert!(restart_may_kill(123, true, 0));
+        assert!(!restart_may_kill(0, true, 0));
+        assert!(
+            !restart_may_kill(123, true, 1),
+            "видимый пользовательский документ защищает процесс"
+        );
+        let host = Host::new(|_, _| {});
+        host.preview_released.store(false, Ordering::SeqCst);
+        host.pid.store(0xFFFF_FFF0, Ordering::SeqCst);
+        host.pid_owned.store(false, Ordering::SeqCst);
+        host.restart();
+        assert_eq!(host.pid.load(Ordering::SeqCst), 0);
+        assert!(
+            !host.preview_release_flag().load(Ordering::SeqCst),
+            "restart не подтверждает освобождение предпросмотра"
+        );
+    }
 }
 
 impl Host {
@@ -1071,7 +1228,9 @@ impl Host {
             on_event,
             cursor: AtomicBool::new(false),
             pid: Arc::new(AtomicU32::new(0)),
+            pid_owned: Arc::new(AtomicBool::new(false)),
             release_confirmed: Arc::new(AtomicU64::new(0)),
+            preview_released: Arc::new(AtomicBool::new(true)),
             #[cfg(test)]
             test_reveal_ok: AtomicBool::new(false),
         }
@@ -1105,8 +1264,10 @@ impl Host {
             on_event: self.on_event.clone(),
             waiting: self.waiting.clone(),
             pid: self.pid.clone(),
+            pid_owned: self.pid_owned.clone(),
             current: self.current.clone(),
             release_confirmed: self.release_confirmed.clone(),
+            preview_released: self.preview_released.clone(),
         };
         let guard = EndGuard {
             _done: done_tx,
@@ -1206,6 +1367,48 @@ impl Host {
         self.post(Req::Zoom(slide, width, path.to_path_buf()));
     }
 
+    /// Открыть документ для предпросмотра оператора без запуска слайд-шоу.
+    /// Документ открывается только для чтения и без окна; готовность —
+    /// `PptEvent::PreviewOpened` с тем же `request_id` (его выдаёт движок).
+    pub fn preview_open(&self, generation: u64, request_id: u64, path: &Path) -> Result<(), String> {
+        self.ensure()?;
+        self.post_checked(Req::PreviewOpen { generation, request_id, path: path.to_path_buf() })
+            .map_err(|e| format!("{e} (request {request_id})"))
+    }
+
+    /// Экспортировать слайд предпросмотра в готовый файл. Мост сам пишет
+    /// временный `.part.jpg` и переименовывает его только после успеха.
+    pub fn preview_export(
+        &self,
+        generation: u64,
+        request_id: u64,
+        slide: usize,
+        width: u32,
+        height: u32,
+        path: &Path,
+    ) -> Result<(), String> {
+        self.post_checked(Req::PreviewExport {
+            generation,
+            request_id,
+            slide,
+            width,
+            height,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Закрыть только документ предпросмотра. Поколение не даёт подтвердить
+    /// закрытие чужого/более нового документа.
+    pub fn preview_close(&self, generation: u64, request_id: u64) -> Result<(), String> {
+        self.post_checked(Req::PreviewClose { generation, request_id })
+    }
+
+    /// Флаг для ShutdownBarrier: документ предпросмотра действительно
+    /// освобождён (или никогда не открывался).
+    pub fn preview_release_flag(&self) -> Arc<AtomicBool> {
+        self.preview_released.clone()
+    }
+
     /// Для показателей сервера: сколько мс PowerPoint не отвечает на запросы моста
     /// (None — показа PPTX сейчас нет). Функцию можно вызывать из другого потока.
     pub fn lag_probe(&self) -> impl Fn() -> Option<u64> + Send + 'static {
@@ -1243,12 +1446,20 @@ impl Host {
     pub fn restart(&self) {
         self.current.store(0, Ordering::SeqCst);
         self.waiting.store(0, Ordering::SeqCst);
+        // Процесс завершается вместе с документами, но освобождение
+        // предпросмотра не подтверждается фактом restart/выхода процесса.
         // Без канала поток моста завершится сам, как только PowerPoint ответит или умрёт.
         self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         let pid = self.pid.swap(0, Ordering::SeqCst);
-        if pid != 0 {
+        let owned = self.pid_owned.swap(false, Ordering::SeqCst);
+        let user_documents = visible_powerpoint_documents(pid);
+        if restart_may_kill(pid, owned, user_documents) {
             crate::jlog!("PowerPoint не отвечает — процесс {pid} завершён");
             kill(pid);
+        } else if pid != 0 {
+            crate::jlog!(
+                "PowerPoint не отвечает; процесс {pid} не завершаем (наш: {owned}, видимых пользовательских документов: {user_documents})"
+            );
         }
     }
 
@@ -1680,6 +1891,13 @@ mod bridge {
         /// Папка слайдов презентации — туда же перечень фигур слайда (для разбора, если видео не нашлось).
         sdir: Option<PathBuf>,
         last_pos: Option<(usize, usize)>,
+        /// Документ предпросмотра оператора: отдельно от показа (`pres`/`win`).
+        preview: Option<Disp>,
+        preview_generation: u64,
+        preview_total: usize,
+        preview_size: (f64, f64),
+        /// Документ открыт этой программой; чужой документ только читается.
+        preview_owned: bool,
     }
 
     pub fn run(rx: Receiver<Req>, ctx: Ctx) {
@@ -1701,6 +1919,11 @@ mod bridge {
                 mlast: None,
                 sdir: None,
                 last_pos: None,
+                preview: None,
+                preview_generation: 0,
+                preview_total: 0,
+                preview_size: (4.0, 3.0),
+                preview_owned: false,
             };
             // PowerPoint запускаем сразу (скрыто) — к первому показу он уже готов.
             b.busy(|b| {
@@ -1736,23 +1959,34 @@ mod bridge {
             }
             let mut release_ok = false;
             let mut release_error = None;
-            b.busy(|b| match b.close_show_confirmed() {
-                Ok(()) => {
-                    release_ok = true;
-                    // PowerPoint закрываем, только если в нём не открыто ничего чужого.
+            let mut preview_error = None;
+            b.busy(|b| {
+                match b.close_show_confirmed() {
+                    Ok(()) => release_ok = true,
+                    Err(e) => release_error = Some(e),
+                }
+                if let Err(e) = b.close_preview_confirmed() {
+                    preview_error = Some(e);
+                }
+                // PowerPoint закрываем, только если в нём не открыто ничего
+                // чужого и оба принадлежащих программе документа освобождены.
+                if release_ok && preview_error.is_none() {
                     if let Some(a) = &b.app {
                         if a.obj("Presentations").and_then(|p| p.int("Count")).is_ok_and(|n| n == 0) {
                             let _ = a.call("Quit", &[]);
                         }
                     }
                 }
-                Err(e) => release_error = Some(e),
             });
             if release_ok {
                 ctx.release_confirmed.store(b.sid, Ordering::SeqCst);
             } else if let Some(e) = release_error {
                 crate::jlog!("PowerPoint: завершение моста без подтверждённого закрытия: {e}");
                 b.emit(PptEvent::CloseFailed(e));
+            }
+            if let Some(e) = preview_error {
+                crate::jlog!("PowerPoint: документ предпросмотра не освобождён при завершении: {e}");
+                b.emit(PptEvent::PreviewClosed { request_id: 0, result: Err(e) });
             }
         }
         if inited {
@@ -1818,10 +2052,14 @@ mod bridge {
                 }
                 self.app = None;
             }
+            // Если PowerPoint уже работал до нас, процесс не наш: его нельзя
+            // завершать, даже если мост решит перезапуститься.
+            let existing_pid = crate::health::powerpoint_pid().unwrap_or(0);
             let a = Disp::create("PowerPoint.Application")?;
             // Номер процесса — чтобы завершить PowerPoint, если он зависнет. PowerPoint один на
             // пользователя, поэтому ищем его по имени: Application.HWND через IDispatch недоступен.
             let pid = crate::health::powerpoint_pid().unwrap_or(0);
+            self.ctx.pid_owned.store(existing_pid == 0, Ordering::SeqCst);
             crate::jlog!("PowerPoint запущен (процесс {pid})");
             self.ctx.pid.store(pid, Ordering::SeqCst);
             self.app = Some(a.clone());
@@ -1843,6 +2081,24 @@ mod bridge {
                     if self.ctx.current.load(Ordering::SeqCst) != sid {
                         self.emit_for(sid, PptEvent::Error("показ уже заменён другой операцией".into()));
                         return;
+                    }
+                    // Локальный показ главнее предпросмотра: освобождаем только
+                    // собственный документ предпросмотра, не трогая `pres`.
+                    // Если освобождение не подтверждено, локальный показ не
+                    // начинаем — иначе два документа конфликтуют в COM.
+                    if self.preview.is_some() {
+                        if let Err(e) = self.close_preview_confirmed() {
+                            crate::jlog!(
+                                "PowerPoint: локальный показ не начат — предпросмотр не освобождён: {e}"
+                            );
+                            self.emit_for(
+                                sid,
+                                PptEvent::Error(format!(
+                                    "предпросмотр не освобождён; локальный показ не начат: {e}"
+                                )),
+                            );
+                            return;
+                        }
                     }
                     let had_previous = self.pres.is_some() || self.win.is_some();
                     let previous_sid = self.sid;
@@ -1918,6 +2174,15 @@ mod bridge {
                     Ok(()) => self.emit(PptEvent::Zoom(n)),
                     Err(e) => self.emit(PptEvent::ZoomFailed(e.message())),
                 },
+                Req::PreviewOpen { generation, request_id, path } => {
+                    self.preview_open(generation, request_id, &path)
+                }
+                Req::PreviewExport { generation, request_id, slide, width, height, path } => {
+                    self.preview_export(generation, request_id, slide, width, height, &path)
+                }
+                Req::PreviewClose { generation, request_id } => {
+                    self.preview_close(generation, request_id)
+                }
                 Req::Quit => {}
                 other => self.command(Some(other)),
             }
@@ -2281,6 +2546,291 @@ mod bridge {
             replace(&tmp, file)
         }
 
+        /// Открыть документ предпросмотра без `SlideShowSettings.Run()`. Окно
+        /// PowerPoint не создаётся (`WithWindow=0`), файл открывается только
+        /// для чтения. Показ (`pres`/`win`) не затрагивается.
+        fn preview_open(&mut self, generation: u64, request_id: u64, path: &Path) {
+            let started = Instant::now();
+            let failed = |error: String| PptEvent::PreviewOpened {
+                request_id,
+                result: Err(error),
+            };
+            // Пока идёт локальный показ, второй документ не открываем: это
+            // может помешать слайд-шоу и создать лишние окна.
+            if self.win.is_some() || self.pres.is_some() {
+                self.emit_for(generation, failed("локальный показ PowerPoint активен".into()));
+                return;
+            }
+            if self.preview_generation == generation {
+                if let Some(pres) = &self.preview {
+                    if Self::probe_document(Some(pres)) == DocumentState::Alive {
+                        self.emit_for(
+                            generation,
+                            PptEvent::PreviewOpened {
+                                request_id,
+                                result: Ok((self.preview_total, self.preview_size.0, self.preview_size.1)),
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+            if self.preview.is_some() {
+                if let Err(error) = self.close_preview_confirmed() {
+                    self.emit_for(generation, failed(format!("прежний документ предпросмотра не освобождён: {error}")));
+                    return;
+                }
+            }
+            let app = match self.app() {
+                Ok(app) => app,
+                Err(error) => {
+                    self.emit_for(generation, failed(error.message()));
+                    return;
+                }
+            };
+
+            // Исходник уже открыт пользователем в обычном PowerPoint: читаем
+            // его как чужой документ и никогда не закрываем.
+            if let Some(existing) = find_open_presentation(&app, path) {
+                let result = (|| -> R<((usize, f64, f64),)> {
+                    let total = existing.obj("Slides")?.int("Count")?.max(0) as usize;
+                    let ps = existing.obj("PageSetup")?;
+                    let size = (ps.num("SlideWidth")?.max(1.0), ps.num("SlideHeight")?.max(1.0));
+                    Ok(((total, size.0, size.1),))
+                })();
+                match result {
+                    Ok(((total, width, height),)) => {
+                        self.preview = Some(existing);
+                        self.preview_generation = generation;
+                        self.preview_total = total;
+                        self.preview_size = (width, height);
+                        self.preview_owned = false;
+                        self.ctx.preview_released.store(false, Ordering::SeqCst);
+                        crate::jlog!(
+                            "[Preview] attach existing user presentation gen={generation} slides={total} elapsed={}ms",
+                            started.elapsed().as_millis()
+                        );
+                        self.emit_for(
+                            generation,
+                            PptEvent::PreviewOpened {
+                                request_id,
+                                result: Ok((total, width, height)),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.emit_for(generation, failed(error.message()));
+                    }
+                }
+                return;
+            }
+
+            let result = (|| -> R<()> {
+                // ReadOnly=-1, Untitled=0, WithWindow=0: без отдельного окна и без изменений файла.
+                let pres = app
+                    .obj("Presentations")?
+                    .obj_at("Open", &[s(&path.to_string_lossy()), i(-1), i(0), i(0)])?;
+                self.preview = Some(pres.clone());
+                self.preview_owned = true;
+                self.preview_generation = generation;
+                self.preview_total = pres.obj("Slides")?.int("Count")?.max(0) as usize;
+                let ps = pres.obj("PageSetup")?;
+                self.preview_size = (ps.num("SlideWidth")?.max(1.0), ps.num("SlideHeight")?.max(1.0));
+                self.ctx.preview_released.store(false, Ordering::SeqCst);
+                // Открытый только для чтения документ не должен давать запрос
+                // о сохранении при закрытии.
+                Self::soft(
+                    "не удалось пометить документ предпросмотра сохранённым",
+                    pres.put("Saved", i(-1)),
+                );
+                Ok(())
+            })();
+            match result {
+                Ok(()) => {
+                    crate::jlog!(
+                        "[Preview] open gen={generation} slides={} aspect={:.3} elapsed={}ms",
+                        self.preview_total,
+                        self.preview_size.0 / self.preview_size.1.max(1.0),
+                        started.elapsed().as_millis()
+                    );
+                    self.emit_for(
+                        generation,
+                        PptEvent::PreviewOpened {
+                            request_id,
+                            result: Ok((self.preview_total, self.preview_size.0, self.preview_size.1)),
+                        },
+                    );
+                }
+                Err(error) => {
+                    let error = error.message();
+                    crate::jlog!(
+                        "[Preview] open failed gen={generation} elapsed={}ms reason={error}",
+                        started.elapsed().as_millis()
+                    );
+                    if self.preview.is_some() {
+                        let _ = self.close_preview_confirmed();
+                    }
+                    self.emit_for(generation, failed(error));
+                }
+            }
+        }
+
+        fn preview_export(
+            &mut self,
+            generation: u64,
+            request_id: u64,
+            slide: usize,
+            width: u32,
+            height: u32,
+            path: &Path,
+        ) {
+            let started = Instant::now();
+            let result = self.preview_export_inner(generation, slide, width, height, path);
+            match &result {
+                Ok(()) => crate::jlog!(
+                    "[Preview] export slide={slide} {width}x{height} elapsed={}ms",
+                    started.elapsed().as_millis()
+                ),
+                Err(error) => crate::jlog!(
+                    "[Preview] export failed slide={slide} elapsed={}ms reason={}",
+                    started.elapsed().as_millis(),
+                    error.message()
+                ),
+            }
+            self.emit_for(
+                generation,
+                PptEvent::PreviewExported {
+                    request_id,
+                    slide,
+                    result: result.map_err(|e| e.message()),
+                },
+            );
+        }
+
+        fn preview_export_inner(
+            &self,
+            generation: u64,
+            slide: usize,
+            width: u32,
+            height: u32,
+            path: &Path,
+        ) -> R<()> {
+            if generation != self.preview_generation || self.preview.is_none() {
+                return Err(com::io(std::io::Error::other("документ предпросмотра не открыт или устарел")));
+            }
+            if self.win.is_some() {
+                return Err(com::io(std::io::Error::other("локальный показ PowerPoint активен")));
+            }
+            if slide == 0 || slide > self.preview_total {
+                return Err(com::io(std::io::Error::other("номер слайда вне диапазона")));
+            }
+            let pres = self
+                .preview
+                .as_ref()
+                .ok_or_else(|| com::io(std::io::Error::other("документ предпросмотра не открыт")))?;
+            let mut tmp = path.as_os_str().to_owned();
+            tmp.push(".part.jpg");
+            let tmp = PathBuf::from(tmp);
+            pres.obj("Slides")?
+                .obj_at("Item", &[i(slide as i32)])?
+                .call(
+                    "Export",
+                    &[
+                        s(&tmp.to_string_lossy()),
+                        s("JPG"),
+                        i(width.max(1) as i32),
+                        i(height.max(1) as i32),
+                    ],
+                )?;
+            match replace(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(error)
+                }
+            }
+        }
+
+        fn preview_close(&mut self, generation: u64, request_id: u64) {
+            let result = if !super::preview_close_matches_request(
+                generation,
+                self.preview_generation,
+                self.preview.is_some(),
+            ) {
+                Err("поколение документа предпросмотра уже заменено; закрытие не подтверждено".to_string())
+            } else {
+                self.close_preview_confirmed()
+            };
+            self.emit_for(generation, PptEvent::PreviewClosed { request_id, result });
+        }
+
+        /// Закрытие подтверждается только фактическим отсутствием собственного
+        /// документа предпросмотра. При неопределённом COM-ответе ресурсы
+        /// сохраняются, а вызывающий получает ошибку.
+        fn close_preview_confirmed(&mut self) -> Result<(), String> {
+            let Some(pres) = self.preview.clone() else {
+                self.preview_generation = 0;
+                self.preview_total = 0;
+                self.preview_owned = false;
+                self.ctx.preview_released.store(true, Ordering::SeqCst);
+                return Ok(());
+            };
+            if !self.preview_owned {
+                // Чужой (уже открытый пользователем) документ не закрываем:
+                // достаточно перестать на него ссылаться.
+                self.preview = None;
+                self.preview_generation = 0;
+                self.preview_total = 0;
+                self.preview_size = (4.0, 3.0);
+                self.preview_owned = false;
+                self.ctx.preview_released.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            let doc_before = Self::probe_document(Some(&pres));
+            if doc_before == DocumentState::Alive {
+                let _ = pres.put("Saved", i(-1));
+                if let Err(error) = pres.call("Close", &[]) {
+                    let after = Self::probe_document(Some(&pres));
+                    if after == DocumentState::Alive {
+                        self.ctx.preview_released.store(false, Ordering::SeqCst);
+                        return Err(format!("Close: {}", error.message()));
+                    }
+                    if after == DocumentState::Unknown {
+                        self.ctx.preview_released.store(false, Ordering::SeqCst);
+                        return Err(format!(
+                            "Close: {} (состояние документа предпросмотра не определено)",
+                            error.message()
+                        ));
+                    }
+                }
+            }
+            let deadline = Instant::now() + Duration::from_millis(800);
+            let mut state = Self::probe_document(Some(&pres));
+            while Instant::now() < deadline && state == DocumentState::Unknown {
+                std::thread::sleep(Duration::from_millis(20));
+                state = Self::probe_document(Some(&pres));
+            }
+            match state {
+                DocumentState::Closed => {
+                    self.preview = None;
+                    self.preview_generation = 0;
+                    self.preview_total = 0;
+                    self.preview_size = (4.0, 3.0);
+                    self.preview_owned = false;
+                    self.ctx.preview_released.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+                DocumentState::Alive => {
+                    self.ctx.preview_released.store(false, Ordering::SeqCst);
+                    Err("документ предпросмотра ещё открыт".into())
+                }
+                DocumentState::Unknown => {
+                    self.ctx.preview_released.store(false, Ordering::SeqCst);
+                    Err("состояние документа предпросмотра не определено; ресурсы сохранены".into())
+                }
+            }
+        }
+
         fn export(&self, n: usize, file: &Path, w: i32, h: i32) -> R<()> {
             let pres = self.pres.as_ref().ok_or_else(|| com::io(std::io::Error::other("показ закрыт")))?;
             pres.obj("Slides")?.obj_at("Item", &[i(n as i32)])?.call("Export", &[s(&file.to_string_lossy()), s("JPG"), i(w), i(h)])?;
@@ -2291,6 +2841,20 @@ mod bridge {
     fn replace(tmp: &Path, file: &Path) -> R<()> {
         let _ = std::fs::remove_file(file);
         std::fs::rename(tmp, file).map_err(com::io)
+    }
+
+    /// Найти уже открытую пользователем презентацию по полному пути.
+    fn find_open_presentation(app: &Disp, path: &Path) -> Option<Disp> {
+        let presentations = app.obj("Presentations").ok()?;
+        let count = presentations.int("Count").ok()?.max(0);
+        for index in 1..=count {
+            let Ok(pres) = presentations.obj_at("Item", &[i(index as i32)]) else { continue };
+            let Ok(full_name) = pres.text("FullName") else { continue };
+            if !full_name.is_empty() && super::same_presentation_path(&full_name, path) {
+                return Some(pres);
+            }
+        }
+        None
     }
 
     /// Монитор для показа (\\.\DISPLAY2) — в собственную настройку PowerPoint «Показ на мониторе».

@@ -1,0 +1,12 @@
+﻿
+running 2 tests
+Preview: slides=100 page=960x540
+Preview exported 1920x1080, 52379 bytes
+Large deck preview cold total: 413ms
+test ppt::stage12_native_tests::stage5_2_native_preview_large_deck_navigation ... ok
+test ppt::stage12_native_tests::stage5_2_native_preview_large_deck ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1026 filtered out; finished in 0.43s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.75s
+     Running unittests src\main.rs (target\debug\deps\presentator-a40975515a7ceef3.exe)
