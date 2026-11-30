@@ -286,6 +286,10 @@ fn snapshot_presentation(shared: &SharedSnapshot, agent_id: &str, session_id: u6
     if s.agents.get(agent_id).is_some_and(|rec| rec.session_id == session_id) {
         status.session_id = session_id;
         status.confirmed = true;
+        // Подтверждение освобождения прежнего show_id не подменяет текущий B.
+        if super::protocol::is_release_of_other_show(s.presentations.get(agent_id), &status) {
+            return;
+        }
         s.presentations.insert(agent_id.to_string(), status);
     }
 }
@@ -2201,6 +2205,42 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn snapshot_keeps_shown_b_when_late_idle_a_arrives() {
+        use crate::fleet::protocol::{PresentationPhase, PresentationStatus};
+        let snapshot: SharedSnapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
+        let mut record = Record::new("agent-a", "Agent A");
+        record.session_id = 7;
+        snapshot_lock(&snapshot).agents.insert("agent-a".into(), record);
+        let mut b = PresentationStatus::idle();
+        b.session_id = 7;
+        b.show_id = 20;
+        b.operation_id = 200;
+        b.phase = PresentationPhase::Shown;
+        b.current_slide = Some(1);
+        snapshot_presentation(&snapshot, "agent-a", 7, b.clone());
+        let mut a_idle = PresentationStatus::idle();
+        a_idle.session_id = 7;
+        a_idle.show_id = 10;
+        a_idle.operation_id = 300;
+        snapshot_presentation(&snapshot, "agent-a", 7, a_idle);
+        let stored = snapshot_lock(&snapshot).presentations.get("agent-a").cloned().unwrap();
+        assert_eq!(stored.show_id, 20);
+        assert_eq!(stored.phase, PresentationPhase::Shown);
+        let mut a_failed = PresentationStatus::idle();
+        a_failed.session_id = 7;
+        a_failed.show_id = 10;
+        a_failed.phase = PresentationPhase::Failed;
+        snapshot_presentation(&snapshot, "agent-a", 7, a_failed);
+        let stored = snapshot_lock(&snapshot).presentations.get("agent-a").cloned().unwrap();
+        assert_eq!(stored.show_id, 20, "Failed A также не подменяет B");
+        let mut b_idle = PresentationStatus::idle();
+        b_idle.session_id = 7;
+        b_idle.show_id = 20;
+        snapshot_presentation(&snapshot, "agent-a", 7, b_idle);
+        assert_eq!(snapshot_lock(&snapshot).presentations["agent-a"].phase, PresentationPhase::Idle);
     }
 
     #[test]

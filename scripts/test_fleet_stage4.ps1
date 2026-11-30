@@ -18,7 +18,8 @@ param(
     [ValidateRange(1, 65535)][int]$Port = 15912,
     [ValidateRange(10, 300)][int]$TimeoutSeconds = 180,
     [switch]$KeepProfiles,
-    [switch]$SkipComSlideCheck
+    [switch]$SkipComSlideCheck,
+    [switch]$Stage5
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,8 +93,15 @@ function New-FixtureB([string]$source, [string]$target) {
 }
 New-FixtureB $fixtureA $tempB
 
-$openButton = -join ([char[]](0x417,0x430,0x43F,0x443,0x441,0x442,0x438,0x442,0x44C,0x20,0x43D,0x430,0x20) + 'Agent')
-$closeButton = -join ([char[]](0x417,0x430,0x43A,0x440,0x44B,0x442,0x44C,0x20,0x43D,0x430,0x20) + 'Agent')
+function Get-UiText([int[]]$codes) { return -join ($codes | ForEach-Object { [char]$_ }) }
+$openButton = Get-UiText @(0x417,0x430,0x43F,0x443,0x441,0x442,0x438,0x442,0x44C,0x20,0x433,0x440,0x443,0x43F,0x43F,0x443)
+$closeButton = Get-UiText @(0x417,0x430,0x43A,0x440,0x44B,0x442,0x44C,0x20,0x433,0x440,0x443,0x43F,0x43F,0x443)
+$targetPanel = Get-UiText @(0x426,0x435,0x43B,0x438,0x20,0x43F,0x43E,0x43A,0x430,0x437,0x430)
+$selectAllAgents = Get-UiText @(0x412,0x44B,0x431,0x440,0x430,0x442,0x44C,0x20,0x432,0x441,0x435,0x445) + ' Agent'
+$synchronizeButton = Get-UiText @(0x421,0x438,0x43D,0x445,0x440,0x43E,0x43D,0x438,0x437,0x438,0x440,0x43E,0x432,0x430,0x442,0x44C)
+$nextButton = (Get-UiText @(0x412,0x43F,0x435,0x440,0x451,0x434,0x20,0x25B6))
+$prevButton = (Get-UiText @(0x25C0,0x20,0x41D,0x430,0x437,0x430,0x434))
+# PowerShell 5.1 reads this script as ASCII; UI text is built from code points.
 $itemA = [System.IO.Path]::GetFileName($fixtureA)
 $itemB = [System.IO.Path]::GetFileName($tempB)
 # Agent opens the verified cache object objects/<sha>.<ext>; PowerPoint reports
@@ -201,33 +209,34 @@ function Invoke-Button([int]$processId, [string]$name) {
         Write-Host "UI Automation element '$name' found; clicking its bounding rectangle"
     } else {
         if ($name -eq $openButton) {
-            $detected = Get-BlueButtonCenter $process
-            if ($null -ne $detected) {
-                $x = $detected.X
-                $y = $detected.Y
-                Write-Host "Blue remote Open button detected at ($x,$y)"
-            } else {
-                $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.781)
-                $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.842)
-            }
+            $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.781)
+            $fraction = if ($script:groupStarted) { 0.815 } else { 0.875 }
+            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * $fraction)
+            Write-Host "Remote Open fallback at ($x,$y)"
         } elseif ($name -eq $closeButton) {
-            $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.286)
-            # Пересчитать текущую строку Open: после появления статуса
-            # кнопки сдвигаются вверх.
-            $detected = Get-BlueButtonCenter $process
-            if ($null -ne $script:lastOpenButtonY) {
-                $y = $script:lastOpenButtonY + 40
-            } elseif ($null -ne $detected) {
-                $y = $detected.Y + 40
-            } else {
-                $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.955)
-            }
+            $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.915)
+            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.815)
+        } elseif ($name -eq $targetPanel) {
+            $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.25)
+            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.234)
+        } elseif ($name -eq $selectAllAgents) {
+            $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.25)
+            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.350)
+        } elseif ($name -eq $synchronizeButton) {
+            $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.307)
+            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.571)
+        } elseif ($name -eq $nextButton -or $name -eq $prevButton) {
+            $fraction = if ($name -eq $nextButton) { 0.340 } else { 0.260 }
+            $x = $rect.Left + [int](($rect.Right - $rect.Left) * $fraction)
+            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.815)
         } elseif ($name -eq $itemA) {
             $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.50)
-            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.240)
+            $fraction = if ($script:targetsReady) { 0.315 } else { 0.240 }
+            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * $fraction)
         } elseif ($name -eq $itemB) {
             $x = $rect.Left + [int](($rect.Right - $rect.Left) * 0.50)
-            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * 0.310)
+            $fraction = if ($script:targetsReady) { 0.385 } else { 0.310 }
+            $y = $rect.Top + [int](($rect.Bottom - $rect.Top) * $fraction)
         } else {
             throw "No coordinate fallback for button: $name"
         }
@@ -360,12 +369,29 @@ function Wait-SlidePosition([int]$expected, [string]$pathSlide1, [string]$pathSl
     }
     # Fallback: the desktop image must change. This is weaker than COM position
     # and is never reported as proof of the exact slide number.
-    if ($null -ne $pathSlide1 -and $null -ne $pathSlide2 -and (Test-Path $pathSlide2)) {
+    if (-not [string]::IsNullOrWhiteSpace($pathSlide1) -and -not [string]::IsNullOrWhiteSpace($pathSlide2) -and (Test-Path $pathSlide2)) {
         $h1 = (Get-FileHash $pathSlide1 -Algorithm SHA256).Hash
         $h2 = (Get-FileHash $pathSlide2 -Algorithm SHA256).Hash
         if ($h1 -ne $h2) { Write-Host "PASS desktop image changed (COM slide position unavailable)"; return }
     }
     throw "Could not confirm slide position $expected via COM"
+}
+
+function Get-SlideCount {
+    if ($SkipComSlideCheck) { return -1 }
+    try {
+        $ppt = [Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Application')
+        if ($ppt.SlideShowWindows.Count -ge 1) {
+            return [int]$ppt.SlideShowWindows.Item(1).Presentation.Slides.Count
+        }
+    } catch { }
+    return -1
+}
+# Controller UI is captured for manual review when UI Automation has no egui elements.
+function Invoke-ControllerGoto([int]$number) {
+    Focus-Window $controller
+    [System.Windows.Forms.SendKeys]::SendWait("$number{ENTER}")
+    Start-Sleep -Milliseconds 250
 }
 
 function Get-ClosePhase([string]$tail) {
@@ -446,8 +472,18 @@ try {
     $agentPid = [int]$spawn.Matches[0].Groups[1].Value
     $agent = Get-Process -Id $agentPid -ErrorAction Stop
     Focus-Window $controller
-    Save-Window $controller (Join-Path $screenshots 'stage4_controller.png')
-    Pass 'Agent online and both materials ready'
+    Invoke-Button $controller.Id $itemA
+    Invoke-Button $controller.Id $targetPanel
+    if ($Stage5) { Save-Window $controller (Join-Path $screenshots 'stage5_targets_expanded.png') }
+    Invoke-Button $controller.Id $selectAllAgents
+    if ($Stage5) {
+        Save-Window $controller (Join-Path $screenshots 'stage5_controller_targets.png')
+    } else {
+        Save-Window $controller (Join-Path $screenshots 'stage4_controller.png')
+    }
+    Invoke-Button $controller.Id $targetPanel
+    $script:targetsReady = $true
+    Pass 'Agent online, both materials ready, all Agents explicitly selected'
 
     # 1. Open A and confirm Shown.
     $mark = Get-LogMark $controllerLog
@@ -460,12 +496,53 @@ try {
     Wait-SlidePosition 1 (Join-Path $screenshots 'stage4_powerpoint_slide1.png') $null
     Assert-ManagedDocument $docA $true 'A Shown'
     Pass 'Open A -> Shown (real PowerPoint window)'
+    $script:groupStarted = $true
 
     [System.Windows.Forms.SendKeys]::SendWait('{RIGHT}')
     Start-Sleep -Seconds 1
     Save-Desktop (Join-Path $screenshots 'stage4_powerpoint_slide2.png')
     Wait-SlidePosition 2 (Join-Path $screenshots 'stage4_powerpoint_slide1.png') (Join-Path $screenshots 'stage4_powerpoint_slide2.png')
     Pass 'Local Right key changes slide; navigation still works'
+
+    if ($Stage5) {
+        if ((Get-SlideCount) -ne 3) { throw 'Actual PowerPoint slide count is not 3' }
+        Pass 'Actual slide count read through PowerPoint COM = 3'
+        Invoke-Button $controller.Id $targetPanel
+        Save-Window $controller (Join-Path $screenshots 'stage5_controller_desynchronized.png')
+        Pass 'Local Agent navigation changed the actual position; desync captured for UI review'
+        Invoke-Button $controller.Id $synchronizeButton
+        Wait-SlidePosition 1 $null $null
+        Pass 'Manual synchronization restores the Controller target slide'
+
+        Invoke-Button $controller.Id $nextButton
+        Wait-SlidePosition 2 $null $null
+        Pass 'Controller Next performs absolute GoToSlide(2)'
+        Invoke-Button $controller.Id $prevButton
+        Wait-SlidePosition 1 $null $null
+        Pass 'Controller Prev performs absolute GoToSlide(1)'
+        Invoke-ControllerGoto 3
+        Wait-SlidePosition 3 $null $null
+        Pass 'Controller GoTo reaches the requested last slide'
+        Invoke-ControllerGoto 4
+        Wait-SlidePosition 3 $null $null
+        Pass 'Out-of-range slide is rejected without changing the actual position'
+        Invoke-ControllerGoto 1
+        Wait-SlidePosition 1 $null $null
+        Pass 'Controller GoTo reaches the first slide'
+        foreach ($number in @(2, 3, 1, 2)) { Invoke-ControllerGoto $number }
+        Wait-SlidePosition 2 $null $null
+        Pass 'Rapid navigation converges to the latest requested slide'
+        Focus-Window $controller
+        [System.Windows.Forms.SendKeys]::SendWait('{END}')
+        Wait-SlidePosition 3 $null $null
+        Pass 'End key goes to the last known group slide'
+        [System.Windows.Forms.SendKeys]::SendWait('{HOME}')
+        Wait-SlidePosition 1 $null $null
+        Pass 'Home key goes to the first slide'
+        Focus-Window $controller
+        Save-Window $controller (Join-Path $screenshots 'stage5_controller_synchronized.png')
+        Invoke-Button $controller.Id $targetPanel
+    }
 
     # 2. Remote close A.
     $mark = Get-LogMark $controllerLog
@@ -605,9 +682,9 @@ try {
     $controller.CloseMainWindow() | Out-Null
     if (-not $controller.WaitForExit(120000)) { throw 'Controller did not close within 120 s' }
     Write-Host ''
-    Write-Host 'STAGE 4 REAL POWERPOINT SMOKE TEST COMPLETED'
+    if ($Stage5) { Write-Host 'STAGE 5 REAL POWERPOINT SMOKE TEST COMPLETED' } else { Write-Host 'STAGE 4 REAL POWERPOINT SMOKE TEST COMPLETED' }
     $results | ForEach-Object { Write-Host $_ }
-    if ($results -contains 'FAIL') { throw 'One or more stage 4 checks failed' }
+    if ($results -contains 'FAIL') { throw 'One or more presentation checks failed' }
 } finally {
     foreach ($process in @($agent, $controller)) {
         if ($null -ne $process) {

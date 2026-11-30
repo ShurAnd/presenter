@@ -70,6 +70,13 @@ struct GotoRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GotoFlight {
+    request: GotoRequest,
+    com_gen: u64,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenDecision {
     /// Повторная команда: физическое состояние уже соответствует.
     Existing,
@@ -149,7 +156,9 @@ pub(crate) struct AgentShow {
     resolving: Option<(u64, Receiver<Result<PathBuf, String>>)>,
     /// Последняя цель заменяет ожидающую более старую, не создавая серию COM-переходов.
     desired_goto: Option<GotoRequest>,
-    goto_in_flight: Option<(GotoRequest, Instant)>,
+    goto_in_flight: Option<GotoFlight>,
+    /// Освобождения прежних показов, которые нельзя потерять при слиянии watch.
+    releases: Vec<PresentationStatus>,
     com_seq: u64,
     status: PresentationStatus,
     dirty: bool,
@@ -195,6 +204,7 @@ impl AgentShow {
             resolving: None,
             desired_goto: None,
             goto_in_flight: None,
+            releases: Vec::new(),
             com_seq: 0,
             status: PresentationStatus::idle(),
             dirty: true,
@@ -259,6 +269,37 @@ impl AgentShow {
         dirty
     }
 
+    /// Освобождения, которые нужно отправить отдельными сообщениями: watch
+    /// хранит только последнее состояние и иначе потерял бы закрытие A при B.
+    pub(crate) fn take_released(&mut self) -> Vec<PresentationStatus> {
+        std::mem::take(&mut self.releases)
+    }
+
+    /// Вернуть неотправленные подтверждения, если соединения ещё нет.
+    pub(crate) fn restore_released(&mut self, mut released: Vec<PresentationStatus>) {
+        released.append(&mut self.releases);
+        self.releases = released;
+    }
+
+    fn push_released(&mut self, operation_id: u64, show_id: u64, file: FileMeta, failure: Option<String>) {
+        let mut status = PresentationStatus::idle();
+        status.operation_id = operation_id;
+        status.show_id = show_id;
+        status.file = Some(file);
+        if let Some(error) = failure {
+            status.phase = PresentationPhase::Failed;
+            status.error = Some(error);
+        }
+        self.releases.push(status);
+    }
+
+    fn push_released_absent(&mut self, operation_id: u64, show_id: u64) {
+        let mut status = PresentationStatus::idle();
+        status.operation_id = operation_id;
+        status.show_id = show_id;
+        self.releases.push(status);
+    }
+
     pub(crate) fn handle(&mut self, session_id: u64, command: PresentationCommand, agent: &AgentHandle) {
         // Команда сохраняет сессию до точки принятия: переподключение между
         // извлечением из очереди и исполнением не должно запустить старую команду.
@@ -301,7 +342,7 @@ impl AgentShow {
             return;
         }
         let request = GotoRequest { operation_id, show_id, slide: slide_number };
-        if self.desired_goto == Some(request) || self.goto_in_flight.is_some_and(|(current, _)| current == request) {
+        if self.desired_goto == Some(request) || self.goto_in_flight.is_some_and(|flight| flight.request == request) {
             return;
         }
         self.desired_goto = Some(request);
@@ -440,7 +481,12 @@ impl AgentShow {
     /// показа за её результат. Controller увидит неподтверждённую операцию.
     fn reject_new(&mut self, operation_id: u64, show_id: u64, file: FileMeta, error: String) {
         jlog!("[AgentShow] OPEN_REJECTED operation={operation_id} show={show_id} reason={error}");
-        if self.current.is_none() && self.finishing.is_none() && self.queued_open.is_none() {
+        let busy = self.current.is_some() || self.finishing.is_some() || self.queued_open.is_some();
+        if busy {
+            // Отказ B не должен подменять фактическое состояние A, но B
+            // получает собственное подтверждение ошибки.
+            self.push_released(operation_id, show_id, file, Some(error));
+        } else {
             self.status = PresentationStatus::idle();
             self.status.operation_id = operation_id;
             self.status.show_id = show_id;
@@ -571,9 +617,9 @@ impl AgentShow {
     }
 
     fn close(&mut self, operation_id: u64, show_id: u64) {
-        self.reset_goto();
         self.dirty = true;
         if show_id == 0 {
+            self.reset_goto();
             self.last_close_operation = operation_id;
             if let Some(queued) = self.queued_open.take() {
                 self.unpin_file(&queued.file, queued.pinned);
@@ -590,9 +636,13 @@ impl AgentShow {
         }
         let queued_matches = self.queued_open.as_ref().is_some_and(|q| q.show_id == show_id);
         if queued_matches {
+            self.reset_goto_for_show(show_id);
             self.last_close_operation = operation_id;
             if let Some(queued) = self.queued_open.take() {
                 self.unpin_file(&queued.file, queued.pinned);
+                // B отменена до COM Open: подтверждение нужно независимо от
+                // того, что A ещё освобождается и останется в finishing.
+                self.push_released(operation_id, show_id, queued.file, None);
             }
             if self.current.is_none() && self.finishing.is_none() {
                 self.status = PresentationStatus::idle();
@@ -603,11 +653,13 @@ impl AgentShow {
         }
         let current_matches = self.current.as_ref().is_some_and(|c| c.show_id == show_id);
         if current_matches {
+            self.reset_goto();
             self.begin_close(operation_id, show_id);
             return;
         }
         let finishing_matches = self.finishing.as_ref().is_some_and(|f| f.show_id == show_id);
         if finishing_matches {
+            self.reset_goto_for_show(show_id);
             self.last_close_operation = operation_id;
             if let Some(finishing) = self.finishing.as_mut() {
                 finishing.close_posted = false;
@@ -621,11 +673,20 @@ impl AgentShow {
             self.close_finishing();
             return;
         }
-        if self.current.is_none() && self.finishing.is_none() {
+        if self.current.is_none() && self.finishing.is_none() && self.queued_open.is_none() {
             // Идемпотентный повтор Close: ресурсов уже нет.
             self.status = PresentationStatus::idle();
             self.status.operation_id = operation_id;
             self.status.show_id = show_id;
+        } else {
+            // Закрывается отсутствующий старый show_id при активном другом:
+            // подтверждаем отсутствие отдельно и не трогаем текущий материал.
+            jlog!(
+                "[AgentShow] CLOSE_ABSENT show={show_id} operation={operation_id} current={}",
+                self.current.as_ref().map_or(0, |current| current.show_id)
+            );
+            self.push_released_absent(operation_id, show_id);
+            self.dirty = true;
         }
     }
 
@@ -727,6 +788,12 @@ impl AgentShow {
         let Some(old) = self.finishing.take() else { return };
         self.unpin_file(&old.file, old.pinned);
         jlog!("[AgentShow] PREVIOUS_RELEASED show={}", old.show_id);
+        self.push_released(
+            if old.close_operation != 0 { old.close_operation } else { old.operation_id },
+            old.show_id,
+            old.file.clone(),
+            old.failure.clone(),
+        );
         if self.current.is_none() {
             self.clear_stage();
             self.status = PresentationStatus::idle();
@@ -747,7 +814,13 @@ impl AgentShow {
 
     fn reset_goto(&mut self) {
         self.desired_goto = None;
-        self.goto_in_flight = None;
+        // Выполняющийся COM-вызов завершается только событием GotoCompleted.
+    }
+
+    fn reset_goto_for_show(&mut self, show_id: u64) {
+        if self.desired_goto.is_some_and(|request| request.show_id == show_id) {
+            self.desired_goto = None;
+        }
     }
 
     fn clear_stage(&mut self) {
@@ -1008,25 +1081,37 @@ impl AgentShow {
     }
 
     fn ppt_event(&mut self, gen: u64, event: ppt::PptEvent) {
-        if let ppt::PptEvent::ActivateCompleted { request_id, result } = event {
-            if self.activation_in_flight == Some(request_id) {
-                self.activation_in_flight = None;
+        match event {
+            ppt::PptEvent::ActivateCompleted { request_id, result } => {
+                if self.activation_in_flight == Some(request_id) {
+                    self.activation_in_flight = None;
+                }
+                let pending = self.current.as_ref().is_some_and(|current| {
+                    current.com_gen == gen
+                        && matches!(current.phase, PptPhase::WaitingComActivation { request_id: pending, .. } if pending == request_id)
+                });
+                if pending {
+                    let _ = result;
+                    let now = Instant::now();
+                    self.set_phase(gen, PptPhase::ActivatingFocus { since: now, next: now });
+                }
+                return;
             }
-            let pending = self.current.as_ref().is_some_and(|current| {
-                current.com_gen == gen
-                    && matches!(current.phase, PptPhase::WaitingComActivation { request_id: pending, .. } if pending == request_id)
-            });
-            if pending {
-                let _ = result;
-                let now = Instant::now();
-                self.set_phase(gen, PptPhase::ActivatingFocus { since: now, next: now });
+            ppt::PptEvent::GotoCompleted { request_id, result } => {
+                self.goto_completed(gen, request_id, result);
+                return;
             }
-            return;
+            _ => {}
         }
         let current_match = self.current.as_ref().is_some_and(|current| current.com_gen == gen);
         let finishing_match = self.finishing.as_ref().is_some_and(|finishing| finishing.com_gen == gen);
         if !current_match && !finishing_match {
             return;
+        }
+        if matches!(&event, ppt::PptEvent::Error(_) | ppt::PptEvent::Closed)
+            && self.goto_in_flight.is_some_and(|flight| flight.com_gen == gen)
+        {
+            self.goto_in_flight = None;
         }
         match event {
             ppt::PptEvent::Ready(total, hwnd) => {
@@ -1124,46 +1209,65 @@ impl AgentShow {
             | ppt::PptEvent::Zoom(_)
             | ppt::PptEvent::ZoomFailed(_)
             | ppt::PptEvent::Media(..)
-            | ppt::PptEvent::ActivateCompleted { .. } => {}
+            | ppt::PptEvent::ActivateCompleted { .. }
+            | ppt::PptEvent::GotoCompleted { .. } => {}
         }
     }
 
     fn update_position(&mut self, current: usize, total: usize) {
-        let current = u32::try_from(current).ok();
-        let total = u32::try_from(total).ok();
+        let current = u32::try_from(current).ok().filter(|current| *current > 0);
+        let total = u32::try_from(total).ok().filter(|total| *total > 0);
         let changed = self.status.current_slide != current || self.status.total_slides != total;
         self.status.current_slide = current;
         self.status.total_slides = total;
-        if let Some((pending, _)) = self.goto_in_flight {
-            if current == Some(pending.slide) {
-                self.goto_in_flight = None;
-                self.status.operation_id = pending.operation_id;
-                self.status.error = None;
-                if self.desired_goto == Some(pending) {
-                    self.desired_goto = None;
-                }
-            }
-        }
         if changed || self.goto_in_flight.is_none() {
             self.dirty = true;
         }
     }
 
+    fn goto_completed(&mut self, gen: u64, request_id: u64, result: Result<(), String>) {
+        if !self.goto_in_flight.is_some_and(|flight| {
+            flight.com_gen == gen && flight.request.operation_id == request_id
+        }) {
+            return;
+        }
+        let Some(flight) = self.goto_in_flight.take() else { return };
+        let pending = flight.request;
+        let current = self.current.as_ref().filter(|current| {
+            current.com_gen == gen && current.show_id == pending.show_id && !current.closing
+        });
+        if current.is_none() {
+            return;
+        }
+        self.status.operation_id = pending.operation_id;
+        if self.desired_goto.is_none() {
+            self.status.error = match result {
+                Err(error) => Some(format!("переход PowerPoint не выполнен: {error}")),
+                Ok(()) if self.status.current_slide == Some(pending.slide) => None,
+                Ok(()) => Some("COM-переход завершён, но фактическая позиция не подтверждена".into()),
+            };
+        }
+        if self.desired_goto == Some(pending) && self.status.current_slide == Some(pending.slide) {
+            self.desired_goto = None;
+        }
+        self.dirty = true;
+    }
+
     fn poll_goto(&mut self) {
         let now = Instant::now();
-        if let Some((pending, deadline)) = self.goto_in_flight {
-            if now >= deadline {
-                self.goto_in_flight = None;
-                self.status.operation_id = pending.operation_id;
-                self.status.error = if self.desired_goto.is_some() {
-                    None
-                } else {
-                    Some("фактический переход PowerPoint не подтверждён".into())
-                };
-                self.dirty = true;
-            } else {
-                return;
+        if let Some(flight) = self.goto_in_flight {
+            let pending = flight.request;
+            if now >= flight.deadline && self.desired_goto.is_none() && self.status.error.is_none() {
+                let current = self.current.as_ref().is_some_and(|current| {
+                    current.com_gen == flight.com_gen && current.show_id == pending.show_id && !current.closing
+                });
+                if current {
+                    self.status.operation_id = pending.operation_id;
+                    self.status.error = Some("фактический переход PowerPoint не подтверждён; COM-вызов ещё выполняется".into());
+                    self.dirty = true;
+                }
             }
+            return;
         }
         let Some(request) = self.desired_goto else { return };
         let Some(current) = self.current.as_ref() else { return };
@@ -1172,16 +1276,19 @@ impl AgentShow {
         }
         if self.status.current_slide == Some(request.slide) {
             self.desired_goto = None;
-            self.goto_in_flight = None;
             self.status.operation_id = request.operation_id;
             self.status.error = None;
             self.dirty = true;
             return;
         }
         self.desired_goto = None;
-        match self.host.goto_checked(current.com_gen, request.slide as usize) {
+        match self.host.goto_checked(current.com_gen, request.operation_id, request.slide as usize) {
             Ok(()) => {
-                self.goto_in_flight = Some((request, now + GOTO_CONFIRM_TIMEOUT));
+                self.goto_in_flight = Some(GotoFlight {
+                    request,
+                    com_gen: current.com_gen,
+                    deadline: now + GOTO_CONFIRM_TIMEOUT,
+                });
                 self.status.operation_id = request.operation_id;
                 self.status.error = None;
                 self.dirty = true;
@@ -1631,13 +1738,20 @@ mod tests {
     }
 
     #[test]
-    fn goto_confirmation_requires_actual_target_not_older_position() {
+    fn goto_confirmation_requires_actual_target_and_explicit_com_completion() {
         let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
         let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5 };
-        show.goto_in_flight = Some((request, Instant::now() + GOTO_CONFIRM_TIMEOUT));
+        show.goto_in_flight = Some(GotoFlight {
+            request,
+            com_gen: 10,
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
         show.update_position(4, 10);
         assert!(show.goto_in_flight.is_some());
         show.update_position(5, 10);
+        assert!(show.goto_in_flight.is_some(), "позиция не отменяет выполняющийся COM-вызов");
+        show.goto_completed(10, 44, Ok(()));
         assert!(show.goto_in_flight.is_none());
         assert_eq!(show.status.operation_id, 44);
         assert_eq!(show.status.error, None);
@@ -1653,5 +1767,135 @@ mod tests {
         show.close(2, 10);
         assert_eq!(show.desired_goto, None);
         assert_eq!(show.goto_in_flight, None);
+    }
+
+    #[test]
+    fn goto_timeout_marks_unconfirmed_without_releasing_com_flight() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5 };
+        show.goto_in_flight = Some(GotoFlight {
+            request,
+            com_gen: 10,
+            deadline: Instant::now() - Duration::from_secs(1),
+        });
+        show.poll_goto();
+        assert!(show.goto_in_flight.is_some());
+        assert!(show.status.error.as_deref().is_some_and(|error| error.contains("COM-вызов")));
+        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 10, slide: 6 });
+        show.poll_goto();
+        assert_eq!(show.goto_in_flight.unwrap().request, request, "новый COM не запускается параллельно");
+        show.goto_completed(10, 44, Ok(()));
+        assert!(show.goto_in_flight.is_none());
+        assert_eq!(show.desired_goto.unwrap().slide, 6, "после завершения остаётся только последняя цель");
+    }
+
+    #[test]
+    fn stale_goto_completion_does_not_change_new_show_status() {
+        let mut show = empty_show();
+        show.current = Some(current(2, 20, file("b.pptx", 'b')));
+        show.status.operation_id = 200;
+        show.goto_in_flight = Some(GotoFlight {
+            request: GotoRequest { operation_id: 44, show_id: 10, slide: 5 },
+            com_gen: 10,
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        show.goto_completed(10, 44, Ok(()));
+        assert!(show.goto_in_flight.is_none());
+        assert_eq!(show.status.operation_id, 200);
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20);
+    }
+
+    #[test]
+    fn close_of_other_show_does_not_cancel_new_navigation() {
+        let mut show = empty_show();
+        show.current = Some(current(2, 20, file("b.pptx", 'b')));
+        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 20, slide: 6 });
+        show.close(9, 10);
+        assert_eq!(show.desired_goto.unwrap().show_id, 20);
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20);
+    }
+
+    #[test]
+    fn release_of_a_while_b_is_current_is_delivered_separately() {
+        let mut show = empty_show();
+        show.current = Some(current(2, 20, file("b.pptx", 'b')));
+        show.finishing = Some(current(1, 10, file("a.pptx", 'a')));
+        show.release_finishing();
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].show_id, 10);
+        assert_eq!(released[0].operation_id, 1);
+        assert_eq!(released[0].phase, PresentationPhase::Idle);
+        assert!(released[0].file.as_ref().is_some_and(|file| file.name == "a.pptx"));
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20, "B остаётся текущей");
+        assert!(show.take_released().is_empty(), "событие забирается один раз");
+    }
+
+    #[test]
+    fn cancelled_queued_b_is_confirmed_while_a_is_still_current() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.queued_open = Some(QueuedOpen {
+            operation_id: 2,
+            show_id: 20,
+            file: file("b.pptx", 'b'),
+            resolve: dummy_resolve(),
+            pinned: false,
+        });
+        show.close(300, 20);
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].show_id, 20);
+        assert_eq!(released[0].operation_id, 300);
+        assert_eq!(released[0].phase, PresentationPhase::Idle);
+        assert!(show.queued_open.is_none());
+        assert_eq!(show.current.as_ref().unwrap().show_id, 10, "A не закрыта отменой B");
+    }
+
+    #[test]
+    fn rejected_open_b_gets_failed_status_without_replacing_current_a() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.reject_new(500, 20, file("b.pptx", 'b'), "open rejected".into());
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].show_id, 20);
+        assert_eq!(released[0].phase, PresentationPhase::Failed);
+        assert!(released[0].error.as_deref().is_some_and(|error| error.contains("rejected")));
+        assert_eq!(show.status.show_id, 10, "фактическое состояние A не подменено");
+        assert_eq!(show.current.as_ref().unwrap().show_id, 10);
+    }
+
+    #[test]
+    fn close_of_absent_old_show_confirms_absence_without_closing_current_b() {
+        let mut show = empty_show();
+        show.current = Some(current(2, 20, file("b.pptx", 'b')));
+        show.status.operation_id = 2;
+        show.status.show_id = 20;
+        show.status.phase = PresentationPhase::Shown;
+        show.close(901, 10);
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].show_id, 10);
+        assert_eq!(released[0].operation_id, 901);
+        assert_eq!(released[0].phase, PresentationPhase::Idle);
+        assert!(released[0].file.is_none(), "Idle без FileMeta допустим для известного show_id");
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20, "B не закрыта");
+        assert_eq!(show.status.show_id, 20, "текущий статус B не перезаписан");
+        assert_eq!(show.status.phase, PresentationPhase::Shown);
+    }
+
+    #[test]
+    fn repeated_close_after_finished_show_returns_idle_without_resources() {
+        let mut show = empty_show();
+        show.close(700, 10);
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.show_id, 10);
+        assert_eq!(show.status.operation_id, 700);
+        assert!(show.take_released().is_empty());
+        assert!(show.current.is_none() && show.finishing.is_none());
     }
 }

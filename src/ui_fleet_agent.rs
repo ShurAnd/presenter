@@ -246,6 +246,15 @@ impl AgentApp {
                 agent.publish_presentation(self.show.status().clone());
             }
         }
+        let released = self.show.take_released();
+        if let Some(agent) = self.fleet.agent.handle.as_ref() {
+            for status in released {
+                agent.publish_presentation_release(status);
+            }
+        } else if !released.is_empty() {
+            // Нет соединения: подтверждения сохраняются до следующего Agent.
+            self.show.restore_released(released);
+        }
         if self.fleet.agent.handle.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }

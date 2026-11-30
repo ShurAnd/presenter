@@ -26,6 +26,23 @@ fn host_queues_navigation_in_order_without_com() {
 }
 
 #[test]
+fn host_checked_goto_carries_generation_operation_and_slide() {
+    let (host, rx) = fake_host();
+    host.current.store(7, Ordering::SeqCst);
+    assert!(host.goto_checked(7, 88, 4).is_ok());
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Req::GotoChecked { gen: 7, request_id: 88, slide: 4 }
+    ));
+    assert!(host.goto_checked(6, 89, 5).is_err());
+    assert!(rx.try_recv().is_err());
+    assert!(activation_request_is_current(7, 7, 7));
+    assert!(!activation_request_is_current(6, 7, 7));
+    assert!(!activation_request_is_current(7, 6, 7));
+    assert!(!activation_request_is_current(7, 7, 6));
+}
+
+#[test]
 fn host_sends_media_cursor_and_zoom_parameters_unmodified() {
     let (host, rx) = fake_host();
     host.set_cursor(true);
@@ -54,14 +71,10 @@ fn host_close_keeps_generation_until_confirmed_closed_event() {
     let (host, rx) = fake_host();
     host.current.store(71, Ordering::SeqCst);
     host.close();
-    assert_eq!(
-        host.current.load(Ordering::SeqCst),
-        71,
-        "до подтверждённого Closed поколение не освобождается"
-    );
+    assert_eq!(host.current_generation(), 71, "до Closed локальный участник не освобождён");
     assert!(matches!(rx.try_recv().unwrap(), Req::Close(71)));
     (host.on_event)(71, PptEvent::Closed);
-    assert_eq!(host.current.load(Ordering::SeqCst), 0);
+    assert_eq!(host.current_generation(), 0);
     assert!(rx.try_recv().is_err(), "без активного показа Close не отправляется");
     assert!(host.worker.lock().unwrap().is_some(), "мост не завершается");
 }
@@ -73,6 +86,27 @@ fn host_close_of_stale_generation_does_not_clear_the_new_one() {
     (host.on_event)(71, PptEvent::Closed);
     assert_eq!(host.current.load(Ordering::SeqCst), 72, "старое Closed не сбрасывает новый показ");
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn host_close_generation_addresses_old_show_without_changing_current_b() {
+    let (host, rx) = fake_host();
+    host.current.store(78, Ordering::SeqCst);
+    host.close_generation(77);
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(77)));
+    assert_eq!(host.current_generation(), 78, "Close A не меняет текущий B");
+}
+
+#[test]
+fn host_close_retry_after_failed_keeps_generation_and_posts_again() {
+    let (host, rx) = fake_host();
+    host.current.store(73, Ordering::SeqCst);
+    host.close();
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(73)));
+    (host.on_event)(73, PptEvent::CloseFailed("busy".into()));
+    assert_eq!(host.current_generation(), 73, "ошибка не считается освобождением");
+    host.close();
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(73)), "повторный Close отправляется");
 }
 
 #[test]
@@ -179,7 +213,7 @@ fn end_guard_does_not_signal_success_without_confirmed_close() {
     let (done_tx, done_rx) = mpsc::channel();
     *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx, epoch: 7, done: worker_done_rx });
     host.current.store(77, Ordering::SeqCst);
-    host.release_confirmed.store(false, Ordering::SeqCst);
+    host.release_confirmed.store(0, Ordering::SeqCst);
     let guard = EndGuard {
         _done: done_tx, epoch: 7,
         worker: Arc::downgrade(&host.worker),
@@ -190,6 +224,25 @@ fn end_guard_does_not_signal_success_without_confirmed_close() {
         done_rx.try_recv().is_err(),
         "ошибка закрытия не должна выглядеть как успешное завершение runtime"
     );
+}
+
+#[test]
+fn end_guard_does_not_accept_release_of_previous_generation_for_new_show() {
+    let (event_tx, _event_rx) = mpsc::channel();
+    let host = Host::new(move |sid, ev| { let _ = event_tx.send((sid, ev)); });
+    let (worker_tx, _worker_rx) = mpsc::channel();
+    let (_worker_done_tx, worker_done_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx, epoch: 9, done: worker_done_rx });
+    host.current.store(78, Ordering::SeqCst);
+    host.release_confirmed.store(77, Ordering::SeqCst);
+    let guard = EndGuard {
+        _done: done_tx, epoch: 9,
+        worker: Arc::downgrade(&host.worker),
+        current: host.current.clone(), release_confirmed: host.release_confirmed.clone(), on_event: host.on_event.clone(),
+    };
+    drop(guard);
+    assert!(done_rx.try_recv().is_err(), "Closed A не подтверждает освобождение B");
 }
 
 #[test]

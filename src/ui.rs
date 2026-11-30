@@ -220,7 +220,7 @@ pub(crate) const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Вкладка «Агенты»", "Запуск Fleet-сервера, файл подключения, зарегистрированные устройства, ручное подтверждение и локальный тестовый стенд. Сервер запускается только вручную."),
         ("Файл .fleet", "Экспортируется на вкладке «Агенты» и импортируется в Presentator Agent. Содержит адрес Controller, сертификат, fingerprint и приглашение."),
         ("Доверие", "После регистрации каждый Agent использует индивидуальный DPAPI-секрет. Повторное подключение не требует файла; удаление требует новой регистрации."),
-        ("Удалённый показ", "Управление презентациями на Agent находится в разработке. Локальный показ Controller от этого не зависит."),
+        ("Удалённый показ", "В «Цели показа» выберите этот компьютер, отдельных или всех Agent, затем «Запустить группу». Назад, Вперёд и номер слайда работают без локального показа; «Синхронизировать» догоняет отставшие устройства."),
     ]),
     ("Настройки Controller", &[
         ("Монитор для показа", "Основной или любой из подключённых мониторов этого компьютера. Отключили выбранный — показ идёт на основном."),
@@ -242,11 +242,11 @@ pub(crate) fn typed_digits(ctx: &egui::Context) -> (String, bool) {
 }
 
 /// Клавиши управления показом — общие для главного окна и сцены. Esc обрабатывает только сцена (`esc_press`).
-pub(crate) fn nav_keys(ctx: &egui::Context, view: &StateMsg) -> Vec<Cmd> {
+pub(crate) fn nav_keys(ctx: &egui::Context, view: &StateMsg, group_active: bool) -> Vec<Cmd> {
     use egui::Key;
     let mut out = Vec::new();
     ctx.input(|i| {
-        let active = view.active.is_some();
+        let active = view.active.is_some() || group_active;
         if active {
             if i.key_pressed(Key::Space) {
                 out.push(Cmd::Play);
@@ -661,9 +661,24 @@ impl App {
     }
 
     pub(crate) fn bottom_bar(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
-        let active = view.active.is_some();
+        let group = self.show_control.active().map(|active| {
+            (active.material.name.clone(), active.target_slide, active.total_slides, active.closing)
+        });
+        let group_active = group.is_some();
+        let local_independent = group_active
+            && self.session.show.is_some()
+            && !self.fleet_group_takes_input();
+        let active = view.active.is_some() || group_active;
         // Статус — отдельная строка на всю ширину: не наезжает на кнопки обратным ростом.
-        let (summary, color) = if let Some(video) = &view.video {
+        let (summary, color) = if let Some((name, target, total, closing)) = group {
+            if !self.ui.goto_buf.is_empty() {
+                (format!("К слайду {} — Enter", self.ui.goto_buf), GREEN)
+            } else {
+                let total = total.map(|total| total.to_string()).unwrap_or_else(|| "?".into());
+                let prefix = if closing { format!("Закрытие группы «{name}»") } else { format!("Группа «{name}»") };
+                (format!("{prefix} · Слайд {target} / {total}"), ui_ink())
+            }
+        } else if let Some(video) = &view.video {
             let (text, color) = video_label(video);
             (format!("Видео · {text}"), color)
         } else if view.active.and_then(|id| view.items.iter().find(|item| item.id == id))
@@ -694,6 +709,19 @@ impl App {
             if ui.add_enabled(active, cbutton("Вперёд ▶", GRAY)).clicked() {
                 self.act(Cmd::Next);
             }
+            if local_independent {
+                ui.separator();
+                ui.label(RichText::new("Группа").color(ui_muted()));
+                if ui.add_enabled(group_active, cbutton("◀", GRAY)).on_hover_text("Предыдущий слайд группы").clicked() {
+                    self.show_prev();
+                }
+                if ui.add_enabled(group_active, cbutton("▶", GRAY)).on_hover_text("Следующий слайд группы").clicked() {
+                    self.show_next();
+                }
+                if ui.add_enabled(group_active, cbutton("Синхр.", BLUE)).on_hover_text("Синхронизировать группу").clicked() {
+                    self.show_synchronize();
+                }
+            }
             let sel = self.ui.selected.and_then(|id| view.items.iter().find(|i| i.id == id)).filter(|i| i.ready);
             if ui.add_enabled(sel.is_some(), cbutton("▶ Показать", if sel.is_some() { BLUE } else { GRAY })).clicked() {
                 self.act(Cmd::Open { id: sel.unwrap().id });
@@ -721,11 +749,11 @@ impl App {
             let remote_selected = self.ui.selected.and_then(|id| view.items.iter().find(|i| i.id == id)).is_some_and(|i| {
                 i.ready && fleet::transfer::is_powerpoint_name(&i.name)
             });
-            if ui.add_enabled(remote_selected, cbutton("Запустить на Agent", BLUE)).clicked() {
+            if ui.add_enabled(remote_selected, cbutton("Запустить группу", BLUE)).clicked() {
                 self.fleet_open_selected_presentation();
             }
-            let remote_active = self.fleet.controller.presentations.values().any(|s| s.phase.is_active());
-            if ui.add_enabled(remote_active, cbutton("Закрыть на Agent", GRAY)).clicked() {
+            let remote_active = group_active || self.show_control.retired().next().is_some();
+            if ui.add_enabled(remote_active, cbutton("Закрыть группу", GRAY)).clicked() {
                 self.fleet_close_presentations();
             }
         });
@@ -1183,7 +1211,8 @@ impl App {
                     m.surrender_focus(id);
                 }
             });
-            for cmd in nav_keys(ctx, view) {
+            let group_active = self.fleet_group_takes_input();
+            for cmd in nav_keys(ctx, view, group_active) {
                 self.act(cmd);
             }
         }
@@ -1198,11 +1227,13 @@ impl App {
     /// Номер слайда с клавиатуры, как в PowerPoint: цифры, затем Enter. Работает в главном окне
     /// и на экране показа. Возвращает true, если Enter ушёл на переход к слайду.
     pub(crate) fn goto_typed(&mut self, digits: &str, enter: bool, view: &StateMsg) -> bool {
-        if view.active.is_none() || view.video.is_some() || self.ui.goto_at.is_some_and(|t| t.elapsed() > GOTO_TIMEOUT) {
+        let group_active = self.fleet_group_takes_input();
+        let navigation_active = view.active.is_some() || group_active;
+        if !navigation_active || (view.video.is_some() && !group_active) || self.ui.goto_at.is_some_and(|t| t.elapsed() > GOTO_TIMEOUT) {
             self.ui.goto_buf.clear();
             self.ui.goto_at = None;
         }
-        if view.active.is_some() && view.video.is_none() && !digits.is_empty() {
+        if navigation_active && (view.video.is_none() || group_active) && !digits.is_empty() {
             self.ui.goto_buf.push_str(digits);
             self.ui.goto_buf.truncate(4);
             self.ui.goto_at = Some(Instant::now());
@@ -1217,6 +1248,18 @@ impl App {
 
     /// Перейти к слайду с номером `n` (с единицы).
     pub(crate) fn goto_number(&mut self, n: &str, view: &StateMsg) {
+        if self.fleet_group_takes_input() {
+            let total = self.show_control.active().and_then(|active| active.total_slides);
+            match n.parse::<u32>() {
+                Ok(number) if number >= 1 && total.is_none_or(|total| number <= total) => self.show_go_to(number),
+                _ if n.is_empty() => {}
+                _ => self.ui.status = match total {
+                    Some(total) => format!("Нет слайда {n}: в презентации {total} слайдов"),
+                    None => format!("Некорректный номер слайда: {n}"),
+                },
+            }
+            return;
+        }
         match n.parse::<usize>() {
             Ok(n) if n >= 1 && n <= view.pages => self.act(Cmd::GoTo { page: n - 1 }),
             _ if n.is_empty() => {}

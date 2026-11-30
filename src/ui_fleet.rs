@@ -11,6 +11,8 @@ const PRESENTATION_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const PRESENTATION_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const PRESENTATION_CLOSE_TIMEOUT: Duration = Duration::from_secs(45);
 
+type RetiredRow = (String, u64, String, Option<u32>, Option<u32>, bool, Option<String>);
+
 fn pending_matches(pending: &fleet::PendingPresentation, session_id: u64, operation_id: u64, show_id: u64) -> bool {
     pending.session_id == session_id
         && pending.operation_id == operation_id
@@ -165,6 +167,7 @@ impl App {
                     self.fleet.registry.mark_all_offline("сервер недоступен");
                     self.fleet.controller.control_pending.clear();
                     self.fleet.controller.pending_presentations.clear();
+                    self.show_control.revoke_sessions();
                     self.fleet.controller.handle = None;
                     self.fleet.controller.rx = None;
                 }
@@ -173,10 +176,12 @@ impl App {
                     self.fleet.registry.mark_all_offline("сервер остановлен");
                     self.fleet.controller.control_pending.clear();
                     self.fleet.controller.pending_presentations.clear();
+                    self.show_control.revoke_sessions();
                     self.fleet.controller.handle = None;
                     self.fleet.controller.rx = None;
                 }
                 FleetEvent::AgentUpsert(rec) => {
+                    self.show_control.authorize_session(&rec.agent_id, rec.session_id);
                     if self
                         .fleet
                         .controller
@@ -191,6 +196,7 @@ impl App {
                     self.fleet.registry.upsert(rec)
                 }
                 FleetEvent::AgentActivity { agent_id, session_id, heartbeat } => {
+                    self.show_control.authorize_session(&agent_id, session_id);
                     self.fleet.registry.apply_activity(&agent_id, session_id, heartbeat);
                 }
                 FleetEvent::AgentOffline { agent_id, session_id, error } => {
@@ -229,11 +235,16 @@ impl App {
                         .find(|a| a.agent_id == agent_id)
                         .map(|a| a.session_id);
                     if current == Some(session_id) {
+                        let mut open_rejected = false;
                         if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
                             if pending_matches(pending, session_id, operation_id, show_id) {
+                                open_rejected = pending.kind == fleet::PendingPresentationKind::Open;
                                 pending.accepted = false;
                                 pending.error = Some(error.clone());
                             }
+                        }
+                        if open_rejected {
+                            self.show_control.on_open_error(&agent_id, session_id, show_id, error.clone());
                         }
                         self.show_control.on_reject(&agent_id, session_id, operation_id, error.clone());
                         jlog!(
@@ -261,6 +272,7 @@ impl App {
                             }
                         }
                         let previous = self.fleet.controller.presentations.get(&agent_id);
+                        let release_of_other = fleet::protocol::is_release_of_other_show(previous, &status);
                         if preserves_shown_state(previous, &status) {
                             // Ошибка новой операции не подменяет фактический Shown A.
                             if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
@@ -272,8 +284,12 @@ impl App {
                                         .unwrap_or_else(|| "новая операция отклонена; прежний показ сохранён".into()),
                                 );
                             }
+                        }
+                        if release_of_other {
+                            // Idle/Failed A подтверждает освобождение retired, но
+                            // текущий B остаётся в snapshot и GUI.
                             jlog!(
-                                "[FleetController] PRESENTATION_RESULT_WITHOUT_STATE agent={agent_id} operation={} show={} previous_show={}",
+                                "[FleetController] RELEASE_OF_OTHER_SHOW agent={agent_id} operation={} show={} current_show={}",
                                 status.operation_id,
                                 status.show_id,
                                 previous.map_or(0, |p| p.show_id)
@@ -736,73 +752,94 @@ impl App {
             return;
         }
         let group_id = next_presentation_id();
+        // Прежний локальный показ закрывается только если это действительно
+        // участник прежней группы, а не независимый материал.
+        let old_local_group = self.local_group_show_gen();
         let plan = self.show_control.start(group_id, file.clone(), seeds.clone());
-        if plan.close_local {
+        if plan.close_local
+            && old_local_group.is_some_and(|gen| self.session.show.as_ref().is_some_and(|show| show.gen == gen))
+        {
             self.close_show();
         }
-        for old in plan.close {
-            if let Some(handle) = &self.fleet.controller.handle {
-                let operation_id = next_presentation_id();
-                let _ = handle.close_presentation(vec![(old.agent_id.clone(), old.session_id)], operation_id, old.show_id);
-            }
-        }
         let now = Instant::now();
+        let (close_sent, close_failed) = self.dispatch_close_targets(plan.close, now);
         let mut sent = 0usize;
         for seed in seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET) {
             let operation_id = next_presentation_id();
-            if let Some(handle) = &self.fleet.controller.handle {
-                match handle.open_presentation(vec![(seed.agent_id.clone(), seed.session_id)], operation_id, seed.show_id, file.clone()) {
-                    Ok(()) => sent += 1,
-                    Err(error) => {
-                        skipped += 1;
-                        jlog!("[FleetController] PRESENTATION_OPEN_FAILED agent={} reason={error}", seed.agent_id);
-                    }
+            let result = self.fleet.controller.handle.as_ref().map_or_else(
+                || Err("Fleet-сервер не запущен".to_string()),
+                |handle| handle.open_presentation(
+                    vec![(seed.agent_id.clone(), seed.session_id)],
+                    operation_id,
+                    seed.show_id,
+                    file.clone(),
+                ),
+            );
+            match result {
+                Ok(()) => {
+                    sent += 1;
+                    self.fleet.controller.pending_presentations.insert(seed.agent_id.clone(), fleet::PendingPresentation {
+                        session_id: seed.session_id,
+                        operation_id,
+                        show_id: seed.show_id,
+                        kind: fleet::PendingPresentationKind::Open,
+                        accepted: false,
+                        ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
+                        result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    skipped += 1;
+                    self.show_control.on_open_error(&seed.agent_id, seed.session_id, seed.show_id, error.clone());
+                    jlog!("[FleetController] PRESENTATION_OPEN_FAILED agent={} reason={error}", seed.agent_id);
                 }
             }
-            self.fleet.controller.pending_presentations.insert(seed.agent_id.clone(), fleet::PendingPresentation {
-                session_id: seed.session_id,
-                operation_id,
-                show_id: seed.show_id,
-                kind: fleet::PendingPresentationKind::Open,
-                accepted: false,
-                ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
-                result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
-                error: None,
-            });
         }
         if local {
             self.act(Cmd::Open { id });
             if let Some(show) = &self.session.show {
-                self.show_control.on_local_position(Some(show.page as u32 + 1), Some(show.pages.max(1) as u32), now);
+                self.show_control.on_local_position(
+                    show.gen,
+                    fleet::protocol::PresentationPhase::Preparing,
+                    None,
+                    Some(show.pages.max(1) as u32),
+                    now,
+                );
             }
         }
-        self.ui.status = if skipped == 0 {
-            format!("Группа {group_id}: запуск отправлен на {sent} Agent; локальный показ: {}", if local { "да" } else { "нет" })
+        self.ui.status = if skipped == 0 && close_failed == 0 {
+            format!("Группа {group_id}: запуск отправлен на {sent} Agent; локальный показ: {}; прежние закрытия: {close_sent}", if local { "да" } else { "нет" })
         } else {
-            format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}")
+            format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
         };
     }
 
-    pub(crate) fn fleet_close_presentations(&mut self) {
-        let plan = self.show_control.close_active();
-        if plan.close.is_empty() && !plan.close_local {
-            self.ui.status = "Нет активной группы показа".into();
-            return;
-        }
-        if plan.close_local {
-            self.close_show();
-        }
-        let operation_id = next_presentation_id();
+    fn dispatch_close_targets(&mut self, targets: Vec<show_coordinator::SlideCommand>, now: Instant) -> (usize, usize) {
         let mut sent = 0usize;
         let mut failed = 0usize;
-        let now = Instant::now();
-        for target in plan.close {
-            let Some(handle) = &self.fleet.controller.handle else { continue };
-            match handle.close_presentation(
-                vec![(target.agent_id.clone(), target.session_id)],
-                operation_id,
-                target.show_id,
-            ) {
+        for target in targets {
+            let current = self.fleet.registry.get(&target.agent_id).map(|record| record.session_id);
+            if current != Some(target.session_id) {
+                failed += 1;
+                jlog!(
+                    "[FleetController] STALE_CLOSE_DROPPED agent={} session={} current={current:?} show={}",
+                    target.agent_id,
+                    target.session_id,
+                    target.show_id
+                );
+                continue;
+            }
+            let operation_id = next_presentation_id();
+            let result = self.fleet.controller.handle.as_ref().map_or_else(
+                || Err("Fleet-сервер не запущен".to_string()),
+                |handle| handle.close_presentation(
+                    vec![(target.agent_id.clone(), target.session_id)],
+                    operation_id,
+                    target.show_id,
+                ),
+            );
+            match result {
                 Ok(()) => {
                     sent += 1;
                     self.fleet.controller.pending_presentations.insert(target.agent_id.clone(), fleet::PendingPresentation {
@@ -816,19 +853,121 @@ impl App {
                         error: None,
                     });
                 }
-                Err(_) => failed += 1,
+                Err(error) => {
+                    failed += 1;
+                    jlog!("[FleetController] PRESENTATION_CLOSE_FAILED agent={} show={} reason={error}", target.agent_id, target.show_id);
+                }
             }
         }
+        (sent, failed)
+    }
+
+    pub(crate) fn fleet_close_presentations(&mut self) {
+        if self.show_control.active().is_none() && self.show_control.retired().next().is_none() {
+            self.ui.status = "Нет активной группы показа".into();
+            return;
+        }
+        let local_group = self.local_group_show_gen();
+        let plan = self.show_control.close_active();
+        if plan.close_local {
+            if local_group.is_some_and(|gen| self.session.show.as_ref().is_some_and(|show| show.gen == gen)) {
+                // Закрывается именно локальный участник группы; посторонний
+                // локальный показ эта команда не затрагивает.
+                self.close_show();
+            } else if let Some(gen) = self.show_control.local_close_target() {
+                if self.ppt.closed_gens.contains(&gen) || !self.ppt.opened_gens.contains(&gen) {
+                    self.show_control.confirm_local_closed(gen);
+                } else {
+                    // Повторный Close после CloseFailed: отправляем закрытие
+                    // конкретного поколения ещё раз, не считая его успешным.
+                    self.ppt.host.close_generation(gen);
+                    jlog!("[PptLaunch] gen={gen} LocalCloseRetry");
+                }
+            }
+        }
+        let now = Instant::now();
+        let (sent, failed) = self.dispatch_close_targets(plan.close, now);
         self.ui.status = if failed == 0 {
-            format!("Закрытие группы отправлено: {sent} Agent; локальное закрытие: {}", if plan.close_local { "да" } else { "нет" })
+            format!("Закрытие группы отправлено: {sent} Agent; локальное закрытие: {}; неподтверждённые показы сохранены в списке", if plan.close_local { "да" } else { "нет" })
         } else {
-            format!("Закрытие группы: {sent}; ошибок очереди: {failed}")
+            format!("Закрытие группы: {sent}; ошибок очереди: {failed}; повтор доступен")
         };
+    }
+
+    /// Поколение локального показа, который принадлежит активной группе.
+    /// Материал сверяется по SHA-256, когда снимок синхронизации доступен;
+    /// сама generation уникальна и не переиспользуется новым показом.
+    pub(crate) fn local_group_show_gen(&self) -> Option<u64> {
+        let show = self.session.show.as_ref().filter(|show| Show::is_ppt(show))?;
+        let active = self.show_control.active()?;
+        let local = active.participants.get(show_coordinator::LOCAL_TARGET)?;
+        if local.show_id != show.gen {
+            return None;
+        }
+        let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else {
+            return Some(show.gen);
+        };
+        match snapshot.materials.get(&format!("i:{}", show.id)).and_then(|material| material.file.as_ref()) {
+            Some(material) => material
+                .sha256
+                .eq_ignore_ascii_case(&active.material.sha256)
+                .then_some(show.gen),
+            None => Some(show.gen),
+        }
+    }
+
+    /// Поколение локального участника группы независимо от текущего показа.
+    pub(crate) fn local_group_participant_gen(&self) -> Option<u64> {
+        self.show_control
+            .active()
+            .and_then(|active| active.participants.get(show_coordinator::LOCAL_TARGET))
+            .map(|local| local.show_id)
+    }
+
+    /// Команда клавиатуры управляет группой, только если локальный показ не
+    /// является независимым посторонним материалом.
+    pub(crate) fn fleet_group_takes_input(&self) -> bool {
+        if self.show_control.active().is_none() {
+            return false;
+        }
+        match self.session.show.as_ref() {
+            Some(show) => self.local_group_show_gen() == Some(show.gen),
+            None => true,
+        }
+    }
+
+    /// Закрытие локального участника подтверждено COM-событием.
+    pub(crate) fn local_group_closed(&mut self, show_id: u64) {
+        if let Some(active) = self.show_control.active() {
+            if let Some(local) = active.participants.get(show_coordinator::LOCAL_TARGET) {
+                if local.show_id == show_id {
+                    if active.closing {
+                        self.show_control.confirm_local_closed(show_id);
+                    } else {
+                        self.show_control.local_ended(show_id);
+                    }
+                    return;
+                }
+            }
+        }
+        if self.show_control.has_retired_local(show_id) {
+            self.show_control.confirm_local_closed(show_id);
+        }
     }
 
     fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
         let mut failed = 0usize;
         for command in plan.commands {
+            let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
+            if current != Some(command.session_id) {
+                failed += 1;
+                jlog!(
+                    "[FleetController] STALE_NAVIGATION_DROPPED agent={} session={} current={current:?}",
+                    command.agent_id,
+                    command.session_id
+                );
+                continue;
+            }
             if let Some(handle) = &self.fleet.controller.handle {
                 if handle
                     .go_to_slide(
@@ -843,13 +982,25 @@ impl App {
                 }
             }
         }
-        if let Some(number) = plan.local_target {
-            if self.session.show.as_ref().is_some_and(Show::is_ppt) {
-                self.ppt.host.goto(number as usize);
-            }
+        if plan.local_target.is_some() {
+            self.pump_local_goto();
         }
         if failed > 0 {
             self.ui.status = format!("Не удалось отправить переход {failed} устройствам");
+        }
+    }
+
+    /// Один проверяемый COM-переход локального участника за раз. Новая цель
+    /// остаётся в координаторе и отправляется после GotoCompleted предыдущей.
+    fn pump_local_goto(&mut self) {
+        let Some(show_id) = self.local_group_show_gen() else { return };
+        if self.ppt.goto_in_flight.is_some() {
+            return;
+        }
+        let Some((operation_id, slide)) = self.show_control.take_local_command() else { return };
+        match self.ppt.host.goto_checked(show_id, operation_id, slide as usize) {
+            Ok(()) => self.ppt.goto_in_flight = Some((show_id, operation_id)),
+            Err(error) => self.show_control.on_local_goto_result(show_id, operation_id, Err(error)),
         }
     }
 
@@ -857,7 +1008,10 @@ impl App {
         let now = Instant::now();
         let mut next = || next_presentation_id();
         match self.show_control.next(now, &mut next) {
-            Ok(plan) => self.dispatch_navigation_plan(plan),
+            Ok(plan) => {
+                self.ui.status.clear();
+                self.dispatch_navigation_plan(plan);
+            }
             Err(error) => self.ui.status = error,
         }
     }
@@ -866,7 +1020,10 @@ impl App {
         let now = Instant::now();
         let mut next = || next_presentation_id();
         match self.show_control.prev(now, &mut next) {
-            Ok(plan) => self.dispatch_navigation_plan(plan),
+            Ok(plan) => {
+                self.ui.status.clear();
+                self.dispatch_navigation_plan(plan);
+            }
             Err(error) => self.ui.status = error,
         }
     }
@@ -875,8 +1032,27 @@ impl App {
         let now = Instant::now();
         let mut next = || next_presentation_id();
         match self.show_control.go_to(number, now, &mut next) {
-            Ok(plan) => self.dispatch_navigation_plan(plan),
+            Ok(plan) => {
+                self.ui.status.clear();
+                self.dispatch_navigation_plan(plan);
+            }
             Err(error) => self.ui.status = error,
+        }
+    }
+
+    /// End: последний слайд известного размера группы. При неизвестном
+    /// количестве слайдов переход не выдумывается.
+    pub(crate) fn show_go_to_last(&mut self) {
+        let Some(active) = self.show_control.active() else {
+            self.ui.status = "Нет активной группы показа".into();
+            return;
+        };
+        match active.total_slides {
+            Some(total) if total >= 1 => self.show_go_to(total),
+            _ => {
+                self.ui.status =
+                    "Количество слайдов группы ещё неизвестно; дождитесь подтверждения позиции".into();
+            }
         }
     }
 
@@ -916,6 +1092,7 @@ impl App {
                     self.show_control.select_all(records.iter().map(|record| record.agent_id.clone()), select_all);
                 }
                 ui.separator();
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
                 for record in records {
                     let mut selected = self.show_control.selected_targets().contains(&record.agent_id);
                     let ready = material.and_then(|material| material.agents.get(&record.agent_id)).is_some_and(|state| state.ready);
@@ -949,18 +1126,20 @@ impl App {
                         );
                     });
                 }
+                });
                 if let Some(active) = self.show_control.active() {
                     ui.separator();
                     ui.label(
                         RichText::new(format!(
-                            "Активная группа {} · целевой слайд {} / {}",
-                            active.group_id,
+                            "Активная группа «{}» · целевой слайд {} / {}",
+                            active.material.name,
                             active.target_slide,
                             active.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
                         ))
                         .size(11.0)
                         .color(ui_ink()),
-                    );
+                    )
+                    .on_hover_text(format!("group_id {}", active.group_id));
                     for participant in active.participants.values() {
                         let name = if participant.agent_id == show_coordinator::LOCAL_TARGET {
                             "Этот компьютер"
@@ -986,22 +1165,99 @@ impl App {
                             ui.label(RichText::new(error).size(10.0).color(RED));
                         }
                     }
-                    if ui.add(cbutton("Синхронизировать", BLUE)).clicked() {
+                    if ui.add_enabled(!active.closing, cbutton("Синхронизировать", BLUE)).clicked() {
                         self.show_synchronize();
+                    }
+                }
+                let retired: Vec<RetiredRow> = self
+                    .show_control
+                    .retired()
+                    .map(|old| {
+                        let participant = &old.participant;
+                        let name = if participant.agent_id == show_coordinator::LOCAL_TARGET {
+                            "Этот компьютер".to_string()
+                        } else {
+                            self.fleet.registry.get(&participant.agent_id)
+                                .map(|record| record.name.clone())
+                                .unwrap_or_else(|| participant.agent_id.clone())
+                        };
+                        (
+                            name,
+                            participant.show_id,
+                            old.material.name.clone(),
+                            participant.current_slide,
+                            participant.total_slides,
+                            participant.online,
+                            participant.error.clone(),
+                        )
+                    })
+                    .collect();
+                if !retired.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Прежние показы, ожидающие подтверждённого закрытия").size(11.0).color(INSERT));
+                    for (name, show_id, material, current, total, online, error) in retired {
+                        let current = current.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into());
+                        let total = total.map(|total| total.to_string()).unwrap_or_else(|| "?".into());
+                        let connection = if online { "ожидание закрытия" } else { "нет соединения; показ может быть активен" };
+                        ui.label(RichText::new(format!("{name} — {material} · показ {show_id} · {current}/{total} · {connection}"))
+                            .size(10.5).color(INSERT));
+                        if let Some(error) = error {
+                            ui.label(RichText::new(error).size(10.0).color(RED));
+                        }
                     }
                 }
             });
     }
 
     pub(crate) fn show_control_tick(&mut self) {
-        self.show_control.expire(Instant::now());
-        if let Some(show) = &self.session.show {
-            self.show_control.on_local_position(
-                Some(show.page as u32 + 1),
-                Some(show.pages.max(1) as u32),
-                Instant::now(),
+        let now = Instant::now();
+        self.show_control.expire(now);
+        let active_closing = self.show_control.active().is_some_and(|active| active.closing);
+        if let Some(gen) = self.local_group_show_gen() {
+            let (phase, pages) = self.session.show.as_ref().map_or(
+                (fleet::protocol::PresentationPhase::Preparing, 1),
+                |show| {
+                    let phase = match &show.kind {
+                        ShowKind::Ppt(ppt) if matches!(ppt.phase, PptPhase::Shown | PptPhase::RestoreReveal(_)) => {
+                            fleet::protocol::PresentationPhase::Shown
+                        }
+                        _ => fleet::protocol::PresentationPhase::Preparing,
+                    };
+                    (phase, show.pages.max(1))
+                },
             );
+            // Начальное Show.page = 0 не выдаётся за подтверждённый слайд 1:
+            // до первого COM Pos позиция неизвестна.
+            let current = if phase == fleet::protocol::PresentationPhase::Shown {
+                self.ppt.pos.and_then(|(pos_gen, current, _)| {
+                    (pos_gen == gen && current > 0).then_some(current)
+                })
+            } else {
+                None
+            };
+            let total = self
+                .ppt
+                .pos
+                .filter(|(pos_gen, _, total)| *pos_gen == gen && *total > 0)
+                .map(|(_, _, total)| total)
+                .or_else(|| u32::try_from(pages).ok());
+            self.show_control.on_local_position(gen, phase, current, total, now);
+        } else if self.session.show.is_some() {
+            // Независимый материал заменил локального участника группы:
+            // группа продолжает удалённый показ и не закрывает новый материал.
+            self.show_control.local_replaced();
+        } else if let Some(gen) = self.local_group_participant_gen() {
+            let no_live_document = self.ppt.closed_gens.contains(&gen)
+                || !self.ppt.opened_gens.contains(&gen);
+            if no_live_document {
+                if active_closing {
+                    self.show_control.confirm_local_closed(gen);
+                } else {
+                    self.show_control.local_ended(gen);
+                }
+            }
         }
+        self.pump_local_goto();
     }
 
     fn fleet_presentation_pending_tick(&mut self) {
@@ -1039,6 +1295,8 @@ impl App {
         if pending > 0 { parts.push(format!("ожидает подтверждения: {pending}")); }
         if pending_errors > 0 { parts.push(format!("не подтверждено: {pending_errors}")); }
         if unconfirmed > 0 { parts.push(format!("состояние не подтверждено: {unconfirmed}")); }
+        let retired = self.show_control.retired().count();
+        if retired > 0 { parts.push(format!("прежние показы без подтверждённого закрытия: {retired}")); }
         if let Some((synced, total)) = self.show_control.sync_summary() {
             parts.push(format!("синхронизировано {synced} из {total}"));
         }
@@ -2851,6 +3109,23 @@ mod tests {
         assert!(!preserves_shown_state(Some(&a), &presentation(10, PresentationPhase::Failed, true)));
         assert!(!preserves_shown_state(Some(&presentation(10, PresentationPhase::Shown, false)), &b));
         assert!(!preserves_shown_state(None, &b));
+    }
+
+    #[test]
+    fn release_of_other_show_does_not_replace_current_b() {
+        let b = presentation(20, PresentationPhase::Shown, true);
+        let a_idle = presentation(10, PresentationPhase::Idle, true);
+        let a_failed = presentation(10, PresentationPhase::Failed, true);
+        assert!(crate::fleet::protocol::is_release_of_other_show(Some(&b), &a_idle));
+        assert!(crate::fleet::protocol::is_release_of_other_show(Some(&b), &a_failed));
+        assert!(!crate::fleet::protocol::is_release_of_other_show(Some(&b), &presentation(20, PresentationPhase::Idle, true)),
+            "Idle того же show_id — текущее состояние");
+        assert!(!crate::fleet::protocol::is_release_of_other_show(Some(&b), &presentation(21, PresentationPhase::Preparing, true)),
+            "подготовка нового показа заменяет текущий");
+        assert!(!crate::fleet::protocol::is_release_of_other_show(None, &a_idle));
+        let mut b_preparing = presentation(20, PresentationPhase::Preparing, true);
+        b_preparing.confirmed = false;
+        assert!(!crate::fleet::protocol::is_release_of_other_show(Some(&b_preparing), &a_idle));
     }
 
     #[test]

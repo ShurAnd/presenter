@@ -65,6 +65,10 @@ pub(crate) fn test_app() -> App {
             activate_seq: 0,
             activation_in_flight: None,
             auto_attempts: 0,
+            opened_gens: HashSet::new(),
+            closed_gens: HashSet::new(),
+            pos: None,
+            goto_in_flight: None,
             lost_since: None,
             focus_ok_since: None,
             auto_defer: None,
@@ -1282,6 +1286,39 @@ fn ui_goto_number_forwards_remote_command_without_changing_local_show() {
 }
 
 #[test]
+fn ui_remote_only_group_supports_next_prev_goto_and_typed_navigation() {
+    let mut a = test_app();
+    let file = fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() };
+    a.show_control.start(1, file.clone(), vec![show_coordinator::ParticipantSeed {
+        agent_id: "agent-a".into(), session_id: 7, show_id: 10, slide_sync: true,
+    }]);
+    let mut status = fleet::protocol::PresentationStatus::idle();
+    status.session_id = 7;
+    status.show_id = 10;
+    status.phase = fleet::protocol::PresentationPhase::Shown;
+    status.current_slide = Some(1);
+    status.total_slides = Some(10);
+    status.state_seq = 1;
+    status.file = Some(file);
+    a.show_control.on_status("agent-a", &status, Instant::now());
+
+    a.act(Cmd::Next);
+    assert_eq!(a.show_control.active().unwrap().target_slide, 2);
+    assert!(a.session.show.is_none());
+    a.act(Cmd::Prev);
+    assert_eq!(a.show_control.active().unwrap().target_slide, 1);
+    let view = a.view();
+    assert!(view.active.is_none());
+    a.goto_number("7", &view);
+    assert_eq!(a.show_control.active().unwrap().target_slide, 7);
+    a.goto_number("11", &view);
+    assert_eq!(a.show_control.active().unwrap().target_slide, 7);
+    assert!(a.ui.status.contains("Нет слайда"));
+    assert!(a.goto_typed("8", true, &view));
+    assert_eq!(a.show_control.active().unwrap().target_slide, 8);
+}
+
+#[test]
 fn ui_draw_empty_list_and_basic_controls_without_native_window() {
     let mut a = test_app();
     stage7_frame(&mut a, |a, ui, state| {
@@ -1602,7 +1639,7 @@ fn stage7_key_commands(view: &StateMsg, keys: &[egui::Key], modifiers: egui::Mod
         key, physical_key: None, pressed: true, repeat: false, modifiers,
     }).collect();
     let mut cmds = Vec::new();
-    let _ = ctx.run(raw, |ctx| cmds = nav_keys(ctx, view));
+    let _ = ctx.run(raw, |ctx| cmds = nav_keys(ctx, view, false));
     cmds
 }
 
@@ -1622,6 +1659,22 @@ fn ui_keyboard_navigation_next_prev_zoom_and_home_end() {
     assert!(cmds.iter().any(|c| matches!(c, Cmd::GoTo { page: 0 })));
     assert!(cmds.iter().any(|c| matches!(c, Cmd::GoTo { page: usize::MAX })));
     assert!(cmds.iter().any(|c| matches!(c, Cmd::Play)));
+}
+
+#[test]
+fn ui_keyboard_navigation_works_for_remote_group_without_local_show() {
+    let mut state = stage7_remote_pdf(0, 10);
+    state.active = None;
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events = [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Home].iter().map(|&key| {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }).collect();
+    let mut cmds = Vec::new();
+    let _ = ctx.run(raw, |ctx| cmds = nav_keys(ctx, &state, true));
+    assert!(cmds.iter().any(|cmd| matches!(cmd, Cmd::Next)));
+    assert!(cmds.iter().any(|cmd| matches!(cmd, Cmd::Prev)));
+    assert!(cmds.iter().any(|cmd| matches!(cmd, Cmd::GoTo { page: 0 })));
 }
 
 #[test]
@@ -3749,4 +3802,273 @@ fn paused_or_zoomed_show_does_not_auto_restore() {
     a.session.show.as_mut().unwrap().zoom = 2.0;
     a.maybe_auto_restore_with(Instant::now(), "Office", false);
     assert_eq!(a.ppt.auto_attempts, 0, "во время увеличения авто-восстановление выключено");
+}
+
+// Stage 5.1: маршрутизация локального показа и группы, Home/End и проверяемый
+// локальный переход. Без реального PowerPoint, окна и сети.
+fn stage51_group_file() -> fleet::protocol::FileMeta {
+    fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() }
+}
+
+fn stage51_remote_seed() -> show_coordinator::ParticipantSeed {
+    show_coordinator::ParticipantSeed {
+        agent_id: "agent-a".into(),
+        session_id: 7,
+        show_id: 10,
+        slide_sync: true,
+    }
+}
+
+fn stage51_local_seed(show_id: u64) -> show_coordinator::ParticipantSeed {
+    show_coordinator::ParticipantSeed {
+        agent_id: show_coordinator::LOCAL_TARGET.into(),
+        session_id: 0,
+        show_id,
+        slide_sync: true,
+    }
+}
+
+fn stage51_group_shown(app: &mut App, total: u32) {
+    let mut status = fleet::protocol::PresentationStatus::idle();
+    status.session_id = 7;
+    status.show_id = 10;
+    status.phase = fleet::protocol::PresentationPhase::Shown;
+    status.current_slide = Some(1);
+    status.total_slides = Some(total);
+    status.state_seq = 1;
+    status.file = Some(stage51_group_file());
+    app.show_control.on_status("agent-a", &status, Instant::now());
+}
+
+#[test]
+fn stage51_independent_local_pdf_is_not_captured_by_remote_group() {
+    let mut a = test_app();
+    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    open_pdf(&mut a, 21, 5);
+    a.act(Cmd::GoTo { page: 2 });
+    assert_eq!(a.session.show.as_ref().unwrap().page, 2, "локальный PDF получил команду");
+    assert_eq!(a.show_control.active().unwrap().target_slide, 1, "группа не перехватила GoTo");
+}
+
+#[test]
+fn stage51_independent_local_video_is_not_captured_by_remote_group() {
+    let mut a = test_app();
+    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    stage8_video(&mut a, 22);
+    a.act(Cmd::GoTo { page: 3 });
+    assert!(a.session.show.is_some());
+    assert_eq!(a.show_control.active().unwrap().target_slide, 1, "видео не управляет группой");
+}
+
+#[test]
+fn stage51_independent_local_powerpoint_is_not_captured_by_remote_group() {
+    let mut a = test_app();
+    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    stage8_ppt(&mut a, 23);
+    a.act(Cmd::Next);
+    assert_eq!(a.show_control.active().unwrap().target_slide, 1, "локальный PPTX не управляет группой");
+    a.act(Cmd::Prev);
+    assert_eq!(a.show_control.active().unwrap().target_slide, 1);
+}
+
+#[test]
+fn stage51_group_close_does_not_close_independent_local_show() {
+    let mut a = test_app();
+    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    open_pdf(&mut a, 24, 5);
+    a.fleet_close_presentations();
+    assert!(a.session.show.is_some(), "посторонний локальный PDF не закрыт");
+    assert!(a.show_control.active().unwrap().closing, "удалённая группа закрывается");
+}
+
+#[test]
+fn stage51_local_close_does_not_close_remote_group() {
+    let mut a = test_app();
+    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    open_pdf(&mut a, 25, 5);
+    a.act(Cmd::Close);
+    assert!(a.session.show.is_none());
+    assert!(a.show_control.active().is_some());
+    assert!(!a.show_control.active().unwrap().closing);
+}
+
+#[test]
+fn stage51_replaced_local_member_becomes_independent_show() {
+    let mut a = test_app();
+    a.show_control.start(1, stage51_group_file(), vec![
+        stage51_remote_seed(),
+        stage51_local_seed(100),
+    ]);
+    open_pdf(&mut a, 26, 5);
+    a.show_control_tick();
+    let active = a.show_control.active().unwrap();
+    assert!(!active.participants.contains_key(show_coordinator::LOCAL_TARGET));
+    assert!(active.participants.contains_key("agent-a"));
+    assert!(a.session.show.is_some(), "новый локальный материал не закрыт");
+}
+
+#[test]
+fn stage51_plain_local_mode_without_fleet_still_navigates() {
+    let mut a = test_app();
+    open_pdf(&mut a, 27, 5);
+    a.act(Cmd::GoTo { page: 3 });
+    assert_eq!(a.session.show.as_ref().unwrap().page, 3);
+    a.act(Cmd::Close);
+    assert!(a.session.show.is_none());
+}
+
+#[test]
+fn stage51_group_home_end_unknown_total_and_range_are_safe() {
+    let mut a = test_app();
+    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    a.act(Cmd::GoTo { page: usize::MAX });
+    assert_eq!(a.show_control.active().unwrap().target_slide, 1);
+    assert!(a.ui.status.contains("неизвестно"), "явное сообщение при неизвестном количестве");
+    stage51_group_shown(&mut a, 10);
+    a.act(Cmd::GoTo { page: usize::MAX });
+    assert_eq!(a.show_control.active().unwrap().target_slide, 10, "End — последний слайд без переполнения");
+    a.act(Cmd::GoTo { page: 0 });
+    assert_eq!(a.show_control.active().unwrap().target_slide, 1, "Home — первый слайд");
+    let view = a.view();
+    a.goto_number("11", &view);
+    assert_eq!(a.show_control.active().unwrap().target_slide, 1);
+    assert!(a.ui.status.contains("Нет слайда"));
+    a.goto_number("5", &view);
+    assert_eq!(a.show_control.active().unwrap().target_slide, 5);
+}
+
+#[test]
+fn stage51_local_home_end_outside_group_keep_previous_behavior() {
+    let mut a = test_app();
+    open_pdf(&mut a, 28, 5);
+    a.act(Cmd::GoTo { page: usize::MAX });
+    assert_eq!(a.session.show.as_ref().unwrap().page, 4);
+    a.act(Cmd::GoTo { page: 0 });
+    assert_eq!(a.session.show.as_ref().unwrap().page, 0);
+}
+
+#[test]
+fn stage51_local_position_requires_com_and_does_not_trust_show_page_zero() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 29);
+    let gen = a.session.show_gen;
+    if let Some(ShowKind::Ppt(ppt)) = a.session.show.as_mut().map(|show| &mut show.kind) {
+        ppt.phase = PptPhase::Shown;
+    }
+    a.show_control.start(1, stage51_group_file(), vec![stage51_local_seed(gen)]);
+    a.show_control_tick();
+    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
+    assert_eq!(local.current_slide, None, "Show.page=0 не считается слайдом 1");
+    a.ppt.pos = Some((gen, 1, 10));
+    a.show_control_tick();
+    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
+    assert_eq!(local.current_slide, Some(1));
+    assert_eq!(local.phase, fleet::protocol::PresentationPhase::Shown);
+}
+
+#[test]
+fn stage51_local_goto_uses_checked_operation_and_waits_for_actual_position() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 30);
+    let gen = a.session.show_gen;
+    if let Some(ShowKind::Ppt(ppt)) = a.session.show.as_mut().map(|show| &mut show.kind) {
+        ppt.phase = PptPhase::Shown;
+    }
+    a.show_control.start(1, stage51_group_file(), vec![stage51_local_seed(gen)]);
+    a.ppt.pos = Some((gen, 1, 10));
+    a.show_control_tick();
+    a.act(Cmd::GoTo { page: 1 });
+    assert_eq!(a.show_control.active().unwrap().target_slide, 2);
+    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
+    let operation = local.pending.as_ref().expect("локальная цель сохранена").operation_id;
+    // В тестовом Host COM-поколение не открыто, поэтому проверяемый запрос
+    // завершается ошибкой, а не обычным неподтверждённым goto.
+    assert!(local.pending.as_ref().unwrap().error.is_some());
+    a.ppt.goto_in_flight = Some((gen, operation));
+    stage8_out(&mut a, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::GotoCompleted { request_id: operation, result: Ok(()) },
+    });
+    assert!(a.ppt.goto_in_flight.is_none(), "GotoCompleted освобождает только свой запрос");
+    assert!(a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET]
+        .pending.as_ref().is_some_and(|pending| pending.operation_id == operation),
+        "успех COM ещё не подтверждает фактическую позицию");
+    a.ppt.pos = Some((gen, 2, 10));
+    a.show_control_tick();
+    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
+    assert!(local.pending.is_none());
+    assert_eq!(local.current_slide, Some(2));
+}
+
+#[test]
+fn stage511_local_close_keeps_retired_a_until_closed_and_does_not_touch_b() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 31);
+    let gen_a = a.session.show_gen;
+    if let Some(ShowKind::Ppt(ppt)) = a.session.show.as_mut().map(|show| &mut show.kind) {
+        ppt.phase = PptPhase::Shown;
+    }
+    a.show_control.start(1, stage51_group_file(), vec![
+        stage51_remote_seed(),
+        stage51_local_seed(gen_a),
+    ]);
+    // COM Open был поставлен, но Closed ещё не подтверждён.
+    a.ppt.opened_gens.insert(gen_a);
+    a.ppt.pos = Some((gen_a, 1, 10));
+    a.show_control_tick();
+    a.close_show();
+    assert!(a.show_control.active().is_some(), "удалённая группа продолжает показ");
+    assert!(a.show_control.has_retired_local(gen_a), "A ждёт подтверждённого Closed");
+    assert!(a.session.show.is_none());
+
+    open_pdf(&mut a, 32, 5);
+    let gen_b = a.session.show_gen;
+    assert_ne!(gen_a, gen_b);
+    a.show_control_tick();
+    assert!(a.show_control.has_retired_local(gen_a), "позиция B не снимает учёт A");
+    assert_eq!(a.session.show.as_ref().map(|show| show.gen), Some(gen_b));
+
+    stage8_out(&mut a, Out::Ppt { gen: gen_a, ev: ppt::PptEvent::Closed });
+    assert!(!a.show_control.has_retired_local(gen_a), "поздний Closed A снимает только A");
+    assert_eq!(a.session.show.as_ref().map(|show| show.gen), Some(gen_b), "B не закрыт");
+}
+
+#[test]
+fn stage511_local_close_retry_target_is_the_unconfirmed_generation() {
+    let mut a = test_app();
+    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed(), stage51_local_seed(77)]);
+    a.ppt.opened_gens.insert(77);
+    a.show_control.local_replaced();
+    assert!(a.show_control.has_retired_local(77));
+    assert_eq!(a.show_control.local_close_target(), Some(77));
+    a.show_control.confirm_local_closed(77);
+    assert!(!a.show_control.has_retired_local(77));
+    assert_eq!(a.show_control.local_close_target(), None);
+}
+
+#[test]
+fn stage512_com_error_does_not_confirm_document_release() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 41);
+    let gen = a.session.show_gen;
+    a.ppt.opened_gens.insert(gen);
+    stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Error("COM error".into()) });
+    assert!(!a.ppt.closed_gens.contains(&gen), "общая ошибка COM не подтверждает Closed");
+    assert!(a.session.show.is_none());
+}
+
+#[test]
+fn stage512_new_generation_open_does_not_confirm_previous_document() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 42);
+    let gen_a = a.session.show_gen;
+    a.ppt.opened_gens.insert(gen_a);
+    stage8_ppt(&mut a, 43);
+    let gen_b = a.session.show_gen;
+    // B поставлен в COM Open, но A не получил Closed.
+    a.ppt.opened_gens.insert(gen_b);
+    assert!(!a.ppt.closed_gens.contains(&gen_a));
+    assert_ne!(gen_a, gen_b);
+    // Повторный Close адресуется именно A, даже если текущий B.
+    a.ppt.host.close_generation(gen_a);
 }

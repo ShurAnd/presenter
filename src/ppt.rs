@@ -30,6 +30,8 @@ pub enum PptEvent {
     Media(usize, Vec<Media>),
     /// Ответ на `Host::activate`: COM `Activate` действительно завершился (успех или ошибка).
     ActivateCompleted { request_id: u64, result: Result<(), String> },
+    /// Вызов COM GotoSlide завершился; только после этого ожидание снимается.
+    GotoCompleted { request_id: u64, result: Result<(), String> },
     Error(String),
 }
 
@@ -59,6 +61,8 @@ enum Req {
     Prev,
     /// Перейти к слайду (с единицы).
     Goto(usize),
+    /// Подтверждаемый переход конкретного поколения удалённого показа.
+    GotoChecked { gen: u64, request_id: u64, slide: usize },
     /// Подтверждаемая активация окна показа: ответ придёт событием `ActivateCompleted`
     /// с тем же `request_id` (и поколением показа `gen`).
     Activate { gen: u64, request_id: u64 },
@@ -839,7 +843,7 @@ struct Ctx {
     current: Arc<AtomicU64>,
     /// Закрытие управляемого документа действительно подтверждено; иначе
     /// ShutdownBarrier не получает ложный успех.
-    release_confirmed: Arc<AtomicBool>,
+    release_confirmed: Arc<AtomicU64>,
 }
 
 struct Worker {
@@ -868,7 +872,7 @@ pub struct Host {
     /// Курсор в слайд-шоу виден при движении («Показать курсор»).
     cursor: AtomicBool,
     pid: Arc<AtomicU32>,
-    release_confirmed: Arc<AtomicBool>,
+    release_confirmed: Arc<AtomicU64>,
     #[cfg(test)]
     pub(crate) test_reveal_ok: AtomicBool,
 }
@@ -916,8 +920,8 @@ fn missing_object_message(message: &str) -> bool {
 
 /// Закрытие считается подтверждённым только при фактическом отсутствии
 /// документа. Если COM не дал однозначного ответа, ресурсы не освобождаются.
-fn shutdown_release_confirmed(current: u64, document_closed: bool) -> bool {
-    current == 0 || document_closed
+fn shutdown_release_confirmed(current: u64, released_gen: u64) -> bool {
+    current == 0 || current == released_gen
 }
 
 /// Проверка геометрии окна относительно целевого монитора. Чистая функция для
@@ -1036,11 +1040,12 @@ mod placement_tests {
     }
 
     #[test]
-    fn shutdown_barrier_needs_confirmed_release_for_live_document() {
+    fn shutdown_barrier_needs_release_of_the_same_generation() {
         use super::shutdown_release_confirmed;
-        assert!(shutdown_release_confirmed(0, false), "документа нет — завершение допустимо");
-        assert!(!shutdown_release_confirmed(7, false), "живой документ не считается освобождённым");
-        assert!(shutdown_release_confirmed(7, true), "подтверждённое закрытие освобождает");
+        assert!(shutdown_release_confirmed(0, 0), "документа нет — завершение допустимо");
+        assert!(!shutdown_release_confirmed(7, 0), "живой документ не считается освобождённым");
+        assert!(shutdown_release_confirmed(7, 7), "закрытие этого поколения освобождает");
+        assert!(!shutdown_release_confirmed(8, 7), "освобождение A не подтверждает новый B");
     }
 }
 
@@ -1066,7 +1071,7 @@ impl Host {
             on_event,
             cursor: AtomicBool::new(false),
             pid: Arc::new(AtomicU32::new(0)),
-            release_confirmed: Arc::new(AtomicBool::new(true)),
+            release_confirmed: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             test_reveal_ok: AtomicBool::new(false),
         }
@@ -1075,6 +1080,12 @@ impl Host {
     /// PID процесса PowerPoint, которым управляет мост (0 — ещё неизвестен).
     pub fn powerpoint_pid(&self) -> u32 {
         self.pid.load(Ordering::SeqCst)
+    }
+
+    /// Ноль только после подтверждённого Closed, а не после команды закрытия из GUI.
+    #[cfg(test)]
+    pub fn current_generation(&self) -> u64 {
+        self.current.load(Ordering::SeqCst)
     }
 
     /// Запустить мост (и с ним PowerPoint) заранее, чтобы первый показ открылся быстро.
@@ -1137,7 +1148,7 @@ impl Host {
     pub fn open(&self, sid: u64, src: &Path, windowed: bool, monitor: &str, slides: Option<&Path>, width: u32) -> Result<(), String> {
         self.ensure()?;
         self.current.store(sid, Ordering::SeqCst);
-        self.release_confirmed.store(false, Ordering::SeqCst);
+        self.release_confirmed.store(0, Ordering::SeqCst);
         // Мост мог перезапуститься — режим указателя напоминаем перед каждым показом.
         self.post(Req::Cursor(if self.cursor.load(Ordering::SeqCst) { 4 } else { 3 }));
         self.post(Req::Open { sid, path: src.to_path_buf(), windowed, monitor: monitor.to_string(), slides: slides.map(Path::to_path_buf), width });
@@ -1170,11 +1181,11 @@ impl Host {
 
     /// Абсолютный переход только для текущего поколения; постановка не означает
     /// фактическую смену позиции, которая подтверждается отдельным `Pos`.
-    pub fn goto_checked(&self, gen: u64, n: usize) -> Result<(), String> {
+    pub fn goto_checked(&self, gen: u64, request_id: u64, n: usize) -> Result<(), String> {
         if self.current.load(Ordering::SeqCst) != gen {
             return Err("показ уже закрыт или заменён".into());
         }
-        self.post_checked(Req::Goto(n))
+        self.post_checked(Req::GotoChecked { gen, request_id, slide: n })
     }
 
     /// Курсор в слайд-шоу: `true` — стрелка при движении мыши (PowerPoint прячет её сам),
@@ -1216,6 +1227,14 @@ impl Host {
         let sid = self.current.load(Ordering::SeqCst);
         if sid != 0 {
             self.post(Req::Close(sid));
+        }
+    }
+
+    /// Закрыть конкретное поколение. Устаревший Close не должен закрывать
+    /// новый документ, поэтому повтор после CloseFailed адресуется gen.
+    pub fn close_generation(&self, gen: u64) {
+        if gen != 0 {
+            self.post(Req::Close(gen));
         }
     }
 
@@ -1304,7 +1323,7 @@ struct EndGuard {
     epoch: u64,
     worker: Weak<Mutex<Option<Worker>>>,
     current: Arc<AtomicU64>,
-    release_confirmed: Arc<AtomicBool>,
+    release_confirmed: Arc<AtomicU64>,
     on_event: Callback,
 }
 
@@ -1730,7 +1749,7 @@ mod bridge {
                 Err(e) => release_error = Some(e),
             });
             if release_ok {
-                ctx.release_confirmed.store(true, Ordering::SeqCst);
+                ctx.release_confirmed.store(b.sid, Ordering::SeqCst);
             } else if let Some(e) = release_error {
                 crate::jlog!("PowerPoint: завершение моста без подтверждённого закрытия: {e}");
                 b.emit(PptEvent::CloseFailed(e));
@@ -1770,6 +1789,18 @@ mod bridge {
                 None => Err("окно показа не открыто".into()),
             };
             self.emit_for(gen, PptEvent::ActivateCompleted { request_id, result });
+        }
+
+        fn goto_checked(&mut self, gen: u64, request_id: u64, slide: usize) {
+            let host_current = self.ctx.current.load(Ordering::SeqCst);
+            let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
+                Err("устаревший запрос перехода".into())
+            } else if let Some(win) = self.win.clone() {
+                self.command_inner(&win, Some(Req::Goto(slide))).map_err(|error| error.message())
+            } else {
+                Err("окно показа не открыто".into())
+            };
+            self.emit_for(gen, PptEvent::GotoCompleted { request_id, result });
         }
 
         /// Пока PowerPoint выполняет запрос — для показателя «PowerPoint не отвечает».
@@ -1814,9 +1845,18 @@ mod bridge {
                         return;
                     }
                     let had_previous = self.pres.is_some() || self.win.is_some();
+                    let previous_sid = self.sid;
                     if had_previous {
                         match self.close_show_confirmed() {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                // Закрытие старого документа при замене тоже
+                                // подтверждается явно, иначе Controller не узнает
+                                // об освобождении прежнего поколения.
+                                if previous_sid != 0 && previous_sid != sid {
+                                    self.ctx.release_confirmed.store(previous_sid, Ordering::SeqCst);
+                                    self.emit_for(previous_sid, PptEvent::Closed);
+                                }
+                            }
                             Err(e) => {
                                 crate::jlog!(
                                     "PowerPoint: новый Open отклонён — предыдущий документ не освобождён: {e}"
@@ -1846,7 +1886,7 @@ mod bridge {
                         match self.close_show_confirmed() {
                             Ok(()) => {
                                 self.sid = 0;
-                                self.ctx.release_confirmed.store(true, Ordering::SeqCst);
+                                self.ctx.release_confirmed.store(sid, Ordering::SeqCst);
                                 self.emit_for(sid, PptEvent::Closed);
                             }
                             Err(e) => {
@@ -1854,9 +1894,19 @@ mod bridge {
                                 self.emit_for(sid, PptEvent::CloseFailed(e));
                             }
                         }
+                    } else if sid != 0 {
+                        // Запрошенное поколение уже не является текущим
+                        // документом. Подтверждаем его отсутствие, не трогая
+                        // текущий B и не выдавая общий release за B.
+                        crate::jlog!(
+                            "PowerPoint: Close отсутствующего поколения {sid}; текущее {}",
+                            self.sid
+                        );
+                        self.emit_for(sid, PptEvent::Closed);
                     }
                 }
                 Req::Activate { gen, request_id } => self.activate(gen, request_id),
+                Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
                 Req::Cursor(c) => {
                     self.cursor = c;
                     // Показа ещё нет (напоминание перед открытием) — применится при открытии.
@@ -2121,7 +2171,8 @@ mod bridge {
                     Self::soft("не удалось пометить презентацию сохранённой", p.put("Saved", i(-1)));
                 }
             }
-            let cur = view.int("CurrentShowPosition")?.max(0) as usize;
+            // GotoSlide адресуется SlideIndex, а не позицией в пользовательском показе.
+            let cur = view.obj("Slide")?.int("SlideIndex")?.max(0) as usize;
             // Ответ на опрос обычно тот же — без изменений GUI не будим.
             if self.last_pos != Some((cur, self.total)) {
                 self.last_pos = Some((cur, self.total));
@@ -2344,6 +2395,12 @@ mod bridge {
                     (ctx.on_event)(sid, PptEvent::Error("PowerPoint есть только в Windows".into()));
                 }
                 Req::Open { sid, .. } | Req::Close(sid) => (ctx.on_event)(sid, PptEvent::Closed),
+                Req::GotoChecked { gen, request_id, .. } => {
+                    (ctx.on_event)(gen, PptEvent::GotoCompleted {
+                        request_id,
+                        result: Err("PowerPoint есть только в Windows".into()),
+                    });
+                }
                 Req::Quit => break,
                 _ => {}
             }

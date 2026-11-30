@@ -319,6 +319,23 @@ impl PresentationStatus {
     }
 }
 
+/// Статус относится к освобождению другого (прежнего) show_id, а не к
+/// фактическому состоянию текущего показа. Такой статус обновляет retired,
+/// но не должен подменять Shown/Starting B в snapshot и GUI.
+pub fn is_release_of_other_show(
+    previous: Option<&PresentationStatus>,
+    incoming: &PresentationStatus,
+) -> bool {
+    previous.is_some_and(|previous| {
+        previous.confirmed
+            && previous.show_id != 0
+            && incoming.show_id != 0
+            && previous.show_id != incoming.show_id
+            && matches!(incoming.phase, PresentationPhase::Idle | PresentationPhase::Failed)
+            && (previous.phase.is_active() || previous.phase == PresentationPhase::Failed)
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "c")]
 pub enum PresentationCommand {

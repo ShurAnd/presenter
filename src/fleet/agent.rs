@@ -174,6 +174,8 @@ pub struct AgentHandle {
     snapshot: SharedAgentSnapshot,
     presentation_commands: Arc<std::sync::Mutex<tokio::sync::mpsc::Receiver<(u64, PresentationCommand)>>>,
     presentation_status: tokio::sync::watch::Sender<PresentationStatus>,
+    /// Отдельная очередь подтверждений освобождения: watch хранит только последнее.
+    presentation_releases: tokio::sync::mpsc::UnboundedSender<PresentationStatus>,
     /// Текущая авторизованная сессия; 0 — соединения нет.
     session_id: Arc<std::sync::atomic::AtomicU64>,
     cache_jobs: Option<tokio::sync::mpsc::UnboundedSender<CacheJob>>,
@@ -237,6 +239,11 @@ impl AgentHandle {
 
     pub fn publish_presentation(&self, status: PresentationStatus) {
         self.presentation_status.send_replace(status);
+    }
+
+    /// Подтверждение освобождения конкретного показа отдельным сообщением.
+    pub fn publish_presentation_release(&self, status: PresentationStatus) {
+        let _ = self.presentation_releases.send(status);
     }
 
     pub fn reject_presentation(&self, session_id: u64, operation_id: u64, show_id: u64, error: String) {
@@ -524,6 +531,8 @@ pub fn start_with_cache(
     let session_id = Arc::new(AtomicU64::new(0));
     let (command_tx, command_rx) = tokio::sync::mpsc::channel::<(u64, PresentationCommand)>(16);
     let (presentation_status, presentation_rx) = tokio::sync::watch::channel(PresentationStatus::idle());
+    let (presentation_releases, presentation_release_rx) =
+        tokio::sync::mpsc::unbounded_channel::<PresentationStatus>();
     let (rejections, rejection_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToController>();
     let (cache_jobs, job_rx) = tokio::sync::mpsc::unbounded_channel::<CacheJob>();
     if let Some(shared) = &cache {
@@ -570,7 +579,7 @@ pub fn start_with_cache(
         });
         runtime.block_on(run_agent(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
-            presentation_rx, session_thread, rejection_rx,
+            presentation_rx, session_thread, rejection_rx, presentation_release_rx,
         ));
         done_thread.store(true, Ordering::SeqCst);
     });
@@ -584,6 +593,7 @@ pub fn start_with_cache(
         snapshot,
         presentation_commands: Arc::new(std::sync::Mutex::new(command_rx)),
         presentation_status,
+        presentation_releases,
         session_id,
         cache_jobs: cache_jobs_handle,
         rejections,
@@ -716,6 +726,7 @@ async fn run_agent(
     presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_id: Arc<AtomicU64>,
     mut rejection_rx: tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
+    mut presentation_release_rx: tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
 ) {
     let mut attempt = 0usize;
     let mut busy_streak = 0u32;
@@ -760,6 +771,7 @@ async fn run_agent(
             presentation.clone(),
             &session_id,
             &mut rejection_rx,
+            &mut presentation_release_rx,
         )
         .await;
         trusted = outcome.trusted;
@@ -1132,6 +1144,7 @@ async fn run_once(
     mut presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_shared: &Arc<AtomicU64>,
     rejection_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
+    presentation_release_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
 ) -> RunOutcome {
     session_shared.store(0, Ordering::SeqCst);
     while rejection_rx.try_recv().is_ok() {}
@@ -1414,6 +1427,17 @@ async fn run_once(
             Some(rejection) = rejection_rx.recv() => {
                 if controller_remote_show && send_split(&mut sink, &rejection).await.is_err() {
                     return session_outcome(Failure::Network("не удалось отклонить команду показа".into()), true);
+                }
+            }
+            Some(mut status) = presentation_release_rx.recv() => {
+                // Подтверждение освобождения прежнего показа не теряется даже
+                // если watch уже содержит состояние нового показа.
+                status.session_id = session_id;
+                status.confirmed = true;
+                if controller_remote_show
+                    && send_split(&mut sink, &AgentToController::PresentationState { status }).await.is_err()
+                {
+                    return session_outcome(Failure::Network("не удалось отправить освобождение показа".into()), true);
                 }
             }
             incoming = stream.next() => {

@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     Windows smoke test for the real multi-process Fleet bench.
 
@@ -112,7 +112,7 @@ try {
     Write-Host "Controller exited with code $($controller.ExitCode)."
 
     $log = Read-Log $controllerLog
-    if ($log -notmatch 'FLEET_LAB_CLOSE_ALL') {
+    if ($log -notmatch 'FLEET_LAB_CLOSE_ALL' -and $log -notmatch 'FLEET_LAB_CLOSE_REQUEST') {
         throw "Controller did not report closing the lab Agents. Log: $controllerLog"
     }
     foreach ($name in $expected) {

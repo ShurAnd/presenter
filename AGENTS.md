@@ -26,8 +26,9 @@ PowerPoint по командам Controller.
   (`objects/`, `incoming/`, `index.json`), проверяя SHA-256.
 - Этап 4 реализует удалённый запуск, замену и закрытие PowerPoint на Agent,
   подтверждение Shown/HWND, отдельный фокус, подтверждаемое закрытие и защиту
-  используемого кэша. Синхронное управление слайдами, выбор устройств, группы и
-  удалённый PDF/видео не реализованы — это этап 5 и позже.
+  используемого кэша. Этап 5 добавляет выбор устройств, одну управляемую группу,
+  абсолютные GoToSlide, фактические позиции и ручную синхронизацию. Удалённые
+  PDF/видео, независимые группы и синхронизация анимаций не реализованы.
 
 ## Карта подсистем
 
@@ -47,29 +48,22 @@ PowerPoint по командам Controller.
 | Профили и пути данных | `src/profile.rs`, `src/config.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
 
-## Точка входа для этапа 5
+## Этап 5: основные места
 
-Этап 5 — выбор целевых устройств и синхронизация слайдов PowerPoint. Реализацию
-не начинать без отдельного задания. Опорные места:
+- `src/show_coordinator.rs` — selected/active/retired, цель группы, фактические
+  позиции, reconnect, ручная синхронизация и независимые ошибки участников.
+- `src/ui_fleet.rs`, `src/ui.rs`, `src/commands.rs` — «Цели показа», запуск/закрытие
+  группы, Next/Prev/GoTo и клавиатура без обязательного локального показа.
+- `src/fleet/protocol.rs` — `GoToSlide`, `slide_sync`, фактические поля статуса;
+  Protocol 4 и `.fleet` 2 сохранены.
+- `src/agent_show.rs`, `src/ppt.rs` — latest desired slide wins, `com_gen`,
+  `Req::GotoChecked`/`GotoCompleted`, фактический `SlideIndex`, прежний Host и COM.
+- Тесты: `show_coordinator`, `agent_show`, `ppt_flow_tests`, Fleet presentation;
+  реальный сценарий — `scripts/test_fleet_stage5.ps1`, стенд — `start_fleet_lab.ps1`.
 
-| Что | Где |
-|---|---|
-| `AgentShow`, координатор жизненного цикла показа | `src/agent_show.rs`; `PptPhase`/`LaunchInput`/`launch_step` — `src/main.rs` |
-| PowerPoint Host и COM Bridge | `src/ppt.rs`: `Host`, `PptEvent`, `mod bridge`, `close_show_confirmed` |
-| Сетевые команды показа | `src/fleet/protocol.rs`: `PresentationCommand`, `PresentationStatus` |
-| Отказ команды без подмены фактического состояния | `src/fleet/controller.rs`: `FleetEvent::PresentationRejected`; обработка — `src/ui_fleet.rs` |
-| Ожидающие операции Controller | `src/ui_fleet.rs`: `pending_presentations`, `pending_matches`, `close_presentation_target`; тип — `src/fleet/mod.rs` |
-| Текущие авторизованные сессии | `src/fleet/agent.rs`: `current_session`, очередь `(session_id, command)`; `src/fleet/controller.rs`: targets `(AgentId, session_id)` |
-| Снимок материалов и готовности | `src/fleet/sync.rs`: `Snapshot.materials`, `FileMeta` |
-| Защита кэша | `src/fleet/transfer.rs`: `pin`/`unpin`, `ensure_presentation_alias`; UI — `src/ui_fleet_agent.rs` |
-| ShutdownBarrier и смена режимов | `src/main.rs`; показной Host — `AgentPowerPoint` |
-| Тесты и стенд | `src/fleet/presentation_tests.rs`, `src/ppt_flow_tests.rs`, тесты `agent_show`, `scripts/test_fleet_stage4.ps1`, `scripts/start_fleet_lab.ps1` |
-
-Направление этапа 5: выбор одного/нескольких/всех Agent, Next/Prev, переход на
-абсолютный номер, фактическая позиция слайда, индикация синхронизации, защита от
-накопленного рассогласования и ошибки отдельных Agent. Переиспользовать
-`PresentationCommand`/`PresentationStatus`, сессии, pending-операции и COM Host;
-не создавать второй COM-движок.
+Подробности и ограничения: `docs/design/FLEET_INTEGRATION.md`,
+`docs/testing/FLEET_STAGE5.md`, `docs/backlog.md`. Второй COM-движок, независимые
+группы и автоматическое восстановление после reconnect не добавлять.
 
 ## Документация
 
@@ -78,6 +72,8 @@ PowerPoint по командам Controller.
 - `docs/design/FLEET_INTEGRATION.md` — архитектура и протокол Fleet.
 - `docs/design/FLEET_SECURITY.md` — TLS, доверие, передача файлов.
 - `docs/design/FLEET_MIGRATION_MAP.md` — карта переиспользования старого кода.
+- `docs/design/STAGE5_2_HANDOFF.md` — передача этапу 5.2: экспорт слайдов,
+  миниатюры, кэш и текстуры без локального показа.
 - `docs/testing/FLEET_LAB.md` — локальный стенд и ручные сценарии.
 - `docs/backlog.md` — технический долг и открытые задачи.
 
@@ -94,11 +90,18 @@ PowerPoint по командам Controller.
 - Статус этапа 4: **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**.
   Ручная приёмка отложена до физических компьютеров/планшетов; чек-лист —
   `docs/testing/FLEET_STAGE4.md`.
-- Автоматические тесты этапа 4.2: **853 passed, 0 failed, 29 ignored**; Fleet
-  **211**, Vinteo **140**. Реальные COM-испытания: **12 PASS, 0 FAIL, 10 SKIP**.
-  Протокол остаётся 4, формат `.fleet` — 2.
-- Следующий этап — **выбор целевых устройств и синхронизация слайдов
-  PowerPoint** (запланирован, не начат).
+- Этап 5 реализован: выбор локального/удалённых устройств, групповые абсолютные
+  переходы, фактические позиции, ручная синхронизация, reconnect и сохранение
+  прежних показов до подтверждённого закрытия. Этапы 5.1 и 5.1.1 исправляют
+  FIX01–FIX10 независимого ревью: latest desired wins, подтверждение A/B и Idle
+  без FileMeta, независимый локальный показ, проверяемый локальный `GotoChecked`,
+  согласование авторизованной сессии, безопасные Home/End, разделение текущего
+  показа и освобождения старого show_id, завершение локального COM и достоверную
+  индикацию синхронизации. Статус:
+  **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**.
+- Автоматические тесты: **931 passed, 0 failed, 29 ignored**. Fleet 217, Vinteo 140.
+  Fleet Lab 2 и 10 Agent-процессов: PASS; это не испытание 2/10 настоящих PowerPoint.
+  Протокол 4, `.fleet` 2. Реальные результаты и SKIP — `docs/testing/FLEET_STAGE5.md`.
 
 ## Правила разработки
 

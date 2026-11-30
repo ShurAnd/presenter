@@ -113,7 +113,7 @@ impl App {
 
     /// Единая точка управления: клиент отправляет команду на сервер, иначе выполняем у себя.
     pub(crate) fn act(&mut self, cmd: Cmd) {
-        if self.show_control.active().is_some() {
+        if self.fleet_group_takes_input() {
             match cmd {
                 Cmd::Next => {
                     self.show_next();
@@ -124,7 +124,13 @@ impl App {
                     return;
                 }
                 Cmd::GoTo { page } => {
-                    self.show_go_to(page as u32 + 1);
+                    if page == usize::MAX {
+                        self.show_go_to_last();
+                    } else if let Some(number) = u32::try_from(page).ok().and_then(|page| page.checked_add(1)) {
+                        self.show_go_to(number);
+                    } else {
+                        self.ui.status = "Номер слайда вне допустимого диапазона".into();
+                    }
                     return;
                 }
                 Cmd::Close => {
@@ -457,17 +463,57 @@ impl App {
 
     /// Закрывает показ; сцена (если она есть) остаётся и показывает фон.
     pub(crate) fn close_show(&mut self) {
-        if self.session.show.take().is_some_and(|s| s.is_ppt()) {
-            // Сцена лежит прямо под слайд-шоу, поэтому при его закрытии сразу виден фон.
-            self.ppt.host.close();
-            // Незавершённая активация относилась к закрытому показу: признак занятости
-            // снимаем, новый показ получит своё поколение и свой request_id.
-            self.ppt.activation_in_flight = None;
-            // Показа больше нет: горячая клавиша Esc не должна считать его своим.
-            ppt::set_show_hwnd(0);
-            // Окно слайд-шоу исчезло — сцена должна заново забрать фокус.
-            self.stage.sent = None;
-            self.ctx.request_repaint();
+        // Принадлежность локального показа группе проверяется до снятия
+        // session.show: посторонний материал группа не закрывает и не завершает.
+        let group_local_gen = self.local_group_show_gen();
+        let group_closing = self.show_control.active().is_some_and(|active| active.closing);
+        if let Some(s) = self.session.show.take() {
+            let was_group_local = group_local_gen == Some(s.gen);
+            let was_retired_local = self.show_control.has_retired_local(s.gen);
+            if s.is_ppt() {
+                let release_pending = self.ppt.opened_gens.contains(&s.gen)
+                    && !self.ppt.closed_gens.contains(&s.gen);
+                // Сцена лежит прямо под слайд-шоу, поэтому при его закрытии сразу виден фон.
+                self.ppt.host.close_generation(s.gen);
+                // Незавершённая активация относилась к закрытому показу: признак занятости
+                // снимаем, новый показ получит своё поколение и свой request_id.
+                self.ppt.activation_in_flight = None;
+                // Показа больше нет: горячая клавиша Esc не должна считать его своим.
+                ppt::set_show_hwnd(0);
+                // Окно слайд-шоу исчезло — сцена должна заново забрать фокус.
+                self.stage.sent = None;
+                self.ctx.request_repaint();
+                if was_group_local {
+                    if !release_pending {
+                        if group_closing {
+                            // COM ещё не открывал документ либо закрытие
+                            // уже подтверждено.
+                            self.show_control.confirm_local_closed(s.gen);
+                        } else {
+                            // Локальный участник завершён сам, удалённая
+                            // группа продолжает показ.
+                            self.show_control.local_ended(s.gen);
+                        }
+                    } else if !group_closing {
+                        // A заменяется другим материалом/B до Closed A:
+                        // сохраняем A в retired, новый показ не закрываем.
+                        self.show_control.local_replaced();
+                    }
+                } else if was_retired_local && !release_pending {
+                    // Прежний локальный показ, заменённый новым материалом.
+                    self.show_control.confirm_local_closed(s.gen);
+                }
+            } else if was_group_local {
+                if group_closing {
+                    self.show_control.confirm_local_closed(s.gen);
+                } else {
+                    self.show_control.local_ended(s.gen);
+                }
+            } else if was_retired_local {
+                self.show_control.confirm_local_closed(s.gen);
+            }
+            self.ppt.goto_in_flight = None;
+            self.ppt.pos = None;
         }
         self.ui.goto_buf.clear();
         self.render.thumb_failed.clear();
@@ -878,6 +924,7 @@ impl App {
         };
         match self.ppt.host.open(gen, &path, self.cfg.windowed, &monitor, slides.as_deref(), THUMB_W) {
             Ok(()) => {
+                self.ppt.opened_gens.insert(gen);
                 self.ui.status = format!("Открытие в PowerPoint: «{name}»…");
                 jlog!(
                     "[PptLaunch] gen={gen} ComReady elapsed={}ms file={} monitor={monitor}",
@@ -1396,12 +1443,34 @@ impl App {
                     }
                 }
                 Out::Ppt { gen, ev } => {
-                    if !self.session.show.as_ref().is_some_and(|s| s.gen == gen) {
-                        // Подтверждение закрытого/заменённого показа не должно ничего двигать.
-                        if let ppt::PptEvent::ActivateCompleted { request_id, .. } = &ev {
-                            jlog!(
-                                "[PptLaunch] gen={gen} StaleActivationIgnored request={request_id} reason=generation"
-                            );
+                    let current_show = self.session.show.as_ref().is_some_and(|s| s.gen == gen);
+                    if !current_show {
+                        // Подтверждения закрытого/заменённого показа не должны
+                        // двигать новое поколение, но проверяемое закрытие и
+                        // результат GotoCompleted относятся к своему show_id.
+                        match ev {
+                            ppt::PptEvent::Closed => {
+                                self.ppt.closed_gens.insert(gen);
+                                if self.ppt.goto_in_flight.is_some_and(|(flight_gen, _)| flight_gen == gen) {
+                                    self.ppt.goto_in_flight = None;
+                                }
+                                self.local_group_closed(gen);
+                            }
+                            ppt::PptEvent::GotoCompleted { request_id, result } => {
+                                if self.ppt.goto_in_flight == Some((gen, request_id)) {
+                                    self.ppt.goto_in_flight = None;
+                                    self.show_control.on_local_goto_result(gen, request_id, result);
+                                }
+                            }
+                            ppt::PptEvent::CloseFailed(error) => {
+                                jlog!("[PptLaunch] gen={gen} CloseFailed reason={error}");
+                            }
+                            ppt::PptEvent::ActivateCompleted { request_id, .. } => {
+                                jlog!(
+                                    "[PptLaunch] gen={gen} StaleActivationIgnored request={request_id} reason=generation"
+                                );
+                            }
+                            _ => {}
                         }
                         continue;
                     }
@@ -1409,7 +1478,10 @@ impl App {
                         // Позиция без изменений и сохранённые слайды рассылки не требуют.
                         self.session.dirty |= !matches!(
                             ev,
-                            ppt::PptEvent::Pos(..) | ppt::PptEvent::Slide(_) | ppt::PptEvent::ActivateCompleted { .. }
+                            ppt::PptEvent::Pos(..)
+                                | ppt::PptEvent::Slide(_)
+                                | ppt::PptEvent::ActivateCompleted { .. }
+                                | ppt::PptEvent::GotoCompleted { .. }
                         );
                         match ev {
                             ppt::PptEvent::Ready(total, hwnd) => {
@@ -1435,6 +1507,11 @@ impl App {
                                 );
                             }
                             ppt::PptEvent::Pos(cur, total) => {
+                                self.ppt.pos = Some((
+                                    gen,
+                                    u32::try_from(cur).unwrap_or(u32::MAX),
+                                    u32::try_from(total).unwrap_or(u32::MAX),
+                                ));
                                 if let Some(s) = &mut self.session.show {
                                     let (page, pages) = (cur.saturating_sub(1), total.max(1));
                                     self.session.dirty |= (s.page, s.pages) != (page, pages);
@@ -1530,8 +1607,19 @@ impl App {
                                     }
                                 }
                             }
+                            ppt::PptEvent::GotoCompleted { request_id, result } => {
+                                if self.ppt.goto_in_flight == Some((gen, request_id)) {
+                                    self.ppt.goto_in_flight = None;
+                                }
+                                self.show_control.on_local_goto_result(gen, request_id, result);
+                            }
                             ppt::PptEvent::Closed => {
                                 jlog!("[PptLaunch] gen={gen} CloseCompleted");
+                                self.ppt.closed_gens.insert(gen);
+                                if self.ppt.goto_in_flight.is_some_and(|(flight_gen, _)| flight_gen == gen) {
+                                    self.ppt.goto_in_flight = None;
+                                }
+                                self.close_show();
                             }
                             ppt::PptEvent::CloseFailed(e) => {
                                 // Закрытие не подтверждено: не выдаём его за успех.
@@ -1543,6 +1631,10 @@ impl App {
                                 self.close_show();
                             }
                             ppt::PptEvent::Error(e) => {
+                                // Общая ошибка COM не доказывает освобождение
+                                // ни текущего, ни прежнего документа. Закрытие
+                                // подтверждается только Closed/CloseFailed+повтор.
+                                jlog!("[PptLaunch] gen={gen} ComError reason={e}");
                                 self.close_show();
                                 self.ui.status = format!("PowerPoint: {e}");
                             }

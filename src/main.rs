@@ -739,6 +739,14 @@ struct PptState {
     activation_in_flight: Option<u64>,
     /// Эпизод авто-восстановления: попытки без устойчивого Ok.
     auto_attempts: u8,
+    /// Поколения, для которых был поставлен COM Open.
+    opened_gens: HashSet<u64>,
+    /// Поколения, для которых COM подтвердил `Closed`.
+    closed_gens: HashSet<u64>,
+    /// Последняя фактическая позиция COM: (поколение, слайд, всего).
+    pos: Option<(u64, u32, u32)>,
+    /// Проверяемый локальный переход, ожидающий `GotoCompleted`.
+    goto_in_flight: Option<(u64, u64)>,
     /// Когда потеря фокуса впервые замечена (для подтверждения ~300 мс).
     lost_since: Option<Instant>,
     /// С какого момента фокус устойчиво в порядке.
@@ -1001,6 +1009,10 @@ impl App {
                 activate_seq: 0,
                 activation_in_flight: None,
                 auto_attempts: 0,
+                opened_gens: HashSet::new(),
+                closed_gens: HashSet::new(),
+                pos: None,
+                goto_in_flight: None,
                 lost_since: None,
                 focus_ok_since: None,
                 auto_defer: None,

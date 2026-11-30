@@ -52,6 +52,7 @@ impl App {
             _ => (None, None),
         };
         let view = self.local_state();
+        let group_active = self.show_control.active().is_some();
         let windowed = self.cfg.windowed;
         // Во время показа отдельное окно PPTX или видео располагается над сценой.
         let top = self.session.show.as_ref().is_none_or(Show::stage_on_top);
@@ -127,7 +128,7 @@ impl App {
                     hide = true;
                 }
             }
-            cmds.extend(nav_keys(ctx, &view));
+            cmds.extend(nav_keys(ctx, &view, group_active));
             let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let esc_released = ctx.input(|i| i.key_released(egui::Key::Escape));
             esc = !global_esc_show && crate::esc_key_edge(esc_pressed, esc_released, &mut self.stage.esc_held);

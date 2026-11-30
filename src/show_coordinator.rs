@@ -45,6 +45,8 @@ pub struct Participant {
     pub total_slides: Option<u32>,
     pub state_seq: u64,
     pub pending: Option<PendingSlide>,
+    /// Последний реально отправленный переход: может ещё изменить позицию.
+    pub inflight: Option<(u64, u32)>,
     pub error: Option<String>,
 }
 
@@ -61,6 +63,7 @@ impl Participant {
             total_slides: None,
             state_seq: 0,
             pending: None,
+            inflight: None,
             error: None,
         }
     }
@@ -72,13 +75,28 @@ impl Participant {
         if !self.slide_sync {
             return SlideSyncState::Unsupported;
         }
-        if self.pending.is_some() {
-            return SlideSyncState::Pending;
-        }
-        match self.current_slide {
-            Some(current) if current == target_slide => SlideSyncState::Synchronized,
-            Some(_) => SlideSyncState::OutOfSync,
-            None => SlideSyncState::Unknown,
+        // Синхронизация — только подтверждённый показанный слайд. Потеря
+        // клавиатурного фокуса сюда не относится: это отдельный PptFocus.
+        match self.phase {
+            PresentationPhase::Preparing
+            | PresentationPhase::Starting
+            | PresentationPhase::Closing => SlideSyncState::Pending,
+            PresentationPhase::Shown => {
+                if self.pending.as_ref().is_some_and(|pending| pending.error.is_some())
+                    || self.error.is_some()
+                {
+                    return SlideSyncState::OutOfSync;
+                }
+                if self.pending.is_some() || self.inflight.is_some() {
+                    return SlideSyncState::Pending;
+                }
+                match self.current_slide {
+                    Some(current) if current == target_slide => SlideSyncState::Synchronized,
+                    Some(_) => SlideSyncState::OutOfSync,
+                    None => SlideSyncState::Unknown,
+                }
+            }
+            PresentationPhase::Idle | PresentationPhase::Failed => SlideSyncState::Unknown,
         }
     }
 
@@ -86,8 +104,14 @@ impl Participant {
         self.online
             && self.slide_sync
             && (self.current_slide != Some(target_slide)
+                || self.inflight.is_some()
                 || self.error.is_some()
                 || self.pending.as_ref().is_some_and(|p| p.error.is_some()))
+    }
+
+    /// Отправленный переход в другую позицию ещё может изменить слайд.
+    fn conflicting_inflight(&self, target_slide: u32) -> bool {
+        self.inflight.is_some_and(|(_, target)| target != target_slide)
     }
 }
 
@@ -113,6 +137,13 @@ pub struct ActiveShow {
     pub participants: BTreeMap<String, Participant>,
     pub target_slide: u32,
     pub total_slides: Option<u32>,
+    pub closing: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RetiredShow {
+    pub material: FileMeta,
+    pub participant: Participant,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,6 +157,9 @@ pub struct ShowCoordinator {
     selected_targets: HashSet<String>,
     local_selected: bool,
     active: Option<ActiveShow>,
+    retired: BTreeMap<(String, u64), RetiredShow>,
+    /// Текущая авторизованная сессия Agent. Статусы других сессий не применяются.
+    authorized: BTreeMap<String, u64>,
 }
 
 impl ShowCoordinator {
@@ -139,6 +173,53 @@ impl ShowCoordinator {
 
     pub fn set_local_selected(&mut self, selected: bool) {
         self.local_selected = selected;
+    }
+
+    /// Текущая авторизованная сессия Agent из реестра Controller.
+    pub fn authorize_session(&mut self, agent_id: &str, session_id: u64) {
+        self.authorized.insert(agent_id.to_string(), session_id);
+        if let Some(active) = self.active.as_mut() {
+            if let Some(participant) = active.participants.get_mut(agent_id) {
+                if participant.session_id != session_id {
+                    participant.session_id = session_id;
+                    participant.state_seq = 0;
+                    participant.pending = None;
+                    participant.inflight = None;
+                    // Новое соединение ещё не подтвердило фактический показ.
+                    participant.online = false;
+                }
+            }
+        }
+        // Прежний показ, ожидающий подтверждённого закрытия, можно закрыть
+        // командой в новую авторизованную сессию: show_id остаётся прежним,
+        // а Agent ответит Idle, если такого показа уже нет.
+        for retired in self.retired.values_mut() {
+            if retired.participant.agent_id == agent_id
+                && retired.participant.session_id != session_id
+            {
+                retired.participant.session_id = session_id;
+                retired.participant.online = true;
+                retired.participant.state_seq = 0;
+            }
+        }
+    }
+
+    /// Fleet-сервер остановлен: соединения больше не авторизованы, но сведения
+    /// о возможных показах сохраняются до подтверждённого состояния.
+    pub fn revoke_sessions(&mut self) {
+        self.authorized.clear();
+        if let Some(active) = self.active.as_mut() {
+            for participant in active.participants.values_mut() {
+                if participant.agent_id != LOCAL_TARGET {
+                    participant.online = false;
+                }
+            }
+        }
+        for retired in self.retired.values_mut() {
+            if retired.participant.agent_id != LOCAL_TARGET {
+                retired.participant.online = false;
+            }
+        }
     }
 
     pub fn set_target_selected(&mut self, agent_id: &str, selected: bool) {
@@ -159,24 +240,32 @@ impl ShowCoordinator {
         self.active.as_ref()
     }
 
+    pub fn retired(&self) -> impl Iterator<Item = &RetiredShow> {
+        self.retired.values()
+    }
+
+    /// Есть ли среди прежних показов локальный показ с этим show_id.
+    pub fn has_retired_local(&self, show_id: u64) -> bool {
+        self.retired
+            .keys()
+            .any(|(agent_id, retired_show)| agent_id == LOCAL_TARGET && *retired_show == show_id)
+    }
+
     pub fn start(&mut self, group_id: u64, material: FileMeta, seeds: Vec<ParticipantSeed>) -> StartPlan {
         let ids: HashSet<String> = seeds.iter().map(|seed| seed.agent_id.clone()).collect();
         let mut plan = StartPlan::default();
         if let Some(old) = self.active.take() {
             for (agent_id, participant) in old.participants {
-                if !ids.contains(&agent_id) {
-                    if agent_id == LOCAL_TARGET {
-                        plan.close_local = true;
-                    } else {
-                        plan.close.push(SlideCommand {
-                            agent_id: agent_id,
-                            session_id: participant.session_id,
-                            show_id: participant.show_id,
-                            operation_id: 0,
-                            slide_number: 0,
-                        });
-                    }
+                if participant.phase == PresentationPhase::Idle {
+                    continue;
                 }
+                if !ids.contains(&agent_id) {
+                    push_close(&mut plan, &participant);
+                }
+                self.retired.insert(
+                    (agent_id, participant.show_id),
+                    RetiredShow { material: old.material.clone(), participant },
+                );
             }
         }
         self.active = Some(ActiveShow {
@@ -185,32 +274,35 @@ impl ShowCoordinator {
             participants: seeds.into_iter().map(|seed| (seed.agent_id.clone(), Participant::new(seed))).collect(),
             target_slide: 1,
             total_slides: None,
+            closing: false,
         });
         plan
     }
 
     pub fn close_active(&mut self) -> StartPlan {
-        let Some(old) = self.active.take() else { return StartPlan::default() };
         let mut plan = StartPlan::default();
-        for (agent_id, participant) in old.participants {
-            if agent_id == LOCAL_TARGET {
-                plan.close_local = true;
-            } else if participant.online {
-                plan.close.push(SlideCommand {
-                    agent_id: agent_id,
-                    session_id: participant.session_id,
-                    show_id: participant.show_id,
-                    operation_id: 0,
-                    slide_number: 0,
-                });
+        if let Some(active) = self.active.as_mut() {
+            active.closing = true;
+            active.target_slide = active.target_slide.max(1);
+            for participant in active.participants.values_mut() {
+                participant.pending = None;
+                participant.inflight = None;
+                if participant.phase != PresentationPhase::Idle {
+                    participant.phase = PresentationPhase::Closing;
+                }
+                push_close(&mut plan, participant);
             }
+        }
+        for retired in self.retired.values() {
+            push_close(&mut plan, &retired.participant);
         }
         plan
     }
 
     pub fn next(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
-        let target = self.active.as_ref().ok_or("нет активной группы показа")?.target_slide;
-        if self.active.as_ref().and_then(|a| a.total_slides).is_some_and(|total| target >= total) {
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        let target = active.target_slide;
+        if active.total_slides.is_some_and(|total| target >= total) {
             return Err("достигнут последний слайд".into());
         }
         self.go_to(target.saturating_add(1), now, next_operation)
@@ -225,15 +317,22 @@ impl ShowCoordinator {
     }
 
     pub fn go_to(&mut self, number: u32, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
-        let total = self.active.as_ref().and_then(|active| active.total_slides);
-        if number == 0 || total.is_some_and(|total| number > total) {
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
+        if number == 0 || active.total_slides.is_some_and(|total| number > total) {
             return Err("номер слайда вне допустимого диапазона".into());
         }
         self.change_target(number, false, now, next_operation)
     }
 
     pub fn synchronize(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
-        let number = self.active.as_ref().ok_or("нет активной группы показа")?.target_slide;
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
+        let number = active.target_slide;
         self.change_target(number, true, now, next_operation)
     }
 
@@ -244,34 +343,29 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<NavigationPlan, String> {
+        let timeout = SLIDE_CONFIRM_TIMEOUT;
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         active.target_slide = number;
         let mut plan = NavigationPlan::default();
         for participant in active.participants.values_mut() {
-            if participant.agent_id == LOCAL_TARGET {
-                if participant.online && participant.current_slide != Some(number) {
-                    participant.pending = Some(PendingSlide {
-                        operation_id: 0,
-                        target_slide: number,
-                        sent: false,
-                        accepted: false,
-                        deadline: now + SLIDE_CONFIRM_TIMEOUT,
-                        error: None,
-                    });
-                    plan.local_target = Some(number);
-                }
-                continue;
-            }
             if !participant.online || !participant.slide_sync {
                 continue;
             }
+            let local = participant.agent_id == LOCAL_TARGET;
             if only_out_of_sync && !participant.needs_sync(number) {
                 continue;
             }
-            if !only_out_of_sync && participant.pending.is_none() && participant.current_slide == Some(number) {
+            // Совпадение последней известной позиции не завершает операцию, если
+            // ранее отправленный переход в другую позицию ещё может её изменить.
+            if participant.pending.is_none()
+                && participant.current_slide == Some(number)
+                && !participant.conflicting_inflight(number)
+            {
                 continue;
             }
-            if participant.pending.as_ref().is_some_and(|pending| pending.target_slide == number && pending.error.is_none()) {
+            if participant.pending.as_ref().is_some_and(|pending| {
+                pending.target_slide == number && pending.error.is_none() && !participant.conflicting_inflight(number)
+            }) {
                 continue;
             }
             let operation_id = next_operation();
@@ -280,11 +374,20 @@ impl ShowCoordinator {
                 target_slide: number,
                 sent: false,
                 accepted: false,
-                deadline: now + SLIDE_CONFIRM_TIMEOUT,
+                deadline: now + timeout,
                 error: None,
             });
             if participant.phase == PresentationPhase::Shown {
-                send_pending(participant, &mut plan);
+                if local {
+                    // Локальный переход отправит Controller после проверки
+                    // занятости COM; операция ещё не считается отправленной.
+                    plan.local_target = Some(number);
+                } else {
+                    send_pending(participant, &mut plan);
+                }
+            }
+            if local && plan.local_target.is_none() {
+                plan.local_target = Some(number);
             }
         }
         Ok(plan)
@@ -292,62 +395,295 @@ impl ShowCoordinator {
 
     pub fn on_status(&mut self, agent_id: &str, status: &PresentationStatus, _now: Instant) -> NavigationPlan {
         let mut plan = NavigationPlan::default();
-        let Some(active) = self.active.as_mut() else { return plan };
-        if active.material.sha256 != status.file.as_ref().map(|file| file.sha256.clone()).unwrap_or_default() {
-            return plan;
-        }
-        let Some(participant) = active.participants.get_mut(agent_id) else { return plan };
-        if participant.show_id != status.show_id || participant.session_id != status.session_id {
-            return plan;
-        }
-        if status.state_seq != 0 && participant.state_seq > status.state_seq {
-            return plan;
-        }
-        participant.state_seq = status.state_seq.max(participant.state_seq);
-        participant.phase = status.phase;
-        participant.online = status.confirmed;
-        participant.current_slide = status.current_slide;
-        participant.total_slides = status.total_slides;
-        participant.error = status.error.clone();
-        if let Some(total) = status.total_slides {
-            if active.total_slides.is_some_and(|current| current != total) {
-                participant.error = Some("количество слайдов на устройствах не совпадает".into());
-            } else {
-                active.total_slides = Some(total);
+        // Статус принимается только от текущей авторизованной сессии. Это
+        // отсекает запоздавшие сообщения прежнего соединения.
+        if let Some(authorized) = self.authorized.get(agent_id) {
+            if *authorized != status.session_id {
+                return plan;
             }
         }
-        if let Some(pending) = participant.pending.as_mut() {
-            if pending.operation_id == status.operation_id {
-                pending.accepted = true;
-                if status.current_slide == Some(pending.target_slide) {
-                    participant.pending = None;
+        let trusted_session = self.authorized.get(agent_id) == Some(&status.session_id);
+        // Корректный Idle без FileMeta допустим там, где show_id и сессия уже
+        // подтверждают, какой показ освобождён. Произвольный Idle другого show_id
+        // не освобождает чужой материал.
+        let idle_without_file = status.phase == PresentationPhase::Idle && status.file.is_none() && status.confirmed;
+        let active_kind = self.active.as_ref().and_then(|active| {
+            let participant = active.participants.get(agent_id)?;
+            let show_matches = participant.show_id == status.show_id;
+            if !show_matches {
+                // Agent перезапустился и прислал начальный Idle (show_id 0):
+                // старый показ завершён, но новый материал за продолжение не
+                // принимаем. Idle другого известного show_id — это retired-показ.
+                if idle_without_file && status.show_id == 0 && !participant.online {
+                    return Some(true);
+                }
+                return None;
+            }
+            if same_material(&active.material, status.file.as_ref()) || idle_without_file {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        if let Some(restarted) = active_kind {
+            let active = self.active.as_mut().expect("active checked");
+            let participant = active.participants.get_mut(agent_id).expect("participant checked");
+            if restarted {
+                if !session_matches(participant, status, trusted_session) {
+                    return plan;
+                }
+                participant.phase = PresentationPhase::Idle;
+                participant.current_slide = None;
+                participant.total_slides = None;
+                participant.pending = None;
+                participant.inflight = None;
+                participant.online = true;
+                participant.error = Some("Agent перезапущен; прежний показ завершён".into());
+                self.finish_active_if_closed();
+                return plan;
+            }
+            if !session_matches(participant, status, trusted_session) {
+                return plan;
+            }
+            if !apply_status(participant, status) {
+                return plan;
+            }
+            if let Some(total) = status.total_slides {
+                if active.total_slides.is_some_and(|current| current != total) {
+                    participant.error = Some("количество слайдов на устройствах не совпадает".into());
+                } else {
+                    active.total_slides = Some(total);
                 }
             }
-        }
-        if participant.phase == PresentationPhase::Shown {
-            if participant.pending.is_some() {
-                send_pending(participant, &mut plan);
+            if participant.phase == PresentationPhase::Shown {
+                if participant.pending.is_some() {
+                    send_pending(participant, &mut plan);
+                }
+            } else if matches!(participant.phase, PresentationPhase::Idle | PresentationPhase::Closing) {
+                participant.pending = None;
+                participant.inflight = None;
             }
-        } else if matches!(participant.phase, PresentationPhase::Idle | PresentationPhase::Closing) {
-            participant.pending = None;
+            self.finish_active_if_closed();
+            return plan;
+        }
+
+        let key = (agent_id.to_string(), status.show_id);
+        let Some(retired) = self.retired.get_mut(&key) else { return plan };
+        let material_matches = same_material(&retired.material, status.file.as_ref());
+        if !material_matches && !idle_without_file {
+            return plan;
+        }
+        if !session_matches(&mut retired.participant, status, trusted_session) {
+            return plan;
+        }
+        if !apply_status(&mut retired.participant, status) {
+            return plan;
+        }
+        if status.phase == PresentationPhase::Idle {
+            self.retired.remove(&key);
+            self.finish_active_if_closed();
         }
         plan
     }
 
-    pub fn on_local_position(&mut self, current_slide: Option<u32>, total_slides: Option<u32>, now: Instant) {
+    pub fn on_local_position(
+        &mut self,
+        show_id: u64,
+        phase: PresentationPhase,
+        current_slide: Option<u32>,
+        total_slides: Option<u32>,
+        now: Instant,
+    ) {
         let Some(active) = self.active.as_mut() else { return };
         let Some(local) = active.participants.get_mut(LOCAL_TARGET) else { return };
+        if local.show_id != show_id || active.closing {
+            return;
+        }
+        local.phase = phase;
         local.current_slide = current_slide;
         local.total_slides = total_slides;
         local.online = true;
-        if let Some(total) = total_slides {
-            active.total_slides = Some(total);
+        if phase == PresentationPhase::Shown && current_slide.is_some() {
+            local.error = None;
         }
-        if local.pending.as_ref().is_some_and(|pending| pending.target_slide == current_slide.unwrap_or(0)) {
+        if let Some(total) = total_slides {
+            if active.total_slides.is_some_and(|current| current != total) {
+                local.error = Some("количество слайдов на устройствах не совпадает".into());
+            } else {
+                active.total_slides = Some(total);
+            }
+        }
+        let target = local.pending.as_ref().map(|pending| pending.target_slide);
+        if let Some(target) = target {
+            if current_slide == Some(target)
+                && local.inflight.is_none()
+                && !local.conflicting_inflight(target)
+            {
+                // Позиция совпала, но физический COM-переход уже завершён
+                // (GotoCompleted получен) и не может изменить слайд позже.
+                local.pending = None;
+            } else if now >= local.pending.as_ref().map_or(now, |pending| pending.deadline) {
+                // Тайм-аут не отменяет уже отправленный COM-переход.
+                local.error.get_or_insert_with(|| "локальная позиция PowerPoint не подтверждена".into());
+            }
+        }
+    }
+
+    /// Локальный переход, который нужно отправить в COM (GotoChecked).
+    /// Вызывается после получения подтверждённой позиции/фазы Shown.
+    pub fn take_local_command(&mut self) -> Option<(u64, u32)> {
+        let active = self.active.as_mut()?;
+        let local = active.participants.get_mut(LOCAL_TARGET)?;
+        if !local.online || local.phase != PresentationPhase::Shown {
+            return None;
+        }
+        let pending = local.pending.as_ref()?;
+        if pending.sent || pending.error.is_some() || local.inflight.is_some() {
+            return None;
+        }
+        if local.current_slide == Some(pending.target_slide)
+            && local.inflight.is_none()
+            && !local.conflicting_inflight(pending.target_slide)
+        {
             local.pending = None;
-        } else if local.pending.as_ref().is_some_and(|pending| now >= pending.deadline) {
+            return None;
+        }
+        let (operation_id, target) = (pending.operation_id, pending.target_slide);
+        mark_inflight(local);
+        Some((operation_id, target))
+    }
+
+    /// Результат GotoChecked для локального участника. Позиция и результат
+    /// вызова разделены: успех освобождает именно свою COM-операцию, а цель
+    /// завершается только при совпадении фактической позиции.
+    pub fn on_local_goto_result(&mut self, show_id: u64, operation_id: u64, result: Result<(), String>) {
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(local) = active.participants.get_mut(LOCAL_TARGET) else { return };
+        if local.show_id != show_id {
+            return;
+        }
+        if local.inflight.is_some_and(|(id, _)| id == operation_id) {
+            local.inflight = None;
+        }
+        // Завершившийся вызов мог изменить позицию, а новый Pos ещё не пришёл.
+        // Если уже есть более новая цель, старое наблюдение не доказывает её.
+        if local
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.operation_id != operation_id)
+        {
+            local.current_slide = None;
+        }
+        let observed = local.current_slide;
+        let mut clear_pending = false;
+        if let Some(pending) = local.pending.as_mut() {
+            if pending.operation_id == operation_id {
+                match result {
+                    Ok(()) => {
+                        pending.accepted = true;
+                        if observed == Some(pending.target_slide) {
+                            clear_pending = true;
+                        }
+                    }
+                    Err(error) => pending.error = Some(error),
+                }
+            }
+        }
+        if clear_pending {
             local.pending = None;
-            local.error = Some("локальная позиция PowerPoint не подтверждена".into());
+        }
+    }
+
+    /// Локальный показ заменён независимым материалом: убираем его из active,
+    /// но сохраняем retired до подтверждения Closed, не закрывая новый показ.
+    pub fn local_replaced(&mut self) {
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(local) = active.participants.remove(LOCAL_TARGET) else { return };
+        if local.phase != PresentationPhase::Idle && local.show_id != 0 {
+            self.retired.insert(
+                (LOCAL_TARGET.to_string(), local.show_id),
+                RetiredShow { material: active.material.clone(), participant: local },
+            );
+        }
+        if active.participants.is_empty() {
+            self.active = None;
+        }
+    }
+
+    /// Поколение локального показа, который ещё требует подтверждённого
+    /// закрытия (active или retired). Нужно для повторного Close после ошибки.
+    pub fn local_close_target(&self) -> Option<u64> {
+        if let Some(active) = self.active.as_ref() {
+            if let Some(local) = active.participants.get(LOCAL_TARGET) {
+                if local.phase != PresentationPhase::Idle {
+                    return Some(local.show_id);
+                }
+            }
+        }
+        self.retired
+            .iter()
+            .find(|((agent_id, _), _)| agent_id == LOCAL_TARGET)
+            .map(|((_, show_id), _)| *show_id)
+    }
+
+    /// Локальный участник завершил показ без команды Controller.
+    pub fn local_ended(&mut self, show_id: u64) {
+        let Some(active) = self.active.as_mut() else { return };
+        if let Some(local) = active.participants.get_mut(LOCAL_TARGET) {
+            if local.show_id != show_id {
+                return;
+            }
+            local.phase = PresentationPhase::Idle;
+            local.current_slide = None;
+            local.total_slides = None;
+            local.pending = None;
+            local.inflight = None;
+        }
+        self.finish_active_if_closed();
+    }
+
+    /// Подтверждённое закрытие локального показа `show_id`. Событие другого
+    /// поколения не завершает новый показ.
+    pub fn confirm_local_closed(&mut self, show_id: u64) {
+        if let Some(active) = self.active.as_mut() {
+            if let Some(local) = active.participants.get_mut(LOCAL_TARGET) {
+                if local.show_id == show_id {
+                    local.phase = PresentationPhase::Idle;
+                    local.current_slide = None;
+                    local.total_slides = None;
+                    local.pending = None;
+                    local.inflight = None;
+                    local.error = None;
+                }
+            }
+        }
+        self.retired.retain(|(agent_id, retired_show), _| {
+            agent_id != LOCAL_TARGET || *retired_show != show_id
+        });
+        self.finish_active_if_closed();
+    }
+
+    fn finish_active_if_closed(&mut self) {
+        let closed = self.retired.is_empty()
+            && self.active.as_ref().is_some_and(|active| {
+                // Все показы фактически завершились — не держим закрытую группу даже
+                // если Controller не присылал Close (локальное завершение/Ended).
+                !active.participants.is_empty()
+                    && active.participants.values().all(|participant| participant.phase == PresentationPhase::Idle)
+            });
+        if closed {
+            self.active = None;
+        }
+    }
+
+    pub fn on_open_error(&mut self, agent_id: &str, session_id: u64, show_id: u64, error: String) {
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(participant) = active.participants.get_mut(agent_id) else { return };
+        if participant.session_id == session_id && participant.show_id == show_id {
+            participant.phase = PresentationPhase::Failed;
+            participant.pending = None;
+            participant.inflight = None;
+            participant.error = Some(error);
         }
     }
 
@@ -360,19 +696,28 @@ impl ShowCoordinator {
         if let Some(pending) = participant.pending.as_mut() {
             if pending.operation_id == operation_id {
                 pending.error = Some(error);
+                if participant.inflight.is_some_and(|(id, _)| id == operation_id) {
+                    participant.inflight = None;
+                }
             }
         }
     }
 
     pub fn on_offline(&mut self, agent_id: &str, session_id: u64) {
-        let Some(active) = self.active.as_mut() else { return };
-        let Some(participant) = active.participants.get_mut(agent_id) else { return };
-        if participant.session_id != session_id {
-            return;
+        if let Some(active) = self.active.as_mut() {
+            if let Some(participant) = active.participants.get_mut(agent_id) {
+                if participant.session_id == session_id {
+                    participant.online = false;
+                    if let Some(pending) = participant.pending.as_mut() {
+                        pending.error = Some("соединение прервано до подтверждения перехода".into());
+                    }
+                }
+            }
         }
-        participant.online = false;
-        if let Some(pending) = participant.pending.as_mut() {
-            pending.error = Some("соединение прервано до подтверждения перехода".into());
+        for retired in self.retired.values_mut() {
+            if retired.participant.agent_id == agent_id && retired.participant.session_id == session_id {
+                retired.participant.online = false;
+            }
         }
     }
 
@@ -403,24 +748,108 @@ impl ShowCoordinator {
     }
 }
 
-fn send_pending(participant: &mut Participant, plan: &mut NavigationPlan) {
+fn same_material(material: &FileMeta, status_file: Option<&FileMeta>) -> bool {
+    status_file.is_some_and(|file| material.sha256.eq_ignore_ascii_case(&file.sha256))
+}
+
+fn session_matches(participant: &mut Participant, status: &PresentationStatus, trusted_session: bool) -> bool {
+    if participant.session_id == status.session_id {
+        return true;
+    }
+    if !status.confirmed {
+        return false;
+    }
+    if !trusted_session && participant.online {
+        return false;
+    }
+    participant.session_id = status.session_id;
+    participant.state_seq = 0;
+    participant.pending = None;
+    participant.inflight = None;
+    participant.error = Some("состояние восстановлено после переподключения; синхронизация ручная".into());
+    true
+}
+
+fn apply_status(participant: &mut Participant, status: &PresentationStatus) -> bool {
+    if status.state_seq != 0 && participant.state_seq > status.state_seq {
+        return false;
+    }
+    participant.state_seq = status.state_seq.max(participant.state_seq);
+    participant.phase = status.phase;
+    participant.online = status.confirmed;
+    participant.current_slide = status.current_slide;
+    participant.total_slides = status.total_slides;
+    participant.error = status.error.clone();
+    if let Some(pending) = participant.pending.as_mut() {
+        if pending.operation_id == status.operation_id {
+            pending.accepted = true;
+            if status.current_slide == Some(pending.target_slide) {
+                participant.pending = None;
+                participant.inflight = None;
+            }
+        }
+    }
+    if status.phase == PresentationPhase::Failed
+        && participant.pending.as_ref().is_some_and(|pending| pending.operation_id == status.operation_id)
+    {
+        participant.pending = None;
+    }
+    if let Some((operation_id, target_slide)) = participant.inflight {
+        if operation_id == status.operation_id
+            && (status.current_slide == Some(target_slide)
+                || matches!(status.phase, PresentationPhase::Idle | PresentationPhase::Failed))
+        {
+            // Подтверждён именно результат этой операции, а не совпадение
+            // позиции с более новой целью.
+            participant.inflight = None;
+        }
+    }
+    true
+}
+
+fn push_close(plan: &mut StartPlan, participant: &Participant) {
+    if participant.phase == PresentationPhase::Idle {
+        return;
+    }
+    if participant.agent_id == LOCAL_TARGET {
+        plan.close_local = true;
+    } else if participant.online {
+        plan.close.push(SlideCommand {
+            agent_id: participant.agent_id.clone(),
+            session_id: participant.session_id,
+            show_id: participant.show_id,
+            operation_id: 0,
+            slide_number: 0,
+        });
+    }
+}
+
+fn mark_inflight(participant: &mut Participant) {
     let Some(pending) = participant.pending.as_mut() else { return };
+    pending.sent = true;
+    pending.accepted = false;
+    participant.inflight = Some((pending.operation_id, pending.target_slide));
+}
+
+fn send_pending(participant: &mut Participant, plan: &mut NavigationPlan) {
+    let Some(pending) = participant.pending.as_ref() else { return };
     if pending.sent || participant.phase != PresentationPhase::Shown || !participant.online {
         return;
     }
-    if participant.current_slide == Some(pending.target_slide) {
+    if participant.current_slide == Some(pending.target_slide) && !participant.conflicting_inflight(pending.target_slide) {
         participant.pending = None;
+        participant.inflight = None;
         return;
     }
-    pending.sent = true;
-    pending.accepted = false;
-    plan.commands.push(SlideCommand {
+    let command = SlideCommand {
         agent_id: participant.agent_id.clone(),
         session_id: participant.session_id,
         show_id: participant.show_id,
         operation_id: pending.operation_id,
         slide_number: pending.target_slide,
-    });
+    };
+    mark_inflight(participant);
+    plan.commands.push(command);
 }
 
 #[cfg(test)]
@@ -429,6 +858,10 @@ mod tests {
 
     fn file() -> FileMeta {
         FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() }
+    }
+
+    fn other_file() -> FileMeta {
+        FileMeta { sha256: "b".repeat(64), size: 2, name: "other.pptx".into() }
     }
 
     fn seed(id: &str, show_id: u64) -> ParticipantSeed {
@@ -465,6 +898,7 @@ mod tests {
         let plan = c.start(2, file(), vec![seed("a", 30)]);
         assert_eq!(plan.close.len(), 1);
         assert_eq!(plan.close[0].agent_id, "b");
+        assert!(c.retired().any(|old| old.participant.agent_id == "b"));
     }
 
     #[test]
@@ -556,7 +990,9 @@ mod tests {
         c.go_to(4, now, &mut next).unwrap();
         let close = c.close_active();
         assert_eq!(close.close.len(), 1);
-        assert!(c.active.is_none());
+        assert!(c.active().unwrap().closing);
+        assert!(c.active().unwrap().participants["a"].pending.is_none());
+        assert!(c.go_to(5, now, &mut next).is_err());
     }
 
     #[test]
@@ -572,25 +1008,770 @@ mod tests {
         assert!(c.active().unwrap().participants["a"].pending.as_ref().unwrap().error.is_some());
         c.on_offline("a", 1);
         assert_eq!(c.active().unwrap().participants["a"].state(2), SlideSyncState::Offline);
-        c.on_reject("b", 1, 2, "bad slide".into());
+        let mut returned = status(10, 4, 0, 4);
+        returned.session_id = 2;
+        let plan = c.on_status("a", &returned, now);
+        assert!(plan.commands.is_empty(), "reconnect не запускает автоматический переход");
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.session_id, 2);
+        assert_eq!(participant.current_slide, Some(4));
+        assert!(participant.pending.is_none());
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 2, "ручная синхронизация охватывает всех отставших");
+        assert!(sync.commands.iter().any(|command| command.agent_id == "a" && command.session_id == 2));
+        let rejected_operation = c.active().unwrap().participants["b"].pending.as_ref().unwrap().operation_id;
+        c.on_reject("b", 1, rejected_operation, "bad slide".into());
         assert!(c.active().unwrap().participants["b"].pending.as_ref().unwrap().error.is_some());
         c.active.as_mut().unwrap().participants.get_mut("b").unwrap().slide_sync = false;
         assert_eq!(c.active().unwrap().participants["b"].state(2), SlideSyncState::Unsupported);
     }
 
     #[test]
-    fn unknown_position_and_wrong_show_or_material_are_not_replaced() {
+    fn reconnect_with_other_show_does_not_replace_participant() {
         let mut c = coordinator(false);
         let now = Instant::now();
-        let mut unknown = status(10, 1, 0, 1);
-        unknown.current_slide = None;
-        c.on_status("a", &unknown, now);
-        assert_eq!(c.active().unwrap().participants["a"].state(1), SlideSyncState::Unknown);
-        c.on_status("a", &status(99, 3, 0, 2), now);
-        assert_eq!(c.active().unwrap().participants["a"].current_slide, None);
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.on_offline("a", 1);
+        let mut other = status(99, 7, 0, 1);
+        other.session_id = 2;
+        other.file = Some(other_file());
+        c.on_status("a", &other, now);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.session_id, 1);
+        assert_eq!(participant.current_slide, Some(2));
+        assert!(!participant.online);
+    }
+
+    #[test]
+    fn failed_replacement_keeps_actual_old_show_and_close_targets_both() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 3, 0, 1), now);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        let mut failed = status(20, 1, 200, 2);
+        failed.file = Some(other_file());
+        failed.phase = PresentationPhase::Failed;
+        failed.current_slide = None;
+        failed.total_slides = None;
+        failed.error = Some("open B failed".into());
+        c.on_status("a", &failed, now);
+        assert_eq!(c.active().unwrap().participants["a"].phase, PresentationPhase::Failed);
+        assert_eq!(c.retired().next().unwrap().participant.current_slide, Some(3));
+        let close = c.close_active();
+        let mut ids: Vec<u64> = close.close.iter().map(|command| command.show_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 20]);
+        c.on_status("a", &failed, now);
+        assert_eq!(c.retired().count(), 1, "ошибка B не подменяет фактический A");
+    }
+
+    #[test]
+    fn close_waits_for_every_participant_and_can_be_retried() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        assert_eq!(c.close_active().close.len(), 2);
+        assert!(c.active().is_some());
+        c.on_offline("b", 1);
+        assert!(c.close_active().close.iter().all(|command| command.agent_id == "a"));
+        let mut idle = status(10, 1, 300, 2);
+        idle.phase = PresentationPhase::Idle;
+        idle.current_slide = None;
+        idle.total_slides = None;
+        c.on_status("a", &idle, now);
+        assert!(c.active().is_some(), "отключившийся Agent с возможным показом не забыт");
+    }
+
+    #[test]
+    fn unknown_position_wrong_show_material_and_local_generation_are_not_replaced() {
+        let mut c = coordinator(false);
+        c.start(2, file(), vec![
+            seed("a", 10),
+            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true },
+        ]);
+        let now = Instant::now();
+        c.on_local_position(49, PresentationPhase::Shown, Some(8), Some(10), now);
+        assert_eq!(c.active().unwrap().participants[LOCAL_TARGET].current_slide, None);
+        c.on_local_position(50, PresentationPhase::Preparing, None, Some(10), now);
+        assert_eq!(c.active().unwrap().participants[LOCAL_TARGET].state(1), SlideSyncState::Pending);
         let mut other = status(10, 3, 0, 2);
-        other.file = Some(FileMeta { sha256: "b".repeat(64), size: 1, name: "other.pptx".into() });
+        other.file = Some(other_file());
         c.on_status("a", &other, now);
         assert_eq!(c.active().unwrap().participants["a"].current_slide, None);
+    }
+
+    #[test]
+    fn mass_selection_uses_agent_ids_and_does_not_mutate_active_group() {
+        let mut c = coordinator(false);
+        c.select_all(["a".to_string(), "b".to_string(), "c".to_string()], true);
+        c.set_local_selected(true);
+        assert_eq!(c.selected_targets().len(), 3);
+        c.set_target_selected("b", false);
+        assert!(c.selected_targets().contains("a"));
+        assert!(!c.selected_targets().contains("b"));
+        assert_eq!(c.active().unwrap().participants.len(), 1);
+        c.set_target_selected("new-agent", true);
+        assert!(!c.active().unwrap().participants.contains_key("new-agent"));
+        c.select_all(["a".to_string(), "b".to_string(), "c".to_string(), "new-agent".to_string()], false);
+        assert!(c.selected_targets().is_empty());
+        assert!(c.local_selected(), "массовый выбор Agent не меняет локальный компьютер");
+    }
+
+    #[test]
+    fn local_and_remote_close_finish_only_after_both_confirmations() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![
+            seed("a", 10),
+            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true },
+        ]);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        let plan = c.close_active();
+        assert!(plan.close_local);
+        assert_eq!(plan.close.len(), 1);
+        c.confirm_local_closed(50);
+        assert!(c.active().is_some(), "удалённый участник ещё не подтвердил Close");
+        let mut idle = status(10, 1, 500, 2);
+        idle.phase = PresentationPhase::Idle;
+        idle.current_slide = None;
+        idle.total_slides = None;
+        c.on_status("a", &idle, now);
+        assert!(c.active().is_none());
+    }
+
+    #[test]
+    fn stale_idle_cannot_forget_retired_show_and_new_idle_releases_it() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 2, 0, 5), now);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        let mut idle = status(10, 2, 400, 4);
+        idle.phase = PresentationPhase::Idle;
+        idle.current_slide = None;
+        idle.total_slides = None;
+        c.on_status("a", &idle, now);
+        assert_eq!(c.retired().count(), 1, "запоздалый статус не доказывает закрытие");
+        idle.state_seq = 6;
+        c.on_status("a", &idle, now);
+        assert_eq!(c.retired().count(), 0);
+    }
+
+    #[test]
+    fn ten_agents_navigate_independently_and_one_failure_does_not_block_others() {
+        let mut c = ShowCoordinator::default();
+        let seeds: Vec<ParticipantSeed> = (0..10)
+            .map(|index| seed(&format!("agent-{index}"), 10 + index))
+            .collect();
+        c.start(1, file(), seeds);
+        let now = Instant::now();
+        for index in 0..10u64 {
+            c.on_status(&format!("agent-{index}"), &status(10 + index, 1, 0, 1), now);
+        }
+        let mut id = 100;
+        let mut next = || { id += 1; id };
+        let plan = c.next(now, &mut next).unwrap();
+        assert_eq!(plan.commands.len(), 10);
+        assert!(plan.commands.iter().all(|command| command.slide_number == 2));
+        let failed = plan.commands[3].clone();
+        c.on_reject(&failed.agent_id, failed.session_id, failed.operation_id, "COM busy".into());
+        let repair = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(repair.commands.len(), 1);
+        assert_eq!(repair.commands[0].agent_id, failed.agent_id);
+        for (index, command) in plan.commands.iter().enumerate().filter(|(index, _)| *index != 3) {
+            c.on_status(&command.agent_id, &status(command.show_id, 2, command.operation_id, 2 + index as u64), now);
+        }
+        assert_eq!(c.sync_summary(), Some((9, 10)));
+        assert_eq!(c.close_active().close.len(), 10);
+    }
+
+    fn idle_without_file(show_id: u64, operation_id: u64, seq: u64) -> PresentationStatus {
+        let mut status = PresentationStatus::idle();
+        status.session_id = 1;
+        status.show_id = show_id;
+        status.operation_id = operation_id;
+        status.state_seq = seq;
+        status
+    }
+
+    fn local_seed(show_id: u64) -> ParticipantSeed {
+        ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id, slide_sync: true }
+    }
+
+    #[test]
+    fn fast_seven_eight_seven_keeps_latest_target_and_overrides_inflight() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 7, 0, 1), now);
+        let mut id = 100;
+        let mut next = || { id += 1; id };
+        let first = c.go_to(8, now, &mut next).unwrap();
+        assert_eq!(first.commands.len(), 1);
+        assert_eq!(first.commands[0].slide_number, 8);
+        let operation_eight = first.commands[0].operation_id;
+        let back = c.go_to(7, now, &mut next).unwrap();
+        assert_eq!(back.commands.len(), 1, "возврат к известному слайду не отбрасывается");
+        assert_eq!(back.commands[0].slide_number, 7);
+        assert_ne!(back.commands[0].operation_id, operation_eight);
+        let operation_seven = back.commands[0].operation_id;
+        // Запоздавший результат перехода на 8 не завершает новую операцию.
+        let stale = c.on_status("a", &status(10, 8, operation_eight, 2), now);
+        assert!(stale.commands.is_empty());
+        assert_eq!(c.active().unwrap().participants["a"].pending.as_ref().unwrap().target_slide, 7);
+        assert_ne!(c.active().unwrap().participants["a"].state(7), SlideSyncState::Synchronized);
+        c.on_status("a", &status(10, 7, operation_seven, 3), now);
+        assert!(c.active().unwrap().participants["a"].pending.is_none());
+        assert_eq!(c.active().unwrap().participants["a"].state(7), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn one_two_three_two_one_never_loses_latest_target() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 100;
+        let mut next = || { id += 1; id };
+        let mut operations = Vec::new();
+        for target in [2, 3, 2, 1] {
+            let plan = c.go_to(target, now, &mut next).unwrap();
+            let command = plan.commands.last().expect("each change sends the latest target");
+            assert_eq!(command.slide_number, target);
+            operations.push(command.operation_id);
+            assert_eq!(c.active().unwrap().target_slide, target);
+        }
+        assert_eq!(c.active().unwrap().participants["a"].pending.as_ref().unwrap().target_slide, 1);
+        // Промежуточные подтверждения другого слайда не отменяют цель 1.
+        c.on_status("a", &status(10, 2, operations[0], 2), now);
+        assert!(c.active().unwrap().participants["a"].pending.is_some());
+        c.on_status("a", &status(10, 1, *operations.last().unwrap(), 3), now);
+        assert!(c.active().unwrap().participants["a"].pending.is_none());
+        assert_eq!(c.active().unwrap().participants["a"].state(1), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn manual_sync_after_timeout_retries_unconfirmed_transition() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 100;
+        let mut next = || { id += 1; id };
+        let plan = c.next(now, &mut next).unwrap();
+        let stale_operation = plan.commands[0].operation_id;
+        c.expire(now + Duration::from_secs(6));
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.pending.is_some(), "тайм-аут не завершает операцию");
+        assert!(participant.inflight.is_some(), "тайм-аут не освобождает COM-переход");
+        let retry = c.synchronize(now + Duration::from_secs(6), &mut next).unwrap();
+        assert_eq!(retry.commands.len(), 1);
+        assert_ne!(retry.commands[0].operation_id, stale_operation);
+        // Запоздавший успех старой операции не выдаётся за результат новой.
+        c.on_status("a", &status(10, 2, stale_operation, 2), now);
+        assert!(c.active().unwrap().participants["a"].pending.is_some());
+        c.on_status("a", &status(10, 2, retry.commands[0].operation_id, 3), now);
+        assert!(c.active().unwrap().participants["a"].pending.is_none());
+        assert_eq!(c.sync_summary(), Some((1, 1)));
+    }
+
+    #[test]
+    fn idle_without_file_releases_confirmed_show_but_not_arbitrary_idle() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 3, 0, 1), now);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        assert_eq!(c.retired().count(), 1);
+        // Произвольный Idle другого show_id не освобождает прежний показ.
+        c.on_status("a", &idle_without_file(99, 400, 2), now);
+        assert_eq!(c.retired().count(), 1);
+        // Подтверждённый Idle без FileMeta с тем же show_id — доказательство.
+        c.on_status("a", &idle_without_file(10, 401, 3), now);
+        assert_eq!(c.retired().count(), 0);
+        c.on_status("a", &idle_without_file(20, 402, 4), now);
+        assert!(c.active().is_none(), "группа не остаётся навечно после Idle всех участников");
+    }
+
+    #[test]
+    fn overlapping_a_b_close_waits_for_each_confirmation_in_any_order() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 4, 0, 1), now);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        let mut b_status = status(20, 1, 200, 2);
+        b_status.file = Some(other_file());
+        c.on_status("a", &b_status, now);
+        let close = c.close_active();
+        let mut shows: Vec<u64> = close.close.iter().map(|command| command.show_id).collect();
+        shows.sort_unstable();
+        assert_eq!(shows, vec![10, 20]);
+        c.on_status("a", &idle_without_file(20, 301, 3), now);
+        assert!(c.active().is_some(), "A ещё не подтвердил освобождение");
+        assert_eq!(c.retired().count(), 1);
+        c.on_status("a", &idle_without_file(10, 302, 4), now);
+        assert!(c.active().is_none());
+        assert_eq!(c.retired().count(), 0);
+    }
+
+    #[test]
+    fn cancelled_queued_b_and_late_a_release_complete_group_close() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 5, 0, 1), now);
+        // B была поставлена в очередь, но отменена до COM Open.
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        let close = c.close_active();
+        assert_eq!(close.close.len(), 2);
+        c.on_status("a", &idle_without_file(20, 310, 2), now);
+        assert_eq!(c.active().unwrap().participants["a"].phase, PresentationPhase::Idle);
+        c.on_status("a", &idle_without_file(10, 311, 3), now);
+        assert!(c.active().is_none());
+    }
+
+    #[test]
+    fn rejected_open_b_keeps_retired_a_and_close_retries_after_partial_failure() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 3, 0, 1), now);
+        c.on_status("b", &status(20, 2, 0, 1), now);
+        c.start(2, other_file(), vec![seed("a", 30), seed("b", 40)]);
+        let mut failed = status(30, 1, 500, 2);
+        failed.file = Some(other_file());
+        failed.phase = PresentationPhase::Failed;
+        failed.current_slide = None;
+        failed.total_slides = None;
+        failed.error = Some("B rejected".into());
+        c.on_status("a", &failed, now);
+        assert_eq!(c.active().unwrap().participants["a"].phase, PresentationPhase::Failed);
+        assert_eq!(c.retired().count(), 2, "фактические A и B сохранены");
+        // Отказ B не освобождает прежний Shown A.
+        assert!(c.retired().any(|old| old.participant.show_id == 10 && old.participant.current_slide == Some(3)));
+        let close = c.close_active();
+        assert!(close.close.iter().any(|command| command.show_id == 10));
+        // Частичный успех: один подтвердил, второй офлайн.
+        c.on_status("a", &idle_without_file(10, 600, 3), now);
+        c.on_offline("b", 1);
+        assert!(c.active().is_some(), "неподтверждённый показ не забыт");
+        let retry = c.close_active();
+        assert!(retry.close.iter().any(|command| command.show_id == 30),
+            "неподтверждённая новая операция B повторяется");
+        assert!(!retry.close.iter().any(|command| command.show_id == 20),
+            "офлайн-участнику команда не отправляется");
+        let mut b_idle = idle_without_file(20, 601, 4);
+        b_idle.session_id = 1;
+        c.on_status("b", &b_idle, now);
+        assert!(c.active().is_some(), "B30 ещё не подтвердила завершение");
+        c.on_status("a", &idle_without_file(30, 602, 5), now);
+        let mut b_final = idle_without_file(40, 603, 6);
+        b_final.session_id = 1;
+        c.on_status("b", &b_final, now);
+        assert!(c.active().is_none());
+        assert_eq!(c.retired().count(), 0);
+        let repeated = c.close_active();
+        assert!(repeated.close.is_empty() && !repeated.close_local, "повторный Close безопасен");
+    }
+
+    #[test]
+    fn last_local_participant_ending_finishes_group() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let now = Instant::now();
+        c.on_local_position(50, PresentationPhase::Shown, Some(2), Some(10), now);
+        c.local_ended(50);
+        assert!(c.active().is_none());
+    }
+
+    #[test]
+    fn local_checked_transition_is_deferred_until_shown_and_stale_result_is_ignored() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let now = Instant::now();
+        let mut id = 200;
+        let mut next = || { id += 1; id };
+        let deferred = c.go_to(3, now, &mut next).unwrap();
+        assert_eq!(deferred.local_target, Some(3));
+        assert!(c.take_local_command().is_none(), "до Shown COM-переход не отправляется");
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        let (first_operation, first_slide) = c.take_local_command().expect("цель сохранена до Shown");
+        assert_eq!(first_slide, 3);
+        // COM занят: новая цель только сохраняется, старый переход не отменяется.
+        let mut second = c.go_to(2, now, &mut next).unwrap();
+        assert_eq!(second.local_target, Some(2));
+        assert!(c.take_local_command().is_none(), "новый COM-переход ждёт GotoCompleted");
+        c.on_local_goto_result(50, first_operation, Ok(()));
+        assert_eq!(c.active().unwrap().participants[LOCAL_TARGET].pending.as_ref().unwrap().target_slide, 2,
+            "завершение старой операции не меняет новую цель");
+        let (second_operation, second_slide) = c.take_local_command().expect("после GotoCompleted COM свободен");
+        assert_eq!(second_slide, 2);
+        assert_ne!(second_operation, first_operation);
+        // Запоздалая ошибка уже завершённой операции не меняет новую.
+        c.on_local_goto_result(50, first_operation, Err("late COM error".into()));
+        assert!(c.active().unwrap().participants[LOCAL_TARGET].pending.as_ref().is_some_and(|pending| pending.error.is_none()));
+        c.on_local_goto_result(50, second_operation, Err("COM busy".into()));
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.pending.as_ref().unwrap().error.is_some());
+        assert_ne!(local.state(2), SlideSyncState::Synchronized);
+        second = c.synchronize(now + Duration::from_secs(6), &mut next).unwrap();
+        assert_eq!(second.local_target, Some(2), "ручная синхронизация повторяет цель");
+    }
+
+    #[test]
+    fn local_pos_before_goto_completion_does_not_release_com_operation() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let now = Instant::now();
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        let mut id = 400;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        let (operation, _) = c.take_local_command().unwrap();
+        c.on_local_position(50, PresentationPhase::Shown, Some(2), Some(10), now);
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.pending.is_some(), "Pos не заменяет GotoCompleted");
+        assert_eq!(local.state(2), SlideSyncState::Pending);
+        c.on_local_goto_result(50, operation, Ok(()));
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.pending.is_none());
+        assert_eq!(local.state(2), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn local_goto_completion_before_pos_waits_for_actual_position() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let now = Instant::now();
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        let mut id = 500;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        let (operation, _) = c.take_local_command().unwrap();
+        c.on_local_goto_result(50, operation, Ok(()));
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.pending.is_some(), "успех вызова не подтверждает слайд");
+        assert_ne!(local.state(2), SlideSyncState::Synchronized);
+        c.on_local_position(50, PresentationPhase::Shown, Some(2), Some(10), now);
+        assert!(c.active().unwrap().participants[LOCAL_TARGET].pending.is_none());
+        assert_eq!(c.active().unwrap().participants[LOCAL_TARGET].state(2), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn local_seven_eight_seven_waits_for_busy_com_before_override() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let now = Instant::now();
+        c.on_local_position(50, PresentationPhase::Shown, Some(7), Some(10), now);
+        let mut id = 600;
+        let mut next = || { id += 1; id };
+        c.go_to(8, now, &mut next).unwrap();
+        let (eight_operation, _) = c.take_local_command().unwrap();
+        let back = c.go_to(7, now, &mut next).unwrap();
+        assert_eq!(back.local_target, Some(7));
+        assert!(c.take_local_command().is_none(), "COM занят переходом на 8");
+        // Позиция 7 ещё не доказывает завершение перехода на 8.
+        c.on_local_position(50, PresentationPhase::Shown, Some(7), Some(10), now);
+        assert!(c.active().unwrap().participants[LOCAL_TARGET].pending.is_some());
+        c.on_local_goto_result(50, eight_operation, Ok(()));
+        let (seven_operation, seven_slide) = c.take_local_command().expect("после 8 отправляется 7");
+        assert_eq!(seven_slide, 7);
+        c.on_local_goto_result(50, seven_operation, Ok(()));
+        c.on_local_position(50, PresentationPhase::Shown, Some(7), Some(10), now);
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.pending.is_none());
+        assert_eq!(local.state(7), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn local_timeout_keeps_operation_until_late_goto_completion() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let now = Instant::now();
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        let mut id = 700;
+        let mut next = || { id += 1; id };
+        c.go_to(3, now, &mut next).unwrap();
+        let (operation, _) = c.take_local_command().unwrap();
+        c.expire(now + Duration::from_secs(6));
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.inflight.is_some(), "тайм-аут не освобождает COM");
+        assert!(local.pending.as_ref().unwrap().error.is_some());
+        assert_ne!(local.state(3), SlideSyncState::Synchronized);
+        c.on_local_goto_result(50, operation, Ok(()));
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.inflight.is_none(), "поздний GotoCompleted освобождает свою операцию");
+        assert!(local.pending.as_ref().is_some_and(|pending| pending.error.is_some()));
+    }
+
+    #[test]
+    fn local_replacement_keeps_retired_a_until_closed_and_position_does_not_clear_it() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10), local_seed(50)]);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        c.local_replaced();
+        assert!(c.has_retired_local(50), "A сохраняется до Closed");
+        assert!(!c.active().unwrap().participants.contains_key(LOCAL_TARGET));
+        assert_eq!(c.local_close_target(), Some(50));
+        // Новый локальный показ B не снимает учёт освобождения A.
+        c.start(2, other_file(), vec![seed("a", 20), local_seed(60)]);
+        c.on_local_position(60, PresentationPhase::Shown, Some(1), Some(10), now);
+        assert!(c.has_retired_local(50), "позиция B не закрывает A");
+        c.confirm_local_closed(50);
+        assert!(!c.has_retired_local(50));
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert_eq!(local.show_id, 60, "новый B не затронут поздним Closed A");
+        assert_eq!(c.local_close_target(), Some(60));
+    }
+
+    #[test]
+    fn sync_state_is_only_for_confirmed_shown_slide() {
+        fn participant(phase: PresentationPhase) -> Participant {
+            let mut participant = Participant::new(seed("a", 10));
+            participant.phase = phase;
+            participant.current_slide = Some(1);
+            participant
+        }
+        let mut shown = participant(PresentationPhase::Shown);
+        assert_eq!(shown.state(1), SlideSyncState::Synchronized);
+        for phase in [PresentationPhase::Preparing, PresentationPhase::Starting, PresentationPhase::Closing] {
+            assert_eq!(participant(phase).state(1), SlideSyncState::Pending);
+        }
+        for phase in [PresentationPhase::Idle, PresentationPhase::Failed] {
+            assert_eq!(participant(phase).state(1), SlideSyncState::Unknown);
+        }
+        shown.current_slide = None;
+        assert_eq!(shown.state(1), SlideSyncState::Unknown);
+        shown.current_slide = Some(1);
+        shown.error = Some("slide sync failed".into());
+        assert_eq!(shown.state(1), SlideSyncState::OutOfSync);
+        shown.error = None;
+        shown.pending = Some(PendingSlide {
+            operation_id: 1,
+            target_slide: 1,
+            sent: true,
+            accepted: true,
+            deadline: Instant::now(),
+            error: Some("COM error".into()),
+        });
+        assert_eq!(shown.state(1), SlideSyncState::OutOfSync);
+        shown.pending = None;
+        shown.online = false;
+        assert_eq!(shown.state(1), SlideSyncState::Offline);
+        shown.online = true;
+        shown.slide_sync = false;
+        assert_eq!(shown.state(1), SlideSyncState::Unsupported);
+    }
+
+    #[test]
+    fn subset_of_selected_agents_receives_fanout_only() {
+        let mut c = ShowCoordinator::default();
+        c.select_all((0..10).map(|index| format!("agent-{index}")), true);
+        c.set_target_selected("agent-3", false);
+        let seeds: Vec<ParticipantSeed> = ["agent-1", "agent-7"]
+            .into_iter()
+            .map(|id| seed(id, 100))
+            .collect();
+        assert_eq!(seeds.len(), 2, "в группу попадает только выбранное подмножество");
+        c.start(1, file(), seeds);
+        let now = Instant::now();
+        c.on_status("agent-1", &status(100, 1, 0, 1), now);
+        c.on_status("agent-7", &status(100, 1, 0, 1), now);
+        let mut id = 1000;
+        let mut next = || { id += 1; id };
+        let plan = c.next(now, &mut next).unwrap();
+        assert_eq!(plan.commands.len(), 2);
+        assert!(plan.commands.iter().all(|command| command.agent_id == "agent-1" || command.agent_id == "agent-7"));
+        assert_eq!(c.active().unwrap().participants.len(), 2);
+    }
+
+    #[test]
+    fn mixed_group_routes_remote_command_and_local_checked_target_together() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10), local_seed(50)]);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        let mut id = 900;
+        let mut next = || { id += 1; id };
+        let plan = c.go_to(4, now, &mut next).unwrap();
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].agent_id, "a");
+        assert_eq!(plan.commands[0].slide_number, 4);
+        assert_eq!(plan.local_target, Some(4));
+        let remote = &c.active().unwrap().participants["a"];
+        assert!(remote.inflight.is_some());
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.pending.is_some());
+        assert!(local.inflight.is_none(), "локальная операция ещё не отправлена");
+        let (operation, slide) = c.take_local_command().expect("локальная цель ждёт COM");
+        assert_eq!(slide, 4);
+        c.on_local_position(50, PresentationPhase::Shown, Some(4), Some(10), now);
+        c.on_local_goto_result(50, operation, Ok(()));
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.pending.is_none());
+        let _ = operation;
+        c.on_status("a", &status(10, 4, plan.commands[0].operation_id, 2), now);
+        assert_eq!(c.sync_summary(), Some((2, 2)));
+    }
+
+    #[test]
+    fn retired_local_close_is_confirmed_by_show_id() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let plan = c.start(2, other_file(), vec![seed("a", 10)]);
+        assert!(plan.close_local);
+        assert!(c.has_retired_local(50));
+        c.confirm_local_closed(49);
+        assert!(c.has_retired_local(50), "чужое поколение не закрывает прежний показ");
+        c.confirm_local_closed(50);
+        assert!(!c.has_retired_local(50));
+    }
+
+    #[test]
+    fn local_timeout_does_not_release_inflight_com_operation() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let now = Instant::now();
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        let mut id = 300;
+        let mut next = || { id += 1; id };
+        c.go_to(4, now, &mut next).unwrap();
+        let (old_operation, _) = c.take_local_command().expect("transition posted");
+        c.expire(now + Duration::from_secs(6));
+        let local = &c.active().unwrap().participants[LOCAL_TARGET];
+        assert!(local.inflight.is_some(), "тайм-аут не освобождает COM-переход");
+        assert!(local.pending.as_ref().unwrap().error.is_some());
+        let retry = c.synchronize(now + Duration::from_secs(6), &mut next).unwrap();
+        assert_eq!(retry.local_target, Some(4));
+        assert!(c.take_local_command().is_none(), "новый переход ждёт завершения старого COM");
+        c.on_local_goto_result(50, old_operation, Ok(()));
+        assert!(c.take_local_command().is_some(), "после позднего GotoCompleted отправляется новая операция");
+    }
+
+    #[test]
+    fn authorized_session_filters_late_status_and_accepts_current_reconnect() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.authorize_session("a", 2);
+        let mut stale = status(10, 5, 0, 2);
+        stale.session_id = 1;
+        c.on_status("a", &stale, now);
+        assert_eq!(c.active().unwrap().participants["a"].current_slide, Some(2),
+            "статус прежней сессии не применяется");
+        let mut fresh = status(10, 6, 0, 3);
+        fresh.session_id = 2;
+        c.on_status("a", &fresh, now);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.session_id, 2);
+        assert_eq!(participant.current_slide, Some(6));
+        assert!(participant.pending.is_none(), "reconnect не запускает Open сам");
+    }
+
+    #[test]
+    fn offline_close_then_reconnect_accepts_idle_without_file() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 4, 0, 1), now);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut closed = idle_without_file(10, 700, 2);
+        closed.session_id = 2;
+        c.on_status("a", &closed, now);
+        assert!(c.active().is_none(), "единственный участник подтвердил Idle без FileMeta");
+        assert_eq!(c.retired().count(), 0);
+    }
+
+    #[test]
+    fn restarted_agent_initial_idle_reconciles_without_auto_open() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 4, 0, 1), now);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        let plan = c.on_status("a", &initial, now);
+        assert!(plan.commands.is_empty(), "автоматический Open после reconnect запрещён");
+        assert!(c.active().is_none(), "начальный Idle завершил прежний показ");
+        assert_eq!(c.retired().count(), 0);
+    }
+
+    #[test]
+    fn same_show_after_reconnect_requires_manual_sync_for_different_position() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 4, 0, 1), now);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut resumed = status(10, 6, 0, 2);
+        resumed.session_id = 2;
+        let plan = c.on_status("a", &resumed, now);
+        assert!(plan.commands.is_empty(), "позиция принимается, но переход не отправляется сам");
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.session_id, 2);
+        assert_eq!(participant.current_slide, Some(6));
+        assert_eq!(participant.state(1), SlideSyncState::OutOfSync);
+        let mut id = 800;
+        let mut next = || { id += 1; id };
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 1);
+        assert_eq!(sync.commands[0].session_id, 2);
+        assert_eq!(sync.commands[0].slide_number, 1);
+    }
+
+    #[test]
+    fn reconnect_with_other_show_does_not_replace_old_show_or_send_to_old_session() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 4, 0, 1), now);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut other = status(99, 2, 0, 2);
+        other.session_id = 2;
+        other.file = Some(other_file());
+        c.on_status("a", &other, now);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.session_id, 2, "сессия обновлена по авторизованному соединению");
+        assert_eq!(participant.current_slide, Some(4));
+        assert_eq!(participant.state(1), SlideSyncState::Offline);
+    }
+
+    #[test]
+    fn server_stop_marks_sessions_offline_and_preserves_possible_resources() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 4, 0, 1), now);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        assert_eq!(c.retired().count(), 1);
+        c.revoke_sessions();
+        assert!(!c.active().unwrap().participants["a"].online);
+        assert!(!c.retired().next().unwrap().participant.online);
+        c.authorize_session("a", 5);
+        let mut returned = idle_without_file(10, 710, 2);
+        returned.session_id = 5;
+        c.on_status("a", &returned, now);
+        assert_eq!(c.retired().count(), 0, "подтверждённое состояние принято после рестарта сервера");
+    }
+
+    #[test]
+    fn agent_restart_idle_does_not_erase_retired_possibly_live_show() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 4, 0, 1), now);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        c.on_status("a", &initial, now);
+        assert_eq!(c.retired().count(), 1,
+            "без подтверждения show_id сведения о возможном ресурсе сохраняются");
+        let close = c.close_active();
+        assert_eq!(close.close.len(), 1);
+        assert_eq!(close.close[0].show_id, 10);
+        assert_eq!(close.close[0].session_id, 2, "закрытие прежнего показа идёт в новую сессию");
+        let mut released = idle_without_file(10, 900, 2);
+        released.session_id = 2;
+        c.on_status("a", &released, now);
+        assert_eq!(c.retired().count(), 0);
     }
 }
