@@ -1377,12 +1377,12 @@ impl App {
             self.session.dirty = true;
             return;
         }
-        let kind = match ext.as_str() {
-            "pdf" => "PDF",
-            e if background::EXTS.contains(&e) => KIND_IMAGE,
-            "pptx" | "ppt" | "ppsx" | "pps" => "PPTX",
-            e if VIDEO_EXTS.contains(&e) => "ВИДЕО",
-            _ => {
+        let kind = match material::MaterialKind::from_extension(&ext) {
+            Some(material::MaterialKind::Pdf) => "PDF",
+            Some(material::MaterialKind::Image) => KIND_IMAGE,
+            Some(material::MaterialKind::PowerPoint) => "PPTX",
+            Some(material::MaterialKind::Video) => "ВИДЕО",
+            Some(material::MaterialKind::Audio) | None => {
                 self.ui.status = format!("Формат .{ext} не поддерживается (нужен PDF, PPTX, картинка, видео или музыка)");
                 return;
             }

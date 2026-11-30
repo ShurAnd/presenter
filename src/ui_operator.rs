@@ -354,6 +354,7 @@ struct GroupView {
     group_id: u64,
     material: String,
     sha256: String,
+    kind: Option<crate::material::MaterialKind>,
     target: u32,
     total: Option<u32>,
     closing: bool,
@@ -364,6 +365,7 @@ struct GroupView {
 
 #[derive(Clone, Default)]
 struct MaterialReadiness {
+    kind: Option<crate::material::MaterialKind>,
     ready: usize,
     total: usize,
     reasons: Vec<String>,
@@ -374,7 +376,7 @@ impl App {
         self.operator.open = true;
         self.operator.positioned = false;
         // Повторное открытие показывает текущую цель, а не начало ленты.
-        if let Some(target) = self.show_control.active().map(|active| active.target_slide) {
+        if let Some(target) = self.show_control.active().and_then(|active| active.target_slide.index()) {
             self.operator.scroll_target = Some(target);
             self.operator.last_target = Some(target);
         }
@@ -389,7 +391,7 @@ impl App {
     /// Обновлять таймер независимо от того, открыто ли окно.
     pub(crate) fn operator_tick(&mut self, now: Instant) {
         self.operator.timer.tick(&self.show_control, now);
-        let target = self.show_control.active().map(|active| active.target_slide);
+        let target = self.show_control.active().and_then(|active| active.target_slide.index());
         if target != self.operator.last_target {
             self.operator.last_target = target;
             self.operator.scroll_target = target;
@@ -397,7 +399,7 @@ impl App {
         if self
             .operator
             .selected_material
-            .is_some_and(|id| !self.session.items.iter().any(|item| item.id == id && item.kind == "PPTX"))
+            .is_some_and(|id| !self.session.items.iter().any(|item| item.id == id))
         {
             self.operator.selected_material = None;
         }
@@ -424,7 +426,7 @@ impl App {
             participants.push(ParticipantView {
                 name,
                 phase: participant.phase,
-                actual: participant.current_slide,
+                actual: participant.current_position.and_then(crate::material::ShowPosition::index),
                 sync: participant.state(active.target_slide),
                 focus: participant.focus,
                 error,
@@ -448,7 +450,7 @@ impl App {
                 ParticipantView {
                     name,
                     phase: p.phase,
-                    actual: p.current_slide,
+                    actual: p.current_position.and_then(crate::material::ShowPosition::index),
                     sync: p.state(active.target_slide),
                     focus: p.focus,
                     error: p
@@ -464,7 +466,8 @@ impl App {
             group_id: active.group_id,
             material: active.material.name.clone(),
             sha256: active.material.sha256.clone(),
-            target: active.target_slide,
+            kind: active.kind,
+            target: active.target_slide.index().unwrap_or(0),
             total: active.total_slides,
             closing: active.closing,
             participants,
@@ -755,7 +758,9 @@ impl App {
                             )
                         })
                 });
-                let can_sync = group.is_some_and(|group| !group.closing);
+                let can_sync = group.is_some_and(|group| {
+                    !group.closing && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
+                });
                 let sync_color = if desync { INSERT } else { BLUE };
                 if ui
                     .add_enabled(can_sync, cbutton("Синхронизировать", sync_color))
@@ -918,13 +923,13 @@ impl App {
         let before = self
             .show_control
             .active()
-            .map(|active| active.target_slide)
+            .and_then(|active| active.target_slide.index())
             .unwrap_or(group.target);
         self.show_go_to(number);
         let after = self
             .show_control
             .active()
-            .map(|active| active.target_slide)
+            .and_then(|active| active.target_slide.index())
             .unwrap_or(before);
         if after == before && number != before {
             let total = self
@@ -1009,7 +1014,8 @@ impl App {
         let mut nav = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let enabled = !group.closing;
+            let enabled = !group.closing
+                && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
             if ui
                 .add_enabled(enabled && target > 1, cbutton("«", GRAY))
                 .on_hover_text("Первый слайд (Home)")
@@ -1064,7 +1070,7 @@ impl App {
                 response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
                 .add_enabled(
-                    !self.operator.goto_buf.trim().is_empty(),
+                    enabled && !self.operator.goto_buf.trim().is_empty(),
                     cbutton(">", GRAY),
                 )
                 .on_hover_text("Перейти по номеру (Enter)")
@@ -1470,15 +1476,18 @@ impl App {
         let response = egui::CollapsingHeader::new(RichText::new("Материалы").size(13.0))
             .open(Some(open))
             .show(ui, |ui| {
-                let items: Vec<(u64, String, usize)> = self
+                let items: Vec<(u64, String, usize, crate::material::MaterialKind)> = self
                     .session
                     .items
                     .iter()
-                    .filter(|item| item.kind == "PPTX")
-                    .map(|item| (item.id, item.name.clone(), item.pages))
+                    .filter_map(|item| {
+                        let kind = crate::material::MaterialKind::from_name(&item.name)
+                            .or_else(|| crate::material::MaterialKind::from_path(&item.src))?;
+                        Some((item.id, item.name.clone(), item.pages, kind))
+                    })
                     .collect();
                 if items.is_empty() {
-                    ui.label(RichText::new("Нет PowerPoint-презентаций").size(11.0).color(ui_muted()));
+                    ui.label(RichText::new("Нет распознанных материалов").size(11.0).color(ui_muted()));
                     return;
                 }
                 egui::ScrollArea::vertical()
@@ -1486,9 +1495,14 @@ impl App {
                     .max_height(190.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (id, name, pages) in items {
+                        for (id, name, pages, kind) in items {
                             let selected = self.operator.selected_material == Some(id);
-                            if ui.selectable_label(selected, format!("{name} · {pages} сл.")).clicked() {
+                            let detail = if kind.supports_navigation() && pages > 0 {
+                                format!("{pages} поз.")
+                            } else {
+                                kind.label().to_string()
+                            };
+                            if ui.selectable_label(selected, format!("{name} · {detail}")).clicked() {
                                 self.operator.selected_material = Some(id);
                             }
                         }
@@ -1497,6 +1511,12 @@ impl App {
                 if let Some(id) = selected {
                     let readiness = self.operator_material_readiness(id);
                     let text = match &readiness {
+                        Some(readiness) if readiness.kind != Some(crate::material::MaterialKind::PowerPoint) => {
+                            format!(
+                                "Удалённый показ формата «{}» пока не реализован",
+                                readiness.kind.map_or("неизвестный", crate::material::MaterialKind::label)
+                            )
+                        }
                         Some(readiness) if readiness.total == 0 => {
                             "Устройства для следующего запуска не выбраны".to_string()
                         }
@@ -1522,7 +1542,14 @@ impl App {
                             );
                         }
                     }
-                    if ui.add(cbutton("Запустить выбранный материал", GREEN)).clicked() {
+                    let can_start = readiness.as_ref().is_some_and(|readiness| {
+                        readiness.kind == Some(crate::material::MaterialKind::PowerPoint)
+                    });
+                    if ui
+                        .add_enabled(can_start, cbutton("Запустить выбранный материал", GREEN))
+                        .on_disabled_hover_text("Этот формат ещё не имеет удалённого runtime")
+                        .clicked()
+                    {
                         self.fleet_start_presentation(id);
                     }
                     // Подробный служебный текст запуска (включая group_id)
@@ -1544,10 +1571,13 @@ impl App {
     }
 
     fn operator_material_readiness(&self, id: u64) -> Option<MaterialReadiness> {
-        if !self.session.items.iter().any(|item| item.id == id && item.kind == "PPTX") {
-            return None;
+        let item = self.session.items.iter().find(|item| item.id == id)?;
+        let kind = crate::material::MaterialKind::from_name(&item.name)
+            .or_else(|| crate::material::MaterialKind::from_path(&item.src));
+        let mut result = MaterialReadiness { kind, ..MaterialReadiness::default() };
+        if kind != Some(crate::material::MaterialKind::PowerPoint) {
+            return Some(result);
         }
-        let mut result = MaterialReadiness::default();
         if self.show_control.local_selected() {
             result.total += 1;
             result.ready += 1;
@@ -1570,10 +1600,10 @@ impl App {
                 result.reasons.push(format!("{}: офлайн", record.name));
                 continue;
             }
-            if !record.capabilities.remote_show {
+            if !record.capabilities.declares_remote_show(crate::material::MaterialKind::PowerPoint) {
                 result
                     .reasons
-                    .push(format!("{}: удалённый показ не поддерживается", record.name));
+                    .push(format!("{}: удалённый показ PowerPoint не поддерживается", record.name));
                 continue;
             }
             if record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable {
@@ -1764,7 +1794,10 @@ impl App {
     fn operator_handle_keys_idle(&mut self, ctx: &egui::Context, group: &GroupView) {
         // Ввод номера слайда и любой другой клавиатурный фокус полностью
         // подавляют навигационные горячие клавиши.
-        if group.closing || ctx.wants_keyboard_input() {
+        if group.closing
+            || !group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
+            || ctx.wants_keyboard_input()
+        {
             return;
         }
         let action = ctx.input(|i| {
@@ -2182,7 +2215,7 @@ mod tests {
             .participants
             .get("agent-a")
             .unwrap();
-        assert_eq!(agent.current_slide, Some(3));
+        assert_eq!(agent.current_position.and_then(crate::material::ShowPosition::index), Some(3));
         assert!(agent.pending.is_none());
 
         app.show_synchronize();
@@ -2559,6 +2592,43 @@ mod tests {
             }
         }
         set_dark(false);
+    }
+
+    #[test]
+    fn unimplemented_materials_are_listed_but_never_ready_or_started() {
+        let mut app = app();
+        app.show_control.set_local_selected(true);
+        for (index, (name, kind)) in [
+            ("document.pdf", "PDF"),
+            ("image.png", KIND_IMAGE),
+            ("clip.mp4", "ВИДЕО"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = 500 + index as u64;
+            app.session.items.push(Item {
+                id,
+                name: name.into(),
+                kind: kind.into(),
+                src: std::path::PathBuf::from(name),
+                pdf: None,
+                pages: 5,
+                status: Status::Ready,
+                slides: None,
+                repeat: false,
+                linked: Vec::new(),
+            });
+            app.operator.selected_material = Some(id);
+            app.operator_tick(Instant::now());
+            assert_eq!(app.operator.selected_material, Some(id));
+            let readiness = app.operator_material_readiness(id).unwrap();
+            assert_eq!(readiness.ready, 0);
+            assert_eq!(readiness.total, 0, "локальный показ не доказывает удалённый runtime");
+            app.fleet_start_presentation(id);
+            assert!(app.show_control.active().is_none());
+            assert!(app.ui.status.contains("пока не реализован"));
+        }
     }
 
     #[test]

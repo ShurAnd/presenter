@@ -118,11 +118,7 @@ pub enum Out {
     ThumbErr { id: u64, page: usize },
 }
 
-/// Расширения звуковых файлов — они идут в плеер, а не в список презентаций.
-pub const AUDIO_EXTS: [&str; 12] = ["mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "wma", "aif", "aiff", "mka"];
-
-/// Расширения видеофайлов, которые отдаём встроенному проигрывателю.
-pub const VIDEO_EXTS: [&str; 12] = ["mp4", "m4v", "mov", "wmv", "avi", "mkv", "mpg", "mpeg", "ts", "m2ts", "webm", "3gp"];
+pub use crate::material::{AUDIO_EXTS, VIDEO_EXTS};
 
 fn load_pdf(path: &Path) -> Result<Pdf, String> {
     let data = std::fs::read(path).map_err(|e| format!("не удалось прочитать файл: {e}"))?;

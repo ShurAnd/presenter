@@ -1,9 +1,9 @@
 # Передача этапа 5.2.3 → 6: удалённый показ остальных форматов
 
 Дата: 30.11.2026. Версия приложения 3.2.0, Fleet Protocol 4, `.fleet` 2.
-Этап 6 не начат: документ фиксирует текущую архитектуру и минимальный план
-расширения. Заметки докладчика, kiosk, автозапуск Agent и трансляция экрана не
-входят в этап 6.
+Этап 6.1 добавляет общие контракты форматов без новых runtime; документ
+фиксирует архитектуру и минимальный план расширения. Заметки докладчика, kiosk,
+автозапуск Agent и трансляция экрана не входят в этап 6.
 
 ## 1. Что уже работает
 
@@ -39,7 +39,7 @@ Agent (App с --mode agent)
   ├─ fleet.agent (WSS-клиент, реконнект, очередь команд)
   ├─ cache: %APPDATA%\presenter\profiles\<profile>\cache\
   │    objects/, incoming/, index.json, SHA-256
-  └─ agent_show: AgentShow + ppt::Host
+  └─ agent_show: общий вход по MaterialKind → open_powerpoint + ppt::Host
 ```
 
 - Контроллер передаёт материалы блоками `PFT1`; Agent проверяет SHA-256 и
@@ -47,6 +47,11 @@ Agent (App с --mode agent)
 - `FileMeta { sha256, size, name }` — идентичность материала в протоколе.
 - Команды показа привязаны к `session_id`, `operation_id`, `show_id`.
 - Agent не загружает файлы на Controller.
+- 6.1: `src/material.rs` — единственный классификатор расширений. Capability
+  `remote_show_materials` содержит только `powerpoint`; отсутствие поля у старого
+  Agent означает прежний PowerPoint по `remote_show`, но никогда не включает
+  PDF/image/video/audio по признакам локальных движков. Неизвестный формат и
+  нереализованный runtime отклоняются до pin/resolve/создания runtime.
 
 ## 3. ShowCoordinator: active / retired
 
@@ -54,19 +59,23 @@ Agent (App с --mode agent)
 
 - `selected` — устройства, выбранные для следующего запуска.
 - `active: ActiveShow` — одна текущая группа: `group_id`, `material: FileMeta`,
-  `target_slide`, `total_slides`, `started_at`, `closing`, участники.
+  `kind: Option<MaterialKind>`, нейтральный `target_slide: ShowPosition`,
+  `total_slides`, `started_at`, `closing`, участники. `Indexed` используется для
+  слайдов/страниц, `Single` — для изображения, `NotApplicable` — для видео/аудио.
 - `retired: RetiredShow` — прежние показы, ожидающие подтверждённого закрытия
   (`show_id`, `participant`). Retired не считается активной группой и не должен
   удаляться до подтверждения `Idle/Closed`.
-- `Participant` хранит `phase`, `current_slide`, `total_slides`, `pending`,
-  `focus`, `error`; `Participant::state(target)` — единственный источник
+- `Participant` хранит `phase`, `current_position: Option<ShowPosition>`,
+  `total_slides`, `pending`, `focus`, `error`; `Participant::state(target)` —
+  единственный источник
   `SlideSyncState::{Synchronized, OutOfSync, Pending, Offline, Unknown,
   Unsupported}`.
 - `focus` отделён от синхронизации: предупреждение Agent о клавиатурном фокусе
   не делает совпавший слайд `OutOfSync`.
 - Навигация: `next/prev/go_to/synchronize` возвращают `NavigationPlan` с
-  командами `(AgentId, session_id, операция)`; UI не отправляет `GoToSlide`
-  напрямую.
+  `ShowCommand` (`SlideCommand` — совместимый alias); UI не отправляет `GoToSlide`
+  напрямую. У Close позиция `NotApplicable`, у абсолютного перехода — `Indexed`.
+  Неподдерживаемая материалом навигация отклоняется без изменения текущей цели.
 - `start` создаёт новую группу; замена материала сохраняет retired до
   подтверждённого освобождения. Ошибка одного Agent не отменяет остальных.
 - `sync_summary() -> Option<(synced, total)>`; `started_at` — первый
@@ -83,6 +92,10 @@ show_id`, а не второй координатор и не прямые ко�
 
 - Один `ppt::Host` и один COM-поток `Bridge` на процесс. Второй COM-клиент не
   создаётся.
+- 6.1: `AgentShow::open` — общий диспетчер по `MaterialKind`, а
+  `open_powerpoint` — прежний runtime. Общими остаются session check, pin,
+  `resolve_material`, current/finishing/queued, статусы и Close. Следующий PDF
+  runtime подключается отдельной веткой без второго Coordinator/COM-моста.
 - `Host::open/show/close/goto/goto_checked` и события `PptEvent` привязаны к
   поколению `generation`/`request_id`.
 - `Host::restart` (5.2.3) не запускает новый мост, пока старый поток не
@@ -167,8 +180,9 @@ impl PreviewEngine {
   при смене цели, ручная прокрутка не меняет слайд, клик — переход.
 - Участники: имя, фактический слайд, статус связи/синхронизации; ошибки видны,
   фокус отделён; прокручиваемая область для 10–20 участников.
-- Материалы: только PPTX, готовность по выбранным Agent и причины пропуска;
-  запуск явный, через `fleet_start_presentation`.
+- Материалы: все распознанные типы видны; в 6.1 запуск разрешён только PPTX,
+  остальные получают явную причину и неактивную кнопку. Готовность по выбранным
+  Agent и причины пропуска; запуск явный, через `fleet_start_presentation`.
 - Закрытие группы: `fleet_close_presentations`; отправка не считается
   завершением, окно остаётся открытым.
 
@@ -247,9 +261,10 @@ impl PreviewEngine {
 
 ## 10. Минимальный план этапа 6
 
-1. **6.1 — общий runtime и контракты форматов.** Ввести нейтральное описание
-   `MaterialKind`/`ShowPosition`/`ShowCommand` на уровне Coordinator без
-   изменения протокола; адаптировать PowerPoint; добавить capability.
+1. **6.1 — ВЫПОЛНЕН: общий runtime и контракты форматов.** Введены нейтральные
+   `MaterialKind`/`ShowPosition`/`ShowCommand` на уровне Coordinator; PowerPoint
+   адаптирован без изменения wire; добавлен безопасный capability. Проверки и
+   передача PDF — `STAGE6_PROGRESS.md`.
 2. **6.2 — удалённый PDF.** Открыть PDF на Agent через существующий рендер,
    абсолютная страница, подтверждение фактической страницы.
 3. **6.3 — удалённые изображения.** Один слайд, список изображений, состояние

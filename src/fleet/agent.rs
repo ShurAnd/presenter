@@ -256,7 +256,7 @@ impl AgentHandle {
     }
 
     /// Проверка и подготовка пути выполняются существующим `agent-cache` worker.
-    pub fn resolve_presentation(&self, file: FileMeta) -> std::sync::mpsc::Receiver<Result<PathBuf, String>> {
+    pub fn resolve_material(&self, file: FileMeta) -> std::sync::mpsc::Receiver<Result<PathBuf, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let result = self.cache_jobs.as_ref().is_none_or(|jobs| jobs.send(CacheJob::Resolve { file, reply: tx.clone() }).is_err());
         if result {
@@ -481,13 +481,13 @@ fn cache_worker(
             CacheJob::Resolve { file, reply } => {
                 let candidate = {
                     let c = cache.lock().unwrap_or_else(|e| e.into_inner());
-                    c.presentation_candidate(&file)
+                    c.material_candidate(&file)
                 };
                 let result = match candidate {
                     Ok(path) => match verify_object_file(&path, &file.sha256, file.size, &stop) {
                         Ok(true) => {
                             let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-                            c.ensure_presentation_alias(&file)
+                            c.ensure_material_alias(&file)
                         }
                         Ok(false) => {
                             let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2109,6 +2109,7 @@ fn capabilities() -> AgentCapabilities {
         remote_show: true,
         file_transfer: true,
         slide_sync: true,
+        remote_show_materials: vec![crate::material::MaterialKind::PowerPoint],
     }
 }
 

@@ -698,8 +698,14 @@ impl App {
     /// основным интерфейсом и окном оператора; отдельных Open/Close команд нет.
     pub(crate) fn fleet_start_presentation(&mut self, id: u64) {
         let Some(item) = self.session.items.iter().find(|it| it.id == id) else { return };
-        if !fleet::transfer::is_powerpoint_name(&item.name) {
-            self.ui.status = "Групповой показ поддерживает только PowerPoint".into();
+        let kind = crate::material::MaterialKind::from_name(&item.name)
+            .or_else(|| crate::material::MaterialKind::from_path(&item.src));
+        let Some(kind) = kind else {
+            self.ui.status = "Формат материала не распознан; удалённый запуск отклонён".into();
+            return;
+        };
+        if kind != crate::material::MaterialKind::PowerPoint {
+            self.ui.status = format!("Удалённый показ формата «{}» пока не реализован", kind.label());
             return;
         }
         let Some(sync) = &self.fleet.controller.sync else {
@@ -721,8 +727,7 @@ impl App {
             }
             let ready = material.and_then(|m| m.agents.get(&agent.agent_id)).is_some_and(|s| s.ready);
             if agent.state != AgentConnectionState::Online
-                || !agent.capabilities.remote_show
-                || agent.capabilities.powerpoint == fleet::protocol::Capability::Unavailable
+                || !agent.capabilities.supports_remote_show(kind)
                 || !ready
             {
                 skipped += 1;
@@ -987,13 +992,17 @@ impl App {
                 );
                 continue;
             }
+            let Some(position) = command.position.index() else {
+                failed += 1;
+                continue;
+            };
             if let Some(handle) = &self.fleet.controller.handle {
                 if handle
                     .go_to_slide(
                         vec![(command.agent_id.clone(), command.session_id)],
                         command.operation_id,
                         command.show_id,
-                        command.slide_number,
+                        position,
                     )
                     .is_err()
                 {
@@ -1091,7 +1100,9 @@ impl App {
     pub(crate) fn show_target_panel(&mut self, ui: &mut egui::Ui) {
         let Some(id) = self.ui.selected else { return };
         let Some(item) = self.session.items.iter().find(|item| item.id == id) else { return };
-        if !fleet::transfer::is_powerpoint_name(&item.name) {
+        let kind = crate::material::MaterialKind::from_name(&item.name)
+            .or_else(|| crate::material::MaterialKind::from_path(&item.src));
+        if kind != Some(crate::material::MaterialKind::PowerPoint) {
             return;
         }
         let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
@@ -1119,6 +1130,8 @@ impl App {
                         "офлайн".into()
                     } else if !record.capabilities.remote_show {
                         "устаревший Agent: нет удалённого показа".into()
+                    } else if !record.capabilities.declares_remote_show(crate::material::MaterialKind::PowerPoint) {
+                        "Agent не поддерживает удалённый показ PowerPoint".into()
                     } else if record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable {
                         "PowerPoint не установлен".into()
                     } else if ready {
@@ -1173,7 +1186,7 @@ impl App {
                             show_coordinator::SlideSyncState::Offline => "нет соединения",
                             show_coordinator::SlideSyncState::Unsupported => "без синхронизации",
                         };
-                        let current = participant.current_slide.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into());
+                        let current = participant.current_position.and_then(crate::material::ShowPosition::index).map(|slide| slide.to_string()).unwrap_or_else(|| "?".into());
                         let total = participant.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into());
                         ui.label(
                             RichText::new(format!("{name} — {current}/{total} · {state}"))
@@ -1204,7 +1217,7 @@ impl App {
                             name,
                             participant.show_id,
                             old.material.name.clone(),
-                            participant.current_slide,
+                            participant.current_position.and_then(crate::material::ShowPosition::index),
                             participant.total_slides,
                             participant.online,
                             participant.error.clone(),

@@ -44,6 +44,7 @@ PowerPoint по командам Controller.
 | Точка входа, окно, смена режимов, ShutdownBarrier | `src/main.rs` |
 | Список, команды, добавление/загрузка материалов, аудио | `src/commands.rs`, `src/ui.rs`, `src/ui_player.rs` |
 | Локальный показ PPTX/PDF/видео/изображений | `src/ppt.rs`, `src/render.rs`, `src/video.rs`, `src/stage.rs`, `src/screen.rs` |
+| Классификация материалов и нейтральная позиция | `src/material.rs` |
 | Fleet Controller, сессии, протокол | `src/fleet/controller.rs`, `src/fleet/protocol.rs` |
 | Fleet Agent, переподключение, cache worker | `src/fleet/agent.rs` |
 | Показной runtime Agent | `src/agent_show.rs`, `src/ppt.rs` |
@@ -129,11 +130,15 @@ PowerPoint по командам Controller.
   принадлежность файла подтверждается сохранённым отпечатком (размер + mtime).
 - `src/theme.rs` — разделители панелей цветом темы.
 - Передача этапу 6: `docs/design/STAGE6_HANDOFF.md`; испытания —
-  `docs/testing/STAGE5_2_3.md`. Этап 6 не начат.
+  `docs/testing/STAGE5_2_3.md`. Текущий подэтап — 6.1.
 
 ## Этап 6: правила Kimi Code
 
-- Этап 6 не начат. План и контракты — `docs/design/STAGE6_HANDOFF.md`.
+- План и контракты — `docs/design/STAGE6_HANDOFF.md`. В 6.1 общие
+  `MaterialKind`/`ShowPosition` находятся в `src/material.rs`; capability
+  `remote_show_materials` перечисляет только реальные удалённые runtime.
+  `AgentShow::open` диспетчеризует формат, `open_powerpoint` сохраняет прежний COM.
+  PDF/image/video/audio удалённо не реализованы и не объявляются готовыми.
 - Вести `docs/design/STAGE6_PROGRESS.md`; не отмечать подэтап выполненным без
   реальной проверки.
 - Подэтапы 6.1–6.5: тесты нового функционала + регрессия затронутых подсистем,
@@ -219,7 +224,10 @@ PowerPoint по командам Controller.
   Fleet Lab 2 и 10 Agent-процессов: PASS; это не испытание 2/10 настоящих PowerPoint.
   Протокол 4, `.fleet` 2. Реальные результаты и SKIP — `docs/testing/STAGE5_2_3.md`,
   `docs/testing/FLEET_STAGE5.md` и `docs/design/STAGE5_2_1_HANDOFF.md`.
-- Передача этапу 6 — `docs/design/STAGE6_HANDOFF.md`; этап 6 не начат.
+- Этап 6.1 вводит общие `MaterialKind`/`ShowPosition`, `ShowCommand` и
+  `remote_show_materials`; PowerPoint проходит через общий вход AgentShow, а
+  остальные форматы не объявляются реализованными. Protocol 4 и `.fleet` 2
+  сохранены. Целевые тесты и передача 6.2 — `docs/design/STAGE6_PROGRESS.md`.
 
 ## Правила разработки
 

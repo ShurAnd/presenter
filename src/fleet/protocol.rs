@@ -5,6 +5,7 @@
 //! Диагностика, передача файлов и типизированный удалённый PowerPoint.
 //! Произвольное выполнение команд и путей запрещено.
 
+use crate::material::MaterialKind;
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола агентов. Не зависит от версии приложения.
@@ -35,7 +36,7 @@ pub enum Capability {
     #[default]
     Unknown,
     Detected,
-    Unavailable,
+    Unavailable
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -46,7 +47,7 @@ pub struct AgentCapabilities {
     pub pdf: bool,
     pub video: bool,
     pub image: bool,
-    /// Удалённое управление показом ещё не реализовано — всегда false на этапе 1.
+    /// Общий транспорт удалённого показа; конкретные форматы пе речислены отдельно .
     pub remote_show: bool,
     /// Приём файлов в локальный кэш Agent (Fleet, этап 3).
     #[serde(default)]
@@ -54,6 +55,26 @@ pub struct AgentCapabilities {
     /// Абсолютные переходы и фактическая позиция PowerPoint (этап 5).
     #[serde(default)]
     pub slide_sync: bool,
+    /// Форматы с реализованным удалённым runtime. Пустой список у старого Agent
+    /// означает только его прежний PowerPoint, а не все локальные движки.
+    #[serde(default)]
+    pub remote_show_materials: Vec<MaterialKind>
+}
+
+impl AgentCapabilities {
+    pub fn declares_remote_show(&self, kind: MaterialKind) -> bool {
+        self.remote_show
+            && if self.remote_show_materials.is_empty() {
+                kind == MaterialKind::PowerPoint
+            } else {
+                self.remote_show_materials.contains(&kind)
+            }
+    }
+
+    pub fn supports_remote_show(&self, kind: MaterialKind) -> bool {
+        self.declares_remote_show(kind)
+            && (kind != MaterialKind::PowerPoint || self.powerpoint != Capability::Unavailable)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,7 +94,7 @@ pub struct AgentHello {
     /// регистрацию после удаления. Автоматический backoff всегда отправляет
     /// `false`, чтобы старая попытка не отменяла действие оператора.
     #[serde(default)]
-    pub manual: bool,
+    pub manual: bool
 }
 
 /// Типизированная причина принудительного завершения сессии.
@@ -85,7 +106,7 @@ pub enum DisconnectReason {
     /// Устройство удалено; для подключения нужна новая регистрация.
     DeviceRemoved,
     /// Controller останавливается; повтор разрешён после перезапуска.
-    ServerStopping,
+    ServerStopping
 }
 
 impl DisconnectReason {
@@ -93,7 +114,7 @@ impl DisconnectReason {
         match self {
             DisconnectReason::OperatorDisconnected => "Отключено управляющим сервером",
             DisconnectReason::DeviceRemoved => "Устройство удалено. Подключитесь повторно",
-            DisconnectReason::ServerStopping => "Сервер остановлен. Переподключение",
+            DisconnectReason::ServerStopping => "Сервер остановлен. Переподключение"
         }
     }
 }
@@ -116,19 +137,19 @@ pub enum AgentToController {
     FileOfferResult {
         transfer_id: u64,
         agent_id: String,
-        result: FileOfferResult,
+        result: FileOfferResult
     },
     /// Файл полностью получен, размер и SHA-256 проверены, объект опубликован.
     FileReady {
         transfer_id: u64,
         agent_id: String,
-        sha256: String,
+        sha256: String
     },
     /// Передача не завершена; причина — в журнале и компактном уведомлении.
     FileFailed {
         transfer_id: u64,
         agent_id: String,
-        reason: String,
+        reason: String
     },
     /// Последнее фактическое состояние долгой операции показа PowerPoint.
     PresentationState { status: PresentationStatus },
@@ -137,14 +158,14 @@ pub enum AgentToController {
         session_id: u64,
         operation_id: u64,
         show_id: u64,
-        error: String,
+        error: String
     },
     CommandResult {
         command_id: u64,
         agent_id: String,
         status: CommandOutcome,
-        message: String,
-    },
+        message: String
+    }
 }
 
 /// Машиночитаемая причина отказа авторизации. Агент выбирает политику
@@ -181,7 +202,7 @@ pub enum AuthRejectCode {
     /// Оператор принудительно отключил устройство; нужен явный Connect.
     OperatorDisconnected,
     /// Устройство удалено; нужна повторная регистрация по сохранённому приглашению.
-    DeviceRemoved,
+    DeviceRemoved
 }
 
 impl AuthRejectCode {
@@ -201,7 +222,7 @@ impl AuthRejectCode {
             AuthRejectCode::DeviceBlocked => "устройство заблокировано",
             AuthRejectCode::TrustRevoked => "доверие устройства отозвано",
             AuthRejectCode::OperatorDisconnected => "отключено управляющим сервером",
-            AuthRejectCode::DeviceRemoved => "устройство удалено; требуется повторная регистрация",
+            AuthRejectCode::DeviceRemoved => "устройство удалено; требуется повторная регистрация"
         }
     }
 
@@ -225,7 +246,7 @@ pub struct FileMeta {
     pub sha256: String,
     pub size: u64,
     /// Исходное имя (только метаданные, не путь назначения).
-    pub name: String,
+    pub name: String
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -237,7 +258,7 @@ pub enum PresentationPhase {
     Starting,
     Shown,
     Closing,
-    Failed,
+    Failed
 }
 
 impl PresentationPhase {
@@ -248,7 +269,7 @@ impl PresentationPhase {
             PresentationPhase::Starting => "Запускается",
             PresentationPhase::Shown => "Показ запущен",
             PresentationPhase::Closing => "Закрывается",
-            PresentationPhase::Failed => "Ошибка показа",
+            PresentationPhase::Failed => "Ошибка показа"
         }
     }
 
@@ -264,7 +285,7 @@ pub enum PresentationFocus {
     NotApplicable,
     Unknown,
     Confirmed,
-    Unconfirmed,
+    Unconfirmed
 }
 
 /// Фактическое состояние показа Agent. `Preparing`/`Starting` — только признак
@@ -288,7 +309,7 @@ pub struct PresentationStatus {
     pub total_slides: Option<u32>,
     /// Монотонная версия состояния внутри Agent; защита от запоздалых сообщений.
     #[serde(default)]
-    pub state_seq: u64,
+    pub state_seq: u64
 }
 
 fn default_true() -> bool {
@@ -314,7 +335,7 @@ impl PresentationStatus {
             confirmed: true,
             current_slide: None,
             total_slides: None,
-            state_seq: 0,
+            state_seq: 0
         }
     }
 }
@@ -324,7 +345,7 @@ impl PresentationStatus {
 /// но не должен подменять Shown/Starting B в snapshot и GUI.
 pub fn is_release_of_other_show(
     previous: Option<&PresentationStatus>,
-    incoming: &PresentationStatus,
+    incoming: &PresentationStatus
 ) -> bool {
     previous.is_some_and(|previous| {
         previous.confirmed
@@ -342,19 +363,19 @@ pub enum PresentationCommand {
     Open {
         operation_id: u64,
         show_id: u64,
-        file: FileMeta,
+        file: FileMeta
     },
     Close {
         operation_id: u64,
         /// 0 — закрыть текущий показ; ненулевой ID защищает новый показ от старого Close.
-        show_id: u64,
+        show_id: u64
     },
     /// Абсолютный переход PowerPoint с единицы; относительные нажатия не используются.
     GoToSlide {
         operation_id: u64,
         show_id: u64,
-        slide_number: u32,
-    },
+        slide_number: u32
+    }
 }
 
 impl PresentationCommand {
@@ -362,7 +383,7 @@ impl PresentationCommand {
         match self {
             PresentationCommand::Open { operation_id, .. }
             | PresentationCommand::Close { operation_id, .. }
-            | PresentationCommand::GoToSlide { operation_id, .. } => *operation_id,
+            | PresentationCommand::GoToSlide { operation_id, .. } => *operation_id
         }
     }
 
@@ -370,7 +391,7 @@ impl PresentationCommand {
         match self {
             PresentationCommand::Open { show_id, .. }
             | PresentationCommand::Close { show_id, .. }
-            | PresentationCommand::GoToSlide { show_id, .. } => *show_id,
+            | PresentationCommand::GoToSlide { show_id, .. } => *show_id
         }
     }
 }
@@ -381,7 +402,7 @@ impl PresentationCommand {
 pub enum FileOfferResult {
     Cached,
     NeedUpload,
-    Rejected(String),
+    Rejected(String)
 }
 
 /// Управляющий сервер → агент.
@@ -398,14 +419,14 @@ pub enum ControllerToAgent {
         #[serde(default)]
         remote_show: bool,
         #[serde(default)]
-        slide_sync: bool,
+        slide_sync: bool
     },
     AuthResult {
         ok: bool,
         reason: String,
         /// Причина отказа; `None` допустим для успешного результата.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        code: Option<AuthRejectCode>,
+        code: Option<AuthRejectCode>
     },
     EnrollmentPending {
         request_id: String,
@@ -414,7 +435,7 @@ pub enum ControllerToAgent {
         /// Unix-время окончания именно этой попытки. Бессрочное приглашение
         /// не делает pending-запрос бессрочным.
         #[serde(default)]
-        expires_at: u64,
+        expires_at: u64
     },
     EnrollmentAccepted { agent_id: String },
     EnrollmentRejected { reason: String, code: Option<AuthRejectCode> },
@@ -428,7 +449,7 @@ pub enum ControllerToAgent {
         #[serde(default)]
         remote_show: bool,
         #[serde(default)]
-        slide_sync: bool,
+        slide_sync: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -438,7 +459,7 @@ pub enum ControllerToAgent {
     PresentationCommand {
         #[serde(default)]
         session_id: u64,
-        command: PresentationCommand,
+        command: PresentationCommand
     },
     /// Предложение файла: Agent проверяет кэш и отвечает FileOfferResult.
     FileOffer { transfer_id: u64, file: FileMeta },
@@ -449,7 +470,7 @@ pub enum ControllerToAgent {
     /// Принудительное завершение: Agent должен прекратить автоматические
     /// попытки до явного действия пользователя.
     Disconnect { reason: DisconnectReason },
-    Error { reason: String },
+    Error { reason: String }
 }
 
 /// Разрешённые диагностические команды первого этапа.
@@ -458,7 +479,7 @@ pub enum ControllerToAgent {
 pub enum FleetCommand {
     Ping,
     Identify,
-    RequestStatus,
+    RequestStatus
 }
 
 impl FleetCommand {
@@ -466,7 +487,7 @@ impl FleetCommand {
         match self {
             FleetCommand::Ping => "Проверить",
             FleetCommand::Identify => "Идентифицировать",
-            FleetCommand::RequestStatus => "Запросить состояние",
+            FleetCommand::RequestStatus => "Запросить состояние"
         }
     }
 }
@@ -478,7 +499,7 @@ pub enum CommandOutcome {
     Error,
     Rejected,
     Timeout,
-    Offline,
+    Offline
 }
 
 impl CommandOutcome {
@@ -488,7 +509,7 @@ impl CommandOutcome {
             CommandOutcome::Error => "ошибка",
             CommandOutcome::Rejected => "отклонено",
             CommandOutcome::Timeout => "тайм-аут",
-            CommandOutcome::Offline => "офлайн",
+            CommandOutcome::Offline => "офлайн"
         }
     }
 }
@@ -528,7 +549,7 @@ mod tests {
             os_version: "Windows 10".into(),
             primary_screen: Some("1920x1080".into()),
             capabilities: AgentCapabilities::default(),
-            manual: false,
+            manual: false
         });
         let text = encode(&hello).unwrap();
         let back: AgentToController = decode_agent(&text).unwrap();
@@ -568,7 +589,7 @@ mod tests {
                 assert!(!file_transfer);
                 assert!(!remote_show);
             }
-            other => panic!("ожидался HelloAck: {other:?}"),
+            other => panic!("ожидался HelloAck: {other:?}")
         }
         let reg: ControllerToAgent =
             decode_controller(r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#).unwrap();
@@ -577,14 +598,14 @@ mod tests {
                 assert!(!file_transfer);
                 assert!(!remote_show);
             }
-            other => panic!("ожидался Registered: {other:?}"),
+            other => panic!("ожидался Registered: {other:?}")
         }
     }
 
     #[test]
     fn old_agent_capabilities_default_file_transfer_to_false() {
         let caps: AgentCapabilities = serde_json::from_str(
-            r#"{"powerpoint":"unknown","pdf":true,"video":true,"image":true,"remote_show":false}"#,
+            r#"{"powerpoint":"unknown","pdf":true,"video":true,"image":true,"remote_show":false}"#
         )
         .unwrap();
         assert!(!caps.file_transfer);
@@ -597,8 +618,8 @@ mod tests {
             file: FileMeta {
                 sha256: "a".repeat(64),
                 size: 12345,
-                name: "Доклад.pptx".into(),
-            },
+                name: "Доклад.pptx".into()
+            }
         };
         let text = encode(&msg).unwrap();
         assert_eq!(decode_controller::<ControllerToAgent>(&text).unwrap(), msg);
@@ -607,14 +628,14 @@ mod tests {
     #[test]
     fn enrollment_messages_roundtrip() {
         let req = AgentToController::EnrollmentRequest {
-            agent_id: "id".into(), token: "a".repeat(64), secret: "b".repeat(64),
+            agent_id: "id".into(), token: "a".repeat(64), secret: "b".repeat(64)
         };
         let text = encode(&req).unwrap();
         assert_eq!(decode_agent::<AgentToController>(&text).unwrap(), req);
         for msg in [
             ControllerToAgent::EnrollmentPending { request_id: "r".into(), code: "123456".into(), retry_after_secs: 3, expires_at: 0 },
             ControllerToAgent::EnrollmentAccepted { agent_id: "id".into() },
-            ControllerToAgent::EnrollmentRejected { reason: "no".into(), code: Some(AuthRejectCode::EnrollmentRejected) },
+            ControllerToAgent::EnrollmentRejected { reason: "no".into(), code: Some(AuthRejectCode::EnrollmentRejected) }
         ] {
             let text = encode(&msg).unwrap();
             assert_eq!(decode_controller::<ControllerToAgent>(&text).unwrap(), msg);
@@ -624,7 +645,7 @@ mod tests {
     #[test]
     fn auth_rejection_code_is_wire_typed() {
         let msg = ControllerToAgent::AuthResult {
-            ok: false, reason: "занято".into(), code: Some(AuthRejectCode::DuplicateAgentId),
+            ok: false, reason: "занято".into(), code: Some(AuthRejectCode::DuplicateAgentId)
         };
         let text = encode(&msg).unwrap();
         assert!(text.contains("\"code\":\"duplicate_agent_id\""));
@@ -641,7 +662,7 @@ mod tests {
         let file = FileMeta { sha256: "a".repeat(64), size: 123, name: "Доклад.ppsx".into() };
         let open = ControllerToAgent::PresentationCommand {
             session_id: 4,
-            command: PresentationCommand::Open { operation_id: 71, show_id: 9, file: file.clone() },
+            command: PresentationCommand::Open { operation_id: 71, show_id: 9, file: file.clone() }
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&open).unwrap()).unwrap(), open);
         let mut status = PresentationStatus::idle();
@@ -654,7 +675,7 @@ mod tests {
         assert_eq!(decode_agent::<AgentToController>(&encode(&message).unwrap()).unwrap(), message);
         let close = ControllerToAgent::PresentationCommand {
             session_id: 4,
-            command: PresentationCommand::Close { operation_id: 72, show_id: 9 },
+            command: PresentationCommand::Close { operation_id: 72, show_id: 9 }
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&close).unwrap()).unwrap(), close);
     }
@@ -663,7 +684,7 @@ mod tests {
     fn slide_navigation_roundtrip_and_legacy_defaults() {
         let command = ControllerToAgent::PresentationCommand {
             session_id: 4,
-            command: PresentationCommand::GoToSlide { operation_id: 81, show_id: 9, slide_number: 7 },
+            command: PresentationCommand::GoToSlide { operation_id: 81, show_id: 9, slide_number: 7 }
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&command).unwrap()).unwrap(), command);
         let mut status = PresentationStatus::idle();
@@ -697,5 +718,71 @@ mod tests {
         .unwrap();
         assert!(!caps.remote_show);
         assert_eq!(caps.powerpoint, Capability::Detected);
+    }
+
+    #[test]
+    fn remote_show_capabilities_are_explicit_and_legacy_agent_has_only_powerpoint() {
+        let legacy: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"file_transfer":true,"slide_sync":true}"#,
+        )
+        .unwrap();
+        assert!(legacy.supports_remote_show(MaterialKind::PowerPoint));
+        for kind in [
+            MaterialKind::Pdf,
+            MaterialKind::Image,
+            MaterialKind::Video,
+            MaterialKind::Audio
+        ] {
+            assert!(
+                !legacy.supports_remote_show(kind),
+                "локальный движок не означает удалённый runtime {kind:?}"
+            );
+        }
+        let current = AgentCapabilities {
+            powerpoint: Capability::Detected,
+            remote_show: true,
+            slide_sync: true,
+            remote_show_materials: vec![MaterialKind::PowerPoint],
+            ..AgentCapabilities::default()
+        };
+        assert!(current.supports_remote_show(MaterialKind::PowerPoint));
+        assert!(!current.supports_remote_show(MaterialKind::Pdf));
+        let unavailable = AgentCapabilities {
+            powerpoint: Capability::Unavailable,
+            ..current.clone()
+        };
+        assert!(!unavailable.supports_remote_show(MaterialKind::PowerPoint));
+        let encoded = encode(&current).unwrap();
+        assert!(encoded.contains("\"remote_show_materials\":[\"powerpoint\"]"));
+        assert_eq!(
+            serde_json::from_str::<AgentCapabilities>(&encoded).unwrap(),
+            current
+        );
+    }
+
+    #[test]
+    fn powerpoint_wire_commands_do_not_gain_kind_or_position_fields() {
+        let command = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: PresentationCommand::Open {
+                operation_id: 71,
+                show_id: 9,
+                file: FileMeta {
+                    sha256: "a".repeat(64),
+                    size: 123,
+                    name: "deck.pptx".into()
+                }
+            }
+        };
+        let text = encode(&command).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"t":"PresentationCommand","session_id":4,"command":{{"c":"Open","operation_id":71,"show_id":9,"file":{{"sha256":"{}","size":123,"name":"deck.pptx"}}}}}}"#,
+                "a".repeat(64)
+            )
+        );
+        let legacy: ControllerToAgent = decode_controller(&text).unwrap();
+        assert_eq!(legacy, command);
     }
 }

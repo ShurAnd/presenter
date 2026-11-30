@@ -5,6 +5,7 @@
 //! объекты `<sha256>.<ext>`; незавершённые копии лежат в `incoming/*.part`.
 
 use super::protocol::FileMeta;
+use crate::material::MaterialKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -24,14 +25,6 @@ const MAGIC: &[u8; 4] = b"PFT1";
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Максимальный суммарный объём кэша одного Agent.
 pub const MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-
-/// Поддерживаемые расширения — те же материалы, что и в локальном Presentator.
-const ALLOWED_EXT: &[&str] = &[
-    "pptx", "ppt", "ppsx", "pps", "pdf",
-    "jpg", "jpeg", "png", "bmp", "gif", "webp",
-    "mp4", "m4v", "mov", "wmv", "avi", "mkv", "mpg", "mpeg", "ts", "m2ts", "webm", "3gp",
-    "mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "wma", "aif", "aiff", "mka",
-];
 
 /// Заголовок бинарного блока: magic, transfer_id, offset (little-endian).
 pub fn encode_chunk(transfer_id: u64, offset: u64, data: &[u8]) -> Vec<u8> {
@@ -146,20 +139,16 @@ fn safe_ext(name: &str) -> String {
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if ALLOWED_EXT.contains(&ext.as_str()) {
-        ext
-    } else {
-        String::new()
-    }
+    if MaterialKind::from_extension(&ext).is_some() { ext } else { String::new() }
 }
 
 /// Разрешено ли передавать файл с таким именем (по расширению).
 pub fn is_supported_name(name: &str) -> bool {
-    !safe_ext(name).is_empty()
+    MaterialKind::from_name(name).is_some()
 }
 
 pub fn is_powerpoint_name(name: &str) -> bool {
-    matches!(safe_ext(name).as_str(), "pptx" | "ppt" | "ppsx" | "pps")
+    MaterialKind::from_name(name) == Some(MaterialKind::PowerPoint)
 }
 
 fn is_valid_sha(sha: &str) -> bool {
@@ -168,7 +157,7 @@ fn is_valid_sha(sha: &str) -> bool {
 }
 
 fn is_allowed_ext(ext: &str) -> bool {
-    ext.is_empty() || ALLOWED_EXT.contains(&ext)
+    ext.is_empty() || MaterialKind::from_extension(ext).is_some()
 }
 
 /// Имя файла — только метаданные. В путь оно не попадает, но приводим его
@@ -430,15 +419,15 @@ impl Cache {
         Some(self.object_path(sha, &obj.ext))
     }
 
-    /// Кандидат на запуск PowerPoint. Возвращается только управляемый путь в
-    /// `objects`; фактический SHA-256 обязан проверить worker перед открытием.
-    pub fn presentation_candidate(&self, file: &FileMeta) -> Result<PathBuf, String> {
+    /// Кандидат на запуск известного материала. Возвращается только управляемый
+    /// путь в `objects`; фактический SHA-256 обязан проверить worker перед открытием.
+    pub fn material_candidate(&self, file: &FileMeta) -> Result<PathBuf, String> {
         let sha = file.sha256.to_ascii_lowercase();
         if !is_valid_sha(&sha) {
-            return Err("некорректный SHA-256 презентации".into());
+            return Err("некорректный SHA-256 материала".into());
         }
-        if !is_powerpoint_name(&file.name) {
-            return Err("формат файла не поддерживается удалённым показом PowerPoint".into());
+        if MaterialKind::from_name(&file.name).is_none() {
+            return Err("неизвестный формат материала".into());
         }
         if !self.cached_candidate(&sha, file.size) {
             return Err("материал отсутствует в проверенном кэше Agent".into());
@@ -449,8 +438,8 @@ impl Cache {
     /// Создать управляемый путь с расширением, которое требуется этому запуску.
     /// Жёсткая ссылка сохраняет дедупликацию содержимого и не копирует байты.
     /// Вызывается только после успешной фактической проверки исходного пути.
-    pub fn ensure_presentation_alias(&mut self, file: &FileMeta) -> Result<PathBuf, String> {
-        let source = self.presentation_candidate(file)?;
+    pub fn ensure_material_alias(&mut self, file: &FileMeta) -> Result<PathBuf, String> {
+        let source = self.material_candidate(file)?;
         let sha = file.sha256.to_ascii_lowercase();
         let ext = safe_ext(&file.name);
         let target = self.object_path(&sha, &ext);
@@ -497,7 +486,7 @@ impl Cache {
         }
         let Some(_obj) = self.index.objects.remove(&sha) else { return Ok(()) };
         let mut first_error = None;
-        for ext in std::iter::once("").chain(ALLOWED_EXT.iter().copied()) {
+        for ext in std::iter::once("").chain(MaterialKind::ALL.iter().flat_map(|kind| kind.extensions()).copied()) {
             let path = self.object_path(&sha, ext);
             if std::fs::symlink_metadata(&path).is_ok() {
                 if let Err(e) = std::fs::remove_file(&path) {
@@ -983,6 +972,22 @@ mod tests {
     }
 
     #[test]
+    fn cached_material_resolution_is_shared_without_weakening_identity_checks() {
+        let root = scratch("material_resolve");
+        let data = b"known material bytes";
+        let sha = hex(&Sha256::digest(data));
+        let mut c = Cache::open(&root).unwrap();
+        let original = ingest(&mut c, 1, "document.pdf", data).unwrap();
+        let file = FileMeta { sha256: sha.clone(), size: data.len() as u64, name: "document.pdf".into() };
+        assert_eq!(c.material_candidate(&file).unwrap(), original);
+        assert_eq!(c.ensure_material_alias(&file).unwrap(), original);
+        assert!(verify_object_file(&original, &sha, file.size, &AtomicBool::new(false)).unwrap());
+        assert!(c.material_candidate(&FileMeta { sha256: "bad".into(), ..file.clone() }).is_err());
+        assert!(c.material_candidate(&FileMeta { name: "unknown.exe".into(), ..file }).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn powerpoint_alias_preserves_content_deduplication_and_required_extension() {
         let root = scratch("ppt_alias");
         let data = b"same presentation bytes";
@@ -990,17 +995,17 @@ mod tests {
         let mut c = Cache::open(&root).unwrap();
         let original = ingest(&mut c, 1, "Доклад.pptx", data).unwrap();
         let ppsx = FileMeta { sha256: sha.clone(), size: data.len() as u64, name: "Доклад.ppsx".into() };
-        let candidate = c.presentation_candidate(&ppsx).unwrap();
+        let candidate = c.material_candidate(&ppsx).unwrap();
         assert_eq!(candidate, original);
         assert!(verify_object_file(&candidate, &sha, data.len() as u64, &AtomicBool::new(false)).unwrap());
-        let alias = c.ensure_presentation_alias(&ppsx).unwrap();
+        let alias = c.ensure_material_alias(&ppsx).unwrap();
         assert_eq!(alias.extension().unwrap(), "ppsx");
         assert_eq!(std::fs::read(&alias).unwrap(), data);
         assert!(original.exists());
         assert_eq!(c.stats(), (1, data.len() as u64));
         drop(c);
         let mut reopened = Cache::open(&root).unwrap();
-        assert_eq!(reopened.ensure_presentation_alias(&ppsx).unwrap(), alias);
+        assert_eq!(reopened.ensure_material_alias(&ppsx).unwrap(), alias);
         assert_eq!(reopened.stats(), (1, data.len() as u64));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1010,18 +1015,18 @@ mod tests {
         let root = scratch("ppt_resolve_reject");
         let mut c = Cache::open(&root).unwrap();
         let valid = FileMeta { sha256: "a".repeat(64), size: 4, name: "deck.pptx".into() };
-        assert!(c.presentation_candidate(&valid).is_err());
-        assert!(c.presentation_candidate(&FileMeta { sha256: "bad".into(), ..valid.clone() }).is_err());
-        assert!(c.presentation_candidate(&FileMeta { name: "deck.exe".into(), ..valid.clone() }).is_err());
+        assert!(c.material_candidate(&valid).is_err());
+        assert!(c.material_candidate(&FileMeta { sha256: "bad".into(), ..valid.clone() }).is_err());
+        assert!(c.material_candidate(&FileMeta { name: "deck.exe".into(), ..valid.clone() }).is_err());
         let mut incoming = c.begin(9, &valid.sha256, valid.size, &valid.name).unwrap();
         incoming.append(0, b"data").unwrap();
-        assert!(c.presentation_candidate(&valid).is_err());
+        assert!(c.material_candidate(&valid).is_err());
         drop(incoming);
         let actual_sha = hex(&Sha256::digest(b"data"));
         let verified_file = FileMeta { sha256: actual_sha, ..valid.clone() };
         let object = ingest(&mut c, 10, &valid.name, b"data").unwrap();
         std::fs::write(&object, b"xxxx").unwrap();
-        let candidate = c.presentation_candidate(&verified_file).unwrap();
+        let candidate = c.material_candidate(&verified_file).unwrap();
         assert!(!verify_object_file(&candidate, &verified_file.sha256, valid.size, &AtomicBool::new(false)).unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1038,7 +1043,7 @@ mod tests {
             size: data.len() as u64,
             name: r"C:\users\public\other.pptx".into(),
         };
-        let path = c.presentation_candidate(&file).unwrap();
+        let path = c.material_candidate(&file).unwrap();
         assert!(path.starts_with(root.join("objects")));
         assert_ne!(path, PathBuf::from(&file.name));
         let _ = std::fs::remove_dir_all(&root);
@@ -1270,9 +1275,9 @@ mod tests {
         assert!(path.exists(), "файл активного показа не удалён");
         assert!(c.invalidate(&sha).is_err(), "invalidate активного показа запрещён");
         let ppsx = FileMeta { sha256: sha.clone(), size: data.len() as u64, name: "deck.ppsx".into() };
-        let alias = c.ensure_presentation_alias(&ppsx).unwrap();
+        let alias = c.ensure_material_alias(&ppsx).unwrap();
         assert!(alias.exists());
-        assert_eq!(c.ensure_presentation_alias(&ppsx).unwrap(), alias);
+        assert_eq!(c.ensure_material_alias(&ppsx).unwrap(), alias);
         c.unpin(&sha);
         assert!(!c.is_pinned(&sha));
         assert!(c.invalidate(&sha).is_ok());

@@ -1,5 +1,6 @@
 use super::*;
 use fleet::AgentHandle;
+use material::MaterialKind;
 use fleet::protocol::{
     FileMeta, PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
 };
@@ -17,6 +18,7 @@ struct AgentPresentation {
     /// Локальное монотонное поколение COM worker. Не зависит от сетевого
     /// `show_id`, который Controller может начать заново после перезапуска.
     com_gen: u64,
+    kind: MaterialKind,
     file: FileMeta,
     path: Option<PathBuf>,
     phase: PptPhase,
@@ -33,11 +35,12 @@ struct AgentPresentation {
 }
 
 impl AgentPresentation {
-    fn new(operation_id: u64, show_id: u64, com_gen: u64, file: FileMeta, pinned: bool) -> Self {
+    fn new(operation_id: u64, show_id: u64, com_gen: u64, kind: MaterialKind, file: FileMeta, pinned: bool) -> Self {
         Self {
             operation_id,
             show_id,
             com_gen,
+            kind,
             file,
             path: None,
             phase: PptPhase::PreparingBackground,
@@ -57,6 +60,7 @@ impl AgentPresentation {
 struct QueuedOpen {
     operation_id: u64,
     show_id: u64,
+    kind: MaterialKind,
     file: FileMeta,
     resolve: Receiver<Result<PathBuf, String>>,
     pinned: bool,
@@ -338,11 +342,23 @@ impl AgentShow {
         slide_number: u32,
         agent: &AgentHandle,
     ) {
-        let current = self.current.as_ref();
-        let available = current.is_some_and(|current| current.show_id == show_id && !current.closing)
-            || self.queued_open.as_ref().is_some_and(|queued| queued.show_id == show_id);
-        if !available {
+        let kind = self
+            .current
+            .as_ref()
+            .filter(|current| current.show_id == show_id && !current.closing)
+            .map(|current| current.kind)
+            .or_else(|| {
+                self.queued_open
+                    .as_ref()
+                    .filter(|queued| queued.show_id == show_id)
+                    .map(|queued| queued.kind)
+            });
+        let Some(kind) = kind else {
             agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к активному показу".into());
+            return;
+        };
+        if !kind.supports_navigation() {
+            agent.reject_presentation(session_id, operation_id, show_id, "формат не поддерживает навигацию по позициям".into());
             return;
         }
         if slide_number == 0 || self.status.total_slides.is_some_and(|total| slide_number > total) {
@@ -362,6 +378,20 @@ impl AgentShow {
     }
 
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        match MaterialKind::from_name(&file.name) {
+            Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, agent),
+            Some(kind) => self.reject_new(
+                operation_id,
+                show_id,
+                file,
+                format!("удалённый показ формата «{}» пока не реализован", kind.label()),
+            ),
+            None => self.reject_new(operation_id, show_id, file, "неизвестный формат материала".into()),
+        }
+    }
+
+    fn open_powerpoint(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        let kind = MaterialKind::PowerPoint;
         let decision = open_decision(
             self.current.as_ref(),
             self.finishing.as_ref(),
@@ -399,18 +429,14 @@ impl AgentShow {
             self.reject_new(operation_id, show_id, file, "нулевой идентификатор операции показа".into());
             return;
         }
-        if !fleet::transfer::is_powerpoint_name(&file.name) {
-            self.reject_new(operation_id, show_id, file, "неподдерживаемый формат PowerPoint".into());
-            return;
-        }
         // Файл удерживается с момента принятия команды, а не только после
         // запуска COM: иначе очистка кэша могла бы удалить материал между
         // проверкой SHA-256 и фактическим открытием.
         let pinned = self.pin_file(&file);
-        let resolve = agent.resolve_presentation(file.clone());
+        let resolve = agent.resolve_material(file.clone());
         match decision {
-            OpenDecision::Start => self.begin_open(operation_id, show_id, file, resolve, pinned),
-            OpenDecision::Queue => self.queue_open(operation_id, show_id, file, resolve, pinned),
+            OpenDecision::Start => self.begin_open(operation_id, show_id, kind, file, resolve, pinned),
+            OpenDecision::Queue => self.queue_open(operation_id, show_id, kind, file, resolve, pinned),
             _ => unreachable!(),
         }
     }
@@ -510,6 +536,7 @@ impl AgentShow {
         &mut self,
         operation_id: u64,
         show_id: u64,
+        kind: MaterialKind,
         file: FileMeta,
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
@@ -522,7 +549,7 @@ impl AgentShow {
             self.retire_current();
         }
         let com_gen = self.next_com_gen();
-        let current = AgentPresentation::new(operation_id, show_id, com_gen, file.clone(), pinned);
+        let current = AgentPresentation::new(operation_id, show_id, com_gen, kind, file.clone(), pinned);
         self.current = Some(current);
         self.resolving = Some((com_gen, resolve));
         self.reset_status_preserving_seq();
@@ -569,6 +596,7 @@ impl AgentShow {
         &mut self,
         operation_id: u64,
         show_id: u64,
+        kind: MaterialKind,
         file: FileMeta,
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
@@ -577,10 +605,10 @@ impl AgentShow {
             self.unpin_file(&old.file, old.pinned);
         }
         if self.current.is_none() && self.finishing.is_none() {
-            self.begin_open(operation_id, show_id, file, resolve, pinned);
+            self.begin_open(operation_id, show_id, kind, file, resolve, pinned);
             return;
         }
-        self.queued_open = Some(QueuedOpen { operation_id, show_id, file, resolve, pinned });
+        self.queued_open = Some(QueuedOpen { operation_id, show_id, kind, file, resolve, pinned });
         self.dirty = true;
         jlog!("[AgentShow] OPEN_QUEUED operation={operation_id} show={show_id}");
     }
@@ -598,6 +626,7 @@ impl AgentShow {
             queued.operation_id,
             queued.show_id,
             com_gen,
+            queued.kind,
             queued.file.clone(),
             queued.pinned,
         );
@@ -1460,7 +1489,8 @@ mod tests {
     }
 
     fn current(operation_id: u64, show_id: u64, file: FileMeta) -> AgentPresentation {
-        AgentPresentation::new(operation_id, show_id, show_id, file, false)
+        let kind = MaterialKind::from_name(&file.name).unwrap();
+        AgentPresentation::new(operation_id, show_id, show_id, kind, file, false)
     }
 
     fn empty_show() -> AgentShow {
@@ -1474,11 +1504,13 @@ mod tests {
     }
 
     fn test_open(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
-        show.begin_open(operation_id, show_id, file, dummy_resolve(), false);
+        let kind = MaterialKind::from_name(&file.name).unwrap();
+        show.begin_open(operation_id, show_id, kind, file, dummy_resolve(), false);
     }
 
     fn test_queue(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
-        show.queue_open(operation_id, show_id, file, dummy_resolve(), false);
+        let kind = MaterialKind::from_name(&file.name).unwrap();
+        show.queue_open(operation_id, show_id, kind, file, dummy_resolve(), false);
     }
 
     #[test]
@@ -1874,6 +1906,7 @@ mod tests {
         show.queued_open = Some(QueuedOpen {
             operation_id: 2,
             show_id: 20,
+            kind: MaterialKind::PowerPoint,
             file: file("b.pptx", 'b'),
             resolve: dummy_resolve(),
             pinned: false,
@@ -1932,5 +1965,34 @@ mod tests {
         assert_eq!(show.status.operation_id, 700);
         assert!(show.take_released().is_empty());
         assert!(show.current.is_none() && show.finishing.is_none());
+    }
+
+    #[test]
+    fn common_open_dispatches_powerpoint_once_and_rejects_unimplemented_formats() {
+        let (events, _rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events,
+            Arc::new(|| {}),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        show.open(1, 10, file("deck.pptx", 'a'), &agent);
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::PowerPoint);
+        let generation = show.com_seq;
+        show.open(2, 10, file("deck.pptx", 'a'), &agent);
+        assert_eq!(show.com_seq, generation, "повторный Open не создаёт runtime");
+        assert_eq!(show.status.phase, PresentationPhase::Preparing, "отправка не является Shown");
+
+        let mut rejected = empty_show();
+        for name in ["document.pdf", "image.png", "clip.mp4", "sound.mp3", "unknown.exe"] {
+            rejected.open(3, 20, file(name, 'b'), &agent);
+            assert_eq!(rejected.status.phase, PresentationPhase::Failed, "{name}");
+            assert!(rejected.status.error.is_some(), "{name}");
+            assert!(rejected.current.is_none() && rejected.finishing.is_none() && rejected.queued_open.is_none());
+            assert_eq!(rejected.com_seq, 0, "{name}: runtime не создан");
+        }
     }
 }

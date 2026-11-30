@@ -3981,11 +3981,11 @@ fn stage51_local_position_requires_com_and_does_not_trust_show_page_zero() {
     a.show_control.start(1, stage51_group_file(), vec![stage51_local_seed(gen)]);
     a.show_control_tick();
     let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
-    assert_eq!(local.current_slide, None, "Show.page=0 не считается слайдом 1");
+    assert_eq!(local.current_position, None, "Show.page=0 не считается слайдом 1");
     a.ppt.pos = Some((gen, 1, 10));
     a.show_control_tick();
     let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
-    assert_eq!(local.current_slide, Some(1));
+    assert_eq!(local.current_position.and_then(crate::material::ShowPosition::index), Some(1));
     assert_eq!(local.phase, fleet::protocol::PresentationPhase::Shown);
 }
 
@@ -4020,7 +4020,7 @@ fn stage51_local_goto_uses_checked_operation_and_waits_for_actual_position() {
     a.show_control_tick();
     let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
     assert!(local.pending.is_none());
-    assert_eq!(local.current_slide, Some(2));
+    assert_eq!(local.current_position.and_then(crate::material::ShowPosition::index), Some(2));
 }
 
 #[test]

@@ -12,6 +12,7 @@ use super::tls::ControllerIdentity;
 use super::trust::{AuthCheck, EnrollmentAttempt, EnrollmentDecision, EnrollmentFailure, SecurityStore, SessionState};
 use super::ControllerSettings;
 use crate::jlog;
+use crate::material::MaterialKind;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -1282,11 +1283,18 @@ async fn run_server(
                             let session = sessions.get(&id);
                             let current_session = session.map_or(0, |s| s.session_id);
                             let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
+                            let open_kind = match &command {
+                                PresentationCommand::Open { file, .. } => Some(MaterialKind::from_name(&file.name)),
+                                _ => None,
+                            };
                             let supported = snapshot_lock(&snapshot)
                                 .agents
                                 .get(&id)
                                 .is_some_and(|rec| {
                                     rec.capabilities.remote_show
+                                        && open_kind.as_ref().is_none_or(|kind| {
+                                            kind.is_some_and(|kind| rec.capabilities.supports_remote_show(kind))
+                                        })
                                         && (!needs_slide_sync || rec.capabilities.slide_sync)
                                         && rec.session_id == current_session
                                 });
@@ -1297,7 +1305,9 @@ async fn run_server(
                             } else if security.session_state(&id) != SessionState::Allowed {
                                 Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
                             } else if !supported {
-                                Some(if needs_slide_sync {
+                                Some(if open_kind.is_some() {
+                                    "эта сборка Agent не поддерживает удалённый показ этого формата".into()
+                                } else if needs_slide_sync {
                                     "эта сборка Agent не поддерживает синхронизацию слайдов".into()
                                 } else {
                                     "эта сборка Agent не поддерживает удалённый показ".into()

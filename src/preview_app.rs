@@ -88,7 +88,7 @@ impl App {
                     sha,
                     source.name,
                     source.path,
-                    (!closing).then_some(target),
+                    (!closing).then_some(target).and_then(crate::material::ShowPosition::index),
                     true,
                 ));
             }
@@ -481,8 +481,8 @@ impl App {
                             source_fingerprint: prepared.source_fingerprint,
                         });
                         self.preview.select_material(&actual, name, snapshot);
-                        if let Some(active) = self.show_control.active() {
-                            self.preview.set_target(active.target_slide);
+                        if let Some(target) = self.show_control.active().and_then(|active| active.target_slide.index()) {
+                            self.preview.set_target(target);
                         }
                         self.preview_material_error = None;
                         self.ui.status = format!("Предпросмотр группы: «{name}»");

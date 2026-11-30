@@ -10,6 +10,7 @@ mod fleet;
 mod health;
 mod journal;
 mod lockfile;
+mod material;
 #[cfg(windows)]
 mod mpv;
 mod net;

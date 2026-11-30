@@ -16,7 +16,7 @@ use eframe::egui::{self, ColorImage};
 use image::{AnimationDecoder, ImageFormat, RgbaImage};
 
 /// Расширения, которые можно выбрать фоном.
-pub const EXTS: [&str; 6] = ["png", "jpg", "jpeg", "bmp", "gif", "webp"];
+pub const EXTS: [&str; 6] = crate::material::IMAGE_EXTS;
 /// Файлы фона рядом с exe — как в прежних версиях (замена вшитой картинки без программы).
 const EXE_FILES: [&str; 3] = ["background.png", "background.jpg", "background.jpeg"];
 /// Имя выбранного фона в папке настроек (плюс расширение исходного файла).

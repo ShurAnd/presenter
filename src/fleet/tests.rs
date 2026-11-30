@@ -2190,7 +2190,7 @@ fn automatic_file_sync_delivers_verified_materials_to_agent_cache() {
         let path = c.object_path(&deck_sha, "pptx");
         assert_eq!(std::fs::read(&path).unwrap(), deck_data, "содержимое кэша совпадает с источником");
     }
-    let resolved = agent.resolve_presentation(crate::fleet::protocol::FileMeta {
+    let resolved = agent.resolve_material(crate::fleet::protocol::FileMeta {
         sha256: deck_sha.clone(),
         size: deck_data.len() as u64,
         name: "Доклад.ppsx".into(),
