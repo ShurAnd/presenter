@@ -333,11 +333,18 @@ impl App {
                         self.preview.on_open(generation, request_id, Err(error));
                     }
                 }
-                PreviewAction::Export { generation, request_id, slide, width, height, path } => {
-                    let kind = self
-                        .preview
-                        .material()
-                        .and_then(|material| crate::material::MaterialKind::from_name(&material.name));
+                PreviewAction::Export {
+                    generation,
+                    request_id,
+                    slide,
+                    width,
+                    height,
+                    format,
+                    path,
+                } => {
+                    let kind = self.preview.material().and_then(|material| {
+                        crate::material::MaterialKind::from_name(&material.name)
+                    });
                     if kind == Some(crate::material::MaterialKind::Image) {
                         if let Some(key) = self.preview.pending_export_key(generation, request_id) {
                             self.preview.on_rendered(
@@ -374,12 +381,40 @@ impl App {
                         slide as usize,
                         width,
                         height,
+                        format,
                         &path,
                     ) {
                         self.preview.on_export(generation, request_id, Err(error));
                     }
                 }
-                PreviewAction::Close { generation, request_id } => {
+                PreviewAction::VerifyRaster {
+                    generation,
+                    request_id,
+                    key,
+                    path,
+                    expected_size,
+                    total_slides,
+                } => {
+                    if !self.preview_worker.verify_raster(
+                        generation,
+                        request_id,
+                        key.clone(),
+                        path,
+                        expected_size,
+                        total_slides,
+                    ) {
+                        self.preview.on_raster_verified(
+                            generation,
+                            request_id,
+                            &key,
+                            Err("worker предпросмотра не принял проверку PNG".into()),
+                        );
+                    }
+                }
+                PreviewAction::Close {
+                    generation,
+                    request_id,
+                } => {
                     if self.image_preview_generations.remove(&generation) {
                         self.preview.on_close(generation, request_id, Ok(()));
                     } else if self.pdf_preview.owns(generation) {

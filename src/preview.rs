@@ -19,8 +19,16 @@ use std::time::{Duration, Instant, SystemTime};
 /// с новыми правилами экспорта.
 pub const PREVIEW_CACHE_VERSION: u32 = 1;
 
-pub const LARGE_SIZE: PreviewSize = PreviewSize { width: 1920, height: 1080 };
-pub const THUMB_SIZE: PreviewSize = PreviewSize { width: 320, height: 180 };
+pub const LARGE_SIZE: PreviewSize = PreviewSize {
+    width: 1920,
+    height: 1080,
+};
+pub const THUMB_SIZE: PreviewSize = PreviewSize {
+    width: 320,
+    height: 180,
+};
+#[allow(dead_code)]
+pub const RASTER_EXPORT_VERSION: u32 = 1;
 
 /// Ограничение очереди незапущенных запросов.
 pub const MAX_QUEUE: usize = 64;
@@ -83,14 +91,65 @@ impl PreviewSize {
     }
 }
 
-/// Идентичность изображения. SHA-256 исходного материала, номер слайда,
-/// размер рамки и версия формата кэша.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PreviewImageFormat {
+    Jpeg,
+    Png,
+}
+
+impl PreviewImageFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+        }
+    }
+
+    pub fn com_filter(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPG",
+            Self::Png => "PNG",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PreviewPurpose {
+    Operator,
+    Raster,
+}
+
+/// Профиль полноразмерного экспорта. Новые профили добавляются константами,
+/// поэтому идентификатор и схема остаются частью ключа кэша.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RasterProfile {
+    pub id: &'static str,
+    pub bounds: PreviewSize,
+    pub format: PreviewImageFormat,
+    pub version: u32,
+}
+
+#[allow(dead_code)]
+pub const RASTER_1920X1080_PNG: RasterProfile = RasterProfile {
+    id: "raster-1920x1080",
+    bounds: LARGE_SIZE,
+    format: PreviewImageFormat::Png,
+    version: RASTER_EXPORT_VERSION,
+};
+
+/// Идентичность изображения: исходник, слайд, назначение, профиль размера,
+/// формат и версия схемы. Старый конструктор сохраняет JPEG-пути предпросмотра.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PreviewKey {
     pub sha256: String,
     pub slide: u32,
     pub size: PreviewSize,
     pub version: u32,
+    pub purpose: PreviewPurpose,
+    pub profile: &'static str,
+    pub format: PreviewImageFormat,
 }
 
 impl PreviewKey {
@@ -100,16 +159,60 @@ impl PreviewKey {
             slide: slide.max(1),
             size,
             version,
+            purpose: PreviewPurpose::Operator,
+            profile: "operator-preview",
+            format: PreviewImageFormat::Jpeg,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn for_raster(sha256: &str, slide: u32, profile: RasterProfile) -> Self {
+        Self {
+            sha256: normalize_sha(sha256),
+            slide: slide.max(1),
+            size: profile.bounds,
+            version: profile.version,
+            purpose: PreviewPurpose::Raster,
+            profile: profile.id,
+            format: profile.format,
+        }
+    }
+
+    pub fn is_raster(&self) -> bool {
+        self.purpose == PreviewPurpose::Raster
     }
 
     /// Имя файла не содержит путей и не зависит от платформы.
     pub fn cache_stem(&self) -> String {
+        if !self.is_raster() {
+            return format!(
+                "{}-s{:05}-{}x{}-v{}",
+                self.sha256, self.slide, self.size.width, self.size.height, self.version
+            );
+        }
         format!(
-            "{}-s{:05}-{}x{}-v{}",
-            self.sha256, self.slide, self.size.width, self.size.height, self.version
+            "{}-s{:05}-{}-{}x{}-{}-v{}",
+            self.sha256,
+            self.slide,
+            self.profile,
+            self.size.width,
+            self.size.height,
+            self.format.extension(),
+            self.version
         )
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RasterImageMetadata {
+    pub sha256: String,
+    pub slide: u32,
+    pub total_slides: u32,
+    pub width: u32,
+    pub height: u32,
+    pub path: PathBuf,
+    pub image_sha256: String,
+    pub file_size: u64,
 }
 
 /// Проверенный SHA-256 либо детерминированное имя для тестового/неполного
@@ -167,7 +270,9 @@ pub struct PreviewMaterial {
 pub enum PreviewPriority {
     Current = 0,
     Next = 1,
-    Thumbnail = 2,
+    Previous = 2,
+    Other = 3,
+    Thumbnail = 4,
 }
 
 impl PreviewPriority {
@@ -184,26 +289,33 @@ pub enum PreviewAction {
         request_id: u64,
         path: PathBuf,
     },
-    /// Экспортировать слайд в `path` через COM (мост сам пишет `.part.jpg`).
+    /// Экспортировать слайд через COM в временный файл выбранного формата.
     Export {
         generation: u64,
         request_id: u64,
         slide: u32,
         width: u32,
         height: u32,
+        format: PreviewImageFormat,
         path: PathBuf,
     },
     /// Закрыть принадлежащий предпросмотру документ.
-    Close {
-        generation: u64,
-        request_id: u64,
-    },
-    /// Прочитать готовый файл в фоновом worker.
+    Close { generation: u64, request_id: u64 },
+    /// Прочитать готовый файл предпросмотра в фоновом worker.
     Decode {
         generation: u64,
         request_id: u64,
         key: PreviewKey,
         path: PathBuf,
+    },
+    /// Полностью проверить PNG и вычислить метаданные без создания текстуры.
+    VerifyRaster {
+        generation: u64,
+        request_id: u64,
+        key: PreviewKey,
+        path: PathBuf,
+        expected_size: (u32, u32),
+        total_slides: u32,
     },
 }
 
@@ -331,10 +443,11 @@ impl PreviewCache {
                 let Ok(kind) = entry.file_type() else { continue };
                 if kind.is_dir() {
                     stack.push(path);
-                } else if kind.is_file() && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(PART_SUFFIX))
+                } else if kind.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(PART_SUFFIX) || n.ends_with(".part.png"))
                 {
                     let _ = std::fs::remove_file(path);
                 }
@@ -349,10 +462,11 @@ impl PreviewCache {
 
     pub fn path(&self, key: &PreviewKey) -> PathBuf {
         let bucket = &key.sha256[..2.min(key.sha256.len())];
-        self.root
-            .join(CACHE_VERSION_DIR)
-            .join(bucket)
-            .join(format!("{}.jpg", key.cache_stem()))
+        self.root.join(CACHE_VERSION_DIR).join(bucket).join(format!(
+            "{}.{}",
+            key.cache_stem(),
+            key.format.extension()
+        ))
     }
 
     /// Создать каталог и вернуть итоговый путь. Мост сам пишет временный
@@ -525,9 +639,11 @@ impl PreviewCache {
 }
 
 fn is_preview_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("jpg")
+            || e.eq_ignore_ascii_case("jpeg")
+            || e.eq_ignore_ascii_case("png")
+    })
 }
 
 /// Обычный каталог, а не symlink/reparse point: очистка кэша не должна
@@ -600,6 +716,16 @@ struct PendingDecode {
     path: PathBuf,
 }
 
+#[derive(Clone)]
+struct PendingRasterVerify {
+    generation: u64,
+    request_id: u64,
+    key: PreviewKey,
+    path: PathBuf,
+    expected_size: (u32, u32),
+    total_slides: u32,
+}
+
 /// Физически открытый/закрываемый COM-документ предпросмотра. Живёт отдельно
 /// от желаемого материала: смена материала не забывает незавершённую операцию.
 enum PreviewDocument {
@@ -663,10 +789,14 @@ pub struct PreviewEngine {
     export_inflight: Option<InflightExport>,
     decode_inflight: Option<InflightDecode>,
     pending_decode: Option<PendingDecode>,
+    raster_verify_inflight: Option<InflightDecode>,
+    pending_raster_verify: Option<PendingRasterVerify>,
     close_error: Option<String>,
     cache_clear_pending: bool,
     cache_clear_done: bool,
     requests: BTreeMap<PreviewKey, RequestMeta>,
+    raster_requests: HashSet<PreviewKey>,
+    raster_metadata: HashMap<PreviewKey, RasterImageMetadata>,
     states: HashMap<PreviewKey, PreviewState>,
     textures: HashMap<PreviewKey, TextureEntry>,
     texture_clock: u64,
@@ -695,10 +825,14 @@ impl PreviewEngine {
             export_inflight: None,
             decode_inflight: None,
             pending_decode: None,
+            raster_verify_inflight: None,
+            pending_raster_verify: None,
             close_error: None,
             cache_clear_pending: false,
             cache_clear_done: false,
             requests: BTreeMap::new(),
+            raster_requests: HashSet::new(),
+            raster_metadata: HashMap::new(),
             states: HashMap::new(),
             textures: HashMap::new(),
             texture_clock: 0,
@@ -787,10 +921,20 @@ impl PreviewEngine {
     }
 
     pub fn state(&self, key: &PreviewKey) -> PreviewState {
-        self.states
+        let state = self
+            .states
             .get(key)
             .cloned()
-            .unwrap_or(PreviewState::NotRequested)
+            .unwrap_or(PreviewState::NotRequested);
+        if key.is_raster()
+            && state == PreviewState::Ready
+            && !self.raster_metadata.get(key).is_some_and(|metadata| {
+                snapshot_is_regular_file(&metadata.path)
+            })
+        {
+            return PreviewState::NotRequested;
+        }
+        state
     }
 
     pub fn pending_export_key(&self, generation: u64, request_id: u64) -> Option<PreviewKey> {
@@ -821,6 +965,92 @@ impl PreviewEngine {
 
     pub fn thumbnail_key(&self, slide: u32) -> Option<PreviewKey> {
         self.key_for(slide, THUMB_SIZE)
+    }
+
+    #[allow(dead_code)]
+    pub fn raster_key(&self, slide: u32, profile: RasterProfile) -> Option<PreviewKey> {
+        let material = self.material.as_ref()?;
+        Some(PreviewKey::for_raster(&material.sha256, slide, profile))
+    }
+
+    /// Запросить один полноразмерный PNG без экспорта остальной презентации.
+    #[allow(dead_code)]
+    pub fn request_raster_slide(&mut self, slide: u32) -> Option<PreviewKey> {
+        self.request_raster_slide_with_profile(slide, RASTER_1920X1080_PNG)
+    }
+
+    #[allow(dead_code)]
+    pub fn request_raster_slide_with_profile(
+        &mut self,
+        slide: u32,
+        profile: RasterProfile,
+    ) -> Option<PreviewKey> {
+        if slide == 0 || self.total_slides.is_some_and(|total| slide > total) {
+            return None;
+        }
+        if self.material.as_ref().is_none_or(|material| {
+            crate::material::MaterialKind::from_name(&material.name)
+                != Some(crate::material::MaterialKind::PowerPoint)
+        }) {
+            return None;
+        }
+        let key = self.raster_key(slide, profile)?;
+        if self.states.get(&key) == Some(&PreviewState::Ready)
+            && self.state(&key) == PreviewState::NotRequested
+        {
+            self.states.remove(&key);
+            self.raster_metadata.remove(&key);
+        }
+        self.raster_requests.insert(key.clone());
+        let priority = self.raster_priority_for(&key);
+        self.queue_key(key.clone(), priority);
+        self.enforce_queue_limit();
+        Some(key)
+    }
+
+    #[allow(dead_code)]
+    pub fn raster_state(&self, slide: u32, profile: RasterProfile) -> PreviewState {
+        self.raster_key(slide, profile)
+            .map(|key| self.state(&key))
+            .unwrap_or(PreviewState::NotRequested)
+    }
+
+    /// Метаданные доступны только после полной проверки готового файла.
+    #[allow(dead_code)]
+    pub fn raster_image(&self, key: &PreviewKey) -> Option<&RasterImageMetadata> {
+        if self.state(&key) != PreviewState::Ready || !self.raster_requests.contains(key) {
+            return None;
+        }
+        self.raster_metadata.get(key)
+    }
+
+    /// Явно изменить приоритет до следующей автоматической переоценки цели.
+    #[allow(dead_code)]
+    pub fn set_raster_priority(&mut self, key: &PreviewKey, priority: PreviewPriority) -> bool {
+        if !self.raster_requests.contains(key) {
+            return false;
+        }
+        if let Some(request) = self.requests.get_mut(key) {
+            request.priority = priority;
+        }
+        true
+    }
+
+    /// Отменить ожидание. Уже выполняющийся COM-вызов завершится, но его
+    /// результат останется только в дисковом кэше и не будет опубликован.
+    #[allow(dead_code)]
+    pub fn cancel_raster_request(&mut self, key: &PreviewKey) {
+        self.raster_requests.remove(key);
+        self.requests.remove(key);
+        self.states.remove(key);
+        self.raster_metadata.remove(key);
+        if self
+            .pending_raster_verify
+            .as_ref()
+            .is_some_and(|job| job.key == *key)
+        {
+            self.pending_raster_verify = None;
+        }
     }
 
     /// Текстурa с обновлением LRU. Вызывается GUI при отрисовке. Если текстура
@@ -879,7 +1109,11 @@ impl PreviewEngine {
         // учтён в кэше, но не опубликован для нового материала.
         self.decode_inflight = None;
         self.pending_decode = None;
+        self.raster_verify_inflight = None;
+        self.pending_raster_verify = None;
         self.requests.clear();
+        self.raster_requests.clear();
+        self.raster_metadata.clear();
         self.states.clear();
         self.textures.clear();
         self.thumbnail_range = None;
@@ -901,7 +1135,11 @@ impl PreviewEngine {
         self.open = OpenState::Idle;
         self.decode_inflight = None;
         self.pending_decode = None;
+        self.raster_verify_inflight = None;
+        self.pending_raster_verify = None;
         self.requests.clear();
+        self.raster_requests.clear();
+        self.raster_metadata.clear();
         self.states.clear();
         self.textures.clear();
         self.thumbnail_range = None;
@@ -971,10 +1209,10 @@ impl PreviewEngine {
         self.clear_material();
     }
 
-    /// Очистить дисковый кэш. При активном Export/Decode очистка откладывается
-    /// до завершения, чтобы не удалить файл под записью.
+    /// Очистить дисковый кэш. При активном Export/Decode/Verify очистка
+    /// откладывается, чтобы не удалить файл во время чтения или записи.
     pub fn clear_cache(&mut self) -> Result<(), String> {
-        if self.export_inflight.is_some() || self.decode_inflight.is_some() || self.pending_decode.is_some() {
+        if self.cache_io_active() {
             self.cache_clear_pending = true;
             return Ok(());
         }
@@ -983,12 +1221,23 @@ impl PreviewEngine {
         Ok(())
     }
 
+    fn cache_io_active(&self) -> bool {
+        self.export_inflight.is_some()
+            || self.decode_inflight.is_some()
+            || self.pending_decode.is_some()
+            || self.raster_verify_inflight.is_some()
+            || self.pending_raster_verify.is_some()
+    }
+
     fn after_cache_clear(&mut self) {
         self.cache_hits = 0;
         self.cache_misses = 0;
         self.last_cache_hit = None;
         self.pending_decode = None;
         self.decode_inflight = None;
+        self.pending_raster_verify = None;
+        self.raster_verify_inflight = None;
+        self.raster_metadata.clear();
         for state in self.states.values_mut() {
             if matches!(state, PreviewState::Ready | PreviewState::Generating) {
                 *state = PreviewState::NotRequested;
@@ -1003,7 +1252,7 @@ impl PreviewEngine {
         if !self.cache_clear_pending {
             return;
         }
-        if self.export_inflight.is_none() && self.decode_inflight.is_none() && self.pending_decode.is_none() {
+        if !self.cache_io_active() {
             if let Err(error) = self.cache.clear() {
                 self.last_error = Some(format!("не удалось очистить кэш предпросмотра: {error}"));
                 self.cache_clear_pending = false;
@@ -1119,12 +1368,25 @@ impl PreviewEngine {
                     let request_id = self.next_request_id();
                     self.states
                         .insert(inflight.key.clone(), PreviewState::Generating);
-                    self.pending_decode = Some(PendingDecode {
-                        generation,
-                        request_id,
-                        key: inflight.key,
-                        path,
-                    });
+                    if inflight.key.is_raster() {
+                        let expected_size =
+                            fit_size(inflight.key.size, self.aspect.unwrap_or(16.0 / 9.0));
+                        self.pending_raster_verify = Some(PendingRasterVerify {
+                            generation,
+                            request_id,
+                            key: inflight.key,
+                            path,
+                            expected_size,
+                            total_slides: self.total_slides.unwrap_or(1),
+                        });
+                    } else {
+                        self.pending_decode = Some(PendingDecode {
+                            generation,
+                            request_id,
+                            key: inflight.key,
+                            path,
+                        });
+                    }
                 }
                 None => {
                     self.fail(&inflight.key, "экспортированный файл не найден");
@@ -1240,7 +1502,7 @@ impl PreviewEngine {
                     self.states.insert(key.clone(), PreviewState::Queued);
                     if self.is_wanted(key) {
                         let priority = self.priority_for(key);
-                        self.queue_request(key.slide, key.size, priority);
+                        self.queue_key(key.clone(), priority);
                     }
                     self.last_error = Some(format!(
                         "изображение предпросмотра повреждено, повторная подготовка: {error}"
@@ -1253,11 +1515,94 @@ impl PreviewEngine {
         self.finish_pending_cache_clear();
     }
 
-    /// Worker предпросмотра недоступен: незавершённое декодирование не должно
+    pub fn on_raster_verified(
+        &mut self,
+        generation: u64,
+        request_id: u64,
+        key: &PreviewKey,
+        result: Result<RasterImageMetadata, String>,
+    ) {
+        let Some(inflight) = self.raster_verify_inflight.clone() else {
+            return;
+        };
+        if inflight.generation != generation
+            || inflight.request_id != request_id
+            || inflight.key != *key
+        {
+            return;
+        }
+        self.raster_verify_inflight = None;
+        if !matches!(
+            self.document,
+            Some(PreviewDocument::Open { generation: document_generation, .. })
+                if document_generation == generation
+        ) {
+            self.states.remove(key);
+            return;
+        }
+        if self.cache_clear_pending {
+            self.finish_pending_cache_clear();
+            return;
+        }
+        if generation != self.generation
+            || self
+                .material
+                .as_ref()
+                .is_none_or(|m| m.sha256 != key.sha256)
+            || !self.is_wanted(key)
+        {
+            self.states.remove(key);
+            self.raster_metadata.remove(key);
+            return;
+        }
+        match result {
+            Ok(metadata)
+                if metadata.sha256 == key.sha256
+                    && metadata.slide == key.slide
+                    && Some(metadata.total_slides) == self.total_slides =>
+            {
+                self.raster_metadata.insert(key.clone(), metadata);
+                self.states.insert(key.clone(), PreviewState::Ready);
+                self.requests.remove(key);
+                self.retries.remove(key);
+                self.last_error = None;
+                self.refresh_requests();
+            }
+            Ok(_) => {
+                self.cache.remove(key);
+                self.fail(
+                    key,
+                    "метаданные полноразмерного изображения не совпадают с запросом",
+                );
+            }
+            Err(error) => {
+                self.cache.remove(key);
+                let attempt = self.retries.entry(key.clone()).or_insert(0);
+                if *attempt == 0 {
+                    *attempt = 1;
+                    self.states.insert(key.clone(), PreviewState::Queued);
+                    let priority = self.priority_for(key);
+                    self.queue_key(key.clone(), priority);
+                    self.last_error = Some(format!(
+                        "полноразмерное изображение повреждено, повторная подготовка: {error}"
+                    ));
+                } else {
+                    self.fail(key, &error);
+                }
+            }
+        }
+        self.finish_pending_cache_clear();
+    }
+
+    /// Worker предпросмотра недоступен: незавершённые операции не должны
     /// навсегда остаться в Generating.
     pub fn on_worker_down(&mut self, reason: &str) {
         self.pending_decode = None;
+        self.pending_raster_verify = None;
         if let Some(inflight) = self.decode_inflight.take() {
+            self.fail(&inflight.key, reason);
+        }
+        if let Some(inflight) = self.raster_verify_inflight.take() {
             self.fail(&inflight.key, reason);
         }
         self.last_error = Some(reason.to_string());
@@ -1369,9 +1714,12 @@ impl PreviewEngine {
             target.saturating_add(2).min(total)
         });
         let visible = self.thumbnail_range;
+        let raster = &self.raster_requests;
 
         self.requests.retain(|key, _| {
-            if key.size == LARGE_SIZE {
+            if key.is_raster() {
+                raster.contains(key)
+            } else if key.size == LARGE_SIZE {
                 key.slide == target || next == Some(key.slide)
             } else {
                 (key.slide >= thumb_from && key.slide <= thumb_to)
@@ -1386,6 +1734,11 @@ impl PreviewEngine {
         if let Some(next) = next {
             self.queue_request(next, LARGE_SIZE, PreviewPriority::Next);
         }
+        let raster_keys: Vec<PreviewKey> = self.raster_requests.iter().cloned().collect();
+        for key in raster_keys {
+            let priority = self.raster_priority_for(&key);
+            self.queue_key(key, priority);
+        }
         // Небольшой диапазон вокруг текущего и отдельно видимая область ленты.
         for slide in thumb_from..=thumb_to {
             self.queue_request(slide, THUMB_SIZE, PreviewPriority::Thumbnail);
@@ -1399,7 +1752,13 @@ impl PreviewEngine {
     }
 
     fn queue_request(&mut self, slide: u32, size: PreviewSize, priority: PreviewPriority) {
-        let Some(key) = self.key_for(slide, size) else { return };
+        let Some(key) = self.key_for(slide, size) else {
+            return;
+        };
+        self.queue_key(key, priority);
+    }
+
+    fn queue_key(&mut self, key: PreviewKey, priority: PreviewPriority) {
         if let OpenState::Unavailable(reason) = &self.open {
             self.states.insert(key, PreviewState::Unavailable(reason.clone()));
             return;
@@ -1432,6 +1791,9 @@ impl PreviewEngine {
                 .filter(|(key, _)| {
                     self.current_key().as_ref() != Some(*key)
                         && self.next_key().as_ref() != Some(*key)
+                        && !(key.is_raster()
+                            && self.raster_priority_for(key).rank()
+                                <= PreviewPriority::Previous.rank())
                 })
                 .max_by_key(|(key, meta)| {
                     (
@@ -1450,9 +1812,10 @@ impl PreviewEngine {
     }
 
     fn is_wanted(&self, key: &PreviewKey) -> bool {
-        if key.size == LARGE_SIZE {
-            key.slide == self.target_slide
-                || self.next_slide() == Some(key.slide)
+        if key.is_raster() {
+            self.raster_requests.contains(key)
+        } else if key.size == LARGE_SIZE {
+            key.slide == self.target_slide || self.next_slide() == Some(key.slide)
         } else {
             let near = key.slide.abs_diff(self.target_slide) <= 2;
             let visible = self
@@ -1462,8 +1825,22 @@ impl PreviewEngine {
         }
     }
 
+    fn raster_priority_for(&self, key: &PreviewKey) -> PreviewPriority {
+        if key.slide == self.target_slide {
+            PreviewPriority::Current
+        } else if self.next_slide() == Some(key.slide) {
+            PreviewPriority::Next
+        } else if key.slide.checked_add(1) == Some(self.target_slide) {
+            PreviewPriority::Previous
+        } else {
+            PreviewPriority::Other
+        }
+    }
+
     fn priority_for(&self, key: &PreviewKey) -> PreviewPriority {
-        if key.size == LARGE_SIZE {
+        if key.is_raster() {
+            self.raster_priority_for(key)
+        } else if key.size == LARGE_SIZE {
             if key.slide == self.target_slide {
                 PreviewPriority::Current
             } else {
@@ -1620,6 +1997,27 @@ impl PreviewEngine {
             return actions;
         }
 
+        if let Some(pending) = self.pending_raster_verify.take() {
+            if self.raster_verify_inflight.is_some() {
+                self.pending_raster_verify = Some(pending);
+                return actions;
+            }
+            self.raster_verify_inflight = Some(InflightDecode {
+                generation: pending.generation,
+                request_id: pending.request_id,
+                key: pending.key.clone(),
+            });
+            actions.push(PreviewAction::VerifyRaster {
+                generation: pending.generation,
+                request_id: pending.request_id,
+                key: pending.key,
+                path: pending.path,
+                expected_size: pending.expected_size,
+                total_slides: pending.total_slides,
+            });
+            return actions;
+        }
+
         if self.export_inflight.is_some() {
             return actions;
         }
@@ -1629,26 +2027,47 @@ impl PreviewEngine {
             return actions;
         };
         if let Some(path) = self.cache.lookup(&key) {
-            if self.decode_inflight.is_some() {
+            if (!key.is_raster() && self.decode_inflight.is_some())
+                || (key.is_raster() && self.raster_verify_inflight.is_some())
+            {
                 return actions;
             }
             self.cache_hits = self.cache_hits.saturating_add(1);
             self.last_cache_hit = Some(key.clone());
             crate::jlog!(
-                "[Preview] cache hit slide={} {}x{}",
+                "[Preview] cache hit slide={} {}x{} {}",
                 key.slide,
                 key.size.width,
-                key.size.height
+                key.size.height,
+                key.format.extension()
             );
             let request_id = self.next_request_id();
             let generation = self.generation;
             self.states.insert(key.clone(), PreviewState::Generating);
-            self.decode_inflight = Some(InflightDecode {
+            let inflight = InflightDecode {
                 generation,
                 request_id,
                 key: key.clone(),
-            });
-            actions.push(PreviewAction::Decode { generation, request_id, key, path });
+            };
+            if key.is_raster() {
+                self.raster_verify_inflight = Some(inflight);
+                actions.push(PreviewAction::VerifyRaster {
+                    generation,
+                    request_id,
+                    key: key.clone(),
+                    path,
+                    expected_size: fit_size(key.size, self.aspect.unwrap_or(16.0 / 9.0)),
+                    total_slides: self.total_slides.unwrap_or(1),
+                });
+            } else {
+                self.decode_inflight = Some(inflight);
+                actions.push(PreviewAction::Decode {
+                    generation,
+                    request_id,
+                    key,
+                    path,
+                });
+            }
             return actions;
         }
 
@@ -1690,10 +2109,11 @@ impl PreviewEngine {
         let generation = self.generation;
         self.cache_misses = self.cache_misses.saturating_add(1);
         crate::jlog!(
-            "[Preview] queue export slide={} {}x{} misses={}",
+            "[Preview] queue export slide={} {}x{} {} misses={}",
             key.slide,
             width,
             height,
+            key.format.extension(),
             self.cache_misses
         );
         self.states.insert(key.clone(), PreviewState::Generating);
@@ -1708,6 +2128,7 @@ impl PreviewEngine {
             slide: key.slide,
             width,
             height,
+            format: key.format,
             path,
         });
         actions
@@ -1787,6 +2208,14 @@ enum WorkerJob {
         request_id: u64,
         key: PreviewKey,
         path: PathBuf,
+    },
+    VerifyRaster {
+        generation: u64,
+        request_id: u64,
+        key: PreviewKey,
+        path: PathBuf,
+        expected_size: (u32, u32),
+        total_slides: u32,
     },
     #[allow(dead_code)] // используется unit-тестами отмены worker
     Hash { request_id: u64, path: PathBuf, cancel: Arc<AtomicBool> },
@@ -1912,7 +2341,38 @@ impl PreviewWorker {
                             });
                             wake();
                         }
-                        WorkerJob::Hash { request_id, path, cancel: job_cancel } => {
+                        WorkerJob::VerifyRaster {
+                            generation,
+                            request_id,
+                            key,
+                            path,
+                            expected_size,
+                            total_slides,
+                        } => {
+                            if cancel.load(Ordering::SeqCst) {
+                                normal.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            let result = verify_raster_image(
+                                &key,
+                                &path,
+                                expected_size,
+                                total_slides,
+                                &cancel,
+                            );
+                            let _ = out.send(crate::render::Out::PreviewRasterVerified {
+                                generation,
+                                request_id,
+                                key,
+                                result,
+                            });
+                            wake();
+                        }
+                        WorkerJob::Hash {
+                            request_id,
+                            path,
+                            cancel: job_cancel,
+                        } => {
                             if cancel.load(Ordering::SeqCst) {
                                 normal.store(true, Ordering::SeqCst);
                                 break;
@@ -2015,6 +2475,29 @@ impl PreviewWorker {
                 request_id,
                 key,
                 path,
+            })
+            .is_ok()
+        })
+    }
+
+    pub fn verify_raster(
+        &mut self,
+        generation: u64,
+        request_id: u64,
+        key: PreviewKey,
+        path: PathBuf,
+        expected_size: (u32, u32),
+        total_slides: u32,
+    ) -> bool {
+        self.ensure();
+        self.tx.as_ref().is_some_and(|tx| {
+            tx.try_send(WorkerJob::VerifyRaster {
+                generation,
+                request_id,
+                key,
+                path,
+                expected_size,
+                total_slides,
             })
             .is_ok()
         })
@@ -2240,6 +2723,61 @@ fn decode_preview_image(path: &Path) -> Result<ColorImage, String> {
     ))
 }
 
+pub(crate) fn verify_raster_image(
+    key: &PreviewKey,
+    path: &Path,
+    expected_size: (u32, u32),
+    total_slides: u32,
+    cancel: &AtomicBool,
+) -> Result<RasterImageMetadata, String> {
+    let before = source_fingerprint(path)
+        .ok_or_else(|| "полноразмерное изображение недоступно".to_string())?;
+    if !snapshot_is_regular_file(path) {
+        return Err("полноразмерное изображение не является обычным файлом".into());
+    }
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| format!("не удалось открыть экспортированное изображение: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("не удалось определить формат изображения: {e}"))?;
+    let expected_format = match key.format {
+        PreviewImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        PreviewImageFormat::Png => image::ImageFormat::Png,
+    };
+    if reader.format() != Some(expected_format) {
+        return Err(format!(
+            "формат изображения не совпадает с профилем {}",
+            key.format.extension()
+        ));
+    }
+    let decoded = reader
+        .decode()
+        .map_err(|e| format!("не удалось полностью прочитать изображение: {e}"))?;
+    let (width, height) = (decoded.width(), decoded.height());
+    if !preview_dimensions_allowed(width, height) {
+        return Err(format!("недопустимый размер изображения {width}x{height}"));
+    }
+    if (width, height) != expected_size {
+        return Err(format!(
+            "размер изображения {width}x{height} не совпадает с ожидаемым {}x{}",
+            expected_size.0, expected_size.1
+        ));
+    }
+    let image_sha256 = crate::fleet::transfer::sha256_file_cancellable(path, cancel)?;
+    if source_fingerprint(path) != Some(before) {
+        return Err("изображение изменилось во время проверки".into());
+    }
+    Ok(RasterImageMetadata {
+        sha256: key.sha256.clone(),
+        slide: key.slide,
+        total_slides: total_slides.max(1),
+        width,
+        height,
+        path: path.to_path_buf(),
+        image_sha256,
+        file_size: before.0,
+    })
+}
+
 pub(crate) fn preview_dimensions_allowed(width: u32, height: u32) -> bool {
     width > 0
         && height > 0
@@ -2302,6 +2840,13 @@ mod tests {
             .unwrap();
     }
 
+    fn write_png(path: &Path, width: u32, height: u32) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(width, height, image::Rgb([20, 90, 210]))
+            .save(path)
+            .unwrap();
+    }
+
     /// Выбрать материал и подтверждённо заменить/открыть документ.
     fn open(engine: &mut PreviewEngine, sha: &str, total: usize) -> u64 {
         engine.select_material(sha, "deck.pptx", "deck.pptx");
@@ -2323,7 +2868,15 @@ mod tests {
 
     fn next_export(engine: &mut PreviewEngine) -> (u64, u64, PreviewKey, PathBuf) {
         match engine.tick().into_iter().next().expect("Export action") {
-            PreviewAction::Export { generation, request_id, slide: _, width, height, path } => {
+            PreviewAction::Export {
+                generation,
+                request_id,
+                slide: _,
+                width,
+                height,
+                path,
+                ..
+            } => {
                 assert!(width > 0 && height > 0);
                 let key = engine
                     .export_inflight
@@ -2352,6 +2905,54 @@ mod tests {
         }
     }
 
+    fn only_raster_requests(engine: &mut PreviewEngine) {
+        engine.requests.retain(|key, _| key.is_raster());
+        engine
+            .states
+            .retain(|key, state| key.is_raster() || *state != PreviewState::Queued);
+    }
+
+    fn finish_raster_verify(engine: &mut PreviewEngine) -> PreviewKey {
+        let action = engine
+            .tick()
+            .into_iter()
+            .next()
+            .expect("VerifyRaster action");
+        match action {
+            PreviewAction::VerifyRaster {
+                generation,
+                request_id,
+                key,
+                path,
+                expected_size,
+                total_slides,
+            } => {
+                let result = verify_raster_image(
+                    &key,
+                    &path,
+                    expected_size,
+                    total_slides,
+                    &AtomicBool::new(false),
+                );
+                engine.on_raster_verified(generation, request_id, &key, result);
+                key
+            }
+            other => panic!("expected VerifyRaster, got {other:?}"),
+        }
+    }
+
+    fn export_raster_and_ready(engine: &mut PreviewEngine) -> PreviewKey {
+        let (generation, request_id, key, path) = next_export(engine);
+        assert!(key.is_raster());
+        assert_eq!(key.format, PreviewImageFormat::Png);
+        let (width, height) = fit_size(key.size, 16.0 / 9.0);
+        write_png(&path, width, height);
+        engine.on_export(generation, request_id, Ok(()));
+        let verified = finish_raster_verify(engine);
+        assert_eq!(verified, key);
+        key
+    }
+
     #[test]
     fn cache_key_contains_sha_slide_size_and_version() {
         let base = PreviewKey::new(&sha('a'), 1, LARGE_SIZE, PREVIEW_CACHE_VERSION);
@@ -2376,6 +2977,297 @@ mod tests {
         assert_eq!(fit_size(LARGE_SIZE, 4.0 / 3.0), (1440, 1080));
         assert_eq!(fit_size(THUMB_SIZE, 4.0 / 3.0), (240, 180));
         assert_eq!(fit_size(THUMB_SIZE, 16.0 / 9.0), (320, 180));
+        assert_eq!(fit_size(LARGE_SIZE, 1.0), (1080, 1080));
+        assert_eq!(fit_size(LARGE_SIZE, 2.0), (1920, 960));
+        assert_eq!(fit_size(LARGE_SIZE, 9.0 / 16.0), (608, 1080));
+    }
+
+    #[test]
+    fn raster_key_separates_profile_format_version_and_source() {
+        let base = PreviewKey::for_raster(&sha('a'), 2, RASTER_1920X1080_PNG);
+        let other_profile = RasterProfile {
+            id: "raster-1280x720",
+            bounds: PreviewSize::new(1280, 720),
+            ..RASTER_1920X1080_PNG
+        };
+        assert_ne!(
+            base,
+            PreviewKey::for_raster(&sha('b'), 2, RASTER_1920X1080_PNG)
+        );
+        assert_ne!(
+            base,
+            PreviewKey::for_raster(&sha('a'), 3, RASTER_1920X1080_PNG)
+        );
+        assert_ne!(base, PreviewKey::for_raster(&sha('a'), 2, other_profile));
+        assert_ne!(
+            base,
+            PreviewKey::for_raster(
+                &sha('a'),
+                2,
+                RasterProfile {
+                    version: RASTER_EXPORT_VERSION + 1,
+                    ..RASTER_1920X1080_PNG
+                },
+            )
+        );
+        assert_ne!(
+            base,
+            PreviewKey::for_raster(
+                &sha('a'),
+                2,
+                RasterProfile {
+                    format: PreviewImageFormat::Jpeg,
+                    ..RASTER_1920X1080_PNG
+                },
+            )
+        );
+        assert!(base.cache_stem().contains("raster-1920x1080"));
+        assert!(base.cache_stem().contains("-png-v1"));
+        let operator = PreviewKey::new(&sha('a'), 2, LARGE_SIZE, PREVIEW_CACHE_VERSION);
+        assert_ne!(base.cache_stem(), operator.cache_stem());
+        assert_eq!(
+            operator.cache_stem(),
+            format!("{}-s00002-1920x1080-v1", sha('a'))
+        );
+    }
+
+    #[test]
+    fn raster_export_returns_verified_metadata_without_texture() {
+        let mut engine = test_engine("raster-metadata");
+        open(&mut engine, &sha('a'), 3);
+        let key = engine.request_raster_slide(1).unwrap();
+        only_raster_requests(&mut engine);
+        assert_eq!(engine.request_raster_slide(1), Some(key.clone()));
+        assert_eq!(engine.requests.len(), 1, "одинаковые запросы объединены");
+        export_raster_and_ready(&mut engine);
+        let metadata = engine.raster_image(&key).unwrap();
+        assert_eq!(metadata.sha256, sha('a'));
+        assert_eq!((metadata.slide, metadata.total_slides), (1, 3));
+        assert_eq!((metadata.width, metadata.height), (1920, 1080));
+        assert_eq!(metadata.path.extension().unwrap(), "png");
+        assert_eq!(
+            metadata.file_size,
+            std::fs::metadata(&metadata.path).unwrap().len()
+        );
+        assert_eq!(
+            metadata.image_sha256,
+            crate::fleet::transfer::sha256_file_cancellable(
+                &metadata.path,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        );
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+        assert_eq!(engine.texture_count(), 0);
+        assert!(engine
+            .raster_image(&engine.current_key().unwrap())
+            .is_none());
+    }
+
+    #[test]
+    fn raster_cache_survives_restart_without_second_export() {
+        let dir = temp_dir("raster-restart");
+        let key = {
+            let mut engine = PreviewEngine::new(PreviewCache::open(&dir).unwrap());
+            open(&mut engine, &sha('a'), 3);
+            let key = engine.request_raster_slide(2).unwrap();
+            engine.set_target(2);
+            only_raster_requests(&mut engine);
+            export_raster_and_ready(&mut engine);
+            key
+        };
+        let mut engine = PreviewEngine::new(PreviewCache::open(&dir).unwrap());
+        open(&mut engine, &sha('a'), 3);
+        engine.set_target(2);
+        assert_eq!(engine.request_raster_slide(2), Some(key.clone()));
+        only_raster_requests(&mut engine);
+        let verified = finish_raster_verify(&mut engine);
+        assert_eq!(verified, key);
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+        assert_eq!(engine.stats().cache_hits, 1);
+        assert_eq!(engine.stats().cache_misses, 0);
+        assert!(engine.raster_image(&key).is_some());
+    }
+
+    #[test]
+    fn evicted_raster_file_is_not_ready_and_can_be_requested_again() {
+        let mut engine = test_engine("raster-evicted");
+        open(&mut engine, &sha('a'), 3);
+        let key = engine.request_raster_slide(1).unwrap();
+        only_raster_requests(&mut engine);
+        export_raster_and_ready(&mut engine);
+        let path = engine.raster_image(&key).unwrap().path.clone();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(engine.state(&key), PreviewState::NotRequested);
+        assert!(engine.raster_image(&key).is_none());
+        assert_eq!(engine.request_raster_slide(1), Some(key.clone()));
+        assert_eq!(engine.state(&key), PreviewState::Queued);
+        only_raster_requests(&mut engine);
+        assert!(matches!(engine.next_queued(), Some((queued, _)) if queued == key));
+    }
+
+    #[test]
+    fn changed_source_sha_never_reuses_raster_key() {
+        let mut engine = test_engine("raster-sha");
+        open(&mut engine, &sha('a'), 3);
+        let old = engine.request_raster_slide(1).unwrap();
+        only_raster_requests(&mut engine);
+        export_raster_and_ready(&mut engine);
+        open(&mut engine, &sha('b'), 3);
+        let new = engine.request_raster_slide(1).unwrap();
+        only_raster_requests(&mut engine);
+        assert_ne!(old, new);
+        assert_ne!(engine.cache().path(&old), engine.cache().path(&new));
+        export_raster_and_ready(&mut engine);
+        assert_eq!(engine.raster_image(&new).unwrap().sha256, sha('b'));
+        assert!(engine.raster_image(&old).is_none());
+    }
+
+    #[test]
+    fn stale_or_canceled_raster_results_are_not_published() {
+        let mut engine = test_engine("raster-stale");
+        open(&mut engine, &sha('a'), 3);
+        engine.request_raster_slide(1).unwrap();
+        only_raster_requests(&mut engine);
+        let (generation, request_id, key, path) = next_export(&mut engine);
+        write_png(&path, 1920, 1080);
+        engine.select_material(&sha('b'), "deck.pptx", "deck.pptx");
+        engine.on_export(generation, request_id, Ok(()));
+        assert_ne!(engine.state(&key), PreviewState::Ready);
+        assert!(engine.raster_image(&key).is_none());
+
+        let mut engine = test_engine("raster-cancel");
+        open(&mut engine, &sha('a'), 3);
+        engine.request_raster_slide(1).unwrap();
+        only_raster_requests(&mut engine);
+        let (generation, request_id, key, path) = next_export(&mut engine);
+        write_png(&path, 1920, 1080);
+        engine.on_export(generation, request_id, Ok(()));
+        engine.cancel_raster_request(&key);
+        assert!(
+            engine.tick().is_empty(),
+            "отменённая проверка не запускается"
+        );
+        assert_eq!(engine.state(&key), PreviewState::NotRequested);
+        assert!(engine.raster_image(&key).is_none());
+    }
+
+    #[test]
+    fn raster_priorities_follow_current_next_previous_then_others() {
+        let mut engine = test_engine("raster-priority");
+        open(&mut engine, &sha('a'), 10);
+        engine.set_target(5);
+        let keys: Vec<PreviewKey> = [4, 5, 6, 10]
+            .into_iter()
+            .map(|slide| engine.request_raster_slide(slide).unwrap())
+            .collect();
+        only_raster_requests(&mut engine);
+        assert_eq!(engine.requests.len(), 4);
+        assert_eq!(
+            engine.requests[&keys[0]].priority,
+            PreviewPriority::Previous
+        );
+        assert_eq!(engine.requests[&keys[1]].priority, PreviewPriority::Current);
+        assert_eq!(engine.requests[&keys[2]].priority, PreviewPriority::Next);
+        assert_eq!(engine.requests[&keys[3]].priority, PreviewPriority::Other);
+        for expected in [5, 6, 4, 10] {
+            let (key, _) = engine.next_queued().unwrap();
+            assert_eq!(key.slide, expected);
+            engine.requests.remove(&key);
+        }
+        engine.set_target(6);
+        assert_eq!(engine.requests[&keys[2]].priority, PreviewPriority::Current);
+        assert_eq!(
+            engine.requests[&keys[1]].priority,
+            PreviewPriority::Previous
+        );
+        assert!(engine.set_raster_priority(&keys[3], PreviewPriority::Next));
+        assert_eq!(engine.requests[&keys[3]].priority, PreviewPriority::Next);
+        engine.cancel_raster_request(&keys[3]);
+        assert!(!engine.raster_requests.contains(&keys[3]));
+        assert!(!engine.set_raster_priority(&keys[3], PreviewPriority::Current));
+    }
+
+    #[test]
+    fn raster_queue_is_bounded_and_backfilled_after_ready() {
+        let mut engine = test_engine("raster-queue");
+        open(&mut engine, &sha('a'), 100);
+        for slide in 1..=100 {
+            engine.request_raster_slide(slide).unwrap();
+        }
+        only_raster_requests(&mut engine);
+        assert_eq!(engine.raster_requests.len(), 100);
+        assert!(engine.requests.len() <= MAX_QUEUE);
+        let before = engine.requests.len();
+        let ready = export_raster_and_ready(&mut engine);
+        assert_eq!(ready.slide, 1);
+        assert!(engine.requests.len() <= MAX_QUEUE);
+        assert!(
+            engine.requests.len() > before,
+            "освободившееся место заполнено следующими запрошенными слайдами"
+        );
+    }
+
+    #[test]
+    fn raster_verifier_rejects_wrong_dimensions_format_and_partial_file() {
+        let dir = temp_dir("raster-verify");
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = PreviewKey::for_raster(&sha('a'), 1, RASTER_1920X1080_PNG);
+        let wrong = dir.join("wrong.png");
+        write_png(&wrong, 100, 100);
+        assert!(
+            verify_raster_image(&key, &wrong, (1920, 1080), 1, &AtomicBool::new(false),).is_err()
+        );
+        let jpeg = dir.join("actual.jpg");
+        write_jpeg(&jpeg);
+        let disguised = dir.join("disguised.png");
+        std::fs::copy(jpeg, &disguised).unwrap();
+        let error =
+            verify_raster_image(&key, &disguised, (8, 8), 1, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.contains("формат"), "{error}");
+
+        let mut cache = PreviewCache::open(&dir).unwrap();
+        let path = cache.prepare_path(&key).unwrap();
+        let part = PathBuf::from(format!("{}.part.png", path.display()));
+        std::fs::write(&part, b"incomplete").unwrap();
+        assert!(!cache.contains(&key));
+        drop(cache);
+        let _cache = PreviewCache::open(&dir).unwrap();
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn raster_worker_verifies_png_asynchronously_and_stops() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = PreviewWorker::new(tx, || {});
+        let path = temp_dir("raster-worker").join("slide.png");
+        write_png(&path, 1920, 1080);
+        let key = PreviewKey::for_raster(&sha('w'), 2, RASTER_1920X1080_PNG);
+        assert!(worker.verify_raster(7, 8, key.clone(), path, (1920, 1080), 5));
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(crate::render::Out::PreviewRasterVerified {
+                    generation: 7,
+                    request_id: 8,
+                    key: actual,
+                    result,
+                }) => {
+                    assert_eq!(actual, key);
+                    let metadata = result.unwrap();
+                    assert_eq!((metadata.width, metadata.height), (1920, 1080));
+                    assert_eq!(metadata.total_slides, 5);
+                    break;
+                }
+                Ok(crate::render::Out::PreviewWorkerDown { reason }) => {
+                    panic!("worker down: {reason}")
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("raster verification timeout: {error}"),
+            }
+        }
+        worker.stop();
+        assert!(!worker.is_alive());
     }
 
     #[test]

@@ -106,7 +106,17 @@ pub enum Out {
         key: crate::preview::PreviewKey,
         result: Result<ColorImage, String>,
     },
-    PdfPreviewClosed { generation: u64, request_id: u64, result: Result<(), String> },
+    PreviewRasterVerified {
+        generation: u64,
+        request_id: u64,
+        key: crate::preview::PreviewKey,
+        result: Result<crate::preview::RasterImageMetadata, String>,
+    },
+    PdfPreviewClosed {
+        generation: u64,
+        request_id: u64,
+        result: Result<(), String>,
+    },
     /// SHA-256 исходного материала для ключа дискового кэша предпросмотра.
     PreviewHash { request_id: u64, path: PathBuf, result: Result<String, String> },
     /// Проверенный неизменяемый снимок исходника для предпросмотра.

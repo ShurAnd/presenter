@@ -55,6 +55,8 @@
 - [`design/STAGE8_PROGRESS.md`](design/STAGE8_PROGRESS.md) — удержание окна
   показа на Agent (8.1) и принудительная ручная синхронизация PowerPoint
   после чёрного экрана (8.2), причины, проверки и ограничения.
+- [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — полноразмерный
+  PNG-экспорт слайдов Controller (7.IMG.1): профиль, общий кэш, API и COM-smoke.
 - [`testing/STAGE5_2_3.md`](testing/STAGE5_2_3.md) — стабилизация 5.2.3:
   UI/OPERATOR-FIX, реальные сценарии, скриншоты и SKIP.
 - [`design/FLEET_INTEGRATION.md`](design/FLEET_INTEGRATION.md) — архитектура и

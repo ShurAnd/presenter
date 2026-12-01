@@ -85,9 +85,12 @@ PowerPoint по командам Controller.
 
 ## Этап 5.2.1: предпросмотр
 
-- `src/preview.rs` — ключ `(SHA-256, слайд, размер, версия)`, кэш
-  `preview-cache/v1/…`, очередь Current → Next → Thumbnail, состояния
-  NotRequested/Queued/Generating/Ready/Failed/Unavailable, LRU-текстуры.
+- `src/preview.rs` — ключ `(SHA-256, слайд, назначение, профиль, формат, версия)`,
+  кэш `preview-cache/v1/…`, очередь Current → Next → Previous → Other → Thumbnail,
+  состояния NotRequested/Queued/Generating/Ready/Failed/Unavailable, LRU-текстуры.
+  7.IMG.1 добавляет точечный полноразмерный PNG для будущего Raster Agent через тот же
+  COM/worker; готовность подтверждается декодированием, размерами и SHA-256 без
+  GPU-текстуры. API и проверки — `docs/design/STAGE7_IMG_PROGRESS.md`.
 - `src/preview_app.rs` — связь с `ShowCoordinator`, COM-события, `PreviewWorker`,
   временная диагностическая панель на вкладке «Презентации».
 - `src/ppt.rs` — `Req::PreviewOpen/Export/Close`, отдельный документ без
@@ -184,6 +187,8 @@ PowerPoint по командам Controller.
 - `docs/design/STAGE8_PROGRESS.md` — удержание окна показа на Agent (8.1),
   принудительная ручная синхронизация PowerPoint после чёрного экрана (8.2),
   причины, реальный smoke и ограничения.
+- `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
+  общий кэш, внутренний API и точка входа 7.IMG.2.
 - `docs/testing/STAGE5_2_3.md` — испытания 5.2.3 и честный список SKIP.
 - `docs/testing/FLEET_LAB.md` — локальный стенд и ручные сценарии.
 - `docs/backlog.md` — технический долг и открытые задачи.
@@ -291,6 +296,12 @@ PowerPoint по командам Controller.
   восстанавливает отсутствующие PPTX/PDF/изображения, не добавляя посторонние
   устройства. Protocol 4 и `.fleet` 2 сохранены. Целевые тесты PASS; физическая
   приёмка остаётся ручной. Подробности — `docs/design/STAGE7_PROGRESS.md`.
+- 7.IMG.1 реализует только полноразмерный PNG-экспорт отдельных слайдов на
+  Controller в существующем `PreviewEngine`/COM/worker. Профиль 1920×1080 вписывает
+  слайд с сохранением пропорций; общий кэш проверяет готовый файл и переживает
+  перезапуск. Fleet, Agent runtime, GUI и передача изображений не изменялись.
+  Целевые тесты 73 PASS, реальный smoke 16:9/4:3 и тёплого кэша PASS.
+  Подробности и API 7.IMG.2 — `docs/design/STAGE7_IMG_PROGRESS.md`.
 
 ## Правила разработки
 

@@ -78,7 +78,15 @@ enum Req {
     /// Открыть документ для предпросмотра без запуска слайд-шоу.
     PreviewOpen { generation: u64, request_id: u64, path: PathBuf },
     /// Экспортировать слайд предпросмотра в файл; поколение проверяется мостом.
-    PreviewExport { generation: u64, request_id: u64, slide: usize, width: u32, height: u32, path: PathBuf },
+    PreviewExport {
+        generation: u64,
+        request_id: u64,
+        slide: usize,
+        width: u32,
+        height: u32,
+        format: crate::preview::PreviewImageFormat,
+        path: PathBuf,
+    },
     /// Закрыть только документ предпросмотра, не затрагивая показ.
     PreviewClose { generation: u64, request_id: u64 },
     /// Указатель мыши в слайд-шоу: 3 — всегда скрыт, 4 — стрелка при движении.
@@ -1650,8 +1658,8 @@ impl Host {
             .map_err(|e| format!("{e} (request {request_id})"))
     }
 
-    /// Экспортировать слайд предпросмотра в готовый файл. Мост сам пишет
-    /// временный `.part.jpg` и переименовывает его только после успеха.
+    /// Экспортировать слайд в готовый файл. Мост сам пишет временный
+    /// `.part.<format>` и переименовывает его только после успеха.
     pub fn preview_export(
         &self,
         generation: u64,
@@ -1659,6 +1667,7 @@ impl Host {
         slide: usize,
         width: u32,
         height: u32,
+        format: crate::preview::PreviewImageFormat,
         path: &Path,
     ) -> Result<(), String> {
         self.post_checked(Req::PreviewExport {
@@ -1667,6 +1676,7 @@ impl Host {
             slide,
             width,
             height,
+            format,
             path: path.to_path_buf(),
         })
     }
@@ -2570,15 +2580,26 @@ mod bridge {
                     Ok(()) => self.emit(PptEvent::Zoom(n)),
                     Err(e) => self.emit(PptEvent::ZoomFailed(e.message())),
                 },
-                Req::PreviewOpen { generation, request_id, path } => {
-                    self.preview_open(generation, request_id, &path)
+                Req::PreviewOpen {
+                    generation,
+                    request_id,
+                    path,
+                } => self.preview_open(generation, request_id, &path),
+                Req::PreviewExport {
+                    generation,
+                    request_id,
+                    slide,
+                    width,
+                    height,
+                    format,
+                    path,
+                } => {
+                    self.preview_export(generation, request_id, slide, width, height, format, &path)
                 }
-                Req::PreviewExport { generation, request_id, slide, width, height, path } => {
-                    self.preview_export(generation, request_id, slide, width, height, &path)
-                }
-                Req::PreviewClose { generation, request_id } => {
-                    self.preview_close(generation, request_id)
-                }
+                Req::PreviewClose {
+                    generation,
+                    request_id,
+                } => self.preview_close(generation, request_id),
                 Req::Quit => {}
                 other => self.command(Some(other)),
             }
@@ -3112,13 +3133,15 @@ mod bridge {
             slide: usize,
             width: u32,
             height: u32,
+            format: crate::preview::PreviewImageFormat,
             path: &Path,
         ) {
             let started = Instant::now();
-            let result = self.preview_export_inner(generation, slide, width, height, path);
+            let result = self.preview_export_inner(generation, slide, width, height, format, path);
             match &result {
                 Ok(()) => crate::jlog!(
-                    "[Preview] export slide={slide} {width}x{height} elapsed={}ms",
+                    "[Preview] export slide={slide} {width}x{height} {} elapsed={}ms",
+                    format.extension(),
                     started.elapsed().as_millis()
                 ),
                 Err(error) => crate::jlog!(
@@ -3143,6 +3166,7 @@ mod bridge {
             slide: usize,
             width: u32,
             height: u32,
+            format: crate::preview::PreviewImageFormat,
             path: &Path,
         ) -> R<()> {
             if generation != self.preview_generation || self.preview.is_none() {
@@ -3159,7 +3183,7 @@ mod bridge {
                 .as_ref()
                 .ok_or_else(|| com::io(std::io::Error::other("документ предпросмотра не открыт")))?;
             let mut tmp = path.as_os_str().to_owned();
-            tmp.push(".part.jpg");
+            tmp.push(format!(".part.{}", format.extension()));
             let tmp = PathBuf::from(tmp);
             pres.obj("Slides")?
                 .obj_at("Item", &[i(slide as i32)])?
@@ -3167,7 +3191,7 @@ mod bridge {
                     "Export",
                     &[
                         s(&tmp.to_string_lossy()),
-                        s("JPG"),
+                        s(format.com_filter()),
                         i(width.max(1) as i32),
                         i(height.max(1) as i32),
                     ],

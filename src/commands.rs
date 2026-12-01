@@ -1769,6 +1769,15 @@ impl App {
                     self.preview
                         .on_decode(generation, request_id, ctx, &key, result);
                 }
+                Out::PreviewRasterVerified {
+                    generation,
+                    request_id,
+                    key,
+                    result,
+                } => {
+                    self.preview
+                        .on_raster_verified(generation, request_id, &key, result);
+                }
                 Out::PdfPreviewClosed { .. } | Out::PdfSize { .. } => {}
                 Out::PreviewSnapshot { request_id, source, snapshot, result } => {
                     self.preview_handle_snapshot(request_id, source, snapshot, result);
