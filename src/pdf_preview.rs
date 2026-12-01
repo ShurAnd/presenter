@@ -2,6 +2,8 @@ use super::*;
 use crate::preview::PreviewKey;
 use render::{Out, PageKey, Renderer, FULL_VIEW};
 
+const PREVIEW_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) enum PdfPreviewEvent {
     Opened { generation: u64, request_id: u64, result: Result<(usize, f64, f64), String> },
     Rendered { generation: u64, request_id: u64, key: PreviewKey, result: Result<egui::ColorImage, String> },
@@ -13,6 +15,8 @@ enum Command {
     Render { request_id: u64, path: PathBuf, page: usize, width: u32, height: u32 },
     Close { generation: u64, request_id: u64 },
     Stop,
+    #[cfg(test)]
+    TestUncertain,
 }
 
 pub(crate) struct PdfPreview {
@@ -21,6 +25,7 @@ pub(crate) struct PdfPreview {
     worker: Option<std::thread::JoinHandle<bool>>,
     opens: HashMap<u64, u64>,
     renders: HashMap<u64, (u64, PreviewKey)>,
+    sizes: HashMap<u64, (f64, f64)>,
     generations: HashSet<u64>,
 }
 
@@ -44,10 +49,22 @@ impl PdfPreview {
                             });
                             continue;
                         }
-                        if let Some(mut old) = renderer.take() {
-                            if let Some(done) = old.stop_async() {
-                                clean &= done.recv().is_ok();
-                            }
+                        let released = match renderer.take() {
+                            Some(mut old) => match old.stop_async() {
+                                Some(done) => done.recv_timeout(PREVIEW_RELEASE_TIMEOUT).is_ok(),
+                                None => true,
+                            },
+                            None => true,
+                        };
+                        if !released {
+                            uncertain = true;
+                            clean = false;
+                            let _ = out_tx.send(Out::Prepared {
+                                id: request_id,
+                                result: Err("прежний PDF renderer не подтвердил освобождение".into()),
+                                linked: Vec::new(),
+                            });
+                            continue;
                         }
                         let created = Renderer::new(out_tx.clone(), || {}, &preferred);
                         created.prepare(request_id, path, out_tx.clone(), || {});
@@ -82,7 +99,9 @@ impl PdfPreview {
                             Err("завершение прежнего PDF renderer не подтверждено".to_string())
                         } else if let Some(mut old) = renderer.take() {
                             match old.stop_async() {
-                                Some(done) => done.recv().map_err(|_| "завершение PDF renderer не подтверждено".to_string()),
+                                Some(done) => done
+                                    .recv_timeout(PREVIEW_RELEASE_TIMEOUT)
+                                    .map_err(|_| "завершение PDF renderer не подтверждено".to_string()),
                                 None => Ok(()),
                             }
                         } else {
@@ -93,16 +112,29 @@ impl PdfPreview {
                         let _ = out_tx.send(Out::PdfPreviewClosed { generation, request_id, result });
                     }
                     Command::Stop => break,
+                    #[cfg(test)]
+                    Command::TestUncertain => {
+                        uncertain = true;
+                        clean = false;
+                    }
                 }
             }
             if let Some(mut old) = renderer.take() {
                 if let Some(done) = old.stop_async() {
-                    clean &= done.recv().is_ok();
+                    clean &= done.recv_timeout(PREVIEW_RELEASE_TIMEOUT).is_ok();
                 }
             }
-            clean
+            clean && !uncertain
         }).ok();
-        Self { tx, rx, worker, opens: HashMap::new(), renders: HashMap::new(), generations: HashSet::new() }
+        Self {
+            tx,
+            rx,
+            worker,
+            opens: HashMap::new(),
+            renders: HashMap::new(),
+            sizes: HashMap::new(),
+            generations: HashSet::new(),
+        }
     }
 
     pub(crate) fn owns(&self, generation: u64) -> bool {
@@ -111,9 +143,12 @@ impl PdfPreview {
 
     pub(crate) fn open(&mut self, generation: u64, request_id: u64, path: PathBuf) -> Result<(), String> {
         self.generations.insert(generation);
-        self.tx.send(Command::Open { request_id, path })
-            .map_err(|_| "PDF worker предпросмотра недоступен".to_string())?;
         self.opens.insert(request_id, generation);
+        if let Err(error) = self.tx.send(Command::Open { request_id, path }) {
+            self.opens.remove(&request_id);
+            self.generations.remove(&generation);
+            return Err(format!("PDF worker предпросмотра недоступен: {error}"));
+        }
         Ok(())
     }
 
@@ -124,18 +159,32 @@ impl PdfPreview {
         Ok(())
     }
 
-    pub(crate) fn close(&self, generation: u64, request_id: u64) -> Result<(), String> {
+    pub(crate) fn close(&mut self, generation: u64, request_id: u64) -> Result<(), String> {
+        self.opens.retain(|_, pending| *pending != generation);
+        self.renders.retain(|_, (pending, _)| *pending != generation);
+        self.sizes.clear();
         self.tx.send(Command::Close { generation, request_id })
             .map_err(|_| "PDF worker предпросмотра недоступен".to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_mark_uncertain(&self) {
+        let _ = self.tx.send(Command::TestUncertain);
     }
 
     pub(crate) fn poll(&mut self) -> Vec<PdfPreviewEvent> {
         let mut events = Vec::new();
         while let Ok(out) = self.rx.try_recv() {
             match out {
+                Out::PdfSize { id, width, height } => {
+                    if self.opens.contains_key(&id) {
+                        self.sizes.insert(id, (width, height));
+                    }
+                }
                 Out::Prepared { id, result, .. } => {
                     if let Some(generation) = self.opens.remove(&id) {
-                        let result = result.map(|(_, pages)| (pages, 16.0, 9.0));
+                        let (width, height) = self.sizes.remove(&id).unwrap_or((16.0, 9.0));
+                        let result = result.map(|(_, pages)| (pages, width, height));
                         events.push(PdfPreviewEvent::Opened { generation, request_id: id, result });
                     }
                 }
@@ -213,7 +262,13 @@ mod tests {
         while Instant::now() < deadline && !opened {
             for event in preview.poll() {
                 if let PdfPreviewEvent::Opened { generation: 3, request_id: 11, result } = event {
-                    assert_eq!(result.unwrap().0, 10);
+                    let (pages, width, height) = result.unwrap();
+                    assert_eq!(pages, 10);
+                    assert!(width > 0.0 && height > 0.0);
+                    assert!(
+                        (width / height - 297.0 / 210.0).abs() < 0.02,
+                        "PDF preview must use the real page aspect, got {width}x{height}"
+                    );
                     opened = true;
                 }
             }
@@ -246,6 +301,65 @@ mod tests {
         }
         assert!(closed, "PDF preview close was not confirmed");
         preview.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn close_before_open_completes_drops_stale_open_and_render_events() {
+        let mut preview = PdfPreview::new("hayro");
+        preview.open(5, 31, fixture()).unwrap();
+        assert!(preview.opens.contains_key(&31));
+        preview.close(5, 32).unwrap();
+        assert!(!preview.opens.contains_key(&31), "закрытие должно снять ожидающий Open");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut closed = false;
+        while Instant::now() < deadline && !closed {
+            for event in preview.poll() {
+                match event {
+                    PdfPreviewEvent::Opened { generation: 5, .. } => {
+                        panic!("поздний Open после Close не должен приниматься")
+                    }
+                    PdfPreviewEvent::Closed { generation: 5, result, .. } => {
+                        result.unwrap();
+                        closed = true;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(closed, "PDF preview close was not confirmed");
+        preview.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn uncertain_previous_release_blocks_new_preview_runtime() {
+        let mut preview = PdfPreview::new("hayro");
+        preview.test_mark_uncertain();
+        preview.open(6, 41, fixture()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut rejected = false;
+        while Instant::now() < deadline && !rejected {
+            for event in preview.poll() {
+                if let PdfPreviewEvent::Opened { generation: 6, result: Err(error), .. } = event {
+                    assert!(error.contains("не подтвердил освобождение"));
+                    rejected = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(rejected, "Open после неподтверждённого release должен быть отклонён");
+        preview.render(6, 42, key(1), fixture(), 0, 640, 480).unwrap();
+        let mut render_failed = false;
+        while Instant::now() < deadline && !render_failed {
+            for event in preview.poll() {
+                if let PdfPreviewEvent::Rendered { request_id: 42, result: Err(_), .. } = event {
+                    render_failed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(render_failed, "без нового renderer страница не должна выдаваться");
+        drop(preview);
     }
 
     #[test]

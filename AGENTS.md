@@ -34,8 +34,11 @@ PowerPoint по командам Controller.
   режима оператора поверх того же `App` и `ShowCoordinator`: текущий/следующий
   слайд, таймер, участники, лента миниатюр, материалы и устройства. Этап 5.2.3
   стабилизирует компоновку и безопасность снимков, изолирует поколения COM-моста
-  и не выдаёт устаревшие изображения за актуальные. Удалённые PDF/видео,
-  независимые группы и синхронизация анимаций не реализованы.
+  и не выдаёт устаревшие изображения за актуальные. Этап 6.1 вводит общие
+  `MaterialKind`/`ShowPosition`; этап 6.2 добавляет удалённый PDF через
+  `PdfRuntime` на существующем PDFium/Hayro и отдельный PDF-предпросмотр без
+  COM. Удалённые изображения/видео/аудио, независимые группы и синхронизация
+  анимаций пока не реализованы.
 
 ## Карта подсистем
 
@@ -47,7 +50,8 @@ PowerPoint по командам Controller.
 | Классификация материалов и нейтральная позиция | `src/material.rs` |
 | Fleet Controller, сессии, протокол | `src/fleet/controller.rs`, `src/fleet/protocol.rs` |
 | Fleet Agent, переподключение, cache worker | `src/fleet/agent.rs` |
-| Показной runtime Agent | `src/agent_show.rs`, `src/ppt.rs` |
+| Показной runtime Agent | `src/agent_show.rs`, `src/agent_pdf.rs`, `src/ppt.rs` |
+| PDF-предпросмотр Controller (6.2) | `src/pdf_preview.rs`, `src/preview_app.rs` |
 | Синхронизация материалов и отмена передач | `src/fleet/sync.rs` |
 | Кэш, SHA-256, бинарные блоки, лимиты | `src/fleet/transfer.rs` |
 | Доверие, сертификаты, приглашения | `src/fleet/trust.rs`, `src/fleet/tls.rs`, `src/fleet/enrollment.rs` |
@@ -130,15 +134,18 @@ PowerPoint по командам Controller.
   принадлежность файла подтверждается сохранённым отпечатком (размер + mtime).
 - `src/theme.rs` — разделители панелей цветом темы.
 - Передача этапу 6: `docs/design/STAGE6_HANDOFF.md`; испытания —
-  `docs/testing/STAGE5_2_3.md`. Текущий подэтап — 6.1.
+  `docs/testing/STAGE5_2_3.md`. 6.1 и 6.2 завершены; следующий — 6.3
+  (удалённые изображения).
 
 ## Этап 6: правила Kimi Code
 
-- План и контракты — `docs/design/STAGE6_HANDOFF.md`. В 6.1 общие
+- План и контракты — `docs/design/STAGE6_HANDOFF.md`. Общие
   `MaterialKind`/`ShowPosition` находятся в `src/material.rs`; capability
   `remote_show_materials` перечисляет только реальные удалённые runtime.
-  `AgentShow::open` диспетчеризует формат, `open_powerpoint` сохраняет прежний COM.
-  PDF/image/video/audio удалённо не реализованы и не объявляются готовыми.
+  `AgentShow::open` диспетчеризует формат: `open_powerpoint` сохраняет прежний
+  COM, `open_pdf` использует `agent_pdf::PdfRuntime` и `render::Renderer`.
+  PDF/image/video/audio не объявляются готовыми без фактического runtime; сейчас
+  удалённо готовы PowerPoint и PDF.
 - Вести `docs/design/STAGE6_PROGRESS.md`; не отмечать подэтап выполненным без
   реальной проверки.
 - Подэтапы 6.1–6.5: тесты нового функционала + регрессия затронутых подсистем,
@@ -220,14 +227,20 @@ PowerPoint по командам Controller.
   без перезаписи чужих файлов; изоляция поколений COM-моста; достоверность
   текущей/следующей текстуры и честный placeholder. Статус:
   **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**.
-- Автоматические тесты: **1044 passed, 0 failed, 37 ignored**. Fleet 217, Vinteo 140.
-  Fleet Lab 2 и 10 Agent-процессов: PASS; это не испытание 2/10 настоящих PowerPoint.
-  Протокол 4, `.fleet` 2. Реальные результаты и SKIP — `docs/testing/STAGE5_2_3.md`,
-  `docs/testing/FLEET_STAGE5.md` и `docs/design/STAGE5_2_1_HANDOFF.md`.
-- Этап 6.1 вводит общие `MaterialKind`/`ShowPosition`, `ShowCommand` и
-  `remote_show_materials`; PowerPoint проходит через общий вход AgentShow, а
-  остальные форматы не объявляются реализованными. Protocol 4 и `.fleet` 2
-  сохранены. Целевые тесты и передача 6.2 — `docs/design/STAGE6_PROGRESS.md`.
+- Автоматические тесты после 6.2 (целевые, не полный комплекс 6.6): agent_pdf 7,
+  pdf_preview 4, agent_show 34, show_coordinator 44, ui_operator 28, render 42
+  (4 ignored), preview 87 (9 ignored), shutdown 13 (1 ignored), PPT 105
+  (12 ignored), Fleet 222, commands::flow_tests 261; `cargo check --all-targets`,
+  `git diff --check`, `scan_ui_symbols.py` — PASS. Протокол 4, `.fleet` 2.
+- Этап 6.1 ввёл общие `MaterialKind`/`ShowPosition`, `ShowCommand` и
+  `remote_show_materials`; 6.2 добавил удалённый PDF: `PdfRuntime`, абсолютную
+  страницу, подтверждение фактической страницы, отдельный PDF-preview без COM,
+  PDFium/Hayro по настройке и ограниченный кэш текстур. Реальный smoke на Debug
+  EXE с одним lab Agent: Open/первая страница, Next/Prev, Home/End, GoTo,
+  100 страниц, книжный/альбомный/смешанный PDF, PDF↔PPTX, закрытие и
+  десинхронизация/ручная синхронизация — PASS. Несколько физических Agent,
+  125/150 %, длительная нагрузка и UI-ввод GoTo — SKIP. Подробности и передача
+  6.3 — `docs/design/STAGE6_PROGRESS.md`.
 
 ## Правила разработки
 
@@ -305,12 +318,12 @@ powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
 - Источник проверяется по размеру/mtime; постоянного watcher нет.
 - Готовые объекты перепроверяются по SHA-256 при переподключении.
 - Одинаковое содержимое с разными расширениями использует жёсткие ссылки на
-  один проверенный объект; удалённый показ пока ограничен PowerPoint.
-- Режим оператора 5.2.3 управляет только PowerPoint; удалённые PDF/видео/аудио
-  и синхронизация анимаций не реализованы. На новом компьютере 1920×1080 при
-  Windows 100 %; окно 1366×768 проверено, 125/150 % — SKIP. Физические
-  Agent/планшеты не испытывались; 10 участников — SKIP. На Release проверены
-  5 циклов и переход 1→50→100→1.
+  один проверенный объект; удалённо реализованы PowerPoint и PDF.
+- Режим оператора и удалённый PDF проверены на одном lab Agent; несколько
+  физических Agent/планшетов, 125/150 % и длительная нагрузка — SKIP.
+  Удалённые изображения/видео/аудио и синхронизация анимаций пока не
+  реализованы. PDF подтверждает страницу по нарисованной текстуре окна сцены,
+  без аппаратной гарантии отсутствия перекрытий.
 - Снимок предпросмотра сохраняет относительные ссылки PowerPoint, но не
   фиксирует внешние абсолютные ресурсы. При активном локальном PowerPoint
   новые изображения не экспортируются, показываются ранее готовые.

@@ -79,6 +79,8 @@ pub const THUMB_H: u32 = 270;
 pub enum Out {
     /// `linked` — у PPTX: видео и звук по ссылке на файлы, которых нет на этом компьютере.
     Prepared { id: u64, result: Result<(Option<PathBuf>, usize), String>, linked: Vec<String> },
+    /// Реальные пропорции первой страницы PDF для предпросмотра (до Prepared).
+    PdfSize { id: u64, width: f64, height: f64 },
     Ppt { gen: u64, ev: crate::ppt::PptEvent },
     /// Esc, нажатый в слайд-шоу PowerPoint (перехвачен до PowerPoint).
     ShowEsc,
@@ -132,6 +134,13 @@ fn spawn_prepare(id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn() + Send
     std::thread::Builder::new().name("pdf-prepare".into()).spawn(move || {
         let result = std::panic::catch_unwind(|| prepare_inner(&src))
             .unwrap_or_else(|_| Err("внутренняя ошибка при обработке файла".into()));
+        let (result, size) = match result {
+            Ok((pdf, pages, size)) => (Ok((pdf, pages)), size),
+            Err(error) => (Err(error), None),
+        };
+        if let Some((width, height)) = size {
+            let _ = out.send(Out::PdfSize { id, width, height });
+        }
         let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let linked = if result.is_ok() && (ext == "pptx" || ext == "ppsx") { linked_media(&src) } else { Vec::new() };
         let _ = out.send(Out::Prepared { id, result, linked });
@@ -192,31 +201,37 @@ fn to_jpeg(image: &ColorImage) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn prepare_inner(src: &Path) -> Result<(Option<PathBuf>, usize), String> {
+fn prepare_inner(src: &Path) -> Result<(Option<PathBuf>, usize, Option<(f64, f64)>), String> {
     let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "pdf" => {
-            let pages = load_pdf(src)?.pages().len();
-            if pages == 0 {
+            let pdf = load_pdf(src)?;
+            let pages = pdf.pages();
+            let count = pages.len();
+            if count == 0 {
                 return Err("в файле нет страниц".into());
             }
-            Ok((Some(src.to_path_buf()), pages))
+            let size = pages.get(0).map(|page| page.render_dimensions()).and_then(|(w, h)| {
+                (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+                    .then_some((w as f64, h as f64))
+            });
+            Ok((Some(src.to_path_buf()), count, size))
         }
         // PPTX показывает сам PowerPoint; здесь только считаем слайды для списка.
-        "pptx" | "ppsx" => Ok((None, count_slides(src)?)),
+        "pptx" | "ppsx" => Ok((None, count_slides(src)?, None)),
         // Картинка — презентация из одного слайда; проверяем, что она читается.
         e if crate::background::EXTS.contains(&e) => {
             image::image_dimensions(src).map_err(|e| format!("не удалось прочитать картинку: {e}"))?;
-            Ok((None, 1))
+            Ok((None, 1, None))
         }
         "ppt" | "pps" => {
             std::fs::File::open(src).map_err(|e| format!("не удалось прочитать файл: {e}"))?;
-            Ok((None, 0))
+            Ok((None, 0, None))
         }
         // Видео открывает сам проигрыватель; здесь только проверяем, что файл читается.
         e if VIDEO_EXTS.contains(&e) => {
             std::fs::File::open(src).map_err(|e| format!("не удалось прочитать файл: {e}"))?;
-            Ok((None, 0))
+            Ok((None, 0, None))
         }
         _ => Err("неподдерживаемый формат".into()),
     }
@@ -683,12 +698,24 @@ fn pdfium_worker(shared: &Shared, out: &Sender<Out>, wake: &(dyn Fn() + Send + S
         let opened = cached.as_ref().filter(|(p, _)| p == &path).map(|(_, d)| d);
         match task {
             Work::Prepare(id, _) => {
+                let mut size = None;
                 let result = opened.ok_or_else(|| "PDFium не смог открыть документ".to_string())
                     .and_then(|doc| {
                         let pages = doc.pages().len() as usize;
                         if pages == 0 { Err("в PDF нет страниц".into()) }
-                        else { Ok((Some(path.clone()), pages)) }
+                        else {
+                            if let Ok(page) = doc.pages().get(0) {
+                                let (w, h) = (page.width().value as f64, page.height().value as f64);
+                                if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                                    size = Some((w, h));
+                                }
+                            }
+                            Ok((Some(path.clone()), pages))
+                        }
                     });
+                if let Some((width, height)) = size {
+                    let _ = out.send(Out::PdfSize { id, width, height });
+                }
                 let _ = out.send(Out::Prepared { id, result, linked: Vec::new() });
                 wake();
             }
@@ -826,10 +853,13 @@ mod tests {
         let renderer = Renderer::new(tx.clone(), || {}, "pdfium");
         assert_eq!(renderer.engine(), PdfEngine::Pdfium, "{:?}", renderer.pdfium_error());
         renderer.prepare(100, file.clone(), tx, || {});
-        let count = match rx.recv_timeout(std::time::Duration::from_secs(60)).expect("PDF prepare timeout") {
-            Out::Prepared { result: Ok((_, pages)), .. } => pages,
+        let count = loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(60)).expect("PDF prepare timeout") {
+            Out::PdfSize { .. } => continue,
+            Out::Prepared { result: Ok((_, pages)), .. } => break pages,
             Out::Prepared { result: Err(e), .. } => panic!("PDFium prepare: {e}"),
             _ => panic!("неожиданное событие при подготовке PDF"),
+        };
         };
         assert!(count > 0);
         renderer.want(&file, vec![PageKey { id: 100, page: 0, w: 1920, h: 1080, thumb: false, view: FULL_VIEW }]);
@@ -1247,9 +1277,10 @@ mod stage8_tests {
         let scratch = Scratch::new();
         let path = scratch.file("slide.png");
         std::fs::write(&path, include_bytes!("../assets/icon_256.png")).unwrap();
-        let (pdf, pages) = prepare_inner(&path).unwrap();
+        let (pdf, pages, size) = prepare_inner(&path).unwrap();
         assert!(pdf.is_none());
         assert_eq!(pages, 1);
+        assert_eq!(size, None);
     }
 
     #[test]
@@ -1266,7 +1297,7 @@ mod stage8_tests {
         for name in ["legacy.ppt", "legacy.pps", "movie.mp4", "movie.webm"] {
             let path = scratch.file(name);
             std::fs::write(&path, b"fixture").unwrap();
-            assert!(matches!(prepare_inner(&path), Ok((None, 0))), "{name}");
+            assert!(matches!(prepare_inner(&path), Ok((None, 0, None))), "{name}");
         }
     }
 

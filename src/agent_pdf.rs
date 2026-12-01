@@ -1,7 +1,15 @@
 use super::*;
-use render::{Out, PageKey, PdfEngine, Renderer, FULL_VIEW};
+use render::{Out, PageKey, Renderer, FULL_VIEW};
+use std::sync::mpsc::SyncSender;
+use std::sync::Mutex;
 
 const PDF_PREFETCH_AHEAD: usize = 2;
+/// Ограничения памяти одного PDF runtime. Текущая и последняя показанная
+/// страницы сохраняются отдельно, поэтому вытеснение не оставляет сцену пустой.
+const PDF_TEXTURE_LIMIT: usize = 8;
+const PDF_TEXTURE_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+const PDF_FAILED_LIMIT: usize = 24;
+const PDF_WAKE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PdfPosition {
@@ -48,17 +56,22 @@ pub(crate) enum PdfEvent {
     Failed { page: Option<usize>, error: String },
 }
 
-enum PdfCommand {
-    Want(Vec<PageKey>),
-    Stop,
+struct PdfTexture {
+    texture: egui::TextureHandle,
+    bytes: u64,
 }
 
 pub(crate) struct PdfRuntime {
-    tx: Sender<PdfCommand>,
+    /// Будит worker после изменения желаемого набора. Ёмкость 1: новые
+    /// изменения перезаписывают слот, а не растят очередь.
+    wake: SyncSender<()>,
+    wanted: Arc<Mutex<Option<Vec<PageKey>>>>,
+    last_want: Option<Vec<PageKey>>,
+    stop: Arc<AtomicBool>,
     rx: Receiver<Out>,
     worker: Option<std::thread::JoinHandle<bool>>,
     pub(crate) position: PdfPosition,
-    textures: HashMap<PageKey, egui::TextureHandle>,
+    textures: HashMap<PageKey, PdfTexture>,
     failed: HashSet<PageKey>,
     shown_texture: Option<egui::TextureHandle>,
     page_px: (u32, u32),
@@ -66,23 +79,42 @@ pub(crate) struct PdfRuntime {
 
 impl PdfRuntime {
     pub(crate) fn new(gen: u64, path: PathBuf) -> Result<Self, String> {
-        Self::with_engine(gen, path, PdfEngine::Pdfium.as_str())
+        let engine = crate::load_main_config().pdf_engine;
+        Self::with_engine(gen, path, &engine)
     }
 
     fn with_engine(gen: u64, path: PathBuf, preferred: &str) -> Result<Self, String> {
         let preferred = preferred.to_string();
-        let (tx, command_rx) = channel();
+        let (wake, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let wanted = Arc::new(Mutex::new(None::<Vec<PageKey>>));
+        let stop = Arc::new(AtomicBool::new(false));
         let (out_tx, rx) = channel();
         let worker_path = path.clone();
+        let worker_wanted = wanted.clone();
+        let worker_stop = stop.clone();
         let worker = std::thread::Builder::new()
             .name("agent-pdf".into())
             .spawn(move || {
                 let mut renderer = Renderer::new(out_tx.clone(), || {}, &preferred);
                 renderer.prepare(gen, worker_path.clone(), out_tx.clone(), || {});
-                while let Ok(command) = command_rx.recv() {
-                    match command {
-                        PdfCommand::Want(keys) => renderer.want(&worker_path, keys),
-                        PdfCommand::Stop => break,
+                loop {
+                    if worker_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match wake_rx.recv_timeout(PDF_WAKE_INTERVAL) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if worker_stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let keys = worker_wanted
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .take();
+                            if let Some(keys) = keys {
+                                renderer.want(&worker_path, keys);
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
                 let released = renderer.stop_async().is_none_or(|done| done.recv().is_ok());
@@ -93,7 +125,10 @@ impl PdfRuntime {
         let mut position = PdfPosition::default();
         let _ = position.request(1);
         Ok(Self {
-            tx,
+            wake,
+            wanted,
+            last_want: None,
+            stop,
             rx,
             worker: Some(worker),
             position,
@@ -119,15 +154,20 @@ impl PdfRuntime {
                 Out::Page { key, image } if key.id == gen => {
                     self.failed.remove(&key);
                     let page = key.page;
-                    self.textures.insert(key, ctx.load_texture(
+                    let bytes = (image.size[0] as u64)
+                        .saturating_mul(image.size[1] as u64)
+                        .saturating_mul(4);
+                    let texture = ctx.load_texture(
                         format!("agent-pdf-{gen}-{page}-{}x{}", key.w, key.h),
                         image,
                         egui::TextureOptions::LINEAR,
-                    ));
+                    );
+                    self.textures.insert(key, PdfTexture { texture, bytes });
                     self.trim();
                 }
                 Out::PageErr { key, msg } if key.id == gen => {
                     self.failed.insert(key);
+                    self.trim();
                     events.push(PdfEvent::Failed { page: Some(key.page), error: msg });
                 }
                 _ => {}
@@ -142,11 +182,33 @@ impl PdfRuntime {
         self.textures.retain(|key, _| {
             Some(key.page) == shown || key.page.abs_diff(desired) <= PDF_PREFETCH_AHEAD + 1
         });
+        let mut bytes = self.textures.values().map(|entry| entry.bytes).sum::<u64>();
+        while self.textures.len() > PDF_TEXTURE_LIMIT || bytes > PDF_TEXTURE_BYTES_LIMIT {
+            let Some(victim) = self
+                .textures
+                .keys()
+                .filter(|key| Some(key.page) != shown)
+                .max_by_key(|key| (key.page.abs_diff(desired), key.page))
+                .cloned()
+            else {
+                break;
+            };
+            if let Some(entry) = self.textures.remove(&victim) {
+                bytes = bytes.saturating_sub(entry.bytes);
+            }
+        }
+        if self.failed.len() > PDF_FAILED_LIMIT {
+            self.failed.retain(|key| key.page.abs_diff(desired) <= PDF_PREFETCH_AHEAD + 1);
+        }
+        if self.failed.len() > PDF_FAILED_LIMIT {
+            self.failed.clear();
+        }
     }
 
     pub(crate) fn want(&mut self, width: u32, height: u32, gen: u64) {
         self.page_px = (width.max(16), height.max(16));
         let current = self.position.desired().saturating_sub(1) as usize;
+        self.failed.retain(|key| key.page.abs_diff(current) <= PDF_PREFETCH_AHEAD + 2);
         let total = self.position.total().map(|total| total as usize);
         let key = PageKey {
             id: gen,
@@ -166,7 +228,12 @@ impl PdfRuntime {
             }
         }
         keys.retain(|key| !self.textures.contains_key(key) && !self.failed.contains(key));
-        let _ = self.tx.send(PdfCommand::Want(keys));
+        if self.last_want.as_ref() == Some(&keys) {
+            return;
+        }
+        self.last_want = Some(keys.clone());
+        *self.wanted.lock().unwrap_or_else(|error| error.into_inner()) = Some(keys);
+        let _ = self.wake.try_send(());
     }
 
     pub(crate) fn texture(&self, gen: u64) -> Option<(usize, egui::TextureHandle, bool)> {
@@ -179,8 +246,8 @@ impl PdfRuntime {
             thumb: false,
             view: FULL_VIEW,
         };
-        if let Some(texture) = self.textures.get(&key) {
-            return Some((desired, texture.clone(), true));
+        if let Some(entry) = self.textures.get(&key) {
+            return Some((desired, entry.texture.clone(), true));
         }
         self.position.shown().and_then(|page| {
             self.shown_texture.clone().map(|texture| (page.saturating_sub(1) as usize, texture, false))
@@ -194,21 +261,27 @@ impl PdfRuntime {
     }
 
     pub(crate) fn stop_async(&mut self) -> Option<Receiver<()>> {
-        let _ = self.tx.send(PdfCommand::Stop);
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.wake.try_send(());
         let worker = self.worker.take()?;
         let (tx, rx) = channel();
-        if std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("agent-pdf-release".into())
             .spawn(move || {
                 if matches!(worker.join(), Ok(true)) {
                     let _ = tx.send(());
                 }
-            })
-            .is_err()
-        {
-            return Some(rx);
-        }
+            });
         Some(rx)
+    }
+
+    #[cfg(test)]
+    fn cache_stats(&self) -> (usize, u64, usize) {
+        (
+            self.textures.len(),
+            self.textures.values().map(|entry| entry.bytes).sum(),
+            self.failed.len(),
+        )
     }
 }
 
@@ -259,6 +332,57 @@ mod tests {
         assert_eq!(position.confirm_presented(2), Some(3));
         assert_eq!(position.confirm_presented(3), None);
         assert!(PdfPosition::default().set_total(0).is_err());
+    }
+
+    #[test]
+    fn repeated_want_is_coalesced_and_latest_page_replaces_previous_set() {
+        let mut runtime = PdfRuntime::with_engine(12, fixture(), "hayro").unwrap();
+        runtime.position.set_total(100).unwrap();
+        runtime.position.request(1).unwrap();
+        runtime.want(640, 480, 12);
+        let first = runtime.last_want.clone().expect("first desired set");
+        runtime.want(640, 480, 12);
+        assert_eq!(runtime.last_want.as_ref(), Some(&first), "повторный кадр не должен ставить новую команду");
+        runtime.position.request(2).unwrap();
+        runtime.want(640, 480, 12);
+        let second = runtime.last_want.clone().expect("updated desired set");
+        assert_ne!(first, second);
+        assert!(second.iter().any(|key| key.page == 1), "текущая страница должна иметь приоритет");
+        runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn texture_cache_is_bounded_by_count_and_bytes_without_dropping_desired_page() {
+        let ctx = egui::Context::default();
+        let mut runtime = PdfRuntime::with_engine(13, fixture(), "hayro").unwrap();
+        runtime.position.set_total(100).unwrap();
+        runtime.position.request(10).unwrap();
+        for page in 0..20usize {
+            let (w, h) = (512usize, 512usize);
+            let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &vec![0u8; w * h * 4]);
+            let key = PageKey {
+                id: 13,
+                page,
+                w: w as u32,
+                h: h as u32,
+                thumb: false,
+                view: FULL_VIEW,
+            };
+            let texture = ctx.load_texture(format!("bounded-{page}"), image, egui::TextureOptions::LINEAR);
+            runtime.textures.insert(key, PdfTexture { texture, bytes: (2048 * 2048 * 4) as u64 });
+        }
+        for page in 0..100usize {
+            runtime.failed.insert(PageKey {
+                id: 13, page, w: 1, h: 1, thumb: false, view: FULL_VIEW,
+            });
+        }
+        runtime.trim();
+        let (count, bytes, failed) = runtime.cache_stats();
+        assert!(count <= PDF_TEXTURE_LIMIT, "texture count {count}");
+        assert!(bytes <= PDF_TEXTURE_BYTES_LIMIT, "texture bytes {bytes}");
+        assert!(failed <= PDF_FAILED_LIMIT, "failed keys {failed}");
+        assert!(runtime.textures.keys().any(|key| key.page == 9), "текущая страница вытеснена");
+        runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
     }
 
     fn fixture() -> PathBuf {

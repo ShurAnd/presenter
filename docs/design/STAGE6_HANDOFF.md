@@ -21,8 +21,10 @@
   поколений COM-моста, достоверность текущей/следующей текстуры и честный
   placeholder при недоступном изображении.
 
-Удалённые PDF, изображения, видео и аудио **не реализованы**. Локальные
-подсистемы этих форматов существуют и переиспользуются.
+Удалённый PDF **реализован в 6.2**: отдельный `PdfRuntime` на Agent,
+абсолютная страница, подтверждение фактической страницы, PDF-предпросмотр без
+COM и независимое освобождение. Удалённые изображения, видео и аудио пока **не
+реализованы**; их локальные подсистемы существуют и переиспользуются.
 
 ## 2. Controller, Agent и материалы
 
@@ -39,7 +41,9 @@ Agent (App с --mode agent)
   ├─ fleet.agent (WSS-клиент, реконнект, очередь команд)
   ├─ cache: %APPDATA%\presenter\profiles\<profile>\cache\
   │    objects/, incoming/, index.json, SHA-256
-  └─ agent_show: общий вход по MaterialKind → open_powerpoint + ppt::Host
+  └─ agent_show: общий вход по MaterialKind
+       ├─ open_powerpoint → ppt::Host
+       └─ open_pdf → agent_pdf::PdfRuntime → render::Renderer
 ```
 
 - Контроллер передаёт материалы блоками `PFT1`; Agent проверяет SHA-256 и
@@ -48,10 +52,13 @@ Agent (App с --mode agent)
 - Команды показа привязаны к `session_id`, `operation_id`, `show_id`.
 - Agent не загружает файлы на Controller.
 - 6.1: `src/material.rs` — единственный классификатор расширений. Capability
-  `remote_show_materials` содержит только `powerpoint`; отсутствие поля у старого
-  Agent означает прежний PowerPoint по `remote_show`, но никогда не включает
-  PDF/image/video/audio по признакам локальных движков. Неизвестный формат и
-  нереализованный runtime отклоняются до pin/resolve/создания runtime.
+  `remote_show_materials` перечисляет реальные удалённые runtime; отсутствие поля
+  у старого Agent означает только прежний PowerPoint по `remote_show`, но никогда
+  не включает PDF/image/video/audio по признакам локальных движков.
+- 6.2: новый Agent объявляет `powerpoint` и `pdf`; Controller/UI проверяют
+  формат по capability до Open. Неизвестный формат и нереализованный runtime
+  отклоняются до pin/resolve/создания runtime. Старый Agent без PDF получает
+  понятный отказ, а не команду с неизвестным runtime.
 
 ## 3. ShowCoordinator: active / retired
 
@@ -94,8 +101,13 @@ show_id`, а не второй координатор и не прямые ко�
   создаётся.
 - 6.1: `AgentShow::open` — общий диспетчер по `MaterialKind`, а
   `open_powerpoint` — прежний runtime. Общими остаются session check, pin,
-  `resolve_material`, current/finishing/queued, статусы и Close. Следующий PDF
-  runtime подключается отдельной веткой без второго Coordinator/COM-моста.
+  `resolve_material`, current/finishing/queued, статусы и Close.
+- 6.2: `open_pdf` запускает `agent_pdf::PdfRuntime` на отдельном worker-потоке.
+  Размер страницы — номер (1..N), `GoToSlide` остаётся абсолютным; `PdfPosition`
+  подтверждает только фактически нарисованную страницу. Очередь desired
+  коалесцируется, кэш текстур ограничен, `stop_async` подтверждает освобождение
+  renderer. `PdfRuntime` использует настроенный PDFium/Hayro. Второго
+  Coordinator/COM-моста нет.
 - `Host::open/show/close/goto/goto_checked` и события `PptEvent` привязаны к
   поколению `generation`/`request_id`.
 - `Host::restart` (5.2.3) не запускает новый мост, пока старый поток не
@@ -142,6 +154,11 @@ impl PreviewEngine {
 ```
 
 - Очередь: Current → Next → Thumbnail, не более 64 задач, дубликаты по ключу.
+- 6.2: для PDF `preview_app` маршрутизирует Open/Export/Close в отдельный
+  `pdf_preview::PdfPreview` без COM. `Out::PdfSize` передаёт реальные пропорции
+  первой страницы; поздние Open/Render после Close отбрасываются, проверка
+  generation/request/SHA-256 сохранена. PowerPoint-предпросмотр для PDF не
+  вызывается; недоступность PDF-preview не блокирует удалённый показ.
 - Кэш: `%APPDATA%\presenter\profiles\<profile>\preview-cache\v1\...`, ключ
   `(SHA-256, слайд, размер, версия)`; лимиты 512 МиБ/5000 файлов; вытеснение по
   mtime; в памяти LRU 40 текстур/96 МиБ.
@@ -206,6 +223,9 @@ impl PreviewEngine {
   (`PreviewPowerPoint`), Renderer, PreviewWorker, FleetLab, Fleet, Vinteo.
 - `Pending` / `Completed` / `TimedOut`; тайм-аут не разрешает создавать новый
   runtime. При незавершённых ресурсах окно остаётся отзывчивым.
+- 6.2: `PreviewPdfRenderer` и PDF prepare-workers входят в барьер; `AgentShow`
+  сообщает `AgentShow` (PowerPoint + PDF) и подтверждает PDF только полученным
+  release-сигналом, не закрытием канала и не тайм-аутом.
 - Снимки предпросмотра не удаляются, пока освобождение COM не подтверждено.
 - Новые workers этапа 6 обязаны иметь подтверждаемое завершение и входить в
   барьер.
@@ -214,8 +234,8 @@ impl PreviewEngine {
 
 | Формат | Текущий локальный runtime | Точка расширения |
 |---|---|---|
-| PDF | `src/render.rs` (PDFium/Hayro), `Stage`, `Cmd` | Добавить `ShowKind::Pdf`-представление в группе/операторе; позиция — номер страницы; команда `GoToSlide` уже абсолютная |
-| Изображения | `src/render.rs`, `Stage`, `Cmd` | Один слайд; синхронизация позиции тривиальна; предусмотреть список изображений |
+| PDF | `src/render.rs` (PDFium/Hayro), `src/agent_pdf.rs`, `src/pdf_preview.rs` | **Реализовано в 6.2:** `PdfRuntime`, абсолютная страница `GoToSlide`, подтверждение фактической страницы, отдельный preview без COM; PDFium/Hayro по настройке |
+| Изображения | `src/render.rs`, `Stage`, `Cmd` | **Следующий 6.3:** `ShowPosition::Single`, один слайд, состояние показа; навигация по позициям не применяется |
 | Видео | `src/video.rs` (MFPlay/libmpv), `Stage` | Воспроизведение **закэшированного** файла на Agent; Start/Pause/Resume/Stop/Restart; подтверждение фактического состояния и естественного завершения; без seek и временной синхронизации |
 | Аудио | `src/player.rs`, `Cmd::Audio*` | Тот же набор групповых команд; выбор устройства/участников, воспроизводящих звук; подтверждение состояния и завершения |
 
@@ -265,10 +285,12 @@ impl PreviewEngine {
    `MaterialKind`/`ShowPosition`/`ShowCommand` на уровне Coordinator; PowerPoint
    адаптирован без изменения wire; добавлен безопасный capability. Проверки и
    передача PDF — `STAGE6_PROGRESS.md`.
-2. **6.2 — удалённый PDF.** Открыть PDF на Agent через существующий рендер,
-   абсолютная страница, подтверждение фактической страницы.
-3. **6.3 — удалённые изображения.** Один слайд, список изображений, состояние
-   показа.
+2. **6.2 — ВЫПОЛНЕН: удалённый PDF.** `PdfRuntime` через существующий
+   PDFium/Hayro, абсолютная страница, подтверждение фактической страницы,
+   отдельный PDF-предпросмотр без COM. Проверки и передача 6.3 —
+   `STAGE6_PROGRESS.md`.
+3. **6.3 — удалённые изображения (следующий).** Один слайд,
+   `ShowPosition::Single`, состояние показа; без навигации по позициям.
 4. **6.4 — удалённое видео.** Локальный кэш на Agent; Start/Pause/Resume/Stop/
    Restart; подтверждение фактического состояния и естественного завершения; без
    seek и временной синхронизации; выбор устройств со звуком; планшеты по
@@ -295,6 +317,9 @@ impl PreviewEngine {
 - ShutdownBarrier: активный preview, активный показ, тайм-аут, повторный Close.
 - Fleet: lab 2/10, регистрация, независимые ошибки, закрытие дочерних
   процессов.
+- PDF 6.2: Open/фактическая страница, Next/Prev/GoTo/Home/End, границы,
+  замена PDF↔PPTX, retired, Close/повторный Open, закрытие во время подготовки,
+  PDF-preview без COM, PDFium/Hayro, подменённый alias, память текстур.
 - Видео 6.4: Start/Pause/Resume/Stop/Restart, подтверждённое состояние каждого
   Agent, естественное завершение, отсутствие автоповтора, продолжение при
   потере связи, reconnect без перемотки/перезапуска, звук по устройствам,
@@ -341,11 +366,15 @@ powershell -ExecutionPolicy Bypass -File scripts/test_fleet_lab.ps1 -Agents 10 -
 - Разные физические мониторы и масштабирование Windows 125/150 %.
 - Реальная сеть с задержками/потерями; reconnect во время показа.
 - Длительная нагрузка 30–60 минут на физических устройствах.
-- Удалённые PDF/изображения/видео/аудио — этап 6, не проверялись.
+- Удалённый PDF проверен на одном локальном lab Agent; несколько физических
+  Agent, 125/150 % и длительная нагрузка — SKIP. Изображения/видео/аудио — ещё
+  не реализованы.
 
 ## 14. Ограничения
 
-- Только PowerPoint в удалённом показе; остальные форматы локальные.
+- Удалённо реализованы PowerPoint и PDF; изображения/видео/аудио пока локальные.
+- PDF подтверждает страницу по нарисованной текстуре окна сцены; аппаратная
+  гарантия отсутствия перекрытий другими окнами не заявляется.
 - Внешние абсолютные ссылки PowerPoint не фиксируются снимком.
 - При активном локальном PowerPoint предпросмотр ждёт; ранее готовые текстуры
   остаются.

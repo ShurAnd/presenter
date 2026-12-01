@@ -10,11 +10,12 @@ Agent. Agent — облегчённое приложение компьютер�
 - **Платформа:** Windows 10/11 x64 (PowerPoint через COM, libmpv, PDFium).
 - **Сборка:** `cargo build --release` → `target/release/presentator.exe`.
 - **Fleet:** автоматическая передача материалов Controller → Agent, локальный
-  кэш, удалённый PowerPoint, выбор «этот компьютер»/отдельных/всех Agent и
+  кэш, удалённый PowerPoint и PDF, выбор «этот компьютер»/отдельных/всех Agent и
   групповые Next/Prev/GoTo с фактическими позициями и ручной синхронизацией.
-  Этапы 4–5 реализованы: **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**;
+  Этапы 4–6.2 реализованы: **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**;
   приёмка на физических компьютерах и планшетах отложена. Синхронизация шагов
-  анимации, удалённые PDF/видео и независимые группы не входят в этап 5.
+  анимации, удалённые изображения/видео/аудио и независимые группы пока не
+  реализованы.
 - **Навигация для ИИ-агентов:** [`AGENTS.md`](AGENTS.md).
 
 ## ВКС Vinteo

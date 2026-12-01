@@ -808,19 +808,18 @@ impl AgentShow {
     }
 
     fn stop_current_pdf(&mut self) {
-        let Some(mut pdf) = self.pdf.take() else { return };
-        let done = pdf.stop_async();
+        let done = self.pdf.take().and_then(|mut pdf| pdf.stop_async());
         if let Some(current) = self.current.as_mut().filter(|current| current.kind == MaterialKind::Pdf) {
             current.pdf_release = done;
         }
         if self.current.as_ref().is_some_and(|current| current.pdf_release.is_none()) {
+            // Runtime не запускался (или уже освобождён): ждать нечего.
             self.finish_current();
         }
     }
 
     fn stop_finishing_pdf(&mut self) {
-        let Some(mut pdf) = self.pdf.take() else { return };
-        let done = pdf.stop_async();
+        let done = self.pdf.take().and_then(|mut pdf| pdf.stop_async());
         if let Some(finishing) = self.finishing.as_mut().filter(|finishing| finishing.kind == MaterialKind::Pdf) {
             finishing.pdf_release = done;
         }
@@ -1102,10 +1101,14 @@ impl AgentShow {
         }
     }
 
+    fn pdf_target_matches(&self, gen: u64) -> bool {
+        self.current.as_ref().is_some_and(|current| {
+            current.com_gen == gen && current.kind == MaterialKind::Pdf && !current.closing
+        })
+    }
+
     fn pdf_presented(&mut self, gen: u64, page: usize, texture: egui::TextureHandle) {
-        if !ppt::stage_window_ready() || self.current.as_ref().is_none_or(|current| {
-            current.com_gen != gen || current.kind != MaterialKind::Pdf || current.closing
-        }) {
+        if !ppt::stage_window_ready() || !self.pdf_target_matches(gen) {
             return;
         }
         let Some(confirmed) = self.pdf.as_mut().and_then(|pdf| pdf.confirm_presented(page, texture)) else { return };
@@ -1734,6 +1737,11 @@ impl AgentShow {
         if let Some(done) = self.host.stop_async() {
             pending.push(done);
         }
+        if let Some(mut pdf) = self.pdf.take() {
+            if let Some(done) = pdf.stop_async() {
+                pending.push(done);
+            }
+        }
         for presentation in [&mut self.current, &mut self.finishing] {
             if let Some(done) = presentation.as_mut().and_then(|presentation| presentation.pdf_release.take()) {
                 pending.push(done);
@@ -2298,6 +2306,25 @@ mod pdf_lifecycle_tests {
     }
 
     #[test]
+    fn pdf_confirmation_requires_current_generation_and_material() {
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta { sha256: "c".repeat(64), size: 1, name: "a.pdf".into() };
+        let current = presentation(file);
+        let generation = current.com_gen;
+        show.current = Some(current);
+        assert!(show.pdf_target_matches(generation));
+        assert!(!show.pdf_target_matches(generation + 1));
+        let mut current = presentation(FileMeta { sha256: "e".repeat(64), size: 1, name: "c.pdf".into() });
+        current.kind = MaterialKind::PowerPoint;
+        show.current = Some(current);
+        assert!(!show.pdf_target_matches(generation));
+        let mut current = presentation(FileMeta { sha256: "d".repeat(64), size: 1, name: "b.pdf".into() });
+        current.closing = true;
+        show.current = Some(current);
+        assert!(!show.pdf_target_matches(1));
+    }
+
+    #[test]
     fn close_before_pdf_worker_start_finishes_without_com() {
         let mut show = AgentShow::new(0, None);
         let file = FileMeta { sha256: "a".repeat(64), size: 1, name: "a.pdf".into() };
@@ -2336,6 +2363,22 @@ mod pdf_lifecycle_tests {
         assert!(show.current.is_none());
         assert!(!cache.lock().unwrap().is_pinned(&"a".repeat(64)));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_pdf_runtime_on_close_finishes_instead_of_sticking_in_closing() {
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta { sha256: "f".repeat(64), size: 1, name: "f.pdf".into() };
+        let mut current = presentation(file.clone());
+        current.open_started = true;
+        current.closing = true;
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Closing;
+        assert!(show.pdf.is_none());
+        show.stop_current_pdf();
+        assert!(show.current.is_none(), "Close без runtime не должен оставлять вечный Closing");
+        assert!(show.finishing.is_none());
     }
 
     #[test]

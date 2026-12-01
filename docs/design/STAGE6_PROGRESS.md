@@ -1,8 +1,8 @@
 # STAGE6_PROGRESS — накопительный журнал этапа 6
 
-Дата начала: 30.11.2026. Версия приложения 3.2.0, Fleet Protocol 4,
-`.fleet` 2. Этап 6.1 завершён; **6.2 (удалённый PDF) — WIP — PARTIALLY
-IMPLEMENTED**, не принят. Документ ведёт Kimi Code по мере подэтапов.
+Дата начала: 30.11.2026; 6.2 завершён 01.12.2026. Версия приложения 3.2.0,
+Fleet Protocol 4, `.fleet` 2. Этап 6.1 завершён; **6.2 (удалённый PDF) —
+ВЫПОЛНЕН**. Документ ведётся по мере подэтапов; 6.3 не начат.
 
 ## Исходное состояние
 
@@ -28,7 +28,7 @@ IMPLEMENTED**, не принят. Документ ведёт Kimi Code по м�
 | Подэтап | Статус | Комментарий |
 |---|---|---|
 | 6.1 — общая архитектура удалённого показа | ВЫПОЛНЕН | контракты форматов, capability, целевая регрессия и реальный PowerPoint smoke PASS |
-| 6.2 — удалённый PDF | **WIP — PARTIALLY IMPLEMENTED** | runtime/preview/UI добавлены; реальный Open PDF не принят, работа не завершена |
+| 6.2 — удалённый PDF | **ВЫПОЛНЕН** | runtime/preview/UI завершены; REVIEW01–07 закрыты; реальный PDF Open/навигация/закрытие PASS |
 | 6.3 — удалённые изображения | НЕ НАЧАТ | один слайд/список, состояние показа |
 | 6.4 — удалённое видео | НЕ НАЧАТ | Start/Pause/Resume/Stop/Restart, без seek/временной синхронизации |
 | 6.5 — удалённое аудио | НЕ НАЧАТ | тот же командный контракт, выбор устройств со звуком |
@@ -96,67 +96,125 @@ PowerPoint-специализация найдена в следующих ме�
 4. Подтверждать запуск и закрытие фактическим состоянием PDF renderer/window; тайм-аут и завершение worker освобождением не считаются. Новый worker включается в ShutdownBarrier.
 5. Убрать PowerPoint-only guard запуска для PDF и добавить PDF-предпросмотр отдельно; не вызывать PPT PreviewEngine для PDF. Проверить A→B→A PowerPoint↔PDF, retired и поздние события обоих поколений.
 
-### 6.2 — WIP — PARTIALLY IMPLEMENTED (не принят)
+### 6.2 — ВЫПОЛНЕН: удалённый показ PDF
 
-Исходная точка 6.2: ветка `v3.2`, HEAD `6022ed57ce733fc50b1be5414891249433a1254a`.
-Функциональный код этим сохранением не менялся.
+Исходная точка: ветка `v3.2`, WIP-коммит `0dba69b` поверх завершённого 6.1
+`6022ed5`. Архитектура Kimi сохранена: отдельный `PdfRuntime`, общий
+`AgentShow`, существующий `render::Renderer`, `ShowCoordinator` и
+`PreviewEngine`; Protocol 4, `.fleet` 2 и версия 3.2.0 не менялись.
 
-#### Что уже реализовано
+#### Диагностика исходного отказа
 
-- `src/agent_pdf.rs` (новый): `PdfPosition` (desired/total/shown, подтверждение
-  фактической показанной страницы), `PdfRuntime` на отдельном worker-потоке,
-  рендер страниц через существующий `render::Renderer`, prefetch, latest desired,
-  `stop_async`/подтверждаемое освобождение.
-- `src/pdf_preview.rs` (новый): отдельный PDF preview renderer без COM
-  PowerPoint, события Open/Render/Close и независимая очередь.
-- `src/agent_show.rs`: общий `open` диспетчеризует `MaterialKind::Pdf` в
-  `open_pdf`, PowerPoint остаётся в `open_powerpoint`; добавлены PDF runtime,
-  current/finishing/queued, `pdf_release`, poll страниц и подтверждение
-  освобождения.
-- `src/material.rs`: `has_remote_runtime`, `position_label` для PDF/страницы.
-- `src/fleet/protocol.rs`, `src/fleet/agent.rs`: `remote_show_materials` включает
-  `Pdf`; старые поля и wire Protocol 4 сохранены.
-- `src/fleet/transfer.rs`, `src/fleet/tests.rs`: проверки кандидата/псевдонима PDF
-  и тесты capability.
-- `src/show_coordinator.rs`: сообщения и навигация с учётом страницы PDF.
-- `src/render.rs`: `spawn_prepare`, учёт prepare-workers в ShutdownBarrier,
-  `Out::PdfPreviewClosed`.
-- `src/preview.rs`, `src/preview_app.rs`: PDF preview route, `on_rendered`,
-  `pending_export_key`, `cancel_rendered`, отдельный `PdfPreview` и его опрос;
-  PowerPoint-предпросмотр не используется для PDF.
-- `src/main.rs`: модули `agent_pdf`/`pdf_preview`, поле `App::pdf_preview`,
-  инициализация и ShutdownBarrier.
-- `src/commands.rs`, `src/commands_flow_tests.rs`, `src/ui*.rs`: маршрутизация,
-  UI-подписи/готовность/запуск PDF и ограничения оператора.
+На новом компьютере журналов `target/stage62-*` не было. После чистой сборки
+актуального исходника реальный Open PDF на Debug EXE и одном lab Agent прошёл:
+`OPEN_ACCEPTED → PDF_OPEN → PDF_PAGE_COUNT=10 → PDF_PRESENTED page=1`, Controller
+получил `Shown`. Исходный отказ на этом стенде не воспроизвёлся; проверялись
+свежий профиль, повторный запуск, смешанный список с PPTX, Hayro и PDFium.
+Поэтому причина не объявляется найденной «по догадке»: исправления ниже сделаны
+по конкретным дефектам, обнаруженным при ревью кода, а не подменой проверок
+готовности, capability или принадлежности материала.
 
-#### Фактически выполненные проверки (из журналов `target/stage62-*`)
+#### Что доделано и исправлено
 
-- `cargo test agent_pdf` — 5 passed.
-- `cargo test pdf_preview` — 2 passed.
-- `cargo test agent_show` — 32 passed.
-- `cargo test show_coordinator` — 43 passed.
+- **REVIEW01 — очередь PDF runtime.** `PdfRuntime` больше не отправляет `Want`
+  на каждый кадр. Желаемый набор сравнивается с предыдущим, хранится в
+  ограниченном слоте под `Mutex`, worker будится через `sync_channel(1)`;
+  устаревшие наборы перезаписываются, а не накапливаются. `Stop` выставляет
+  атомарный флаг, будит worker и не ждёт разбора очереди устаревших `Want`.
+  Предзагрузка по-прежнему приоритетна для текущей страницы.
+- **REVIEW02 — память.** Кэш текстур ограничен 8 страницами и 64 МиБ; при
+  вытеснении сохраняется текущая и последняя фактически показанная страница
+  (`shown_texture`), поэтому сцена не пустеет до появления новой. `failed`
+  ограничен 24 ключами и очищается от далёких страниц; размеры `width/height`
+  входят в ключ, поэтому смена окна/DPI не накапливает бесконечные варианты.
+- **REVIEW03 — пропорции PDF.** `render::Out::PdfSize` передаёт реальные
+  размеры первой страницы; `PdfPreview` использует их вместо фиксированных
+  16:9. Текущая/следующая страница и миниатюры рисуются по фактическому размеру
+  текстуры. Проверено на портретном A5 (762×1080), смешанном PDF и A4 landscape.
+- **REVIEW04 — освобождение renderer.** `PdfPreview::Open` при неудачном
+  завершении старого renderer больше не создаёт новый: ошибка/тайм-аут
+  помечают состояние `uncertain`, Open отклоняется. `Close` ждёт подтверждения
+  с ограниченным тайм-аутом; тайм-аут не считается освобождением.
+  `AgentShow::stop_current_pdf`/`stop_finishing_pdf` завершают показ и без
+  runtime, не оставляя вечный `Closing`; `stop_async` учитывает отдельный PDF
+  runtime; канал освобождения считается подтверждением только при полученном
+  сообщении, `Disconnected` ресурсы не освобождает.
+- **REVIEW05 — фактическая страница.** `AgentShow::pdf_target_matches` проверяет
+  поколение, формат и отсутствие закрытия; `pdf_presented` дополнительно требует
+  реально видимое окно сцены. `PdfPosition::confirm_presented` принимает только
+  запрошенную страницу, поэтому поздний/старый кадр не двигает позицию назад;
+  до отрисовки статус остаётся `Preparing/Starting`, без фиктивной страницы 1.
+- **REVIEW06 — предпросмотр.** PDF preview идёт отдельным renderer без COM;
+  `Out::PdfSize` даёт реальные пропорции; закрытие снимает ожидающие
+  Open/Render и поздние события не принимаются; `on_rendered` проверяет
+  generation/request/key/SHA-256; PDF→PPTX и PPTX→PDF используют разные
+  ветки Close. Недоступность preview не блокирует удалённый показ.
+- **REVIEW07 — кэш.** Проверка фактического SHA-256 конечного alias сохранена;
+  добавлен отдельный тест подменённого pinned PDF-alias
+  (`resolve_material_rejects_substituted_pinned_pdf_alias`). Pin, управляемые
+  пути и проверка размера не ослаблены.
+- Дополнительно `PdfRuntime` использует настроенный `pdf_engine` (PDFium либо
+  Hayro), а не всегда PDFium.
+
+#### Автоматические проверки
+
+- `cargo test agent_pdf` — 7 passed.
+- `cargo test pdf_preview` — 4 passed.
+- `cargo test agent_show` — 34 passed.
+- `cargo test show_coordinator` — 44 passed.
 - `cargo test ui_operator` — 28 passed.
-- `cargo test fleet` — 221 passed.
-- `cargo test preview` — 85 passed, 9 ignored.
+- `cargo test render::` — 42 passed, 4 ignored.
+- `cargo test preview` — 87 passed, 9 ignored.
+- `cargo test shutdown` — 13 passed, 1 ignored.
 - `cargo test ppt` — 105 passed, 12 ignored.
-- `cargo check --all-targets` — PASS.
-- Реальный smoke: передача четырёх материалов, PDF SHA-256 в кэше и выбор Agent —
-  PASS; **первый реальный Open PDF не принят** (повторная попытка также),
-  сценарий остановлен. Функция не считается рабочей.
+- `cargo test fleet` — 222 passed.
+- `cargo test commands::flow_tests` — 261 passed.
+- `cargo test resolve_material_rejects_substituted` — 2 passed (PPTX и PDF alias).
+- `cargo check --all-targets`, `git diff --check`,
+  `python scripts/scan_ui_symbols.py` — PASS.
 
-#### Что ещё требует завершения
+#### Реальный smoke (Debug EXE, один lab Agent, отдельные профили)
 
-1. Диагностировать и исправить отказ реального Open PDF на Agent/Controller.
-2. Подтвердить фактическую страницу, Next/Prev/GoTo/Home/End, границы и
-   синхронизацию группы на реальном PDF.
-3. Проверить Close/повторный Open, A→B→A PowerPoint↔PDF, retired, поздние
-   события и освобождение renderer/worker.
-4. Проверить PDF-предпросмотр current/next/thumbnails, недоступность PDF и
-   отсутствие COM PowerPoint для PDF.
-5. Проверить capability старого Agent, готовность UI, ShutdownBarrier и
-   отсутствие лишних процессов/окон.
-6. Выполнить целевую регрессию затронутых подсистем и реальную проверку; затем
-   обновить статус 6.2 и передать 6.3.
+PASS:
 
-Продолжение выполняет другой агент (Агент X). До завершения 6.2 не объявлять
-удалённый PDF реализованным, не начинать 6.3, не менять Protocol 4/`.fleet` 2.
+1. Передача PDF, SHA-256 в кэше Agent и capability PDF.
+2. Полноэкранный Open PDF и подтверждение первой страницы (`PDF_PRESENTED page=1`).
+3. Next/Prev, Home/End, GoTo 5/10/1 (GoTo — через тот же production-метод
+   `show_go_to`; ввод цифр через UI-автоматизацию на этом стенде не сработал).
+4. PDF на 100 страниц: Open, 50/100/1, Close→Idle.
+5. Книжный портретный PDF (A5), альбомный A4 и PDF со смешанными размерами.
+6. PDF→PDF, PDF↔PPTX replacement; retired/освобождение прежнего показа.
+7. Повторный запуск и закрытие; закрытие до `PDF_OPEN` и после `PDF_OPEN` до
+   `PDF_PRESENTED`.
+8. Локальная навигация Agent (десинхронизация) и ручная синхронизация.
+9. Текущая/следующая страница и миниатюры PDF-предпросмотра; реальные пропорции
+   (портрет 762×1080, смешанный 720×1080, A4 1528×1080).
+10. PDFium (по умолчанию) и Hayro (профиль с `pdf_engine=hayro`).
+11. Завершение Controller вместе с lab Agent; лишних процессов не осталось.
+
+SKIP (не считать пройденным):
+
+- Несколько физических Agent/планшетов и настоящий fan-out.
+- Многомониторность и масштабирование Windows 125/150 %.
+- Длительная нагрузка 30–60 минут.
+- Быстрая серия GoTo через UI-ввод цифр (покрыта детерминированными тестами
+  Coordinator/UI); визуальная сверка окна оператора отдельно не автоматизирована.
+- Независимый локальный показ Controller во время PDF-группы (покрыт тестами).
+
+#### Остаточные ограничения
+
+- `PdfRuntime` подтверждает страницу по фактически нарисованной текстуре в окне
+  сцены; аппаратная гарантия отсутствия перекрытий другими окнами не заявляется.
+- PDF-предпросмотр использует пропорции первой страницы для выбора размера
+  экспорта; сами страницы рендерятся с сохранением собственных пропорций.
+- Один локальный Agent не заменяет приёмку на нескольких физических устройствах.
+
+#### Передача 6.3: удалённые изображения
+
+- Использовать общий `MaterialKind::Image`, `ShowPosition::Single`,
+  `AgentShow` и существующий `background`/`render` без второго координатора.
+- Для изображения позиция не индексируется; Next/Prev/GoTo отклонять.
+- Предпросмотр изображения подключать через существующий `PreviewEngine`, не
+  через PDF/COM-ветку; SHA-256 и поколение материала сохранять.
+- Capability `remote_show_materials` расширять только после реального runtime и
+  smoke; Protocol 4/`.fleet` 2 не менять.

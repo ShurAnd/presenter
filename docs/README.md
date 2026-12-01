@@ -24,9 +24,12 @@
 актуальные. Этап 5.2.3.1 закрыл финальные замечания: атомарная публикация
 снимков без перезаписи и подтверждение освобождения COM по фактическим
 документам моста. Этап 3 принят пользователем: **16 PASS, 0 FAIL, 9 SKIP**.
-Автоматические тесты: **1044 passed, 0 failed, 37 ignored** (Fleet 217,
-Vinteo 140). Этапы 4–5.2.3: **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE
-PENDING**; физическая приёмка отложена. Следующий этап — **6**, передача —
+Этапы 4–5.2.3: **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**.
+Этап 6.2 добавил удалённый PDF: `PdfRuntime`, абсолютную страницу,
+подтверждение фактической страницы и отдельный PDF-предпросмотр без COM.
+Целевые тесты 6.2 и реальный smoke — в
+[`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md); полный комплекс
+отложен до 6.6. Следующий этап — **6.3 (изображения)**, передача —
 [`design/STAGE6_HANDOFF.md`](design/STAGE6_HANDOFF.md). Навигация для
 ИИ-агентов — [`../AGENTS.md`](../AGENTS.md).
 
@@ -40,7 +43,7 @@ PENDING**; физическая приёмка отложена. Следующ�
 - [`design/STAGE6_HANDOFF.md`](design/STAGE6_HANDOFF.md) — передача этапу 6:
   контракты форматов, PreviewEngine, оператор, ShutdownBarrier, план 6.1–6.6.
 - [`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md) — накопительный журнал
-  подэтапов 6.1–6.6; пока ни один не начат.
+  подэтапов 6.1–6.6; 6.1 и 6.2 завершены, 6.3 не начат.
 - [`testing/STAGE5_2_3.md`](testing/STAGE5_2_3.md) — стабилизация 5.2.3:
   UI/OPERATOR-FIX, реальные сценарии, скриншоты и SKIP.
 - [`design/FLEET_INTEGRATION.md`](design/FLEET_INTEGRATION.md) — архитектура и
