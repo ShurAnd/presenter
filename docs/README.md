@@ -28,10 +28,10 @@
 Этап 6.2 добавил удалённый PDF, этап 6.3 — удалённые изображения:
 `PdfRuntime`/`ImageRuntime`, подтверждение фактической страницы/отрисовки,
 предпросмотр PDF и изображений без COM. Целевые тесты и реальный smoke — в
-[`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md); сокращённый
-комплекс — на 6.6. Этапы 6.4 (видео) и 6.5 (аудио) отложены; следующий —
-**6.6**, передача — [`design/STAGE6_HANDOFF.md`](design/STAGE6_HANDOFF.md).
-Навигация для ИИ-агентов — [`../AGENTS.md`](../AGENTS.md).
+[`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md). Этап 6.6 выполнен
+в сокращённом объёме: PDF-кэш и ImageRuntime, короткий smoke; 6.4/6.5
+отложены. Полная регрессия/Release — после этапа 7 и GUI. Навигация для
+ИИ-агентов — [`../AGENTS.md`](../AGENTS.md).
 
 - [`design/STAGE5_2_1_HANDOFF.md`](design/STAGE5_2_1_HANDOFF.md) — реализация,
   API предпросмотра, кэш, COM и результаты испытаний этапа 5.2.1.
@@ -43,7 +43,7 @@
 - [`design/STAGE6_HANDOFF.md`](design/STAGE6_HANDOFF.md) — передача этапу 6:
   контракты форматов, PreviewEngine, оператор, ShutdownBarrier, план 6.1–6.6.
 - [`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md) — накопительный журнал
-  подэтапов 6.1–6.6; 6.1–6.3 завершены, 6.4/6.5 отложены, 6.6 сокращён.
+  подэтапов 6.1–6.6; 6.1–6.3 и 6.6 (сокращённо) завершены, 6.4/6.5 отложены.
 - [`testing/STAGE5_2_3.md`](testing/STAGE5_2_3.md) — стабилизация 5.2.3:
   UI/OPERATOR-FIX, реальные сценарии, скриншоты и SKIP.
 - [`design/FLEET_INTEGRATION.md`](design/FLEET_INTEGRATION.md) — архитектура и

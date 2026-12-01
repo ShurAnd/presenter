@@ -146,8 +146,8 @@ PowerPoint по командам Controller.
   `remote_show_materials` перечисляет только реальные удалённые runtime.
   `AgentShow::open` диспетчеризует формат: `open_powerpoint` сохраняет прежний
   COM, `open_pdf` использует `agent_pdf::PdfRuntime` и `render::Renderer`.
-  PDF/image/video/audio не объявляются готовыми без фактического runtime; сейчас
-  удалённо готовы PowerPoint и PDF.
+  изображения/видео/аудио не объявляются готовыми без фактического runtime;
+  сейчас удалённо готовы PowerPoint, PDF и изображения.
 - Вести `docs/design/STAGE6_PROGRESS.md`; не отмечать подэтап выполненным без
   реальной проверки.
 - Подэтапы 6.1–6.3: тесты нового функционала + регрессия затронутых подсистем,
@@ -229,8 +229,8 @@ PowerPoint по командам Controller.
   без перезаписи чужих файлов; изоляция поколений COM-моста; достоверность
   текущей/следующей текстуры и честный placeholder. Статус:
   **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**.
-- Автоматические тесты после 6.3 (целевые, не полный комплекс 6.6): agent_image 3,
-  agent_pdf 7, pdf_preview 4, agent_show 39, show_coordinator 46, ui_operator 30,
+- Автоматические тесты после 6.6 (целевые, не полный комплекс): agent_image 3,
+  agent_pdf 8, pdf_preview 4, agent_show 39, show_coordinator 46, ui_operator 30,
   material 2, render 42 (4 ignored), preview 89 (9 ignored), shutdown 13
   (1 ignored), PPT 105 (12 ignored), Fleet 223, commands::flow_tests 261;
   `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS.
@@ -245,6 +245,10 @@ PowerPoint по командам Controller.
   PASS. Анимированные форматы — только первый кадр. Несколько физических Agent,
   125/150 %, длительная нагрузка и визуальная сверка оператора — SKIP.
   Подробности — `docs/design/STAGE6_PROGRESS.md`.
+- 6.6 выполнен сокращённо: PowerPoint+PDF+изображения, исправление PDF-кэша и
+  ImageRuntime, короткий smoke PASS. 6.4/6.5 отложены; общая контрольная точка
+  (полный тест, Release, Clippy, audit, Vinteo, Fleet Lab 2/10 и GUI)
+  перенесена после этапа 7.
 
 ## Правила разработки
 
@@ -280,25 +284,27 @@ PowerPoint по командам Controller.
   незавершённых конфликтующих ресурсах.
 - Не завершать чужие/физические процессы Agent при закрытии Controller.
 
-## Тестирование
+## Тестирование с 6.6 (сокращённое)
 
-Перед изменениями фиксировать базу тестов. После изменений выполнять:
+Начиная с 6.6 применяется сокращённое тестирование. После изменений выполнять
+только необходимое:
 
 ```powershell
-cargo check --all-targets
-cargo test fleet
-cargo test vinteo
-cargo test
-cargo clippy --all-targets
-cargo audit
-python scripts/scan_ui_symbols.py
+cargo check
 git diff --check
-powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
+# целевые тесты изменённой логики
+python scripts/scan_ui_symbols.py   # только при изменении GUI
+# короткий реальный smoke при изменении runtime/жизненного цикла
 ```
 
-- Не увеличивать ignored без обоснования.
-- Не выдавать наличие тестов или статический анализ за успешный прогон.
-- Для передачи файлов проверять фактическое содержимое/SHA-256 на диске.
+- Не запускать пересекающиеся группы тестов и не повторять проверки
+  неизменённых подсистем.
+- Полный `cargo test`, Release, Clippy, audit, Vinteo, Fleet Lab 2/10 и
+  расширенную приёмку перенести на общую контрольную точку после этапа 7 и GUI.
+- При критической ошибке разрешается расширить тестирование в необходимом
+  объёме.
+- Не выдавать наличие тестов или статический анализ за успешный прогон; для
+  передачи файлов проверять фактическое содержимое/SHA-256 на диске.
 - Локальный стенд: `scripts/start_fleet_lab.ps1`; подробности в
   `docs/testing/FLEET_LAB.md`.
 - Release: `target\release\presentator.exe`.

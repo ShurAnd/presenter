@@ -136,16 +136,13 @@ mod tests {
     fn stale_generation_and_corrupt_image_are_reported_without_hanging() {
         let ctx = egui::Context::default();
         let mut runtime = ImageRuntime::new(8, png(), 4096).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut foreign = false;
-        while Instant::now() < deadline && !foreign {
-            for event in runtime.poll(&ctx, 999) {
-                let _ = event;
-                foreign = true;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!foreign, "результат чужого поколения не должен приниматься");
+        // Дожидаемся фактического завершения worker, а не полного тайм-аута:
+        // после этого готовый результат уже лежит в канале и должен быть
+        // отброшен только из-за чужого поколения.
+        let done = runtime.stop_async().expect("image worker release");
+        done.recv_timeout(Duration::from_secs(5)).expect("image worker did not finish");
+        assert!(runtime.poll(&ctx, 999).is_empty(), "результат чужого поколения не должен приниматься");
+        assert!(runtime.texture().is_none(), "чужое поколение не должно создать текстуру");
         let path = std::env::temp_dir().join(format!("presentator_bad_image_{}.png", crate::net::unique_prefix()));
         std::fs::write(&path, b"not an image").unwrap();
         let mut broken = ImageRuntime::new(9, path.clone(), 4096).unwrap();
@@ -161,7 +158,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(failed, "повреждённое изображение не выдано как ошибка");
-        runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
         broken.stop_async().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
         let _ = std::fs::remove_file(path);
     }

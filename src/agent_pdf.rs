@@ -178,16 +178,21 @@ impl PdfRuntime {
 
     fn trim(&mut self) {
         let desired = self.position.desired().saturating_sub(1) as usize;
-        let shown = self.position.shown().map(|page| page.saturating_sub(1) as usize);
-        self.textures.retain(|key, _| {
-            Some(key.page) == shown || key.page.abs_diff(desired) <= PDF_PREFETCH_AHEAD + 1
-        });
+        // Показанная страница больше не защищается целиком: её фактический
+        // кадр хранится отдельно в `shown_texture`, поэтому старые варианты
+        // размера не должны обходить лимит памяти.
+        self.textures.retain(|key, _| key.page.abs_diff(desired) <= PDF_PREFETCH_AHEAD + 1);
+        let current_key = self
+            .textures
+            .keys()
+            .find(|key| key.page == desired && (key.w, key.h) == self.page_px)
+            .cloned();
         let mut bytes = self.textures.values().map(|entry| entry.bytes).sum::<u64>();
         while self.textures.len() > PDF_TEXTURE_LIMIT || bytes > PDF_TEXTURE_BYTES_LIMIT {
             let Some(victim) = self
                 .textures
                 .keys()
-                .filter(|key| Some(key.page) != shown)
+                .filter(|key| Some(*key) != current_key.as_ref())
                 .max_by_key(|key| (key.page.abs_diff(desired), key.page))
                 .cloned()
             else {
@@ -382,6 +387,41 @@ mod tests {
         assert!(bytes <= PDF_TEXTURE_BYTES_LIMIT, "texture bytes {bytes}");
         assert!(failed <= PDF_FAILED_LIMIT, "failed keys {failed}");
         assert!(runtime.textures.keys().any(|key| key.page == 9), "текущая страница вытеснена");
+        runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn trim_does_not_protect_all_resized_variants_of_the_shown_page() {
+        let ctx = egui::Context::default();
+        let mut runtime = PdfRuntime::with_engine(14, fixture(), "hayro").unwrap();
+        runtime.position.set_total(10).unwrap();
+        runtime.position.request(2).unwrap();
+        runtime.page_px = (640, 480);
+        let mut displayed = None;
+        for index in 0..16u32 {
+            let key = PageKey {
+                id: 14,
+                page: 1,
+                w: 640 + index,
+                h: 480 + index,
+                thumb: false,
+                view: FULL_VIEW,
+            };
+            let image = egui::ColorImage::from_rgba_unmultiplied([2, 2], &[0u8; 16]);
+            let texture = ctx.load_texture(format!("resized-{index}"), image, egui::TextureOptions::LINEAR);
+            if index == 0 {
+                displayed = Some(texture.clone());
+            }
+            runtime.textures.insert(key, PdfTexture { texture, bytes: 8 * 1024 * 1024 });
+        }
+        runtime.confirm_presented(1, displayed.unwrap());
+        runtime.trim();
+        let (count, bytes, _) = runtime.cache_stats();
+        assert!(count <= PDF_TEXTURE_LIMIT, "варианты одной страницы обошли лимит: {count}");
+        assert!(bytes <= PDF_TEXTURE_BYTES_LIMIT, "варианты одной страницы обошли лимит байт: {bytes}");
+        assert!(runtime.shown_texture.is_some(), "последний показанный кадр потерян");
+        assert!(runtime.textures.keys().any(|key| (key.page, key.w, key.h) == (1, 640, 480)),
+            "текущий вариант показанной страницы вытеснен");
         runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
     }
 
