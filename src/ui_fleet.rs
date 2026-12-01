@@ -248,6 +248,18 @@ impl App {
                         );
                     }
                 }
+                FleetEvent::ShowReturnRequest { agent_id, session_id, show_id, intent_seq } => {
+                    match self.show_control.request_return(&agent_id, session_id, show_id, intent_seq) {
+                        Ok(plan) => {
+                            self.dispatch_navigation_plan(plan);
+                            self.ui.status = format!("Возврат в активный показ запрошен: {agent_id}");
+                        }
+                        Err(error) => {
+                            self.ui.status = format!("Возврат отклонён: {error}");
+                            jlog!("[FleetController] SHOW_RETURN_REJECTED agent={agent_id} session={session_id} show={show_id} intent={intent_seq} reason={error}");
+                        }
+                    }
+                }
                 FleetEvent::PresentationState { agent_id, status } => {
                     let current = self
                         .fleet
@@ -366,6 +378,7 @@ impl App {
         }
         self.fleet_recovery_tick();
         self.fleet_presentation_pending_tick();
+        self.fleet_return_tick();
         if self.fleet.controller.handle.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1168,7 +1181,19 @@ impl App {
             Ok(plan) => {
                 let count = plan.commands.len();
                 self.dispatch_navigation_plan(plan);
-                self.ui.status = format!("Синхронизация запрошена: {count} Agent");
+                self.ui.status = format!("Синхронизация и восстановление запрошены: {count} переходов");
+                self.fleet_recovery_tick();
+            }
+            Err(error) => self.ui.status = error,
+        }
+    }
+
+    pub(crate) fn show_restore_agent(&mut self, agent_id: &str) {
+        match self.show_control.restore_agent(agent_id) {
+            Ok(plan) => {
+                self.dispatch_navigation_plan(plan);
+                self.ui.status = "Восстановление показа запрошено для выбранного Agent".into();
+                self.fleet_recovery_tick();
             }
             Err(error) => self.ui.status = error,
         }
@@ -1255,6 +1280,31 @@ impl App {
             let mut next = || next_presentation_id();
             let plan = self.show_control.recover_open(&request, Instant::now(), &mut next);
             self.dispatch_navigation_plan(plan);
+        }
+    }
+
+    fn fleet_return_tick(&mut self) {
+        let Some(handle) = self.fleet.controller.handle.as_ref() else {
+            self.fleet.controller.return_states.clear();
+            return;
+        };
+        let records = self.fleet.registry.agents().to_vec();
+        let known: std::collections::HashSet<String> = records.iter().map(|record| record.agent_id.clone()).collect();
+        self.fleet.controller.return_states.retain(|agent_id, _| known.contains(agent_id));
+        for record in records {
+            if record.state != AgentConnectionState::Online || !record.capabilities.show_return {
+                self.fleet.controller.return_states.remove(&record.agent_id);
+                continue;
+            }
+            let state = self.show_control.return_state(&record.agent_id);
+            if self.fleet.controller.return_states.get(&record.agent_id)
+                == Some(&(record.session_id, state.clone()))
+            {
+                continue;
+            }
+            if handle.send_show_return(record.agent_id.clone(), record.session_id, state.clone()).is_ok() {
+                self.fleet.controller.return_states.insert(record.agent_id, (record.session_id, state));
+            }
         }
     }
 

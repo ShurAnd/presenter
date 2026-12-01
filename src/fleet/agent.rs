@@ -86,6 +86,8 @@ pub struct AgentSnapshot {
     /// ограниченную очередь GUI, поэтому не теряется при переполнении.
     pub cache_count: usize,
     pub cache_bytes: u64,
+    /// Последнее авторитетное разрешение Controller на возврат в показ.
+    pub show_return: Option<super::protocol::ShowReturnState>,
 }
 
 impl Default for AgentSnapshot {
@@ -99,6 +101,7 @@ impl Default for AgentSnapshot {
             remote_stop: None,
             cache_count: 0,
             cache_bytes: 0,
+            show_return: None,
         }
     }
 }
@@ -253,6 +256,15 @@ impl AgentHandle {
             show_id,
             error,
         });
+    }
+
+    pub fn request_show_return(&self, show_id: u64, intent_seq: u64) -> Result<(), String> {
+        let session_id = self.current_session();
+        if session_id == 0 {
+            return Err("нет связи с Controller".into());
+        }
+        self.rejections.send(AgentToController::ShowReturnRequest { session_id, show_id, intent_seq })
+            .map_err(|_| "сетевой клиент Agent остановлен".to_string())
     }
 
     /// Проверка и подготовка пути выполняются существующим `agent-cache` worker.
@@ -1200,14 +1212,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_show_return) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, show_return } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show, slide_sync)
+            (challenge, file_transfer, remote_show, slide_sync, show_return)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1351,9 +1363,10 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, show_return }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
+            controller_show_return &= show_return;
             (session_id, heartbeat_secs)
         }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
@@ -1362,6 +1375,7 @@ async fn run_once(
     };
     let _session_guard = SessionGuard(session_shared);
     session_shared.store(session_id, Ordering::SeqCst);
+    agent_snapshot_lock(snapshot).show_return = None;
     *pending_request = None;
     if let Some(path) = settings.source_path.as_deref() {
         if let Err(e) = crate::fleet::config::persist_agent_trusted(path, true) {
@@ -1437,8 +1451,10 @@ async fn run_once(
                 }
             }
             Some(rejection) = rejection_rx.recv() => {
-                if controller_remote_show && send_split(&mut sink, &rejection).await.is_err() {
-                    return session_outcome(Failure::Network("не удалось отклонить команду показа".into()), true);
+                let supported = !matches!(rejection, AgentToController::ShowReturnRequest { .. })
+                    || controller_show_return;
+                if controller_remote_show && supported && send_split(&mut sink, &rejection).await.is_err() {
+                    return session_outcome(Failure::Network("не удалось отправить команду показа".into()), true);
                 }
             }
             Some(mut status) = presentation_release_rx.recv() => {
@@ -1479,6 +1495,13 @@ async fn run_once(
                                 let _ = send_split(&mut sink, &AgentToController::CommandResult {
                                     command_id, agent_id: settings.agent_id.clone(), status, message,
                                 }).await;
+                            }
+                            Ok(ControllerToAgent::ShowReturnState { session_id: state_session, state }) => {
+                                if state_session == session_id && controller_show_return {
+                                    last_rx = Instant::now();
+                                    agent_snapshot_lock(snapshot).show_return = state;
+                                    emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
+                                }
                             }
                             Ok(ControllerToAgent::PresentationCommand { session_id: command_session, command }) => {
                                 last_rx = Instant::now();
@@ -2121,6 +2144,7 @@ fn capabilities() -> AgentCapabilities {
         remote_show: true,
         file_transfer: true,
         slide_sync: true,
+        show_return: true,
         remote_show_materials: vec![
             crate::material::MaterialKind::PowerPoint,
             crate::material::MaterialKind::Pdf,

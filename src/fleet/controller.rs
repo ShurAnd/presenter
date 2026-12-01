@@ -74,6 +74,7 @@ pub enum FleetEvent {
     AgentRejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
     AgentRemoved { agent_id: String },
     PresentationState { agent_id: String, status: PresentationStatus },
+    ShowReturnRequest { agent_id: String, session_id: u64, show_id: u64, intent_seq: u64 },
     /// Команда показа отклонена до/вместо изменения физического состояния.
     PresentationRejected {
         agent_id: String,
@@ -347,6 +348,7 @@ fn emit(ev: &SyncSender<FleetEvent>, wake: &Arc<dyn Fn() + Send + Sync>, event: 
 enum ControllerReq {
     Send { agents: Vec<String>, command: FleetCommand },
     Presentation { targets: Vec<(String, u64)>, command: PresentationCommand },
+    ShowReturn { agent_id: String, session_id: u64, state: Option<super::protocol::ShowReturnState> },
     Disconnect { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
     Remove { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
     Rename {
@@ -404,6 +406,19 @@ impl ControllerHandle {
 
     pub fn go_to_slide(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64, slide_number: u32) -> Result<(), String> {
         self.send_presentation(targets, PresentationCommand::GoToSlide { operation_id, show_id, slide_number })
+    }
+
+    pub fn send_show_return(
+        &self,
+        agent_id: String,
+        session_id: u64,
+        state: Option<super::protocol::ShowReturnState>
+    ) -> Result<(), String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("сервер остановлен".into());
+        }
+        self.req.try_send(ControllerReq::ShowReturn { agent_id, session_id, state })
+            .map_err(|_| "очередь сервера заполнена".to_string())
     }
 
     fn next_op(&self) -> u64 {
@@ -627,6 +642,7 @@ enum Internal {
     Closed { agent_id: String, session_id: u64, error: String },
     Result { agent_id: String, session_id: u64, command_id: u64, status: CommandOutcome, message: String },
     Presentation { agent_id: String, session_id: u64, status: PresentationStatus },
+    ShowReturnRequest { agent_id: String, session_id: u64, show_id: u64, intent_seq: u64 },
     PresentationRejected { agent_id: String, session_id: u64, operation_id: u64, show_id: u64, error: String },
     Rejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
 }
@@ -1055,6 +1071,11 @@ async fn run_server(
                         snapshot_presentation(&snapshot, &agent_id, session_id, status.clone());
                         emit(&ev, &wake, FleetEvent::PresentationState { agent_id, status });
                     }
+                    Internal::ShowReturnRequest { agent_id, session_id, show_id, intent_seq } => {
+                        emit(&ev, &wake, FleetEvent::ShowReturnRequest {
+                            agent_id, session_id, show_id, intent_seq,
+                        });
+                    }
                     Internal::PresentationRejected { agent_id, session_id, operation_id, show_id, error } => {
                         emit(&ev, &wake, FleetEvent::PresentationRejected {
                             agent_id, session_id, operation_id, show_id, error,
@@ -1276,6 +1297,21 @@ async fn run_server(
                                 );
                                 if let Some(reply) = reply { let _ = reply.send(Err(e)); }
                             }
+                        }
+                    }
+                    ControllerReq::ShowReturn { agent_id, session_id, state } => {
+                        let session = sessions.get(&agent_id);
+                        let capable = snapshot_lock(&snapshot).agents.get(&agent_id).is_some_and(|record| {
+                            record.session_id == session_id && record.capabilities.show_return
+                        });
+                        if capable
+                            && security.session_state(&agent_id) == SessionState::Allowed
+                            && session.is_some_and(|session| session.session_id == session_id)
+                        {
+                            let _ = session.expect("checked").tx.try_send(ControllerToAgent::ShowReturnState {
+                                session_id,
+                                state,
+                            });
                         }
                     }
                     ControllerReq::Presentation { targets, command } => {
@@ -1618,7 +1654,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -1888,7 +1924,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -2048,6 +2084,15 @@ async fn session_loop(
                                     status.confirmed = true;
                                     if internal.send(Internal::Presentation {
                                         agent_id: hello.agent_id.clone(), session_id: session, status,
+                                    }).await.is_err() {
+                                        break Err("сервер остановлен".to_string());
+                                    }
+                                }
+                            }
+                            Ok(AgentToController::ShowReturnRequest { session_id, show_id, intent_seq }) => {
+                                if session_id == session && hello.capabilities.show_return {
+                                    if internal.send(Internal::ShowReturnRequest {
+                                        agent_id: hello.agent_id.clone(), session_id, show_id, intent_seq,
                                     }).await.is_err() {
                                         break Err("сервер остановлен".to_string());
                                     }

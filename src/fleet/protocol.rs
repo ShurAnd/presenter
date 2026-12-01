@@ -55,6 +55,9 @@ pub struct AgentCapabilities {
     /// Абсолютные переходы и фактическая позиция PowerPoint (этап 5).
     #[serde(default)]
     pub slide_sync: bool,
+    /// Явный запрос возврата в активный показ после локального выхода.
+    #[serde(default)]
+    pub show_return: bool,
     /// Форматы с реализованным удалённым runtime. Пустой список у старого Agent
     /// означает только его прежний PowerPoint, а не все локальные движки.
     #[serde(default)]
@@ -119,6 +122,28 @@ impl DisconnectReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowReturnPhase {
+    Ready,
+    WaitingMaterial,
+    Restoring,
+    Failed
+}
+
+/// Желаемый материал и позиция, к которым Controller разрешает вернуться.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShowReturnState {
+    pub show_id: u64,
+    pub intent_seq: u64,
+    pub file: FileMeta,
+    /// Текущая позиция оператора; `None` для одиночного изображения.
+    pub position: Option<u32>,
+    pub total: Option<u32>,
+    pub phase: ShowReturnPhase,
+    pub error: Option<String>
+}
+
 /// Агент → управляющий сервер.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t")]
@@ -153,6 +178,8 @@ pub enum AgentToController {
     },
     /// Последнее фактическое состояние долгой операции показа PowerPoint.
     PresentationState { status: PresentationStatus },
+    /// Явный запрос возврата; исполняется только в текущей авторизованной сессии.
+    ShowReturnRequest { session_id: u64, show_id: u64, intent_seq: u64 },
     /// Команда отклонена без изменения фактического показа.
     PresentationRejected {
         session_id: u64,
@@ -419,7 +446,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         remote_show: bool,
         #[serde(default)]
-        slide_sync: bool
+        slide_sync: bool,
+        #[serde(default)]
+        show_return: bool
     },
     AuthResult {
         ok: bool,
@@ -449,7 +478,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         remote_show: bool,
         #[serde(default)]
-        slide_sync: bool
+        slide_sync: bool,
+        #[serde(default)]
+        show_return: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -461,6 +492,8 @@ pub enum ControllerToAgent {
         session_id: u64,
         command: PresentationCommand
     },
+    /// Отправляется только Agent с согласованной capability `show_return`.
+    ShowReturnState { session_id: u64, state: Option<ShowReturnState> },
     /// Предложение файла: Agent проверяет кэш и отвечает FileOfferResult.
     FileOffer { transfer_id: u64, file: FileMeta },
     /// Все блоки переданы; Agent проверяет размер/SHA-256 и отвечает FileReady.
@@ -585,18 +618,20 @@ mod tests {
         let ack: ControllerToAgent =
             decode_controller(r#"{"t":"HelloAck","protocol_version":4,"challenge":"x"}"#).unwrap();
         match ack {
-            ControllerToAgent::HelloAck { file_transfer, remote_show, .. } => {
+            ControllerToAgent::HelloAck { file_transfer, remote_show, show_return, .. } => {
                 assert!(!file_transfer);
                 assert!(!remote_show);
+                assert!(!show_return);
             }
             other => panic!("ожидался HelloAck: {other:?}")
         }
         let reg: ControllerToAgent =
             decode_controller(r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#).unwrap();
         match reg {
-            ControllerToAgent::Registered { file_transfer, remote_show, .. } => {
+            ControllerToAgent::Registered { file_transfer, remote_show, show_return, .. } => {
                 assert!(!file_transfer);
                 assert!(!remote_show);
+                assert!(!show_return);
             }
             other => panic!("ожидался Registered: {other:?}")
         }
@@ -609,6 +644,7 @@ mod tests {
         )
         .unwrap();
         assert!(!caps.file_transfer);
+        assert!(!caps.show_return);
     }
 
     #[test]
@@ -678,6 +714,23 @@ mod tests {
             command: PresentationCommand::Close { operation_id: 72, show_id: 9 }
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&close).unwrap()).unwrap(), close);
+    }
+
+    #[test]
+    fn show_return_roundtrip_and_capability_defaults() {
+        let state = ShowReturnState {
+            show_id: 9,
+            intent_seq: 4,
+            file: FileMeta { sha256: "a".repeat(64), size: 123, name: "deck.pptx".into() },
+            position: Some(7),
+            total: Some(24),
+            phase: ShowReturnPhase::Ready,
+            error: None
+        };
+        let message = ControllerToAgent::ShowReturnState { session_id: 3, state: Some(state) };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&message).unwrap()).unwrap(), message);
+        let request = AgentToController::ShowReturnRequest { session_id: 3, show_id: 9, intent_seq: 4 };
+        assert_eq!(decode_agent::<AgentToController>(&encode(&request).unwrap()).unwrap(), request);
     }
 
     #[test]

@@ -116,6 +116,8 @@ pub struct ControllerUi {
     /// Ожидания операций по `(AgentId, operation_id)`: несколько Close/Open
     /// одному Agent не перезаписывают операции и ошибки друг друга.
     pub pending_presentations: HashMap<(String, u64), PendingPresentation>,
+    /// Последнее отправленное Agent состояние возможности возврата.
+    pub return_states: HashMap<String, (u64, Option<protocol::ShowReturnState>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +179,7 @@ impl Default for ControllerUi {
             sync_closing: Vec::new(),
             presentations: HashMap::new(),
             pending_presentations: HashMap::new(),
+            return_states: HashMap::new(),
         }
     }
 }

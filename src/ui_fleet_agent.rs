@@ -36,6 +36,8 @@ pub(crate) struct AgentApp {
     cache_clear_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     show: agent_show::AgentShow,
     show_done: Option<std::sync::mpsc::Receiver<()>>,
+    show_return: Option<fleet::protocol::ShowReturnState>,
+    return_requested: Option<(u64, u64, u64, Instant)>,
 }
 
 pub(crate) struct AgentShutdown {
@@ -95,6 +97,8 @@ impl AgentApp {
             cache_clear_done: None,
             show: agent_show::AgentShow::new(main_hwnd, cache.clone()),
             show_done: None,
+            show_return: None,
+            return_requested: None,
         }
     }
 
@@ -225,6 +229,7 @@ impl AgentApp {
             self.fleet.agent.last_activity = s.last_activity;
             self.cache_count = s.cache_count;
             self.cache_bytes = s.cache_bytes;
+            self.show_return = s.show_return;
             if self.fleet.agent.cfg.trusted != s.trusted {
                 self.fleet.agent.cfg.trusted = s.trusted;
                 let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
@@ -254,6 +259,19 @@ impl AgentApp {
         } else if !released.is_empty() {
             // Нет соединения: подтверждения сохраняются до следующего Agent.
             self.show.restore_released(released);
+        }
+        if let Some((session_id, show_id, intent_seq, requested_at)) = self.return_requested {
+            let current = self.show_return.as_ref().is_some_and(|state| {
+                self.fleet.agent.handle.as_ref().map(|handle| handle.current_session()) == Some(session_id)
+                    && state.show_id == show_id
+                    && state.intent_seq == intent_seq
+            });
+            if !current
+                || self.show_return.as_ref().is_some_and(|state| state.phase != fleet::protocol::ShowReturnPhase::Ready)
+                || requested_at.elapsed() >= Duration::from_secs(5)
+            {
+                self.return_requested = None;
+            }
         }
         if self.fleet.agent.handle.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -512,6 +530,71 @@ impl AgentApp {
         );
         jlog!("[FleetAgent] Конфигурация Controller импортирована (токен не записан в журнал)");
         true
+    }
+
+    fn show_return_panel(&mut self, ui: &mut egui::Ui) {
+        if self.show.is_active() {
+            return;
+        }
+        let Some(state) = self.show_return.clone() else { return };
+        let session_id = self.fleet.agent.handle.as_ref().map(|handle| handle.current_session()).unwrap_or(0);
+        let connected = self.fleet.agent.state == AgentLinkState::Connected && session_id != 0;
+        let kind = material::MaterialKind::from_name(&state.file.name);
+        let position = if kind == Some(material::MaterialKind::Image) {
+            "одиночное изображение".to_string()
+        } else {
+            format!(
+                "{} {} / {}",
+                if kind == Some(material::MaterialKind::Pdf) { "страница" } else { "слайд" },
+                state.position.map(|position| position.to_string()).unwrap_or_else(|| "?".into()),
+                state.total.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
+            )
+        };
+        let requested = self.return_requested.is_some_and(|(session, show, intent, _)| {
+            session == session_id && show == state.show_id && intent == state.intent_seq
+        });
+        let can_request = connected
+            && matches!(state.phase, fleet::protocol::ShowReturnPhase::Ready | fleet::protocol::ShowReturnPhase::Failed)
+            && !requested;
+        ui.add_space((ui.available_height() * 0.12).min(70.0));
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(&state.file.name).size(20.0).strong().color(ui_ink()));
+            ui.label(RichText::new(format!("Текущая позиция оператора: {position}")).size(14.0).color(ui_muted()));
+            ui.add_space(12.0);
+            let button = ui.add_enabled(
+                can_request,
+                egui::Button::new(RichText::new("ВЕРНУТЬСЯ В ПРЕЗЕНТАЦИЮ").size(20.0).strong())
+                    .min_size(egui::vec2(390.0, 64.0)),
+            );
+            if button.clicked() {
+                if let Some(handle) = &self.fleet.agent.handle {
+                    match handle.request_show_return(state.show_id, state.intent_seq) {
+                        Ok(()) => {
+                            self.return_requested = Some((session_id, state.show_id, state.intent_seq, Instant::now()));
+                            self.fleet.agent.status = "Запрос возврата отправлен Controller".into();
+                        }
+                        Err(error) => self.fleet.agent.status = format!("Возврат недоступен: {error}"),
+                    }
+                }
+            }
+            let note = if !connected {
+                "Возвращение недоступно: нет связи с Controller".to_string()
+            } else if requested {
+                "Запрос отправлен; ожидание Controller…".to_string()
+            } else {
+                match state.phase {
+                    fleet::protocol::ShowReturnPhase::Ready => "Участие в мероприятии сохранено".to_string(),
+                    fleet::protocol::ShowReturnPhase::WaitingMaterial => "Ожидание материала от Controller…".to_string(),
+                    fleet::protocol::ShowReturnPhase::Restoring => "Восстановление показа…".to_string(),
+                    fleet::protocol::ShowReturnPhase::Failed => "Ошибка восстановления; можно повторить запрос".to_string()
+                }
+            };
+            ui.label(RichText::new(note).size(12.5).color(if connected { ui_muted() } else { INSERT }));
+            if let Some(error) = state.error {
+                ui.label(RichText::new(error).size(12.0).color(RED));
+            }
+        });
+        ui.add_space(12.0);
     }
 
     fn disconnect(&mut self) {
@@ -861,6 +944,7 @@ impl eframe::App for AgentApp {
                     ui.label(RichText::new(error).size(11.5).color(RED));
                 }
             });
+            self.show_return_panel(ui);
             ui.add_space(8.0);
             ui_card().show(ui, |ui| {
                 ui.horizontal(|ui| {

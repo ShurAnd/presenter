@@ -383,6 +383,8 @@ struct ParticipantView {
     total: Option<u32>,
     sync: SlideSyncState,
     focus: PresentationFocus,
+    locally_closed: bool,
+    recovering: bool,
     error: Option<String>,
     retired: bool,
 }
@@ -470,6 +472,8 @@ impl App {
                 total: participant.total_slides,
                 sync: participant.state(active.target_slide),
                 focus: participant.focus,
+                locally_closed: participant.locally_closed,
+                recovering: participant.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
                 error,
                 retired: false,
             });
@@ -497,6 +501,8 @@ impl App {
                     total: p.total_slides,
                     sync: p.state(active.target_slide),
                     focus: p.focus,
+                    locally_closed: p.locally_closed,
+                    recovering: p.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
                     error: p
                         .pending
                         .as_ref()
@@ -930,7 +936,7 @@ impl App {
         self.operator_diagnostics(ui, group.as_ref());
     }
 
-    fn operator_device_participant(&self, ui: &mut egui::Ui, participant: &ParticipantView, group: Option<&GroupView>) {
+    fn operator_device_participant(&mut self, ui: &mut egui::Ui, participant: &ParticipantView, group: Option<&GroupView>) {
         let word = position_word(group.and_then(|group| group.kind));
         let position = match participant.actual {
             Some(crate::material::ShowPosition::Single) => "изображение".to_string(),
@@ -953,6 +959,15 @@ impl App {
         )
         .on_hover_text(participant.actual_material.as_deref().unwrap_or("Фактический материал ещё не подтверждён"));
         ui.label(RichText::new(sync_label(participant.sync)).size(10.0).color(sync_color(participant.sync)));
+        if participant.locally_closed && !participant.retired && group.is_some_and(|group| !group.closing) {
+            if ui
+                .add_enabled(!participant.recovering, cbutton("Восстановить показ", GREEN))
+                .on_hover_text("Восстановить актуальный материал только на этом Agent")
+                .clicked()
+            {
+                self.show_restore_agent(&participant.agent_id);
+            }
+        }
         if participant.focus == PresentationFocus::Unconfirmed {
             ui.label(
                 RichText::new("клавиатурный фокус не подтверждён")
@@ -1254,13 +1269,18 @@ impl App {
                         })
                 });
                 let can_sync = group.is_some_and(|group| {
-                    !group.closing && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
+                    !group.closing
+                        && (group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
+                            || group.kind == Some(crate::material::MaterialKind::Image))
                 });
                 let sync_color = if desync { INSERT } else { BLUE };
-                let target_hint = if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Pdf)) {
-                    "целевой странице"
+                let image = group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Image));
+                let target_hint = if image {
+                    "активному изображению; отсутствующие показы будут восстановлены"
+                } else if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Pdf)) {
+                    "целевой странице; отсутствующие показы будут восстановлены"
                 } else {
-                    "целевому слайду"
+                    "целевому слайду; отсутствующие показы будут восстановлены"
                 };
                 if ui
                     .add_enabled(can_sync, cbutton("Синхронизировать", sync_color))

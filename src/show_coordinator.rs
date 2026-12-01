@@ -1,4 +1,6 @@
-use crate::fleet::protocol::{FileMeta, PresentationFocus, PresentationPhase, PresentationStatus};
+use crate::fleet::protocol::{
+    FileMeta, PresentationFocus, PresentationPhase, PresentationStatus, ShowReturnPhase, ShowReturnState
+};
 use crate::material::{MaterialKind, ShowPosition};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
@@ -108,6 +110,8 @@ pub struct Participant {
     /// `show_id` выше остаётся идентификатором желаемого показа.
     pub actual_show_id: Option<u64>,
     pub actual_material: Option<FileMeta>,
+    /// Подтверждённый локальный выход не отменяет желаемый показ Controller.
+    pub locally_closed: bool,
     pub recovery: Option<RecoveryState>,
     pub error: Option<String>
 }
@@ -129,6 +133,7 @@ impl Participant {
             inflight: None,
             actual_show_id: None,
             actual_material: None,
+            locally_closed: false,
             recovery: None,
             error: None
         }
@@ -297,9 +302,11 @@ impl ShowCoordinator {
                     participant.pending = None;
                     participant.inflight = None;
                     // Желаемое состояние сохраняется, но до первого подтверждённого
-                    // статуса новой сессии никакие команды не отправляются.
+                    // статуса новой сессии никакие команды не отправляются. Намеренный
+                    // локальный выход переживает reconnect и не вызывает автоматический Open.
                     participant.online = false;
-                    participant.recovery = Some(RecoveryState::new(session_id, intent_seq));
+                    participant.recovery = (!participant.locally_closed)
+                        .then(|| RecoveryState::new(session_id, intent_seq));
                 }
             }
         }
@@ -374,18 +381,25 @@ impl ShowCoordinator {
         let mut plan = StartPlan::default();
         if let Some(old) = self.active.take() {
             for (agent_id, mut participant) in old.participants {
+                let return_open_in_flight = participant.locally_closed
+                    && participant.recovery.as_ref().is_some_and(|recovery| {
+                        recovery.phase == RecoveryPhase::Opening && recovery.operation_id.is_some()
+                    });
                 participant.recovery = None;
                 if participant.phase == PresentationPhase::Idle {
-                    continue;
+                    if !return_open_in_flight {
+                        continue;
+                    }
+                    participant.phase = PresentationPhase::Closing;
                 }
                 let excluded = !ids.contains(&agent_id);
-                if excluded {
+                if excluded || return_open_in_flight {
                     push_close(&mut plan, &participant);
                 }
                 // Если Close уже ушёл в start-плане, recovery-тик не должен
                 // дублировать его. Запись в retired_close_ops сохраняется до
                 // подтверждённого Idle или смены авторизованной сессии.
-                let close_sent = excluded
+                let close_sent = (excluded || return_open_in_flight)
                     && participant.online
                     && participant.phase != PresentationPhase::Idle;
                 let key = (agent_id, participant.show_id);
@@ -427,14 +441,22 @@ impl ShowCoordinator {
             for participant in active.participants.values_mut() {
                 participant.pending = None;
                 participant.inflight = None;
-                if let Some(recovery) = participant.recovery.as_mut() {
+                let open_in_flight = participant.recovery.as_ref().is_some_and(|recovery| {
+                    recovery.phase == RecoveryPhase::Opening && recovery.operation_id.is_some()
+                });
+                if participant.phase == PresentationPhase::Idle && !open_in_flight && participant.locally_closed {
+                    // После намеренного локального выхода ожидание кэша не держит
+                    // физический ресурс. Обычный reconnect-recovery сохраняет Closing,
+                    // чтобы запоздалый Shown всё равно получил подтверждаемый Close.
+                    participant.recovery = None;
+                } else if let Some(recovery) = participant.recovery.as_mut() {
                     recovery.intent_seq = intent_seq;
                     recovery.phase = RecoveryPhase::Closing;
                     recovery.operation_id = None;
                     recovery.close_operations.clear();
                     recovery.retry_at = None;
                 }
-                if participant.phase != PresentationPhase::Idle {
+                if participant.phase != PresentationPhase::Idle || open_in_flight {
                     participant.phase = PresentationPhase::Closing;
                 }
                 if participant.online && participant.phase != PresentationPhase::Idle {
@@ -468,7 +490,72 @@ impl ShowCoordinator {
                 retry_at: None
             });
         }
+        self.finish_active_if_closed();
         plan
+    }
+
+    pub fn request_return(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        show_id: u64,
+        intent_seq: u64
+    ) -> Result<NavigationPlan, String> {
+        let active = self.active.as_mut().ok_or("активное мероприятие завершено")?;
+        if active.closing || active.intent_seq != intent_seq {
+            return Err("запрос возврата устарел".into());
+        }
+        let participant = active.participants.get_mut(agent_id).ok_or("Agent не участвует в активном мероприятии")?;
+        if participant.agent_id == LOCAL_TARGET
+            || participant.session_id != session_id
+            || participant.show_id != show_id
+        {
+            return Err("запрос возврата не соответствует активной сессии или показу".into());
+        }
+        if !participant.online {
+            return Err("Agent не подключён".into());
+        }
+        if !participant.locally_closed {
+            return Err("локальный показ Agent не закрыт".into());
+        }
+        begin_return(participant, intent_seq);
+        Ok(NavigationPlan::default())
+    }
+
+    pub fn restore_agent(&mut self, agent_id: &str) -> Result<NavigationPlan, String> {
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        let participant = active.participants.get(agent_id).ok_or("Agent не участвует в активном мероприятии")?;
+        self.request_return(agent_id, participant.session_id, participant.show_id, active.intent_seq)
+    }
+
+    pub fn return_state(&self, agent_id: &str) -> Option<ShowReturnState> {
+        let active = self.active.as_ref()?;
+        if active.closing {
+            return None;
+        }
+        let participant = active.participants.get(agent_id)?;
+        if participant.agent_id == LOCAL_TARGET || !participant.online || !participant.locally_closed {
+            return None;
+        }
+        let (phase, error) = match &participant.recovery {
+            Some(recovery) if recovery.phase == RecoveryPhase::WaitingMaterial => {
+                (ShowReturnPhase::WaitingMaterial, recovery.error.clone())
+            }
+            Some(recovery) if recovery.phase == RecoveryPhase::Failed => {
+                (ShowReturnPhase::Failed, recovery.error.clone().or_else(|| participant.error.clone()))
+            }
+            Some(recovery) => (ShowReturnPhase::Restoring, recovery.error.clone()),
+            None => (ShowReturnPhase::Ready, None)
+        };
+        Some(ShowReturnState {
+            show_id: participant.show_id,
+            intent_seq: active.intent_seq,
+            file: active.material.clone(),
+            position: active.target_slide.index(),
+            total: active.total_slides,
+            phase,
+            error
+        })
     }
 
     pub fn next(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
@@ -521,6 +608,17 @@ impl ShowCoordinator {
         if active.closing {
             return Err("группа показа закрывается".into());
         }
+        if active.kind == Some(MaterialKind::Image) {
+            let intent_seq = active.intent_seq.saturating_add(1);
+            let active = self.active.as_mut().expect("active checked");
+            active.intent_seq = intent_seq;
+            for participant in active.participants.values_mut() {
+                if participant.online && participant.agent_id != LOCAL_TARGET && participant.locally_closed {
+                    begin_return(participant, intent_seq);
+                }
+            }
+            return Ok(NavigationPlan::default());
+        }
         if !active.kind.is_some_and(MaterialKind::supports_navigation) {
             return Err("материал не поддерживает синхронизацию позиции".into());
         }
@@ -529,7 +627,8 @@ impl ShowCoordinator {
             .ok_or("целевая позиция неизвестна")?;
         // Ручная синхронизация должна дойти до Agent даже если последняя
         // известная позиция уже совпадает: чёрный экран PowerPoint сохраняет
-        // номер слайда, но не нормальное отображение.
+        // номер слайда, но не нормальное отображение. Локально закрытые показы
+        // восстанавливаются через тот же recovery, остальные участники не перезапускаются.
         self.change_target(number, true, true, now, next_operation)
     }
 
@@ -549,6 +648,9 @@ impl ShowCoordinator {
         let material_sha = active.material.sha256.clone();
         let mut plan = NavigationPlan::default();
         for participant in active.participants.values_mut() {
+            if force && participant.online && participant.agent_id != LOCAL_TARGET && participant.locally_closed {
+                begin_return(participant, intent_seq);
+            }
             // Shown старого материала не делает ожидание/Open нового материала
             // навигацией. Сверяем фактический show_id и SHA-256, иначе GoTo уйдёт
             // чужому показу и отменит ещё не выполненное восстановление.
@@ -684,12 +786,14 @@ impl ShowCoordinator {
         let idle_without_file = status.phase == PresentationPhase::Idle && status.file.is_none() && status.confirmed;
         let active_matches = self.active.as_ref().is_some_and(|active| {
             active.participants.get(agent_id).is_some_and(|participant| {
-                participant.show_id == status.show_id
-                    && (same_material(&active.material, status.file.as_ref()) || idle_without_file)
+                (participant.show_id == status.show_id
+                    && (same_material(&active.material, status.file.as_ref()) || idle_without_file))
+                    || (participant.locally_closed && initial_idle)
             })
         });
         if active_matches {
             let active = self.active.as_mut().expect("active checked");
+            let closing = active.closing;
             let participant = active.participants.get_mut(agent_id).expect("participant checked");
             if !session_matches(participant, status, trusted_session)
                 || !apply_status(participant, status, active.kind)
@@ -697,7 +801,10 @@ impl ShowCoordinator {
                 return plan;
             }
             if status.confirmed && status.phase == PresentationPhase::Shown {
+                participant.locally_closed = false;
                 active.started_at.get_or_insert(now);
+            } else if status.confirmed && status.phase == PresentationPhase::Idle && !closing {
+                participant.locally_closed = true;
             }
             update_total(&mut active.total_slides, active.kind, participant, status);
             if participant.phase == PresentationPhase::Shown {
@@ -798,7 +905,19 @@ impl ShowCoordinator {
             return plan;
         }
 
+        if desired && status.phase == PresentationPhase::Idle {
+            // Локальный Escape во время Open/навигации отменяет именно recovery.
+            // Иначе WaitingMaterial немедленно создал бы новый Open против воли пользователя.
+            participant.locally_closed = true;
+            participant.pending = None;
+            participant.inflight = None;
+            participant.recovery = None;
+            self.finish_active_if_closed();
+            return plan;
+        }
+
         if desired && status.phase == PresentationPhase::Shown {
+            participant.locally_closed = false;
             active.started_at.get_or_insert(now);
             match target {
                 ShowPosition::Single => {
@@ -1244,7 +1363,14 @@ impl ShowCoordinator {
             local.pending = None;
             local.inflight = None;
         }
-        self.finish_active_if_closed();
+        let only_local = self.active.as_ref().is_some_and(|active| {
+            active.participants.len() == 1 && active.participants.contains_key(LOCAL_TARGET)
+        });
+        if only_local {
+            self.active = None;
+        } else {
+            self.finish_active_if_closed();
+        }
     }
 
     /// Подтверждённое закрытие локального показа `show_id`. Событие другого
@@ -1271,9 +1397,10 @@ impl ShowCoordinator {
     fn finish_active_if_closed(&mut self) {
         let closed = self.retired.is_empty()
             && self.active.as_ref().is_some_and(|active| {
-                // Ни начальный Idle, ни освобождение retired A не завершают
-                // желаемый показ B: recovery снимается только его подтверждением.
-                !active.participants.is_empty()
+                // Локальный Idle не является намерением оператора завершить группу.
+                // Активное мероприятие снимается только после явного Close либо замены.
+                active.closing
+                    && !active.participants.is_empty()
                     && active.participants.values().all(|participant| {
                         participant.phase == PresentationPhase::Idle && participant.recovery.is_none()
                     })
@@ -1412,6 +1539,18 @@ impl ShowCoordinator {
             .count();
         Some((synced, total))
     }
+}
+
+fn begin_return(participant: &mut Participant, intent_seq: u64) {
+    if participant.recovery.as_ref().is_some_and(|recovery| recovery.phase != RecoveryPhase::Failed) {
+        return;
+    }
+    let mut recovery = RecoveryState::new(participant.session_id, intent_seq);
+    recovery.phase = RecoveryPhase::WaitingMaterial;
+    participant.recovery = Some(recovery);
+    participant.pending = None;
+    participant.inflight = None;
+    participant.error = None;
 }
 
 fn same_material(material: &FileMeta, status_file: Option<&FileMeta>) -> bool {
@@ -2041,7 +2180,10 @@ mod tests {
         c.on_status("a", &idle_without_file(10, 401, 3), now);
         assert_eq!(c.retired().count(), 0);
         c.on_status("a", &idle_without_file(20, 402, 4), now);
-        assert!(c.active().is_none(), "группа не остаётся навечно после Idle всех участников");
+        assert!(c.active().is_some(), "локальный Idle не завершает мероприятие");
+        assert!(c.active().unwrap().participants["a"].locally_closed);
+        c.close_active();
+        assert!(c.active().is_none(), "явное завершение оператором снимает уже закрытую группу");
     }
 
     #[test]
@@ -2621,7 +2763,12 @@ mod tests {
             assert!(c.next(Instant::now(), &mut next).is_err());
             assert!(c.prev(Instant::now(), &mut next).is_err());
             assert!(c.go_to(2, Instant::now(), &mut next).is_err());
-            assert!(c.synchronize(Instant::now(), &mut next).is_err());
+            let synchronization = c.synchronize(Instant::now(), &mut next);
+            if name == "image.png" {
+                assert!(synchronization.is_ok(), "синхронизация изображения восстанавливает отсутствующий показ");
+            } else {
+                assert!(synchronization.is_err());
+            }
             assert_eq!(c.active().unwrap().target_slide, before);
             let close = c.close_active();
             assert_eq!(close.close[0].position, ShowPosition::NotApplicable);
@@ -3097,5 +3244,187 @@ mod tests {
         c.on_status_reconciled("a", &idle_b, now, &mut next);
         assert!(c.active().is_none());
         assert_eq!(c.retired().count(), 0);
+    }
+
+    #[test]
+    fn stage7_return_all_local_exits_preserve_event_until_operator_close() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        c.on_status("b", &idle_without_file(20, 0, 2), now);
+        assert!(c.active().is_some());
+        assert!(c.active().unwrap().participants.values().all(|participant| participant.locally_closed));
+        assert!(c.recovery_requests().is_empty(), "Escape не запускает автоматический Open");
+        assert_eq!(c.return_state("a").unwrap().phase, ShowReturnPhase::Ready);
+        c.close_active();
+        assert!(c.active().is_none());
+    }
+
+    #[test]
+    fn stage7_return_agent_request_reopens_once_and_restores_latest_target() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        let mut id = 1500;
+        let mut next = || { id += 1; id };
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        let navigation = c.go_to(4, now, &mut next).unwrap();
+        for command in navigation.commands {
+            c.on_status(&command.agent_id, &status(command.show_id, 4, command.operation_id, 2), now);
+        }
+        c.on_status("a", &idle_without_file(10, 0, 3), now);
+        let intent = c.active().unwrap().intent_seq;
+        c.request_return("a", 1, 10, intent).unwrap();
+        c.request_return("a", 1, 10, intent).unwrap();
+        let requests = c.recovery_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].agent_id, "a");
+        assert_eq!(requests[0].file.sha256, file().sha256);
+        let open = c.recover_open(&requests[0], now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert!(c.recover_open(&requests[0], now, &mut next).open.is_empty(), "повтор не создаёт второй Open");
+        let operation = open.open[0].operation_id;
+        let shown = status(10, 1, operation, 4);
+        let goto = c.on_status_reconciled("a", &shown, now, &mut next);
+        assert_eq!(goto.commands.len(), 1);
+        assert_eq!(goto.commands[0].position, ShowPosition::Indexed(4));
+        let done = status(10, 4, goto.commands[0].operation_id, 5);
+        c.on_status_reconciled("a", &done, now, &mut next);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(!participant.locally_closed);
+        assert!(participant.recovery.is_none());
+        assert!(c.return_state("a").is_none());
+        assert_eq!(c.active().unwrap().participants["b"].phase, PresentationPhase::Shown);
+        assert!(c.active().unwrap().participants["b"].recovery.is_none());
+    }
+
+    #[test]
+    fn stage7_return_local_exit_survives_reconnect_without_automatic_open() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 3, 0, 1), now);
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+        let mut initial = PresentationStatus::idle();
+        initial.session_id = 2;
+        initial.state_seq = 1;
+        c.on_status("a", &initial, now);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.online && participant.locally_closed);
+        assert!(participant.recovery.is_none());
+        assert!(c.recovery_requests().is_empty());
+        assert!(c.request_return("a", 1, 10, 1).is_err(), "старая сессия не авторизует возврат");
+    }
+
+    #[test]
+    fn stage7_return_material_change_and_close_cancel_stale_requests() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        let mut id = 1600;
+        let mut next = || { id += 1; id };
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        c.request_return("a", 1, 10, 1).unwrap();
+        let old_open = c.recovery_requests().pop().unwrap();
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        assert!(c.request_return("a", 1, 10, 1).is_err());
+        assert!(c.recover_open(&old_open, now, &mut next).open.is_empty());
+        assert_eq!(c.active().unwrap().material, other_file());
+        assert!(c.return_state("a").is_none());
+
+        c.on_status("a", &idle_without_file(20, 0, 1), now);
+        c.request_return("a", 1, 20, 2).unwrap();
+        let waiting = c.recovery_requests().pop().unwrap();
+        c.close_active();
+        assert!(c.active().is_none());
+        assert!(c.recover_open(&waiting, now, &mut next).open.is_empty());
+        assert!(c.request_return("a", 1, 20, 2).is_err());
+    }
+
+    #[test]
+    fn stage7_return_controller_restore_and_sync_only_affect_participants() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        let mut id = 1700;
+        let mut next = || { id += 1; id };
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 1);
+        assert_eq!(sync.commands[0].agent_id, "b", "чёрный экран остальных участников по-прежнему исправляется");
+        let requests = c.recovery_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].agent_id, "a");
+        assert!(c.restore_agent("c").is_err(), "постороннее устройство не включается в мероприятие");
+        c.on_status("b", &idle_without_file(20, 0, 3), now);
+        c.restore_agent("b").unwrap();
+        let requests = c.recovery_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().any(|request| request.agent_id == "b"));
+        assert_eq!(c.active().unwrap().participants["a"].recovery.as_ref().unwrap().open_attempts, 0,
+            "восстановление b не перезапускает уже ожидающий показ a");
+
+        let image = FileMeta { sha256: "c".repeat(64), size: 3, name: "image.png".into() };
+        let mut images = ShowCoordinator::default();
+        images.start(5, image.clone(), vec![seed("a", 30), seed("b", 40)]);
+        for (agent, show) in [("a", 30), ("b", 40)] {
+            let mut shown = status(show, 1, 0, 1);
+            shown.file = Some(image.clone());
+            shown.current_slide = None;
+            images.on_status(agent, &shown, now);
+        }
+        let mut idle = idle_without_file(30, 0, 2);
+        idle.file = Some(image);
+        images.on_status("a", &idle, now);
+        let plan = images.synchronize(now, &mut next).unwrap();
+        assert!(plan.commands.is_empty());
+        let requests = images.recovery_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].agent_id, "a");
+        assert_eq!(requests[0].intent_seq, images.active().unwrap().intent_seq);
+    }
+
+    #[test]
+    fn stage7_return_escape_during_recovery_cancels_open_cycle() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        let mut id = 1800;
+        let mut next = || { id += 1; id };
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        c.request_return("a", 1, 10, 1).unwrap();
+        let request = c.recovery_requests().pop().unwrap();
+        assert_eq!(c.recover_open(&request, now, &mut next).open.len(), 1);
+        let idle = idle_without_file(10, 0, 3);
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert!(plan.open.is_empty() && plan.commands.is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.locally_closed);
+        assert!(participant.recovery.is_none());
+        assert!(c.recovery_requests().is_empty(), "локальный Escape не приводит к повторному Open");
+        assert!(c.recover_open(&request, now, &mut next).open.is_empty());
+    }
+
+    #[test]
+    fn stage7_return_material_change_closes_already_sent_return_open() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        let mut id = 1900;
+        let mut next = || { id += 1; id };
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        c.request_return("a", 1, 10, 1).unwrap();
+        let request = c.recovery_requests().pop().unwrap();
+        assert_eq!(c.recover_open(&request, now, &mut next).open.len(), 1);
+        let replacement = c.start(2, other_file(), vec![seed("a", 20)]);
+        assert_eq!(replacement.close.len(), 1);
+        assert_eq!(replacement.close[0].show_id, 10);
+        assert!(c.recover_open(&request, now, &mut next).open.is_empty());
+        assert_eq!(c.active().unwrap().material, other_file());
     }
 }
