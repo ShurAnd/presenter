@@ -253,6 +253,9 @@ pub struct ShowCoordinator {
     local_selected: bool,
     active: Option<ActiveShow>,
     retired: BTreeMap<(String, u64), RetiredShow>,
+    /// Отправленный автоматический Close retired-показа: (сессия, операция).
+    /// Повторная команда в той же сессии не отправляется до подтверждения.
+    retired_close_ops: BTreeMap<(String, u64), (u64, u64)>,
     /// Текущая авторизованная сессия Agent. Статусы других сессий не применяются.
     authorized: BTreeMap<String, u64>
 }
@@ -363,13 +366,25 @@ impl ShowCoordinator {
                 if participant.phase == PresentationPhase::Idle {
                     continue;
                 }
-                if !ids.contains(&agent_id) {
+                let excluded = !ids.contains(&agent_id);
+                if excluded {
                     push_close(&mut plan, &participant);
                 }
+                // Если Close уже ушёл в start-плане, recovery-тик не должен
+                // дублировать его. Запись в retired_close_ops сохраняется до
+                // подтверждённого Idle или смены авторизованной сессии.
+                let close_sent = excluded
+                    && participant.online
+                    && participant.phase != PresentationPhase::Idle;
+                let key = (agent_id, participant.show_id);
+                let session_id = participant.session_id;
                 self.retired.insert(
-                    (agent_id, participant.show_id),
+                    key.clone(),
                     RetiredShow { material: old.material.clone(), participant }
                 );
+                if close_sent {
+                    self.retired_close_ops.insert(key, (session_id, 0));
+                }
             }
         }
         self.active = Some(ActiveShow {
@@ -490,15 +505,33 @@ impl ShowCoordinator {
         active.target_slide = ShowPosition::Indexed(number);
         active.intent_seq = active.intent_seq.saturating_add(1);
         let intent_seq = active.intent_seq;
+        let material_sha = active.material.sha256.clone();
         let mut plan = NavigationPlan::default();
         for participant in active.participants.values_mut() {
+            // Shown старого материала не делает ожидание/Open нового материала
+            // навигацией. Сверяем фактический show_id и SHA-256, иначе GoTo уйдёт
+            // чужому показу и отменит ещё не выполненное восстановление.
+            let awaiting_actual = participant.recovery.is_some()
+                && participant.agent_id != LOCAL_TARGET
+                && !(participant.actual_show_id == Some(participant.show_id)
+                    && participant
+                        .actual_material
+                        .as_ref()
+                        .is_some_and(|file| file.sha256.eq_ignore_ascii_case(&material_sha)));
             if let Some(recovery) = participant.recovery.as_mut() {
                 recovery.intent_seq = intent_seq;
-                if participant.phase == PresentationPhase::Shown {
+                if !awaiting_actual && participant.phase == PresentationPhase::Shown {
                     recovery.phase = RecoveryPhase::Navigating;
                     recovery.error = None;
                     recovery.retry_at = None;
                 }
+            }
+            if awaiting_actual {
+                // Последняя цель уже сохранена в active.target_slide. Она будет
+                // применена после подтверждённого Shown актуального материала.
+                participant.pending = None;
+                participant.inflight = None;
+                continue;
             }
             if !participant.online || !participant.slide_sync {
                 continue;
@@ -566,6 +599,22 @@ impl ShowCoordinator {
             }
         }
         let trusted_session = self.authorized.get(agent_id) == Some(&status.session_id);
+        // Свежий процесс Agent начинает с подтверждённого Idle без show_id и
+        // FileMeta. Это доказывает отсутствие любых его показов, поэтому retired-
+        // записи именно этого Agent больше не могут быть живыми ресурсами.
+        let initial_idle = status.confirmed
+            && status.phase == PresentationPhase::Idle
+            && status.show_id == 0
+            && status.file.is_none();
+        if initial_idle {
+            let trusted = trusted_session || self.retired.iter().all(|((id, _), retired)| {
+                id != agent_id || !retired.participant.online
+            });
+            if trusted {
+                self.retired.retain(|(id, _), _| id != agent_id);
+                self.retired_close_ops.retain(|(id, _), _| id != agent_id);
+            }
+        }
         let recovering = self.active.as_ref().is_some_and(|active| {
             active.participants.get(agent_id).is_some_and(|participant| participant.recovery.is_some())
         });
@@ -788,7 +837,54 @@ impl ShowCoordinator {
         }
         if status.phase == PresentationPhase::Idle {
             self.retired.remove(&key);
+            self.retired_close_ops.remove(&key);
         }
+    }
+
+    /// Автоматическое закрытие retired-показов Agent, исключённого из активной
+    /// группы. Один Close на показ и сессию; повтор не отправляется, пока не
+    /// подтверждено освобождение или не сменилась авторизованная сессия.
+    pub fn retired_close_requests(&mut self, next_operation: &mut dyn FnMut() -> u64) -> Vec<SlideCommand> {
+        if self.active.as_ref().is_some_and(|active| active.closing) {
+            return Vec::new();
+        }
+        let active_ids: HashSet<String> = self
+            .active
+            .as_ref()
+            .map(|active| active.participants.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut pending = Vec::new();
+        for ((agent_id, show_id), retired) in &self.retired {
+            if retired.participant.agent_id == LOCAL_TARGET
+                || active_ids.contains(agent_id)
+                || !retired.participant.online
+                || retired.participant.phase == PresentationPhase::Idle
+            {
+                continue;
+            }
+            let session_id = retired.participant.session_id;
+            if self
+                .retired_close_ops
+                .get(&(agent_id.clone(), *show_id))
+                .is_some_and(|(tracked, _)| *tracked == session_id)
+            {
+                continue;
+            }
+            pending.push((agent_id.clone(), *show_id, session_id));
+        }
+        let mut commands = Vec::with_capacity(pending.len());
+        for (agent_id, show_id, session_id) in pending {
+            let operation_id = next_operation();
+            self.retired_close_ops.insert((agent_id.clone(), show_id), (session_id, operation_id));
+            commands.push(SlideCommand {
+                agent_id,
+                session_id,
+                show_id,
+                operation_id,
+                position: ShowPosition::NotApplicable
+            });
+        }
+        commands
     }
 
     pub fn recovery_requests(&self) -> Vec<OpenCommand> {
@@ -1157,6 +1253,7 @@ impl ShowCoordinator {
             }
         }
         self.retired.retain(|(id, _), _| id != agent_id);
+        self.retired_close_ops.retain(|(id, _), _| id != agent_id);
     }
 
     pub fn on_offline(&mut self, agent_id: &str, session_id: u64) {
@@ -2275,26 +2372,26 @@ mod tests {
     }
 
     #[test]
-    fn agent_restart_idle_does_not_erase_retired_possibly_live_show() {
-        let mut c = coordinator(false);
+    fn agent_restart_initial_idle_releases_only_that_agents_retired_shows() {
+        let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 4, 0, 1), now);
-        c.start(2, other_file(), vec![seed("a", 20)]);
+        c.on_status("b", &status(20, 2, 0, 1), now);
         c.on_offline("a", 1);
+        c.on_offline("b", 1);
+        // B исключён из новой группы; A продолжает с новым материалом.
+        c.start(2, other_file(), vec![seed("a", 30)]);
         c.authorize_session("a", 2);
         let mut initial = idle_without_file(0, 0, 1);
         initial.session_id = 2;
-        c.on_status("a", &initial, now);
-        assert_eq!(c.retired().count(), 1,
-            "без подтверждения show_id сведения о возможном ресурсе сохраняются");
-        let close = c.close_active();
-        assert_eq!(close.close.len(), 1);
-        assert_eq!(close.close[0].show_id, 10);
-        assert_eq!(close.close[0].session_id, 2, "закрытие прежнего показа идёт в новую сессию");
-        let mut released = idle_without_file(10, 900, 2);
-        released.session_id = 2;
-        c.on_status("a", &released, now);
-        assert_eq!(c.retired().count(), 0);
+        let mut id = 880;
+        let mut next = || { id += 1; id };
+        let plan = c.on_status_reconciled("a", &initial, now, &mut next);
+        assert!(plan.commands.is_empty() && plan.close.is_empty() && plan.open.is_empty());
+        assert_eq!(c.retired().count(), 1, "Idle A не освобождает retired B");
+        assert!(c.retired().all(|old| old.participant.agent_id == "b"));
+        assert_eq!(c.active().unwrap().participants["a"].state(1), SlideSyncState::WaitingMaterial);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
     }
 
     #[test]
@@ -2593,5 +2690,197 @@ mod tests {
         let reopened = c.on_status_reconciled("a", &shown, now, &mut next);
         assert!(reopened.commands.is_empty(), "Single не получает GoToSlide");
         assert_eq!(c.active().unwrap().participants["a"].state(ShowPosition::Single), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn stage7_target_change_while_waiting_material_is_applied_after_actual_shown() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.on_offline("a", 1);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut id = 1000;
+        let mut next = || { id += 1; id };
+        let mut old = status(10, 2, 0, 2);
+        old.session_id = 2;
+        let waiting = c.on_status_reconciled("a", &old, now, &mut next);
+        assert!(waiting.commands.is_empty() && waiting.open.is_empty());
+        assert_eq!(
+            c.active().unwrap().participants["a"].recovery.as_ref().unwrap().phase,
+            RecoveryPhase::WaitingMaterial
+        );
+
+        let changed = c.go_to(6, now, &mut next).unwrap();
+        assert!(changed.commands.is_empty(), "GoTo старому show_id не отправляется");
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(6));
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.recovery.as_ref().unwrap().phase, RecoveryPhase::WaitingMaterial);
+        assert!(participant.pending.is_none());
+
+        // Поздний Shown прежнего материала не превращает ожидание в Navigating.
+        let mut late_old = status(10, 2, 0, 3);
+        late_old.session_id = 2;
+        let late = c.on_status_reconciled("a", &late_old, now, &mut next);
+        assert!(late.commands.is_empty());
+        assert_eq!(
+            c.active().unwrap().participants["a"].recovery.as_ref().unwrap().phase,
+            RecoveryPhase::WaitingMaterial
+        );
+
+        let request = c.recovery_requests().pop().expect("ожидание актуального материала");
+        assert_eq!(request.intent_seq, c.active().unwrap().intent_seq);
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert_eq!(open.open[0].show_id, 20);
+
+        let mut shown = status(20, 1, open.open[0].operation_id, 4);
+        shown.session_id = 2;
+        shown.file = Some(other_file());
+        let sync = c.on_status_reconciled("a", &shown, now, &mut next);
+        assert_eq!(sync.commands.len(), 1, "после Shown B применяется последняя цель");
+        assert_eq!(sync.commands[0].show_id, 20);
+        assert_eq!(sync.commands[0].position, 6);
+        assert_eq!(sync.commands[0].session_id, 2);
+    }
+
+    #[test]
+    fn stage7_excluded_offline_agent_closes_retired_show_without_reopening() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 3, 0, 1), now);
+        c.on_status("b", &status(20, 5, 0, 1), now);
+        c.on_offline("a", 1);
+        // A исключён из новой группы, B продолжает с новым материалом.
+        c.start(2, other_file(), vec![seed("b", 30)]);
+        c.authorize_session("a", 2);
+        let mut id = 1100;
+        let mut next = || { id += 1; id };
+        assert!(c.recovery_requests().is_empty(), "исключённому Agent не отправляется Open");
+        let closes = c.retired_close_requests(&mut next);
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0].agent_id, "a");
+        assert_eq!(closes[0].show_id, 10);
+        assert_eq!(closes[0].session_id, 2);
+        assert!(c.retired_close_requests(&mut next).is_empty(), "Close не дублируется до подтверждения");
+
+        let active = c.active().unwrap();
+        assert!(active.participants.contains_key("b"));
+        assert_eq!(active.participants["b"].show_id, 30);
+        assert_eq!(active.participants["b"].phase, PresentationPhase::Preparing);
+
+        let mut released = idle_without_file(10, closes[0].operation_id, 2);
+        released.session_id = 2;
+        c.on_status("a", &released, now);
+        assert!(c.retired().all(|old| old.participant.agent_id == "b"));
+        assert!(c.active().is_some(), "активный показ B не затронут");
+        assert!(c.active().unwrap().participants.contains_key("b"));
+    }
+
+    #[test]
+    fn stage7_online_excluded_agent_close_is_not_duplicated_by_recovery_tick() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.on_status("b", &status(20, 2, 0, 1), now);
+        let plan = c.start(2, other_file(), vec![seed("b", 30)]);
+        assert!(plan.close.iter().any(|command| command.agent_id == "a" && command.show_id == 10));
+        let mut id = 1150;
+        let mut next = || { id += 1; id };
+        assert!(c.retired_close_requests(&mut next).is_empty(), "Close из start-плана уже отправлен");
+
+        // После смены сессии прежний Close не подтверждён — команда повторяется.
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let closes = c.retired_close_requests(&mut next);
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0].agent_id, "a");
+        assert_eq!(closes[0].session_id, 2);
+    }
+
+    #[test]
+    fn stage7_restarted_agent_opens_current_material_and_restores_latest_target() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        let mut id = 1200;
+        let mut next = || { id += 1; id };
+        c.on_offline("a", 1);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        c.on_offline("a", 1);
+        c.go_to(3, now, &mut next).unwrap();
+        c.authorize_session("a", 2);
+
+        // Перезапущенный Agent с тем же профилем и кэшем начинает с Idle 0.
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        let plan = c.on_status_reconciled("a", &initial, now, &mut next);
+        assert!(plan.commands.is_empty() && plan.open.is_empty());
+        assert_eq!(c.retired().count(), 0, "прежний процесс Agent больше не держит показ");
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+
+        let request = c.recovery_requests().pop().expect("ожидание материала в кэше");
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert_eq!(open.open[0].show_id, 20);
+        let mut shown = status(20, 1, open.open[0].operation_id, 2);
+        shown.session_id = 2;
+        shown.file = Some(other_file());
+        let goto = c.on_status_reconciled("a", &shown, now, &mut next);
+        assert_eq!(goto.commands.len(), 1);
+        assert_eq!(goto.commands[0].position, 3);
+        let mut done = status(20, 3, goto.commands[0].operation_id, 3);
+        done.session_id = 2;
+        done.file = Some(other_file());
+        c.on_status_reconciled("a", &done, now, &mut next);
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+        assert_eq!(c.sync_summary(), Some((1, 1)));
+    }
+
+    #[test]
+    fn stage7_multiple_close_commands_for_one_agent_keep_separate_operations() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 4, 0, 1), now);
+        c.on_offline("a", 1);
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        c.on_offline("a", 1);
+        c.close_active();
+        c.authorize_session("a", 2);
+        let mut id = 1300;
+        let mut next = || { id += 1; id };
+        let mut old = status(10, 4, 0, 2);
+        old.session_id = 2;
+        let close = c.on_status_reconciled("a", &old, now, &mut next);
+        assert_eq!(close.close.len(), 2, "закрываются фактический A и ожидаемый B");
+        let mut operations = BTreeMap::new();
+        for command in &close.close {
+            operations.insert(command.show_id, command.operation_id);
+        }
+        assert_eq!(operations.len(), 2);
+        assert_ne!(operations[&10], operations[&20], "у каждого Close своя операция");
+        let recovery = c.active().unwrap().participants["a"].recovery.as_ref().unwrap();
+        assert_eq!(recovery.phase, RecoveryPhase::Closing);
+        assert!(recovery.close_operations.contains_key(&10));
+        assert!(recovery.close_operations.contains_key(&20));
+
+        let mut idle_a = idle_without_file(10, 1401, 3);
+        idle_a.session_id = 2;
+        let after_a = c.on_status_reconciled("a", &idle_a, now, &mut next);
+        assert!(after_a.close.iter().all(|command| command.show_id != 20),
+            "освобождение A не подтверждает и не дублирует Close B");
+        assert!(c.active().is_some());
+        let recovery = c.active().unwrap().participants["a"].recovery.as_ref().unwrap();
+        assert!(recovery.close_operations.contains_key(&10), "операция A не потеряна");
+        assert!(recovery.close_operations.contains_key(&20));
+
+        let mut idle_b = idle_without_file(20, 1402, 4);
+        idle_b.session_id = 2;
+        c.on_status_reconciled("a", &idle_b, now, &mut next);
+        assert!(c.active().is_none());
+        assert_eq!(c.retired().count(), 0);
     }
 }

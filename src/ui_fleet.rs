@@ -1380,6 +1380,14 @@ impl App {
     }
 
     fn fleet_recovery_tick(&mut self) {
+        // Agent, исключённый из новой группы, мог остаться offline со старым
+        // показом. После reconnect закрываем именно его retired-показ, не
+        // открывая на исключённом устройстве актуальный материал.
+        let mut close_next = || next_presentation_id();
+        let retired_closes = self.show_control.retired_close_requests(&mut close_next);
+        if !retired_closes.is_empty() {
+            self.dispatch_close_targets(retired_closes, Instant::now());
+        }
         let requests = self.show_control.recovery_requests();
         if requests.is_empty() {
             return;
