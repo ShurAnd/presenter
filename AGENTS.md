@@ -61,7 +61,7 @@ PowerPoint по командам Controller.
 | Vinteo | `src/vinteo/`, `src/ui_vinteo.rs` |
 | Профили и пути данных | `src/profile.rs`, `src/config.rs` |
 | Предпросмотр оператора (этап 5.2.1) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
-| Raster-подготовка и Fleet-передача (7.IMG.2) | `src/raster.rs`, `src/fleet/raster.rs`, `src/fleet/sync.rs`, `src/fleet/transfer.rs` |
+| Raster: подготовка, передача и показ (7.IMG.2–7.IMG.3) | `src/raster.rs`, `src/fleet/raster.rs`, `src/fleet/sync.rs`, `src/fleet/transfer.rs`, `src/agent_raster.rs`, `src/agent_show.rs` |
 | Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
@@ -89,9 +89,10 @@ PowerPoint по командам Controller.
 - `src/preview.rs` — ключ `(SHA-256, слайд, назначение, профиль, формат, версия)`,
   кэш `preview-cache/v1/…`, очередь Current → Next → Previous → Other → Thumbnail,
   состояния NotRequested/Queued/Generating/Ready/Failed/Unavailable, LRU-текстуры.
-  7.IMG.1 добавляет точечный полноразмерный PNG для будущего Raster Agent через тот же
+  7.IMG.1 добавляет точечный полноразмерный PNG для Raster Agent через тот же
   COM/worker; готовность подтверждается декодированием, размерами и SHA-256 без
-  GPU-текстуры. API и проверки — `docs/design/STAGE7_IMG_PROGRESS.md`.
+  GPU-текстуры. 7.IMG.3 показывает эти PNG на Agent через `src/agent_raster.rs`.
+  API и проверки — `docs/design/STAGE7_IMG_PROGRESS.md`.
 - `src/preview_app.rs` — связь с `ShowCoordinator`, COM-события, `PreviewWorker`,
   временная диагностическая панель на вкладке «Презентации».
 - `src/ppt.rs` — `Req::PreviewOpen/Export/Close`, отдельный документ без
@@ -189,7 +190,8 @@ PowerPoint по командам Controller.
   принудительная ручная синхронизация PowerPoint после чёрного экрана (8.2),
   причины, реальный smoke и ограничения.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
-  передача и manifest 7.IMG.2, проверки и API для 7.IMG.3.
+  передача и manifest 7.IMG.2, RasterRuntime и протокол 7.IMG.3, проверки и
+  точки интеграции 7.IMG.4–7.IMG.5.
 - `docs/testing/STAGE5_2_3.md` — испытания 5.2.3 и честный список SKIP.
 - `docs/testing/FLEET_LAB.md` — локальный стенд и ручные сценарии.
 - `docs/backlog.md` — технический долг и открытые задачи.
@@ -309,6 +311,15 @@ PowerPoint по командам Controller.
   изменены. Runtime показа последовательности PNG относится к 7.IMG.3 и не начат.
   Целевые тесты, `cargo check --all-targets` и реальный smoke с одним loopback Agent
   PASS. Подробности, состояния и API 7.IMG.3 — `docs/design/STAGE7_IMG_PROGRESS.md`.
+- 7.IMG.3 реализует удалённый показ PowerPoint как последовательности PNG без
+  PowerPoint/COM на Agent: `DisplayMode` отдельно от `MaterialKind`, capability
+  `raster_show` отдельно от приёма PNG `raster_slides`, команда `OpenRaster`,
+  `RasterRuntime` с одним worker, pin/unpin проверенного PNG, ограниченным кэшем
+  текстур и latest-desired; локальная навигация Agent заблокирована, TopMost и
+  минимизация сохранены. Старые Agent остаются Native; reconnect/restart Raster
+  не подменяется Native, полное восстановление — 7.IMG.5. Protocol 4 и `.fleet` 2
+  не изменены. Целевые тесты и реальный smoke на одном lab Agent — PASS.
+  Подробности — `docs/design/STAGE7_IMG_PROGRESS.md`.
 
 ## Правила разработки
 

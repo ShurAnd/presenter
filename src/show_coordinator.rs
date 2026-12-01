@@ -1,12 +1,15 @@
 use crate::fleet::protocol::{
     FileMeta, PresentationFocus, PresentationPhase, PresentationStatus, ShowReturnPhase, ShowReturnState
 };
-use crate::material::{MaterialKind, ShowPosition};
+use crate::material::{DisplayMode, MaterialKind, ShowPosition};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub const LOCAL_TARGET: &str = "controller-local";
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
+/// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
+const RASTER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECOVERY_OPENS: u8 = 3;
 const MAX_RETIRED_CLOSE_SENDS: u8 = 3;
@@ -96,6 +99,11 @@ pub struct Participant {
     pub session_id: u64,
     pub show_id: u64,
     pub slide_sync: bool,
+    /// Способ показа, выбранный для этого участника. У локального Controller
+    /// всегда Native; удалённые участники могут использовать Raster.
+    pub display_mode: DisplayMode,
+    /// Фактический способ из последнего подтверждённого статуса Agent.
+    pub actual_display_mode: Option<DisplayMode>,
     pub online: bool,
     pub phase: PresentationPhase,
     pub current_position: Option<ShowPosition>,
@@ -117,12 +125,14 @@ pub struct Participant {
 }
 
 impl Participant {
-    fn new(seed: ParticipantSeed) -> Self {
+    fn new(seed: ParticipantSeed, display_mode: DisplayMode) -> Self {
         Self {
             agent_id: seed.agent_id,
             session_id: seed.session_id,
             show_id: seed.show_id,
             slide_sync: seed.slide_sync,
+            display_mode,
+            actual_display_mode: None,
             online: true,
             phase: PresentationPhase::Preparing,
             current_position: None,
@@ -151,6 +161,13 @@ impl Participant {
                 RecoveryPhase::Closing => {},
                 _ => return SlideSyncState::Recovering,
             }
+        }
+        if self.phase == PresentationPhase::Shown
+            && self
+                .actual_display_mode
+                .is_some_and(|actual| actual != self.display_mode)
+        {
+            return SlideSyncState::OutOfSync;
         }
         if target == ShowPosition::Single {
             return match self.phase {
@@ -224,7 +241,8 @@ pub struct OpenCommand {
     pub show_id: u64,
     pub operation_id: u64,
     pub intent_seq: u64,
-    pub file: FileMeta
+    pub file: FileMeta,
+    pub display_mode: DisplayMode
 }
 
 #[derive(Clone, Debug, Default)]
@@ -240,6 +258,9 @@ pub struct ActiveShow {
     pub group_id: u64,
     pub material: FileMeta,
     pub kind: Option<MaterialKind>,
+    /// Способ показа удалённых участников этой группы. Локальный Controller
+    /// остаётся Native; поле хранится для восстановления и интерфейса.
+    pub display_mode: DisplayMode,
     pub participants: BTreeMap<String, Participant>,
     /// Прежнее имя поля сохранено для компактной миграции; тип описывает
     /// слайд, страницу, одиночный материал или отсутствие позиции.
@@ -375,9 +396,28 @@ impl ShowCoordinator {
             .any(|(agent_id, retired_show)| agent_id == LOCAL_TARGET && *retired_show == show_id)
     }
 
+    #[allow(dead_code)] // удобный Native-вход; UI использует start_with_mode
     pub fn start(&mut self, group_id: u64, material: FileMeta, seeds: Vec<ParticipantSeed>) -> StartPlan {
+        self.start_with_mode(group_id, material, seeds, DisplayMode::Native)
+    }
+
+    /// Запуск группы с выбранным способом показа удалённых участников.
+    /// Локальный Controller всегда остаётся Native; Raster применим только к
+    /// PowerPoint. Изменение режима во время активного показа не выполняется.
+    pub fn start_with_mode(
+        &mut self,
+        group_id: u64,
+        material: FileMeta,
+        seeds: Vec<ParticipantSeed>,
+        display_mode: DisplayMode,
+    ) -> StartPlan {
         let ids: HashSet<String> = seeds.iter().map(|seed| seed.agent_id.clone()).collect();
         let kind = MaterialKind::from_name(&material.name);
+        let remote_mode = if kind == Some(MaterialKind::PowerPoint) {
+            display_mode
+        } else {
+            DisplayMode::Native
+        };
         let mut plan = StartPlan::default();
         if let Some(old) = self.active.take() {
             for (agent_id, mut participant) in old.participants {
@@ -422,7 +462,18 @@ impl ShowCoordinator {
             group_id,
             material,
             kind,
-            participants: seeds.into_iter().map(|seed| (seed.agent_id.clone(), Participant::new(seed))).collect(),
+            display_mode: remote_mode,
+            participants: seeds
+                .into_iter()
+                .map(|seed| {
+                    let mode = if seed.agent_id == LOCAL_TARGET {
+                        DisplayMode::Native
+                    } else {
+                        remote_mode
+                    };
+                    (seed.agent_id.clone(), Participant::new(seed, mode))
+                })
+                .collect(),
             target_slide: kind.map_or(ShowPosition::NotApplicable, MaterialKind::initial_position),
             total_slides: None,
             started_at: None,
@@ -518,6 +569,9 @@ impl ShowCoordinator {
         if !participant.locally_closed {
             return Err("локальный показ Agent не закрыт".into());
         }
+        if participant.display_mode == DisplayMode::Raster {
+            return Err("Возврат Raster после локального выхода появится на этапе 7.IMG.5".into());
+        }
         begin_return(participant, intent_seq);
         Ok(NavigationPlan::default())
     }
@@ -553,6 +607,7 @@ impl ShowCoordinator {
             file: active.material.clone(),
             position: active.target_slide.index(),
             total: active.total_slides,
+            display_mode: participant.display_mode,
             phase,
             error
         })
@@ -640,7 +695,6 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
-        let timeout = SLIDE_CONFIRM_TIMEOUT;
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         active.target_slide = ShowPosition::Indexed(number);
         active.intent_seq = active.intent_seq.saturating_add(1);
@@ -702,6 +756,11 @@ impl ShowCoordinator {
                 continue;
             }
             let operation_id = next_operation();
+            let timeout = if participant.display_mode == DisplayMode::Raster {
+                RASTER_CONFIRM_TIMEOUT
+            } else {
+                SLIDE_CONFIRM_TIMEOUT
+            };
             participant.pending = Some(PendingSlide {
                 operation_id,
                 target_slide: number,
@@ -1120,7 +1179,8 @@ impl ShowCoordinator {
             show_id: participant.show_id,
             operation_id: 0,
             intent_seq: active.intent_seq,
-            file: active.material.clone()
+            file: active.material.clone(),
+            display_mode: participant.display_mode
         }).collect()
     }
 
@@ -1140,6 +1200,18 @@ impl ShowCoordinator {
             return plan;
         }
         let Some(recovery) = participant.recovery.as_mut() else { return plan };
+        if participant.display_mode == DisplayMode::Raster {
+            // 7.IMG.5 добавит восстановление Raster после restart/reconnect.
+            // До этого нельзя отправлять Native Open участнику Raster.
+            recovery.phase = RecoveryPhase::Failed;
+            recovery.operation_id = None;
+            recovery.retry_at = None;
+            recovery.error = Some(
+                "Восстановление Raster после перезапуска Agent появится на этапе 7.IMG.5".into(),
+            );
+            participant.error = recovery.error.clone();
+            return plan;
+        }
         if recovery.phase != RecoveryPhase::WaitingMaterial
             || recovery.intent_seq != request.intent_seq
             || recovery.retry_at.is_some_and(|deadline| now < deadline)
@@ -1601,6 +1673,8 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
     };
     participant.state_seq = status.state_seq.max(participant.state_seq);
     participant.phase = status.phase;
+    participant.actual_display_mode =
+        (status.phase != PresentationPhase::Idle).then_some(status.display_mode);
     participant.online = status.confirmed;
     participant.current_position = current_position;
     participant.total_slides = status.total_slides;
@@ -1608,6 +1682,15 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
     participant.actual_show_id = (status.show_id != 0).then_some(status.show_id);
     participant.actual_material = status.file.clone();
     participant.error = status.error.clone();
+    if status.phase == PresentationPhase::Shown && status.display_mode != participant.display_mode {
+        participant.error.get_or_insert_with(|| {
+            format!(
+                "Agent показывает материал способом «{}» вместо выбранного «{}»",
+                status.display_mode.label(),
+                participant.display_mode.label()
+            )
+        });
+    }
     if let Some(pending) = participant.pending.as_mut() {
         if pending.operation_id == status.operation_id {
             pending.accepted = true;
@@ -1724,6 +1807,115 @@ mod tests {
         status.state_seq = seq;
         status.file = Some(file());
         status
+    }
+
+    fn raster_status(show_id: u64, slide: u32, operation: u64, seq: u64) -> PresentationStatus {
+        let mut status = status(show_id, slide, operation, seq);
+        status.display_mode = DisplayMode::Raster;
+        status
+    }
+
+    #[test]
+    fn raster_mode_is_group_wide_for_remote_but_local_stays_native() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_mode(
+            1,
+            file(),
+            vec![seed("a", 10), seed("b", 20), show_coordinator_local_seed(30)],
+            DisplayMode::Raster,
+        );
+        let active = c.active().unwrap();
+        assert_eq!(active.display_mode, DisplayMode::Raster);
+        assert_eq!(active.participants["a"].display_mode, DisplayMode::Raster);
+        assert_eq!(active.participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(
+            active.participants[LOCAL_TARGET].display_mode,
+            DisplayMode::Native
+        );
+    }
+
+    #[test]
+    fn raster_status_is_visible_and_uses_a_longer_transition_timeout() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Raster));
+        let mut id = 100;
+        let mut next = || { id += 1; id };
+        let plan = c.go_to(2, now, &mut next).unwrap();
+        assert_eq!(plan.commands.len(), 1);
+        let pending = c.active().unwrap().participants["a"].pending.as_ref().unwrap();
+        assert!(
+            pending.deadline >= now + Duration::from_secs(20),
+            "передача PNG не должна обрываться таймаутом COM-навигации"
+        );
+    }
+
+    #[test]
+    fn manual_sync_forces_raster_goto_and_refreshes_confirmation() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        let mut id = 200;
+        let mut next = || { id += 1; id };
+        assert!(c.go_to(1, now, &mut next).unwrap().commands.is_empty());
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 1);
+        assert_eq!(sync.commands[0].position, ShowPosition::Indexed(1));
+    }
+
+    #[test]
+    fn native_status_cannot_claim_raster_participant_is_synchronized() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Native));
+        assert_eq!(participant.state(1), SlideSyncState::OutOfSync);
+        assert!(participant.error.as_deref().unwrap_or("").contains("PowerPoint"));
+    }
+
+    #[test]
+    fn raster_recovery_never_sends_a_native_open() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        let active = c.active.as_mut().unwrap();
+        let intent_seq = active.intent_seq;
+        let participant = active.participants.get_mut("a").unwrap();
+        let mut recovery = RecoveryState::new(1, intent_seq);
+        recovery.phase = RecoveryPhase::WaitingMaterial;
+        participant.recovery = Some(recovery);
+        let request = OpenCommand {
+            agent_id: "a".into(),
+            session_id: 1,
+            show_id: 10,
+            operation_id: 0,
+            intent_seq,
+            file: file(),
+            display_mode: DisplayMode::Raster,
+        };
+        let mut id = 300;
+        let mut next = || { id += 1; id };
+        let plan = c.recover_open(&request, now, &mut next);
+        assert!(plan.open.is_empty(), "Raster не открывается Native-командой");
+        let recovery = c.active().unwrap().participants["a"].recovery.as_ref().unwrap();
+        assert_eq!(recovery.phase, RecoveryPhase::Failed);
+        assert!(recovery.error.as_deref().unwrap_or("").contains("7.IMG.5"));
+    }
+
+    fn show_coordinator_local_seed(show_id: u64) -> ParticipantSeed {
+        ParticipantSeed {
+            agent_id: LOCAL_TARGET.into(),
+            session_id: 0,
+            show_id,
+            slide_sync: true,
+        }
     }
 
     #[test]
@@ -2420,7 +2612,7 @@ mod tests {
     #[test]
     fn sync_state_is_only_for_confirmed_shown_slide() {
         fn participant(phase: PresentationPhase) -> Participant {
-            let mut participant = Participant::new(seed("a", 10));
+            let mut participant = Participant::new(seed("a", 10), DisplayMode::Native);
             participant.phase = phase;
             participant.current_position = position(1);
             participant

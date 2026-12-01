@@ -145,6 +145,7 @@ pub(crate) fn test_app() -> App {
             got_state: false,
             version_hidden: false,
             selected: None,
+            remote_display: material::DisplayMode::Native,
             health_open: false,
             help_open: false,
             media_hover: None,

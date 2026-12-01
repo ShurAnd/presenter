@@ -287,7 +287,36 @@ impl AgentHandle {
     ) -> std::sync::mpsc::Receiver<Result<super::transfer::RasterCandidate, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let unavailable = self.cache_jobs.as_ref().is_none_or(|jobs| {
-            jobs.send(CacheJob::ResolveRaster { query, reply: tx.clone() }).is_err()
+            jobs.send(CacheJob::ResolveRaster { query, reply: tx.clone(), pinned: false }).is_err()
+        });
+        if unavailable {
+            let _ = tx.send(Err("worker кэша не запущен".into()));
+        }
+        rx
+    }
+
+    /// Дешёвый клонируемый доступ к cache worker для фонового RasterRuntime.
+    pub(crate) fn raster_resolver(&self) -> RasterResolver {
+        RasterResolver { jobs: self.cache_jobs.clone() }
+    }
+}
+
+/// Отдельный от AgentHandle клон-канал: его Drop не останавливает Agent.
+#[derive(Clone)]
+pub(crate) struct RasterResolver {
+    jobs: Option<tokio::sync::mpsc::UnboundedSender<CacheJob>>
+}
+
+impl RasterResolver {
+    /// Возвращает проверенный PNG уже удержанным от вытеснения. Вызывающий
+    /// обязан снять pin после завершения чтения и декодирования.
+    pub(crate) fn resolve_pinned(
+        &self,
+        query: RasterSlideQuery,
+    ) -> std::sync::mpsc::Receiver<Result<super::transfer::RasterCandidate, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let unavailable = self.jobs.as_ref().is_none_or(|jobs| {
+            jobs.send(CacheJob::ResolveRaster { query, reply: tx.clone(), pinned: true }).is_err()
         });
         if unavailable {
             let _ = tx.send(Err("worker кэша не запущен".into()));
@@ -367,6 +396,8 @@ enum CacheJob {
     ResolveRaster {
         query: RasterSlideQuery,
         reply: std::sync::mpsc::Sender<Result<super::transfer::RasterCandidate, String>>,
+        /// RasterRuntime удерживает объект от вытеснения до конца декодирования.
+        pinned: bool
     },
     Stop,
 }
@@ -436,7 +467,9 @@ fn presentation_command_failure(session_id: u64, command: &PresentationCommand, 
     status.operation_id = command.operation_id();
     status.show_id = command.show_id();
     status.phase = PresentationPhase::Failed;
-    if let PresentationCommand::Open { file, .. } = command {
+    if let PresentationCommand::Open { file, .. }
+        | PresentationCommand::OpenRaster { file, .. } = command
+    {
         status.file = Some(file.clone());
     }
     status.error = Some(reason.into());
@@ -561,7 +594,7 @@ fn cache_worker(
                 };
                 let _ = reply.send(result);
             }
-            CacheJob::ResolveRaster { query, reply } => {
+            CacheJob::ResolveRaster { query, reply, pinned } => {
                 let candidate = {
                     let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
                     cache.raster_candidate(&query)
@@ -574,11 +607,18 @@ fn cache_worker(
                         &stop,
                     ) {
                         Ok(true) => {
-                            let current = {
-                                let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-                                cache.raster_path_current(&query, &candidate.path)
+                            let verified = {
+                                let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                                if cache.raster_path_current(&query, &candidate.path) {
+                                    if pinned {
+                                        cache.pin(&candidate.metadata.image_sha256);
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
                             };
-                            if current {
+                            if verified {
                                 Ok(candidate)
                             } else {
                                 Err("Raster-контекст изменился во время проверки PNG".into())
@@ -593,7 +633,12 @@ fn cache_worker(
                     },
                     Err(e) => Err(e),
                 };
-                let _ = reply.send(result);
+                if let Err(std::sync::mpsc::SendError(Ok(candidate))) = reply.send(result) {
+                    if pinned {
+                        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.unpin(&candidate.metadata.image_sha256);
+                    }
+                }
             }
             CacheJob::Stop => break,
         }
@@ -2232,6 +2277,7 @@ fn capabilities() -> AgentCapabilities {
         slide_sync: true,
         show_return: true,
         raster_slides: true,
+        raster_show: true,
         remote_show_materials: vec![
             crate::material::MaterialKind::PowerPoint,
             crate::material::MaterialKind::Pdf,

@@ -372,6 +372,7 @@ struct ParticipantView {
     agent_id: String,
     name: String,
     phase: PresentationPhase,
+    display_mode: Option<crate::material::DisplayMode>,
     actual_material: Option<String>,
     actual: Option<crate::material::ShowPosition>,
     total: Option<u32>,
@@ -389,6 +390,7 @@ struct GroupView {
     material: String,
     sha256: String,
     kind: Option<crate::material::MaterialKind>,
+    display_mode: crate::material::DisplayMode,
     target: u32,
     total: Option<u32>,
     closing: bool,
@@ -461,6 +463,7 @@ impl App {
                 agent_id: participant.agent_id.clone(),
                 name,
                 phase: participant.phase,
+                display_mode: participant.actual_display_mode.or(Some(participant.display_mode)),
                 actual_material: participant.actual_material.as_ref().map(|file| file.name.clone()),
                 actual: participant.current_position,
                 total: participant.total_slides,
@@ -490,6 +493,7 @@ impl App {
                     agent_id: p.agent_id.clone(),
                     name,
                     phase: p.phase,
+                    display_mode: p.actual_display_mode.or(Some(p.display_mode)),
                     actual_material: p.actual_material.as_ref().map(|file| file.name.clone()),
                     actual: p.current_position,
                     total: p.total_slides,
@@ -511,6 +515,11 @@ impl App {
             material: active.material.name.clone(),
             sha256: active.material.sha256.clone(),
             kind: active.kind,
+            display_mode: if active.participants.keys().any(|id| id != LOCAL_TARGET) {
+                active.display_mode
+            } else {
+                crate::material::DisplayMode::Native
+            },
             target: active.target_slide.index().unwrap_or(0),
             total: active.total_slides,
             closing: active.closing,
@@ -664,8 +673,69 @@ impl App {
                 );
             }
         });
+        if let Some(id) = self.ui.selected {
+            let kind = view
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .and_then(|item| crate::material::MaterialKind::from_name(&item.name));
+            self.display_mode_selector(ui, id, kind);
+        }
         ui.add_space(3.0);
         self.list(ui, view);
+    }
+
+    /// Минимальный выбор способа удалённого показа. Локальный Controller всегда
+    /// Native; переключатель относится только к удалённым участникам и
+    /// недоступен во время активного показа.
+    fn display_mode_selector(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        kind: Option<crate::material::MaterialKind>,
+    ) {
+        if kind != Some(crate::material::MaterialKind::PowerPoint) {
+            if self.ui.remote_display != crate::material::DisplayMode::Native {
+                self.ui.remote_display = crate::material::DisplayMode::Native;
+            }
+            return;
+        }
+        let active = self.show_control.active().is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.label(RichText::new("Показ на устройствах:").size(10.0).color(ui_muted()));
+            let native = self.ui.remote_display == crate::material::DisplayMode::Native;
+            if ui
+                .add_enabled(!active, cbutton("PowerPoint", if native { BLUE } else { GRAY }))
+                .on_hover_text("Запустить исходный PPTX через PowerPoint Agent")
+                .clicked()
+            {
+                self.ui.remote_display = crate::material::DisplayMode::Native;
+                self.ui.status = "Способ показа: PowerPoint".into();
+            }
+            let raster = self.ui.remote_display == crate::material::DisplayMode::Raster;
+            if ui
+                .add_enabled(!active, cbutton("Изображения слайдов", if raster { BLUE } else { GRAY }))
+                .on_hover_text("PNG-последовательность без запуска PowerPoint на Agent")
+                .clicked()
+            {
+                self.ui.remote_display = crate::material::DisplayMode::Raster;
+                self.raster_prepare_item(id);
+            }
+        });
+        if active {
+            ui.label(
+                RichText::new("Способ показа нельзя менять во время активного показа")
+                    .size(9.5)
+                    .color(ui_muted()),
+            );
+        } else if self.ui.remote_display == crate::material::DisplayMode::Raster {
+            ui.label(
+                RichText::new(self.raster_status_text(id))
+                    .size(10.0)
+                    .color(ui_muted()),
+            );
+        }
     }
 
     fn operator_embedded(&mut self, ui: &mut egui::Ui) {
@@ -733,6 +803,17 @@ impl App {
         let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
         let material = self.ui.selected.and_then(|id| {
             snapshot.as_ref().and_then(|snapshot| snapshot.materials.get(&format!("i:{id}")))
+        });
+        let raster_mode = self.ui.remote_display == crate::material::DisplayMode::Raster
+            && selected_item.as_ref().is_some_and(|(kind, _)| {
+                *kind == Some(crate::material::MaterialKind::PowerPoint)
+            });
+        let raster_readiness = self.ui.selected.map(|id| {
+            self.raster.readiness(
+                id,
+                &self.preview,
+                self.fleet.controller.sync.as_ref(),
+            )
         });
         let mut records = self.fleet.registry.agents().to_vec();
         if let Some(group) = &group {
@@ -836,6 +917,26 @@ impl App {
                         Some((None, _)) => ("формат не распознан".to_string(), warn_text_color()),
                         Some((Some(kind), _)) if !kind.has_remote_runtime() => {
                             (format!("удалённый показ {} недоступен", kind.label()), warn_text_color())
+                        }
+                        Some((Some(crate::material::MaterialKind::PowerPoint), _)) if raster_mode => {
+                            if !record.capabilities.supports_raster_show() {
+                                ("Agent не поддерживает изображения слайдов".into(), RED)
+                            } else {
+                                match raster_readiness
+                                    .as_ref()
+                                    .and_then(|readiness| readiness.agents.get(&record.agent_id))
+                                {
+                                    Some(status) if status.total > 0 && status.ready == status.total => {
+                                        (format!("Raster: готово {}", status.total), ok_text_color())
+                                    }
+                                    Some(status) if status.total > 0 => (
+                                        format!("Raster: PNG {}/{}", status.ready, status.total),
+                                        warn_text_color(),
+                                    ),
+                                    Some(_) => ("Raster: подготовка".into(), warn_text_color()),
+                                    None => ("Raster: ожидание изображений".into(), warn_text_color()),
+                                }
+                            }
                         }
                         Some((Some(kind), _)) if !record.capabilities.declares_remote_show(kind) => {
                             (format!("Agent не поддерживает {}", kind.label()), warn_text_color())
@@ -978,8 +1079,21 @@ impl App {
         )
         .on_hover_text(participant.actual_material.as_deref().unwrap_or("Фактический материал ещё не подтверждён"));
         ui.label(RichText::new(sync_label(participant.sync)).size(10.0).color(sync_color(participant.sync)));
+        if let Some(mode) = participant.display_mode {
+            ui.label(
+                RichText::new(format!("Способ показа: {}", mode.label()))
+                    .size(9.5)
+                    .color(ui_muted()),
+            );
+        }
         if participant.locally_closed && !participant.retired && group.is_some_and(|group| !group.closing) {
-            if ui
+            if participant.display_mode == Some(crate::material::DisplayMode::Raster) {
+                ui.label(
+                    RichText::new("Возврат Raster появится на этапе 7.IMG.5")
+                        .size(9.5)
+                        .color(ui_muted()),
+                );
+            } else if ui
                 .add_enabled(!participant.recovering, cbutton("Восстановить показ", GREEN))
                 .on_hover_text("Восстановить актуальный материал только на этом Agent")
                 .clicked()
@@ -1504,9 +1618,10 @@ impl App {
                 if let Some(group) = group {
                     ui.label(
                         RichText::new(format!(
-                            "Группа {} · материал {}",
+                            "Группа {} · материал {} · удалённо: {}",
                             group.group_id,
-                            group.sha256.chars().take(12).collect::<String>()
+                            group.sha256.chars().take(12).collect::<String>(),
+                            group.display_mode.label()
                         ))
                         .size(10.0)
                         .color(ui_muted()),
@@ -1894,6 +2009,15 @@ impl App {
                         }
                     });
                 let selected = self.ui.selected;
+                if let Some(id) = selected {
+                    let kind = self
+                        .session
+                        .items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .and_then(|item| crate::material::MaterialKind::from_name(&item.name));
+                    self.display_mode_selector(ui, id, kind);
+                }
                 if let Some(id) = selected {
                     let readiness = self.operator_material_readiness(id);
                     let text = match &readiness {
@@ -2298,6 +2422,7 @@ mod tests {
             current_slide: slide,
             total_slides: total,
             state_seq: seq,
+            display_mode: material::DisplayMode::Native,
         };
         app.show_control.on_status(agent, &status, now);
     }
@@ -2578,6 +2703,7 @@ mod tests {
             current_slide: Some(1),
             total_slides: Some(10),
             state_seq: 1,
+            display_mode: material::DisplayMode::Native,
         };
         show.on_status("agent-a", &status, t0);
         timer.tick(&show, t0 + Duration::from_secs(5));
@@ -2654,6 +2780,7 @@ mod tests {
             current_slide: Some(1),
             total_slides: Some(10),
             state_seq: 1,
+            display_mode: material::DisplayMode::Native,
         };
         app.show_control
             .on_status("agent-a", &status, Instant::now());

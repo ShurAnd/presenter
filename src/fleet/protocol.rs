@@ -5,7 +5,7 @@
 //! Диагностика, передача файлов и типизированный удалённый PowerPoint.
 //! Произвольное выполнение команд и путей запрещено.
 
-use crate::material::MaterialKind;
+use crate::material::{DisplayMode, MaterialKind};
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола агентов. Не зависит от версии приложения.
@@ -61,6 +61,11 @@ pub struct AgentCapabilities {
     /// Приём полноразмерных PNG слайдов и хранение RasterManifest.
     #[serde(default)]
     pub raster_slides: bool,
+    /// Реализованный удалённый показ последовательности PNG. 7.IMG.2 Agent
+    /// умеет только принимать и кэшировать изображения, поэтому это отдельный
+    /// признак, а не следствие `raster_slides`.
+    #[serde(default)]
+    pub raster_show: bool,
     /// Форматы с реализованным удалённым runtime. Пустой список у старого Agent
     /// означает только его прежний PowerPoint, а не все локальные движки.
     #[serde(default)]
@@ -80,6 +85,12 @@ impl AgentCapabilities {
     pub fn supports_remote_show(&self, kind: MaterialKind) -> bool {
         self.declares_remote_show(kind)
             && (kind != MaterialKind::PowerPoint || self.powerpoint != Capability::Unavailable)
+    }
+
+    /// Raster не требует PowerPoint на Agent: нужны приём PNG и реализованный
+    /// RasterRuntime. Capability проверяется отдельно от Native PowerPoint.
+    pub fn supports_raster_show(&self) -> bool {
+        self.remote_show && self.raster_slides && self.raster_show && self.slide_sync
     }
 }
 
@@ -143,6 +154,9 @@ pub struct ShowReturnState {
     /// Текущая позиция оператора; `None` для одиночного изображения.
     pub position: Option<u32>,
     pub total: Option<u32>,
+    /// Способ показа, к которому относится разрешение возврата.
+    #[serde(default)]
+    pub display_mode: DisplayMode,
     pub phase: ShowReturnPhase,
     pub error: Option<String>
 }
@@ -339,7 +353,10 @@ pub struct PresentationStatus {
     pub total_slides: Option<u32>,
     /// Монотонная версия состояния внутри Agent; защита от запоздалых сообщений.
     #[serde(default)]
-    pub state_seq: u64
+    pub state_seq: u64,
+    /// Фактический способ отображения. Старые сообщения означают Native.
+    #[serde(default)]
+    pub display_mode: DisplayMode
 }
 
 fn default_true() -> bool {
@@ -365,7 +382,8 @@ impl PresentationStatus {
             confirmed: true,
             current_slide: None,
             total_slides: None,
-            state_seq: 0
+            state_seq: 0,
+            display_mode: DisplayMode::Native
         }
     }
 }
@@ -405,6 +423,17 @@ pub enum PresentationCommand {
         operation_id: u64,
         show_id: u64,
         slide_number: u32
+    },
+    /// Открыть исходный PPTX в режиме последовательности PNG. Старые Agent
+    /// этот вариант не получают: Controller проверяет отдельную capability.
+    OpenRaster {
+        operation_id: u64,
+        show_id: u64,
+        file: FileMeta,
+        slide: u32,
+        total_slides: u32,
+        profile: String,
+        export_version: u32
     }
 }
 
@@ -413,7 +442,8 @@ impl PresentationCommand {
         match self {
             PresentationCommand::Open { operation_id, .. }
             | PresentationCommand::Close { operation_id, .. }
-            | PresentationCommand::GoToSlide { operation_id, .. } => *operation_id
+            | PresentationCommand::GoToSlide { operation_id, .. }
+            | PresentationCommand::OpenRaster { operation_id, .. } => *operation_id
         }
     }
 
@@ -421,7 +451,15 @@ impl PresentationCommand {
         match self {
             PresentationCommand::Open { show_id, .. }
             | PresentationCommand::Close { show_id, .. }
-            | PresentationCommand::GoToSlide { show_id, .. } => *show_id
+            | PresentationCommand::GoToSlide { show_id, .. }
+            | PresentationCommand::OpenRaster { show_id, .. } => *show_id
+        }
+    }
+
+    pub fn display_mode(&self) -> DisplayMode {
+        match self {
+            PresentationCommand::OpenRaster { .. } => DisplayMode::Raster,
+            _ => DisplayMode::Native
         }
     }
 }
@@ -734,6 +772,7 @@ mod tests {
             file: FileMeta { sha256: "a".repeat(64), size: 123, name: "deck.pptx".into() },
             position: Some(7),
             total: Some(24),
+            display_mode: DisplayMode::Native,
             phase: ShowReturnPhase::Ready,
             error: None
         };
@@ -867,6 +906,8 @@ mod raster_protocol_tests {
             r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"file_transfer":true}"#,
         ).unwrap();
         assert!(!legacy.raster_slides);
+        assert!(!legacy.raster_show);
+        assert!(!legacy.supports_raster_show());
         let file = FileMeta {
             sha256: "b".repeat(64),
             size: 100,
@@ -902,5 +943,46 @@ mod raster_protocol_tests {
             raster: Some(raster),
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&message).unwrap()).unwrap(), message);
+    }
+
+    #[test]
+    fn raster_open_and_display_mode_roundtrip_with_native_defaults() {
+        let file = FileMeta { sha256: "c".repeat(64), size: 100, name: "deck.pptx".into() };
+        let command = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: PresentationCommand::OpenRaster {
+                operation_id: 91,
+                show_id: 12,
+                file,
+                slide: 1,
+                total_slides: 8,
+                profile: RASTER_PROFILE_1920X1080.into(),
+                export_version: RASTER_EXPORT_VERSION,
+            },
+        };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&command).unwrap()).unwrap(), command);
+        let legacy: PresentationStatus = serde_json::from_str(
+            r#"{"session_id":4,"operation_id":1,"show_id":9,"phase":"shown","file":null,"error":null,"focus":"unknown","confirmed":true}"#,
+        ).unwrap();
+        assert_eq!(legacy.display_mode, DisplayMode::Native);
+        let status = PresentationStatus {
+            display_mode: DisplayMode::Raster,
+            ..legacy
+        };
+        let state = AgentToController::PresentationState { status };
+        assert_eq!(decode_agent::<AgentToController>(&encode(&state).unwrap()).unwrap(), state);
+        assert!(AgentCapabilities {
+            remote_show: true,
+            raster_slides: true,
+            raster_show: true,
+            slide_sync: true,
+            ..AgentCapabilities::default()
+        }.supports_raster_show());
+        assert!(!AgentCapabilities {
+            remote_show: true,
+            raster_slides: true,
+            slide_sync: true,
+            ..AgentCapabilities::default()
+        }.supports_raster_show());
     }
 }

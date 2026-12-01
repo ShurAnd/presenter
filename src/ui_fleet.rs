@@ -702,9 +702,14 @@ impl App {
 
     pub(crate) fn fleet_open_selected_presentation(&mut self) {
         let Some(id) = self.ui.selected else {
+            jlog!("[FleetController] LAUNCH_REJECTED reason=no_material");
             self.ui.status = "Выберите материал для удалённого показа".into();
             return;
         };
+        jlog!(
+            "[FleetController] LAUNCH_REQUEST item={id} mode={:?}",
+            self.ui.remote_display
+        );
         self.fleet_start_presentation(id);
     }
 
@@ -718,17 +723,38 @@ impl App {
             self.ui.status = "Формат материала не распознан; удалённый запуск отклонён".into();
             return;
         };
+        let raster_total = u32::try_from(item.pages).unwrap_or(0).max(1);
         if !kind.has_remote_runtime() {
             self.ui.status = format!("Удалённый показ формата «{}» пока не реализован", kind.label());
             return;
         }
-        let Some(sync) = &self.fleet.controller.sync else {
+        let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else {
+            jlog!("[FleetController] LAUNCH_REJECTED reason=no_sync");
             self.ui.status = "Сначала запустите Fleet-сервер".into();
             return;
         };
-        let snapshot = sync.snapshot();
+        let display_mode = if kind == crate::material::MaterialKind::PowerPoint {
+            self.ui.remote_display
+        } else {
+            crate::material::DisplayMode::Native
+        };
+        if display_mode == crate::material::DisplayMode::Raster
+            && !display_mode.applies_to(Some(kind))
+        {
+            self.ui.status = "Raster-показ доступен только для PowerPoint".into();
+            return;
+        }
+        if display_mode == crate::material::DisplayMode::Raster {
+            // Подготовка всей выбранной презентации через 7.IMG.2. Готовность
+            // не объявляется полной: отсутствующие PNG продолжают готовиться,
+            // а Agent ждёт конкретный слайд.
+            self.raster.prepare_all(id);
+            self.preview_select_item(id);
+        }
+        let snapshot = snapshot;
         let material = snapshot.materials.get(&format!("i:{id}"));
         let Some(file) = material.and_then(|m| m.file.clone()) else {
+            jlog!("[FleetController] LAUNCH_REJECTED reason=material_hash item={id}");
             self.ui.status = "Материал ещё не подготовлен: дождитесь вычисления SHA-256".into();
             return;
         };
@@ -736,6 +762,7 @@ impl App {
         let mut seeds = Vec::new();
         let mut offline_seeds = std::collections::HashSet::new();
         let mut skipped = 0usize;
+        let mut raster_unsupported = 0usize;
         for agent in self.fleet.registry.agents() {
             if !selected.contains(&agent.agent_id) {
                 continue;
@@ -745,9 +772,20 @@ impl App {
             let existing_offline = !online && self.show_control.active().is_some_and(|active| {
                 active.participants.contains_key(&agent.agent_id)
             });
-            if !agent.capabilities.supports_remote_show(kind)
-                || (!online && !existing_offline)
-                || (online && !ready)
+            let supported = if display_mode == crate::material::DisplayMode::Raster {
+                agent.capabilities.supports_raster_show()
+            } else {
+                agent.capabilities.supports_remote_show(kind)
+            };
+            if !supported {
+                if display_mode == crate::material::DisplayMode::Raster {
+                    raster_unsupported += 1;
+                }
+                skipped += 1;
+                continue;
+            }
+            if (!online && !existing_offline)
+                || (online && display_mode == crate::material::DisplayMode::Native && !ready)
             {
                 skipped += 1;
                 continue;
@@ -772,8 +810,16 @@ impl App {
             });
         }
         if seeds.is_empty() {
+            jlog!(
+                "[FleetController] LAUNCH_REJECTED reason=no_ready_agents selected={} local={} mode={:?}",
+                selected.len(),
+                local,
+                display_mode
+            );
             self.ui.status = if selected.is_empty() && !local {
                 "Выберите устройства на панели «Цели показа»".into()
+            } else if display_mode == crate::material::DisplayMode::Raster {
+                "Ни одно выбранное устройство не поддерживает показ изображений слайдов".into()
             } else {
                 "Ни одно выбранное устройство не готово к показу".into()
             };
@@ -788,7 +834,12 @@ impl App {
         // Прежний локальный показ закрывается только если это действительно
         // участник прежней группы, а не независимый материал.
         let old_local_group = self.local_group_show_gen();
-        let plan = self.show_control.start(group_id, file.clone(), seeds.clone());
+        let plan = self.show_control.start_with_mode(group_id, file.clone(), seeds.clone(), display_mode);
+        jlog!(
+            "[FleetController] GROUP_START group={group_id} mode={display_mode:?} seeds={} remote={} local={local}",
+            seeds.len(),
+            seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET).count()
+        );
         for seed in &seeds {
             if offline_seeds.contains(&seed.agent_id) {
                 self.show_control.on_offline(&seed.agent_id, seed.session_id);
@@ -818,14 +869,30 @@ impl App {
             seed.agent_id != show_coordinator::LOCAL_TARGET && !offline_seeds.contains(&seed.agent_id)
         }) {
             let operation_id = next_presentation_id();
+            let raster = display_mode == crate::material::DisplayMode::Raster;
             let result = self.fleet.controller.handle.as_ref().map_or_else(
                 || Err("Fleet-сервер не запущен".to_string()),
-                |handle| handle.open_presentation(
-                    vec![(seed.agent_id.clone(), seed.session_id)],
-                    operation_id,
-                    seed.show_id,
-                    file.clone(),
-                ),
+                |handle| {
+                    if raster {
+                        handle.open_raster_presentation(
+                            vec![(seed.agent_id.clone(), seed.session_id)],
+                            operation_id,
+                            seed.show_id,
+                            file.clone(),
+                            1,
+                            raster_total,
+                            crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                            crate::fleet::raster::RASTER_EXPORT_VERSION,
+                        )
+                    } else {
+                        handle.open_presentation(
+                            vec![(seed.agent_id.clone(), seed.session_id)],
+                            operation_id,
+                            seed.show_id,
+                            file.clone(),
+                        )
+                    }
+                },
             );
             match result {
                 Ok(()) => {
@@ -862,6 +929,11 @@ impl App {
         }
         self.ui.status = if skipped == 0 && close_failed == 0 {
             format!("Группа {group_id}: запуск отправлен на {sent} Agent; локальный показ: {}; прежние закрытия: {close_sent}", if local { "да" } else { "нет" })
+        } else if raster_unsupported > 0 {
+            format!(
+                "Группа {group_id}: отправлено {sent} Agent; не поддерживают Raster: {raster_unsupported}; прочие пропуски: {}; ошибок закрытия: {close_failed}",
+                skipped.saturating_sub(raster_unsupported)
+            )
         } else {
             format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
         };
@@ -1058,6 +1130,15 @@ impl App {
     }
 
     fn dispatch_recovery_open(&mut self, command: show_coordinator::OpenCommand, now: Instant) {
+        if command.display_mode == crate::material::DisplayMode::Raster {
+            jlog!(
+                "[FleetController] RASTER_RECOVERY_DEFERRED agent={} show={} operation={}",
+                command.agent_id,
+                command.show_id,
+                command.operation_id
+            );
+            return;
+        }
         if !self.show_control.recovery_action_current(&command) {
             return;
         }

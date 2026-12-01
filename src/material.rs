@@ -100,6 +100,33 @@ impl MaterialKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    /// Существующий Native runtime: PowerPoint, PDF или изображение.
+    #[default]
+    Native,
+    /// Последовательность статических PNG, подготовленных Controller.
+    Raster
+}
+
+impl DisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "PowerPoint",
+            Self::Raster => "изображения слайдов"
+        }
+    }
+
+    /// Raster относится к PowerPoint, а не к отдельному MaterialKind.
+    pub fn applies_to(self, kind: Option<MaterialKind>) -> bool {
+        match self {
+            Self::Native => kind.is_some(),
+            Self::Raster => kind == Some(MaterialKind::PowerPoint)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShowPosition {
     Indexed(u32),
@@ -165,6 +192,18 @@ mod tests {
                 assert_eq!(MaterialKind::from_extension(extension), Some(kind));
             }
         }
+    }
+
+    #[test]
+    fn display_mode_is_separate_from_material_kind_and_defaults_to_native() {
+        assert_eq!(DisplayMode::default(), DisplayMode::Native);
+        assert!(DisplayMode::Native.applies_to(Some(MaterialKind::Pdf)));
+        assert!(DisplayMode::Raster.applies_to(Some(MaterialKind::PowerPoint)));
+        assert!(!DisplayMode::Raster.applies_to(Some(MaterialKind::Pdf)));
+        assert!(!DisplayMode::Raster.applies_to(None));
+        let legacy: DisplayMode = serde_json::from_str(r#""native""#).unwrap();
+        assert_eq!(legacy, DisplayMode::Native);
+        assert_eq!(serde_json::to_string(&DisplayMode::Raster).unwrap(), r#""raster""#);
     }
 
     #[test]

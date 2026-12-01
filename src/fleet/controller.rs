@@ -400,6 +400,28 @@ impl ControllerHandle {
         self.send_presentation(targets, PresentationCommand::Open { operation_id, show_id, file })
     }
 
+    pub fn open_raster_presentation(
+        &self,
+        targets: Vec<(String, u64)>,
+        operation_id: u64,
+        show_id: u64,
+        file: FileMeta,
+        slide: u32,
+        total_slides: u32,
+        profile: String,
+        export_version: u32,
+    ) -> Result<(), String> {
+        self.send_presentation(targets, PresentationCommand::OpenRaster {
+            operation_id,
+            show_id,
+            file,
+            slide,
+            total_slides,
+            profile,
+            export_version,
+        })
+    }
+
     pub fn close_presentation(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64) -> Result<(), String> {
         self.send_presentation(targets, PresentationCommand::Close { operation_id, show_id })
     }
@@ -1319,6 +1341,8 @@ async fn run_server(
                             let session = sessions.get(&id);
                             let current_session = session.map_or(0, |s| s.session_id);
                             let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
+                            let raster_open =
+                                command.display_mode() == crate::material::DisplayMode::Raster;
                             let open_kind = match &command {
                                 PresentationCommand::Open { file, .. } => Some(MaterialKind::from_name(&file.name)),
                                 _ => None,
@@ -1328,6 +1352,7 @@ async fn run_server(
                                 .get(&id)
                                 .is_some_and(|rec| {
                                     rec.capabilities.remote_show
+                                        && (!raster_open || rec.capabilities.supports_raster_show())
                                         && open_kind.as_ref().is_none_or(|kind| {
                                             kind.is_some_and(|kind| rec.capabilities.supports_remote_show(kind))
                                         })
@@ -1341,7 +1366,9 @@ async fn run_server(
                             } else if security.session_state(&id) != SessionState::Allowed {
                                 Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
                             } else if !supported {
-                                Some(if open_kind.is_some() {
+                                Some(if raster_open {
+                                    "эта сборка Agent не поддерживает удалённый показ изображений слайдов".into()
+                                } else if open_kind.is_some() {
                                     "эта сборка Agent не поддерживает удалённый показ этого формата".into()
                                 } else if needs_slide_sync {
                                     "эта сборка Agent не поддерживает синхронизацию слайдов".into()
