@@ -80,7 +80,8 @@ PowerPoint по командам Controller.
 
 Подробности и ограничения: `docs/design/FLEET_INTEGRATION.md`,
 `docs/testing/FLEET_STAGE5.md`, `docs/backlog.md`. Второй COM-движок, независимые
-группы и автоматическое восстановление после reconnect не добавлять.
+группы не добавлять. Автоматическое восстановление после reconnect реализуется
+только в существующем `ShowCoordinator` (этап 7.1–7.2), без второго координатора.
 
 ## Этап 5.2.1: предпросмотр
 
@@ -177,6 +178,7 @@ PowerPoint по командам Controller.
 - `docs/design/STAGE6_HANDOFF.md` — передача этапу 6: контракты форматов,
   PreviewEngine, оператор, ShutdownBarrier, план 6.1–6.6.
 - `docs/design/STAGE6_PROGRESS.md` — накопительный журнал подэтапов 6.1–6.6.
+- `docs/design/STAGE7_PROGRESS.md` — desired state, recovery 7.1–7.2 и статус проверок.
 - `docs/testing/STAGE5_2_3.md` — испытания 5.2.3 и честный список SKIP.
 - `docs/testing/FLEET_LAB.md` — локальный стенд и ручные сценарии.
 - `docs/backlog.md` — технический долг и открытые задачи.
@@ -249,6 +251,12 @@ PowerPoint по командам Controller.
   ImageRuntime, короткий smoke PASS. 6.4/6.5 отложены; общая контрольная точка
   (полный тест, Release, Clippy, audit, Vinteo, Fleet Lab 2/10 и GUI)
   перенесена после этапа 7.
+- 7.1–7.2 реализуют desired state и recovery после reconnect в существующем
+  `ShowCoordinator`: Open/GoTo/Close по последнему намерению, ожидание точного
+  кэша, ограниченные попытки и минимальная индикация. Целевые тесты — 53 PASS.
+  Полный PDF reconnect-smoke **НЕ ЗАВЕРШЁН** из-за UI-автоматизации; реальный
+  Open PDF подтверждён, автоматический переход после reconnect — нет.
+  Подробности — `docs/design/STAGE7_PROGRESS.md`.
 
 ## Правила разработки
 

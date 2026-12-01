@@ -348,7 +348,11 @@ fn warn_text_color() -> Color32 {
 fn sync_color(state: SlideSyncState) -> Color32 {
     match state {
         SlideSyncState::Synchronized => ok_text_color(),
-        SlideSyncState::Pending | SlideSyncState::OutOfSync => warn_text_color(),
+        SlideSyncState::Pending
+        | SlideSyncState::OutOfSync
+        | SlideSyncState::Recovering
+        | SlideSyncState::WaitingMaterial => warn_text_color(),
+        SlideSyncState::RecoveryFailed => RED,
         // Offline и неподтверждённое состояние — серые, цвет всегда дополнен
         // текстовой подписью.
         SlideSyncState::Unknown | SlideSyncState::Offline | SlideSyncState::Unsupported => GRAY,
@@ -357,12 +361,15 @@ fn sync_color(state: SlideSyncState) -> Color32 {
 
 fn sync_label(state: SlideSyncState) -> &'static str {
     match state {
-        SlideSyncState::Synchronized => "синхронизировано",
+        SlideSyncState::Synchronized => "синхронизирован",
         SlideSyncState::OutOfSync => "рассинхронизация",
         SlideSyncState::Pending => "переход",
         SlideSyncState::Unknown => "нет подтверждения",
-        SlideSyncState::Offline => "offline",
+        SlideSyncState::Offline => "нет связи",
         SlideSyncState::Unsupported => "без синхронизации",
+        SlideSyncState::Recovering => "восстановление",
+        SlideSyncState::WaitingMaterial => "ожидание материала",
+        SlideSyncState::RecoveryFailed => "ошибка восстановления",
     }
 }
 
@@ -1459,9 +1466,12 @@ impl App {
                         SlideSyncState::Synchronized => "синхр.",
                         SlideSyncState::OutOfSync => "рассинхр.",
                         SlideSyncState::Pending => "переход",
-                        SlideSyncState::Offline => "offline",
+                        SlideSyncState::Offline => "нет связи",
                         SlideSyncState::Unsupported => "без синхр.",
                         SlideSyncState::Unknown => "нет подтв.",
+                        SlideSyncState::Recovering => "восстан.",
+                        SlideSyncState::WaitingMaterial => "материал",
+                        SlideSyncState::RecoveryFailed => "ошибка восстан.",
                     };
                     ui.add(
                         egui::Label::new(

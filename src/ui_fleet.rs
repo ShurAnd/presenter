@@ -219,6 +219,7 @@ impl App {
                     jlog!("[FleetController] Отклонено подключение {agent_id}: {reason}");
                 }
                 FleetEvent::AgentRemoved { agent_id } => {
+                    self.show_control.remove_agent(&agent_id);
                     self.fleet.registry.remove(&agent_id);
                     self.fleet.controller.selected.remove(&agent_id);
                     self.fleet.controller.presentations.remove(&agent_id);
@@ -244,7 +245,7 @@ impl App {
                             }
                         }
                         if open_rejected {
-                            self.show_control.on_open_error(&agent_id, session_id, show_id, error.clone());
+                            self.show_control.on_recovery_open_error(&agent_id, session_id, show_id, operation_id, error.clone());
                         }
                         self.show_control.on_reject(&agent_id, session_id, operation_id, error.clone());
                         jlog!(
@@ -261,7 +262,9 @@ impl App {
                         .find(|a| a.agent_id == agent_id)
                         .map(|a| a.session_id);
                     if current == Some(status.session_id) {
-                        let navigation = self.show_control.on_status(&agent_id, &status, Instant::now());
+                        let now = Instant::now();
+                        let mut next = || next_presentation_id();
+                        let navigation = self.show_control.on_status_reconciled(&agent_id, &status, now, &mut next);
                         self.dispatch_navigation_plan(navigation);
                         let mut resolve_pending = false;
                         if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
@@ -365,6 +368,7 @@ impl App {
                 }
             }
         }
+        self.fleet_recovery_tick();
         self.fleet_presentation_pending_tick();
         if self.fleet.controller.handle.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -720,18 +724,26 @@ impl App {
         };
         let selected = self.show_control.selected_targets().clone();
         let mut seeds = Vec::new();
+        let mut offline_seeds = std::collections::HashSet::new();
         let mut skipped = 0usize;
         for agent in self.fleet.registry.agents() {
             if !selected.contains(&agent.agent_id) {
                 continue;
             }
             let ready = material.and_then(|m| m.agents.get(&agent.agent_id)).is_some_and(|s| s.ready);
-            if agent.state != AgentConnectionState::Online
-                || !agent.capabilities.supports_remote_show(kind)
-                || !ready
+            let online = agent.state == AgentConnectionState::Online;
+            let existing_offline = !online && self.show_control.active().is_some_and(|active| {
+                active.participants.contains_key(&agent.agent_id)
+            });
+            if !agent.capabilities.supports_remote_show(kind)
+                || (!online && !existing_offline)
+                || (online && !ready)
             {
                 skipped += 1;
                 continue;
+            }
+            if !online {
+                offline_seeds.insert(agent.agent_id.clone());
             }
             seeds.push(show_coordinator::ParticipantSeed {
                 agent_id: agent.agent_id.clone(),
@@ -767,6 +779,11 @@ impl App {
         // участник прежней группы, а не независимый материал.
         let old_local_group = self.local_group_show_gen();
         let plan = self.show_control.start(group_id, file.clone(), seeds.clone());
+        for seed in &seeds {
+            if offline_seeds.contains(&seed.agent_id) {
+                self.show_control.on_offline(&seed.agent_id, seed.session_id);
+            }
+        }
         // Предпросмотр получает идентичность материала из проверенного FileMeta.
         // Перед экспортом SHA-256 исходника перепроверяется; если исходник
         // изменился, удалённый показ продолжается без подмены предпросмотра.
@@ -787,7 +804,9 @@ impl App {
         let now = Instant::now();
         let (close_sent, close_failed) = self.dispatch_close_targets(plan.close, now);
         let mut sent = 0usize;
-        for seed in seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET) {
+        for seed in seeds.iter().filter(|seed| {
+            seed.agent_id != show_coordinator::LOCAL_TARGET && !offline_seeds.contains(&seed.agent_id)
+        }) {
             let operation_id = next_presentation_id();
             let result = self.fleet.controller.handle.as_ref().map_or_else(
                 || Err("Fleet-сервер не запущен".to_string()),
@@ -854,7 +873,7 @@ impl App {
                 );
                 continue;
             }
-            let operation_id = next_presentation_id();
+            let operation_id = if target.operation_id == 0 { next_presentation_id() } else { target.operation_id };
             let result = self.fleet.controller.handle.as_ref().map_or_else(
                 || Err("Fleet-сервер не запущен".to_string()),
                 |handle| handle.close_presentation(
@@ -981,6 +1000,12 @@ impl App {
 
     fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
         let mut failed = 0usize;
+        let now = Instant::now();
+        let (_, close_failed) = self.dispatch_close_targets(plan.close, now);
+        failed += close_failed;
+        for command in plan.open {
+            self.dispatch_recovery_open(command, now);
+        }
         for command in plan.commands {
             let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
             if current != Some(command.session_id) {
@@ -1015,6 +1040,55 @@ impl App {
         }
         if failed > 0 {
             self.ui.status = format!("Не удалось отправить переход {failed} устройствам");
+        }
+    }
+
+    fn dispatch_recovery_open(&mut self, command: show_coordinator::OpenCommand, now: Instant) {
+        if !self.show_control.recovery_action_current(&command) {
+            return;
+        }
+        let kind = crate::material::MaterialKind::from_name(&command.file.name);
+        let capable = self.fleet.registry.get(&command.agent_id).is_some_and(|record| {
+            record.state == AgentConnectionState::Online
+                && record.session_id == command.session_id
+                && kind.is_some_and(|kind| record.capabilities.supports_remote_show(kind))
+        });
+        let result = if !capable {
+            Err("Agent не поддерживает восстановление этого формата или сессия изменилась".to_string())
+        } else if let Some(handle) = &self.fleet.controller.handle {
+            handle.open_presentation(
+                vec![(command.agent_id.clone(), command.session_id)],
+                command.operation_id,
+                command.show_id,
+                command.file.clone(),
+            )
+        } else {
+            Err("Fleet-сервер не запущен".to_string())
+        };
+        match result {
+            Ok(()) => {
+                self.fleet.controller.pending_presentations.insert(command.agent_id.clone(), fleet::PendingPresentation {
+                    session_id: command.session_id,
+                    operation_id: command.operation_id,
+                    show_id: command.show_id,
+                    kind: fleet::PendingPresentationKind::Open,
+                    accepted: false,
+                    ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
+                    result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
+                    error: None,
+                });
+                jlog!("[FleetController] RECOVERY_OPEN agent={} session={} show={} operation={} sha={}", command.agent_id, command.session_id, command.show_id, command.operation_id, command.file.sha256);
+            }
+            Err(error) => {
+                self.show_control.on_recovery_open_error(
+                    &command.agent_id,
+                    command.session_id,
+                    command.show_id,
+                    command.operation_id,
+                    error.clone(),
+                );
+                jlog!("[FleetController] RECOVERY_OPEN_FAILED agent={} reason={error}", command.agent_id);
+            }
         }
     }
 
@@ -1192,8 +1266,11 @@ impl App {
                             show_coordinator::SlideSyncState::OutOfSync => "рассинхронизация",
                             show_coordinator::SlideSyncState::Pending => "ожидание подтверждения",
                             show_coordinator::SlideSyncState::Unknown => "позиция неизвестна",
-                            show_coordinator::SlideSyncState::Offline => "нет соединения",
+                            show_coordinator::SlideSyncState::Offline => "нет связи",
                             show_coordinator::SlideSyncState::Unsupported => "без синхронизации",
+                            show_coordinator::SlideSyncState::Recovering => "восстановление",
+                            show_coordinator::SlideSyncState::WaitingMaterial => "ожидание материала",
+                            show_coordinator::SlideSyncState::RecoveryFailed => "ошибка восстановления",
                         };
                         let current = participant.current_position.and_then(crate::material::ShowPosition::index).map(|slide| slide.to_string()).unwrap_or_else(|| "?".into());
                         let total = participant.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into());
@@ -1302,12 +1379,44 @@ impl App {
         self.pump_local_goto();
     }
 
+    fn fleet_recovery_tick(&mut self) {
+        let requests = self.show_control.recovery_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else { return };
+        for request in requests {
+            // Материал должен оставаться в списке Controller, а готовность —
+            // относиться именно к желаемым SHA-256 и размеру на этом Agent.
+            let ready = snapshot.materials.values().any(|material| {
+                material.file.as_ref().is_some_and(|file| {
+                    file.sha256.eq_ignore_ascii_case(&request.file.sha256) && file.size == request.file.size
+                }) && material.agents.get(&request.agent_id).is_some_and(|state| state.ready)
+            });
+            if !ready {
+                continue;
+            }
+            let mut next = || next_presentation_id();
+            let plan = self.show_control.recover_open(&request, Instant::now(), &mut next);
+            self.dispatch_navigation_plan(plan);
+        }
+    }
+
     fn fleet_presentation_pending_tick(&mut self) {
         self.show_control.expire(Instant::now());
         let now = Instant::now();
-        for pending in self.fleet.controller.pending_presentations.values_mut() {
+        let mut timed_out = Vec::new();
+        for (agent_id, pending) in self.fleet.controller.pending_presentations.iter_mut() {
             if let Some(error) = pending_timeout_error(pending, now) {
                 pending.error = Some(error.into());
+                if pending.kind == fleet::PendingPresentationKind::Open {
+                    timed_out.push((agent_id.clone(), pending.session_id, pending.show_id, pending.operation_id, error));
+                }
+            }
+        }
+        for (agent_id, session_id, show_id, operation_id, error) in timed_out {
+            if self.show_control.recovery_open_matches(&agent_id, session_id, show_id, operation_id) {
+                self.show_control.on_recovery_open_error(&agent_id, session_id, show_id, operation_id, error.into());
             }
         }
     }
