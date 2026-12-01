@@ -217,6 +217,20 @@ fn same_material(a: &FileMeta, b: &FileMeta) -> bool {
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
 }
 
+/// Количество слайдов для проверки GoTo относится только к текущему Raster
+/// runtime этого show_id. Для нового материала в очереди нельзя использовать
+/// total предыдущего runtime.
+fn raster_navigation_total(
+    current: Option<&AgentPresentation>,
+    raster_total: Option<u32>,
+    status_total: Option<u32>,
+    show_id: u64,
+) -> Option<u32> {
+    current
+        .filter(|current| current.show_id == show_id && current.is_raster() && !current.closing)
+        .and_then(|_| raster_total.or(status_total))
+}
+
 pub(crate) struct AgentShow {
     host: ppt::Host,
     pdf: Option<agent_pdf::PdfRuntime>,
@@ -498,11 +512,12 @@ impl AgentShow {
             agent.reject_presentation(session_id, operation_id, show_id, "номер слайда не задан".into());
             return;
         }
-        let total = self
-            .raster
-            .as_ref()
-            .and_then(agent_raster::RasterRuntime::total)
-            .or(self.status.total_slides);
+        let total = raster_navigation_total(
+            self.current.as_ref(),
+            self.raster.as_ref().and_then(agent_raster::RasterRuntime::total),
+            self.status.total_slides,
+            show_id,
+        );
         if total.is_some_and(|total| slide_number > total) {
             agent.reject_presentation(
                 session_id,
@@ -2759,6 +2774,21 @@ mod tests {
             open_decision_mode(Some(&raster), None, None, 4, DisplayMode::Native, &file, false),
             OpenDecision::Start
         );
+    }
+
+    #[test]
+    fn queued_new_raster_does_not_reuse_previous_runtime_total() {
+        let mut old = current(1, 10, file("a.pptx", 'a'));
+        old.display_mode = DisplayMode::Raster;
+        assert_eq!(raster_navigation_total(Some(&old), Some(3), Some(3), 10), Some(3));
+        assert_eq!(
+            raster_navigation_total(Some(&old), Some(3), Some(3), 20),
+            None,
+            "новый материал в очереди не проверяется по total старого runtime"
+        );
+        old.closing = true;
+        assert_eq!(raster_navigation_total(Some(&old), Some(3), Some(3), 10), None);
+        assert_eq!(raster_navigation_total(None, Some(3), Some(3), 20), None);
     }
 
     #[test]

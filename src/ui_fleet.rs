@@ -242,6 +242,28 @@ impl App {
                         if open_rejected {
                             self.show_control.on_recovery_open_error(&agent_id, session_id, show_id, operation_id, error.clone());
                         }
+                        let transition_open = self.show_control.active().is_some_and(|active| {
+                            active.participants.get(&agent_id).is_some_and(|participant| {
+                                participant.display_transition.as_ref().is_some_and(|transition| {
+                                    transition.phase == show_coordinator::DisplayTransitionPhase::OpeningNew
+                                        && transition.open_operation == operation_id
+                                })
+                            })
+                        });
+                        if transition_open {
+                            self.show_control.fail_transition(&agent_id, error.clone());
+                        }
+                        let transition_close = self.show_control.active().is_some_and(|active| {
+                            active.participants.get(&agent_id).is_some_and(|participant| {
+                                participant.display_transition.as_ref().is_some_and(|transition| {
+                                    transition.phase == show_coordinator::DisplayTransitionPhase::ClosingOld
+                                        && transition.close_operation == operation_id
+                                })
+                            })
+                        });
+                        if transition_close {
+                            self.show_control.transition_close_failed(&agent_id, error.clone());
+                        }
                         self.show_control.on_reject(&agent_id, session_id, operation_id, error.clone());
                         jlog!(
                             "[FleetController] PRESENTATION_REJECTED_UI agent={agent_id} operation={operation_id} show={show_id} reason={error}"
@@ -706,10 +728,7 @@ impl App {
             self.ui.status = "Выберите материал для удалённого показа".into();
             return;
         };
-        jlog!(
-            "[FleetController] LAUNCH_REQUEST item={id} mode={:?}",
-            self.ui.remote_display
-        );
+        jlog!("[FleetController] LAUNCH_REQUEST item={id}");
         self.fleet_start_presentation(id);
     }
 
@@ -733,18 +752,26 @@ impl App {
             self.ui.status = "Сначала запустите Fleet-сервер".into();
             return;
         };
-        let display_mode = if kind == crate::material::MaterialKind::PowerPoint {
-            self.ui.remote_display
-        } else {
-            crate::material::DisplayMode::Native
-        };
-        if display_mode == crate::material::DisplayMode::Raster
-            && !display_mode.applies_to(Some(kind))
-        {
-            self.ui.status = "Raster-показ доступен только для PowerPoint".into();
-            return;
-        }
-        if display_mode == crate::material::DisplayMode::Raster {
+        let selected_modes: std::collections::BTreeMap<String, crate::material::DisplayMode> = self
+            .fleet
+            .registry
+            .agents()
+            .iter()
+            .filter(|agent| self.show_control.selected_targets().contains(&agent.agent_id))
+            .map(|agent| {
+                let mode = if kind == crate::material::MaterialKind::PowerPoint {
+                    self.show_control.next_display_mode(&agent.agent_id)
+                } else {
+                    crate::material::DisplayMode::Native
+                };
+                (agent.agent_id.clone(), mode)
+            })
+            .collect();
+        let any_raster = kind == crate::material::MaterialKind::PowerPoint
+            && selected_modes
+                .values()
+                .any(|mode| *mode == crate::material::DisplayMode::Raster);
+        if any_raster {
             // Подготовка всей выбранной презентации через 7.IMG.2. Готовность
             // не объявляется полной: отсутствующие PNG продолжают готовиться,
             // а Agent ждёт конкретный слайд.
@@ -760,6 +787,7 @@ impl App {
         };
         let selected = self.show_control.selected_targets().clone();
         let mut seeds = Vec::new();
+        let mut modes = std::collections::BTreeMap::new();
         let mut offline_seeds = std::collections::HashSet::new();
         let mut skipped = 0usize;
         let mut raster_unsupported = 0usize;
@@ -767,25 +795,29 @@ impl App {
             if !selected.contains(&agent.agent_id) {
                 continue;
             }
+            let mode = selected_modes
+                .get(&agent.agent_id)
+                .copied()
+                .unwrap_or(crate::material::DisplayMode::Native);
             let ready = material.and_then(|m| m.agents.get(&agent.agent_id)).is_some_and(|s| s.ready);
             let online = agent.state == AgentConnectionState::Online;
             let existing_offline = !online && self.show_control.active().is_some_and(|active| {
                 active.participants.contains_key(&agent.agent_id)
             });
-            let supported = if display_mode == crate::material::DisplayMode::Raster {
+            let supported = if mode == crate::material::DisplayMode::Raster {
                 agent.capabilities.supports_raster_show()
             } else {
                 agent.capabilities.supports_remote_show(kind)
             };
             if !supported {
-                if display_mode == crate::material::DisplayMode::Raster {
+                if mode == crate::material::DisplayMode::Raster {
                     raster_unsupported += 1;
                 }
                 skipped += 1;
                 continue;
             }
             if (!online && !existing_offline)
-                || (online && display_mode == crate::material::DisplayMode::Native && !ready)
+                || (online && mode == crate::material::DisplayMode::Native && !ready)
             {
                 skipped += 1;
                 continue;
@@ -799,6 +831,7 @@ impl App {
                 show_id: next_presentation_id(),
                 slide_sync: agent.capabilities.slide_sync,
             });
+            modes.insert(agent.agent_id.clone(), mode);
         }
         let local = self.show_control.local_selected();
         if local {
@@ -811,15 +844,14 @@ impl App {
         }
         if seeds.is_empty() {
             jlog!(
-                "[FleetController] LAUNCH_REJECTED reason=no_ready_agents selected={} local={} mode={:?}",
+                "[FleetController] LAUNCH_REJECTED reason=no_ready_agents selected={} local={} raster={any_raster}",
                 selected.len(),
-                local,
-                display_mode
+                local
             );
             self.ui.status = if selected.is_empty() && !local {
                 "Выберите устройства на панели «Цели показа»".into()
-            } else if display_mode == crate::material::DisplayMode::Raster {
-                "Ни одно выбранное устройство не поддерживает показ изображений слайдов".into()
+            } else if raster_unsupported > 0 {
+                "Ни одно выбранное устройство не поддерживает выбранный режим Raster".into()
             } else {
                 "Ни одно выбранное устройство не готово к показу".into()
             };
@@ -834,11 +866,12 @@ impl App {
         // Прежний локальный показ закрывается только если это действительно
         // участник прежней группы, а не независимый материал.
         let old_local_group = self.local_group_show_gen();
-        let plan = self.show_control.start_with_mode(group_id, file.clone(), seeds.clone(), display_mode);
+        let plan = self.show_control.start_with_modes(group_id, file.clone(), seeds.clone(), &modes);
         jlog!(
-            "[FleetController] GROUP_START group={group_id} mode={display_mode:?} seeds={} remote={} local={local}",
+            "[FleetController] GROUP_START group={group_id} seeds={} remote={} local={local} raster={}",
             seeds.len(),
-            seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET).count()
+            seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET).count(),
+            modes.values().filter(|mode| **mode == crate::material::DisplayMode::Raster).count()
         );
         for seed in &seeds {
             if offline_seeds.contains(&seed.agent_id) {
@@ -869,7 +902,11 @@ impl App {
             seed.agent_id != show_coordinator::LOCAL_TARGET && !offline_seeds.contains(&seed.agent_id)
         }) {
             let operation_id = next_presentation_id();
-            let raster = display_mode == crate::material::DisplayMode::Raster;
+            let mode = modes
+                .get(&seed.agent_id)
+                .copied()
+                .unwrap_or(crate::material::DisplayMode::Native);
+            let raster = mode == crate::material::DisplayMode::Raster;
             let result = self.fleet.controller.handle.as_ref().map_or_else(
                 || Err("Fleet-сервер не запущен".to_string()),
                 |handle| {
@@ -1084,6 +1121,117 @@ impl App {
         }
     }
 
+    fn active_material_item_id(&self) -> Option<u64> {
+        let active = self.show_control.active()?;
+        let snapshot = self.fleet.controller.sync.as_ref()?.snapshot();
+        snapshot.materials.iter().find_map(|(key, material)| {
+            let file = material.file.as_ref()?;
+            (file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                && file.size == active.material.size)
+                .then(|| key.strip_prefix("i:")?.parse().ok())
+                .flatten()
+        })
+    }
+
+    fn set_agent_display_mode(
+        &mut self,
+        agent_id: &str,
+        mode: crate::material::DisplayMode,
+        active: bool,
+    ) -> Result<(), String> {
+        let record = self
+            .fleet
+            .registry
+            .get(agent_id)
+            .ok_or_else(|| "устройство не зарегистрировано".to_string())?;
+        if mode == crate::material::DisplayMode::Raster && !record.capabilities.supports_raster_show() {
+            return Err("Agent не поддерживает показ изображений слайдов".into());
+        }
+        if active {
+            let group_kind = self.show_control.active().and_then(|group| group.kind);
+            if mode == crate::material::DisplayMode::Raster && !mode.applies_to(group_kind) {
+                return Err("Raster доступен только для PowerPoint".into());
+            }
+            let raster_item = if mode == crate::material::DisplayMode::Raster {
+                Some(
+                    self.active_material_item_id()
+                        .ok_or_else(|| "материал текущего показа не найден в списке".to_string())?,
+                )
+            } else {
+                None
+            };
+            self.show_control
+                .request_display_mode(agent_id, mode, Instant::now())?;
+            if let Some(item_id) = raster_item {
+                self.raster_prepare_item(item_id);
+            }
+        } else {
+            self.show_control.set_next_display_mode(agent_id, mode);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_agent_display_mode(
+        &mut self,
+        agent_id: &str,
+        mode: crate::material::DisplayMode,
+        active: bool,
+    ) {
+        match self.set_agent_display_mode(agent_id, mode, active) {
+            Ok(()) => {
+                self.ui.status = if active {
+                    format!(
+                        "Переключение режима участника на «{}» запущено",
+                        mode.label()
+                    )
+                } else {
+                    format!("Режим следующего запуска: {}", mode.label())
+                };
+                jlog!(
+                    "[FleetController] DISPLAY_MODE agent={agent_id} mode={mode:?} active={active}"
+                );
+            }
+            Err(error) => {
+                self.ui.status = error.clone();
+                jlog!("[FleetController] DISPLAY_MODE_REJECTED agent={agent_id} reason={error}");
+            }
+        }
+    }
+
+    pub(crate) fn apply_bulk_display_mode(&mut self, mode: crate::material::DisplayMode) {
+        let ids: Vec<String> = self.show_control.selected_targets().iter().cloned().collect();
+        if ids.is_empty() {
+            self.ui.status = "Выберите устройства для режима показа".into();
+            return;
+        }
+        let (mut active_count, mut next_count, mut failed) = (0usize, 0usize, 0usize);
+        let mut last_error = String::new();
+        for agent_id in ids {
+            let active = self.show_control.active().is_some_and(|group| {
+                group.participants.contains_key(&agent_id)
+            });
+            match self.set_agent_display_mode(&agent_id, mode, active) {
+                Ok(()) if active => active_count += 1,
+                Ok(()) => next_count += 1,
+                Err(error) => {
+                    failed += 1;
+                    last_error = error;
+                }
+            }
+        }
+        self.ui.status = if failed == 0 {
+            format!(
+                "Режим «{}»: активных переходов {active_count}, следующий запуск {next_count}",
+                mode.label()
+            )
+        } else {
+            format!(
+                "Режим «{}»: переходов {active_count}, следующий запуск {next_count}, ошибок {failed}: {last_error}",
+                mode.label()
+            )
+        };
+    }
+
     fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
         let mut failed = 0usize;
         let now = Instant::now();
@@ -1091,6 +1239,9 @@ impl App {
         failed += close_failed;
         for command in plan.open {
             self.dispatch_recovery_open(command, now);
+        }
+        for command in plan.transition_open {
+            self.dispatch_transition_open(command, now);
         }
         for command in plan.commands {
             let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
@@ -1183,6 +1334,222 @@ impl App {
                     error.clone(),
                 );
                 jlog!("[FleetController] RECOVERY_OPEN_FAILED agent={} reason={error}", command.agent_id);
+            }
+        }
+    }
+
+    fn dispatch_transition_open(&mut self, command: show_coordinator::OpenCommand, now: Instant) {
+        let Some(handle) = self.fleet.controller.handle.as_ref() else {
+            self.show_control.fail_transition(&command.agent_id, "Fleet-сервер не запущен".into());
+            return;
+        };
+        let record = self.fleet.registry.get(&command.agent_id);
+        let session_ok = record.is_some_and(|record| {
+            record.state == AgentConnectionState::Online && record.session_id == command.session_id
+        });
+        if !session_ok {
+            self.show_control.fail_transition(
+                &command.agent_id,
+                "Сессия Agent изменилась до открытия нового runtime".into(),
+            );
+            return;
+        }
+        let result = if command.display_mode == crate::material::DisplayMode::Raster {
+            handle.open_raster_presentation(
+                vec![(command.agent_id.clone(), command.session_id)],
+                command.operation_id,
+                command.show_id,
+                command.file.clone(),
+                command.slide.unwrap_or(1).max(1),
+                command.total_slides.unwrap_or(1).max(1),
+                crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                crate::fleet::raster::RASTER_EXPORT_VERSION,
+            )
+        } else {
+            handle.open_presentation(
+                vec![(command.agent_id.clone(), command.session_id)],
+                command.operation_id,
+                command.show_id,
+                command.file.clone(),
+            )
+        };
+        match result {
+            Ok(()) => {
+                self.fleet.controller.pending_presentations.insert(
+                    (command.agent_id.clone(), command.operation_id),
+                    fleet::PendingPresentation {
+                        session_id: command.session_id,
+                        operation_id: command.operation_id,
+                        show_id: command.show_id,
+                        kind: fleet::PendingPresentationKind::Open,
+                        accepted: false,
+                        ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
+                        result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
+                        error: None,
+                    },
+                );
+                jlog!(
+                    "[FleetController] DISPLAY_OPEN agent={} session={} show={} operation={} mode={:?} slide={:?}",
+                    command.agent_id,
+                    command.session_id,
+                    command.show_id,
+                    command.operation_id,
+                    command.display_mode,
+                    command.slide
+                );
+            }
+            Err(error) => {
+                self.show_control.fail_transition(&command.agent_id, error.clone());
+                jlog!(
+                    "[FleetController] DISPLAY_OPEN_FAILED agent={} reason={error}",
+                    command.agent_id
+                );
+            }
+        }
+    }
+
+    /// Проверить готовность нового режима и начать управляемое закрытие
+    /// прежнего runtime. Ошибка одного Agent не блокирует остальных.
+    fn fleet_display_transition_tick(&mut self) {
+        let Some(active) = self.show_control.active() else { return };
+        if active.closing {
+            return;
+        }
+        let Some(target) = active.target_slide.index() else { return };
+        let Some(item_id) = self.active_material_item_id() else {
+            let ids: Vec<String> = active
+                .participants
+                .values()
+                .filter(|participant| {
+                    participant.display_transition.as_ref().is_some_and(|transition| {
+                        transition.phase == show_coordinator::DisplayTransitionPhase::Preparing
+                    })
+                })
+                .map(|participant| participant.agent_id.clone())
+                .collect();
+            for agent_id in ids {
+                self.show_control.fail_transition(
+                    &agent_id,
+                    "Материал текущего показа не найден в списке Controller".into(),
+                );
+            }
+            return;
+        };
+        let material_key = format!("i:{item_id}");
+        let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else {
+            return;
+        };
+        let records = self.fleet.registry.agents().to_vec();
+        let mut ready = Vec::new();
+        let mut idle = Vec::new();
+        let mut failures = Vec::new();
+        for participant in active.participants.values() {
+            if participant.agent_id == show_coordinator::LOCAL_TARGET {
+                continue;
+            }
+            let Some(transition) = participant.display_transition.as_ref() else { continue };
+            if transition.phase != show_coordinator::DisplayTransitionPhase::Preparing {
+                continue;
+            }
+            if participant.phase == fleet::protocol::PresentationPhase::Idle {
+                idle.push(participant.agent_id.clone());
+                continue;
+            }
+            if participant.phase != fleet::protocol::PresentationPhase::Shown {
+                continue;
+            }
+            let Some(record) = records.iter().find(|record| record.agent_id == participant.agent_id) else {
+                continue;
+            };
+            if record.state != AgentConnectionState::Online
+                || record.session_id != participant.session_id
+            {
+                continue;
+            }
+            if transition.desired == crate::material::DisplayMode::Raster {
+                if !record.capabilities.supports_raster_show() {
+                    failures.push((
+                        participant.agent_id.clone(),
+                        "Agent не поддерживает показ изображений слайдов".to_string(),
+                    ));
+                    continue;
+                }
+                match snapshot.raster_slide(&material_key, &participant.agent_id, target) {
+                    Some(crate::fleet::sync::RasterSlideTransferState::Ready) => {
+                        ready.push(participant.agent_id.clone());
+                    }
+                    Some(crate::fleet::sync::RasterSlideTransferState::Failed(error)) => {
+                        failures.push((participant.agent_id.clone(), error.clone()));
+                    }
+                    _ => {}
+                }
+            } else {
+                if !record.capabilities.supports_remote_show(crate::material::MaterialKind::PowerPoint) {
+                    failures.push((
+                        participant.agent_id.clone(),
+                        "PowerPoint недоступен на Agent".to_string(),
+                    ));
+                    continue;
+                }
+                let original_ready = snapshot
+                    .materials
+                    .get(&material_key)
+                    .and_then(|material| material.agents.get(&participant.agent_id))
+                    .is_some_and(|status| status.ready);
+                if original_ready {
+                    ready.push(participant.agent_id.clone());
+                }
+            }
+        }
+        for (agent_id, error) in failures {
+            self.show_control.fail_transition(&agent_id, error);
+        }
+        for agent_id in idle {
+            let mut next = || next_presentation_id();
+            match self
+                .show_control
+                .begin_transition_open(&agent_id, Instant::now(), &mut next)
+            {
+                Ok(Some(command)) => {
+                    let mut plan = show_coordinator::NavigationPlan::default();
+                    plan.transition_open.push(command);
+                    self.dispatch_navigation_plan(plan);
+                }
+                Ok(None) => {}
+                Err(error) => self.show_control.fail_transition(&agent_id, error),
+            }
+        }
+        for agent_id in ready {
+            let mut next = || next_presentation_id();
+            match self
+                .show_control
+                .begin_transition_close(&agent_id, Instant::now(), &mut next)
+            {
+                Ok(Some(command)) => {
+                    let result = self.fleet.controller.handle.as_ref().map_or_else(
+                        || Err("Fleet-сервер не запущен".to_string()),
+                        |handle| {
+                            handle.close_presentation(
+                                vec![(command.agent_id.clone(), command.session_id)],
+                                command.operation_id,
+                                command.show_id,
+                            )
+                        },
+                    );
+                    if let Err(error) = result {
+                        self.show_control.transition_close_failed(&agent_id, error.clone());
+                        jlog!(
+                            "[FleetController] DISPLAY_CLOSE_FAILED agent={agent_id} reason={error}"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.show_control.transition_close_failed(&agent_id, error.clone());
+                    jlog!(
+                        "[FleetController] DISPLAY_CLOSE_FAILED agent={agent_id} reason={error}"
+                    );
+                }
             }
         }
     }
@@ -1284,6 +1651,11 @@ impl App {
     pub(crate) fn show_control_tick(&mut self) {
         let now = Instant::now();
         self.show_control.expire(now);
+        self.show_control.expire_transitions(now);
+        let mut next = || next_presentation_id();
+        let transition_nav = self.show_control.sync_transition_targets(now, &mut next);
+        self.dispatch_navigation_plan(transition_nav);
+        self.fleet_display_transition_tick();
         let active_closing = self.show_control.active().is_some_and(|active| active.closing);
         if let Some(gen) = self.local_group_show_gen() {
             let (phase, pages) = self.session.show.as_ref().map_or(
@@ -1405,6 +1777,17 @@ impl App {
         for (agent_id, session_id, show_id, operation_id, error) in timed_out {
             if self.show_control.recovery_open_matches(&agent_id, session_id, show_id, operation_id) {
                 self.show_control.on_recovery_open_error(&agent_id, session_id, show_id, operation_id, error.into());
+            }
+            let transition_open = self.show_control.active().is_some_and(|active| {
+                active.participants.get(&agent_id).is_some_and(|participant| {
+                    participant.display_transition.as_ref().is_some_and(|transition| {
+                        transition.phase == show_coordinator::DisplayTransitionPhase::OpeningNew
+                            && transition.open_operation == operation_id
+                    })
+                })
+            });
+            if transition_open {
+                self.show_control.fail_transition(&agent_id, error.into());
             }
         }
     }

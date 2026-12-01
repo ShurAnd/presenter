@@ -857,9 +857,6 @@ struct Ui {
     got_state: bool,
     version_hidden: bool,
     selected: Option<u64>,
-    /// Способ удалённого показа для следующего запуска PowerPoint.
-    /// Локальный Controller всегда остаётся Native.
-    remote_display: crate::material::DisplayMode,
     health_open: bool,
     help_open: bool,
     /// Видео на слайде, над строкой которого мышь в списке, — его рамка на миниатюре ярче.
@@ -1189,7 +1186,6 @@ impl App {
                 got_state: false,
                 version_hidden: false,
                 selected: None,
-                remote_display: crate::material::DisplayMode::Native,
                 health_open: false,
                 help_open: false,
                 media_hover: None,

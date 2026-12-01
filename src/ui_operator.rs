@@ -329,6 +329,13 @@ fn phase_label(phase: PresentationPhase) -> &'static str {
     }
 }
 
+fn display_mode_label(mode: crate::material::DisplayMode) -> &'static str {
+    match mode {
+        crate::material::DisplayMode::Native => "PowerPoint",
+        crate::material::DisplayMode::Raster => "Изображения",
+    }
+}
+
 /// Зелёный текст статуса: в тёмной теме светлее, чтобы читаться на фоне панели.
 fn ok_text_color() -> Color32 {
     Color32::from_rgb(0x6f, 0xd9, 0x8a)
@@ -372,7 +379,10 @@ struct ParticipantView {
     agent_id: String,
     name: String,
     phase: PresentationPhase,
-    display_mode: Option<crate::material::DisplayMode>,
+    desired_mode: crate::material::DisplayMode,
+    actual_mode: Option<crate::material::DisplayMode>,
+    transition_phase: Option<crate::show_coordinator::DisplayTransitionPhase>,
+    transition_error: Option<String>,
     actual_material: Option<String>,
     actual: Option<crate::material::ShowPosition>,
     total: Option<u32>,
@@ -390,7 +400,6 @@ struct GroupView {
     material: String,
     sha256: String,
     kind: Option<crate::material::MaterialKind>,
-    display_mode: crate::material::DisplayMode,
     target: u32,
     total: Option<u32>,
     closing: bool,
@@ -463,7 +472,16 @@ impl App {
                 agent_id: participant.agent_id.clone(),
                 name,
                 phase: participant.phase,
-                display_mode: participant.actual_display_mode.or(Some(participant.display_mode)),
+                desired_mode: participant.display_mode,
+                actual_mode: participant.actual_display_mode,
+                transition_phase: participant
+                    .display_transition
+                    .as_ref()
+                    .map(|transition| transition.phase),
+                transition_error: participant
+                    .display_transition
+                    .as_ref()
+                    .and_then(|transition| transition.error.clone()),
                 actual_material: participant.actual_material.as_ref().map(|file| file.name.clone()),
                 actual: participant.current_position,
                 total: participant.total_slides,
@@ -493,7 +511,10 @@ impl App {
                     agent_id: p.agent_id.clone(),
                     name,
                     phase: p.phase,
-                    display_mode: p.actual_display_mode.or(Some(p.display_mode)),
+                    desired_mode: p.display_mode,
+                    actual_mode: p.actual_display_mode,
+                    transition_phase: p.display_transition.as_ref().map(|transition| transition.phase),
+                    transition_error: p.display_transition.as_ref().and_then(|transition| transition.error.clone()),
                     actual_material: p.actual_material.as_ref().map(|file| file.name.clone()),
                     actual: p.current_position,
                     total: p.total_slides,
@@ -515,11 +536,6 @@ impl App {
             material: active.material.name.clone(),
             sha256: active.material.sha256.clone(),
             kind: active.kind,
-            display_mode: if active.participants.keys().any(|id| id != LOCAL_TARGET) {
-                active.display_mode
-            } else {
-                crate::material::DisplayMode::Native
-            },
             target: active.target_slide.index().unwrap_or(0),
             total: active.total_slides,
             closing: active.closing,
@@ -673,69 +689,8 @@ impl App {
                 );
             }
         });
-        if let Some(id) = self.ui.selected {
-            let kind = view
-                .items
-                .iter()
-                .find(|item| item.id == id)
-                .and_then(|item| crate::material::MaterialKind::from_name(&item.name));
-            self.display_mode_selector(ui, id, kind);
-        }
         ui.add_space(3.0);
         self.list(ui, view);
-    }
-
-    /// Минимальный выбор способа удалённого показа. Локальный Controller всегда
-    /// Native; переключатель относится только к удалённым участникам и
-    /// недоступен во время активного показа.
-    fn display_mode_selector(
-        &mut self,
-        ui: &mut egui::Ui,
-        id: u64,
-        kind: Option<crate::material::MaterialKind>,
-    ) {
-        if kind != Some(crate::material::MaterialKind::PowerPoint) {
-            if self.ui.remote_display != crate::material::DisplayMode::Native {
-                self.ui.remote_display = crate::material::DisplayMode::Native;
-            }
-            return;
-        }
-        let active = self.show_control.active().is_some();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            ui.label(RichText::new("Показ на устройствах:").size(10.0).color(ui_muted()));
-            let native = self.ui.remote_display == crate::material::DisplayMode::Native;
-            if ui
-                .add_enabled(!active, cbutton("PowerPoint", if native { BLUE } else { GRAY }))
-                .on_hover_text("Запустить исходный PPTX через PowerPoint Agent")
-                .clicked()
-            {
-                self.ui.remote_display = crate::material::DisplayMode::Native;
-                self.ui.status = "Способ показа: PowerPoint".into();
-            }
-            let raster = self.ui.remote_display == crate::material::DisplayMode::Raster;
-            if ui
-                .add_enabled(!active, cbutton("Изображения слайдов", if raster { BLUE } else { GRAY }))
-                .on_hover_text("PNG-последовательность без запуска PowerPoint на Agent")
-                .clicked()
-            {
-                self.ui.remote_display = crate::material::DisplayMode::Raster;
-                self.raster_prepare_item(id);
-            }
-        });
-        if active {
-            ui.label(
-                RichText::new("Способ показа нельзя менять во время активного показа")
-                    .size(9.5)
-                    .color(ui_muted()),
-            );
-        } else if self.ui.remote_display == crate::material::DisplayMode::Raster {
-            ui.label(
-                RichText::new(self.raster_status_text(id))
-                    .size(10.0)
-                    .color(ui_muted()),
-            );
-        }
     }
 
     fn operator_embedded(&mut self, ui: &mut egui::Ui) {
@@ -804,10 +759,6 @@ impl App {
         let material = self.ui.selected.and_then(|id| {
             snapshot.as_ref().and_then(|snapshot| snapshot.materials.get(&format!("i:{id}")))
         });
-        let raster_mode = self.ui.remote_display == crate::material::DisplayMode::Raster
-            && selected_item.as_ref().is_some_and(|(kind, _)| {
-                *kind == Some(crate::material::MaterialKind::PowerPoint)
-            });
         let raster_readiness = self.ui.selected.map(|id| {
             self.raster.readiness(
                 id,
@@ -815,6 +766,8 @@ impl App {
                 self.fleet.controller.sync.as_ref(),
             )
         });
+        let mut bulk_mode: Option<crate::material::DisplayMode> = None;
+        let mut mode_action: Option<(String, crate::material::DisplayMode, bool)> = None;
         let mut records = self.fleet.registry.agents().to_vec();
         if let Some(group) = &group {
             for participant in &group.participants {
@@ -854,6 +807,26 @@ impl App {
                 self.show_control.select_all(records.iter().map(|record| record.agent_id.clone()), select_all);
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            let selected_count = self.show_control.selected_targets().len();
+            if ui
+                .add_enabled(selected_count > 0, cbutton("Все выбранные: PowerPoint", GRAY))
+                .on_hover_text("Режим следующего запуска или управляемый переход активных участников")
+                .clicked()
+            {
+                bulk_mode = Some(crate::material::DisplayMode::Native);
+            }
+            if ui
+                .add_enabled(selected_count > 0, cbutton("Все выбранные: изображения", GRAY))
+                .on_hover_text("Только для Agent с raster_show; остальные будут пропущены")
+                .clicked()
+            {
+                bulk_mode = Some(crate::material::DisplayMode::Raster);
+            }
+        });
+        if let Some(mode) = bulk_mode {
+            self.apply_bulk_display_mode(mode);
+        }
         ui.separator();
         let devices_h = (ui.available_height() - 45.0).clamp(40.0, 360.0);
         egui::ScrollArea::vertical()
@@ -908,6 +881,13 @@ impl App {
                         group.participants.iter().find(|participant| participant.agent_id == record.agent_id)
                     });
                     let participating = participant.is_some();
+                    let selected_mode = participant
+                        .map(|participant| participant.desired_mode)
+                        .unwrap_or_else(|| self.show_control.next_display_mode(&record.agent_id));
+                    let raster_selected = selected_mode == crate::material::DisplayMode::Raster
+                        && selected_item.as_ref().is_some_and(|(kind, _)| {
+                            *kind == Some(crate::material::MaterialKind::PowerPoint)
+                        });
                     let readiness_error = material
                         .and_then(|material| material.agents.get(&record.agent_id))
                         .and_then(|status| status.error.clone());
@@ -918,7 +898,7 @@ impl App {
                         Some((Some(kind), _)) if !kind.has_remote_runtime() => {
                             (format!("удалённый показ {} недоступен", kind.label()), warn_text_color())
                         }
-                        Some((Some(crate::material::MaterialKind::PowerPoint), _)) if raster_mode => {
+                        Some((Some(crate::material::MaterialKind::PowerPoint), _)) if raster_selected => {
                             if !record.capabilities.supports_raster_show() {
                                 ("Agent не поддерживает изображения слайдов".into(), RED)
                             } else {
@@ -982,6 +962,50 @@ impl App {
                                 );
                                 ui.label(RichText::new("·").size(10.0).color(ui_muted()));
                                 ui.label(RichText::new(readiness).size(10.0).color(readiness_color));
+                            });
+                            let can_raster = record.capabilities.supports_raster_show()
+                                && if participating {
+                                    group.as_ref().and_then(|group| group.kind)
+                                        == Some(crate::material::MaterialKind::PowerPoint)
+                                } else {
+                                    selected_item.as_ref().is_some_and(|(kind, _)| {
+                                        *kind == Some(crate::material::MaterialKind::PowerPoint)
+                                    })
+                                };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(if participating { "Сейчас:" } else { "Следующий запуск:" })
+                                        .size(9.5)
+                                        .color(ui_muted()),
+                                );
+                                if ui
+                                    .add(cbutton(
+                                        "PowerPoint",
+                                        if selected_mode == crate::material::DisplayMode::Native { BLUE } else { GRAY },
+                                    ))
+                                    .on_hover_text(if participating {
+                                        "Управляемый переход текущего показа на PowerPoint"
+                                    } else {
+                                        "Режим следующего запуска"
+                                    })
+                                    .clicked()
+                                {
+                                    mode_action = Some((record.agent_id.clone(), crate::material::DisplayMode::Native, participating));
+                                }
+                                if can_raster {
+                                    if ui
+                                        .add(cbutton(
+                                            "Изображения",
+                                            if selected_mode == crate::material::DisplayMode::Raster { BLUE } else { GRAY },
+                                        ))
+                                        .on_hover_text("Показ заранее подготовленных PNG без PowerPoint на Agent")
+                                        .clicked()
+                                    {
+                                        mode_action = Some((record.agent_id.clone(), crate::material::DisplayMode::Raster, participating));
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Raster недоступен").size(9.0).color(ui_muted()));
+                                }
                             });
                             if let Some(participant) = participant {
                                 self.operator_device_participant(ui, participant, group.as_ref());
@@ -1053,6 +1077,9 @@ impl App {
                     });
                 }
             });
+        if let Some((agent_id, mode, active)) = mode_action {
+            self.apply_agent_display_mode(&agent_id, mode, active);
+        }
         self.operator_diagnostics(ui, group.as_ref());
     }
 
@@ -1079,15 +1106,56 @@ impl App {
         )
         .on_hover_text(participant.actual_material.as_deref().unwrap_or("Фактический материал ещё не подтверждён"));
         ui.label(RichText::new(sync_label(participant.sync)).size(10.0).color(sync_color(participant.sync)));
-        if let Some(mode) = participant.display_mode {
-            ui.label(
-                RichText::new(format!("Способ показа: {}", mode.label()))
-                    .size(9.5)
-                    .color(ui_muted()),
-            );
+        let desired_label = display_mode_label(participant.desired_mode);
+        let actual_label = participant.actual_mode.map(display_mode_label);
+        let (mode_text, mode_color) = match participant.transition_phase {
+            Some(crate::show_coordinator::DisplayTransitionPhase::Preparing)
+                if participant.desired_mode == crate::material::DisplayMode::Raster =>
+            {
+                ("Подготовка изображений".to_string(), warn_text_color())
+            }
+            Some(crate::show_coordinator::DisplayTransitionPhase::Preparing) => {
+                (format!("Переход на {desired_label}: ожидание готовности"), warn_text_color())
+            }
+            Some(crate::show_coordinator::DisplayTransitionPhase::ClosingOld) => {
+                (format!("Переход на {desired_label}: закрытие прежнего показа"), warn_text_color())
+            }
+            Some(crate::show_coordinator::DisplayTransitionPhase::OpeningNew) => {
+                (format!("Переход на {desired_label}: открытие"), warn_text_color())
+            }
+            Some(crate::show_coordinator::DisplayTransitionPhase::Navigating) => {
+                (format!("Переход на {desired_label}: восстановление позиции"), warn_text_color())
+            }
+            Some(crate::show_coordinator::DisplayTransitionPhase::Failed) => {
+                ("Ошибка переключения".to_string(), RED)
+            }
+            None => match participant.actual_mode {
+                Some(actual) if actual != participant.desired_mode => (
+                    format!(
+                        "Фактически: {}; выбран {}",
+                        display_mode_label(actual),
+                        desired_label
+                    ),
+                    RED,
+                ),
+                _ => (desired_label.to_string(), ui_muted()),
+            },
+        };
+        ui.label(RichText::new(mode_text).size(9.5).color(mode_color));
+        if let Some(actual) = actual_label {
+            if participant.transition_phase.is_some() && participant.actual_mode != Some(participant.desired_mode) {
+                ui.label(
+                    RichText::new(format!("Фактически: {actual}"))
+                        .size(9.5)
+                        .color(ui_muted()),
+                );
+            }
+        }
+        if let Some(error) = participant.transition_error.as_deref() {
+            ui.label(RichText::new(error).size(9.5).color(RED));
         }
         if participant.locally_closed && !participant.retired && group.is_some_and(|group| !group.closing) {
-            if participant.display_mode == Some(crate::material::DisplayMode::Raster) {
+            if participant.desired_mode == crate::material::DisplayMode::Raster {
                 ui.label(
                     RichText::new("Возврат Raster появится на этапе 7.IMG.5")
                         .size(9.5)
@@ -1618,10 +1686,9 @@ impl App {
                 if let Some(group) = group {
                     ui.label(
                         RichText::new(format!(
-                            "Группа {} · материал {} · удалённо: {}",
+                            "Группа {} · материал {}",
                             group.group_id,
-                            group.sha256.chars().take(12).collect::<String>(),
-                            group.display_mode.label()
+                            group.sha256.chars().take(12).collect::<String>()
                         ))
                         .size(10.0)
                         .color(ui_muted()),
@@ -2009,15 +2076,6 @@ impl App {
                         }
                     });
                 let selected = self.ui.selected;
-                if let Some(id) = selected {
-                    let kind = self
-                        .session
-                        .items
-                        .iter()
-                        .find(|item| item.id == id)
-                        .and_then(|item| crate::material::MaterialKind::from_name(&item.name));
-                    self.display_mode_selector(ui, id, kind);
-                }
                 if let Some(id) = selected {
                     let readiness = self.operator_material_readiness(id);
                     let text = match &readiness {

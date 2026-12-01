@@ -1,3 +1,4 @@
+use crate::jlog;
 use crate::fleet::protocol::{
     FileMeta, PresentationFocus, PresentationPhase, PresentationStatus, ShowReturnPhase, ShowReturnState
 };
@@ -10,6 +11,10 @@ const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
 /// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
 const RASTER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+/// Подготовка PNG до управляемого переключения режима.
+const DISPLAY_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Закрытие/открытие runtime при переключении режима.
+const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECOVERY_OPENS: u8 = 3;
 const MAX_RETIRED_CLOSE_SENDS: u8 = 3;
@@ -72,6 +77,53 @@ impl RecoveryState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayTransitionPhase {
+    /// Ожидание готовности нового runtime (PNG или оригинального PPTX).
+    Preparing,
+    /// Отправлено Close прежнего runtime, ожидается подтверждённый Idle.
+    ClosingOld,
+    /// Отправлен Open нового runtime с отдельным show_id, ожидается Shown.
+    OpeningNew,
+    /// Новый runtime показан; восстанавливается последняя цель группы.
+    Navigating,
+    /// Переключение остановлено; желаемый режим сохранён для повтора/выбора.
+    Failed
+}
+
+#[derive(Clone, Debug)]
+pub struct DisplayTransition {
+    pub desired: DisplayMode,
+    pub phase: DisplayTransitionPhase,
+    /// Прежний runtime-показ участника. Нужен для сопоставления Idle.
+    pub old_show_id: u64,
+    /// Новый runtime-показ участника; 0 до подтверждённого закрытия старого.
+    pub new_show_id: u64,
+    /// Режим, который был запрошен для нового runtime. Позволяет отличить
+    /// изменение желания оператора от фактической подмены режима Agent.
+    pub open_mode: Option<DisplayMode>,
+    pub close_operation: u64,
+    pub open_operation: u64,
+    pub error: Option<String>,
+    pub deadline: Instant
+}
+
+impl DisplayTransition {
+    fn preparing(desired: DisplayMode, old_show_id: u64, now: Instant) -> Self {
+        Self {
+            desired,
+            phase: DisplayTransitionPhase::Preparing,
+            old_show_id,
+            new_show_id: 0,
+            open_mode: None,
+            close_operation: 0,
+            open_operation: 0,
+            error: None,
+            deadline: now + DISPLAY_PREPARE_TIMEOUT
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ParticipantSeed {
     pub agent_id: String,
@@ -104,6 +156,8 @@ pub struct Participant {
     pub display_mode: DisplayMode,
     /// Фактический способ из последнего подтверждённого статуса Agent.
     pub actual_display_mode: Option<DisplayMode>,
+    /// Управляемый переход Native ↔ Raster конкретного участника.
+    pub display_transition: Option<DisplayTransition>,
     pub online: bool,
     pub phase: PresentationPhase,
     pub current_position: Option<ShowPosition>,
@@ -133,6 +187,7 @@ impl Participant {
             slide_sync: seed.slide_sync,
             display_mode,
             actual_display_mode: None,
+            display_transition: None,
             online: true,
             phase: PresentationPhase::Preparing,
             current_position: None,
@@ -153,6 +208,12 @@ impl Participant {
         let target = target.into();
         if !self.online {
             return SlideSyncState::Offline;
+        }
+        if let Some(transition) = &self.display_transition {
+            return match transition.phase {
+                DisplayTransitionPhase::Failed => SlideSyncState::OutOfSync,
+                _ => SlideSyncState::Pending
+            };
         }
         if let Some(recovery) = &self.recovery {
             match recovery.phase {
@@ -242,13 +303,18 @@ pub struct OpenCommand {
     pub operation_id: u64,
     pub intent_seq: u64,
     pub file: FileMeta,
-    pub display_mode: DisplayMode
+    pub display_mode: DisplayMode,
+    /// Начальная позиция Raster-команды; для Native задаётся последующим GoTo.
+    pub slide: Option<u32>,
+    pub total_slides: Option<u32>
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct NavigationPlan {
     pub commands: Vec<SlideCommand>,
     pub open: Vec<OpenCommand>,
+    /// Open, созданный управляемым переключением режима, а не recovery.
+    pub transition_open: Vec<OpenCommand>,
     pub close: Vec<SlideCommand>,
     pub local_target: Option<u32>
 }
@@ -258,9 +324,6 @@ pub struct ActiveShow {
     pub group_id: u64,
     pub material: FileMeta,
     pub kind: Option<MaterialKind>,
-    /// Способ показа удалённых участников этой группы. Локальный Controller
-    /// остаётся Native; поле хранится для восстановления и интерфейса.
-    pub display_mode: DisplayMode,
     pub participants: BTreeMap<String, Participant>,
     /// Прежнее имя поля сохранено для компактной миграции; тип описывает
     /// слайд, страницу, одиночный материал или отсутствие позиции.
@@ -295,7 +358,10 @@ pub struct ShowCoordinator {
     /// сессии допускается только после ограниченного числа неудачных отправок.
     retired_close_ops: BTreeMap<(String, u64), RetiredCloseState>,
     /// Текущая авторизованная сессия Agent. Статусы других сессий не применяются.
-    authorized: BTreeMap<String, u64>
+    authorized: BTreeMap<String, u64>,
+    /// Выбранный оператором режим для следующего запуска. Не является режимом
+    /// активной группы и не подменяет желаемые режимы участников.
+    next_display_modes: BTreeMap<String, DisplayMode>
 }
 
 impl ShowCoordinator {
@@ -322,6 +388,13 @@ impl ShowCoordinator {
                     participant.state_seq = 0;
                     participant.pending = None;
                     participant.inflight = None;
+                    if let Some(transition) = participant.display_transition.as_mut() {
+                        transition.phase = DisplayTransitionPhase::Failed;
+                        transition.error = Some(
+                            "Переключение режима прервано сменой сессии; полное восстановление Raster — 7.IMG.5".into()
+                        );
+                        transition.deadline = Instant::now();
+                    }
                     // Желаемое состояние сохраняется, но до первого подтверждённого
                     // статуса новой сессии никакие команды не отправляются. Намеренный
                     // локальный выход переживает reconnect и не вызывает автоматический Open.
@@ -401,9 +474,20 @@ impl ShowCoordinator {
         self.start_with_mode(group_id, material, seeds, DisplayMode::Native)
     }
 
-    /// Запуск группы с выбранным способом показа удалённых участников.
-    /// Локальный Controller всегда остаётся Native; Raster применим только к
-    /// PowerPoint. Изменение режима во время активного показа не выполняется.
+    /// Выбранный режим следующего запуска. Не меняется управляемым переходом
+    /// активного показа. По умолчанию Native.
+    pub fn next_display_mode(&self, agent_id: &str) -> DisplayMode {
+        self.next_display_modes.get(agent_id).copied().unwrap_or(DisplayMode::Native)
+    }
+
+    pub fn set_next_display_mode(&mut self, agent_id: &str, mode: DisplayMode) {
+        if mode == DisplayMode::Native {
+            self.next_display_modes.remove(agent_id);
+        } else {
+            self.next_display_modes.insert(agent_id.to_string(), mode);
+        }
+    }
+
     pub fn start_with_mode(
         &mut self,
         group_id: u64,
@@ -411,13 +495,26 @@ impl ShowCoordinator {
         seeds: Vec<ParticipantSeed>,
         display_mode: DisplayMode,
     ) -> StartPlan {
+        let modes: BTreeMap<String, DisplayMode> = seeds
+            .iter()
+            .filter(|seed| seed.agent_id != LOCAL_TARGET)
+            .map(|seed| (seed.agent_id.clone(), display_mode))
+            .collect();
+        self.start_with_modes(group_id, material, seeds, &modes)
+    }
+
+    /// Запуск смешанной группы: режим задаётся каждому удалённому участнику
+    /// отдельно. Локальный Controller всегда Native. Один материал, одна цель,
+    /// один таймер и один ShowCoordinator.
+    pub fn start_with_modes(
+        &mut self,
+        group_id: u64,
+        material: FileMeta,
+        seeds: Vec<ParticipantSeed>,
+        modes: &BTreeMap<String, DisplayMode>,
+    ) -> StartPlan {
         let ids: HashSet<String> = seeds.iter().map(|seed| seed.agent_id.clone()).collect();
         let kind = MaterialKind::from_name(&material.name);
-        let remote_mode = if kind == Some(MaterialKind::PowerPoint) {
-            display_mode
-        } else {
-            DisplayMode::Native
-        };
         let mut plan = StartPlan::default();
         if let Some(old) = self.active.take() {
             for (agent_id, mut participant) in old.participants {
@@ -426,6 +523,9 @@ impl ShowCoordinator {
                         recovery.phase == RecoveryPhase::Opening && recovery.operation_id.is_some()
                     });
                 participant.recovery = None;
+                participant.display_transition = None;
+                participant.pending = None;
+                participant.inflight = None;
                 if participant.phase == PresentationPhase::Idle {
                     if !return_open_in_flight {
                         continue;
@@ -462,14 +562,13 @@ impl ShowCoordinator {
             group_id,
             material,
             kind,
-            display_mode: remote_mode,
             participants: seeds
                 .into_iter()
                 .map(|seed| {
-                    let mode = if seed.agent_id == LOCAL_TARGET {
+                    let mode = if seed.agent_id == LOCAL_TARGET || kind != Some(MaterialKind::PowerPoint) {
                         DisplayMode::Native
                     } else {
-                        remote_mode
+                        modes.get(&seed.agent_id).copied().unwrap_or(DisplayMode::Native)
                     };
                     (seed.agent_id.clone(), Participant::new(seed, mode))
                 })
@@ -483,6 +582,344 @@ impl ShowCoordinator {
         plan
     }
 
+    pub fn request_display_mode(
+        &mut self,
+        agent_id: &str,
+        mode: DisplayMode,
+        now: Instant
+    ) -> Result<(), String> {
+        {
+            let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+            if active.closing {
+                return Err("группа показа закрывается".into());
+            }
+            if agent_id == LOCAL_TARGET {
+                return Err("локальный Controller всегда использует Native".into());
+            }
+            if mode == DisplayMode::Raster && active.kind != Some(MaterialKind::PowerPoint) {
+                return Err("Raster доступен только для PowerPoint".into());
+            }
+            let participant = active
+                .participants
+                .get(agent_id)
+                .ok_or("Agent не участвует в активном мероприятии")?;
+            if mode == DisplayMode::Raster && !participant.slide_sync {
+                return Err("Agent не поддерживает абсолютную навигацию Raster".into());
+            }
+        }
+        // Режим активного показа и режим следующего запуска хранятся отдельно:
+        // временное переключение во время мероприятия не меняет конфигурацию
+        // следующего запуска.
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
+        let participant = active
+            .participants
+            .get_mut(agent_id)
+            .ok_or("Agent не участвует в активном мероприятии")?;
+        if participant.locally_closed {
+            return Err("Локально закрытый показ нужно сначала вернуть; переключение режима недоступно".into());
+        }
+        participant.display_mode = mode;
+        participant.error = None;
+        let actual = participant.actual_display_mode;
+        if let Some(transition) = participant.display_transition.as_mut() {
+            if transition.phase != DisplayTransitionPhase::Failed {
+                if transition.phase == DisplayTransitionPhase::Preparing && actual == Some(mode) {
+                    // Close ещё не отправлялся, поэтому подготовку можно отменить.
+                    participant.display_transition = None;
+                    participant.pending = None;
+                    participant.inflight = None;
+                    return Ok(());
+                }
+                if transition.phase == DisplayTransitionPhase::Navigating && actual != Some(mode) {
+                    // Текущий runtime уже показан, но оператор выбрал другой
+                    // режим. Начинаем следующий управляемый переход от него.
+                    transition.phase = DisplayTransitionPhase::Preparing;
+                    transition.old_show_id = participant.show_id;
+                    transition.new_show_id = 0;
+                    transition.open_mode = None;
+                    transition.close_operation = 0;
+                    transition.open_operation = 0;
+                    transition.deadline = now + DISPLAY_PREPARE_TIMEOUT;
+                }
+                // Сохраняем уже отправленные Close/Open и их operation_id.
+                // После подтверждения нового runtime будет выполнена актуальная
+                // цель, в том числе если оператор успел выбрать другой режим.
+                transition.desired = mode;
+                transition.error = None;
+                if transition.phase == DisplayTransitionPhase::Preparing {
+                    transition.deadline = now + DISPLAY_PREPARE_TIMEOUT;
+                }
+                return Ok(());
+            }
+        }
+        if actual == Some(mode) {
+            participant.display_transition = None;
+            participant.pending = None;
+            participant.inflight = None;
+            return Ok(());
+        }
+        participant.pending = None;
+        participant.inflight = None;
+        let mut transition = DisplayTransition::preparing(mode, participant.show_id, now);
+        if !participant.online {
+            transition.phase = DisplayTransitionPhase::Failed;
+            transition.error = Some("Agent не подключён; переключение ждёт повторной попытки".into());
+        }
+        participant.display_transition = Some(transition);
+        Ok(())
+    }
+
+    /// После подтверждённой готовности нового runtime отправить Close старого.
+    pub fn begin_transition_close(
+        &mut self,
+        agent_id: &str,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<Option<SlideCommand>, String> {
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
+        let participant = active
+            .participants
+            .get_mut(agent_id)
+            .ok_or("Agent не участвует в активном мероприятии")?;
+        let Some(transition) = participant.display_transition.as_ref() else { return Ok(None) };
+        if transition.phase != DisplayTransitionPhase::Preparing {
+            return Ok(None);
+        }
+        if participant.actual_display_mode == Some(transition.desired) {
+            participant.display_mode = transition.desired;
+            participant.display_transition = None;
+            participant.pending = None;
+            participant.inflight = None;
+            return Ok(None);
+        }
+        if !participant.online {
+            return Err("Agent не подключён".into());
+        }
+        if participant.phase != PresentationPhase::Shown {
+            return Ok(None);
+        }
+        if participant.show_id == 0 {
+            return Err("прежний показ не имеет идентификатора".into());
+        }
+        let operation_id = next_operation();
+        let show_id = participant.show_id;
+        let session_id = participant.session_id;
+        let desired = transition.desired;
+        let transition = participant.display_transition.as_mut().expect("transition checked");
+        transition.phase = DisplayTransitionPhase::ClosingOld;
+        transition.old_show_id = show_id;
+        transition.close_operation = operation_id;
+        transition.deadline = now + DISPLAY_SWITCH_TIMEOUT;
+        transition.error = None;
+        participant.pending = None;
+        participant.inflight = None;
+        jlog!(
+            "[ShowCoordinator] DISPLAY_CLOSE agent={agent_id} show={show_id} desired={desired:?} operation={operation_id}"
+        );
+        Ok(Some(SlideCommand {
+            agent_id: agent_id.into(),
+            session_id,
+            show_id,
+            operation_id,
+            position: ShowPosition::NotApplicable
+        }))
+    }
+
+    /// Если прежний runtime уже закрыт, повторная попытка не ждёт Close,
+    /// а сразу создаёт новый runtime с актуальной целью группы.
+    pub fn begin_transition_open(
+        &mut self,
+        agent_id: &str,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<Option<OpenCommand>, String> {
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
+        let target = active.target_slide.index();
+        let total = active.total_slides;
+        let material = active.material.clone();
+        let intent_seq = active.intent_seq;
+        let participant = active
+            .participants
+            .get_mut(agent_id)
+            .ok_or("Agent не участвует в активном мероприятии")?;
+        let Some(transition) = participant.display_transition.as_ref() else { return Ok(None) };
+        if transition.phase != DisplayTransitionPhase::Preparing
+            || participant.phase != PresentationPhase::Idle
+            || participant.actual_display_mode.is_some()
+            || participant.locally_closed
+        {
+            return Ok(None);
+        }
+        let new_show_id = next_operation();
+        let open_operation = next_operation();
+        participant.show_id = new_show_id;
+        participant.phase = PresentationPhase::Preparing;
+        participant.current_position = None;
+        participant.actual_display_mode = None;
+        participant.pending = None;
+        participant.inflight = None;
+        participant.error = None;
+        let desired = transition.desired;
+        let transition = participant.display_transition.as_mut().expect("transition checked");
+        transition.phase = DisplayTransitionPhase::OpeningNew;
+        transition.new_show_id = new_show_id;
+        transition.open_mode = Some(desired);
+        transition.open_operation = open_operation;
+        transition.error = None;
+        transition.deadline = now + DISPLAY_SWITCH_TIMEOUT;
+        jlog!(
+            "[ShowCoordinator] DISPLAY_OPEN agent={agent_id} new={new_show_id} desired={desired:?} operation={open_operation}"
+        );
+        Ok(Some(OpenCommand {
+            agent_id: agent_id.into(),
+            session_id: participant.session_id,
+            show_id: new_show_id,
+            operation_id: open_operation,
+            intent_seq,
+            file: material,
+            display_mode: desired,
+            slide: (desired == DisplayMode::Raster).then_some(target.unwrap_or(1)),
+            total_slides: total
+        }))
+    }
+
+    pub fn transition_close_failed(&mut self, agent_id: &str, error: String) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            if let Some(transition) = participant.display_transition.as_mut() {
+                transition.phase = DisplayTransitionPhase::Failed;
+                transition.error = Some(error.clone());
+                transition.deadline = Instant::now();
+            }
+            participant.error = Some(error);
+        }
+    }
+
+    pub fn fail_transition(&mut self, agent_id: &str, error: String) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            if let Some(transition) = participant.display_transition.as_mut() {
+                transition.phase = DisplayTransitionPhase::Failed;
+                transition.error = Some(error.clone());
+                transition.deadline = Instant::now();
+            }
+            participant.error = Some(error);
+        }
+    }
+
+    pub fn expire_transitions(&mut self, now: Instant) {
+        let Some(active) = self.active.as_mut() else { return };
+        for participant in active.participants.values_mut() {
+            let Some(transition) = participant.display_transition.as_mut() else { continue };
+            if matches!(
+                transition.phase,
+                DisplayTransitionPhase::Preparing
+                    | DisplayTransitionPhase::ClosingOld
+                    | DisplayTransitionPhase::OpeningNew
+            ) && now >= transition.deadline
+            {
+                let message = match transition.phase {
+                    DisplayTransitionPhase::Preparing => {
+                        "Не удалось подготовить новый режим показа; прежний показ сохранён, повторите выбор"
+                    }
+                    DisplayTransitionPhase::ClosingOld => {
+                        "Не подтверждено закрытие прежнего runtime; новый режим не открыт"
+                    }
+                    _ => "Не подтверждено открытие нового runtime; выберите режим или повторите",
+                };
+                transition.phase = DisplayTransitionPhase::Failed;
+                transition.error = Some(message.into());
+                transition.deadline = now;
+                participant.pending = None;
+                participant.inflight = None;
+                participant.error = transition.error.clone();
+            }
+        }
+    }
+
+    /// Восстановить последнюю цель группы для участников, уже показавших
+    /// новый runtime. Вызывается из общего tick, поэтому смена слайда во время
+    /// перехода не фиксирует устаревшую начальную позицию.
+    pub fn sync_transition_targets(
+        &mut self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> NavigationPlan {
+        let mut plan = NavigationPlan::default();
+        let Some(active) = self.active.as_mut() else { return plan };
+        if active.closing {
+            return plan;
+        }
+        let Some(target) = active.target_slide.index() else { return plan };
+        for participant in active.participants.values_mut() {
+            if participant.agent_id == LOCAL_TARGET {
+                continue;
+            }
+            let Some(transition) = participant.display_transition.as_ref() else { continue };
+            if transition.phase != DisplayTransitionPhase::Navigating {
+                continue;
+            }
+            if participant.phase != PresentationPhase::Shown
+                || participant.actual_display_mode != Some(transition.desired)
+            {
+                continue;
+            }
+            let synchronized = participant.current_position == Some(ShowPosition::Indexed(target))
+                && participant.pending.is_none()
+                && participant.inflight.is_none();
+            if synchronized {
+                participant.display_transition = None;
+                participant.locally_closed = false;
+                participant.error = None;
+                continue;
+            }
+            if participant.current_position == Some(ShowPosition::Indexed(target)) {
+                // Запоздалая операция уже не может изменить фактическую цель.
+                participant.pending = None;
+                participant.inflight = None;
+                participant.display_transition = None;
+                participant.error = None;
+                continue;
+            }
+            if participant.pending.as_ref().is_some_and(|pending| pending.target_slide == target)
+                && participant.inflight.is_none()
+            {
+                continue;
+            }
+            participant.pending = None;
+            participant.inflight = None;
+            let operation_id = next_operation();
+            let timeout = if transition.desired == DisplayMode::Raster {
+                RASTER_CONFIRM_TIMEOUT
+            } else {
+                SLIDE_CONFIRM_TIMEOUT
+            };
+            participant.pending = Some(PendingSlide {
+                operation_id,
+                target_slide: target,
+                sent: false,
+                accepted: false,
+                deadline: now + timeout,
+                error: None,
+                force: false
+            });
+            send_pending(participant, &mut plan);
+        }
+        plan
+    }
+
     pub fn close_active(&mut self) -> StartPlan {
         let mut plan = StartPlan::default();
         if let Some(active) = self.active.as_mut() {
@@ -492,6 +929,7 @@ impl ShowCoordinator {
             for participant in active.participants.values_mut() {
                 participant.pending = None;
                 participant.inflight = None;
+                participant.display_transition = None;
                 let open_in_flight = participant.recovery.as_ref().is_some_and(|recovery| {
                     recovery.phase == RecoveryPhase::Opening && recovery.operation_id.is_some()
                 });
@@ -569,6 +1007,9 @@ impl ShowCoordinator {
         if !participant.locally_closed {
             return Err("локальный показ Agent не закрыт".into());
         }
+        if participant.display_transition.is_some() {
+            return Err("Переключение режима ещё не завершено".into());
+        }
         if participant.display_mode == DisplayMode::Raster {
             return Err("Возврат Raster после локального выхода появится на этапе 7.IMG.5".into());
         }
@@ -589,6 +1030,9 @@ impl ShowCoordinator {
         }
         let participant = active.participants.get(agent_id)?;
         if participant.agent_id == LOCAL_TARGET || !participant.online || !participant.locally_closed {
+            return None;
+        }
+        if participant.display_transition.is_some() {
             return None;
         }
         let (phase, error) = match &participant.recovery {
@@ -733,6 +1177,11 @@ impl ShowCoordinator {
             if !participant.online || !participant.slide_sync {
                 continue;
             }
+            // Переключение режима само восстановит последнюю цель после Shown
+            // нового runtime. GoTo в старый runtime во время перехода не шлём.
+            if participant.display_transition.is_some() {
+                continue;
+            }
             let local = participant.agent_id == LOCAL_TARGET;
             if !force && only_out_of_sync && !participant.needs_sync(number) {
                 continue;
@@ -832,6 +1281,9 @@ impl ShowCoordinator {
                 self.retired_close_ops.retain(|(id, _), _| id != agent_id);
             }
         }
+        if let Some(plan) = self.on_display_transition_status(agent_id, status, now, trusted_session, next_operation) {
+            return plan;
+        }
         let recovering = self.active.as_ref().is_some_and(|active| {
             active.participants.get(agent_id).is_some_and(|participant| participant.recovery.is_some())
         });
@@ -881,6 +1333,194 @@ impl ShowCoordinator {
         self.apply_retired_status(agent_id, status, trusted_session);
         self.finish_active_if_closed();
         plan
+    }
+
+    fn on_display_transition_status(
+        &mut self,
+        agent_id: &str,
+        status: &PresentationStatus,
+        now: Instant,
+        _trusted_session: bool,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Option<NavigationPlan> {
+        let (kind, transition, session_ok) = {
+            let active = self.active.as_ref()?;
+            let participant = active.participants.get(agent_id)?;
+            let transition = participant.display_transition.clone()?;
+            let relevant = status.show_id == transition.old_show_id
+                || (transition.new_show_id != 0 && status.show_id == transition.new_show_id);
+            if !relevant {
+                return None;
+            }
+            let material_ok = same_material(&active.material, status.file.as_ref())
+                || (status.phase == PresentationPhase::Idle && status.file.is_none());
+            if !material_ok {
+                return None;
+            }
+            let session_ok = participant.session_id == status.session_id;
+            (active.kind, transition, session_ok)
+        };
+        if !session_ok {
+            // Сессия сменилась; полный Raster-recovery относится к 7.IMG.5.
+            return Some(NavigationPlan::default());
+        }
+        if transition.new_show_id != 0
+            && status.show_id == transition.old_show_id
+            && matches!(
+                transition.phase,
+                DisplayTransitionPhase::OpeningNew | DisplayTransitionPhase::Navigating
+            )
+        {
+            // Запоздалый статус прежнего runtime не относится к новому показу.
+            return Some(NavigationPlan::default());
+        }
+        let controlled_close = matches!(transition.phase, DisplayTransitionPhase::ClosingOld)
+            && status.phase == PresentationPhase::Idle
+            && status.show_id == transition.old_show_id
+            && status.operation_id == transition.close_operation;
+        let new_ids = controlled_close.then(|| (next_operation(), next_operation()));
+        let mut plan = NavigationPlan::default();
+        let active = self.active.as_mut()?;
+        let participant = active.participants.get_mut(agent_id)?;
+        if !apply_status(participant, status, kind) {
+            return Some(plan);
+        }
+        if status.confirmed && status.phase != PresentationPhase::Idle {
+            update_total(&mut active.total_slides, kind, participant, status);
+        }
+        let target = active.target_slide.index();
+        let total = active.total_slides;
+        let material = active.material.clone();
+        let intent_seq = active.intent_seq;
+        let transition = participant.display_transition.as_mut().expect("transition checked");
+        if transition.phase == DisplayTransitionPhase::Failed {
+            return Some(plan);
+        }
+        if let Some((new_show_id, open_operation)) = new_ids {
+            participant.show_id = new_show_id;
+            participant.phase = PresentationPhase::Preparing;
+            participant.current_position = None;
+            participant.actual_display_mode = None;
+            participant.locally_closed = false;
+            participant.pending = None;
+            participant.inflight = None;
+            participant.error = None;
+            transition.phase = DisplayTransitionPhase::OpeningNew;
+            transition.new_show_id = new_show_id;
+            transition.open_mode = Some(transition.desired);
+            transition.open_operation = open_operation;
+            transition.error = None;
+            transition.deadline = now + DISPLAY_SWITCH_TIMEOUT;
+            plan.transition_open.push(OpenCommand {
+                agent_id: agent_id.into(),
+                session_id: participant.session_id,
+                show_id: new_show_id,
+                operation_id: open_operation,
+                intent_seq,
+                file: material,
+                display_mode: transition.desired,
+                slide: (transition.desired == DisplayMode::Raster)
+                    .then_some(target.unwrap_or(1)),
+                total_slides: total
+            });
+            jlog!(
+                "[ShowCoordinator] DISPLAY_OPEN agent={agent_id} old={} new={new_show_id} desired={:?} operation={open_operation}",
+                transition.old_show_id,
+                transition.desired
+            );
+            return Some(plan);
+        }
+        if status.phase == PresentationPhase::Idle
+            && status.show_id == transition.old_show_id
+            && matches!(
+                transition.phase,
+                DisplayTransitionPhase::Preparing | DisplayTransitionPhase::ClosingOld
+            )
+        {
+            participant.locally_closed = true;
+            participant.actual_display_mode = None;
+            participant.pending = None;
+            participant.inflight = None;
+            participant.error = Some(
+                "Локальный выход Agent во время переключения; новый режим не открыт".into()
+            );
+            transition.phase = DisplayTransitionPhase::Failed;
+            transition.error = participant.error.clone();
+            transition.deadline = now;
+            jlog!("[ShowCoordinator] DISPLAY_LOCAL_EXIT agent={agent_id}");
+            return Some(plan);
+        }
+        if status.phase == PresentationPhase::Failed {
+            transition.phase = DisplayTransitionPhase::Failed;
+            transition.error = Some(
+                status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "переключение режима завершилось ошибкой".into())
+            );
+            transition.deadline = now;
+            participant.error = transition.error.clone();
+            return Some(plan);
+        }
+        if status.phase == PresentationPhase::Idle && status.show_id == transition.new_show_id {
+            participant.locally_closed = true;
+            participant.pending = None;
+            participant.inflight = None;
+            participant.error = Some("Новый runtime закрыт до подтверждения режима".into());
+            transition.phase = DisplayTransitionPhase::Failed;
+            transition.error = participant.error.clone();
+            transition.deadline = now;
+            return Some(plan);
+        }
+        if status.phase == PresentationPhase::Shown && status.show_id == transition.new_show_id {
+            let opened_as = transition.open_mode.unwrap_or(transition.desired);
+            if status.display_mode != opened_as {
+                // Agent действительно подменил запрошенный режим. Не запускаем
+                // автоматический цикл повторных Open/Close.
+                transition.phase = DisplayTransitionPhase::Failed;
+                transition.error = Some(format!(
+                    "Agent показал материал способом «{}» вместо запрошенного «{}»",
+                    status.display_mode.label(),
+                    opened_as.label()
+                ));
+                transition.deadline = now;
+                participant.error = transition.error.clone();
+                return Some(plan);
+            }
+            if transition.desired != opened_as {
+                // Оператор успел выбрать другой режим, пока новый runtime
+                // открывался. Не считаем это ошибкой: начинаем следующий
+                // управляемый переход от только что открытого runtime.
+                transition.phase = DisplayTransitionPhase::Preparing;
+                transition.old_show_id = participant.show_id;
+                transition.new_show_id = 0;
+                transition.open_mode = None;
+                transition.close_operation = 0;
+                transition.open_operation = 0;
+                transition.error = Some(
+                    "Режим изменён во время открытия; выполняется повторное переключение".into()
+                );
+                transition.deadline = now + DISPLAY_PREPARE_TIMEOUT;
+                participant.pending = None;
+                participant.inflight = None;
+                return Some(plan);
+            }
+            if transition.phase == DisplayTransitionPhase::OpeningNew {
+                transition.phase = DisplayTransitionPhase::Navigating;
+                transition.error = None;
+                participant.error = None;
+            }
+            let synchronized = participant.current_position == target.map(ShowPosition::Indexed)
+                && participant.pending.is_none()
+                && participant.inflight.is_none();
+            if transition.phase == DisplayTransitionPhase::Navigating && synchronized {
+                participant.display_transition = None;
+                participant.locally_closed = false;
+                participant.error = None;
+                jlog!("[ShowCoordinator] DISPLAY_SWITCHED agent={agent_id} mode={:?}", status.display_mode);
+            }
+        }
+        Some(plan)
     }
 
     fn on_recovery_status(
@@ -1180,7 +1820,9 @@ impl ShowCoordinator {
             operation_id: 0,
             intent_seq: active.intent_seq,
             file: active.material.clone(),
-            display_mode: participant.display_mode
+            display_mode: participant.display_mode,
+            slide: None,
+            total_slides: None
         }).collect()
     }
 
@@ -1825,7 +2467,6 @@ mod tests {
             DisplayMode::Raster,
         );
         let active = c.active().unwrap();
-        assert_eq!(active.display_mode, DisplayMode::Raster);
         assert_eq!(active.participants["a"].display_mode, DisplayMode::Raster);
         assert_eq!(active.participants["b"].display_mode, DisplayMode::Raster);
         assert_eq!(
@@ -1880,6 +2521,369 @@ mod tests {
     }
 
     #[test]
+    fn mixed_group_keeps_individual_modes_and_default_native() {
+        let mut c = ShowCoordinator::default();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("b".to_string(), DisplayMode::Raster),
+        ]);
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10), seed("b", 20), show_coordinator_local_seed(30)],
+            &modes,
+        );
+        let active = c.active().unwrap();
+        assert_eq!(active.participants["a"].display_mode, DisplayMode::Native);
+        assert_eq!(active.participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(active.participants[LOCAL_TARGET].display_mode, DisplayMode::Native);
+        assert_eq!(c.next_display_mode("missing"), DisplayMode::Native);
+        c.set_next_display_mode("a", DisplayMode::Raster);
+        assert_eq!(c.next_display_mode("a"), DisplayMode::Raster);
+        c.set_next_display_mode("a", DisplayMode::Native);
+        assert_eq!(c.next_display_mode("a"), DisplayMode::Native);
+    }
+
+    #[test]
+    fn active_mode_change_does_not_change_next_launch_mode() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 1, 1, 1), now);
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        assert_eq!(
+            c.active().unwrap().participants["a"].display_mode,
+            DisplayMode::Raster
+        );
+        assert_eq!(
+            c.next_display_mode("a"),
+            DisplayMode::Native,
+            "временное переключение активного показа не меняет следующий запуск"
+        );
+    }
+
+    #[test]
+    fn native_to_raster_transition_closes_old_then_opens_new_runtime_at_target() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 300;
+        let mut next = || { id += 1; id };
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        // Новая цель приходит во время подготовки и должна попасть в Open.
+        c.go_to(3, now, &mut next).unwrap();
+        assert!(c.active().unwrap().participants["a"].display_transition.is_some());
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().expect("close old");
+        assert_eq!(close.show_id, 10);
+        let close_operation = close.operation_id;
+        let mut idle = idle_without_file(10, close_operation, 2);
+        idle.session_id = 1;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert_eq!(plan.transition_open.len(), 1);
+        let open = &plan.transition_open[0];
+        assert_ne!(open.show_id, 10, "новый runtime получает отдельную идентичность");
+        assert_eq!(open.display_mode, DisplayMode::Raster);
+        assert_eq!(open.slide, Some(3), "Open получает последнюю цель группы");
+        assert_eq!(c.active().unwrap().participants["a"].display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::OpeningNew);
+        let new_show = open.show_id;
+        let open_operation = open.operation_id;
+
+        // Запоздалый Shown старого runtime не подменяет новый.
+        let late = status(10, 9, 0, 3);
+        let late_plan = c.on_status_reconciled("a", &late, now, &mut next);
+        assert!(late_plan.transition_open.is_empty() && late_plan.commands.is_empty());
+
+        let mut shown = raster_status(new_show, 3, open_operation, 4);
+        shown.session_id = 1;
+        let shown_plan = c.on_status_reconciled("a", &shown, now, &mut next);
+        assert!(shown_plan.commands.is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Raster));
+        assert_eq!(participant.current_position, position(3));
+        assert!(participant.display_transition.is_none(), "переход завершён на актуальной цели");
+        assert_eq!(participant.state(3), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn raster_to_native_transition_opens_native_and_restores_latest_target() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Raster)]),
+        );
+        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        let mut id = 400;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        c.request_display_mode("a", DisplayMode::Native, now).unwrap();
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().expect("close raster");
+        let mut idle = idle_without_file(10, close.operation_id, 2);
+        idle.session_id = 1;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert_eq!(plan.transition_open.len(), 1);
+        let open = &plan.transition_open[0];
+        assert_eq!(open.display_mode, DisplayMode::Native);
+        assert_eq!(open.slide, None, "Native открывается без Raster-позиции");
+        let new_show = open.show_id;
+        let mut shown = status(new_show, 1, open.operation_id, 3);
+        shown.session_id = 1;
+        let _plan = c.on_status_reconciled("a", &shown, now, &mut next);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Navigating);
+        let plan = c.sync_transition_targets(now, &mut next);
+        assert_eq!(plan.commands.len(), 1, "после Native Open отправляется цель 2");
+        let goto = &plan.commands[0];
+        assert_eq!(goto.position, ShowPosition::Indexed(2));
+        let mut confirmed = status(new_show, 2, goto.operation_id, 4);
+        confirmed.session_id = 1;
+        c.on_status_reconciled("a", &confirmed, now, &mut next);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Native));
+        assert!(participant.display_transition.is_none());
+        assert_eq!(participant.state(2), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn target_changed_while_navigating_uses_latest_group_position() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 500;
+        let mut next = || { id += 1; id };
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
+        let mut idle = idle_without_file(10, close.operation_id, 2);
+        idle.session_id = 1;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        let open = plan.transition_open[0].clone();
+        c.go_to(5, now, &mut next).unwrap();
+        let mut shown = raster_status(open.show_id, 1, open.operation_id, 3);
+        shown.session_id = 1;
+        c.on_status_reconciled("a", &shown, now, &mut next);
+        let plan = c.sync_transition_targets(now, &mut next);
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(5));
+        let mut confirmed = raster_status(open.show_id, 5, plan.commands[0].operation_id, 4);
+        confirmed.session_id = 1;
+        c.on_status_reconciled("a", &confirmed, now, &mut next);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.display_transition.is_none());
+        assert_eq!(participant.current_position, position(5));
+    }
+
+    #[test]
+    fn local_escape_during_transition_does_not_open_new_runtime() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 600;
+        let mut next = || { id += 1; id };
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
+        let local_idle = idle_without_file(10, 999, 2);
+        let plan = c.on_status_reconciled("a", &local_idle, now, &mut next);
+        assert!(plan.transition_open.is_empty(), "локальный Escape не открывает новый runtime");
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.locally_closed);
+        assert_eq!(participant.display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Failed);
+    }
+
+    #[test]
+    fn failed_transition_preserves_old_show_and_can_be_retried() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.fail_transition("a", "PNG не готов".into());
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.show_id, 10, "старый runtime не закрыт");
+        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Native));
+        assert_eq!(participant.display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Failed);
+        assert_eq!(participant.state(2), SlideSyncState::OutOfSync);
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Preparing);
+    }
+
+    #[test]
+    fn close_or_material_change_clears_pending_display_transition() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Raster)]),
+        );
+        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        c.request_display_mode("a", DisplayMode::Native, now).unwrap();
+        let plan = c.close_active();
+        assert_eq!(plan.close.len(), 1);
+        assert!(c.active().unwrap().participants["a"].display_transition.is_none());
+
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.start(2, other_file(), vec![seed("a", 20)]);
+        assert_eq!(c.active().unwrap().material, other_file());
+        assert!(c.active().unwrap().participants["a"].display_transition.is_none());
+    }
+
+    #[test]
+    fn retry_after_old_runtime_is_already_closed_opens_without_close() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        let mut id = 800;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
+        c.expire_transitions(now + DISPLAY_SWITCH_TIMEOUT + Duration::from_secs(1));
+        let mut late_idle = idle_without_file(10, close.operation_id, 2);
+        late_idle.session_id = 1;
+        c.on_status_reconciled("a", &late_idle, now, &mut next);
+        assert_eq!(
+            c.active().unwrap().participants["a"].display_transition.as_ref().unwrap().phase,
+            DisplayTransitionPhase::Failed
+        );
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        let open = c
+            .begin_transition_open("a", now, &mut next)
+            .unwrap()
+            .expect("после закрытого старого runtime сразу открывается новый");
+        assert_eq!(open.display_mode, DisplayMode::Raster);
+        assert_eq!(open.slide, Some(2));
+    }
+
+    #[test]
+    fn rapid_mode_change_during_opening_reopens_latest_desired_mode() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 900;
+        let mut next = || { id += 1; id };
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
+        let mut idle = idle_without_file(10, close.operation_id, 2);
+        idle.session_id = 1;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        let raster_open = plan.transition_open[0].clone();
+        assert_eq!(raster_open.display_mode, DisplayMode::Raster);
+        // Пока Raster открывается, оператор вернул Native.
+        c.request_display_mode("a", DisplayMode::Native, now).unwrap();
+        let transition = c.active().unwrap().participants["a"]
+            .display_transition
+            .as_ref()
+            .unwrap();
+        assert_eq!(transition.phase, DisplayTransitionPhase::OpeningNew);
+        assert_eq!(transition.open_operation, raster_open.operation_id);
+        let mut shown = raster_status(raster_open.show_id, 1, raster_open.operation_id, 3);
+        shown.session_id = 1;
+        c.on_status_reconciled("a", &shown, now, &mut next);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.display_mode, DisplayMode::Native);
+        assert_eq!(
+            participant.display_transition.as_ref().unwrap().phase,
+            DisplayTransitionPhase::Preparing,
+            "открывшийся Raster будет закрыт перед Native"
+        );
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
+        assert_eq!(close.show_id, raster_open.show_id);
+        let mut idle = idle_without_file(raster_open.show_id, close.operation_id, 4);
+        idle.session_id = 1;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert_eq!(plan.transition_open.len(), 1);
+        assert_eq!(plan.transition_open[0].display_mode, DisplayMode::Native);
+    }
+
+    #[test]
+    fn agent_reporting_wrong_mode_fails_without_reopen_loop() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
+        );
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 1000;
+        let mut next = || { id += 1; id };
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
+        let mut idle = idle_without_file(10, close.operation_id, 2);
+        idle.session_id = 1;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        let open = plan.transition_open[0].clone();
+        assert_eq!(open.display_mode, DisplayMode::Raster);
+        // Agent сообщает, что открыл Native, хотя запрашивался Raster.
+        let mut wrong = status(open.show_id, 1, open.operation_id, 3);
+        wrong.session_id = 1;
+        let plan = c.on_status_reconciled("a", &wrong, now, &mut next);
+        assert!(plan.transition_open.is_empty(), "повторный Open не запускается");
+        let participant = &c.active().unwrap().participants["a"];
+        let transition = participant.display_transition.as_ref().unwrap();
+        assert_eq!(transition.phase, DisplayTransitionPhase::Failed);
+        assert!(
+            transition.error.as_deref().unwrap_or("").contains("изображения"),
+            "error={:?}",
+            transition.error
+        );
+        assert_eq!(transition.open_operation, open.operation_id);
+    }
+
+    #[test]
     fn raster_recovery_never_sends_a_native_open() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -1899,6 +2903,8 @@ mod tests {
             intent_seq,
             file: file(),
             display_mode: DisplayMode::Raster,
+            slide: None,
+            total_slides: None,
         };
         let mut id = 300;
         let mut next = || { id += 1; id };
