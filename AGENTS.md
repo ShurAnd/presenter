@@ -37,8 +37,9 @@ PowerPoint по командам Controller.
   и не выдаёт устаревшие изображения за актуальные. Этап 6.1 вводит общие
   `MaterialKind`/`ShowPosition`; этап 6.2 добавляет удалённый PDF через
   `PdfRuntime` на существующем PDFium/Hayro и отдельный PDF-предпросмотр без
-  COM. Удалённые изображения/видео/аудио, независимые группы и синхронизация
-  анимаций пока не реализованы.
+  COM. Этап 6.3 добавляет удалённый показ одного изображения (PNG/JPEG/BMP/WebP,
+  `ShowPosition::Single`, async decode, preview без COM). Удалённые видео/аудио
+  отложены; независимые группы и синхронизация анимаций не реализованы.
 
 ## Карта подсистем
 
@@ -50,8 +51,9 @@ PowerPoint по командам Controller.
 | Классификация материалов и нейтральная позиция | `src/material.rs` |
 | Fleet Controller, сессии, протокол | `src/fleet/controller.rs`, `src/fleet/protocol.rs` |
 | Fleet Agent, переподключение, cache worker | `src/fleet/agent.rs` |
-| Показной runtime Agent | `src/agent_show.rs`, `src/agent_pdf.rs`, `src/ppt.rs` |
+| Показной runtime Agent | `src/agent_show.rs`, `src/agent_pdf.rs`, `src/agent_image.rs`, `src/ppt.rs` |
 | PDF-предпросмотр Controller (6.2) | `src/pdf_preview.rs`, `src/preview_app.rs` |
+| Изображения Agent (6.3) | `src/agent_image.rs`, `src/background.rs`, `src/render.rs` |
 | Синхронизация материалов и отмена передач | `src/fleet/sync.rs` |
 | Кэш, SHA-256, бинарные блоки, лимиты | `src/fleet/transfer.rs` |
 | Доверие, сертификаты, приглашения | `src/fleet/trust.rs`, `src/fleet/tls.rs`, `src/fleet/enrollment.rs` |
@@ -134,8 +136,8 @@ PowerPoint по командам Controller.
   принадлежность файла подтверждается сохранённым отпечатком (размер + mtime).
 - `src/theme.rs` — разделители панелей цветом темы.
 - Передача этапу 6: `docs/design/STAGE6_HANDOFF.md`; испытания —
-  `docs/testing/STAGE5_2_3.md`. 6.1 и 6.2 завершены; следующий — 6.3
-  (удалённые изображения).
+  `docs/testing/STAGE5_2_3.md`. 6.1–6.3 завершены; 6.4/6.5 отложены,
+  следующий — сокращённый 6.6 (PowerPoint+PDF+изображения).
 
 ## Этап 6: правила Kimi Code
 
@@ -148,15 +150,15 @@ PowerPoint по командам Controller.
   удалённо готовы PowerPoint и PDF.
 - Вести `docs/design/STAGE6_PROGRESS.md`; не отмечать подэтап выполненным без
   реальной проверки.
-- Подэтапы 6.1–6.5: тесты нового функционала + регрессия затронутых подсистем,
+- Подэтапы 6.1–6.3: тесты нового функционала + регрессия затронутых подсистем,
   `cargo check --all-targets`, `git diff --check`, реальная проверка в приложении.
 - Не повторять полный `cargo test`/Fleet Lab/Vinteo/Clippy/audit без необходимости;
-  полный комплекс — на 6.6.
+  сокращённый комплекс — на 6.6 (PowerPoint+PDF+изображения).
 - 6.1 требует регрессии PowerPoint, Fleet, `ShowCoordinator` и режима оператора.
 - Не создавать полный архив ревью после каждого подэтапа.
-- Видео/аудио 6.4/6.5: локальный кэш, команды Start/Pause/Resume/Stop/Restart,
-  без seek/временной синхронизации/передачи потока; подтверждение фактического
-  состояния и завершения; без автоповтора; reconnect без перемотки.
+- 6.4 (видео) и 6.5 (аудио) отложены; локальные `video.rs`/`player.rs` не
+  менять до отдельного задания. Автоповтор, seek и временная синхронизация не
+  входят в текущий план.
 
 ## Документация
 
@@ -227,20 +229,22 @@ PowerPoint по командам Controller.
   без перезаписи чужих файлов; изоляция поколений COM-моста; достоверность
   текущей/следующей текстуры и честный placeholder. Статус:
   **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**.
-- Автоматические тесты после 6.2 (целевые, не полный комплекс 6.6): agent_pdf 7,
-  pdf_preview 4, agent_show 34, show_coordinator 44, ui_operator 28, render 42
-  (4 ignored), preview 87 (9 ignored), shutdown 13 (1 ignored), PPT 105
-  (12 ignored), Fleet 222, commands::flow_tests 261; `cargo check --all-targets`,
-  `git diff --check`, `scan_ui_symbols.py` — PASS. Протокол 4, `.fleet` 2.
+- Автоматические тесты после 6.3 (целевые, не полный комплекс 6.6): agent_image 3,
+  agent_pdf 7, pdf_preview 4, agent_show 39, show_coordinator 46, ui_operator 30,
+  material 2, render 42 (4 ignored), preview 89 (9 ignored), shutdown 13
+  (1 ignored), PPT 105 (12 ignored), Fleet 223, commands::flow_tests 261;
+  `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS.
+  Протокол 4, `.fleet` 2.
 - Этап 6.1 ввёл общие `MaterialKind`/`ShowPosition`, `ShowCommand` и
-  `remote_show_materials`; 6.2 добавил удалённый PDF: `PdfRuntime`, абсолютную
-  страницу, подтверждение фактической страницы, отдельный PDF-preview без COM,
-  PDFium/Hayro по настройке и ограниченный кэш текстур. Реальный smoke на Debug
-  EXE с одним lab Agent: Open/первая страница, Next/Prev, Home/End, GoTo,
-  100 страниц, книжный/альбомный/смешанный PDF, PDF↔PPTX, закрытие и
-  десинхронизация/ручная синхронизация — PASS. Несколько физических Agent,
-  125/150 %, длительная нагрузка и UI-ввод GoTo — SKIP. Подробности и передача
-  6.3 — `docs/design/STAGE6_PROGRESS.md`.
+  `remote_show_materials`; 6.2 добавил удалённый PDF; 6.3 — удалённое
+  изображение: `ImageRuntime`, async decode PNG/JPEG/BMP/WebP с лимитами
+  памяти, `ShowPosition::Single`, подтверждение фактической отрисовки,
+  preview без COM. Реальный smoke на Debug EXE с одним lab Agent: PNG/JPEG,
+  портрет/альбом, 5000×3000, повреждённый файл, Image→Image,
+  PPTX→Image→PDF→PPTX, preview, закрытие во время подготовки и завершение —
+  PASS. Анимированные форматы — только первый кадр. Несколько физических Agent,
+  125/150 %, длительная нагрузка и визуальная сверка оператора — SKIP.
+  Подробности — `docs/design/STAGE6_PROGRESS.md`.
 
 ## Правила разработки
 
@@ -318,12 +322,13 @@ powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
 - Источник проверяется по размеру/mtime; постоянного watcher нет.
 - Готовые объекты перепроверяются по SHA-256 при переподключении.
 - Одинаковое содержимое с разными расширениями использует жёсткие ссылки на
-  один проверенный объект; удалённо реализованы PowerPoint и PDF.
-- Режим оператора и удалённый PDF проверены на одном lab Agent; несколько
-  физических Agent/планшетов, 125/150 % и длительная нагрузка — SKIP.
-  Удалённые изображения/видео/аудио и синхронизация анимаций пока не
-  реализованы. PDF подтверждает страницу по нарисованной текстуре окна сцены,
-  без аппаратной гарантии отсутствия перекрытий.
+  один проверенный объект; удалённо реализованы PowerPoint, PDF и изображения.
+- Режим оператора и удалённые PDF/изображения проверены на одном lab Agent;
+  несколько физических Agent/планшетов, 125/150 % и длительная нагрузка — SKIP.
+  Видео/аудио удалённо не реализованы (отложены), синхронизация анимаций — нет.
+  PDF/изображение подтверждаются по нарисованной текстуре окна сцены, без
+  аппаратной гарантии отсутствия перекрытий. Для анимированных GIF/APNG/WebP
+  удалённо показывается только первый кадр.
 - Снимок предпросмотра сохраняет относительные ссылки PowerPoint, но не
   фиксирует внешние абсолютные ресурсы. При активном локальном PowerPoint
   новые изображения не экспортируются, показываются ранее готовые.

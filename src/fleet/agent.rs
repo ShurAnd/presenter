@@ -2121,7 +2121,11 @@ fn capabilities() -> AgentCapabilities {
         remote_show: true,
         file_transfer: true,
         slide_sync: true,
-        remote_show_materials: vec![crate::material::MaterialKind::PowerPoint, crate::material::MaterialKind::Pdf],
+        remote_show_materials: vec![
+            crate::material::MaterialKind::PowerPoint,
+            crate::material::MaterialKind::Pdf,
+            crate::material::MaterialKind::Image,
+        ],
     }
 }
 
@@ -2162,6 +2166,18 @@ fn primary_screen() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_capability_does_not_depend_on_powerpoint() {
+        let current = capabilities();
+        assert!(current.supports_remote_show(crate::material::MaterialKind::Image));
+        let without_powerpoint = AgentCapabilities {
+            powerpoint: Capability::Unavailable,
+            ..current
+        };
+        assert!(without_powerpoint.supports_remote_show(crate::material::MaterialKind::Image));
+        assert!(!without_powerpoint.supports_remote_show(crate::material::MaterialKind::PowerPoint));
+    }
 
     #[test]
     fn incoming_timeout_is_independent_and_bounded() {

@@ -671,6 +671,9 @@ impl App {
             (active.material.name.clone(), active.kind, active.target_slide, active.total_slides, active.closing)
         });
         let group_active = group.is_some();
+        let image_group = group.as_ref().is_some_and(|(_, kind, ..)| {
+            *kind == Some(material::MaterialKind::Image)
+        });
         let local_independent = group_active
             && self.session.show.is_some()
             && !self.fleet_group_takes_input();
@@ -678,7 +681,11 @@ impl App {
         // Статус — отдельная строка на всю ширину: не наезжает на кнопки обратным ростом.
         let (summary, color) = if let Some((name, kind, target, total, closing)) = group {
             let pdf = kind == Some(material::MaterialKind::Pdf);
-            if !self.ui.goto_buf.is_empty() {
+            let image = kind == Some(material::MaterialKind::Image);
+            if image {
+                let prefix = if closing { format!("Закрытие группы «{name}»") } else { format!("Группа «{name}»") };
+                (format!("{prefix} · изображение"), ui_ink())
+            } else if !self.ui.goto_buf.is_empty() {
                 (format!("К {} {} — Enter", if pdf { "странице" } else { "слайду" }, self.ui.goto_buf), GREEN)
             } else {
                 let total = total.map(|total| total.to_string()).unwrap_or_else(|| "?".into());
@@ -783,7 +790,7 @@ impl App {
                     response.context_menu(|ui| self.background_menu(ui, &view.background));
                 }
             }
-            if active && view.video.is_none() {
+            if active && view.video.is_none() && !image_group {
                 ui.horizontal(|ui| {
                     ui.label("Слайд №");
                     let field = ui.add(egui::TextEdit::singleline(&mut self.ui.goto_field).hint_text("№").desired_width(44.0));
@@ -1218,7 +1225,10 @@ impl App {
                     m.surrender_focus(id);
                 }
             });
-            let group_active = self.fleet_group_takes_input();
+            let group_active = self.fleet_group_takes_input()
+                && self.show_control.active().is_none_or(|active| {
+                    active.kind.is_some_and(material::MaterialKind::supports_navigation)
+                });
             for cmd in nav_keys(ctx, view, group_active) {
                 self.act(cmd);
             }
@@ -1255,6 +1265,10 @@ impl App {
 
     /// Перейти к слайду с номером `n` (с единицы).
     pub(crate) fn goto_number(&mut self, n: &str, view: &StateMsg) {
+        if self.show_control.active().is_some_and(|active| active.kind == Some(material::MaterialKind::Image)) {
+            self.ui.status = "Для одиночного изображения переход по номеру недоступен".into();
+            return;
+        }
         if self.fleet_group_takes_input() {
             let total = self.show_control.active().and_then(|active| active.total_slides);
             let pdf = self.show_control.active().is_some_and(|active| active.kind == Some(material::MaterialKind::Pdf));

@@ -235,10 +235,13 @@ impl App {
             .show
             .as_ref()
             .is_some_and(|show| matches!(show.kind, ShowKind::Ppt(_)));
-        let pdf = self.preview.material().is_some_and(|material| {
-            crate::material::MaterialKind::from_name(&material.name) == Some(crate::material::MaterialKind::Pdf)
+        let visual_without_com = self.preview.material().is_some_and(|material| {
+            matches!(
+                crate::material::MaterialKind::from_name(&material.name),
+                Some(crate::material::MaterialKind::Pdf | crate::material::MaterialKind::Image)
+            )
         });
-        self.preview.set_com_available(pdf || !local_ppt);
+        self.preview.set_com_available(visual_without_com || !local_ppt);
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
     }
@@ -287,10 +290,13 @@ impl App {
 
     /// Немедленно уступить COM локальному показу (вызывается перед Open).
     pub(crate) fn preview_pause_for_local_show(&mut self, ctx: &egui::Context) {
-        let pdf = self.preview.material().is_some_and(|material| {
-            crate::material::MaterialKind::from_name(&material.name) == Some(crate::material::MaterialKind::Pdf)
+        let visual_without_com = self.preview.material().is_some_and(|material| {
+            matches!(
+                crate::material::MaterialKind::from_name(&material.name),
+                Some(crate::material::MaterialKind::Pdf | crate::material::MaterialKind::Image)
+            )
         });
-        self.preview.set_com_available(pdf);
+        self.preview.set_com_available(visual_without_com);
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
     }
@@ -299,23 +305,52 @@ impl App {
         for action in actions {
             match action {
                 PreviewAction::Open { generation, request_id, path } => {
-                    let pdf = self.preview.material().is_some_and(|material| {
-                        crate::material::MaterialKind::from_name(&material.name) == Some(crate::material::MaterialKind::Pdf)
-                    });
-                    let result = if pdf {
-                        self.pdf_preview.open(generation, request_id, path)
-                    } else {
-                        self.ppt.host.preview_open(generation, request_id, &path)
+                    let kind = self
+                        .preview
+                        .material()
+                        .and_then(|material| crate::material::MaterialKind::from_name(&material.name));
+                    let result = match kind {
+                        Some(crate::material::MaterialKind::Image) => {
+                            self.image_preview_generations.insert(generation);
+                            match image::image_dimensions(&path) {
+                                Ok((width, height)) => {
+                                    self.preview.on_open(
+                                        generation,
+                                        request_id,
+                                        Ok((1, width as f64, height as f64)),
+                                    );
+                                    Ok(())
+                                }
+                                Err(error) => Err(format!("не удалось прочитать изображение: {error}")),
+                            }
+                        }
+                        Some(crate::material::MaterialKind::Pdf) => {
+                            self.pdf_preview.open(generation, request_id, path)
+                        }
+                        _ => self.ppt.host.preview_open(generation, request_id, &path),
                     };
                     if let Err(error) = result {
                         self.preview.on_open(generation, request_id, Err(error));
                     }
                 }
                 PreviewAction::Export { generation, request_id, slide, width, height, path } => {
-                    let pdf = self.preview.material().is_some_and(|material| {
-                        crate::material::MaterialKind::from_name(&material.name) == Some(crate::material::MaterialKind::Pdf)
-                    });
-                    if pdf {
+                    let kind = self
+                        .preview
+                        .material()
+                        .and_then(|material| crate::material::MaterialKind::from_name(&material.name));
+                    if kind == Some(crate::material::MaterialKind::Image) {
+                        if let Some(key) = self.preview.pending_export_key(generation, request_id) {
+                            self.preview.on_rendered(
+                                generation,
+                                request_id,
+                                ctx,
+                                &key,
+                                Err("изображение декодируется без COM-экспорта".into()),
+                            );
+                        } else {
+                            self.preview.on_export(generation, request_id, Err("потеряна идентичность изображения".into()));
+                        }
+                    } else if kind == Some(crate::material::MaterialKind::Pdf) {
                         let key = self.preview.pending_export_key(generation, request_id);
                         let source = self.preview.material().map(|material| material.path.clone());
                         if let (Some(key), Some(source)) = (key.clone(), source) {
@@ -345,7 +380,9 @@ impl App {
                     }
                 }
                 PreviewAction::Close { generation, request_id } => {
-                    if self.pdf_preview.owns(generation) {
+                    if self.image_preview_generations.remove(&generation) {
+                        self.preview.on_close(generation, request_id, Ok(()));
+                    } else if self.pdf_preview.owns(generation) {
                         self.preview.cancel_rendered(generation);
                         if let Err(error) = self.pdf_preview.close(generation, request_id) {
                             self.preview.on_close(generation, request_id, Err(error));
@@ -396,8 +433,8 @@ impl App {
     pub(crate) fn preview_select_item(&mut self, id: u64) {
         crate::jlog!("[Preview] select item id={id}");
         let Some(item) = self.session.items.iter().find(|item| item.id == id) else { return };
-        if !matches!(item.kind.as_str(), "PPTX" | "PDF") {
-            self.ui.status = "Предпросмотр оператора поддерживает PowerPoint и PDF".into();
+        if !matches!(item.kind.as_str(), "PPTX" | "PDF" | KIND_IMAGE) {
+            self.ui.status = "Предпросмотр оператора поддерживает PowerPoint, PDF и изображения".into();
             return;
         }
         let (name, path) = (item.name.clone(), item.src.clone());

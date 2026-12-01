@@ -25,13 +25,13 @@
 снимков без перезаписи и подтверждение освобождения COM по фактическим
 документам моста. Этап 3 принят пользователем: **16 PASS, 0 FAIL, 9 SKIP**.
 Этапы 4–5.2.3: **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**.
-Этап 6.2 добавил удалённый PDF: `PdfRuntime`, абсолютную страницу,
-подтверждение фактической страницы и отдельный PDF-предпросмотр без COM.
-Целевые тесты 6.2 и реальный smoke — в
-[`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md); полный комплекс
-отложен до 6.6. Следующий этап — **6.3 (изображения)**, передача —
-[`design/STAGE6_HANDOFF.md`](design/STAGE6_HANDOFF.md). Навигация для
-ИИ-агентов — [`../AGENTS.md`](../AGENTS.md).
+Этап 6.2 добавил удалённый PDF, этап 6.3 — удалённые изображения:
+`PdfRuntime`/`ImageRuntime`, подтверждение фактической страницы/отрисовки,
+предпросмотр PDF и изображений без COM. Целевые тесты и реальный smoke — в
+[`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md); сокращённый
+комплекс — на 6.6. Этапы 6.4 (видео) и 6.5 (аудио) отложены; следующий —
+**6.6**, передача — [`design/STAGE6_HANDOFF.md`](design/STAGE6_HANDOFF.md).
+Навигация для ИИ-агентов — [`../AGENTS.md`](../AGENTS.md).
 
 - [`design/STAGE5_2_1_HANDOFF.md`](design/STAGE5_2_1_HANDOFF.md) — реализация,
   API предпросмотра, кэш, COM и результаты испытаний этапа 5.2.1.
@@ -43,7 +43,7 @@
 - [`design/STAGE6_HANDOFF.md`](design/STAGE6_HANDOFF.md) — передача этапу 6:
   контракты форматов, PreviewEngine, оператор, ShutdownBarrier, план 6.1–6.6.
 - [`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md) — накопительный журнал
-  подэтапов 6.1–6.6; 6.1 и 6.2 завершены, 6.3 не начат.
+  подэтапов 6.1–6.6; 6.1–6.3 завершены, 6.4/6.5 отложены, 6.6 сокращён.
 - [`testing/STAGE5_2_3.md`](testing/STAGE5_2_3.md) — стабилизация 5.2.3:
   UI/OPERATOR-FIX, реальные сценарии, скриншоты и SKIP.
 - [`design/FLEET_INTEGRATION.md`](design/FLEET_INTEGRATION.md) — архитектура и

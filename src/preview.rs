@@ -1201,6 +1201,15 @@ impl PreviewEngine {
             return;
         }
         self.decode_inflight = None;
+        if !matches!(
+            self.document,
+            Some(PreviewDocument::Open { generation: document_generation, .. })
+                if document_generation == generation
+        ) {
+            // Close/замена уже начались: поздний кадр не должен появиться.
+            self.states.remove(key);
+            return;
+        }
         if self.cache_clear_pending {
             self.finish_pending_cache_clear();
             return;
@@ -1639,6 +1648,30 @@ impl PreviewEngine {
                 request_id,
                 key: key.clone(),
             });
+            actions.push(PreviewAction::Decode { generation, request_id, key, path });
+            return actions;
+        }
+
+        // Статическое изображение декодирует существующий PreviewWorker прямо
+        // из проверенного снимка/исходника: COM и PDF renderer не участвуют.
+        if let Some(path) = self
+            .material
+            .as_ref()
+            .filter(|material| {
+                crate::material::MaterialKind::from_name(&material.name)
+                    == Some(crate::material::MaterialKind::Image)
+            })
+            .map(|material| material.path.clone())
+        {
+            let request_id = self.next_request_id();
+            let generation = self.generation;
+            self.states.insert(key.clone(), PreviewState::Generating);
+            self.decode_inflight = Some(InflightDecode {
+                generation,
+                request_id,
+                key: key.clone(),
+            });
+            crate::jlog!("[Preview] image decode slide={} without COM", key.slide);
             actions.push(PreviewAction::Decode { generation, request_id, key, path });
             return actions;
         }
@@ -2242,6 +2275,24 @@ mod tests {
 
     fn image() -> ColorImage {
         ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4])
+    }
+
+    #[test]
+    fn static_image_preview_uses_decode_without_com_export() {
+        let mut engine = test_engine("image-static");
+        engine.select_material(&sha('i'), "photo.png", "photo.png");
+        let (generation, request_id) = match engine.tick().into_iter().next().expect("Open action") {
+            PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Open, got {other:?}"),
+        };
+        engine.on_open(generation, request_id, Ok((1, 800.0, 600.0)));
+        let (generation, request_id, key) = match engine.tick().into_iter().next().expect("Decode action") {
+            PreviewAction::Decode { generation, request_id, key, .. } => (generation, request_id, key),
+            other => panic!("image preview must not use Export/COM, got {other:?}"),
+        };
+        assert_eq!(key.slide, 1);
+        engine.on_decode(generation, request_id, &Context::default(), &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Ready);
     }
 
     fn write_jpeg(path: &Path) {

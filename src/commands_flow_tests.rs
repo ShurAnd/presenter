@@ -160,6 +160,7 @@ pub(crate) fn test_app() -> App {
         fleet_last_materials: Vec::new(),
         preview,
         pdf_preview: pdf_preview::PdfPreview::new("hayro"),
+        image_preview_generations: HashSet::new(),
         preview_worker,
         preview_hash: None,
         preview_verified: None,

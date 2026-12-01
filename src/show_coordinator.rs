@@ -77,6 +77,19 @@ impl Participant {
         if !self.online {
             return SlideSyncState::Offline;
         }
+        if target == ShowPosition::Single {
+            return match self.phase {
+                PresentationPhase::Preparing
+                | PresentationPhase::Starting
+                | PresentationPhase::Closing => SlideSyncState::Pending,
+                PresentationPhase::Shown => match self.current_position {
+                    Some(ShowPosition::Single) => SlideSyncState::Synchronized,
+                    Some(_) => SlideSyncState::OutOfSync,
+                    None => SlideSyncState::Unknown,
+                },
+                PresentationPhase::Idle | PresentationPhase::Failed => SlideSyncState::Unknown,
+            };
+        }
         if !self.slide_sync || target == ShowPosition::NotApplicable {
             return SlideSyncState::Unsupported;
         }
@@ -483,7 +496,7 @@ impl ShowCoordinator {
             if !session_matches(participant, status, trusted_session) {
                 return plan;
             }
-            if !apply_status(participant, status) {
+            if !apply_status(participant, status, active.kind) {
                 return plan;
             }
             if status.confirmed && status.phase == PresentationPhase::Shown {
@@ -522,7 +535,7 @@ impl ShowCoordinator {
         if !session_matches(&mut retired.participant, status, trusted_session) {
             return plan;
         }
-        if !apply_status(&mut retired.participant, status) {
+        if !apply_status(&mut retired.participant, status, MaterialKind::from_name(&retired.material.name)) {
             return plan;
         }
         if status.phase == PresentationPhase::Idle {
@@ -548,10 +561,14 @@ impl ShowCoordinator {
             return;
         }
         local.phase = phase;
-        local.current_position = current_position.map(ShowPosition::Indexed);
+        local.current_position = if active.kind == Some(MaterialKind::Image) {
+            (phase == PresentationPhase::Shown).then_some(ShowPosition::Single)
+        } else {
+            current_position.map(ShowPosition::Indexed)
+        };
         local.total_slides = total_slides;
         local.online = true;
-        if phase == PresentationPhase::Shown && current_position.is_some() {
+        if phase == PresentationPhase::Shown && (current_position.is_some() || active.kind == Some(MaterialKind::Image)) {
             local.error = None;
             active.started_at.get_or_insert(now);
         }
@@ -836,11 +853,17 @@ fn session_matches(participant: &mut Participant, status: &PresentationStatus, t
     true
 }
 
-fn apply_status(participant: &mut Participant, status: &PresentationStatus) -> bool {
+fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind: Option<MaterialKind>) -> bool {
     if status.state_seq != 0 && participant.state_seq > status.state_seq {
         return false;
     }
-    let current_position = status.current_slide.map(ShowPosition::Indexed);
+    // Изображение — одиночный материал. Его Shown подтверждает Single, а не
+    // выдуманный индекс 1; отсутствие номера слайда не делает показ рассинхронным.
+    let current_position = if kind == Some(MaterialKind::Image) {
+        (status.phase == PresentationPhase::Shown && status.confirmed).then_some(ShowPosition::Single)
+    } else {
+        status.current_slide.map(ShowPosition::Indexed)
+    };
     participant.state_seq = status.state_seq.max(participant.state_seq);
     participant.phase = status.phase;
     participant.online = status.confirmed;
@@ -1864,6 +1887,49 @@ mod tests {
         released.session_id = 2;
         c.on_status("a", &released, now);
         assert_eq!(c.retired().count(), 0);
+    }
+
+    #[test]
+    fn image_status_is_single_without_fake_slide_and_is_synchronized() {
+        let mut c = ShowCoordinator::default();
+        let material = FileMeta { sha256: "c".repeat(64), size: 1, name: "photo.png".into() };
+        c.start(8, material, vec![seed("a", 81)]);
+        let mut shown = PresentationStatus::idle();
+        shown.session_id = 1;
+        shown.show_id = 81;
+        shown.phase = PresentationPhase::Shown;
+        shown.file = Some(FileMeta { sha256: "c".repeat(64), size: 1, name: "photo.png".into() });
+        shown.current_slide = None;
+        shown.total_slides = None;
+        c.on_status("a", &shown, Instant::now());
+        let active = c.active().unwrap();
+        assert_eq!(active.target_slide, ShowPosition::Single);
+        assert_eq!(active.participants["a"].current_position, Some(ShowPosition::Single));
+        assert_eq!(active.participants["a"].state(ShowPosition::Single), SlideSyncState::Synchronized);
+        assert!(c.next(Instant::now(), &mut || 1).is_err());
+        assert!(c.go_to(1, Instant::now(), &mut || 1).is_err());
+    }
+
+    #[test]
+    fn image_reconnect_reports_single_without_auto_open() {
+        let mut c = ShowCoordinator::default();
+        let material = FileMeta { sha256: "d".repeat(64), size: 1, name: "photo.png".into() };
+        c.start(9, material.clone(), vec![seed("a", 91)]);
+        c.authorize_session("a", 1);
+        let mut shown = PresentationStatus::idle();
+        shown.session_id = 1;
+        shown.show_id = 91;
+        shown.phase = PresentationPhase::Shown;
+        shown.file = Some(material);
+        c.on_status("a", &shown, Instant::now());
+        assert_eq!(c.active().unwrap().participants["a"].current_position, Some(ShowPosition::Single));
+        c.revoke_sessions();
+        assert_eq!(c.active().unwrap().participants["a"].state(ShowPosition::Single), SlideSyncState::Offline);
+        c.authorize_session("a", 2);
+        shown.session_id = 2;
+        c.on_status("a", &shown, Instant::now());
+        assert_eq!(c.active().unwrap().participants["a"].current_position, Some(ShowPosition::Single));
+        assert_eq!(c.active().unwrap().participants["a"].state(ShowPosition::Single), SlideSyncState::Synchronized);
     }
 
     #[test]

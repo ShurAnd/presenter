@@ -78,12 +78,13 @@ impl MaterialKind {
     }
 
     pub fn has_remote_runtime(self) -> bool {
-        matches!(self, Self::PowerPoint | Self::Pdf)
+        matches!(self, Self::PowerPoint | Self::Pdf | Self::Image)
     }
 
     pub fn position_label(self) -> &'static str {
         match self {
             Self::Pdf => "страница",
+            Self::Image => "изображение",
             _ => "слайд",
         }
     }
@@ -179,5 +180,10 @@ mod tests {
             ShowPosition::NotApplicable
         );
         assert_eq!(MaterialKind::Audio.initial_position().index(), None);
+        assert!(MaterialKind::PowerPoint.has_remote_runtime());
+        assert!(MaterialKind::Pdf.has_remote_runtime());
+        assert!(MaterialKind::Image.has_remote_runtime());
+        assert!(!MaterialKind::Video.has_remote_runtime());
+        assert!(!MaterialKind::Audio.has_remote_runtime());
     }
 }

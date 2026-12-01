@@ -814,12 +814,13 @@ impl eframe::App for AgentApp {
             });
             ui.add_space(8.0);
             let presentation = self.show.status().clone();
-            let pdf = presentation.file.as_ref().is_some_and(|file| {
-                material::MaterialKind::from_name(&file.name) == Some(material::MaterialKind::Pdf)
-            });
+            let kind = presentation.file.as_ref().and_then(|file| material::MaterialKind::from_name(&file.name));
+            let pdf = kind == Some(material::MaterialKind::Pdf);
+            let image = kind == Some(material::MaterialKind::Image);
             ui_card().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if pdf { "PDF на этом устройстве" } else { "PowerPoint на этом устройстве" }).size(14.0).strong());
+                    let title = if image { "Изображение на этом устройстве" } else if pdf { "PDF на этом устройстве" } else { "PowerPoint на этом устройстве" };
+                    ui.label(RichText::new(title).size(14.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(self.show.is_active(), cbutton("Закрыть показ", GRAY)).clicked() {
                             self.show.close_local();
@@ -828,13 +829,18 @@ impl eframe::App for AgentApp {
                 });
                 ui.label(RichText::new(presentation.phase.label()).size(12.0).color(ui_ink()));
                 if presentation.phase == fleet::protocol::PresentationPhase::Shown {
-                    ui.label(
-                        RichText::new(format!(
+                    let position = if image {
+                        "Изображение показано".to_string()
+                    } else {
+                        format!(
                             "{}: {} / {}",
                             if pdf { "Страница" } else { "Слайд" },
                             presentation.current_slide.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into()),
                             presentation.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
-                        ))
+                        )
+                    };
+                    ui.label(
+                        RichText::new(position)
                         .size(11.0)
                         .color(ui_muted()),
                     );

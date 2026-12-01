@@ -89,6 +89,42 @@ pub fn load_file(path: &Path, max_side: u32) -> Result<Frames, String> {
     decode(&bytes, max_side)
 }
 
+/// Ограничения статической картинки удалённого показа: не больше 32 Мпикс
+/// (128 МиБ RGBA) и стороны 8192. Для анимированных GIF/APNG/WebP берётся
+/// первый кадр — отдельного движка анимаций в 6.3 нет.
+pub const STATIC_IMAGE_MAX_PIXELS: u64 = 32_000_000;
+pub const STATIC_IMAGE_MAX_SIDE: u32 = 8192;
+const STATIC_IMAGE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
+
+pub fn load_static_file(path: &Path, max_side: u32) -> Result<ColorImage, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("не удалось прочитать изображение: {e}"))?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|e| format!("не удалось определить формат изображения: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(STATIC_IMAGE_MAX_SIDE);
+    limits.max_image_height = Some(STATIC_IMAGE_MAX_SIDE);
+    limits.max_alloc = Some(STATIC_IMAGE_MAX_ALLOC);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|e| format!("не удалось декодировать изображение: {e}"))?;
+    let pixels = u64::from(image.width()).saturating_mul(u64::from(image.height()));
+    if pixels > STATIC_IMAGE_MAX_PIXELS {
+        return Err(format!(
+            "изображение слишком большое: {}x{} (лимит {} Мпикс)",
+            image.width(),
+            image.height(),
+            STATIC_IMAGE_MAX_PIXELS / 1_000_000
+        ));
+    }
+    let max = max_side.min(STATIC_IMAGE_MAX_SIDE).max(1);
+    let image = if image.width() > max || image.height() > max {
+        image.resize(max, max, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    Ok(color_image(&image.to_rgba8()))
+}
+
 /// Картинка или анимация → кадры.
 fn decode(bytes: &[u8], max_side: u32) -> Result<Frames, String> {
     let fmt = image::guess_format(bytes).map_err(|e| e.to_string())?;

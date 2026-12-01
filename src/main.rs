@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod agent_image;
 mod agent_pdf;
 mod agent_show;
 mod background;
@@ -894,6 +895,8 @@ struct App {
     /// Предпросмотр оператора без локального показа (этап 5.2.1).
     preview: preview::PreviewEngine,
     pdf_preview: pdf_preview::PdfPreview,
+    /// Поколения, открытые веткой статического изображения (6.3), без COM/PDF.
+    image_preview_generations: HashSet<u64>,
     /// Фоновое чтение картинок и SHA-256 для предпросмотра.
     preview_worker: preview::PreviewWorker,
     /// Текущее фоновое вычисление SHA-256/снимка для предпросмотра.
@@ -1192,6 +1195,7 @@ impl App {
             fleet_last_materials: Vec::new(),
             preview,
             pdf_preview,
+            image_preview_generations: HashSet::new(),
             preview_worker,
             preview_hash: None,
             preview_verified: None,

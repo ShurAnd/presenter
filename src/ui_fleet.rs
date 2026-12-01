@@ -688,7 +688,7 @@ impl App {
 
     pub(crate) fn fleet_open_selected_presentation(&mut self) {
         let Some(id) = self.ui.selected else {
-            self.ui.status = "Выберите презентацию PowerPoint".into();
+            self.ui.status = "Выберите материал для удалённого показа".into();
             return;
         };
         self.fleet_start_presentation(id);
@@ -1138,14 +1138,14 @@ impl App {
                     {
                         "PowerPoint не установлен".into()
                     } else if ready {
-                        if record.capabilities.slide_sync {
+                        if kind == crate::material::MaterialKind::Image {
+                            "материал готов; одиночное изображение".into()
+                        } else if record.capabilities.slide_sync {
                             "материал готов; синхронизация поддерживается".into()
+                        } else if kind == crate::material::MaterialKind::Pdf {
+                            "материал готов; синхронизация страниц не поддерживается".into()
                         } else {
-                            if kind == crate::material::MaterialKind::Pdf {
-                                "материал готов; синхронизация страниц не поддерживается".into()
-                            } else {
-                                "материал готов; синхронизация слайдов не поддерживается".into()
-                            }
+                            "материал готов; синхронизация слайдов не поддерживается".into()
                         }
                     } else if material.and_then(|material| material.agents.get(&record.agent_id)).is_some_and(|state| state.error.is_some()) {
                         "ошибка передачи материала".into()
@@ -1168,18 +1168,19 @@ impl App {
                 });
                 if let Some(active) = self.show_control.active() {
                     ui.separator();
-                    ui.label(
-                        RichText::new(format!(
+                    let active_label = if active.kind == Some(crate::material::MaterialKind::Image) {
+                        format!("Активная группа «{}» · изображение", active.material.name)
+                    } else {
+                        format!(
                             "Активная группа «{}» · {} {} / {}",
                             active.material.name,
                             if active.kind == Some(crate::material::MaterialKind::Pdf) { "целевая страница" } else { "целевой слайд" },
                             active.target_slide,
                             active.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
-                        ))
-                        .size(11.0)
-                        .color(ui_ink()),
-                    )
-                    .on_hover_text(format!("group_id {}", active.group_id));
+                        )
+                    };
+                    ui.label(RichText::new(active_label).size(11.0).color(ui_ink()))
+                        .on_hover_text(format!("group_id {}", active.group_id));
                     for participant in active.participants.values() {
                         let name = if participant.agent_id == show_coordinator::LOCAL_TARGET {
                             "Этот компьютер"
@@ -1261,6 +1262,7 @@ impl App {
                         ShowKind::Ppt(ppt) if matches!(ppt.phase, PptPhase::Shown | PptPhase::RestoreReveal(_)) => {
                             fleet::protocol::PresentationPhase::Shown
                         }
+                        ShowKind::Image(_) if self.stage.visible => fleet::protocol::PresentationPhase::Shown,
                         _ => fleet::protocol::PresentationPhase::Preparing,
                     };
                     (phase, show.pages.max(1))
@@ -1340,10 +1342,10 @@ impl App {
         if let Some((synced, total)) = self.show_control.sync_summary() {
             parts.push(format!("синхронизировано {synced} из {total}"));
         }
-        let runtime = if self.show_control.active().is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Pdf)) {
-            "Agent PDF"
-        } else {
-            "Agent PowerPoint"
+        let runtime = match self.show_control.active().and_then(|active| active.kind) {
+            Some(crate::material::MaterialKind::Pdf) => "Agent PDF",
+            Some(crate::material::MaterialKind::Image) => "Agent Image",
+            _ => "Agent PowerPoint",
         };
         (!parts.is_empty()).then(|| format!("{runtime} — {}", parts.join(" · ")))
     }
@@ -2674,21 +2676,25 @@ impl App {
                             } else {
                                 format!("{} · не подтверждено", presentation.phase.label())
                             };
-                            let pdf = presentation.file.as_ref().is_some_and(|file| {
-                                crate::material::MaterialKind::from_name(&file.name) == Some(crate::material::MaterialKind::Pdf)
+                            let kind = presentation.file.as_ref().and_then(|file| {
+                                crate::material::MaterialKind::from_name(&file.name)
                             });
-                            ui.label(RichText::new(format!("{}: {state}", if pdf { "PDF" } else { "PowerPoint" })).size(11.5).color(ui_ink()));
+                            let pdf = kind == Some(crate::material::MaterialKind::Pdf);
+                            let image = kind == Some(crate::material::MaterialKind::Image);
+                            let runtime = if image { "Изображение" } else if pdf { "PDF" } else { "PowerPoint" };
+                            ui.label(RichText::new(format!("{runtime}: {state}")).size(11.5).color(ui_ink()));
                             if presentation.phase == fleet::protocol::PresentationPhase::Shown {
-                                ui.label(
-                                    RichText::new(format!(
+                                let position = if image {
+                                    "Изображение показано".to_string()
+                                } else {
+                                    format!(
                                         "{}: {} / {}",
                                         if pdf { "Страница" } else { "Слайд" },
                                         presentation.current_slide.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into()),
                                         presentation.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
-                                    ))
-                                    .size(11.0)
-                                    .color(ui_muted()),
-                                );
+                                    )
+                                };
+                                ui.label(RichText::new(position).size(11.0).color(ui_muted()));
                             }
                             if let Some(file) = &presentation.file {
                                 let ready = sync_snapshot.as_ref().is_some_and(|snapshot| {

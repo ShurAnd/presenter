@@ -370,7 +370,7 @@ fn sync_label(state: SlideSyncState) -> &'static str {
 struct ParticipantView {
     name: String,
     phase: PresentationPhase,
-    actual: Option<u32>,
+    actual: Option<crate::material::ShowPosition>,
     sync: SlideSyncState,
     focus: PresentationFocus,
     error: Option<String>,
@@ -454,7 +454,7 @@ impl App {
             participants.push(ParticipantView {
                 name,
                 phase: participant.phase,
-                actual: participant.current_position.and_then(crate::material::ShowPosition::index),
+                actual: participant.current_position,
                 sync: participant.state(active.target_slide),
                 focus: participant.focus,
                 error,
@@ -478,7 +478,7 @@ impl App {
                 ParticipantView {
                     name,
                     phase: p.phase,
-                    actual: p.current_position.and_then(crate::material::ShowPosition::index),
+                    actual: p.current_position,
                     sync: p.state(active.target_slide),
                     focus: p.focus,
                     error: p
@@ -721,15 +721,19 @@ impl App {
                         .on_hover_text(title);
                     });
                     if let Some(group) = group {
-                        let total = self
-                            .operator_total(group)
-                            .map_or_else(|| "?".into(), |total| total.to_string());
-                        ui.label(
-                            RichText::new(format!("{} / {}", group.target, total))
-                                .size(13.0)
-                                .strong()
-                                .color(ui_accent()),
-                        );
+                        if group.kind == Some(crate::material::MaterialKind::Image) {
+                            ui.label(RichText::new("изображение").size(13.0).strong().color(ui_accent()));
+                        } else {
+                            let total = self
+                                .operator_total(group)
+                                .map_or_else(|| "?".into(), |total| total.to_string());
+                            ui.label(
+                                RichText::new(format!("{} / {}", group.target, total))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(ui_accent()),
+                            );
+                        }
                     }
                 },
             );
@@ -889,8 +893,10 @@ impl App {
         let Some(group) = group else {
             return PreviewUiState::NoGroup;
         };
-        if group.kind != Some(crate::material::MaterialKind::Pdf)
-            && self
+        if !matches!(
+            group.kind,
+            Some(crate::material::MaterialKind::Pdf | crate::material::MaterialKind::Image)
+        ) && self
             .session
             .show
             .as_ref()
@@ -928,11 +934,18 @@ impl App {
     /// номера целевого слайда и актуального запроса движка.
     fn operator_current_key(&self, group: &GroupView) -> Option<crate::preview::PreviewKey> {
         let key = self.preview.current_key()?;
-        (key.sha256.eq_ignore_ascii_case(&group.sha256) && key.slide == group.target)
-            .then_some(key)
+        let position_matches = if group.kind == Some(crate::material::MaterialKind::Image) {
+            key.slide == 1
+        } else {
+            key.slide == group.target
+        };
+        (key.sha256.eq_ignore_ascii_case(&group.sha256) && position_matches).then_some(key)
     }
 
     fn operator_next_key(&self, group: &GroupView) -> Option<crate::preview::PreviewKey> {
+        if group.kind == Some(crate::material::MaterialKind::Image) {
+            return None;
+        }
         let total = self.operator_total(group)?;
         if group.target >= total {
             return None;
@@ -1046,6 +1059,10 @@ impl App {
         let target = group.target;
         let total = self.operator_total(group);
         let mut nav = None;
+        let single = group.kind == Some(crate::material::MaterialKind::Image);
+        if single {
+            ui.label(RichText::new("Одиночное изображение").size(13.0).strong().color(ui_accent()));
+        } else {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let enabled = !group.closing
@@ -1116,6 +1133,7 @@ impl App {
                 ui.label(RichText::new(error).size(10.0).color(RED));
             }
         });
+        }
         if let Some(number) = nav {
             self.operator.goto_error = None;
             self.show_go_to(number);
@@ -1179,6 +1197,14 @@ impl App {
         group: Option<&GroupView>,
         max_h: f32,
     ) {
+        if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Image)) {
+            ui.label(
+                RichText::new("Следующий материал выбирается в списке материалов")
+                    .size(10.5)
+                    .color(ui_muted()),
+            );
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(next_position_title(group.and_then(|group| group.kind)))
@@ -1377,9 +1403,13 @@ impl App {
             .error
             .as_deref()
             .is_some_and(|error| error.contains("фокус") || error.contains("активац"));
-        let actual = participant
-            .actual
-            .map_or_else(|| format!("{word} ?"), |position| format!("{word} {position}"));
+        let actual = participant.actual.map_or_else(
+            || format!("{word} ?"),
+            |position| match position {
+                crate::material::ShowPosition::Single => "изображение".into(),
+                other => format!("{word} {other}"),
+            },
+        );
         let tooltip = format!(
             "{}{}\n{}\nсинхронизация: {}\nфокус: {}",
             if participant.retired { "прежний показ\n" } else { "" },
@@ -1683,6 +1713,10 @@ impl App {
             );
             return;
         };
+        if group.kind == Some(crate::material::MaterialKind::Image) {
+            ui.label(RichText::new("Одиночное изображение · без ленты").size(11.0).color(ui_muted()));
+            return;
+        }
         let total = self.operator_total(group).unwrap_or(0);
         if total == 0 {
             ui.label(
@@ -2640,8 +2674,8 @@ mod tests {
         let mut app = app();
         app.show_control.set_local_selected(true);
         for (index, (name, kind)) in [
-            ("image.png", KIND_IMAGE),
             ("clip.mp4", "ВИДЕО"),
+            ("sound.mp3", "АУДИО"),
         ]
         .into_iter()
         .enumerate()
@@ -2669,6 +2703,64 @@ mod tests {
             assert!(app.show_control.active().is_none());
             assert!(app.ui.status.contains("пока не реализован"));
         }
+    }
+
+    #[test]
+    fn image_is_ready_without_powerpoint_and_has_no_position_navigation() {
+        let mut app = app();
+        app.show_control.set_local_selected(true);
+        app.session.items.push(Item {
+            id: 510,
+            name: "photo.png".into(),
+            kind: KIND_IMAGE.into(),
+            src: std::path::PathBuf::from("photo.png"),
+            pdf: None,
+            pages: 1,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        let readiness = app.operator_material_readiness(510).unwrap();
+        assert_eq!(readiness.kind, Some(crate::material::MaterialKind::Image));
+        assert_eq!(readiness.ready, 1);
+        assert_eq!(readiness.total, 1);
+        let mut next = 1;
+        let plan = app.show_control.start(
+            600,
+            crate::fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "photo.png".into() },
+            vec![show_coordinator::ParticipantSeed {
+                agent_id: show_coordinator::LOCAL_TARGET.into(),
+                session_id: 0,
+                show_id: 600,
+                slide_sync: true,
+            }],
+        );
+        assert!(plan.close.is_empty());
+        assert!(app.show_control.next(Instant::now(), &mut || { next += 1; next }).is_err());
+        assert_eq!(app.show_control.active().unwrap().target_slide, crate::material::ShowPosition::Single);
+    }
+
+    #[test]
+    fn image_group_uses_single_preview_without_next_or_goto() {
+        let mut app = app();
+        app.show_control.start(
+            700,
+            crate::fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "photo.png".into() },
+            vec![show_coordinator::ParticipantSeed {
+                agent_id: "agent-a".into(),
+                session_id: 1,
+                show_id: 700,
+                slide_sync: true,
+            }],
+        );
+        app.preview.select_material(&"a".repeat(64), "photo.png", "photo.png");
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.kind, Some(crate::material::MaterialKind::Image));
+        assert_eq!(group.target, 0);
+        assert!(app.operator_current_key(&group).is_some());
+        assert!(app.operator_next_key(&group).is_none());
+        assert!(app.show_control.next(Instant::now(), &mut || 1).is_err());
     }
 
     #[test]
