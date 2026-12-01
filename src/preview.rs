@@ -213,6 +213,9 @@ pub struct RasterImageMetadata {
     pub path: PathBuf,
     pub image_sha256: String,
     pub file_size: u64,
+    /// Отпечаток файла в конце проверки SHA-256; staging создаётся только
+    /// для того же неизменённого файла.
+    pub modified: SystemTime,
 }
 
 /// Проверенный SHA-256 либо детерминированное имя для тестового/неполного
@@ -2775,6 +2778,7 @@ pub(crate) fn verify_raster_image(
         path: path.to_path_buf(),
         image_sha256,
         file_size: before.0,
+        modified: before.1,
     })
 }
 

@@ -2023,6 +2023,7 @@ async fn session_loop(
             agent_id: hello.agent_id.clone(),
             session_id: session,
             file_transfer: hello.capabilities.file_transfer,
+            raster_slides: hello.capabilities.raster_slides,
             io: super::sync::SessionIo {
                 ctrl: out_tx,
                 data: data_tx,
@@ -2309,11 +2310,13 @@ mod tests {
         assert!(cancelled.drops_message(&ControllerToAgent::FileOffer {
             transfer_id: 7,
             file: meta.clone(),
+            raster: None,
         }));
         // Следующая передача не должна отбрасываться.
         assert!(!cancelled.drops_message(&ControllerToAgent::FileOffer {
             transfer_id: 8,
             file: meta,
+            raster: None,
         }));
         let old_chunk = crate::fleet::transfer::encode_chunk(7, 0, b"abc");
         assert!(cancelled.drops_data(&SessionData::Chunk(old_chunk)));

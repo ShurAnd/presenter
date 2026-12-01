@@ -58,6 +58,9 @@ pub struct AgentCapabilities {
     /// Явный запрос возврата в активный показ после локального выхода.
     #[serde(default)]
     pub show_return: bool,
+    /// Приём полноразмерных PNG слайдов и хранение RasterManifest.
+    #[serde(default)]
+    pub raster_slides: bool,
     /// Форматы с реализованным удалённым runtime. Пустой список у старого Agent
     /// означает только его прежний PowerPoint, а не все локальные движки.
     #[serde(default)]
@@ -495,7 +498,13 @@ pub enum ControllerToAgent {
     /// Отправляется только Agent с согласованной capability `show_return`.
     ShowReturnState { session_id: u64, state: Option<ShowReturnState> },
     /// Предложение файла: Agent проверяет кэш и отвечает FileOfferResult.
-    FileOffer { transfer_id: u64, file: FileMeta },
+    /// `raster` отправляется только Agent с capability `raster_slides`.
+    FileOffer {
+        transfer_id: u64,
+        file: FileMeta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raster: Option<super::raster::RasterSlideMetadata>
+    },
     /// Все блоки переданы; Agent проверяет размер/SHA-256 и отвечает FileReady.
     FileFinish { transfer_id: u64 },
     /// Отмена передачи (удаление материала, обрыв, остановка).
@@ -655,7 +664,8 @@ mod tests {
                 sha256: "a".repeat(64),
                 size: 12345,
                 name: "Доклад.pptx".into()
-            }
+            },
+            raster: None,
         };
         let text = encode(&msg).unwrap();
         assert_eq!(decode_controller::<ControllerToAgent>(&text).unwrap(), msg);
@@ -842,5 +852,55 @@ mod tests {
         );
         let legacy: ControllerToAgent = decode_controller(&text).unwrap();
         assert_eq!(legacy, command);
+    }
+}
+
+
+#[cfg(test)]
+mod raster_protocol_tests {
+    use super::*;
+    use crate::fleet::raster::{RasterSlideMetadata, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
+
+    #[test]
+    fn raster_offer_is_optional_and_capability_defaults_to_false() {
+        let legacy: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"file_transfer":true}"#,
+        ).unwrap();
+        assert!(!legacy.raster_slides);
+        let file = FileMeta {
+            sha256: "b".repeat(64),
+            size: 100,
+            name: "slide-1.png".into(),
+        };
+        let ordinary = ControllerToAgent::FileOffer {
+            transfer_id: 1,
+            file: file.clone(),
+            raster: None,
+        };
+        let ordinary_text = encode(&ordinary).unwrap();
+        assert!(!ordinary_text.contains("\"raster\""));
+        let legacy_offer: ControllerToAgent = decode_controller(&format!(
+            r#"{{"t":"FileOffer","transfer_id":1,"file":{{"sha256":"{}","size":100,"name":"slide-1.png"}}}}"#,
+            "b".repeat(64)
+        )).unwrap();
+        assert_eq!(legacy_offer, ordinary);
+
+        let raster = RasterSlideMetadata {
+            presentation_sha256: "a".repeat(64),
+            slide: 1,
+            total_slides: 2,
+            profile: RASTER_PROFILE_1920X1080.into(),
+            export_version: RASTER_EXPORT_VERSION,
+            width: 1920,
+            height: 1080,
+            image_sha256: file.sha256.clone(),
+            image_size: file.size,
+        };
+        let message = ControllerToAgent::FileOffer {
+            transfer_id: 2,
+            file,
+            raster: Some(raster),
+        };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&message).unwrap()).unwrap(), message);
     }
 }

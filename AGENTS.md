@@ -61,6 +61,7 @@ PowerPoint по командам Controller.
 | Vinteo | `src/vinteo/`, `src/ui_vinteo.rs` |
 | Профили и пути данных | `src/profile.rs`, `src/config.rs` |
 | Предпросмотр оператора (этап 5.2.1) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
+| Raster-подготовка и Fleet-передача (7.IMG.2) | `src/raster.rs`, `src/fleet/raster.rs`, `src/fleet/sync.rs`, `src/fleet/transfer.rs` |
 | Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
@@ -188,7 +189,7 @@ PowerPoint по командам Controller.
   принудительная ручная синхронизация PowerPoint после чёрного экрана (8.2),
   причины, реальный smoke и ограничения.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
-  общий кэш, внутренний API и точка входа 7.IMG.2.
+  передача и manifest 7.IMG.2, проверки и API для 7.IMG.3.
 - `docs/testing/STAGE5_2_3.md` — испытания 5.2.3 и честный список SKIP.
 - `docs/testing/FLEET_LAB.md` — локальный стенд и ручные сценарии.
 - `docs/backlog.md` — технический долг и открытые задачи.
@@ -302,6 +303,12 @@ PowerPoint по командам Controller.
   перезапуск. Fleet, Agent runtime, GUI и передача изображений не изменялись.
   Целевые тесты 73 PASS, реальный smoke 16:9/4:3 и тёплого кэша PASS.
   Подробности и API 7.IMG.2 — `docs/design/STAGE7_IMG_PROGRESS.md`.
+- 7.IMG.2 реализует порционную подготовку выбранной презентации, RasterManifest,
+  передачу производных PNG через существующий Fleet Transfer и проверенный кэш Agent.
+  Capability `raster_slides` сохраняет совместимость; Protocol 4 и `.fleet` 2 не
+  изменены. Runtime показа последовательности PNG относится к 7.IMG.3 и не начат.
+  Целевые тесты, `cargo check --all-targets` и реальный smoke с одним loopback Agent
+  PASS. Подробности, состояния и API 7.IMG.3 — `docs/design/STAGE7_IMG_PROGRESS.md`.
 
 ## Правила разработки
 

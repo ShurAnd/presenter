@@ -626,7 +626,19 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             let selected = self.ui.selected.filter(|id| view.items.iter().any(|item| item.id == *id));
+            let raster = selected.is_some_and(|id| {
+                view.items.iter().find(|item| item.id == id).is_some_and(|item| {
+                    crate::material::MaterialKind::from_name(&item.name)
+                        == Some(crate::material::MaterialKind::PowerPoint)
+                })
+            });
             ui.menu_button("Действия со списком", |ui| {
+                if ui.add_enabled(raster, cbutton("Подготовить изображения слайдов", GRAY)).clicked() {
+                    if let Some(id) = selected {
+                        self.raster_prepare_item(id);
+                    }
+                    ui.close_menu();
+                }
                 if ui.add_enabled(selected.is_some(), cbutton("Вверх", GRAY)).clicked() {
                     self.act(Cmd::Move { id: selected.unwrap(), up: true });
                 }
@@ -644,6 +656,13 @@ impl App {
                     ui.close_menu();
                 }
             });
+            if let Some(id) = selected.filter(|_| raster) {
+                ui.label(
+                    RichText::new(self.raster_status_text(id))
+                        .size(10.0)
+                        .color(ui_muted()),
+                );
+            }
         });
         ui.add_space(3.0);
         self.list(ui, view);

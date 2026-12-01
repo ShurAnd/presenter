@@ -650,6 +650,7 @@ impl App {
         let sync = fleet::sync::Handle::start(wake.clone());
         let sync_tx = sync.sender();
         self.fleet.controller.sync = Some(sync);
+        self.raster.reset_transport();
         self.fleet.controller.handle = Some(fleet::controller::start_with_sync(
             self.fleet.controller.cfg.clone(),
             identity,

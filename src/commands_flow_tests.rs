@@ -23,6 +23,7 @@ pub(crate) fn test_app() -> App {
         preview::PreviewCache::open_with_limits(&dir, 4 * 1024 * 1024, 128)
             .expect("тестовый кэш предпросмотра")
     };
+    let raster = raster::RasterPreparation::new(preview_cache.root());
     let preview = preview::PreviewEngine::new(preview_cache);
     let preview_worker = preview::PreviewWorker::new(out_tx.clone(), || {});
     App {
@@ -162,6 +163,7 @@ pub(crate) fn test_app() -> App {
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),
         preview,
+        raster,
         pdf_preview: pdf_preview::PdfPreview::new("hayro"),
         image_preview_generations: HashSet::new(),
         preview_worker,

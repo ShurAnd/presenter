@@ -244,6 +244,83 @@ impl App {
         self.preview.set_com_available(visual_without_com || !local_ppt);
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
+        let item_id = self.raster_current_item();
+        self.raster.tick(
+            item_id,
+            &mut self.preview,
+            self.fleet.controller.sync.as_ref(),
+        );
+    }
+
+    fn raster_current_item(&self) -> Option<u64> {
+        let Some(active) = self.show_control.active() else {
+            return self.preview_selected;
+        };
+        let sync = self.fleet.controller.sync.as_ref()?;
+        let snapshot = sync.snapshot();
+        self.session.items.iter().find_map(|item| {
+            let key = format!("i:{}", item.id);
+            snapshot
+                .materials
+                .get(&key)
+                .and_then(|material| material.file.as_ref())
+                .is_some_and(|file| file.sha256.eq_ignore_ascii_case(&active.material.sha256))
+                .then_some(item.id)
+        })
+    }
+
+    pub(crate) fn raster_prepare_item(&mut self, item_id: u64) {
+        let Some(item) = self.session.items.iter().find(|item| item.id == item_id) else {
+            return;
+        };
+        if crate::material::MaterialKind::from_name(&item.name)
+            != Some(crate::material::MaterialKind::PowerPoint)
+        {
+            self.ui.status = "Изображения слайдов подготавливаются только для PowerPoint".into();
+            return;
+        }
+        self.raster.prepare_all(item_id);
+        self.preview_select_item(item_id);
+        if self.show_control.active().is_some() && self.raster_current_item() != Some(item_id) {
+            self.ui.status = "Подготовка всех изображений начнётся после завершения активной группы".into();
+        } else {
+            self.ui.status = "Подготавливаются изображения всех слайдов; готовые PNG передаются через Fleet".into();
+        }
+    }
+
+    pub(crate) fn raster_status_text(&self, item_id: u64) -> String {
+        let readiness = self.raster.readiness(
+            item_id,
+            &self.preview,
+            self.fleet.controller.sync.as_ref(),
+        );
+        let agents = if readiness.agents.is_empty() {
+            "нет подключённых Raster Agent".to_string()
+        } else {
+            readiness
+                .agents
+                .iter()
+                .map(|(agent, status)| {
+                    format!("{agent}: {}/{}", status.ready, status.total)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let state = if let Some(error) = readiness.last_error {
+            format!("ошибка: {error}")
+        } else if readiness.total == 0 {
+            "ожидание проверенного исходника и числа слайдов".into()
+        } else if readiness.preparing {
+            "подготовка на Controller".into()
+        } else if readiness.controller_ready == readiness.total {
+            "подготовка на Controller завершена".into()
+        } else {
+            "точечная подготовка текущего и соседних слайдов".into()
+        };
+        format!(
+            "Raster: {state}; PNG {}/{}; {agents}",
+            readiness.controller_ready, readiness.total
+        )
     }
 
     fn start_preview_snapshot(

@@ -341,6 +341,11 @@ impl App {
                     self.close_show();
                 }
                 if let Some(pos) = self.session.items.iter().position(|i| i.id == id) {
+                    self.raster.remove_item(
+                        id,
+                        &mut self.preview,
+                        self.fleet.controller.sync.as_ref(),
+                    );
                     let it = self.session.items.remove(pos);
                     self.delete_files(&it);
                 }
@@ -426,6 +431,14 @@ impl App {
             }
             Cmd::Clear => {
                 self.close_show();
+                let ids: Vec<u64> = self.session.items.iter().map(|item| item.id).collect();
+                for id in ids {
+                    self.raster.remove_item(
+                        id,
+                        &mut self.preview,
+                        self.fleet.controller.sync.as_ref(),
+                    );
+                }
                 for it in std::mem::take(&mut self.session.items) {
                     self.delete_files(&it);
                 }

@@ -2309,3 +2309,297 @@ fn resolve_material_rejects_substituted_pinned_alias() {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+
+#[cfg(test)]
+fn wait_raster_native_event(
+    rx: &Receiver<(u64, crate::ppt::PptEvent)>,
+    generation: u64,
+) -> crate::ppt::PptEvent {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "тайм-аут PowerPoint Raster smoke");
+        let (actual, event) = rx.recv_timeout(left).unwrap();
+        if actual == generation {
+            return event;
+        }
+    }
+}
+
+#[cfg(test)]
+fn drive_raster_native_actions(
+    engine: &mut crate::preview::PreviewEngine,
+    host: &crate::ppt::Host,
+    rx: &Receiver<(u64, crate::ppt::PptEvent)>,
+    ctx: &eframe::egui::Context,
+    png_exports: &mut usize,
+) {
+    use crate::ppt::PptEvent;
+    use crate::preview::PreviewAction;
+    for action in engine.tick() {
+        match action {
+            PreviewAction::Open { generation, request_id, path } => {
+                host.preview_open(generation, request_id, &path).unwrap();
+                match wait_raster_native_event(rx, generation) {
+                    PptEvent::PreviewOpened { request_id: actual, result } => {
+                        assert_eq!(actual, request_id);
+                        engine.on_open(generation, actual, result);
+                    }
+                    _other => panic!("ожидался PreviewOpened"),
+                }
+            }
+            PreviewAction::Export {
+                generation,
+                request_id,
+                slide,
+                width,
+                height,
+                format,
+                path,
+            } => {
+                if format == crate::preview::PreviewImageFormat::Png {
+                    *png_exports += 1;
+                }
+                host.preview_export(
+                    generation,
+                    request_id,
+                    slide as usize,
+                    width,
+                    height,
+                    format,
+                    &path,
+                ).unwrap();
+                match wait_raster_native_event(rx, generation) {
+                    PptEvent::PreviewExported { request_id: actual, result, .. } => {
+                        assert_eq!(actual, request_id);
+                        engine.on_export(generation, actual, result);
+                    }
+                    _other => panic!("ожидался PreviewExported"),
+                }
+            }
+            PreviewAction::VerifyRaster {
+                generation,
+                request_id,
+                key,
+                path,
+                expected_size,
+                total_slides,
+            } => {
+                let result = crate::preview::verify_raster_image(
+                    &key,
+                    &path,
+                    expected_size,
+                    total_slides,
+                    &std::sync::atomic::AtomicBool::new(false),
+                );
+                engine.on_raster_verified(generation, request_id, &key, result);
+            }
+            PreviewAction::Decode { generation, request_id, key, path } => {
+                let result = image::open(&path)
+                    .map_err(|error| error.to_string())
+                    .map(|image| {
+                        let rgba = image.to_rgba8();
+                        eframe::egui::ColorImage::from_rgba_unmultiplied(
+                            [rgba.width() as usize, rgba.height() as usize],
+                            rgba.as_raw(),
+                        )
+                    });
+                engine.on_decode(generation, request_id, ctx, &key, result);
+            }
+            PreviewAction::Close { generation, request_id } => {
+                host.preview_close(generation, request_id).unwrap();
+                match wait_raster_native_event(rx, generation) {
+                    PptEvent::PreviewClosed { request_id: actual, result } => {
+                        assert_eq!(actual, request_id);
+                        engine.on_close(generation, actual, result);
+                    }
+                    _other => panic!("ожидался PreviewClosed"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "real PowerPoint + one loopback Agent; scripts/test_raster_stage7_img2.ps1"]
+fn stage7_img2_native_raster_fleet_smoke() {
+    use crate::fleet::raster::{RasterSlideQuery, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
+    use crate::fleet::transfer::{sha256_file_cancellable, verify_object_file, Cache};
+    use crate::preview::{PreviewCache, PreviewEngine, RASTER_1920X1080_PNG};
+    use std::sync::atomic::AtomicBool;
+
+    assert_eq!(
+        std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(),
+        Some("I_UNDERSTAND")
+    );
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/stage12_three_slides.pptx");
+    assert!(fixture.is_file());
+    let root = std::env::temp_dir().join(format!(
+        "presentator_stage7_img2_{}",
+        crate::net::unique_prefix()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let source_sha = sha256_file_cancellable(&fixture, &AtomicBool::new(false)).unwrap();
+    let cache_root = root.join("agent-cache");
+    let cache = Arc::new(Mutex::new(Cache::open(&cache_root).unwrap()));
+    let sync = sync::Handle::start(Arc::new(|| {}));
+    let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
+    let port = addr_port(&addr);
+    sync.set_materials(vec![sync::MaterialSource {
+        key: "i:1".into(),
+        name: "stage12_three_slides.pptx".into(),
+        path: fixture.clone(),
+    }]);
+    let agent_cfg = agent_settings(port, "raster-native-agent", "Raster Native Agent", false);
+    let (agent, _agent_rx) = start_agent_cached(agent_cfg.clone(), SECRET, cache.clone());
+    wait_sync(&sync, 20.0, |snapshot| {
+        snapshot.materials.get("i:1").is_some_and(|material| {
+            material.agents.get("raster-native-agent").is_some_and(|agent| agent.ready)
+        })
+    }).expect("оригинальный PPTX не передан");
+    {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let original = cache.object_path(&source_sha, "pptx");
+        assert_eq!(std::fs::read(original).unwrap(), std::fs::read(&fixture).unwrap());
+    }
+
+    let (ppt_tx, ppt_rx) = channel();
+    let host = crate::ppt::Host::new(move |generation, event| {
+        let _ = ppt_tx.send((generation, event));
+    });
+    let preview_root = root.join("preview-cache");
+    let mut engine = PreviewEngine::new(PreviewCache::open(&preview_root).unwrap());
+    engine.select_material(&source_sha, "stage12_three_slides.pptx", &fixture);
+    let mut preparation = crate::raster::RasterPreparation::new(engine.cache().root());
+    preparation.prepare_all(1);
+    let ctx = eframe::egui::Context::default();
+    let mut png_exports = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        drive_raster_native_actions(&mut engine, &host, &ppt_rx, &ctx, &mut png_exports);
+        preparation.tick(Some(1), &mut engine, Some(&sync));
+        let complete = sync.snapshot().raster.values().any(|status| {
+            status.agents.get("raster-native-agent").is_some_and(|agent| {
+                agent.ready == 3 && agent.total == 3 && !agent.active && agent.failed == 0
+            })
+        });
+        if complete {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Raster не подготовлен/не передан: {:?}", sync.snapshot());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(png_exports, 3, "каждый из трёх слайдов экспортирован один раз");
+
+    let mut mtimes = std::collections::BTreeMap::new();
+    for slide in 1..=3 {
+        let key = engine.raster_key(slide, RASTER_1920X1080_PNG).unwrap();
+        let controller = engine.raster_image(&key).unwrap();
+        let query = RasterSlideQuery::new(
+            source_sha.clone(),
+            slide,
+            RASTER_PROFILE_1920X1080,
+            RASTER_EXPORT_VERSION,
+        );
+        let candidate = {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.raster_candidate(&query).unwrap()
+        };
+        assert_eq!(candidate.metadata.presentation_sha256, source_sha);
+        assert_eq!(candidate.metadata.image_sha256, controller.image_sha256);
+        assert_eq!(candidate.metadata.image_size, controller.file_size);
+        assert!(verify_object_file(
+            &candidate.path,
+            &candidate.metadata.image_sha256,
+            candidate.metadata.image_size,
+            &AtomicBool::new(false),
+        ).unwrap());
+        assert_eq!(
+            sha256_file_cancellable(&candidate.path, &AtomicBool::new(false)).unwrap(),
+            sha256_file_cancellable(&controller.path, &AtomicBool::new(false)).unwrap()
+        );
+        mtimes.insert(candidate.path.clone(), std::fs::metadata(&candidate.path).unwrap().modified().unwrap());
+    }
+
+    // Явный повтор использует Ready/staging и не добавляет COM-экспорты.
+    preparation.prepare_all(1);
+    drive_raster_native_actions(&mut engine, &host, &ppt_rx, &ctx, &mut png_exports);
+    preparation.tick(Some(1), &mut engine, Some(&sync));
+    assert_eq!(png_exports, 3);
+
+    agent.stop();
+    let stop_deadline = Instant::now() + Duration::from_secs(10);
+    while !agent.finished() && Instant::now() < stop_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(agent.finished());
+    let reopened_cache = Arc::new(Mutex::new(Cache::open(&cache_root).unwrap()));
+    let (agent2, _agent_rx2) = start_agent_cached(agent_cfg, SECRET, reopened_cache.clone());
+    wait_sync(&sync, 20.0, |snapshot| {
+        snapshot.raster.values().any(|status| {
+            status.agents.get("raster-native-agent").is_some_and(|agent| {
+                agent.ready == 3 && !agent.active && agent.failed == 0
+            })
+        })
+    }).expect("готовый Raster-кэш не использован после reconnect");
+    for (path, modified) in mtimes {
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), modified, "готовый PNG не перезаписан");
+    }
+    let resolved = agent2
+        .resolve_raster_slide(RasterSlideQuery::new(
+            source_sha.clone(),
+            2,
+            RASTER_PROFILE_1920X1080,
+            RASTER_EXPORT_VERSION,
+        ))
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.metadata.slide, 2);
+    assert!(verify_object_file(
+        &resolved.path,
+        &resolved.metadata.image_sha256,
+        resolved.metadata.image_size,
+        &AtomicBool::new(false),
+    ).unwrap());
+
+    agent2.stop();
+    controller.stop();
+    if let Some(done) = sync.stop_async() {
+        let _ = done.recv_timeout(Duration::from_secs(10));
+    }
+
+    // После подтверждённого закрытия preview обычный Native PPTX запускается тем же Host.
+    engine.shutdown();
+    drive_raster_native_actions(&mut engine, &host, &ppt_rx, &ctx, &mut png_exports);
+    const SHOW_ID: u64 = 7702;
+    host.open(SHOW_ID, &fixture, true, "", None, 480).unwrap();
+    loop {
+        let (_generation, event) = ppt_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        match event {
+            crate::ppt::PptEvent::Ready(3, hwnd) => {
+                assert_ne!(hwnd, 0);
+                break;
+            }
+            crate::ppt::PptEvent::Error(error) => panic!("обычный PPTX не запущен: {error}"),
+            _ => {}
+        }
+    }
+    host.goto(2);
+    loop {
+        let (_generation, event) = ppt_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        match event {
+            crate::ppt::PptEvent::Pos(2, 3) => break,
+            crate::ppt::PptEvent::Error(error) => panic!("обычный PPTX не перешёл на слайд 2: {error}"),
+            _ => {}
+        }
+    }
+    host.close();
+    host.shutdown();
+    drop(preparation);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&root);
+    println!("Stage 7.IMG.2 native Fleet smoke PASS: PPTX + 3 PNG + reconnect + Native show");
+}

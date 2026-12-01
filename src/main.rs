@@ -23,6 +23,7 @@ mod ppt;
 mod preview;
 mod preview_app;
 mod profile;
+mod raster;
 mod registry;
 #[cfg(target_os = "windows")]
 mod pdfium_bundle;
@@ -897,6 +898,8 @@ struct App {
     fleet_last_materials: Vec<fleet::sync::MaterialSource>,
     /// Предпросмотр оператора без локального показа (этап 5.2.1).
     preview: preview::PreviewEngine,
+    /// Подготовка и публикация производных PNG для Fleet (7.IMG.2).
+    raster: raster::RasterPreparation,
     pdf_preview: pdf_preview::PdfPreview,
     /// Поколения, открытые веткой статического изображения (6.3), без COM/PDF.
     image_preview_generations: HashSet<u64>,
@@ -1057,6 +1060,7 @@ impl App {
                 (cache, Some(error))
             }
         };
+        let raster = raster::RasterPreparation::new(preview_cache.root());
         let preview = preview::PreviewEngine::new(preview_cache);
         let preview_worker = {
             let ctx = ctx.clone();
@@ -1200,6 +1204,7 @@ impl App {
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
             preview,
+            raster,
             pdf_preview,
             image_preview_generations: HashSet::new(),
             preview_worker,
