@@ -113,7 +113,9 @@ pub struct ControllerUi {
     pub sync_closing: Vec<Arc<AtomicBool>>,
     /// Последнее фактическое состояние PowerPoint по AgentId.
     pub presentations: HashMap<String, protocol::PresentationStatus>,
-    pub pending_presentations: HashMap<String, PendingPresentation>,
+    /// Ожидания операций по `(AgentId, operation_id)`: несколько Close/Open
+    /// одному Agent не перезаписывают операции и ошибки друг друга.
+    pub pending_presentations: HashMap<(String, u64), PendingPresentation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

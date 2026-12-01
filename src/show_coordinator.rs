@@ -7,6 +7,7 @@ pub const LOCAL_TARGET: &str = "controller-local";
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECOVERY_OPENS: u8 = 3;
+const MAX_RETIRED_CLOSE_SENDS: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlideSyncState {
@@ -19,6 +20,14 @@ pub enum SlideSyncState {
     Recovering,
     WaitingMaterial,
     RecoveryFailed
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RetiredCloseState {
+    session_id: u64,
+    operation_id: u64,
+    sends: u8,
+    retry_at: Option<Instant>
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,9 +262,9 @@ pub struct ShowCoordinator {
     local_selected: bool,
     active: Option<ActiveShow>,
     retired: BTreeMap<(String, u64), RetiredShow>,
-    /// Отправленный автоматический Close retired-показа: (сессия, операция).
-    /// Повторная команда в той же сессии не отправляется до подтверждения.
-    retired_close_ops: BTreeMap<(String, u64), (u64, u64)>,
+    /// Отправленный автоматический Close retired-показа. Повтор в той же
+    /// сессии допускается только после ограниченного числа неудачных отправок.
+    retired_close_ops: BTreeMap<(String, u64), RetiredCloseState>,
     /// Текущая авторизованная сессия Agent. Статусы других сессий не применяются.
     authorized: BTreeMap<String, u64>
 }
@@ -383,7 +392,12 @@ impl ShowCoordinator {
                     RetiredShow { material: old.material.clone(), participant }
                 );
                 if close_sent {
-                    self.retired_close_ops.insert(key, (session_id, 0));
+                    self.retired_close_ops.insert(key, RetiredCloseState {
+                        session_id,
+                        operation_id: 0,
+                        sends: 1,
+                        retry_at: None
+                    });
                 }
             }
         }
@@ -430,6 +444,26 @@ impl ShowCoordinator {
         }
         for retired in self.retired.values() {
             push_close(&mut plan, &retired.participant);
+        }
+        // Явный Close уже отправляет команду retired-показу; recovery-тик не
+        // должен дублировать её, но при ошибке отправки сможет повторить.
+        let retired_closes: Vec<((String, u64), u64)> = self
+            .retired
+            .iter()
+            .filter(|((agent_id, _), retired)| {
+                agent_id != LOCAL_TARGET
+                    && retired.participant.online
+                    && retired.participant.phase != PresentationPhase::Idle
+            })
+            .map(|(key, retired)| (key.clone(), retired.participant.session_id))
+            .collect();
+        for (key, session_id) in retired_closes {
+            self.retired_close_ops.insert(key, RetiredCloseState {
+                session_id,
+                operation_id: 0,
+                sends: 1,
+                retry_at: None
+            });
         }
         plan
     }
@@ -842,12 +876,14 @@ impl ShowCoordinator {
     }
 
     /// Автоматическое закрытие retired-показов Agent, исключённого из активной
-    /// группы. Один Close на показ и сессию; повтор не отправляется, пока не
-    /// подтверждено освобождение или не сменилась авторизованная сессия.
-    pub fn retired_close_requests(&mut self, next_operation: &mut dyn FnMut() -> u64) -> Vec<SlideCommand> {
-        if self.active.as_ref().is_some_and(|active| active.closing) {
-            return Vec::new();
-        }
+    /// группы. Работает и во время закрытия активной группы: исключённый Agent
+    /// мог переподключиться уже после отправки общего Close. Повтор в той же
+    /// сессии допускается только после ограниченного числа неудачных отправок.
+    pub fn retired_close_requests(
+        &mut self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Vec<SlideCommand> {
         let active_ids: HashSet<String> = self
             .active
             .as_ref()
@@ -863,19 +899,33 @@ impl ShowCoordinator {
                 continue;
             }
             let session_id = retired.participant.session_id;
-            if self
-                .retired_close_ops
-                .get(&(agent_id.clone(), *show_id))
-                .is_some_and(|(tracked, _)| *tracked == session_id)
-            {
-                continue;
-            }
-            pending.push((agent_id.clone(), *show_id, session_id));
+            let key = (agent_id.clone(), *show_id);
+            let sends = match self.retired_close_ops.get(&key) {
+                Some(state) if state.session_id == session_id => {
+                    if state.sends >= MAX_RETIRED_CLOSE_SENDS
+                        || !state.retry_at.is_some_and(|deadline| now >= deadline)
+                    {
+                        continue;
+                    }
+                    state.sends.saturating_add(1)
+                }
+                _ => 1
+            };
+            pending.push((key, session_id, sends));
         }
         let mut commands = Vec::with_capacity(pending.len());
-        for (agent_id, show_id, session_id) in pending {
+        for ((agent_id, show_id), session_id, sends) in pending {
             let operation_id = next_operation();
-            self.retired_close_ops.insert((agent_id.clone(), show_id), (session_id, operation_id));
+            let key = (agent_id.clone(), show_id);
+            self.retired_close_ops.insert(key.clone(), RetiredCloseState {
+                session_id,
+                operation_id,
+                sends,
+                retry_at: None
+            });
+            if let Some(retired) = self.retired.get_mut(&key) {
+                retired.participant.error = None;
+            }
             commands.push(SlideCommand {
                 agent_id,
                 session_id,
@@ -885,6 +935,33 @@ impl ShowCoordinator {
             });
         }
         commands
+    }
+
+    /// Синхронная отправка Close retired-показу не удалась: разрешаем
+    /// ограниченный повтор. После исчерпания попыток ошибка остаётся видимой,
+    /// а повтор возможен явной командой закрытия.
+    pub fn on_retired_close_failed(&mut self, command: &SlideCommand, now: Instant) {
+        let key = (command.agent_id.clone(), command.show_id);
+        let Some(state) = self.retired_close_ops.get_mut(&key) else { return };
+        if state.session_id != command.session_id {
+            return;
+        }
+        if command.operation_id != 0
+            && state.operation_id != 0
+            && state.operation_id != command.operation_id
+        {
+            return;
+        }
+        if state.sends >= MAX_RETIRED_CLOSE_SENDS {
+            state.retry_at = None;
+            if let Some(retired) = self.retired.get_mut(&key) {
+                retired.participant.error.get_or_insert_with(|| {
+                    "не удалось отправить Close; повторите закрытие вручную".into()
+                });
+            }
+        } else {
+            state.retry_at = Some(now + RECOVERY_RETRY_DELAY);
+        }
     }
 
     pub fn recovery_requests(&self) -> Vec<OpenCommand> {
@@ -2759,12 +2836,12 @@ mod tests {
         let mut id = 1100;
         let mut next = || { id += 1; id };
         assert!(c.recovery_requests().is_empty(), "исключённому Agent не отправляется Open");
-        let closes = c.retired_close_requests(&mut next);
+        let closes = c.retired_close_requests(now, &mut next);
         assert_eq!(closes.len(), 1);
         assert_eq!(closes[0].agent_id, "a");
         assert_eq!(closes[0].show_id, 10);
         assert_eq!(closes[0].session_id, 2);
-        assert!(c.retired_close_requests(&mut next).is_empty(), "Close не дублируется до подтверждения");
+        assert!(c.retired_close_requests(now, &mut next).is_empty(), "Close не дублируется до подтверждения");
 
         let active = c.active().unwrap();
         assert!(active.participants.contains_key("b"));
@@ -2789,15 +2866,68 @@ mod tests {
         assert!(plan.close.iter().any(|command| command.agent_id == "a" && command.show_id == 10));
         let mut id = 1150;
         let mut next = || { id += 1; id };
-        assert!(c.retired_close_requests(&mut next).is_empty(), "Close из start-плана уже отправлен");
+        assert!(c.retired_close_requests(now, &mut next).is_empty(), "Close из start-плана уже отправлен");
 
         // После смены сессии прежний Close не подтверждён — команда повторяется.
         c.on_offline("a", 1);
         c.authorize_session("a", 2);
-        let closes = c.retired_close_requests(&mut next);
+        let closes = c.retired_close_requests(now, &mut next);
         assert_eq!(closes.len(), 1);
         assert_eq!(closes[0].agent_id, "a");
         assert_eq!(closes[0].session_id, 2);
+    }
+
+    #[test]
+    fn stage7_excluded_agent_retired_close_works_while_active_group_is_closing() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.on_status("b", &status(20, 2, 0, 1), now);
+        c.on_offline("a", 1);
+        // A исключён из новой группы и остаётся offline в момент Close.
+        c.start(2, other_file(), vec![seed("b", 30)]);
+        c.close_active();
+        assert!(c.active().unwrap().closing);
+        c.authorize_session("a", 2);
+        let mut id = 1160;
+        let mut next = || { id += 1; id };
+        let closes = c.retired_close_requests(now, &mut next);
+        assert_eq!(closes.len(), 1, "закрытие активной группы не блокирует retired A");
+        assert_eq!(closes[0].agent_id, "a");
+        assert_eq!(closes[0].show_id, 10);
+        assert_eq!(closes[0].session_id, 2);
+    }
+
+    #[test]
+    fn stage7_failed_retired_close_send_has_limited_retry() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        c.on_status("b", &status(20, 2, 0, 1), now);
+        c.on_offline("a", 1);
+        c.start(2, other_file(), vec![seed("b", 30)]);
+        c.authorize_session("a", 2);
+        let mut id = 1170;
+        let mut next = || { id += 1; id };
+
+        let first = c.retired_close_requests(now, &mut next);
+        assert_eq!(first.len(), 1);
+        c.on_retired_close_failed(&first[0], now);
+        assert!(c.retired_close_requests(now, &mut next).is_empty(), "повтор ждёт задержку");
+
+        let second = c.retired_close_requests(now + RECOVERY_RETRY_DELAY, &mut next);
+        assert_eq!(second.len(), 1);
+        assert_ne!(second[0].operation_id, first[0].operation_id);
+        c.on_retired_close_failed(&second[0], now + RECOVERY_RETRY_DELAY);
+
+        let third = c.retired_close_requests(now + RECOVERY_RETRY_DELAY * 2, &mut next);
+        assert_eq!(third.len(), 1);
+        c.on_retired_close_failed(&third[0], now + RECOVERY_RETRY_DELAY * 2);
+
+        assert!(c.retired_close_requests(now + RECOVERY_RETRY_DELAY * 3, &mut next).is_empty(),
+            "после лимита автоматический повтор прекращается");
+        assert!(c.retired().next().unwrap().participant.error.as_deref()
+            .is_some_and(|error| error.contains("вручную")));
     }
 
     #[test]

@@ -182,17 +182,11 @@ impl App {
                 }
                 FleetEvent::AgentUpsert(rec) => {
                     self.show_control.authorize_session(&rec.agent_id, rec.session_id);
-                    if self
-                        .fleet
-                        .controller
-                        .pending_presentations
-                        .get(&rec.agent_id)
-                        .is_some_and(|pending| pending.session_id != rec.session_id)
-                    {
-                        // Ожидание прошлой сессии не должно перекрывать
-                        // фактическое состояние после reconnect.
-                        self.fleet.controller.pending_presentations.remove(&rec.agent_id);
-                    }
+                    // Ожидание прошлой сессии не должно перекрывать фактическое
+                    // состояние после reconnect; ожидания новой сессии сохраняются.
+                    self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
+                        agent_id != &rec.agent_id || pending.session_id == rec.session_id
+                    });
                     self.fleet.registry.upsert(rec)
                 }
                 FleetEvent::AgentActivity { agent_id, session_id, heartbeat } => {
@@ -205,8 +199,10 @@ impl App {
                     if let Some(status) = self.fleet.controller.presentations.get_mut(&agent_id) {
                         status.confirmed = false;
                     }
-                    if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
-                        pending.error.get_or_insert_with(|| "соединение прервано до подтверждения".into());
+                    for ((id, _), pending) in self.fleet.controller.pending_presentations.iter_mut() {
+                        if id == &agent_id && pending.session_id == session_id {
+                            pending.error.get_or_insert_with(|| "соединение прервано до подтверждения".into());
+                        }
                     }
                     self.show_control.on_offline(&agent_id, session_id);
                     jlog!("[FleetController] REGISTRY_OFFLINE id={agent_id} session={session_id} reason={error}");
@@ -223,7 +219,7 @@ impl App {
                     self.fleet.registry.remove(&agent_id);
                     self.fleet.controller.selected.remove(&agent_id);
                     self.fleet.controller.presentations.remove(&agent_id);
-                    self.fleet.controller.pending_presentations.remove(&agent_id);
+                    self.fleet.controller.pending_presentations.retain(|(id, _), _| id != &agent_id);
                     self.fleet.controller.control_pending.retain(|key| !key.ends_with(&format!(":{agent_id}")));
                     jlog!("[FleetController] Устройство удалено из реестра: {agent_id}");
                 }
@@ -237,7 +233,8 @@ impl App {
                         .map(|a| a.session_id);
                     if current == Some(session_id) {
                         let mut open_rejected = false;
-                        if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
+                        let key = (agent_id.clone(), operation_id);
+                        if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&key) {
                             if pending_matches(pending, session_id, operation_id, show_id) {
                                 open_rejected = pending.kind == fleet::PendingPresentationKind::Open;
                                 pending.accepted = false;
@@ -266,8 +263,9 @@ impl App {
                         let mut next = || next_presentation_id();
                         let navigation = self.show_control.on_status_reconciled(&agent_id, &status, now, &mut next);
                         self.dispatch_navigation_plan(navigation);
+                        let pending_key = (agent_id.clone(), status.operation_id);
                         let mut resolve_pending = false;
-                        if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
+                        if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&pending_key) {
                             if pending_matches(pending, status.session_id, status.operation_id, status.show_id) {
                                 pending.accepted = true;
                                 pending.error = None;
@@ -278,7 +276,7 @@ impl App {
                         let release_of_other = fleet::protocol::is_release_of_other_show(previous, &status);
                         if preserves_shown_state(previous, &status) {
                             // Ошибка новой операции не подменяет фактический Shown A.
-                            if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&agent_id) {
+                            if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&pending_key) {
                                 pending.accepted = false;
                                 pending.error = Some(
                                     status
@@ -301,7 +299,7 @@ impl App {
                             self.fleet.controller.presentations.insert(agent_id.clone(), status);
                         }
                         if resolve_pending {
-                            self.fleet.controller.pending_presentations.remove(&agent_id);
+                            self.fleet.controller.pending_presentations.remove(&pending_key);
                         }
                     } else {
                         jlog!(
@@ -820,7 +818,7 @@ impl App {
             match result {
                 Ok(()) => {
                     sent += 1;
-                    self.fleet.controller.pending_presentations.insert(seed.agent_id.clone(), fleet::PendingPresentation {
+                    self.fleet.controller.pending_presentations.insert((seed.agent_id.clone(), operation_id), fleet::PendingPresentation {
                         session_id: seed.session_id,
                         operation_id,
                         show_id: seed.show_id,
@@ -885,7 +883,7 @@ impl App {
             match result {
                 Ok(()) => {
                     sent += 1;
-                    self.fleet.controller.pending_presentations.insert(target.agent_id.clone(), fleet::PendingPresentation {
+                    self.fleet.controller.pending_presentations.insert((target.agent_id.clone(), operation_id), fleet::PendingPresentation {
                         session_id: target.session_id,
                         operation_id,
                         show_id: target.show_id,
@@ -898,6 +896,10 @@ impl App {
                 }
                 Err(error) => {
                     failed += 1;
+                    // Автоматическое закрытие retired-показа допускает
+                    // ограниченный повтор; ручное закрытие можно повторить
+                    // отдельной командой.
+                    self.show_control.on_retired_close_failed(&target, now);
                     jlog!("[FleetController] PRESENTATION_CLOSE_FAILED agent={} show={} reason={error}", target.agent_id, target.show_id);
                 }
             }
@@ -1067,7 +1069,7 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.fleet.controller.pending_presentations.insert(command.agent_id.clone(), fleet::PendingPresentation {
+                self.fleet.controller.pending_presentations.insert((command.agent_id.clone(), command.operation_id), fleet::PendingPresentation {
                     session_id: command.session_id,
                     operation_id: command.operation_id,
                     show_id: command.show_id,
@@ -1383,10 +1385,11 @@ impl App {
         // Agent, исключённый из новой группы, мог остаться offline со старым
         // показом. После reconnect закрываем именно его retired-показ, не
         // открывая на исключённом устройстве актуальный материал.
+        let now = Instant::now();
         let mut close_next = || next_presentation_id();
-        let retired_closes = self.show_control.retired_close_requests(&mut close_next);
+        let retired_closes = self.show_control.retired_close_requests(now, &mut close_next);
         if !retired_closes.is_empty() {
-            self.dispatch_close_targets(retired_closes, Instant::now());
+            self.dispatch_close_targets(retired_closes, now);
         }
         let requests = self.show_control.recovery_requests();
         if requests.is_empty() {
@@ -1414,7 +1417,7 @@ impl App {
         self.show_control.expire(Instant::now());
         let now = Instant::now();
         let mut timed_out = Vec::new();
-        for (agent_id, pending) in self.fleet.controller.pending_presentations.iter_mut() {
+        for ((agent_id, _), pending) in self.fleet.controller.pending_presentations.iter_mut() {
             if let Some(error) = pending_timeout_error(pending, now) {
                 pending.error = Some(error.into());
                 if pending.kind == fleet::PendingPresentationKind::Open {
@@ -2836,7 +2839,16 @@ impl App {
                                 ui.label(RichText::new(format!("Ошибка показа: {error}")).size(11.0).color(RED));
                             }
                         }
-                        if let Some(pending) = self.fleet.controller.pending_presentations.get(&rec.agent_id) {
+                        let mut pending_rows: Vec<&fleet::PendingPresentation> = self
+                            .fleet
+                            .controller
+                            .pending_presentations
+                            .iter()
+                            .filter(|((agent_id, _), _)| agent_id == &rec.agent_id)
+                            .map(|(_, pending)| pending)
+                            .collect();
+                        pending_rows.sort_by_key(|pending| pending.operation_id);
+                        for pending in pending_rows {
                             let kind = match pending.kind {
                                 fleet::PendingPresentationKind::Open => "Запуск",
                                 fleet::PendingPresentationKind::Close => "Закрытие",
@@ -2848,7 +2860,8 @@ impl App {
                             } else {
                                 format!("{kind}: отправлено, ожидается подтверждение приёма")
                             };
-                            ui.label(RichText::new(text).size(11.0).color(INSERT));
+                            ui.label(RichText::new(format!("{text} (показ {})", pending.show_id))
+                                .size(11.0).color(INSERT));
                         }
                         if rec.capabilities.file_transfer {
                             ui.label(RichText::new("Передача файлов: поддерживается").size(11.0).color(ui_muted()));
@@ -3344,11 +3357,37 @@ mod tests {
     fn partial_success_keeps_pending_per_agent() {
         let now = Instant::now();
         let mut map = std::collections::HashMap::new();
-        map.insert("a".to_string(), pending(PendingPresentationKind::Open, 1, 10, now));
-        map.insert("b".to_string(), pending(PendingPresentationKind::Open, 1, 10, now));
-        map.remove("a");
+        map.insert(("a".to_string(), 10), pending(PendingPresentationKind::Open, 1, 10, now));
+        map.insert(("b".to_string(), 20), pending(PendingPresentationKind::Open, 1, 20, now));
+        map.remove(&("a".to_string(), 10));
         assert_eq!(map.len(), 1);
-        assert!(map.contains_key("b"), "ошибка/завершение одного Agent не удаляет ожидание другого");
+        assert!(map.contains_key(&("b".to_string(), 20)),
+            "ошибка/завершение одного Agent не удаляет ожидание другого");
+    }
+
+    #[test]
+    fn multiple_close_pending_for_one_agent_keep_operations_and_errors() {
+        let now = Instant::now();
+        let mut map = std::collections::HashMap::new();
+        let mut first = pending(PendingPresentationKind::Close, 1, 10, now);
+        first.show_id = 10;
+        first.error = Some("Close A: ошибка отправки".into());
+        let mut second = pending(PendingPresentationKind::Close, 1, 20, now);
+        second.show_id = 20;
+        map.insert(("a".to_string(), 10), first);
+        map.insert(("a".to_string(), 20), second);
+
+        assert_eq!(map.len(), 2, "два Close одному Agent не перезаписывают друг друга");
+        assert_eq!(
+            map[&("a".to_string(), 10)].error.as_deref(),
+            Some("Close A: ошибка отправки")
+        );
+        assert_eq!(map[&("a".to_string(), 10)].show_id, 10);
+        assert_eq!(map[&("a".to_string(), 20)].show_id, 20);
+
+        map.remove(&("a".to_string(), 20));
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&("a".to_string(), 10)), "информация об ошибке Close A сохранена");
     }
 
     #[test]
