@@ -220,7 +220,7 @@ pub(crate) const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Вкладка «Агенты»", "Запуск Fleet-сервера, файл подключения, зарегистрированные устройства, ручное подтверждение и локальный тестовый стенд. Сервер запускается только вручную."),
         ("Файл .fleet", "Экспортируется на вкладке «Агенты» и импортируется в Presentator Agent. Содержит адрес Controller, сертификат, fingerprint и приглашение."),
         ("Доверие", "После регистрации каждый Agent использует индивидуальный DPAPI-секрет. Повторное подключение не требует файла; удаление требует новой регистрации."),
-        ("Удалённый показ", "В «Цели показа» выберите этот компьютер, отдельных или всех Agent, затем «Запустить группу». Назад, Вперёд и номер слайда работают без локального показа; «Синхронизировать» догоняет отставшие устройства."),
+        ("Удалённый показ", "В рабочем месте на вкладке «Презентации» выберите материал слева и устройства справа, затем «Запустить выбранный». Центральная панель управляет группой; кнопка «Отдельное окно» открывает дополнительный режим для второго монитора."),
     ]),
     ("Настройки Controller", &[
         ("Монитор для показа", "Основной или любой из подключённых мониторов этого компьютера. Отключили выбранный — показ идёт на основном."),
@@ -677,6 +677,75 @@ impl App {
         let local_independent = group_active
             && self.session.show.is_some()
             && !self.fleet_group_takes_input();
+        if group_active && self.ui.tab == Tab::List {
+            let (name, kind, target, total, closing) = group.as_ref().unwrap();
+            let summary = if *kind == Some(material::MaterialKind::Image) {
+                format!("{} «{name}» · изображение", if *closing { "Закрытие группы" } else { "Группа" })
+            } else {
+                format!(
+                    "{} «{name}» · {} {target} / {}",
+                    if *closing { "Закрытие группы" } else { "Группа" },
+                    if *kind == Some(material::MaterialKind::Pdf) { "страница" } else { "слайд" },
+                    total.map_or_else(|| "?".into(), |total| total.to_string())
+                )
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(summary).color(ui_ink()));
+                if local_independent {
+                    ui.separator();
+                    ui.label(RichText::new("Независимый локальный показ").size(11.0).color(ui_muted()));
+                    if ui.add(cbutton("◀", GRAY)).on_hover_text("Назад в локальном показе").clicked() {
+                        self.act(Cmd::Prev);
+                    }
+                    if ui.add(cbutton("▶", GRAY)).on_hover_text("Вперёд в локальном показе").clicked() {
+                        self.act(Cmd::Next);
+                    }
+                    if ui.add(cbutton("Закрыть локальный", RED)).clicked() {
+                        self.act(Cmd::Close);
+                    }
+                }
+            });
+            if !self.ui.status.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&self.ui.status).size(11.0).color(ui_muted())).truncate())
+                    .on_hover_text(&self.ui.status);
+            }
+            return;
+        }
+        if self.ui.tab == Tab::List && view.video.is_none() && !self.operator.local_controls_open {
+            let active = view.active.is_some();
+            let selected = self.ui.selected.and_then(|id| view.items.iter().find(|item| item.id == id)).filter(|item| item.ready);
+            ui.horizontal_wrapped(|ui| {
+                let summary = view.active.and_then(|id| view.items.iter().find(|item| item.id == id))
+                    .map(|item| format!("Локальный показ: {} · слайд {} / {}", item.name, view.page + 1, view.pages))
+                    .unwrap_or_else(|| "Показ не запущен".into());
+                ui.add(egui::Label::new(RichText::new(summary).color(if active { ui_ink() } else { ui_muted() })).truncate());
+                if selected.is_some() && ui.add(cbutton("Показать локально", BLUE)).clicked() {
+                    self.act(Cmd::Open { id: selected.unwrap().id });
+                }
+                if active {
+                    if ui.add(cbutton("◀", GRAY)).on_hover_text("Назад в локальном показе").clicked() {
+                        self.act(Cmd::Prev);
+                    }
+                    if ui.add(cbutton("▶", GRAY)).on_hover_text("Вперёд в локальном показе").clicked() {
+                        self.act(Cmd::Next);
+                    }
+                    if ui.add(cbutton("Закрыть локальный", RED)).clicked() {
+                        self.act(Cmd::Close);
+                    }
+                }
+                if ui.add(cbutton("Дополнительно", GRAY)).clicked() {
+                    self.operator.local_controls_open = true;
+                }
+            });
+            if !self.ui.status.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&self.ui.status).size(11.0).color(ui_muted())).truncate())
+                    .on_hover_text(&self.ui.status);
+            }
+            return;
+        }
+        if self.ui.tab == Tab::List && ui.add(cbutton("Скрыть дополнительные действия", GRAY)).clicked() {
+            self.operator.local_controls_open = false;
+        }
         let active = view.active.is_some() || group_active;
         // Статус — отдельная строка на всю ширину: не наезжает на кнопки обратным ростом.
         let (summary, color) = if let Some((name, kind, target, total, closing)) = group {
@@ -1008,6 +1077,21 @@ impl App {
 
     pub(crate) fn list(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
         let sync_view = self.fleet.controller.sync.as_ref().map(|h| h.snapshot());
+        let group = self.show_control.active().map(|active| {
+            (
+                active.material.sha256.clone(),
+                active.kind,
+                active.target_slide,
+                active.total_slides,
+            )
+        });
+        let group_material_id = sync_view.as_ref().and_then(|snapshot| {
+            let (sha256, ..) = group.as_ref()?;
+            snapshot.materials.iter().find_map(|(key, material)| {
+                let matches = material.file.as_ref().is_some_and(|file| file.sha256.eq_ignore_ascii_case(sha256));
+                matches.then(|| key.strip_prefix("i:")?.parse::<u64>().ok()).flatten()
+            })
+        });
         egui::Frame::new()
             .fill(ui_surface())
             .stroke(egui::Stroke::new(1.0_f32, ui_line()))
@@ -1016,14 +1100,17 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 if view.items.is_empty() {
-                    self.empty_list(ui);
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.empty_list(ui));
                     return;
                 }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for (n, it) in view.items.iter().enumerate() {
-                        let is_active = view.active == Some(it.id);
+                        let is_local_active = view.active == Some(it.id);
+                        let is_group_active = group_material_id == Some(it.id);
+                        let is_active = is_local_active || is_group_active;
                         let is_sel = self.ui.selected == Some(it.id);
-                        let (slot, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::click());
+                        let readiness = self.operator_material_readiness_with_snapshot(it.id, sync_view.as_ref());
+                        let (slot, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.0), egui::Sense::click());
                         let rect = slot.shrink2(egui::vec2(2.0, 2.0));
                         let bg = if is_active {
                             ui_live()
@@ -1046,8 +1133,7 @@ impl App {
                                 if is_active { GREEN } else { ui_accent() },
                             );
                         }
-                        // Номер файла в аккуратном квадрате слева.
-                        let badge = egui::Rect::from_min_size(rect.left_top() + egui::vec2(12.0, 14.0), egui::vec2(26.0, 26.0));
+                        let badge = egui::Rect::from_min_size(rect.left_top() + egui::vec2(12.0, 15.0), egui::vec2(26.0, 26.0));
                         p.rect_filled(
                             badge,
                             7.0,
@@ -1063,50 +1149,68 @@ impl App {
                         let is_video = it.kind == "ВИДЕО";
                         let right = if is_video { 52.0 } else { 12.0 };
                         let title_rect = egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + 46.0, rect.top() + 8.0),
-                            egui::pos2(rect.right() - right, rect.top() + 27.0),
+                            egui::pos2(rect.left() + 46.0, rect.top() + 6.0),
+                            egui::pos2(rect.right() - right, rect.top() + 25.0),
                         );
                         let status_rect = egui::Rect::from_min_max(
                             egui::pos2(rect.left() + 46.0, rect.top() + 27.0),
-                            egui::pos2(rect.right() - right, rect.bottom() - 7.0),
+                            egui::pos2(rect.right() - right, rect.bottom() - 5.0),
                         );
-                        let (info, col) = if !it.status.is_empty() {
+                        let (mut info, mut col) = if !it.status.is_empty() {
                             (it.status.clone(), if it.ready || it.status.starts_with("обработка") { ui_muted() } else { RED })
-                        } else if let Some(v) = view.video.as_ref().filter(|_| is_active) {
+                        } else if let Some(v) = view.video.as_ref().filter(|_| is_local_active) {
                             let (t, c) = video_label(v);
                             (format!("{} · {t}", it.kind), c)
-                        } else if is_active {
+                        } else if is_group_active {
+                            let (_, kind, target, total) = group.as_ref().unwrap();
+                            if *kind == Some(material::MaterialKind::Image) {
+                                (format!("{} · изображение в группе", it.kind), GREEN)
+                            } else {
+                                let total = total.map_or_else(|| "?".into(), |total| total.to_string());
+                                let word = if *kind == Some(material::MaterialKind::Pdf) { "страница" } else { "слайд" };
+                                (format!("{} · группа: {word} {target} / {total}", it.kind), GREEN)
+                            }
+                        } else if is_local_active {
                             (format!("{} · слайд {}/{}", it.kind, view.page + 1, view.pages), GREEN)
                         } else if it.pages == 0 || it.kind == KIND_IMAGE {
                             (it.kind.clone(), ui_muted())
                         } else {
                             (format!("{} · {} стр.", it.kind, it.pages), ui_muted())
                         };
-                        // Видео по ссылке на отсутствующие файлы — предупреждение прямо в строке.
-                        let (info, col) = if it.linked.is_empty() || !it.status.is_empty() {
-                            (info, col)
-                        } else {
-                            (format!("{info} · видео по ссылке: {}", it.linked.len()), INSERT)
-                        };
-                        // Компактная готовность материала на подключённых Agent.
-                        let (info, col) = match sync_view
+                        if !it.linked.is_empty() && it.status.is_empty() {
+                            info = format!("{info} · видео по ссылке: {}", it.linked.len());
+                            col = INSERT;
+                        }
+                        match sync_view
                             .as_ref()
                             .and_then(|s| s.files.get(&format!("i:{}", it.id)))
                             .filter(|s| s.total > 0 || s.local_error)
                         {
                             Some(st) if st.local_error => {
-                                (format!("{info} · ошибка источника"), RED)
+                                info = format!("{info} · ошибка источника");
+                                col = RED;
                             }
                             Some(st) if st.failed > 0 => {
-                                (format!("{info} · ошибка {}/{}", st.ready, st.total), RED)
+                                info = format!("{info} · ошибка {}/{}", st.ready, st.total);
+                                col = RED;
                             }
                             Some(st) if st.active => {
-                                (format!("{info} · {}/{} · {}%", st.ready, st.total, st.percent), ui_accent())
+                                info = format!("{info} · передача {}%", st.percent);
+                                col = ui_accent();
                             }
-                            Some(st) if st.hashing => (format!("{info} · подготовка"), col),
-                            Some(st) => (format!("{info} · {}/{}", st.ready, st.total), col),
-                            None => (info, col),
-                        };
+                            Some(st) if st.hashing => info = format!("{info} · подготовка"),
+                            Some(st) => info = format!("{info} · Fleet {}/{}", st.ready, st.total),
+                            None => {}
+                        }
+                        if let Some(readiness) = readiness.as_ref().filter(|readiness| readiness.total > 0) {
+                            info = format!("{info} · цели {}/{}", readiness.ready, readiness.total);
+                            if readiness.ready < readiness.total {
+                                info = format!("{info} · пропуск {}", readiness.total - readiness.ready);
+                                if col != RED {
+                                    col = INSERT;
+                                }
+                            }
+                        }
                         let state_label = if is_active && is_sel {
                             "Текущий показ · Выбрано · "
                         } else if is_active {
@@ -1117,7 +1221,7 @@ impl App {
                             ""
                         };
                         row_label(p, title_rect, &it.name, 13.5, ui_ink(), false);
-                        row_label(p, status_rect, &format!("{state_label}{info}"), 11.5, col, false);
+                        row_label(p, status_rect, &format!("{state_label}{info}"), 11.0, col, false);
                         if is_video {
                             let r = egui::Rect::from_center_size(rect.right_center() - egui::vec2(22.0, 0.0), egui::vec2(26.0, 22.0));
                             let icon = ui.interact(r, ui.id().with(("repeat", it.id)), egui::Sense::click());
@@ -1131,26 +1235,24 @@ impl App {
                                 self.act(Cmd::VideoRepeat { id: it.id, on: !it.repeat });
                             }
                         }
-                        let resp = resp.on_hover_text(&it.name);
-                        let resp = if let Some(err) = sync_view
+                        let mut tooltip = it.name.clone();
+                        if !it.status.is_empty() {
+                            tooltip = format!("{tooltip}\n{}", it.status);
+                        }
+                        if let Some(readiness) = readiness.as_ref().filter(|readiness| !readiness.reasons.is_empty()) {
+                            tooltip = format!("{tooltip}\nГотовность на выбранных устройствах:\n{}", readiness.reasons.join("\n"));
+                        }
+                        if let Some(error) = sync_view
                             .as_ref()
                             .and_then(|s| s.files.get(&format!("i:{}", it.id)))
                             .and_then(|s| s.last_error.clone())
                         {
-                            resp.on_hover_text(format!("Передача файла: {err}"))
-                        } else {
-                            resp
-                        };
-                        let resp = if !it.status.is_empty() {
-                            resp.on_hover_text(&it.status)
-                        } else if !it.linked.is_empty() {
-                            resp.on_hover_text(format!(
-                                "Видео вставлены в презентацию ссылкой на файлы, которых нет на сервере, — на экране их не будет:\n{}\n\nВставьте видео в саму презентацию (в PowerPoint: Вставка > Видео > «Это устройство», без «Связать с файлом») и загрузите её заново.",
-                                it.linked.join("\n")
-                            ))
-                        } else {
-                            resp
-                        };
+                            tooltip = format!("{tooltip}\nПередача файла: {error}");
+                        }
+                        if !it.linked.is_empty() {
+                            tooltip = format!("{tooltip}\nВидео по ссылке отсутствуют на сервере и не будут показаны:\n{}", it.linked.join("\n"));
+                        }
+                        let resp = resp.on_hover_text(tooltip);
                         if resp.clicked() {
                             self.ui.selected = Some(it.id);
                         }

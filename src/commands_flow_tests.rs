@@ -3127,6 +3127,9 @@ fn redesign_tabs_keep_controls_inside_standard_window() {
     for tab in [Tab::List, Tab::Player, Tab::Vinteo, Tab::Agents, Tab::Settings] {
         let mut app = test_app();
         app.ui.tab = tab;
+        if tab == Tab::List {
+            app.operator.local_controls_open = true;
+        }
         app.net.connected = true;
         app.net.remote = stage7_remote_pdf(0, 3);
         app.net.remote.items[0].name = "Очень длинное название презентации ".repeat(20);

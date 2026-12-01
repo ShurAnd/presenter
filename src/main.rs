@@ -197,7 +197,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_inner_size([w, h])
-        .with_min_inner_size(if light_agent { [640.0, 480.0] } else { [900.0, 620.0] })
+        .with_min_inner_size(if light_agent { [640.0, 480.0] } else { [760.0, 430.0] })
         .with_icon(app_icon());
     // По центру рабочей области: иначе Windows при каскадной раскладке мог открыть окно так низко,
     // что нижняя панель с кнопками уходила за край экрана (1080p при масштабе 150 %).
@@ -296,7 +296,7 @@ fn initial_geometry() -> Option<(egui::Pos2, egui::Vec2)> {
         let (x, y) = (r.left as f32 / k, r.top as f32 / k);
         let (w, h) = ((r.right - r.left) as f32 / k, (r.bottom - r.top) as f32 / k);
         const FRAME: f32 = 45.0; // заголовок и рамки окна
-        let size = egui::vec2(1000f32.min(w - 20.0), 700f32.min(h - FRAME - 10.0)).max(egui::vec2(900.0, 620.0));
+        let size = egui::vec2(1000f32.min(w - 20.0), 700f32.min(h - FRAME - 10.0)).max(egui::vec2(760.0, 430.0));
         let pos = egui::pos2(x + (w - size.x) / 2.0, y + (h - size.y - FRAME) / 2.0).max(egui::pos2(x, y));
         Some((pos, size))
     }
@@ -1499,7 +1499,10 @@ impl eframe::App for App {
 
         self.tick_ppt_focus(ctx);
         let view = self.view();
-        self.keys(ctx, &view);
+        let main_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if main_focused {
+            self.keys(ctx, &view);
+        }
         self.tick_previews(&view);
         // Идущий таймер в главном окне — обновлять при смене секунды.
         if view.active.is_none() && view.screen == Screen::Timer && view.timer.running {
@@ -1521,24 +1524,21 @@ impl eframe::App for App {
         self.confirm_window(ctx);
         self.help_window(ctx);
         egui::TopBottomPanel::bottom("bottom").frame(margin).show(ctx, |ui| self.bottom_bar(ui, &view));
-        // Превью — над нижней панелью, пока открыта презентация (у видео превью нет).
-        if self.ui.tab == Tab::List && view.active.is_some() && view.video.is_none() {
+        // Во время группового показа основной предпросмотр находится в центре
+        // рабочего места; старая панель остаётся для независимого локального показа.
+        if self.ui.tab == Tab::List
+            && view.active.is_some()
+            && view.video.is_none()
+            && self.show_control.active().is_none()
+        {
             egui::TopBottomPanel::bottom("preview").frame(preview_margin).show(ctx, |ui| self.preview_bar(ui, &view));
         }
         egui::CentralPanel::default().frame(margin).show(ctx, |ui| {
             self.fleet_sync_notice(ui);
             self.tab_row(ui, &view);
             ui.add_space(6.0);
-            if self.ui.tab == Tab::List {
-                self.show_target_panel(ui);
-                // Диагностика движка — только в lab-режиме; рабочее место
-                // оператора использует те же API без технической панели.
-                if crate::profile::is_lab() && !self.operator.open {
-                    self.preview_diagnostic_panel(ui);
-                }
-            }
             match self.ui.tab {
-                Tab::List => self.list(ui, &view),
+                Tab::List => self.operator_workspace(ui, &view),
                 Tab::Player => self.player_panel(ui, &view),
                 Tab::Vinteo => self.vinteo_panel(ui),
                 Tab::Agents => self.fleet_controller_panel(ui),

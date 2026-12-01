@@ -14,10 +14,10 @@ const OPERATOR_VIEWPORT: &str = "operator-window";
 
 pub(crate) struct OperatorState {
     pub(crate) open: bool,
-    pub(crate) selected_material: Option<u64>,
-    participants_open: bool,
     materials_open: bool,
-    devices_open: bool,
+    workspace_left_open: bool,
+    workspace_right_open: bool,
+    pub(crate) local_controls_open: bool,
     goto_buf: String,
     goto_error: Option<String>,
     timer: OperatorTimer,
@@ -32,10 +32,10 @@ impl Default for OperatorState {
     fn default() -> Self {
         Self {
             open: false,
-            selected_material: None,
-            participants_open: true,
             materials_open: true,
-            devices_open: false,
+            workspace_left_open: true,
+            workspace_right_open: true,
+            local_controls_open: false,
             goto_buf: String::new(),
             goto_error: None,
             timer: OperatorTimer::default(),
@@ -375,9 +375,12 @@ fn sync_label(state: SlideSyncState) -> &'static str {
 
 #[derive(Clone)]
 struct ParticipantView {
+    agent_id: String,
     name: String,
     phase: PresentationPhase,
+    actual_material: Option<String>,
     actual: Option<crate::material::ShowPosition>,
+    total: Option<u32>,
     sync: SlideSyncState,
     focus: PresentationFocus,
     error: Option<String>,
@@ -399,11 +402,11 @@ struct GroupView {
 }
 
 #[derive(Clone, Default)]
-struct MaterialReadiness {
-    kind: Option<crate::material::MaterialKind>,
-    ready: usize,
-    total: usize,
-    reasons: Vec<String>,
+pub(crate) struct MaterialReadiness {
+    pub(crate) kind: Option<crate::material::MaterialKind>,
+    pub(crate) ready: usize,
+    pub(crate) total: usize,
+    pub(crate) reasons: Vec<String>,
 }
 
 impl App {
@@ -432,11 +435,11 @@ impl App {
             self.operator.scroll_target = target;
         }
         if self
-            .operator
-            .selected_material
+            .ui
+            .selected
             .is_some_and(|id| !self.session.items.iter().any(|item| item.id == id))
         {
-            self.operator.selected_material = None;
+            self.ui.selected = None;
         }
     }
 
@@ -459,9 +462,12 @@ impl App {
                 .and_then(|pending| pending.error.clone())
                 .or_else(|| participant.error.clone());
             participants.push(ParticipantView {
+                agent_id: participant.agent_id.clone(),
                 name,
                 phase: participant.phase,
+                actual_material: participant.actual_material.as_ref().map(|file| file.name.clone()),
                 actual: participant.current_position,
+                total: participant.total_slides,
                 sync: participant.state(active.target_slide),
                 focus: participant.focus,
                 error,
@@ -483,9 +489,12 @@ impl App {
                         .unwrap_or_else(|| p.agent_id.clone())
                 };
                 ParticipantView {
+                    agent_id: p.agent_id.clone(),
                     name,
                     phase: p.phase,
+                    actual_material: p.actual_material.as_ref().map(|file| file.name.clone()),
                     actual: p.current_position,
+                    total: p.total_slides,
                     sync: p.state(active.target_slide),
                     focus: p.focus,
                     error: p
@@ -509,6 +518,448 @@ impl App {
             retired,
             synced: self.show_control.sync_summary(),
         })
+    }
+
+    pub(crate) fn operator_workspace(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Рабочее место оператора").strong().color(ui_ink()));
+            if ui
+                .selectable_label(self.operator.workspace_left_open, "Материалы")
+                .on_hover_text("Свернуть или восстановить панель материалов")
+                .clicked()
+            {
+                self.operator.workspace_left_open = !self.operator.workspace_left_open;
+            }
+            if ui
+                .selectable_label(self.operator.workspace_right_open, "Устройства")
+                .on_hover_text("Свернуть или восстановить панель устройств")
+                .clicked()
+            {
+                self.operator.workspace_right_open = !self.operator.workspace_right_open;
+            }
+            if ui
+                .add(cbutton("Отдельное окно", GRAY))
+                .on_hover_text("Открыть дополнительный режим оператора для второго монитора")
+                .clicked()
+            {
+                self.operator_open();
+            }
+        });
+        ui.add_space(4.0);
+        let panel_frame = egui::Frame::new()
+            .fill(ui_bg())
+            .inner_margin(egui::Margin::symmetric(6, 4));
+        if self.operator.workspace_left_open {
+            let width = (ui.available_width() * 0.25).clamp(175.0, 250.0);
+            egui::SidePanel::left("controller_workspace_materials")
+                .resizable(true)
+                .default_width(width)
+                .width_range(165.0..=340.0)
+                .frame(panel_frame)
+                .show_inside(ui, |ui| self.operator_materials_panel(ui, view));
+        } else {
+            egui::SidePanel::left("controller_workspace_materials_collapsed")
+                .resizable(false)
+                .exact_width(30.0)
+                .frame(panel_frame)
+                .show_inside(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if ui.button(">").on_hover_text("Показать материалы").clicked() {
+                            self.operator.workspace_left_open = true;
+                        }
+                    });
+                });
+        }
+        if self.operator.workspace_right_open {
+            let width = (ui.available_width() * 0.27).clamp(190.0, 285.0);
+            egui::SidePanel::right("controller_workspace_devices")
+                .resizable(true)
+                .default_width(width)
+                .width_range(180.0..=360.0)
+                .frame(panel_frame)
+                .show_inside(ui, |ui| self.operator_devices_panel(ui));
+        } else {
+            egui::SidePanel::right("controller_workspace_devices_collapsed")
+                .resizable(false)
+                .exact_width(30.0)
+                .frame(panel_frame)
+                .show_inside(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if ui.button("<").on_hover_text("Показать устройства").clicked() {
+                            self.operator.workspace_right_open = true;
+                        }
+                    });
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(4, 0)))
+            .show_inside(ui, |ui| self.operator_embedded(ui));
+    }
+
+    fn operator_materials_panel(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Материалы").size(15.0).strong().color(ui_ink()));
+            ui.label(RichText::new(format!("{}", view.items.len())).size(11.0).color(ui_muted()));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            if ui.add(cbutton("Добавить", BLUE)).clicked() {
+                let ctx = ui.ctx().clone();
+                self.add_dialog(&ctx);
+            }
+            let selected = self.ui.selected.and_then(|id| view.items.iter().find(|item| item.id == id));
+            let remote = selected.is_some_and(|item| {
+                item.ready
+                    && crate::material::MaterialKind::from_name(&item.name)
+                        .is_some_and(crate::material::MaterialKind::has_remote_runtime)
+            });
+            if ui
+                .add_enabled(remote, cbutton("Запустить выбранный", GREEN))
+                .on_hover_text("Запустить на устройствах, выбранных на правой панели")
+                .clicked()
+            {
+                self.fleet_open_selected_presentation();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            let selected = self.ui.selected.filter(|id| view.items.iter().any(|item| item.id == *id));
+            if ui.add_enabled(selected.is_some(), cbutton("Вверх", GRAY)).clicked() {
+                self.act(Cmd::Move { id: selected.unwrap(), up: true });
+            }
+            if ui.add_enabled(selected.is_some(), cbutton("Вниз", GRAY)).clicked() {
+                self.act(Cmd::Move { id: selected.unwrap(), up: false });
+            }
+            if ui.add_enabled(selected.is_some(), cbutton("Удалить", GRAY)).clicked() {
+                if let Some(id) = selected {
+                    let name = view.items.iter().find(|item| item.id == id).map(|item| item.name.clone()).unwrap_or_default();
+                    self.ui.confirm = Some((format!("Удалить «{name}» из списка?"), "Удалить", Cmd::Remove { id }));
+                }
+            }
+        });
+        ui.add_space(3.0);
+        self.list(ui, view);
+    }
+
+    fn operator_embedded(&mut self, ui: &mut egui::Ui) {
+        let group = self.operator_group_view();
+        let now = Instant::now();
+        let timer = self.operator.timer.elapsed(now).map(fmt_duration).unwrap_or_else(|| "00:00:00".into());
+        let timer_running = self.operator.timer.running();
+        let material_name = group
+            .as_ref()
+            .map(|group| group.material.clone())
+            .unwrap_or_else(|| self.operator.timer.material.clone());
+        let alert = self.operator_alert_text().map(str::to_owned);
+        let size = ui.available_size();
+        let layout = operator_layout(size);
+        let short = size.y < 430.0;
+        let header_h = if short { 62.0 } else { layout.header_h } + if alert.is_some() { 18.0 } else { 0.0 };
+        let thumbs_h = if short { 70.0 } else { layout.thumbs_h.min(104.0) };
+        let mut close_window = false;
+        egui::TopBottomPanel::top("embedded_operator_header")
+            .show_separator_line(false)
+            .exact_height(header_h)
+            .frame(egui::Frame::new().fill(ui_surface()).inner_margin(egui::Margin::symmetric(8, 4)))
+            .show_inside(ui, |ui| {
+                self.operator_header(
+                    ui,
+                    group.as_ref(),
+                    &mut close_window,
+                    &timer,
+                    timer_running,
+                    &material_name,
+                    alert.as_deref(),
+                    layout.compact,
+                    false,
+                );
+            });
+        let navigable = group.as_ref().is_some_and(|group| {
+            group.kind != Some(crate::material::MaterialKind::Image)
+        });
+        if navigable {
+            let next_w = (size.x * 0.28).clamp(140.0, 230.0).min(size.x * 0.38);
+            let next_h = (size.y * 0.22).clamp(76.0, 130.0);
+            egui::SidePanel::right("embedded_operator_next")
+                .resizable(false)
+                .exact_width(next_w)
+                .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(5, 3)))
+                .show_inside(ui, |ui| self.operator_next_preview(ui, group.as_ref(), next_h));
+            egui::TopBottomPanel::bottom("embedded_operator_thumbs")
+                .show_separator_line(false)
+                .exact_height(thumbs_h)
+                .frame(egui::Frame::new().fill(ui_surface()).inner_margin(egui::Margin::symmetric(6, 3)))
+                .show_inside(ui, |ui| self.operator_thumbnails(ui, group.as_ref(), thumbs_h));
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(5, 3)))
+            .show_inside(ui, |ui| self.operator_current(ui, group.as_ref(), layout, false));
+    }
+
+    pub(crate) fn operator_devices_panel(&mut self, ui: &mut egui::Ui) {
+        let group = self.operator_group_view();
+        let selected_item = self.ui.selected.and_then(|id| {
+            self.session.items.iter().find(|item| item.id == id).map(|item| {
+                let kind = crate::material::MaterialKind::from_name(&item.name)
+                    .or_else(|| crate::material::MaterialKind::from_path(&item.src));
+                (kind, matches!(&item.status, Status::Ready))
+            })
+        });
+        let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
+        let material = self.ui.selected.and_then(|id| {
+            snapshot.as_ref().and_then(|snapshot| snapshot.materials.get(&format!("i:{id}")))
+        });
+        let mut records = self.fleet.registry.agents().to_vec();
+        if let Some(group) = &group {
+            for participant in &group.participants {
+                if participant.agent_id != LOCAL_TARGET
+                    && !records.iter().any(|record| record.agent_id == participant.agent_id)
+                {
+                    let mut record = fleet::registry::AgentRecord::new(&participant.agent_id, &participant.name);
+                    record.state = AgentConnectionState::Offline;
+                    records.push(record);
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Устройства").size(15.0).strong().color(ui_ink()));
+            if let Some(group) = &group {
+                ui.label(
+                    RichText::new(format!("в группе: {}", group.participants.len()))
+                        .size(10.5)
+                        .color(ui_muted()),
+                );
+            }
+        });
+        ui.label(
+            RichText::new("Выбор относится к следующему запуску и не меняет активную группу")
+                .size(9.5)
+                .color(ui_muted()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let mut local = self.show_control.local_selected();
+            if ui.checkbox(&mut local, "Этот компьютер").changed() {
+                self.show_control.set_local_selected(local);
+            }
+            let all = !records.is_empty()
+                && records.iter().all(|record| self.show_control.selected_targets().contains(&record.agent_id));
+            let mut select_all = all;
+            if ui.checkbox(&mut select_all, "Все Agent").changed() {
+                self.show_control.select_all(records.iter().map(|record| record.agent_id.clone()), select_all);
+            }
+        });
+        ui.separator();
+        let devices_h = (ui.available_height() - 45.0).clamp(40.0, 360.0);
+        egui::ScrollArea::vertical()
+            .id_salt("controller_operator_devices")
+            .max_height(devices_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let local_participant = group.as_ref().and_then(|group| {
+                    group.participants.iter().find(|participant| participant.agent_id == LOCAL_TARGET)
+                });
+                let local_selected = self.show_control.local_selected();
+                egui::Frame::new()
+                    .fill(if local_participant.is_some() { ui_live() } else { ui_surface() })
+                    .stroke(egui::Stroke::new(1.0_f32, ui_line()))
+                    .corner_radius(8.0)
+                    .inner_margin(7.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut selected = local_selected;
+                            if ui.checkbox(&mut selected, "").changed() {
+                                self.show_control.set_local_selected(selected);
+                            }
+                            ui.label(RichText::new("Этот компьютер").strong().color(ui_ink()));
+                            if local_participant.is_some() {
+                                ui.label(RichText::new("в показе").size(9.5).color(ok_text_color()));
+                            }
+                        });
+                        let readiness = match selected_item {
+                            Some((_, false)) => "материал ещё обрабатывается",
+                            Some((_, true)) if local_selected => "готов локально",
+                            Some((_, true)) => "не выбран для запуска",
+                            None => "материал не выбран",
+                        };
+                        ui.label(RichText::new(readiness).size(10.0).color(ui_muted()));
+                        if let Some(participant) = local_participant {
+                            self.operator_device_participant(ui, participant, group.as_ref());
+                        }
+                        if let Some(error) = local_participant.and_then(|participant| participant.error.as_deref()) {
+                            ui.label(RichText::new(error).size(9.5).color(RED));
+                        }
+                    });
+                ui.add_space(5.0);
+                if records.is_empty() {
+                    ui.label(
+                        RichText::new("Нет зарегистрированных Agent. Регистрация — на вкладке «Агенты».")
+                            .size(10.5)
+                            .color(ui_muted()),
+                    );
+                }
+                for record in records {
+                    let participant = group.as_ref().and_then(|group| {
+                        group.participants.iter().find(|participant| participant.agent_id == record.agent_id)
+                    });
+                    let participating = participant.is_some();
+                    let readiness_error = material
+                        .and_then(|material| material.agents.get(&record.agent_id))
+                        .and_then(|status| status.error.clone());
+                    let (readiness, readiness_color) = match selected_item {
+                        None => ("материал не выбран".to_string(), ui_muted()),
+                        Some((_, false)) => ("материал обрабатывается".to_string(), warn_text_color()),
+                        Some((None, _)) => ("формат не распознан".to_string(), warn_text_color()),
+                        Some((Some(kind), _)) if !kind.has_remote_runtime() => {
+                            (format!("удалённый показ {} недоступен", kind.label()), warn_text_color())
+                        }
+                        Some((Some(kind), _)) if !record.capabilities.declares_remote_show(kind) => {
+                            (format!("Agent не поддерживает {}", kind.label()), warn_text_color())
+                        }
+                        Some((Some(crate::material::MaterialKind::PowerPoint), _))
+                            if record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable =>
+                        {
+                            ("PowerPoint недоступен".into(), RED)
+                        }
+                        Some(_) if readiness_error.is_some() => ("ошибка готовности".into(), RED),
+                        Some(_) if material.and_then(|material| material.agents.get(&record.agent_id)).is_some_and(|status| status.ready) => {
+                            ("материал готов".into(), ok_text_color())
+                        }
+                        Some(_) if material.is_some_and(|material| material.file.is_none()) => {
+                            ("подготовка материала".into(), warn_text_color())
+                        }
+                        Some(_) => ("ожидание или передача".into(), warn_text_color()),
+                    };
+                    egui::Frame::new()
+                        .fill(if participating { ui_live() } else { ui_surface() })
+                        .stroke(egui::Stroke::new(1.0_f32, ui_line()))
+                        .corner_radius(8.0)
+                        .inner_margin(7.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut selected = self.show_control.selected_targets().contains(&record.agent_id);
+                                if ui.checkbox(&mut selected, "").changed() {
+                                    self.show_control.set_target_selected(&record.agent_id, selected);
+                                }
+                                ui.add(
+                                    egui::Label::new(RichText::new(&record.name).strong().color(ui_ink())).truncate(),
+                                )
+                                .on_hover_text(&record.name);
+                                if participating {
+                                    ui.label(RichText::new("в показе").size(9.5).color(ok_text_color()));
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(record.state.label())
+                                        .size(10.0)
+                                        .color(if record.state == AgentConnectionState::Online { ok_text_color() } else { ui_muted() }),
+                                );
+                                ui.label(RichText::new("·").size(10.0).color(ui_muted()));
+                                ui.label(RichText::new(readiness).size(10.0).color(readiness_color));
+                            });
+                            if let Some(participant) = participant {
+                                self.operator_device_participant(ui, participant, group.as_ref());
+                            }
+                            let has_error = participant.is_some_and(|participant| participant.error.is_some())
+                                || readiness_error.is_some()
+                                || !record.last_error.is_empty();
+                            if has_error {
+                                ui.label(RichText::new("Есть ошибка · подробности ниже").size(9.5).color(RED));
+                            }
+                            ui.collapsing("Диагностика", |ui| {
+                                ui.label(RichText::new(format!("AgentId: {}", record.agent_id)).size(9.0).color(ui_muted()));
+                                if let Some(participant) = participant {
+                                    ui.label(RichText::new(format!("Фаза: {}", phase_label(participant.phase))).size(9.5).color(ui_muted()));
+                                    if let Some(error) = &participant.error {
+                                        ui.label(RichText::new(error).size(9.5).color(RED));
+                                    }
+                                }
+                                if let Some(error) = &readiness_error {
+                                    ui.label(RichText::new(format!("Материал: {error}")).size(9.5).color(RED));
+                                }
+                                if !record.last_error.is_empty() {
+                                    ui.label(RichText::new(format!("Связь: {}", record.last_error)).size(9.5).color(RED));
+                                }
+                                if !record.last_result.is_empty() {
+                                    ui.label(RichText::new(format!("Результат: {}", record.last_result)).size(9.5).color(ui_muted()));
+                                }
+                                for ((agent_id, operation_id), pending) in &self.fleet.controller.pending_presentations {
+                                    if agent_id == &record.agent_id {
+                                        let operation = match pending.kind {
+                                            fleet::PendingPresentationKind::Open => "открытие",
+                                            fleet::PendingPresentationKind::Close => "закрытие",
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{operation}: показ {}, операция {operation_id}{}",
+                                                pending.show_id,
+                                                pending.error.as_deref().map(|error| format!(" · {error}")).unwrap_or_default()
+                                            ))
+                                            .size(9.5)
+                                            .color(if pending.error.is_some() { RED } else { ui_muted() }),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(5.0);
+                }
+                if group.as_ref().is_some_and(|group| !group.retired.is_empty()) {
+                    ui.collapsing("Прежние показы, ожидающие закрытия", |ui| {
+                        if let Some(group) = &group {
+                            for participant in &group.retired {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}{} · показ {} · {}",
+                                        if participant.retired { "прежний · " } else { "" },
+                                        participant.name,
+                                        participant.actual_material.as_deref().unwrap_or("материал не подтверждён"),
+                                        sync_label(participant.sync)
+                                    ))
+                                    .size(9.5)
+                                    .color(warn_text_color()),
+                                );
+                                if let Some(error) = &participant.error {
+                                    ui.label(RichText::new(error).size(9.5).color(RED));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        self.operator_diagnostics(ui, group.as_ref());
+    }
+
+    fn operator_device_participant(&self, ui: &mut egui::Ui, participant: &ParticipantView, group: Option<&GroupView>) {
+        let word = position_word(group.and_then(|group| group.kind));
+        let position = match participant.actual {
+            Some(crate::material::ShowPosition::Single) => "изображение".to_string(),
+            Some(position) => format!(
+                "{word} {position} / {}",
+                participant.total.map_or_else(|| "?".into(), |total| total.to_string())
+            ),
+            None => format!("{word} ?"),
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "Показывает: {} · {position}",
+                    participant.actual_material.as_deref().unwrap_or("материал не подтверждён")
+                ))
+                .size(9.5)
+                .color(ui_ink()),
+            )
+            .truncate(),
+        )
+        .on_hover_text(participant.actual_material.as_deref().unwrap_or("Фактический материал ещё не подтверждён"));
+        ui.label(RichText::new(sync_label(participant.sync)).size(10.0).color(sync_color(participant.sync)));
+        if participant.focus == PresentationFocus::Unconfirmed {
+            ui.label(
+                RichText::new("клавиатурный фокус не подтверждён")
+                    .size(9.5)
+                    .color(warn_text_color()),
+            );
+        }
     }
 
     pub(crate) fn operator_window(&mut self, ctx: &egui::Context) {
@@ -640,6 +1091,7 @@ impl App {
                     &material_name,
                     alert.as_deref(),
                     layout.compact,
+                    true,
                 );
             });
 
@@ -658,32 +1110,33 @@ impl App {
                     .id_salt("operator_side_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.operator_participants(ui, group.as_ref());
-                        ui.separator();
-                        self.operator_devices(ui);
+                        self.operator_devices_panel(ui);
                         ui.separator();
                         self.operator_materials(ui);
-                        ui.separator();
-                        self.operator_diagnostics(ui, group.as_ref());
                     });
             });
 
-        egui::TopBottomPanel::bottom("operator_thumbs")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(ui_surface())
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
-            )
-            .exact_height(layout.thumbs_h)
-            .show(ctx, |ui| self.operator_thumbnails(ui, group.as_ref(), layout.thumbs_h));
+        let show_thumbs = group.as_ref().is_some_and(|group| {
+            group.kind != Some(crate::material::MaterialKind::Image)
+        });
+        if show_thumbs {
+            egui::TopBottomPanel::bottom("operator_thumbs")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(ui_surface())
+                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                )
+                .exact_height(layout.thumbs_h)
+                .show(ctx, |ui| self.operator_thumbnails(ui, group.as_ref(), layout.thumbs_h));
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(ui_bg())
                     .inner_margin(egui::Margin::symmetric(10, 6)),
             )
-            .show(ctx, |ui| self.operator_current(ui, group.as_ref(), layout));
+            .show(ctx, |ui| self.operator_current(ui, group.as_ref(), layout, true));
     }
 
     /// Компактная шапка: две строки вместо трёх. Технические идентификаторы и
@@ -699,6 +1152,7 @@ impl App {
         material_name: &str,
         alert: Option<&str>,
         compact: bool,
+        detached: bool,
     ) {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
         ui.horizontal(|ui| {
@@ -761,7 +1215,7 @@ impl App {
                 });
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let subtitle = match group {
                 Some(group) if group.closing => "Завершение показа",
                 Some(_) => "Показ идёт",
@@ -769,18 +1223,20 @@ impl App {
                 None => "Показ не запущен",
             };
             ui.label(RichText::new(subtitle).size(10.5).color(ui_muted()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(cbutton("Закрыть", GRAY)).clicked() {
+            let mut controls = |ui: &mut egui::Ui| {
+                if detached && ui.add(cbutton("Закрыть", GRAY)).clicked() {
                     *close_window = true;
                 }
-                let can_close = group.is_some();
+                if group.is_none() {
+                    return;
+                }
                 let close_label = if group.is_some_and(|group| group.closing) {
                     "Повторить закрытие"
                 } else {
                     "Завершить показ"
                 };
                 if ui
-                    .add_enabled(can_close, cbutton(close_label, RED))
+                    .add(cbutton(close_label, RED))
                     .on_hover_text("Закрыть групповой показ; окно оператора останется открытым")
                     .clicked()
                 {
@@ -829,7 +1285,12 @@ impl App {
                     )
                     .on_hover_text("Синхронизировано участников / всего в группе");
                 }
-            });
+            };
+            if detached {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| controls(ui));
+            } else {
+                controls(ui);
+            }
         });
         if let Some(alert) = alert {
             ui.add(
@@ -1043,6 +1504,10 @@ impl App {
                 {
                     ui.label(RichText::new(error).size(10.0).color(RED));
                 }
+                if crate::profile::is_lab() {
+                    ui.separator();
+                    self.preview_diagnostic_panel(ui);
+                }
             });
     }
 
@@ -1051,13 +1516,18 @@ impl App {
         ui: &mut egui::Ui,
         group: Option<&GroupView>,
         _layout: OperatorLayout,
+        handle_keys: bool,
     ) {
         let Some(group) = group else {
             ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Групповой показ не запущен.\nВыберите материал справа и запустите его на устройствах.")
-                        .size(17.0)
-                        .color(ui_muted()),
+                ui.set_max_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Групповой показ не запущен.\nВыберите материал слева и устройства справа, затем нажмите «Запустить выбранный».")
+                            .size(17.0)
+                            .color(ui_muted()),
+                    )
+                    .wrap(),
                 );
             });
             return;
@@ -1070,7 +1540,7 @@ impl App {
         if single {
             ui.label(RichText::new("Одиночное изображение").size(13.0).strong().color(ui_accent()));
         } else {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let enabled = !group.closing
                 && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
@@ -1145,7 +1615,9 @@ impl App {
             self.operator.goto_error = None;
             self.show_go_to(number);
         }
-        self.operator_handle_keys_idle(ui.ctx(), group);
+        if handle_keys {
+            self.operator_handle_keys_idle(ui.ctx(), group);
+        }
         ui.add_space(2.0);
         let frame = ui.available_rect_before_wrap();
         let (rect, _) = ui.allocate_exact_size(frame.size(), egui::Sense::hover());
@@ -1340,212 +1812,6 @@ impl App {
         });
     }
 
-    fn operator_participants(&mut self, ui: &mut egui::Ui, group: Option<&GroupView>) {
-        let open = self.operator.participants_open;
-        let header = format!(
-            "Участники{}",
-            group
-                .map(|group| format!(" · {}", group.participants.len()))
-                .unwrap_or_default()
-        );
-        let response = egui::CollapsingHeader::new(RichText::new(header).size(12.5))
-            .open(Some(open))
-            .show(ui, |ui| {
-                let Some(group) = group else {
-                    ui.label(
-                        RichText::new("Групповой показ не запущен")
-                            .size(11.0)
-                            .color(ui_muted()),
-                    );
-                    return;
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "Синхронизировано {} из {}",
-                        group.synced.map_or(0, |(s, _)| s),
-                        group.synced.map_or(0, |(_, t)| t)
-                    ))
-                    .size(10.5)
-                    .color(if group.synced.is_some_and(|(s, t)| s == t) {
-                        ok_text_color()
-                    } else {
-                        warn_text_color()
-                    }),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt("operator_participants_scroll")
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let word = position_word(group.kind);
-                        for participant in &group.participants {
-                            self.operator_participant_row(ui, participant, word);
-                        }
-                        if !group.retired.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Прежние показы, ожидают закрытия")
-                                    .size(10.5)
-                                    .color(warn_text_color()),
-                            );
-                            for participant in &group.retired {
-                                self.operator_participant_row(ui, participant, word);
-                            }
-                        }
-                    });
-            });
-        self.operator.participants_open = !response.fully_closed();
-    }
-
-    fn operator_participant_row(&self, ui: &mut egui::Ui, participant: &ParticipantView, word: &str) {
-        // Синхронизация слайда и клавиатурный фокус — разные состояния.
-        // Ошибка фокуса не перекрашивает зелёную синхронизацию в красный.
-        let sync_state_color = sync_color(participant.sync);
-        let phase_color = if participant.phase == PresentationPhase::Failed {
-            RED
-        } else {
-            sync_state_color
-        };
-        let focus_error = participant
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("фокус") || error.contains("активац"));
-        let actual = participant.actual.map_or_else(
-            || format!("{word} ?"),
-            |position| match position {
-                crate::material::ShowPosition::Single => "изображение".into(),
-                other => format!("{word} {other}"),
-            },
-        );
-        let tooltip = format!(
-            "{}{}\n{}\nсинхронизация: {}\nфокус: {}",
-            if participant.retired { "прежний показ\n" } else { "" },
-            phase_label(participant.phase),
-            actual,
-            sync_label(participant.sync),
-            match participant.focus {
-                PresentationFocus::Confirmed => "подтверждён",
-                PresentationFocus::Unconfirmed => "не подтверждён",
-                PresentationFocus::NotApplicable => "не требуется",
-                PresentationFocus::Unknown => "неизвестен",
-            }
-        );
-        ui.horizontal(|ui| {
-            let (dot, _) =
-                ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-            ui.painter().circle_filled(dot.center(), 3.5, phase_color);
-            let available = ui.available_width();
-            // Фиксированная область статуса не даёт тексту уйти под полосу
-            // прокрутки на узкой правой панели; имя при необходимости
-            // сокращается, а полный текст остаётся в подсказке.
-            let status_w = 118.0_f32.min((available - 90.0).max(64.0));
-            let name_w = (available - status_w - 12.0).max(56.0);
-            let mut name = participant.name.clone();
-            if participant.retired {
-                name.push_str(" · прежний");
-            }
-            ui.allocate_ui_with_layout(
-                egui::vec2(name_w, 18.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_max_width(name_w);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(name).size(11.0).color(ui_ink()),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&tooltip);
-                },
-            );
-            ui.allocate_ui_with_layout(
-                egui::vec2(status_w, 18.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let sync_short = match participant.sync {
-                        SlideSyncState::Synchronized => "синхр.",
-                        SlideSyncState::OutOfSync => "рассинхр.",
-                        SlideSyncState::Pending => "переход",
-                        SlideSyncState::Offline => "нет связи",
-                        SlideSyncState::Unsupported => "без синхр.",
-                        SlideSyncState::Unknown => "нет подтв.",
-                        SlideSyncState::Recovering => "восстан.",
-                        SlideSyncState::WaitingMaterial => "материал",
-                        SlideSyncState::RecoveryFailed => "ошибка восстан.",
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{actual} · {sync_short}"))
-                                .size(9.0)
-                                .color(sync_state_color),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&tooltip);
-                },
-            );
-        });
-        if let Some(error) = &participant.error {
-            let error_color = if participant.focus == PresentationFocus::Unconfirmed
-                && focus_error
-            {
-                warn_text_color()
-            } else {
-                RED
-            };
-            ui.add(
-                egui::Label::new(RichText::new(error).size(9.0).color(error_color)).truncate(),
-            )
-            .on_hover_text(error);
-        } else if participant.focus == PresentationFocus::Unconfirmed {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("клавиатурный фокус не подтверждён")
-                        .size(9.0)
-                        .color(warn_text_color()),
-                )
-                .truncate(),
-            );
-        }
-    }
-
-    fn operator_devices(&mut self, ui: &mut egui::Ui) {
-        let open = self.operator.devices_open;
-        let response = egui::CollapsingHeader::new(RichText::new("Устройства для следующего запуска").size(13.0))
-            .open(Some(open))
-            .show(ui, |ui| {
-                let mut local = self.show_control.local_selected();
-                if ui.checkbox(&mut local, "Этот компьютер").changed() {
-                    self.show_control.set_local_selected(local);
-                }
-                let records: Vec<(String, String, bool)> = self
-                    .fleet
-                    .registry
-                    .agents()
-                    .iter()
-                    .map(|record| {
-                        (
-                            record.agent_id.clone(),
-                            record.name.clone(),
-                            self.show_control.selected_targets().contains(&record.agent_id),
-                        )
-                    })
-                    .collect();
-                egui::ScrollArea::vertical()
-                    .id_salt("operator_devices_scroll")
-                    .max_height(180.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (id, name, mut selected) in records {
-                            if ui.checkbox(&mut selected, name).changed() {
-                                self.show_control.set_target_selected(&id, selected);
-                            }
-                        }
-                    });
-            });
-        self.operator.devices_open = !response.fully_closed();
-    }
-
     fn operator_materials(&mut self, ui: &mut egui::Ui) {
         let open = self.operator.materials_open;
         let response = egui::CollapsingHeader::new(RichText::new("Материалы").size(13.0))
@@ -1571,7 +1837,7 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for (id, name, pages, kind) in items {
-                            let selected = self.operator.selected_material == Some(id);
+                            let selected = self.ui.selected == Some(id);
                             let detail = if kind.supports_navigation() && pages > 0 {
                                 if kind == crate::material::MaterialKind::Pdf {
                                     format!("{pages} стр.")
@@ -1582,11 +1848,11 @@ impl App {
                                 kind.label().to_string()
                             };
                             if ui.selectable_label(selected, format!("{name} · {detail}")).clicked() {
-                                self.operator.selected_material = Some(id);
+                                self.ui.selected = Some(id);
                             }
                         }
                     });
-                let selected = self.operator.selected_material;
+                let selected = self.ui.selected;
                 if let Some(id) = selected {
                     let readiness = self.operator_material_readiness(id);
                     let text = match &readiness {
@@ -1650,6 +1916,15 @@ impl App {
     }
 
     fn operator_material_readiness(&self, id: u64) -> Option<MaterialReadiness> {
+        let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
+        self.operator_material_readiness_with_snapshot(id, snapshot.as_ref())
+    }
+
+    pub(crate) fn operator_material_readiness_with_snapshot(
+        &self,
+        id: u64,
+        snapshot: Option<&fleet::sync::Snapshot>,
+    ) -> Option<MaterialReadiness> {
         let item = self.session.items.iter().find(|item| item.id == id)?;
         let kind = crate::material::MaterialKind::from_name(&item.name)
             .or_else(|| crate::material::MaterialKind::from_path(&item.src));
@@ -1664,8 +1939,7 @@ impl App {
         if self.show_control.selected_targets().is_empty() {
             return Some(result);
         }
-        let sync = self.fleet.controller.sync.as_ref()?;
-        let snapshot = sync.snapshot();
+        let snapshot = snapshot?;
         let material = snapshot.materials.get(&format!("i:{id}"))?;
         for agent_id in self.show_control.selected_targets() {
             result.total += 1;
@@ -1882,6 +2156,7 @@ impl App {
         if group.closing
             || !group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
             || ctx.wants_keyboard_input()
+            || !ctx.input(|i| i.viewport().focused.unwrap_or(true))
         {
             return;
         }
@@ -2037,7 +2312,10 @@ mod tests {
     #[test]
     fn auto_open_setting_controls_window() {
         let mut app = app();
-        assert!(app.cfg.operator_auto_open, "по умолчанию включено");
+        assert!(!app.cfg.operator_auto_open, "в новой конфигурации отдельное окно не открывается автоматически");
+        app.operator_auto_open_after_start(true);
+        assert!(!app.operator.open);
+        app.cfg.operator_auto_open = true;
         app.operator_auto_open_after_start(true);
         assert!(app.operator.open);
         app.operator.open = false;
@@ -2046,6 +2324,11 @@ mod tests {
         assert!(!app.operator.open, "выключенная настройка не открывает окно");
         app.operator_auto_open_after_start(false);
         assert!(!app.operator.open);
+
+        let saved: Config = serde_json::from_str(r#"{"operator_auto_open":true}"#).unwrap();
+        assert!(saved.operator_auto_open, "явно сохранённый выбор пользователя сохраняется");
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!missing.operator_auto_open);
     }
 
     #[test]
@@ -2074,6 +2357,58 @@ mod tests {
             10,
             "нулевой номер отклоняется"
         );
+    }
+
+    #[test]
+    fn embedded_workspace_does_not_duplicate_main_hotkeys() {
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a"]);
+        shown(&mut app, &handles, 1, 10, Instant::now());
+        let ctx = app.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1366.0, 768.0),
+            )),
+            events: vec![key_event(egui::Key::ArrowRight, false)],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            let view = app.view();
+            app.keys(ctx, &view);
+            egui::CentralPanel::default().show(ctx, |ui| app.operator_workspace(ui, &view));
+        });
+        assert_eq!(
+            app.show_control.active().unwrap().target_slide,
+            2,
+            "одно нажатие во встроенном операторе создаёт только один групповой переход"
+        );
+    }
+
+    #[test]
+    fn selecting_next_material_does_not_interrupt_active_group() {
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a"]);
+        shown(&mut app, &handles, 3, 10, Instant::now());
+        app.show_go_to(3);
+        app.session.items.push(Item {
+            id: 515,
+            name: "next.pdf".into(),
+            kind: "PDF".into(),
+            src: std::path::PathBuf::from("next.pdf"),
+            pdf: Some(std::path::PathBuf::from("next.pdf")),
+            pages: 8,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        app.ui.selected = Some(515);
+        app.operator_tick(Instant::now());
+        assert_eq!(app.ui.selected, Some(515));
+        assert_eq!(app.show_control.active().unwrap().group_id, 7);
+        assert_eq!(app.show_control.active().unwrap().material.name, NAME);
+        assert_eq!(app.show_control.active().unwrap().target_slide, 3);
     }
 
     #[test]
@@ -2703,9 +3038,9 @@ mod tests {
                 repeat: false,
                 linked: Vec::new(),
             });
-            app.operator.selected_material = Some(id);
+            app.ui.selected = Some(id);
             app.operator_tick(Instant::now());
-            assert_eq!(app.operator.selected_material, Some(id));
+            assert_eq!(app.ui.selected, Some(id));
             let readiness = app.operator_material_readiness(id).unwrap();
             assert_eq!(readiness.ready, 0);
             assert_eq!(readiness.total, 0, "локальный показ не доказывает удалённый runtime");

@@ -61,7 +61,7 @@ PowerPoint по командам Controller.
 | Vinteo | `src/vinteo/`, `src/ui_vinteo.rs` |
 | Профили и пути данных | `src/profile.rs`, `src/config.rs` |
 | Предпросмотр оператора (этап 5.2.1) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
-| Режим оператора (этапы 5.2.2–5.2.3) | `src/ui_operator.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
+| Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
 
@@ -104,7 +104,9 @@ PowerPoint по командам Controller.
   `OperatorState` в `App`, компоновка, таймер, миниатюры, материалы, устройства
   и горячие клавиши. Второго Controller и второй очереди команд нет.
 - Открытие: кнопка «Режим оператора», автооткрытие после запуска группы и
-  сохраняемая настройка `Config::operator_auto_open` (по умолчанию включена).
+  сохраняемая настройка `Config::operator_auto_open`. Начиная с 7.GUI оператор
+  встроен в основное окно, поэтому для новых конфигураций автооткрытие отдельного
+  окна выключено; явно сохранённый выбор пользователя сохраняется.
 - `ShowCoordinator` остаётся единственным источником цели, участников,
   `active/retired`, синхронизации и `started_at` таймера. Навигация — только
   через `show_next/show_prev/show_go_to/show_go_to_last/show_synchronize`.
@@ -263,6 +265,12 @@ PowerPoint по командам Controller.
   60, ui_fleet 11 PASS. Полный PDF reconnect-smoke и реальный перезапуск процесса
   Agent **НЕ ЗАВЕРШЕНЫ** из-за UI-автоматизации; они переданы для ручной проверки.
   Подробности — `docs/design/STAGE7_PROGRESS.md`.
+- 7.GUI встраивает трёхпанельное рабочее место оператора во вкладку
+  «Презентации»: материалы, общий центральный предпросмотр/навигация и устройства.
+  Отдельное окно сохранено для второго монитора; оба интерфейса используют один
+  `ShowCoordinator`, `PreviewEngine`, `ui.selected` и таймер. Новые конфигурации
+  не открывают отдельное окно автоматически. Ручная визуальная приёмка активного
+  показа передана пользователю; подробности — `docs/design/STAGE7_PROGRESS.md`.
 
 ## Правила разработки
 
