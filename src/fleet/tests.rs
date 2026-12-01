@@ -2236,3 +2236,40 @@ fn automatic_file_sync_delivers_verified_materials_to_agent_cache() {
 
 #[path = "presentation_tests.rs"]
 mod presentation_tests;
+
+
+#[test]
+fn resolve_material_rejects_substituted_pinned_alias() {
+    use crate::fleet::protocol::FileMeta;
+    use crate::fleet::transfer::{hex, Cache};
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("presentator_alias_substitute_{}", crate::net::unique_prefix()));
+    let cache = Arc::new(Mutex::new(Cache::open(&root).unwrap()));
+    let data = b"verified presentation bytes";
+    let sha = hex(&Sha256::digest(data));
+    {
+        let mut c = cache.lock().unwrap();
+        let incoming = c.begin(1, &sha, data.len() as u64, "deck.pptx").unwrap();
+        let mut incoming = incoming;
+        incoming.append(0, data).unwrap();
+        incoming.verify().unwrap().publish(&mut c).unwrap();
+        c.pin(&sha);
+        let alias = c.object_path(&sha, "ppsx");
+        std::fs::write(alias, b"forged! presentation bytes!").unwrap();
+    }
+    assert_eq!(data.len(), b"forged! presentation bytes!".len());
+    let (agent, _events) = start_agent_cached(agent_settings(1, "alias-agent", "Alias Agent", false), SECRET, cache.clone());
+    let file = FileMeta { sha256: sha.clone(), size: data.len() as u64, name: "deck.ppsx".into() };
+    let rejected = agent.resolve_material(file.clone()).recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(rejected.is_err(), "подменённый pinned alias нельзя открывать по имени");
+    cache.lock().unwrap().unpin(&sha);
+    let resolved = agent.resolve_material(file).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(std::fs::read(resolved).unwrap(), data);
+    agent.stop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !agent.finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

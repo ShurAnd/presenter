@@ -742,18 +742,22 @@ mod tests {
             powerpoint: Capability::Detected,
             remote_show: true,
             slide_sync: true,
-            remote_show_materials: vec![MaterialKind::PowerPoint],
+            remote_show_materials: vec![MaterialKind::PowerPoint, MaterialKind::Pdf],
             ..AgentCapabilities::default()
         };
         assert!(current.supports_remote_show(MaterialKind::PowerPoint));
-        assert!(!current.supports_remote_show(MaterialKind::Pdf));
+        assert!(current.supports_remote_show(MaterialKind::Pdf));
+        for kind in [MaterialKind::Image, MaterialKind::Video, MaterialKind::Audio] {
+            assert!(!current.supports_remote_show(kind));
+        }
         let unavailable = AgentCapabilities {
             powerpoint: Capability::Unavailable,
             ..current.clone()
         };
         assert!(!unavailable.supports_remote_show(MaterialKind::PowerPoint));
+        assert!(unavailable.supports_remote_show(MaterialKind::Pdf));
         let encoded = encode(&current).unwrap();
-        assert!(encoded.contains("\"remote_show_materials\":[\"powerpoint\"]"));
+        assert!(encoded.contains("\"remote_show_materials\":[\"powerpoint\",\"pdf\"]"));
         assert_eq!(
             serde_json::from_str::<AgentCapabilities>(&encoded).unwrap(),
             current

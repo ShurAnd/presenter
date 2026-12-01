@@ -1,5 +1,5 @@
-//! Компактное приложение Agent: подключение, кэш и минимальный показ PowerPoint.
-//! Не содержит полный Controller, PDF, видео, аудиоплеер и Vinteo.
+//! Компактное приложение Agent: подключение, кэш и удалённый показ PowerPoint/PDF.
+//! Не содержит полный Controller, видео, аудиоплеер и Vinteo.
 
 use super::*;
 use fleet::protocol::HEARTBEAT_SECS;
@@ -814,9 +814,12 @@ impl eframe::App for AgentApp {
             });
             ui.add_space(8.0);
             let presentation = self.show.status().clone();
+            let pdf = presentation.file.as_ref().is_some_and(|file| {
+                material::MaterialKind::from_name(&file.name) == Some(material::MaterialKind::Pdf)
+            });
             ui_card().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("PowerPoint на этом устройстве").size(14.0).strong());
+                    ui.label(RichText::new(if pdf { "PDF на этом устройстве" } else { "PowerPoint на этом устройстве" }).size(14.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(self.show.is_active(), cbutton("Закрыть показ", GRAY)).clicked() {
                             self.show.close_local();
@@ -827,7 +830,8 @@ impl eframe::App for AgentApp {
                 if presentation.phase == fleet::protocol::PresentationPhase::Shown {
                     ui.label(
                         RichText::new(format!(
-                            "Слайд: {} / {}",
+                            "{}: {} / {}",
+                            if pdf { "Страница" } else { "Слайд" },
                             presentation.current_slide.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into()),
                             presentation.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
                         ))

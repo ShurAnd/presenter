@@ -668,7 +668,7 @@ impl App {
 
     pub(crate) fn bottom_bar(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
         let group = self.show_control.active().map(|active| {
-            (active.material.name.clone(), active.target_slide, active.total_slides, active.closing)
+            (active.material.name.clone(), active.kind, active.target_slide, active.total_slides, active.closing)
         });
         let group_active = group.is_some();
         let local_independent = group_active
@@ -676,13 +676,14 @@ impl App {
             && !self.fleet_group_takes_input();
         let active = view.active.is_some() || group_active;
         // Статус — отдельная строка на всю ширину: не наезжает на кнопки обратным ростом.
-        let (summary, color) = if let Some((name, target, total, closing)) = group {
+        let (summary, color) = if let Some((name, kind, target, total, closing)) = group {
+            let pdf = kind == Some(material::MaterialKind::Pdf);
             if !self.ui.goto_buf.is_empty() {
-                (format!("К слайду {} — Enter", self.ui.goto_buf), GREEN)
+                (format!("К {} {} — Enter", if pdf { "странице" } else { "слайду" }, self.ui.goto_buf), GREEN)
             } else {
                 let total = total.map(|total| total.to_string()).unwrap_or_else(|| "?".into());
                 let prefix = if closing { format!("Закрытие группы «{name}»") } else { format!("Группа «{name}»") };
-                (format!("{prefix} · Слайд {target} / {total}"), ui_ink())
+                (format!("{prefix} · {} {target} / {total}", if pdf { "Страница" } else { "Слайд" }), ui_ink())
             }
         } else if let Some(video) = &view.video {
             let (text, color) = video_label(video);
@@ -753,7 +754,7 @@ impl App {
                 }
             }
             let remote_selected = self.ui.selected.and_then(|id| view.items.iter().find(|i| i.id == id)).is_some_and(|i| {
-                i.ready && fleet::transfer::is_powerpoint_name(&i.name)
+                i.ready && material::MaterialKind::from_name(&i.name).is_some_and(material::MaterialKind::has_remote_runtime)
             });
             if ui.add_enabled(remote_selected, cbutton("Запустить группу", BLUE)).clicked() {
                 self.fleet_open_selected_presentation();
@@ -1256,11 +1257,14 @@ impl App {
     pub(crate) fn goto_number(&mut self, n: &str, view: &StateMsg) {
         if self.fleet_group_takes_input() {
             let total = self.show_control.active().and_then(|active| active.total_slides);
+            let pdf = self.show_control.active().is_some_and(|active| active.kind == Some(material::MaterialKind::Pdf));
             match n.parse::<u32>() {
                 Ok(number) if number >= 1 && total.is_none_or(|total| number <= total) => self.show_go_to(number),
                 _ if n.is_empty() => {}
                 _ => self.ui.status = match total {
+                    Some(total) if pdf => format!("Нет страницы {n}: в PDF {total} страниц"),
                     Some(total) => format!("Нет слайда {n}: в презентации {total} слайдов"),
+                    None if pdf => format!("Некорректный номер страницы: {n}"),
                     None => format!("Некорректный номер слайда: {n}"),
                 },
             }

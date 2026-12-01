@@ -147,10 +147,6 @@ pub fn is_supported_name(name: &str) -> bool {
     MaterialKind::from_name(name).is_some()
 }
 
-pub fn is_powerpoint_name(name: &str) -> bool {
-    MaterialKind::from_name(name) == Some(MaterialKind::PowerPoint)
-}
-
 fn is_valid_sha(sha: &str) -> bool {
     sha.len() == 64
         && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

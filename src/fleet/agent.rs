@@ -486,8 +486,20 @@ fn cache_worker(
                 let result = match candidate {
                     Ok(path) => match verify_object_file(&path, &file.sha256, file.size, &stop) {
                         Ok(true) => {
-                            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-                            c.ensure_material_alias(&file)
+                            let source = path;
+                            let alias = {
+                                let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                                c.ensure_material_alias(&file)
+                            };
+                            match alias {
+                                Ok(alias) if alias == source => Ok(alias),
+                                Ok(alias) => match verify_object_file(&alias, &file.sha256, file.size, &stop) {
+                                    Ok(true) => Ok(alias),
+                                    Ok(false) => Err("псевдоним в кэше не соответствует проверенному SHA-256".into()),
+                                    Err(e) => Err(e),
+                                },
+                                Err(e) => Err(e),
+                            }
                         }
                         Ok(false) => {
                             let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2109,7 +2121,7 @@ fn capabilities() -> AgentCapabilities {
         remote_show: true,
         file_transfer: true,
         slide_sync: true,
-        remote_show_materials: vec![crate::material::MaterialKind::PowerPoint],
+        remote_show_materials: vec![crate::material::MaterialKind::PowerPoint, crate::material::MaterialKind::Pdf],
     }
 }
 

@@ -1769,6 +1769,7 @@ impl App {
                     self.preview
                         .on_decode(generation, request_id, ctx, &key, result);
                 }
+                Out::PdfPreviewClosed { .. } => {}
                 Out::PreviewSnapshot { request_id, source, snapshot, result } => {
                     self.preview_handle_snapshot(request_id, source, snapshot, result);
                 }

@@ -15,7 +15,7 @@ enum AgentShowEvent {
 struct AgentPresentation {
     operation_id: u64,
     show_id: u64,
-    /// Локальное монотонное поколение COM worker. Не зависит от сетевого
+    /// Локальное монотонное поколение показного runtime. Не зависит от сетевого
     /// `show_id`, который Controller может начать заново после перезапуска.
     com_gen: u64,
     kind: MaterialKind,
@@ -29,6 +29,7 @@ struct AgentPresentation {
     close_posted: bool,
     close_operation: u64,
     pinned: bool,
+    pdf_release: Option<Receiver<()>>,
     /// Ошибка открытия/закрытия. Показ с ошибкой не освобождает файл до
     /// подтверждённого `Closed`.
     failure: Option<String>,
@@ -51,6 +52,7 @@ impl AgentPresentation {
             close_posted: false,
             close_operation: 0,
             pinned,
+            pdf_release: None,
             failure: None,
         }
     }
@@ -151,6 +153,7 @@ fn same_material(a: &FileMeta, b: &FileMeta) -> bool {
 
 pub(crate) struct AgentShow {
     host: ppt::Host,
+    pdf: Option<agent_pdf::PdfRuntime>,
     rx: Receiver<AgentShowEvent>,
     cache: Option<fleet::transfer::SharedCache>,
     current: Option<AgentPresentation>,
@@ -208,6 +211,7 @@ impl AgentShow {
         let (bg_tx, bg_rx) = channel();
         Self {
             host,
+            pdf: None,
             rx,
             cache,
             current: None,
@@ -362,7 +366,7 @@ impl AgentShow {
             return;
         }
         if slide_number == 0 || self.status.total_slides.is_some_and(|total| slide_number > total) {
-            agent.reject_presentation(session_id, operation_id, show_id, "номер слайда вне допустимого диапазона".into());
+            agent.reject_presentation(session_id, operation_id, show_id, format!("номер {} вне допустимого диапазона", if kind == MaterialKind::Pdf { "страницы" } else { "слайда" }));
             return;
         }
         let request = GotoRequest { operation_id, show_id, slide: slide_number };
@@ -380,6 +384,7 @@ impl AgentShow {
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
         match MaterialKind::from_name(&file.name) {
             Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, agent),
+            Some(MaterialKind::Pdf) => self.open_pdf(operation_id, show_id, file, agent),
             Some(kind) => self.reject_new(
                 operation_id,
                 show_id,
@@ -391,7 +396,14 @@ impl AgentShow {
     }
 
     fn open_powerpoint(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
-        let kind = MaterialKind::PowerPoint;
+        self.open_material(MaterialKind::PowerPoint, operation_id, show_id, file, agent);
+    }
+
+    fn open_pdf(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        self.open_material(MaterialKind::Pdf, operation_id, show_id, file, agent);
+    }
+
+    fn open_material(&mut self, kind: MaterialKind, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
         let decision = open_decision(
             self.current.as_ref(),
             self.finishing.as_ref(),
@@ -430,7 +442,7 @@ impl AgentShow {
             return;
         }
         // Файл удерживается с момента принятия команды, а не только после
-        // запуска COM: иначе очистка кэша могла бы удалить материал между
+        // запуска runtime: иначе очистка кэша могла бы удалить материал между
         // проверкой SHA-256 и фактическим открытием.
         let pinned = self.pin_file(&file);
         let resolve = agent.resolve_material(file.clone());
@@ -568,7 +580,7 @@ impl AgentShow {
         jlog!("[AgentShow] OPEN_ACCEPTED operation={operation_id} show={show_id} com_gen={com_gen}");
     }
 
-    /// Убрать текущий показ с экрана до начала следующего. Пока COM не
+    /// Убрать текущий показ с экрана до начала следующего. Пока runtime не
     /// подтвердит освобождение, объект остаётся в `finishing` и удерживает кэш.
     fn retire_current(&mut self) {
         let Some(mut old) = self.current.take() else { return };
@@ -752,6 +764,7 @@ impl AgentShow {
         current.close_operation = operation_id;
         let net_show = current.show_id;
         let open_started = current.open_started;
+        let kind = current.kind;
         let need_post = open_started && !current.close_posted;
         if need_post {
             current.close_posted = true;
@@ -763,7 +776,11 @@ impl AgentShow {
         self.status.error = None;
         self.dirty = true;
         if need_post {
-            self.host.close();
+            match kind {
+                MaterialKind::PowerPoint => self.host.close(),
+                MaterialKind::Pdf => self.stop_current_pdf(),
+                _ => {}
+            }
         } else if !open_started {
             self.finish_current();
         }
@@ -773,20 +790,90 @@ impl AgentShow {
     fn close_finishing(&mut self) {
         let Some(finishing) = self.finishing.as_mut() else { return };
         let need_post = finishing.open_started && !finishing.close_posted;
+        let kind = finishing.kind;
         if need_post {
             finishing.close_posted = true;
         }
         let release_now = !finishing.open_started;
         self.dirty = true;
         if need_post {
-            self.host.close();
+            match kind {
+                MaterialKind::PowerPoint => self.host.close(),
+                MaterialKind::Pdf => self.stop_finishing_pdf(),
+                _ => {}
+            }
         } else if release_now {
             self.release_finishing();
         }
     }
 
+    fn stop_current_pdf(&mut self) {
+        let Some(mut pdf) = self.pdf.take() else { return };
+        let done = pdf.stop_async();
+        if let Some(current) = self.current.as_mut().filter(|current| current.kind == MaterialKind::Pdf) {
+            current.pdf_release = done;
+        }
+        if self.current.as_ref().is_some_and(|current| current.pdf_release.is_none()) {
+            self.finish_current();
+        }
+    }
+
+    fn stop_finishing_pdf(&mut self) {
+        let Some(mut pdf) = self.pdf.take() else { return };
+        let done = pdf.stop_async();
+        if let Some(finishing) = self.finishing.as_mut().filter(|finishing| finishing.kind == MaterialKind::Pdf) {
+            finishing.pdf_release = done;
+        }
+        if self.finishing.as_ref().is_some_and(|finishing| finishing.pdf_release.is_none()) {
+            self.release_finishing();
+        }
+    }
+
+    fn poll_pdf_release(&mut self) {
+        let current_done = self.current.as_mut().and_then(|current| {
+            let done = current.pdf_release.as_ref()?.try_recv();
+            match done {
+                Ok(()) => Some(true),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if current.failure.is_none() {
+                        current.failure = Some("подтверждение освобождения PDF потеряно; ресурсы остаются удержанными".into());
+                    }
+                    Some(false)
+                }
+            }
+        });
+        match current_done {
+            Some(true) => self.finish_current(),
+            Some(false) => {
+                self.status.phase = PresentationPhase::Failed;
+                self.status.error = self.current.as_ref().and_then(|current| current.failure.clone());
+                self.dirty = true;
+            }
+            None => {}
+        }
+        let finishing_done = self.finishing.as_mut().and_then(|finishing| {
+            let done = finishing.pdf_release.as_ref()?.try_recv();
+            match done {
+                Ok(()) => Some(true),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if finishing.failure.is_none() {
+                        finishing.failure = Some("подтверждение освобождения предыдущего PDF потеряно".into());
+                    }
+                    Some(false)
+                }
+            }
+        });
+        match finishing_done {
+            Some(true) => self.release_finishing(),
+            Some(false) => self.dirty = true,
+            None => {}
+        }
+    }
+
     /// Освободить ресурсы текущего показа. Вызывается только после
-    /// подтверждённого `Closed` (или если COM вообще не запускался).
+    /// подтверждённого `Closed`/PDF release (или если runtime не запускался).
     fn finish_current(&mut self) {
         let Some(old) = self.current.take() else { return };
         self.resolving = None;
@@ -925,6 +1012,8 @@ impl AgentShow {
                 AgentShowEvent::Esc => self.esc(),
             }
         }
+        self.poll_pdf(ctx);
+        self.poll_pdf_release();
         self.promote_queued();
         if !self.stopping {
             self.tick(ctx);
@@ -970,6 +1059,87 @@ impl AgentShow {
         }
     }
 
+    fn poll_pdf(&mut self, ctx: &egui::Context) {
+        let Some(gen) = self.current.as_ref().filter(|current| current.kind == MaterialKind::Pdf)
+            .map(|current| current.com_gen) else { return };
+        let Some(mut pdf) = self.pdf.take() else { return };
+        let events = pdf.poll(ctx, gen);
+        self.pdf = Some(pdf);
+        for event in events {
+            match event {
+                agent_pdf::PdfEvent::PageCount(pages) => {
+                    let result = self.pdf.as_mut().expect("PDF runtime").position.set_total(pages);
+                    match result {
+                        Ok(total) => {
+                            self.status.total_slides = Some(total);
+                            jlog!("[AgentShow] PDF_PAGE_COUNT show={} pages={total}", self.status.show_id);
+                            self.status.error = None;
+                            self.dirty = true;
+                        }
+                        Err(error) if self.pdf.as_ref().is_some_and(|pdf| pdf.position.shown().is_none()) => {
+                            self.fail_current(error);
+                            return;
+                        }
+                        Err(error) => {
+                            self.status.error = Some(error);
+                            self.dirty = true;
+                        }
+                    }
+                }
+                agent_pdf::PdfEvent::Failed { page, error } => {
+                    let desired = self.pdf.as_ref().map(|pdf| pdf.position.desired().saturating_sub(1) as usize);
+                    let shown = self.pdf.as_ref().and_then(|pdf| pdf.position.shown());
+                    if shown.is_none() && page.is_none_or(|page| Some(page) == desired) {
+                        self.fail_current(format!("PDF: {error}"));
+                        return;
+                    }
+                    if page.is_some_and(|page| Some(page) == desired) {
+                        self.status.error = Some(format!("страница не отображена: {error}"));
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn pdf_presented(&mut self, gen: u64, page: usize, texture: egui::TextureHandle) {
+        if !ppt::stage_window_ready() || self.current.as_ref().is_none_or(|current| {
+            current.com_gen != gen || current.kind != MaterialKind::Pdf || current.closing
+        }) {
+            return;
+        }
+        let Some(confirmed) = self.pdf.as_mut().and_then(|pdf| pdf.confirm_presented(page, texture)) else { return };
+        self.status.current_slide = Some(confirmed);
+        self.status.phase = PresentationPhase::Shown;
+        self.status.focus = PresentationFocus::NotApplicable;
+        self.status.error = None;
+        if self.desired_goto.is_some_and(|request| request.show_id == self.status.show_id && request.slide == confirmed) {
+            if let Some(request) = self.desired_goto.take() {
+                self.status.operation_id = request.operation_id;
+            }
+        }
+        self.dirty = true;
+        jlog!("[AgentShow] PDF_PRESENTED show={gen} page={confirmed}");
+    }
+
+    fn start_pdf(&mut self, gen: u64) {
+        let Some(current) = self.current.as_mut() else { return };
+        if current.closing || current.open_started {
+            return;
+        }
+        let Some(path) = current.path.clone() else { return };
+        match agent_pdf::PdfRuntime::new(gen, path) {
+            Ok(runtime) => {
+                current.open_started = true;
+                self.pdf = Some(runtime);
+                self.status.phase = PresentationPhase::Starting;
+                self.dirty = true;
+                jlog!("[AgentShow] PDF_OPEN show={gen}");
+            }
+            Err(error) => self.fail_current(error),
+        }
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
         let Some(current) = self.current.as_ref() else { return };
         if self.finishing.is_some() {
@@ -981,6 +1151,11 @@ impl AgentShow {
             return;
         }
         let gen = current.com_gen;
+        if current.kind == MaterialKind::Pdf {
+            self.start_pdf(gen);
+            self.poll_goto();
+            return;
+        }
         let opened = current.opened;
         let phase = current.phase;
         let hwnd = current.hwnd;
@@ -1319,6 +1494,29 @@ impl AgentShow {
         }
         let Some(request) = self.desired_goto else { return };
         let Some(current) = self.current.as_ref() else { return };
+        if current.kind == MaterialKind::Pdf {
+            if current.closing || self.status.phase != PresentationPhase::Shown || current.show_id != request.show_id {
+                return;
+            }
+            if self.status.current_slide == Some(request.slide) {
+                self.desired_goto = None;
+                self.status.operation_id = request.operation_id;
+                self.status.error = None;
+                self.dirty = true;
+                return;
+            }
+            let result = self.pdf.as_mut().map_or(Err("PDF runtime недоступен".into()), |pdf| pdf.request(request.slide));
+            self.status.operation_id = request.operation_id;
+            match result {
+                Ok(()) => self.status.error = None,
+                Err(error) => {
+                    self.desired_goto = None;
+                    self.status.error = Some(error);
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if current.closing || current.phase != PptPhase::Shown || current.show_id != request.show_id {
             return;
         }
@@ -1390,7 +1588,9 @@ impl AgentShow {
                 let _ = tx.send(background::load_default(max_side));
             });
         }
-        let top = self.current.as_ref().is_none_or(|current| !current.phase.slideshow_on_screen());
+        let top = self.current.as_ref().is_none_or(|current| {
+            current.kind == MaterialKind::Pdf || !current.phase.slideshow_on_screen()
+        });
         let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
         let builder = egui::ViewportBuilder::default()
             .with_title(ppt::STAGE_TITLE)
@@ -1403,6 +1603,21 @@ impl AgentShow {
         let previous_top = self.stage_top;
         let mut close = false;
         let bg = self.bg.as_ref().map(background::Background::texture);
+        let pdf_gen = self.current.as_ref().filter(|current| current.kind == MaterialKind::Pdf)
+            .map(|current| current.com_gen);
+        if let Some(gen) = pdf_gen {
+            let ppp = ctx.pixels_per_point();
+            let max_side = ctx.input(|i| i.max_texture_side).min(16384) as f32;
+            let width = (monitor.x * ppp).round().clamp(16.0, max_side) as u32;
+            let height = (monitor.y * ppp).round().clamp(16.0, max_side) as u32;
+            if let Some(pdf) = self.pdf.as_mut() {
+                pdf.want(width, height, gen);
+            }
+        }
+        let pdf_view = pdf_gen.and_then(|gen| self.pdf.as_ref().and_then(|pdf| pdf.texture(gen)));
+        let mut presented = None;
+        let pdf_nav_state = self.pdf.as_ref().map(|pdf| (pdf.position.desired(), pdf.position.total()));
+        let mut local_pdf_page = None;
         let mut bg_drawn = false;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("agent-stage"), builder, |ctx, _| {
             if !sent || previous_top != Some(top) {
@@ -1416,9 +1631,39 @@ impl AgentShow {
                 close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
+            if let Some((desired, total)) = pdf_nav_state {
+                local_pdf_page = ctx.input(|i| {
+                    if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
+                        total.map_or(Some(desired.saturating_add(1)), |total| {
+                            (desired < total).then_some(desired + 1)
+                        })
+                    } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp) {
+                        (desired > 1).then_some(desired - 1)
+                    } else if i.key_pressed(egui::Key::Home) {
+                        (desired > 1).then_some(1)
+                    } else if i.key_pressed(egui::Key::End) {
+                        total.filter(|total| desired < *total)
+                    } else {
+                        None
+                    }
+                });
+            }
             egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ctx, |ui| {
                 let rect = ui.max_rect();
-                if let Some(texture) = bg {
+                if let Some((page, texture, desired)) = &pdf_view {
+                    let size = texture.size_vec2();
+                    let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                    let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
+                    ui.painter().image(
+                        texture.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    if *desired {
+                        presented = Some((*page, texture.clone()));
+                    }
+                } else if let Some(texture) = bg {
                     let size = texture.size_vec2();
                     let scale = (rect.width() / size.x).max(rect.height() / size.y);
                     let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
@@ -1440,6 +1685,22 @@ impl AgentShow {
         ppt::stage_topmost(top);
         if let Some(monitor) = display::target("") {
             display::fit_hwnd(ppt::own_stage_window(), monitor.rect, 1);
+        }
+        if let (Some(gen), Some((page, texture))) = (pdf_gen, presented) {
+            self.pdf_presented(gen, page, texture);
+        }
+        if let Some(page) = local_pdf_page {
+            if self.status.phase == PresentationPhase::Shown
+                && self.current.as_ref().is_some_and(|current| !current.closing)
+            {
+                self.reset_goto();
+                if let Some(pdf) = self.pdf.as_mut() {
+                    if pdf.request(page).is_ok() {
+                        self.status.error = None;
+                        self.dirty = true;
+                    }
+                }
+            }
         }
         if close {
             self.close_local();
@@ -1469,7 +1730,31 @@ impl AgentShow {
         self.stage_visible = false;
         ppt::grab_esc(false);
         ppt::install_esc_hook(|| {});
-        self.host.stop_async()
+        let mut pending = Vec::new();
+        if let Some(done) = self.host.stop_async() {
+            pending.push(done);
+        }
+        for presentation in [&mut self.current, &mut self.finishing] {
+            if let Some(done) = presentation.as_mut().and_then(|presentation| presentation.pdf_release.take()) {
+                pending.push(done);
+            }
+        }
+        match pending.len() {
+            0 => None,
+            1 => pending.pop(),
+            _ => {
+                let (tx, rx) = channel();
+                let _ = std::thread::Builder::new().name("agent-show-shutdown".into()).spawn(move || {
+                    for done in pending {
+                        if done.recv().is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(());
+                });
+                Some(rx)
+            }
+        }
     }
 }
 
@@ -1968,7 +2253,7 @@ mod tests {
     }
 
     #[test]
-    fn common_open_dispatches_powerpoint_once_and_rejects_unimplemented_formats() {
+    fn common_open_dispatches_supported_formats_once_and_rejects_unimplemented_formats() {
         let (events, _rx) = std::sync::mpsc::sync_channel(8);
         let agent = fleet::agent::start(
             fleet::AgentSettings::default(),
@@ -1985,14 +2270,112 @@ mod tests {
         show.open(2, 10, file("deck.pptx", 'a'), &agent);
         assert_eq!(show.com_seq, generation, "повторный Open не создаёт runtime");
         assert_eq!(show.status.phase, PresentationPhase::Preparing, "отправка не является Shown");
+        show.open(3, 11, file("document.pdf", 'b'), &agent);
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::Pdf);
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+        let generation = show.com_seq;
+        show.open(4, 11, file("document.pdf", 'b'), &agent);
+        assert_eq!(show.com_seq, generation, "повторный PDF Open не создаёт второй runtime");
 
         let mut rejected = empty_show();
-        for name in ["document.pdf", "image.png", "clip.mp4", "sound.mp3", "unknown.exe"] {
+        for name in ["image.png", "clip.mp4", "sound.mp3", "unknown.exe"] {
             rejected.open(3, 20, file(name, 'b'), &agent);
             assert_eq!(rejected.status.phase, PresentationPhase::Failed, "{name}");
             assert!(rejected.status.error.is_some(), "{name}");
             assert!(rejected.current.is_none() && rejected.finishing.is_none() && rejected.queued_open.is_none());
             assert_eq!(rejected.com_seq, 0, "{name}: runtime не создан");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod pdf_lifecycle_tests {
+    use super::*;
+
+    fn presentation(file: FileMeta) -> AgentPresentation {
+        AgentPresentation::new(1, 10, 10, MaterialKind::Pdf, file, true)
+    }
+
+    #[test]
+    fn close_before_pdf_worker_start_finishes_without_com() {
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta { sha256: "a".repeat(64), size: 1, name: "a.pdf".into() };
+        let mut current = presentation(file.clone());
+        current.pinned = false;
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Preparing;
+        show.close(2, 10);
+        assert!(show.current.is_none() && show.finishing.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.current_slide, None);
+    }
+
+    #[test]
+    fn pdf_pin_is_released_only_by_actual_worker_confirmation() {
+        let root = std::env::temp_dir().join(format!("presentator_pdf_pin_{}", crate::net::unique_prefix()));
+        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root).unwrap()));
+        let file = FileMeta { sha256: "a".repeat(64), size: 1, name: "a.pdf".into() };
+        let mut show = AgentShow::new(0, Some(cache.clone()));
+        assert!(show.pin_file(&file));
+        let mut current = presentation(file.clone());
+        current.open_started = true;
+        current.closing = true;
+        current.close_operation = 2;
+        let (tx, rx) = channel();
+        current.pdf_release = Some(rx);
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Closing;
+        show.poll_pdf_release();
+        assert!(show.current.is_some());
+        assert!(cache.lock().unwrap().is_pinned(&"a".repeat(64)));
+        tx.send(()).unwrap();
+        show.poll_pdf_release();
+        assert!(show.current.is_none());
+        assert!(!cache.lock().unwrap().is_pinned(&"a".repeat(64)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disconnected_pdf_release_channel_is_not_proof_of_resource_release() {
+        let root = std::env::temp_dir().join(format!("presentator_pdf_pin_lost_{}", crate::net::unique_prefix()));
+        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root).unwrap()));
+        let file = FileMeta { sha256: "b".repeat(64), size: 1, name: "b.pdf".into() };
+        let mut show = AgentShow::new(0, Some(cache.clone()));
+        show.pin_file(&file);
+        let mut current = presentation(file.clone());
+        current.open_started = true;
+        current.closing = true;
+        let (tx, rx) = channel();
+        current.pdf_release = Some(rx);
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Closing;
+        drop(tx);
+        show.poll_pdf_release();
+        assert!(show.current.is_some(), "Disconnected не освобождает PDF");
+        assert!(cache.lock().unwrap().is_pinned(&"b".repeat(64)));
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preparing_pdf_pdf_and_pdf_powerpoint_replacements_keep_single_current() {
+        let mut show = AgentShow::new(0, None);
+        for (operation, show_id, name) in [
+            (1, 10, "a.pdf"),
+            (2, 11, "b.pdf"),
+            (3, 12, "deck.pptx"),
+            (4, 13, "a.pdf"),
+        ] {
+            let file = FileMeta { sha256: format!("{:064x}", operation), size: 1, name: name.into() };
+            let kind = MaterialKind::from_name(name).unwrap();
+            let (_tx, rx) = channel();
+            show.begin_open(operation, show_id, kind, file, rx, false);
+            assert_eq!(show.current.as_ref().unwrap().kind, kind);
+            assert!(show.finishing.is_none(), "пока worker не запущен, старому показу нечего удерживать");
         }
     }
 }

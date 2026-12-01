@@ -77,6 +77,17 @@ impl MaterialKind {
         matches!(self, Self::PowerPoint | Self::Pdf)
     }
 
+    pub fn has_remote_runtime(self) -> bool {
+        matches!(self, Self::PowerPoint | Self::Pdf)
+    }
+
+    pub fn position_label(self) -> &'static str {
+        match self {
+            Self::Pdf => "страница",
+            _ => "слайд",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::PowerPoint => "PowerPoint",

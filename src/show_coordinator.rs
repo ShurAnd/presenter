@@ -321,7 +321,11 @@ impl ShowCoordinator {
             .index()
             .ok_or("материал не поддерживает навигацию по позициям")?;
         if active.total_slides.is_some_and(|total| target >= total) {
-            return Err("достигнут последний слайд".into());
+            return Err(if active.kind == Some(MaterialKind::Pdf) {
+                "достигнута последняя страница".into()
+            } else {
+                "достигнут последний слайд".into()
+            });
         }
         self.go_to(target.saturating_add(1), now, next_operation)
     }
@@ -333,7 +337,11 @@ impl ShowCoordinator {
             .index()
             .ok_or("материал не поддерживает навигацию по позициям")?;
         if target <= 1 {
-            return Err("достигнут первый слайд".into());
+            return Err(if active.kind == Some(MaterialKind::Pdf) {
+                "достигнута первая страница".into()
+            } else {
+                "достигнут первый слайд".into()
+            });
         }
         self.go_to(target - 1, now, next_operation)
     }
@@ -347,7 +355,7 @@ impl ShowCoordinator {
             return Err("материал не поддерживает навигацию по позициям".into());
         }
         if number == 0 || active.total_slides.is_some_and(|total| number > total) {
-            return Err("номер слайда вне допустимого диапазона".into());
+            return Err(format!("номер {} вне допустимого диапазона", if active.kind == Some(MaterialKind::Pdf) { "страницы" } else { "слайда" }));
         }
         self.change_target(number, false, now, next_operation)
     }
@@ -483,7 +491,11 @@ impl ShowCoordinator {
             }
             if let Some(total) = status.total_slides {
                 if active.total_slides.is_some_and(|current| current != total) {
-                    participant.error = Some("количество слайдов на устройствах не совпадает".into());
+                    participant.error = Some(if active.kind == Some(MaterialKind::Pdf) {
+                        "количество страниц на устройствах не совпадает".into()
+                    } else {
+                        "количество слайдов на устройствах не совпадает".into()
+                    });
                 } else {
                     active.total_slides = Some(total);
                 }
@@ -545,7 +557,11 @@ impl ShowCoordinator {
         }
         if let Some(total) = total_slides {
             if active.total_slides.is_some_and(|current| current != total) {
-                local.error = Some("количество слайдов на устройствах не совпадает".into());
+                local.error = Some(if active.kind == Some(MaterialKind::Pdf) {
+                    "количество страниц на устройствах не совпадает".into()
+                } else {
+                    "количество слайдов на устройствах не совпадает".into()
+                });
             } else {
                 active.total_slides = Some(total);
             }

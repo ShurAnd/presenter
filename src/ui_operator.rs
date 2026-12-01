@@ -252,6 +252,34 @@ fn next_slide_label(total: Option<u32>, target: u32) -> String {
     }
 }
 
+fn position_word(kind: Option<crate::material::MaterialKind>) -> &'static str {
+    kind.map_or("слайд", crate::material::MaterialKind::position_label)
+}
+
+fn first_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
+    if kind == Some(crate::material::MaterialKind::Pdf) { "Первая страница" } else { "Первый слайд" }
+}
+
+fn previous_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
+    if kind == Some(crate::material::MaterialKind::Pdf) { "Предыдущая страница" } else { "Предыдущий слайд" }
+}
+
+fn next_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
+    if kind == Some(crate::material::MaterialKind::Pdf) {
+        "Следующая страница"
+    } else {
+        "Следующий слайд"
+    }
+}
+
+fn last_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
+    if kind == Some(crate::material::MaterialKind::Pdf) {
+        "Последняя страница"
+    } else {
+        "Последний слайд"
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PreviewUiState {
     NoGroup,
@@ -762,12 +790,17 @@ impl App {
                     !group.closing && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
                 });
                 let sync_color = if desync { INSERT } else { BLUE };
+                let target_hint = if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Pdf)) {
+                    "целевой странице"
+                } else {
+                    "целевому слайду"
+                };
                 if ui
                     .add_enabled(can_sync, cbutton("Синхронизировать", sync_color))
                     .on_hover_text(if desync {
-                        "Есть рассинхронизация: выровнять участников по целевому слайду"
+                        format!("Есть рассинхронизация: выровнять участников по {target_hint}")
                     } else {
-                        "Выровнять участников по целевому слайду"
+                        format!("Выровнять участников по {target_hint}")
                     })
                     .clicked()
                 {
@@ -856,7 +889,8 @@ impl App {
         let Some(group) = group else {
             return PreviewUiState::NoGroup;
         };
-        if self
+        if group.kind != Some(crate::material::MaterialKind::Pdf)
+            && self
             .session
             .show
             .as_ref()
@@ -917,7 +951,7 @@ impl App {
         let text = self.operator.goto_buf.trim().to_string();
         self.operator.goto_buf.clear();
         let Ok(number) = text.parse::<u32>() else {
-            self.operator.goto_error = Some("Введите номер слайда".into());
+            self.operator.goto_error = Some(format!("Введите номер {}", if group.kind == Some(crate::material::MaterialKind::Pdf) { "страницы" } else { "слайда" }));
             return;
         };
         let before = self
@@ -1018,14 +1052,14 @@ impl App {
                 && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
             if ui
                 .add_enabled(enabled && target > 1, cbutton("«", GRAY))
-                .on_hover_text("Первый слайд (Home)")
+                .on_hover_text(format!("{} (Home)", first_position_title(group.kind)))
                 .clicked()
             {
                 nav = Some(1);
             }
             if ui
                 .add_enabled(enabled && target > 1, cbutton("Назад", BLUE))
-                .on_hover_text("Предыдущий слайд (Left, PageUp)")
+                .on_hover_text(format!("{} (Left, PageUp)", previous_position_title(group.kind)))
                 .clicked()
             {
                 nav = Some(target.saturating_sub(1).max(1));
@@ -1035,7 +1069,7 @@ impl App {
                     enabled && total.is_none_or(|total| target < total),
                     cbutton("Вперёд", BLUE),
                 )
-                .on_hover_text("Следующий слайд (Right, PageDown, Space)")
+                .on_hover_text(format!("{} (Right, PageDown, Space)", next_position_title(group.kind)))
                 .clicked()
             {
                 nav = Some(target.saturating_add(1));
@@ -1045,7 +1079,7 @@ impl App {
                     enabled && total.is_some_and(|total| target < total),
                     cbutton("»", GRAY),
                 )
-                .on_hover_text("Последний слайд (End)")
+                .on_hover_text(format!("{} (End)", last_position_title(group.kind)))
                 .clicked()
             {
                 nav = total;
@@ -1147,7 +1181,7 @@ impl App {
     ) {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Следующий слайд")
+                RichText::new(next_position_title(group.and_then(|group| group.kind)))
                     .size(12.0)
                     .strong()
                     .color(ui_muted()),
@@ -1183,7 +1217,7 @@ impl App {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Последний слайд",
+                    last_position_title(group.kind),
                     egui::FontId::proportional(12.0),
                     ui_muted(),
                 );
@@ -1191,7 +1225,7 @@ impl App {
             }
             NextSlideKind::Unknown => {
                 ui.label(
-                    RichText::new("Количество слайдов уточняется")
+                    RichText::new(format!("Количество {} уточняется", if group.kind == Some(crate::material::MaterialKind::Pdf) { "страниц" } else { "слайдов" }))
                         .size(10.5)
                         .color(ui_muted()),
                 );
@@ -1265,7 +1299,7 @@ impl App {
                 );
             } else {
                 ui.label(
-                    RichText::new("слайд существует; изображение ещё не готово")
+                    RichText::new(format!("{} существует; изображение ещё не готово", position_word(group.kind)))
                         .size(9.5)
                         .color(ui_muted()),
                 );
@@ -1310,8 +1344,9 @@ impl App {
                     .max_height(220.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        let word = position_word(group.kind);
                         for participant in &group.participants {
-                            self.operator_participant_row(ui, participant);
+                            self.operator_participant_row(ui, participant, word);
                         }
                         if !group.retired.is_empty() {
                             ui.add_space(4.0);
@@ -1321,7 +1356,7 @@ impl App {
                                     .color(warn_text_color()),
                             );
                             for participant in &group.retired {
-                                self.operator_participant_row(ui, participant);
+                                self.operator_participant_row(ui, participant, word);
                             }
                         }
                     });
@@ -1329,7 +1364,7 @@ impl App {
         self.operator.participants_open = !response.fully_closed();
     }
 
-    fn operator_participant_row(&self, ui: &mut egui::Ui, participant: &ParticipantView) {
+    fn operator_participant_row(&self, ui: &mut egui::Ui, participant: &ParticipantView, word: &str) {
         // Синхронизация слайда и клавиатурный фокус — разные состояния.
         // Ошибка фокуса не перекрашивает зелёную синхронизацию в красный.
         let sync_state_color = sync_color(participant.sync);
@@ -1344,7 +1379,7 @@ impl App {
             .is_some_and(|error| error.contains("фокус") || error.contains("активац"));
         let actual = participant
             .actual
-            .map_or_else(|| "слайд ?".into(), |slide| format!("слайд {slide}"));
+            .map_or_else(|| format!("{word} ?"), |position| format!("{word} {position}"));
         let tooltip = format!(
             "{}{}\n{}\nсинхронизация: {}\nфокус: {}",
             if participant.retired { "прежний показ\n" } else { "" },
@@ -1498,7 +1533,11 @@ impl App {
                         for (id, name, pages, kind) in items {
                             let selected = self.operator.selected_material == Some(id);
                             let detail = if kind.supports_navigation() && pages > 0 {
-                                format!("{pages} поз.")
+                                if kind == crate::material::MaterialKind::Pdf {
+                                    format!("{pages} стр.")
+                                } else {
+                                    format!("{pages} поз.")
+                                }
                             } else {
                                 kind.label().to_string()
                             };
@@ -1511,7 +1550,7 @@ impl App {
                 if let Some(id) = selected {
                     let readiness = self.operator_material_readiness(id);
                     let text = match &readiness {
-                        Some(readiness) if readiness.kind != Some(crate::material::MaterialKind::PowerPoint) => {
+                        Some(readiness) if !readiness.kind.is_some_and(crate::material::MaterialKind::has_remote_runtime) => {
                             format!(
                                 "Удалённый показ формата «{}» пока не реализован",
                                 readiness.kind.map_or("неизвестный", crate::material::MaterialKind::label)
@@ -1543,7 +1582,7 @@ impl App {
                         }
                     }
                     let can_start = readiness.as_ref().is_some_and(|readiness| {
-                        readiness.kind == Some(crate::material::MaterialKind::PowerPoint)
+                        readiness.kind.is_some_and(crate::material::MaterialKind::has_remote_runtime)
                     });
                     if ui
                         .add_enabled(can_start, cbutton("Запустить выбранный материал", GREEN))
@@ -1575,9 +1614,9 @@ impl App {
         let kind = crate::material::MaterialKind::from_name(&item.name)
             .or_else(|| crate::material::MaterialKind::from_path(&item.src));
         let mut result = MaterialReadiness { kind, ..MaterialReadiness::default() };
-        if kind != Some(crate::material::MaterialKind::PowerPoint) {
+        let Some(kind) = kind.filter(|kind| kind.has_remote_runtime()) else {
             return Some(result);
-        }
+        };
         if self.show_control.local_selected() {
             result.total += 1;
             result.ready += 1;
@@ -1600,13 +1639,15 @@ impl App {
                 result.reasons.push(format!("{}: офлайн", record.name));
                 continue;
             }
-            if !record.capabilities.declares_remote_show(crate::material::MaterialKind::PowerPoint) {
+            if !record.capabilities.declares_remote_show(kind) {
                 result
                     .reasons
-                    .push(format!("{}: удалённый показ PowerPoint не поддерживается", record.name));
+                    .push(format!("{}: удалённый показ {} не поддерживается", record.name, kind.label()));
                 continue;
             }
-            if record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable {
+            if kind == crate::material::MaterialKind::PowerPoint
+                && record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable
+            {
                 result.reasons.push(format!("{}: PowerPoint недоступен", record.name));
                 continue;
             }
@@ -1645,7 +1686,7 @@ impl App {
         let total = self.operator_total(group).unwrap_or(0);
         if total == 0 {
             ui.label(
-                RichText::new("Количество слайдов ещё не подтверждено")
+                RichText::new(format!("Количество {} ещё не подтверждено", if group.kind == Some(crate::material::MaterialKind::Pdf) { "страниц" } else { "слайдов" }))
                     .size(11.0)
                     .color(ui_muted()),
             );
@@ -2599,7 +2640,6 @@ mod tests {
         let mut app = app();
         app.show_control.set_local_selected(true);
         for (index, (name, kind)) in [
-            ("document.pdf", "PDF"),
             ("image.png", KIND_IMAGE),
             ("clip.mp4", "ВИДЕО"),
         ]

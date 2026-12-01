@@ -704,7 +704,7 @@ impl App {
             self.ui.status = "Формат материала не распознан; удалённый запуск отклонён".into();
             return;
         };
-        if kind != crate::material::MaterialKind::PowerPoint {
+        if !kind.has_remote_runtime() {
             self.ui.status = format!("Удалённый показ формата «{}» пока не реализован", kind.label());
             return;
         }
@@ -1078,8 +1078,11 @@ impl App {
         match active.total_slides {
             Some(total) if total >= 1 => self.show_go_to(total),
             _ => {
-                self.ui.status =
-                    "Количество слайдов группы ещё неизвестно; дождитесь подтверждения позиции".into();
+                self.ui.status = if active.kind == Some(crate::material::MaterialKind::Pdf) {
+                    "Количество страниц группы ещё неизвестно; дождитесь подтверждения позиции".into()
+                } else {
+                    "Количество слайдов группы ещё неизвестно; дождитесь подтверждения позиции".into()
+                };
             }
         }
     }
@@ -1102,9 +1105,7 @@ impl App {
         let Some(item) = self.session.items.iter().find(|item| item.id == id) else { return };
         let kind = crate::material::MaterialKind::from_name(&item.name)
             .or_else(|| crate::material::MaterialKind::from_path(&item.src));
-        if kind != Some(crate::material::MaterialKind::PowerPoint) {
-            return;
-        }
+        let Some(kind) = kind.filter(|kind| kind.has_remote_runtime()) else { return };
         let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
         let material_key = format!("i:{id}");
         let material = snapshot.as_ref().and_then(|snapshot| snapshot.materials.get(&material_key));
@@ -1130,15 +1131,21 @@ impl App {
                         "офлайн".into()
                     } else if !record.capabilities.remote_show {
                         "устаревший Agent: нет удалённого показа".into()
-                    } else if !record.capabilities.declares_remote_show(crate::material::MaterialKind::PowerPoint) {
-                        "Agent не поддерживает удалённый показ PowerPoint".into()
-                    } else if record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable {
+                    } else if !record.capabilities.declares_remote_show(kind) {
+                        format!("Agent не поддерживает удалённый показ {}", kind.label())
+                    } else if kind == crate::material::MaterialKind::PowerPoint
+                        && record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable
+                    {
                         "PowerPoint не установлен".into()
                     } else if ready {
                         if record.capabilities.slide_sync {
                             "материал готов; синхронизация поддерживается".into()
                         } else {
-                            "материал готов; синхронизация слайдов не поддерживается".into()
+                            if kind == crate::material::MaterialKind::Pdf {
+                                "материал готов; синхронизация страниц не поддерживается".into()
+                            } else {
+                                "материал готов; синхронизация слайдов не поддерживается".into()
+                            }
                         }
                     } else if material.and_then(|material| material.agents.get(&record.agent_id)).is_some_and(|state| state.error.is_some()) {
                         "ошибка передачи материала".into()
@@ -1163,8 +1170,9 @@ impl App {
                     ui.separator();
                     ui.label(
                         RichText::new(format!(
-                            "Активная группа «{}» · целевой слайд {} / {}",
+                            "Активная группа «{}» · {} {} / {}",
                             active.material.name,
+                            if active.kind == Some(crate::material::MaterialKind::Pdf) { "целевая страница" } else { "целевой слайд" },
                             active.target_slide,
                             active.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
                         ))
@@ -1332,7 +1340,12 @@ impl App {
         if let Some((synced, total)) = self.show_control.sync_summary() {
             parts.push(format!("синхронизировано {synced} из {total}"));
         }
-        (!parts.is_empty()).then(|| format!("Agent PowerPoint — {}", parts.join(" · ")))
+        let runtime = if self.show_control.active().is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Pdf)) {
+            "Agent PDF"
+        } else {
+            "Agent PowerPoint"
+        };
+        (!parts.is_empty()).then(|| format!("{runtime} — {}", parts.join(" · ")))
     }
 
     // ------------------------------------------------------------ локальный стенд
@@ -2661,11 +2674,15 @@ impl App {
                             } else {
                                 format!("{} · не подтверждено", presentation.phase.label())
                             };
-                            ui.label(RichText::new(format!("PowerPoint: {state}")).size(11.5).color(ui_ink()));
+                            let pdf = presentation.file.as_ref().is_some_and(|file| {
+                                crate::material::MaterialKind::from_name(&file.name) == Some(crate::material::MaterialKind::Pdf)
+                            });
+                            ui.label(RichText::new(format!("{}: {state}", if pdf { "PDF" } else { "PowerPoint" })).size(11.5).color(ui_ink()));
                             if presentation.phase == fleet::protocol::PresentationPhase::Shown {
                                 ui.label(
                                     RichText::new(format!(
-                                        "Слайд: {} / {}",
+                                        "{}: {} / {}",
+                                        if pdf { "Страница" } else { "Слайд" },
                                         presentation.current_slide.map(|slide| slide.to_string()).unwrap_or_else(|| "?".into()),
                                         presentation.total_slides.map(|total| total.to_string()).unwrap_or_else(|| "?".into())
                                     ))

@@ -1,14 +1,16 @@
 # STAGE6_PROGRESS — накопительный журнал этапа 6
 
 Дата начала: 30.11.2026. Версия приложения 3.2.0, Fleet Protocol 4,
-`.fleet` 2. Этап 6 начат подэтапом **6.1**. Документ ведёт Kimi Code по мере подэтапов.
+`.fleet` 2. Этап 6.1 завершён; **6.2 (удалённый PDF) — WIP — PARTIALLY
+IMPLEMENTED**, не принят. Документ ведёт Kimi Code по мере подэтапов.
 
 ## Исходное состояние
 
 - Ветка `v3.2`, этап 5 завершён и закоммичен отдельно.
 - Работает Controller/Agent, Fleet WSS/TLS, PowerPoint runtime,
   `ShowCoordinator`, `PreviewEngine`, режим оператора, ShutdownBarrier.
-- Удалённые PDF/изображения/видео/аудио не реализованы.
+- 6.1 завершён. В 6.2 добавлены исходники удалённого PDF, но реальный Open PDF
+  ещё не принят; изображения/видео/аудио удалённо не реализованы.
 - Передача архитектуры: `docs/design/STAGE6_HANDOFF.md`.
 
 ## Правила ведения
@@ -26,7 +28,7 @@
 | Подэтап | Статус | Комментарий |
 |---|---|---|
 | 6.1 — общая архитектура удалённого показа | ВЫПОЛНЕН | контракты форматов, capability, целевая регрессия и реальный PowerPoint smoke PASS |
-| 6.2 — удалённый PDF | НЕ НАЧАТ | абсолютная страница, подтверждение фактической позиции |
+| 6.2 — удалённый PDF | **WIP — PARTIALLY IMPLEMENTED** | runtime/preview/UI добавлены; реальный Open PDF не принят, работа не завершена |
 | 6.3 — удалённые изображения | НЕ НАЧАТ | один слайд/список, состояние показа |
 | 6.4 — удалённое видео | НЕ НАЧАТ | Start/Pause/Resume/Stop/Restart, без seek/временной синхронизации |
 | 6.5 — удалённое аудио | НЕ НАЧАТ | тот же командный контракт, выбор устройств со звуком |
@@ -34,7 +36,8 @@
 
 ## Журнал
 
-Пока пуст: ни один подэтап не начинался.
+Ведётся ниже. 6.1 завершён; 6.2 сохранён как незавершённая реализация и требует
+продолжения другим агентом (Агент X).
 
 ### 6.1 — аудит и план реализации
 
@@ -92,3 +95,68 @@ PowerPoint-специализация найдена в следующих ме�
 3. Сохранить wire `GoToSlide` как абсолютный индекс страницы для Protocol 4; на границе UI/Coordinator использовать `ShowPosition::Indexed`, фактическую страницу по-прежнему передавать в `current_slide`, Unknown оставлять `None`.
 4. Подтверждать запуск и закрытие фактическим состоянием PDF renderer/window; тайм-аут и завершение worker освобождением не считаются. Новый worker включается в ShutdownBarrier.
 5. Убрать PowerPoint-only guard запуска для PDF и добавить PDF-предпросмотр отдельно; не вызывать PPT PreviewEngine для PDF. Проверить A→B→A PowerPoint↔PDF, retired и поздние события обоих поколений.
+
+### 6.2 — WIP — PARTIALLY IMPLEMENTED (не принят)
+
+Исходная точка 6.2: ветка `v3.2`, HEAD `6022ed57ce733fc50b1be5414891249433a1254a`.
+Функциональный код этим сохранением не менялся.
+
+#### Что уже реализовано
+
+- `src/agent_pdf.rs` (новый): `PdfPosition` (desired/total/shown, подтверждение
+  фактической показанной страницы), `PdfRuntime` на отдельном worker-потоке,
+  рендер страниц через существующий `render::Renderer`, prefetch, latest desired,
+  `stop_async`/подтверждаемое освобождение.
+- `src/pdf_preview.rs` (новый): отдельный PDF preview renderer без COM
+  PowerPoint, события Open/Render/Close и независимая очередь.
+- `src/agent_show.rs`: общий `open` диспетчеризует `MaterialKind::Pdf` в
+  `open_pdf`, PowerPoint остаётся в `open_powerpoint`; добавлены PDF runtime,
+  current/finishing/queued, `pdf_release`, poll страниц и подтверждение
+  освобождения.
+- `src/material.rs`: `has_remote_runtime`, `position_label` для PDF/страницы.
+- `src/fleet/protocol.rs`, `src/fleet/agent.rs`: `remote_show_materials` включает
+  `Pdf`; старые поля и wire Protocol 4 сохранены.
+- `src/fleet/transfer.rs`, `src/fleet/tests.rs`: проверки кандидата/псевдонима PDF
+  и тесты capability.
+- `src/show_coordinator.rs`: сообщения и навигация с учётом страницы PDF.
+- `src/render.rs`: `spawn_prepare`, учёт prepare-workers в ShutdownBarrier,
+  `Out::PdfPreviewClosed`.
+- `src/preview.rs`, `src/preview_app.rs`: PDF preview route, `on_rendered`,
+  `pending_export_key`, `cancel_rendered`, отдельный `PdfPreview` и его опрос;
+  PowerPoint-предпросмотр не используется для PDF.
+- `src/main.rs`: модули `agent_pdf`/`pdf_preview`, поле `App::pdf_preview`,
+  инициализация и ShutdownBarrier.
+- `src/commands.rs`, `src/commands_flow_tests.rs`, `src/ui*.rs`: маршрутизация,
+  UI-подписи/готовность/запуск PDF и ограничения оператора.
+
+#### Фактически выполненные проверки (из журналов `target/stage62-*`)
+
+- `cargo test agent_pdf` — 5 passed.
+- `cargo test pdf_preview` — 2 passed.
+- `cargo test agent_show` — 32 passed.
+- `cargo test show_coordinator` — 43 passed.
+- `cargo test ui_operator` — 28 passed.
+- `cargo test fleet` — 221 passed.
+- `cargo test preview` — 85 passed, 9 ignored.
+- `cargo test ppt` — 105 passed, 12 ignored.
+- `cargo check --all-targets` — PASS.
+- Реальный smoke: передача четырёх материалов, PDF SHA-256 в кэше и выбор Agent —
+  PASS; **первый реальный Open PDF не принят** (повторная попытка также),
+  сценарий остановлен. Функция не считается рабочей.
+
+#### Что ещё требует завершения
+
+1. Диагностировать и исправить отказ реального Open PDF на Agent/Controller.
+2. Подтвердить фактическую страницу, Next/Prev/GoTo/Home/End, границы и
+   синхронизацию группы на реальном PDF.
+3. Проверить Close/повторный Open, A→B→A PowerPoint↔PDF, retired, поздние
+   события и освобождение renderer/worker.
+4. Проверить PDF-предпросмотр current/next/thumbnails, недоступность PDF и
+   отсутствие COM PowerPoint для PDF.
+5. Проверить capability старого Agent, готовность UI, ShutdownBarrier и
+   отсутствие лишних процессов/окон.
+6. Выполнить целевую регрессию затронутых подсистем и реальную проверку; затем
+   обновить статус 6.2 и передать 6.3.
+
+Продолжение выполняет другой агент (Агент X). До завершения 6.2 не объявлять
+удалённый PDF реализованным, не начинать 6.3, не менять Protocol 4/`.fleet` 2.

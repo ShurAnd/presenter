@@ -104,6 +104,7 @@ pub enum Out {
         key: crate::preview::PreviewKey,
         result: Result<ColorImage, String>,
     },
+    PdfPreviewClosed { generation: u64, request_id: u64, result: Result<(), String> },
     /// SHA-256 исходного материала для ключа дискового кэша предпросмотра.
     PreviewHash { request_id: u64, path: PathBuf, result: Result<String, String> },
     /// Проверенный неизменяемый снимок исходника для предпросмотра.
@@ -127,15 +128,20 @@ fn load_pdf(path: &Path) -> Result<Pdf, String> {
 
 /// Готовит остальные форматы в отдельном потоке, PDFium-файлы обрабатывает
 /// PDFium-поток (чтобы не обращаться к PDFium одновременно из разных потоков).
-fn prepare_in_background(id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) {
-    std::thread::spawn(move || {
+fn spawn_prepare(id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("pdf-prepare".into()).spawn(move || {
         let result = std::panic::catch_unwind(|| prepare_inner(&src))
             .unwrap_or_else(|_| Err("внутренняя ошибка при обработке файла".into()));
         let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let linked = if result.is_ok() && (ext == "pptx" || ext == "ppsx") { linked_media(&src) } else { Vec::new() };
         let _ = out.send(Out::Prepared { id, result, linked });
         wake();
-    });
+    })
+}
+
+#[cfg(test)]
+fn prepare_in_background(id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) {
+    let _ = spawn_prepare(id, src, out, wake);
 }
 
 /// Миниатюра слайда PPTX из картинки, которую сохранил мост к PowerPoint, — в отдельном потоке.
@@ -380,6 +386,7 @@ struct Shared {
     stop: AtomicBool,
     /// Открытый документ — один на все потоки Hayro.
     hayro_doc: Mutex<Option<(PathBuf, Arc<Pdf>)>>,
+    prepare_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 struct Queue {
@@ -410,6 +417,7 @@ impl Renderer {
             queue: Mutex::new(Queue::default()), cv: Condvar::new(),
             stop: AtomicBool::new(false),
             hayro_doc: Mutex::new(None),
+            prepare_workers: Mutex::new(Vec::new()),
         });
         let wake = Arc::new(wake);
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4);
@@ -473,7 +481,16 @@ impl Renderer {
             q.pdfium_prepares.push((id, src));
             self.shared.cv.notify_all();
         } else {
-            prepare_in_background(id, src, out, wake);
+            match spawn_prepare(id, src, out.clone(), wake) {
+                Ok(handle) => self.shared.prepare_workers.lock().unwrap_or_else(|e| e.into_inner()).push(handle),
+                Err(error) => {
+                    let _ = out.send(Out::Prepared {
+                        id,
+                        result: Err(format!("не удалось запустить подготовку PDF: {error}")),
+                        linked: Vec::new(),
+                    });
+                }
+            }
         }
     }
 
@@ -504,7 +521,8 @@ impl Renderer {
     pub fn stop_async(&mut self) -> Option<std::sync::mpsc::Receiver<()>> {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.cv.notify_all();
-        let handles = std::mem::take(&mut self.workers);
+        let mut handles = std::mem::take(&mut self.workers);
+        handles.extend(std::mem::take(&mut *self.shared.prepare_workers.lock().unwrap_or_else(|e| e.into_inner())));
         if handles.is_empty() {
             return None;
         }
@@ -1388,7 +1406,7 @@ mod stage8_tests {
 
     #[test]
     fn stage8_deliver_page_event_only_for_current_epoch() {
-        let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None) };
+        let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None), prepare_workers: Mutex::new(Vec::new()) };
         let path = PathBuf::from("stage8.pdf");
         {
             let mut q = shared.queue.lock().unwrap();
@@ -1405,7 +1423,7 @@ mod stage8_tests {
 
     #[test]
     fn stage8_deliver_page_failure_keeps_key_and_message() {
-        let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None) };
+        let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None), prepare_workers: Mutex::new(Vec::new()) };
         let path = PathBuf::from("stage8.pdf");
         shared.queue.lock().unwrap().pdf = Some(path.clone());
         shared.queue.lock().unwrap().wanted.insert(test_key(false));
@@ -1416,7 +1434,7 @@ mod stage8_tests {
 
     #[test]
     fn stage8_deliver_drops_result_not_requested_anymore() {
-        let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None) };
+        let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None), prepare_workers: Mutex::new(Vec::new()) };
         let path = PathBuf::from("stage8.pdf");
         {
             let mut q = shared.queue.lock().unwrap();
@@ -1430,7 +1448,7 @@ mod stage8_tests {
 
     #[test]
     fn stage8_deliver_thumbnail_on_success_and_error() {
-        let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None) };
+        let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None), prepare_workers: Mutex::new(Vec::new()) };
         let path = PathBuf::from("stage8.pdf");
         shared.queue.lock().unwrap().pdf = Some(path.clone());
         shared.queue.lock().unwrap().wanted.insert(test_key(true));

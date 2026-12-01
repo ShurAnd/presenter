@@ -1,9 +1,9 @@
-//! Движок предпросмотра Controller (этап 5.2.1).
+//! Движок предпросмотра Controller (этапы 5.2.1 и 6.2).
 //!
-//! Слайды экспортирует существующий COM-мост `ppt::Host`, но без запуска
-//! слайд-шоу: документ открывается в PowerPoint без окна и только читается.
-//! Здесь живёт независимая от показа очередь, дисковый кэш и состояния
-//! изображений. Состояние группового показа не дублируется: целевой слайд
+//! PowerPoint экспортирует существующий COM-мост `ppt::Host` без запуска
+//! слайд-шоу; PDF страницы поступают из отдельного renderer без COM.
+//! Здесь живёт независимая от показа очередь, ограниченный кэш и состояния
+//! изображений. Состояние группового показа не дублируется: целевую позицию
 //! задаёт `ShowCoordinator`, движок лишь готовит картинки для него.
 
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
@@ -793,6 +793,13 @@ impl PreviewEngine {
             .unwrap_or(PreviewState::NotRequested)
     }
 
+    pub fn pending_export_key(&self, generation: u64, request_id: u64) -> Option<PreviewKey> {
+        self.export_inflight.as_ref().and_then(|inflight| {
+            (inflight.generation == generation && inflight.request_id == request_id)
+                .then(|| inflight.key.clone())
+        })
+    }
+
     pub fn key_for(&self, slide: u32, size: PreviewSize) -> Option<PreviewKey> {
         let material = self.material.as_ref()?;
         Some(PreviewKey::new(
@@ -1126,6 +1133,54 @@ impl PreviewEngine {
             Err(error) => {
                 self.last_error = Some(error.clone());
                 self.fail(&inflight.key, &error);
+            }
+        }
+    }
+
+    pub fn on_rendered(
+        &mut self,
+        generation: u64,
+        request_id: u64,
+        ctx: &Context,
+        key: &PreviewKey,
+        result: Result<ColorImage, String>,
+    ) {
+        let Some(inflight) = self.export_inflight.clone() else { return };
+        if inflight.generation != generation || inflight.request_id != request_id || inflight.key != *key {
+            return;
+        }
+        self.export_inflight = None;
+        if self.cache_clear_pending {
+            self.finish_pending_cache_clear();
+        }
+        if generation != self.generation
+            || self.material.as_ref().is_none_or(|material| material.sha256 != key.sha256)
+            || !self.is_wanted(key)
+        {
+            self.states.remove(key);
+            return;
+        }
+        match result {
+            Ok(image) => {
+                if self.insert_texture(ctx, key.clone(), image) {
+                    self.states.insert(key.clone(), PreviewState::Ready);
+                    self.retries.remove(key);
+                    self.last_error = None;
+                } else {
+                    self.fail(key, "изображение предпросмотра больше лимита памяти");
+                }
+            }
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                self.fail(key, &error);
+            }
+        }
+    }
+
+    pub fn cancel_rendered(&mut self, generation: u64) {
+        if self.export_inflight.as_ref().is_some_and(|inflight| inflight.generation == generation) {
+            if let Some(inflight) = self.export_inflight.take() {
+                self.states.remove(&inflight.key);
             }
         }
     }

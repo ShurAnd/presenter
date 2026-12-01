@@ -1,6 +1,6 @@
-//! Связь движка предпросмотра с Controller: события COM, проверенный снимок
-//! материала, фоновая загрузка и синхронизация целевого слайда с
-//! `ShowCoordinator`. Временная панель 5.2.1 доступна только в lab-режиме.
+//! Связь движка предпросмотра с Controller: события COM/PDF renderer,
+//! проверенный снимок материала, фоновая загрузка и синхронизация целевой
+//! позиции с `ShowCoordinator`. Временная панель 5.2.1 доступна только в lab-режиме.
 
 use super::*;
 use crate::preview::{PreviewAction, PreviewState};
@@ -35,10 +35,31 @@ impl App {
         }
     }
 
+    fn pdf_preview_poll(&mut self, ctx: &egui::Context) {
+        for event in self.pdf_preview.poll() {
+            match event {
+                pdf_preview::PdfPreviewEvent::Opened { generation, request_id, result } => {
+                    self.preview.on_open(generation, request_id, result);
+                }
+                pdf_preview::PdfPreviewEvent::Rendered { generation, request_id, key, result } => {
+                    self.preview.on_rendered(generation, request_id, ctx, &key, result);
+                }
+                pdf_preview::PdfPreviewEvent::Closed { generation, request_id, result } => {
+                    let released = result.is_ok();
+                    self.preview.on_close(generation, request_id, result);
+                    if released {
+                        self.preview_cleanup_retired_snapshots();
+                    }
+                }
+            }
+        }
+    }
+
     /// Синхронизировать предпросмотр с активной группой и выполнить очередь.
     /// Целевой слайд и идентичность материала остаются у `ShowCoordinator`;
     /// движок не хранит состояние группы.
     pub(crate) fn preview_tick(&mut self, ctx: &egui::Context) {
+        self.pdf_preview_poll(ctx);
         // Лабораторный режим: диагностическая панель сразу получает первый
         // PPTX, чтобы проверять движок без ручной настройки. Обычный Controller
         // ничего не выбирает автоматически.
@@ -214,7 +235,10 @@ impl App {
             .show
             .as_ref()
             .is_some_and(|show| matches!(show.kind, ShowKind::Ppt(_)));
-        self.preview.set_com_available(!local_ppt);
+        let pdf = self.preview.material().is_some_and(|material| {
+            crate::material::MaterialKind::from_name(&material.name) == Some(crate::material::MaterialKind::Pdf)
+        });
+        self.preview.set_com_available(pdf || !local_ppt);
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
     }
@@ -263,7 +287,10 @@ impl App {
 
     /// Немедленно уступить COM локальному показу (вызывается перед Open).
     pub(crate) fn preview_pause_for_local_show(&mut self, ctx: &egui::Context) {
-        self.preview.set_com_available(false);
+        let pdf = self.preview.material().is_some_and(|material| {
+            crate::material::MaterialKind::from_name(&material.name) == Some(crate::material::MaterialKind::Pdf)
+        });
+        self.preview.set_com_available(pdf);
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
     }
@@ -272,12 +299,41 @@ impl App {
         for action in actions {
             match action {
                 PreviewAction::Open { generation, request_id, path } => {
-                    if let Err(error) = self.ppt.host.preview_open(generation, request_id, &path) {
+                    let pdf = self.preview.material().is_some_and(|material| {
+                        crate::material::MaterialKind::from_name(&material.name) == Some(crate::material::MaterialKind::Pdf)
+                    });
+                    let result = if pdf {
+                        self.pdf_preview.open(generation, request_id, path)
+                    } else {
+                        self.ppt.host.preview_open(generation, request_id, &path)
+                    };
+                    if let Err(error) = result {
                         self.preview.on_open(generation, request_id, Err(error));
                     }
                 }
                 PreviewAction::Export { generation, request_id, slide, width, height, path } => {
-                    if let Err(error) = self.ppt.host.preview_export(
+                    let pdf = self.preview.material().is_some_and(|material| {
+                        crate::material::MaterialKind::from_name(&material.name) == Some(crate::material::MaterialKind::Pdf)
+                    });
+                    if pdf {
+                        let key = self.preview.pending_export_key(generation, request_id);
+                        let source = self.preview.material().map(|material| material.path.clone());
+                        if let (Some(key), Some(source)) = (key.clone(), source) {
+                            if let Err(error) = self.pdf_preview.render(
+                                generation,
+                                request_id,
+                                key.clone(),
+                                source,
+                                slide.saturating_sub(1) as usize,
+                                width,
+                                height,
+                            ) {
+                                self.preview.on_rendered(generation, request_id, ctx, &key, Err(error));
+                            }
+                        } else {
+                            self.preview.on_export(generation, request_id, Err("PDF предпросмотр потерял идентичность запроса".into()));
+                        }
+                    } else if let Err(error) = self.ppt.host.preview_export(
                         generation,
                         request_id,
                         slide as usize,
@@ -289,7 +345,12 @@ impl App {
                     }
                 }
                 PreviewAction::Close { generation, request_id } => {
-                    if let Err(error) = self.ppt.host.preview_close(generation, request_id) {
+                    if self.pdf_preview.owns(generation) {
+                        self.preview.cancel_rendered(generation);
+                        if let Err(error) = self.pdf_preview.close(generation, request_id) {
+                            self.preview.on_close(generation, request_id, Err(error));
+                        }
+                    } else if let Err(error) = self.ppt.host.preview_close(generation, request_id) {
                         self.preview.on_close(generation, request_id, Err(error));
                     }
                 }
@@ -335,8 +396,8 @@ impl App {
     pub(crate) fn preview_select_item(&mut self, id: u64) {
         crate::jlog!("[Preview] select item id={id}");
         let Some(item) = self.session.items.iter().find(|item| item.id == id) else { return };
-        if item.kind != "PPTX" {
-            self.ui.status = "Предпросмотр оператора поддерживает только PowerPoint".into();
+        if !matches!(item.kind.as_str(), "PPTX" | "PDF") {
+            self.ui.status = "Предпросмотр оператора поддерживает PowerPoint и PDF".into();
             return;
         }
         let (name, path) = (item.name.clone(), item.src.clone());

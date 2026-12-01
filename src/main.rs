@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod agent_pdf;
 mod agent_show;
 mod background;
 mod commands;
@@ -15,6 +16,7 @@ mod material;
 mod mpv;
 mod net;
 mod network;
+mod pdf_preview;
 mod player;
 mod ppt;
 mod preview;
@@ -891,6 +893,7 @@ struct App {
     fleet_last_materials: Vec<fleet::sync::MaterialSource>,
     /// Предпросмотр оператора без локального показа (этап 5.2.1).
     preview: preview::PreviewEngine,
+    pdf_preview: pdf_preview::PdfPreview,
     /// Фоновое чтение картинок и SHA-256 для предпросмотра.
     preview_worker: preview::PreviewWorker,
     /// Текущее фоновое вычисление SHA-256/снимка для предпросмотра.
@@ -1007,6 +1010,7 @@ impl App {
         let esc_ctx = ctx.clone();
         let render_ctx = ctx.clone();
         let renderer = Renderer::new(out_tx.clone(), move || render_ctx.request_repaint(), &cfg.pdf_engine);
+        let pdf_preview = pdf_preview::PdfPreview::new(&cfg.pdf_engine);
         let (srv_tx, srv_rx) = channel();
         let (mirror_tx, mirror_rx) = channel();
         let (cli_tx, cli_rx) = channel();
@@ -1187,6 +1191,7 @@ impl App {
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
             preview,
+            pdf_preview,
             preview_worker,
             preview_hash: None,
             preview_verified: None,
@@ -1317,6 +1322,9 @@ impl App {
         self.preview_dispatch(&preview_ctx, preview_actions);
         if let Some(done) = self.preview_worker.stop_async() {
             barrier.add_done("PreviewWorker", done);
+        }
+        if let Some(done) = self.pdf_preview.stop_async() {
+            barrier.add_done("PreviewPdfRenderer", done);
         }
 
         let t = Instant::now();
@@ -1808,7 +1816,7 @@ impl Runtime {
                     barrier.add_flag("FleetAgent", flag);
                 }
                 if let Some(done) = shutdown.show_done {
-                    barrier.add_done("AgentPowerPoint", done);
+                    barrier.add_done("AgentShow", done);
                 }
                 barrier
             }

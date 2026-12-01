@@ -159,6 +159,7 @@ pub(crate) fn test_app() -> App {
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),
         preview,
+        pdf_preview: pdf_preview::PdfPreview::new("hayro"),
         preview_worker,
         preview_hash: None,
         preview_verified: None,
