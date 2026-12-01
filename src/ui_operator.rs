@@ -15,6 +15,7 @@ const OPERATOR_VIEWPORT: &str = "operator-window";
 pub(crate) struct OperatorState {
     pub(crate) open: bool,
     materials_open: bool,
+    compact_page: usize,
     workspace_left_open: bool,
     workspace_right_open: bool,
     pub(crate) local_controls_open: bool,
@@ -33,6 +34,7 @@ impl Default for OperatorState {
         Self {
             open: false,
             materials_open: true,
+            compact_page: 1,
             workspace_left_open: true,
             workspace_right_open: true,
             local_controls_open: false,
@@ -329,20 +331,12 @@ fn phase_label(phase: PresentationPhase) -> &'static str {
 
 /// Зелёный текст статуса: в тёмной теме светлее, чтобы читаться на фоне панели.
 fn ok_text_color() -> Color32 {
-    if is_dark() {
-        Color32::from_rgb(0x6f, 0xd9, 0x8a)
-    } else {
-        GREEN
-    }
+    Color32::from_rgb(0x6f, 0xd9, 0x8a)
 }
 
 /// Жёлтый/оранжевый текст предупреждения: в тёмной теме светлее.
 fn warn_text_color() -> Color32 {
-    if is_dark() {
-        Color32::from_rgb(0xff, 0xc4, 0x5c)
-    } else {
-        INSERT
-    }
+    Color32::from_rgb(0xff, 0xc4, 0x5c)
 }
 
 fn sync_color(state: SlideSyncState) -> Color32 {
@@ -527,8 +521,17 @@ impl App {
     }
 
     pub(crate) fn operator_workspace(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
+        if ui.available_width() < 810.0 {
+            crate::ui_settings::section_tabs(ui, &mut self.operator.compact_page, &["Материалы", "Показ", "Устройства"]);
+            match self.operator.compact_page {
+                0 => self.operator_materials_panel(ui, view),
+                2 => self.operator_devices_panel(ui),
+                _ => self.operator_embedded(ui),
+            }
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Рабочее место оператора").strong().color(ui_ink()));
+
             if ui
                 .selectable_label(self.operator.workspace_left_open, "Материалы")
                 .on_hover_text("Свернуть или восстановить панель материалов")
@@ -543,17 +546,10 @@ impl App {
             {
                 self.operator.workspace_right_open = !self.operator.workspace_right_open;
             }
-            if ui
-                .add(cbutton("Отдельное окно", GRAY))
-                .on_hover_text("Открыть дополнительный режим оператора для второго монитора")
-                .clicked()
-            {
-                self.operator_open();
-            }
         });
         ui.add_space(4.0);
         let panel_frame = egui::Frame::new()
-            .fill(ui_bg())
+            .fill(ui_surface())
             .inner_margin(egui::Margin::symmetric(6, 4));
         if self.operator.workspace_left_open {
             let width = (ui.available_width() * 0.25).clamp(175.0, 250.0);
@@ -630,18 +626,24 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             let selected = self.ui.selected.filter(|id| view.items.iter().any(|item| item.id == *id));
-            if ui.add_enabled(selected.is_some(), cbutton("Вверх", GRAY)).clicked() {
-                self.act(Cmd::Move { id: selected.unwrap(), up: true });
-            }
-            if ui.add_enabled(selected.is_some(), cbutton("Вниз", GRAY)).clicked() {
-                self.act(Cmd::Move { id: selected.unwrap(), up: false });
-            }
-            if ui.add_enabled(selected.is_some(), cbutton("Удалить", GRAY)).clicked() {
-                if let Some(id) = selected {
-                    let name = view.items.iter().find(|item| item.id == id).map(|item| item.name.clone()).unwrap_or_default();
-                    self.ui.confirm = Some((format!("Удалить «{name}» из списка?"), "Удалить", Cmd::Remove { id }));
+            ui.menu_button("Действия со списком", |ui| {
+                if ui.add_enabled(selected.is_some(), cbutton("Вверх", GRAY)).clicked() {
+                    self.act(Cmd::Move { id: selected.unwrap(), up: true });
                 }
-            }
+                if ui.add_enabled(selected.is_some(), cbutton("Вниз", GRAY)).clicked() {
+                    self.act(Cmd::Move { id: selected.unwrap(), up: false });
+                }
+                if ui.add_enabled(selected.is_some(), cbutton("Удалить", GRAY)).clicked() {
+                    if let Some(id) = selected {
+                        let name = view.items.iter().find(|item| item.id == id).map(|item| item.name.clone()).unwrap_or_default();
+                        self.ui.confirm = Some((format!("Удалить «{name}» из списка?"), "Удалить", Cmd::Remove { id }));
+                    }
+                }
+                if ui.add_enabled(!view.items.is_empty(), cbutton("Очистить список", RED)).clicked() {
+                    self.ui.confirm = Some((format!("Очистить список презентаций ({} шт.)?", view.items.len()), "Очистить", Cmd::Clear));
+                    ui.close_menu();
+                }
+            });
         });
         ui.add_space(3.0);
         self.list(ui, view);
@@ -660,12 +662,10 @@ impl App {
         let size = ui.available_size();
         let layout = operator_layout(size);
         let short = size.y < 430.0;
-        let header_h = if short { 62.0 } else { layout.header_h } + if alert.is_some() { 18.0 } else { 0.0 };
         let thumbs_h = if short { 70.0 } else { layout.thumbs_h.min(104.0) };
         let mut close_window = false;
         egui::TopBottomPanel::top("embedded_operator_header")
             .show_separator_line(false)
-            .exact_height(header_h)
             .frame(egui::Frame::new().fill(ui_surface()).inner_margin(egui::Margin::symmetric(8, 4)))
             .show_inside(ui, |ui| {
                 self.operator_header(
@@ -997,7 +997,7 @@ impl App {
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Presentator — режим оператора")
             .with_icon(app_icon())
-            .with_min_inner_size(egui::vec2(900.0, 500.0))
+            .with_min_inner_size(egui::vec2(640.0, 430.0))
             .with_resizable(true)
             // Обычное окно: не TopMost, чтобы не перекрывать локальный показ.
             .with_window_level(egui::WindowLevel::Normal);
@@ -1233,7 +1233,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let subtitle = match group {
                 Some(group) if group.closing => "Завершение показа",
-                Some(_) => "Показ идёт",
+                Some(g) if g.participants.iter().any(|p| p.phase == PresentationPhase::Shown && !p.locally_closed) => "Показ идёт",
+                Some(g) if g.participants.iter().any(|p| p.error.is_some()) => "Ошибка показа",
+                Some(_) => "Ожидание показа",
                 None if self.operator.timer.frozen.is_some() => "Показ завершён",
                 None => "Показ не запущен",
             };
@@ -2985,8 +2987,7 @@ mod tests {
     }
 
     #[test]
-    fn timer_text_contrasts_with_header_in_both_themes() {
-        static THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn timer_and_status_contrast_with_dark_surfaces() {
         fn channel(value: u8) -> f32 {
             let value = value as f32 / 255.0;
             if value <= 0.039_28 {
@@ -3004,34 +3005,14 @@ mod tests {
             let (a, b) = (luminance(a), luminance(b));
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         }
-        let _guard = THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for dark in [false, true] {
-            set_dark(dark);
-            let background = ui_surface();
-            for running in [false, true] {
-                let ratio = contrast(timer_color(running), background);
-                assert!(
-                    ratio >= 4.5,
-                    "таймер должен читаться: dark={dark} running={running} contrast={ratio:.2}"
-                );
-            }
-            if dark {
-                for (name, color) in [
-                    ("ok", ok_text_color()),
-                    ("warn", warn_text_color()),
-                ] {
-                    for bg_name in ["surface", "bg"] {
-                        let bg = if bg_name == "surface" { ui_surface() } else { ui_bg() };
-                        let ratio = contrast(color, bg);
-                        assert!(
-                            ratio >= 4.5,
-                            "статус {name} должен читаться в тёмной теме на {bg_name}: {ratio:.2}"
-                        );
-                    }
-                }
+        for running in [false, true] {
+            assert!(contrast(timer_color(running), ui_surface()) >= 4.5);
+        }
+        for color in [ok_text_color(), warn_text_color()] {
+            for surface in [ui_surface(), ui_bg()] {
+                assert!(contrast(color, surface) >= 4.5);
             }
         }
-        set_dark(false);
     }
 
     #[test]

@@ -7,153 +7,149 @@ impl App {
     pub(crate) fn settings_panel(&mut self, ui: &mut egui::Ui) {
         ui_card().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(RichText::new("Настройки").size(18.0).strong());
-
-                section(ui, "Режим приложения");
-                let current = fleet::AppMode::parse(&self.cfg.app_mode).unwrap_or(fleet::AppMode::Controller);
-                let mut choice = current;
-                ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut choice, fleet::AppMode::Controller, "Controller");
-                    ui.radio_value(&mut choice, fleet::AppMode::Agent, "Agent");
-                });
-                if choice != current {
-                    self.request_mode_switch(choice);
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "Сейчас: {}. Переключение выполняется в этом же окне; при работающих подсистемах потребуется подтверждение. Controller — полный Presentator: презентации, ВКС, Fleet и агенты. Agent — облегчённый экран управляемого устройства.",
-                        current.label()
-                    ))
-                    .size(11.5)
-                    .color(ui_muted()),
-                );
-
-                section(ui, "Оформление");
-                let mut dark = self.cfg.dark;
-                let mut theme_changed = false;
-                ui.horizontal_wrapped(|ui| {
-                    theme_changed |= ui.radio_value(&mut dark, false, "Светлая тема").changed();
-                    theme_changed |= ui.radio_value(&mut dark, true, "Тёмная тема").changed();
-                });
-                if theme_changed && dark != self.cfg.dark {
-                    self.cfg.dark = dark;
-                    set_dark(dark);
-                    apply_titlebar(self.stage.main_hwnd, dark);
-                    self.ui.titlebar = true;
-                    theme::configure(ui.ctx());
-                    self.save_cfg();
-                }
-                ui.label(RichText::new("Тёмная тема меньше слепит в тёмном зале, светлая лучше читается при дневном свете. Выбор запоминается.").size(11.5).color(ui_muted()));
-
-                section(ui, "Экран показа");
-                ui.label(RichText::new("Монитор и «в окне» — для этого компьютера, когда он сервер; фон у клиента меняется на сервере.").size(11.5).color(GRAY));
-                // Монитор для показа — на сервере: основной или любой из подключённых.
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Монитор для показа:");
-                    let monitors = display::list();
-                    let current = monitors.iter().position(|m| m.device == self.cfg.monitor);
-                    let shown = match current {
-                        Some(i) => monitors[i].label(i + 1),
-                        None if self.cfg.monitor.is_empty() => "основной".into(),
-                        None => format!("{} — не подключён, показ на основном", self.cfg.monitor),
-                    };
-                    let mut pick: Option<String> = None;
-                    egui::ComboBox::from_id_salt("monitor").selected_text(shown).width(330.0).show_ui(ui, |ui| {
-                        if ui.selectable_label(self.cfg.monitor.is_empty(), "основной").clicked() {
-                            pick = Some(String::new());
+            let pages = ["Общие", "Экран показа", "Управление", "Горячие клавиши", "ВКС", "Журнал"];
+            section_tabs(ui, &mut self.ui.settings_page, &pages);
+            egui::ScrollArea::vertical().id_salt(("settings_scroll", self.ui.settings_page)).auto_shrink([false, false]).show(ui, |ui| {
+                match self.ui.settings_page {
+                    0 => {
+                        section(ui, "Режим приложения");
+                        let current = fleet::AppMode::parse(&self.cfg.app_mode).unwrap_or(fleet::AppMode::Controller);
+                        let mut choice = current;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(&mut choice, fleet::AppMode::Controller, "Controller");
+                            ui.radio_value(&mut choice, fleet::AppMode::Agent, "Agent");
+                        });
+                        if choice != current {
+                            self.request_mode_switch(choice);
                         }
-                        for (i, m) in monitors.iter().enumerate() {
-                            if ui.selectable_label(current == Some(i), m.label(i + 1)).clicked() {
-                                pick = Some(m.device.clone());
+                        ui.label(
+                            RichText::new(format!(
+                                "Сейчас: {}. Переключение выполняется в этом же окне; при работающих подсистемах потребуется подтверждение. Controller — полный Presentator: презентации, ВКС, Fleet и агенты. Agent — облегчённый экран управляемого устройства.",
+                                current.label()
+                            ))
+                            .size(11.5)
+                            .color(ui_muted()),
+                        );
+                    }
+                    1 => {
+                        section(ui, "Экран показа");
+                        ui.label(RichText::new("Монитор и «в окне» — для этого компьютера, когда он сервер; фон у клиента меняется на сервере.").size(11.5).color(GRAY));
+                        // Монитор для показа — на сервере: основной или любой из подключённых.
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Монитор для показа:");
+                            let monitors = display::list();
+                            let current = monitors.iter().position(|m| m.device == self.cfg.monitor);
+                            let shown = match current {
+                                Some(i) => monitors[i].label(i + 1),
+                                None if self.cfg.monitor.is_empty() => "основной".into(),
+                                None => format!("{} — не подключён, показ на основном", self.cfg.monitor),
+                            };
+                            let mut pick: Option<String> = None;
+                            egui::ComboBox::from_id_salt("monitor").selected_text(shown).width(330.0).show_ui(ui, |ui| {
+                                if ui.selectable_label(self.cfg.monitor.is_empty(), "основной").clicked() {
+                                    pick = Some(String::new());
+                                }
+                                for (i, m) in monitors.iter().enumerate() {
+                                    if ui.selectable_label(current == Some(i), m.label(i + 1)).clicked() {
+                                        pick = Some(m.device.clone());
+                                    }
+                                }
+                            });
+                            if let Some(d) = pick {
+                                self.cfg.monitor = d;
+                                self.save_cfg();
                             }
+                        })
+                        .response
+                        .on_hover_text("На какой монитор сервера выводить фон, часы, PDF, видео и PowerPoint: основной или любой из подключённых");
+
+                        // Фон экрана показа — у клиента меняется на сервере.
+                        ui.add_space(4.0);
+                        let current = self.view().background;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Фон экрана показа:");
+                            ui.label(RichText::new(if current.is_empty() { "стандартный" } else { current.as_str() }).strong());
+                            self.background_menu(ui, &current);
+                        })
+                        .response
+                        .on_hover_text("Картинка (PNG, JPG, BMP) или анимация (GIF, анимированные WebP и PNG). Копируется в папку настроек сервера; прежний выбранный фон заменяется");
+
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.cfg.windowed, "Сцена и показ в окне, а не на весь экран (только для теста на одном компьютере)");
+
+                        section(ui, "PDF — движок отрисовки");
+                        ui.label("Движок PDF на этом компьютере.");
+                        let state = self.view();
+                        if let Some(engine) = state.pdf_engine.as_deref() {
+                            let current_engine = render::PdfEngine::from_config(engine);
+                            let mut choice = current_engine;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.radio_value(&mut choice, render::PdfEngine::Pdfium, "PDFium (рекомендуется)");
+                                ui.radio_value(&mut choice, render::PdfEngine::Hayro, "Hayro (совместимость)");
+                            });
+                            if choice != current_engine {
+                                self.act(Cmd::SetPdfEngine { engine: choice.as_str().into() });
+                            }
+                        } else {
+                            ui.label("Движок PDF ещё не определён.");
                         }
-                    });
-                    if let Some(d) = pick {
-                        self.cfg.monitor = d;
-                        self.save_cfg();
+                        if let Some(error) = state.pdf_engine_error {
+                            ui.label(RichText::new(format!("PDFium на этом компьютере недоступен: {error}")).color(RED));
+                        }
+                        if !state.message.is_empty() {
+                            ui.label(&state.message);
+                        }
                     }
-                })
-                .response
-                .on_hover_text("На какой монитор сервера выводить фон, часы, PDF, видео и PowerPoint: основной или любой из подключённых");
-
-                // Фон экрана показа — у клиента меняется на сервере.
-                ui.add_space(4.0);
-                let current = self.view().background;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Фон экрана показа:");
-                    ui.label(RichText::new(if current.is_empty() { "стандартный" } else { current.as_str() }).strong());
-                    self.background_menu(ui, &current);
-                })
-                .response
-                .on_hover_text("Картинка (PNG, JPG, BMP) или анимация (GIF, анимированные WebP и PNG). Копируется в папку настроек сервера; прежний выбранный фон заменяется");
-
-                ui.add_space(4.0);
-                ui.checkbox(&mut self.cfg.windowed, "Сцена и показ в окне, а не на весь экран (только для теста на одном компьютере)");
-
-                section(ui, "PDF — движок отрисовки");
-                ui.label("Движок PDF на этом компьютере.");
-                let state = self.view();
-                if let Some(engine) = state.pdf_engine.as_deref() {
-                    let current_engine = render::PdfEngine::from_config(engine);
-                    let mut choice = current_engine;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(&mut choice, render::PdfEngine::Pdfium, "PDFium (рекомендуется)");
-                        ui.radio_value(&mut choice, render::PdfEngine::Hayro, "Hayro (совместимость)");
-                    });
-                    if choice != current_engine {
-                        self.act(Cmd::SetPdfEngine { engine: choice.as_str().into() });
+                    2 => {
+                        section(ui, "Управление");
+                        let mut kb = self.cfg.keyboard;
+                        if ui
+                            .checkbox(&mut kb, "Клавиши в окне программы управляют показом (то же, что кнопка с клавиатурой вверху)")
+                            .on_hover_text("Стрелки и PageUp/PageDown — слайды, пробел — следующий шаг или старт/пауза видео, цифры + Enter — переход к слайду")
+                            .changed()
+                        {
+                            self.cfg.keyboard = kb;
+                            self.ui.goto_buf.clear();
+                            self.save_cfg();
+                        }
+                        let mut auto_operator = self.cfg.operator_auto_open;
+                        if ui
+                            .checkbox(
+                                &mut auto_operator,
+                                "Автоматически открывать отдельное окно оператора при запуске группы",
+                            )
+                            .on_hover_text(
+                                "Окно оператора откроется после успешной отправки группового показа; закрытие окна не завершает показ",
+                            )
+                            .changed()
+                        {
+                            self.cfg.operator_auto_open = auto_operator;
+                            self.save_cfg();
+                        }
                     }
-                } else {
-                    ui.label("Движок PDF ещё не определён.");
-                }
-                if let Some(error) = state.pdf_engine_error {
-                    ui.label(RichText::new(format!("PDFium на этом компьютере недоступен: {error}")).color(RED));
-                }
-                if !state.message.is_empty() {
-                    ui.label(&state.message);
-                }
-
-                section(ui, "Управление");
-                let mut kb = self.cfg.keyboard;
-                if ui
-                    .checkbox(&mut kb, "Клавиши в окне программы управляют показом (то же, что кнопка с клавиатурой вверху)")
-                    .on_hover_text("Стрелки и PageUp/PageDown — слайды, пробел — следующий шаг или старт/пауза видео, цифры + Enter — переход к слайду")
-                    .changed()
-                {
-                    self.cfg.keyboard = kb;
-                    self.ui.goto_buf.clear();
-                    self.save_cfg();
-                }
-                let mut auto_operator = self.cfg.operator_auto_open;
-                if ui
-                    .checkbox(
-                        &mut auto_operator,
-                        "Автоматически открывать отдельное окно оператора при запуске группы",
-                    )
-                    .on_hover_text(
-                        "Окно оператора откроется после успешной отправки группового показа; закрытие окна не завершает показ",
-                    )
-                    .changed()
-                {
-                    self.cfg.operator_auto_open = auto_operator;
-                    self.save_cfg();
-                }
-
-                section(ui, "Видеоконференцсвязь (Vinteo)");
-                self.vinteo_settings(ui);
-
-                section(ui, "Журнал событий");
-                let log = journal::path();
-                ui.label(RichText::new("Что открывали, ответы PowerPoint, ошибки, обрывы связи — если что-то не сработало, пришлите этот файл.").size(12.0).color(ui_muted()));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Открыть папку журнала").clicked() {
-                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", log.display())).spawn();
+                    3 => {
+                        for (action, description) in HELP[1].1 {
+                            ui.strong(*action);
+                            ui.label(*description);
+                        }
                     }
-                    ui.label(RichText::new(log.display().to_string()).size(11.5).color(GRAY));
-                });
-
+                    4 => {
+                        section(ui, "Видеоконференцсвязь (Vinteo)");
+                        self.vinteo_settings(ui);
+                    }
+                    _ => {
+                        section(ui, "Журнал событий");
+                        let log = journal::path();
+                        ui.label(RichText::new("Что открывали, ответы PowerPoint, ошибки, обрывы связи — если что-то не сработало, пришлите этот файл.").size(12.0).color(ui_muted()));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Открыть папку журнала").clicked() {
+                                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", log.display())).spawn();
+                            }
+                            ui.label(RichText::new(log.display().to_string()).size(11.5).color(GRAY));
+                        });
+                    }
+                }
                 ui.add_space(14.0);
                 ui.label(RichText::new(format!("Presentator v{}", env!("CARGO_PKG_VERSION"))).size(11.5).color(GRAY));
             });
@@ -161,10 +157,19 @@ impl App {
     }
 }
 
+pub(crate) fn section_tabs(ui: &mut egui::Ui, selected: &mut usize, names: &[&str]) {
+    ui.horizontal_wrapped(|ui| {
+        for (index, name) in names.iter().enumerate() {
+            ui.selectable_value(selected, index, *name);
+        }
+    });
+    ui.separator();
+}
+
 /// Заголовок раздела настроек (используется и вкладкой ВКС).
 pub(crate) fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(12.0);
-    ui.label(RichText::new(title).strong().size(15.0).color(ui_accent()));
+    ui.label(RichText::new(title).strong().size(15.0).color(ui_ink()));
     ui.separator();
 }
 

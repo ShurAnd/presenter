@@ -197,7 +197,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_inner_size([w, h])
-        .with_min_inner_size(if light_agent { [640.0, 480.0] } else { [760.0, 430.0] })
+        .with_min_inner_size(if light_agent { [640.0, 480.0] } else { [640.0, 430.0] })
         .with_icon(app_icon());
     // По центру рабочей области: иначе Windows при каскадной раскладке мог открыть окно так низко,
     // что нижняя панель с кнопками уходила за край экрана (1080p при масштабе 150 %).
@@ -835,6 +835,9 @@ struct PlayerState {
 
 /// Интерфейс: вкладка, сообщения, диалоги и ввод.
 struct Ui {
+    nav_compact: Option<bool>,
+    settings_page: usize,
+    fleet_page: usize,
     tab: Tab,
     status: String,
     net_status: String,
@@ -988,7 +991,7 @@ impl App {
         // Если в %APPDATA% настроек ещё нет — берём прежний файл рядом с exe (старые версии хранили их там).
         // Для профиля этот запасной путь отключён: рабочие настройки не копируются.
         let mut cfg: Config = load_main_config();
-        set_dark(cfg.dark);
+        cfg.dark = true;
         theme::configure(ctx);
         // Идемпотентная миграция: classic и отсутствующий режим уже означают
         // Controller; сохраняем каноническое значение в памяти.
@@ -1163,6 +1166,9 @@ impl App {
                 seek: None,
             },
             ui: Ui {
+                nav_compact: None,
+                settings_page: 0,
+                fleet_page: 0,
                 tab: Tab::List,
                 status: String::new(),
                 net_status: String::new(),
@@ -1513,12 +1519,14 @@ impl eframe::App for App {
         // Превью — компактнее по вертикали: над списком и без лишних полей.
         let preview_margin = egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(10, 6));
         // Левое меню — разделы окна; верхняя и нижняя панели занимают оставшуюся ширину.
+        let compact = self.ui.nav_compact.unwrap_or(ctx.available_rect().width() < 1180.0);
+        let bar = egui::Frame::new().fill(ui_nav()).inner_margin(egui::Margin::symmetric(8, 4));
+        egui::TopBottomPanel::top("top").frame(bar).show(ctx, |ui| self.top_bar(ui));
         egui::SidePanel::left("nav")
             .resizable(false)
-            .exact_width(204.0)
-            .frame(egui::Frame::new().fill(ui_surface()).inner_margin(egui::Margin::symmetric(12, 12)))
-            .show(ctx, |ui| self.sidebar(ui, &view));
-        egui::TopBottomPanel::top("top").frame(margin).show(ctx, |ui| self.top_bar(ui, &view));
+            .exact_width(if compact { 52.0 } else { 162.0 })
+            .frame(egui::Frame::new().fill(ui_nav()).inner_margin(6.0))
+            .show(ctx, |ui| self.sidebar(ui, compact));
         // Локальная панель фокуса: не зависит от старого сетевого клиента.
         self.ppt_focus_bar(ctx, &view);
         self.confirm_window(ctx);

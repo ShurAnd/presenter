@@ -39,6 +39,7 @@ impl App {
                     );
                     ui.add_space(8.0);
                     if btn(ui, "Открыть настройки", BLUE).clicked() {
+                        self.ui.settings_page = 4;
                         self.ui.tab = Tab::Settings;
                     }
                     return;
@@ -46,10 +47,19 @@ impl App {
 
                 self.vinteo_password_prompt(ui);
                 self.vinteo_connection_card(ui);
-                section(ui, "Исходящий вызов");
-                self.vinteo_call_card(ui);
-                section(ui, "Избранные абоненты");
-                self.vinteo_favorites_card(ui);
+                if ui.available_width() >= 880.0 {
+                    ui.columns(2, |cols| {
+                        section(&mut cols[0], "Исходящий вызов");
+                        self.vinteo_call_card(&mut cols[0]);
+                        section(&mut cols[1], "Избранные абоненты");
+                        self.vinteo_favorites_card(&mut cols[1]);
+                    });
+                } else {
+                    section(ui, "Исходящий вызов");
+                    self.vinteo_call_card(ui);
+                    section(ui, "Избранные абоненты");
+                    self.vinteo_favorites_card(ui);
+                }
 
                 if !self.vinteo.status.is_empty() {
                     ui.add_space(6.0);
@@ -74,7 +84,7 @@ impl App {
         ui_card().show(ui, |ui| {
             ui.label(RichText::new("Пароль для подключения к Vinteo").strong().size(14.0));
             ui.label(RichText::new(format!("Кодек: {}", self.vinteo.cfg.base_url)).size(12.0).color(ui_muted()));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.vinteo.password_input).password(true).desired_width(220.0));
                 if ui.add(cbutton("Подключиться", BLUE)).clicked() {
                     let ctx = ui.ctx().clone();
@@ -128,13 +138,13 @@ impl App {
         } else {
             (GRAY, "Не подключено")
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             indicator(ui, color, title);
         });
 
         // Доступность и авторизация — только после реальной проверки/подключения.
         if active || diagnostic || !self.vinteo.last_ok_text.is_empty() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 indicator(ui, self.vinteo.avail.color(), &{
                     let mut t = format!("Доступность: {}", self.vinteo.avail.label());
                     if !self.vinteo.avail_note.is_empty() {
@@ -149,7 +159,7 @@ impl App {
         // Действующая авторизованная сессия — только при активном подключении.
         // Результат разовой проверки показывается отдельно как исторический.
         if active || diagnostic {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 indicator(ui, self.vinteo.auth.color(), &{
                     let mut t = format!("Авторизация: {}", self.vinteo.auth.label());
                     if !self.vinteo.auth_note.is_empty() {
@@ -207,7 +217,7 @@ impl App {
         }
 
         let check = self.vinteo.can_check();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.vinteo.requested || diagnostic {
                 if btn(ui, "Отключиться", RED).clicked() {
                     self.vinteo_disconnect();
@@ -222,6 +232,7 @@ impl App {
                 }
             }
             if btn(ui, "Настройки подключения", GRAY).clicked() {
+                self.ui.settings_page = 4;
                 self.ui.tab = Tab::Settings;
             }
             if !diagnostic {
@@ -254,7 +265,7 @@ impl App {
         ui.add(
             egui::TextEdit::singleline(&mut self.vinteo.dial_edit)
                 .hint_text("IP-адрес, SIP URI или номер — как их набирают на кодеке")
-                .desired_width(420.0),
+                .desired_width(ui.available_width().min(420.0)),
         );
         ui.horizontal_wrapped(|ui| {
             ui.label("Протокол:");
@@ -287,7 +298,7 @@ impl App {
         ui.add_space(6.0);
         let can_call = self.vinteo.can_dial();
         let can_end = self.vinteo.can_hangup();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut call_btn = ui.add_enabled(can_call.is_ok(), cbutton("Вызвать", GREEN));
             if let Err(reason) = can_call {
                 call_btn = call_btn.on_disabled_hover_text(reason);
@@ -354,7 +365,7 @@ impl App {
         let mut quick_call: Option<String> = None;
         let can_call = self.vinteo.can_dial();
         for fav in self.vinteo.cfg.favorites.clone() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(fav.name.clone()).strong());
                 ui.label(RichText::new(fav.address.clone()).size(12.0).color(ui_muted()));
                 let mut call_btn = ui.add_enabled(can_call.is_ok(), cbutton("Вызвать", GREEN));
@@ -390,7 +401,7 @@ impl App {
                 let (mut name, mut address) = (name, address);
                 let mut save = false;
                 let mut cancel = false;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut name).hint_text("Название").desired_width(180.0));
                     ui.add(egui::TextEdit::singleline(&mut address).hint_text("Адрес").desired_width(220.0));
                     if ui.add(cbutton("Сохранить", BLUE)).clicked() {

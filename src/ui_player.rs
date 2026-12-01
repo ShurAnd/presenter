@@ -15,21 +15,28 @@ impl App {
             if ui.selectable_label(a.list, "По списку").on_hover_text("После трека — следующий; после последнего — снова первый").clicked() && !a.list {
                 self.act(Cmd::AudioMode { list: true, repeat: a.repeat });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut v = a.volume as f32;
-                ui.spacing_mut().slider_width = 130.0;
-                if ui.add(egui::Slider::new(&mut v, 0.0..=100.0).show_value(false)).on_hover_text(format!("{} %", a.volume)).changed() {
-                    self.act(Cmd::AudioVolume { volume: v.round() as u8 });
+
+        });
+        ui.horizontal_wrapped(|ui| {
+            if btn(ui, "Добавить", BLUE).clicked() {
+                self.add_dialog(&ui.ctx().clone());
+            }
+            let selected = self.player.selected.filter(|id| a.tracks.iter().any(|track| track.id == *id));
+            for (up, label) in [(true, "Вверх"), (false, "Вниз")] {
+                if ui.add_enabled(selected.is_some(), cbutton(label, GRAY)).clicked() {
+                    if let Some(id) = selected { self.act(Cmd::AudioMove { id, up }); }
                 }
-                ui.label(format!("Громкость {} %", a.volume));
-            });
+            }
+            if ui.add_enabled(!a.tracks.is_empty(), cbutton("Очистить", RED)).clicked() {
+                self.ui.confirm = Some((format!("Очистить список плеера ({} шт.)?", a.tracks.len()), "Очистить", Cmd::AudioClear));
+            }
         });
         ui.add_space(4.0);
         // Позиция и кнопки — внизу, список занимает остальное.
-        egui::TopBottomPanel::bottom("player_controls").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 6))).show_inside(ui, |ui| self.player_controls(ui, &a));
+        egui::TopBottomPanel::bottom("player_controls").frame(egui::Frame::new().fill(ui_nav()).inner_margin(egui::Margin::symmetric(10, 6))).show_inside(ui, |ui| self.player_controls(ui, &a));
         egui::Frame::new()
             .stroke(egui::Stroke::new(1.0_f32, ui_line()))
-            .corner_radius(5.0)
+            .corner_radius(8.0)
             .inner_margin(6.0)
             .fill(ui_surface())
             .show(ui, |ui| {
@@ -145,6 +152,14 @@ impl App {
             }
             ui.label(t(dur));
         });
+        ui.horizontal_wrapped(|ui| {
+                let mut v = a.volume as f32;
+                ui.spacing_mut().slider_width = 130.0;
+                if ui.add(egui::Slider::new(&mut v, 0.0..=100.0).show_value(false)).on_hover_text(format!("{} %", a.volume)).changed() {
+                    self.act(Cmd::AudioVolume { volume: v.round() as u8 });
+                }
+                ui.label(format!("Громкость {} %", a.volume));
+            });
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!a.tracks.is_empty(), cbutton("◀ Пред.", GRAY)).clicked() {
                 self.act(Cmd::AudioPrev);

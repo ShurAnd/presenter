@@ -25,13 +25,13 @@ pub(crate) fn icon_button(ui: &mut egui::Ui, size: egui::Vec2, enabled: bool, ic
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     let (bg, fg) = match (enabled, resp.hovered(), resp.is_pointer_button_down_on()) {
-        (false, ..) => (Color32::from_gray(0xee), Color32::from_gray(0xbb)),
+        (false, ..) => (ui_surface_alt(), ui_muted()),
         (true, _, true) => (Color32::from_rgb(28, 73, 145), Color32::WHITE),
         (true, true, false) => (Color32::from_rgb(48, 111, 203), Color32::WHITE),
         (true, false, false) => (ui_accent(), Color32::WHITE),
     };
     let p = ui.painter();
-    p.rect_filled(rect, 4.0, bg);
+    p.rect_filled(rect, 6.0, bg);
     icon(p, rect.center(), fg);
     resp
 }
@@ -105,18 +105,22 @@ impl App {
         };
         ui.horizontal(|ui| {
             let page = view.page;
-            match page.checked_sub(1) {
-                Some(prev) => slot(ui, format!("Предыдущий — слайд {}", prev + 1), self.render.previews.get(&(id, prev)), "готовится…", false),
-                None => slot(ui, "Предыдущий".into(), None, "начало презентации", false),
-            };
-            ui.add_space(GAP);
-            let cur = slot(ui, format!("Сейчас — слайд {}", page + 1), self.render.previews.get(&(id, page)), "готовится…", true);
-            self.media_marks(ui, cur, &view.media);
-            ui.add_space(GAP);
-            if page + 1 < view.pages {
-                slot(ui, format!("Далее — слайд {}", page + 2), self.render.previews.get(&(id, page + 1)), "готовится…", false);
+            if kind == KIND_IMAGE {
+                slot(ui, "Изображение".into(), self.render.previews.get(&(id, page)), "готовится…", true);
             } else {
-                slot(ui, "Далее".into(), None, "конец презентации", false);
+                match page.checked_sub(1) {
+                    Some(prev) => slot(ui, format!("Предыдущий — слайд {}", prev + 1), self.render.previews.get(&(id, prev)), "готовится…", false),
+                    None => slot(ui, "Предыдущий".into(), None, "начало презентации", false),
+                };
+                ui.add_space(GAP);
+                let cur = slot(ui, format!("Сейчас — слайд {}", page + 1), self.render.previews.get(&(id, page)), "готовится…", true);
+                self.media_marks(ui, cur, &view.media);
+                ui.add_space(GAP);
+                if page + 1 < view.pages {
+                    slot(ui, format!("Далее — слайд {}", page + 2), self.render.previews.get(&(id, page + 1)), "готовится…", false);
+                } else {
+                    slot(ui, "Далее".into(), None, "конец презентации", false);
+                }
             }
             if zoomable {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| self.zoom_panel(ui, view));

@@ -1,75 +1,53 @@
-//! Оформление операторского окна: светлая и тёмная темы.
-//! Цвета — функции, а не константы: тема переключается на лету, без перезапуска.
-
+//! Общая палитра и метрики интерфейсов Controller и Agent.
 use eframe::egui::{self, Color32};
-use std::sync::atomic::{AtomicBool, Ordering};
 
-static DARK: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn is_dark() -> bool {
-    DARK.load(Ordering::Relaxed)
+pub(crate) const fn ui_bg() -> Color32 {
+    Color32::from_rgb(15, 23, 42)
 }
 
-pub(crate) fn set_dark(on: bool) {
-    DARK.store(on, Ordering::Relaxed);
+pub(crate) const fn ui_nav() -> Color32 {
+    Color32::from_rgb(17, 28, 45)
 }
 
-fn pick(light: Color32, dark: Color32) -> Color32 {
-    if is_dark() { dark } else { light }
+pub(crate) const fn ui_surface() -> Color32 {
+    Color32::from_rgb(22, 34, 51)
 }
 
-/// Фон окна и панелей.
-pub(crate) fn ui_bg() -> Color32 {
-    pick(Color32::from_rgb(0xF2, 0xF5, 0xF9), Color32::from_rgb(0x0F, 0x13, 0x19))
+pub(crate) const fn ui_surface_alt() -> Color32 {
+    Color32::from_rgb(32, 45, 64)
 }
 
-/// Карточки, списки, поля ввода.
-pub(crate) fn ui_surface() -> Color32 {
-    pick(Color32::WHITE, Color32::from_rgb(0x18, 0x1E, 0x27))
+pub(crate) const fn ui_ink() -> Color32 {
+    Color32::from_rgb(241, 245, 249)
 }
 
-/// Наведение на строку и вторичные заливки.
-pub(crate) fn ui_surface_alt() -> Color32 {
-    pick(Color32::from_rgb(0xEA, 0xEF, 0xF6), Color32::from_rgb(0x23, 0x2B, 0x36))
+pub(crate) const fn ui_muted() -> Color32 {
+    Color32::from_rgb(148, 163, 184)
 }
 
-/// Основной текст.
-pub(crate) fn ui_ink() -> Color32 {
-    pick(Color32::from_rgb(0x24, 0x30, 0x41), Color32::from_rgb(0xE7, 0xEC, 0xF3))
+pub(crate) const fn ui_line() -> Color32 {
+    Color32::from_rgb(51, 65, 85)
 }
 
-/// Подписи и второстепенный текст.
-pub(crate) fn ui_muted() -> Color32 {
-    pick(Color32::from_rgb(0x5E, 0x6C, 0x7E), Color32::from_rgb(0x93, 0xA1, 0xB3))
+pub(crate) const fn ui_accent() -> Color32 {
+    Color32::from_rgb(37, 99, 235)
 }
 
-/// Разделители и рамки.
-pub(crate) fn ui_line() -> Color32 {
-    pick(Color32::from_rgb(0xDA, 0xE1, 0xEA), Color32::from_rgb(0x2B, 0x34, 0x41))
+pub(crate) const fn ui_selected() -> Color32 {
+    Color32::from_rgb(37, 62, 102)
 }
 
-/// Акцент: выбранная вкладка, ссылки, главные кнопки.
-pub(crate) fn ui_accent() -> Color32 {
-    pick(Color32::from_rgb(0x25, 0x63, 0xBE), Color32::from_rgb(0x5B, 0x9C, 0xFF))
-}
-
-/// Заливка выбранной строки.
-pub(crate) fn ui_selected() -> Color32 {
-    pick(Color32::from_rgb(0xE7, 0xF0, 0xFE), Color32::from_rgb(0x1E, 0x33, 0x50))
-}
-
-/// Заливка строки, которая сейчас на экране показа.
-pub(crate) fn ui_live() -> Color32 {
-    pick(Color32::from_rgb(0xE5, 0xF4, 0xEA), Color32::from_rgb(0x16, 0x32, 0x1F))
+pub(crate) const fn ui_live() -> Color32 {
+    Color32::from_rgb(23, 58, 50)
 }
 
 /// Тень карточек и всплывающих окон.
 pub(crate) fn ui_shadow() -> egui::epaint::Shadow {
     egui::epaint::Shadow {
-        offset: [0, 6],
-        blur: 18,
+        offset: [0, 2],
+        blur: 8,
         spread: 0,
-        color: if is_dark() { Color32::from_black_alpha(120) } else { Color32::from_black_alpha(26) },
+        color: Color32::from_black_alpha(60),
     }
 }
 
@@ -104,7 +82,7 @@ pub(crate) fn apply_titlebar(_hwnd: isize, _dark: bool) {}
 
 /// Единый стиль интерфейса. Вызывается при запуске и при смене темы.
 pub(crate) fn configure(ctx: &egui::Context) {
-    ctx.set_theme(if is_dark() { egui::Theme::Dark } else { egui::Theme::Light });
+    ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut(|s| {
         s.spacing.button_padding = egui::vec2(10.0, 6.0);
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -120,11 +98,11 @@ pub(crate) fn configure(ctx: &egui::Context) {
         s.visuals.override_text_color = Some(ui_ink());
         s.visuals.panel_fill = ui_bg();
         s.visuals.window_fill = ui_surface();
-        s.visuals.extreme_bg_color = ui_surface();
+        s.visuals.extreme_bg_color = ui_bg();
         s.visuals.faint_bg_color = ui_bg();
         s.visuals.window_shadow = ui_shadow();
         s.visuals.popup_shadow = ui_shadow();
-        s.visuals.window_corner_radius = egui::CornerRadius::same(14);
+        s.visuals.window_corner_radius = egui::CornerRadius::same(8);
         s.visuals.menu_corner_radius = egui::CornerRadius::same(10);
         s.visuals.selection.bg_fill = ui_selected();
         s.visuals.selection.stroke = egui::Stroke::new(1.0_f32, ui_accent());

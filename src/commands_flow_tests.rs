@@ -129,6 +129,9 @@ pub(crate) fn test_app() -> App {
             seek: None,
         },
         ui: Ui {
+            nav_compact: None,
+            settings_page: 0,
+            fleet_page: 0,
             tab: Tab::List,
             status: String::new(),
             net_status: String::new(),
@@ -1526,14 +1529,14 @@ fn ui_draw_bottom_bar_stopwatch_overtime_and_clock() {
 #[test]
 fn ui_draw_top_bar_on_client_and_local_server() {
     let mut a = test_app();
-    stage7_frame(&mut a, |a, ui, state| a.top_bar(ui, state));
+    stage7_frame(&mut a, |a, ui, _| a.top_bar(ui));
     let (mut a, _rx) = mock_connected_client();
     a.net.remote = stage7_remote_pdf(1, 4);
     a.net.remote.audio.tracks = vec![net::TrackInfo { id: 11, name: "Трек".into() }];
     a.net.remote.audio.current = Some(11);
     a.net.remote.audio.state = AudioState::Playing;
     stage7_frame(&mut a, |a, ui, state| {
-        a.top_bar(ui, state);
+        a.top_bar(ui);
         a.tab_row(ui, state);
     });
 }
@@ -3127,9 +3130,7 @@ fn redesign_tabs_keep_controls_inside_standard_window() {
     for tab in [Tab::List, Tab::Player, Tab::Vinteo, Tab::Agents, Tab::Settings] {
         let mut app = test_app();
         app.ui.tab = tab;
-        if tab == Tab::List {
-            app.operator.local_controls_open = true;
-        }
+        app.operator.local_controls_open = true;
         app.net.connected = true;
         app.net.remote = stage7_remote_pdf(0, 3);
         app.net.remote.items[0].name = "Очень длинное название презентации ".repeat(20);
@@ -3145,8 +3146,8 @@ fn redesign_tabs_keep_controls_inside_standard_window() {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(750.0, 650.0))),
                 ..Default::default()
             }, |ctx| {
-                egui::SidePanel::left("redesign_nav").show(ctx, |ui| app.sidebar(ui, &view));
-                egui::TopBottomPanel::top("redesign_top").show(ctx, |ui| app.top_bar(ui, &view));
+                egui::SidePanel::left("redesign_nav").show(ctx, |ui| app.sidebar(ui, false));
+                egui::TopBottomPanel::top("redesign_top").show(ctx, |ui| app.top_bar(ui));
                 egui::TopBottomPanel::bottom("redesign_bottom").show(ctx, |ui| app.bottom_bar(ui, &view));
                 egui::CentralPanel::default().show(ctx, |ui| {
                     app.tab_row(ui, &view);

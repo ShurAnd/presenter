@@ -2562,67 +2562,66 @@ impl App {
     pub(crate) fn fleet_controller_panel(&mut self, ui: &mut egui::Ui) {
         ui_card().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(RichText::new("Агенты показа").size(18.0).strong());
-                ui.label(
-                    RichText::new("WSS/TLS, автоматическая регистрация по файлу подключения, диагностика и автоматическая передача материалов из списков Controller в локальный кэш Agent. Удалённый показ — следующий этап.")
-                        .size(11.5)
-                        .color(ui_muted()),
-                );
-                ui.add_space(8.0);
-
-                // Сервер.
-                ui_card().show(ui, |ui| {
-                    ui.label(RichText::new("Управляющий сервер").strong().size(14.0));
-                    ui.horizontal_wrapped(|ui| {
-                        indicator(
-                            ui,
-                            if self.fleet.controller.handle.is_some() { GREEN } else { GRAY },
-                            &format!("Состояние: {}", self.fleet.controller.status),
-                        );
-                        if !self.fleet.controller.address.is_empty() && self.fleet.controller.handle.is_some() {
-                            ui.label(RichText::new(format!("· {}", self.fleet.controller.address)).size(12.0).color(ui_muted()));
-                        }
-                        ui.label(RichText::new(format!("· агентов онлайн: {}", self.fleet.registry.online_count())).size(12.0).color(ui_muted()));
-                    });
-                    let running = self.fleet.controller.handle.is_some();
-                    ui.add_enabled_ui(!running, |ui| {
+            crate::ui_settings::section_tabs(ui, &mut self.ui.fleet_page, &[
+                "Устройства", "Сервер", "Безопасность и подключение", "Локальное тестирование", "Диагностика",
+            ]);
+            egui::ScrollArea::vertical().id_salt(("fleet_scroll", self.ui.fleet_page)).auto_shrink([false, false]).show(ui, |ui| {
+                if self.ui.fleet_page == 1 {
+                    // Сервер.
+                    ui_card().show(ui, |ui| {
+                        ui.label(RichText::new("Управляющий сервер").strong().size(14.0));
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Интерфейс:");
-                            ui.add(egui::TextEdit::singleline(&mut self.fleet.controller.cfg.listen).hint_text("все интерфейсы").desired_width(130.0));
-                            ui.label("Порт:");
-                            ui.add(egui::DragValue::new(&mut self.fleet.controller.cfg.port).range(1..=65535).speed(1));
-                        });
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if running {
-                            if btn(ui, "Остановить сервер", RED).clicked() {
-                                self.fleet_controller_stop();
+                            indicator(
+                                ui,
+                                if self.fleet.controller.handle.is_some() { GREEN } else { GRAY },
+                                &format!("Состояние: {}", self.fleet.controller.status),
+                            );
+                            if !self.fleet.controller.address.is_empty() && self.fleet.controller.handle.is_some() {
+                                ui.label(RichText::new(format!("· {}", self.fleet.controller.address)).size(12.0).color(ui_muted()));
                             }
-                        } else if ui.add(cbutton("Запустить сервер", BLUE)).clicked() {
-                            let ctx = ui.ctx().clone();
-                            self.fleet_controller_start(&ctx);
-                        }
+                            ui.label(RichText::new(format!("· агентов онлайн: {}", self.fleet.registry.online_count())).size(12.0).color(ui_muted()));
+                        });
+                        let running = self.fleet.controller.handle.is_some();
+                        ui.add_enabled_ui(!running, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Интерфейс:");
+                                ui.add(egui::TextEdit::singleline(&mut self.fleet.controller.cfg.listen).hint_text("все интерфейсы").desired_width(130.0));
+                                ui.label("Порт:");
+                                ui.add(egui::DragValue::new(&mut self.fleet.controller.cfg.port).range(1..=65535).speed(1));
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if running {
+                                if btn(ui, "Остановить сервер", RED).clicked() {
+                                    self.fleet_controller_stop();
+                                }
+                            } else if ui.add(cbutton("Запустить сервер", BLUE)).clicked() {
+                                let ctx = ui.ctx().clone();
+                                self.fleet_controller_start(&ctx);
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Транспорт WSS/TLS с закреплённым сертификатом Controller. Незашифрованный ws:// отклоняется.")
+                                .size(11.0)
+                                .color(ui_muted()),
+                        );
                     });
-                    ui.label(
-                        RichText::new("Транспорт WSS/TLS с закреплённым сертификатом Controller. Незашифрованный ws:// отклоняется.")
-                            .size(11.0)
-                            .color(ui_muted()),
-                    );
-                });
 
-                ui.add_space(8.0);
-                self.fleet_security_panel(ui);
-
-                ui.add_space(8.0);
-                self.fleet_lab_panel(ui);
-
-                if let Some(store) = self.fleet.controller.security.clone() {
-                    if !store.pending().is_empty() {
-                        self.fleet_pending_actions(ui, &store);
-                    }
+                    ui.add_space(8.0);
+                    return;
                 }
-
+                if self.ui.fleet_page == 2 {
+                    self.fleet_security_panel(ui);
+                    if let Some(store) = self.fleet.controller.security.clone() {
+                        if !store.pending().is_empty() { self.fleet_pending_actions(ui, &store); }
+                    }
+                    return;
+                }
+                if self.ui.fleet_page == 3 {
+                    self.fleet_lab_panel(ui);
+                    return;
+                }
+                let diagnostics = self.ui.fleet_page == 4;
                 ui.add_space(10.0);
                 ui.label(RichText::new("Список агентов").strong().size(15.0));
                 if self.fleet.registry.agents().is_empty() {
@@ -2632,6 +2631,10 @@ impl App {
                 let mut toggle: Option<(String, bool)> = None;
                 let records: Vec<AgentRecord> = self.fleet.registry.agents().to_vec();
                 let sync_snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
+                if let Some(snapshot) = &sync_snapshot {
+                    let sending = snapshot.files.values().filter(|file| file.active).count();
+                    if sending > 0 { ui.label(format!("Передача материалов: {sending}")); }
+                }
                 for rec in records {
                     ui.add_space(4.0);
                     ui_card().show(ui, |ui| {
@@ -2645,46 +2648,64 @@ impl App {
                             ui.label(RichText::new(format!("· {} · Presentator {}", rec.address, if rec.app_version.is_empty() { "?" } else { &rec.app_version })).size(11.5).color(ui_muted()));
                             ui.label(RichText::new(format!("· ID {}", rec.short_id())).size(11.0).color(ui_muted()));
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(seen) = rec.last_seen {
-                                ui.label(RichText::new(format!("активность {} с назад", seen.elapsed().as_secs())).size(11.0).color(ui_muted()));
+                        if let Some(snapshot) = &sync_snapshot {
+                            let mut total = 0;
+                            let mut ready = 0;
+                            let mut errors = 0;
+                            for material in snapshot.materials.values() {
+                                if let Some(status) = material.agents.get(&rec.agent_id) {
+                                    total += 1;
+                                    if status.ready { ready += 1; }
+                                    if status.error.is_some() { errors += 1; }
+                                }
                             }
-                            if let Some(ms) = rec.ping_ms {
-                                ui.label(RichText::new(format!("· ответ {ms} мс")).size(11.0).color(ui_muted()));
+                            if total > 0 {
+                                ui.label(format!("Готовность материалов: {ready} / {total}"));
                             }
-                            if let Some(hb) = rec.last_heartbeat {
-                                ui.label(RichText::new(format!("· heartbeat {} с назад", hb.elapsed().as_secs())).size(11.0).color(ui_muted()));
-                            }
-                            ui.label(RichText::new(format!("· протокол {FLEET_PROTOCOL_VERSION}")).size(11.0).color(ui_muted()));
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            let unknown = |s: &str| if s.trim().is_empty() { "неизвестно".to_string() } else { s.to_string() };
-                            ui.label(
-                                RichText::new(format!(
-                                    "Компьютер: {} · ОС: {} · {} · экран: {}",
-                                    unknown(&rec.computer),
-                                    unknown(&rec.os_version),
-                                    unknown(&rec.arch),
-                                    unknown(&rec.primary_screen)
-                                ))
-                                .size(11.0)
-                                .color(ui_muted()),
-                            );
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Возможности: PowerPoint {}, PDF {}, видео {}, картинки {}, удалённый показ {}",
-                                    capability_label(rec.capabilities.powerpoint),
-                                    yn(rec.capabilities.pdf),
-                                    yn(rec.capabilities.video),
-                                    yn(rec.capabilities.image),
-                                    if rec.capabilities.remote_show { "да" } else { "нет" }
-                                ))
-                                .size(11.0)
-                                .color(ui_muted()),
-                            );
-                        });
+                            if errors > 0 { ui.colored_label(RED, format!("Ошибки передачи: {errors}")); }
+                        }
+                        if diagnostics {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(seen) = rec.last_seen {
+                                    ui.label(RichText::new(format!("активность {} с назад", seen.elapsed().as_secs())).size(11.0).color(ui_muted()));
+                                }
+                                if let Some(ms) = rec.ping_ms {
+                                    ui.label(RichText::new(format!("· ответ {ms} мс")).size(11.0).color(ui_muted()));
+                                }
+                                if let Some(hb) = rec.last_heartbeat {
+                                    ui.label(RichText::new(format!("· heartbeat {} с назад", hb.elapsed().as_secs())).size(11.0).color(ui_muted()));
+                                }
+                                ui.label(RichText::new(format!("· протокол {FLEET_PROTOCOL_VERSION}")).size(11.0).color(ui_muted()));
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                let unknown = |s: &str| if s.trim().is_empty() { "неизвестно".to_string() } else { s.to_string() };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Компьютер: {} · ОС: {} · {} · экран: {}",
+                                        unknown(&rec.computer),
+                                        unknown(&rec.os_version),
+                                        unknown(&rec.arch),
+                                        unknown(&rec.primary_screen)
+                                    ))
+                                    .size(11.0)
+                                    .color(ui_muted()),
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Возможности: PowerPoint {}, PDF {}, видео {}, картинки {}, удалённый показ {}",
+                                        capability_label(rec.capabilities.powerpoint),
+                                        yn(rec.capabilities.pdf),
+                                        yn(rec.capabilities.video),
+                                        yn(rec.capabilities.image),
+                                        if rec.capabilities.remote_show { "да" } else { "нет" }
+                                    ))
+                                    .size(11.0)
+                                    .color(ui_muted()),
+                                );
+                            });
+                        }
                         if let Some(presentation) = self.fleet.controller.presentations.get(&rec.agent_id) {
                             let state = if presentation.confirmed {
                                 presentation.phase.label().to_string()
