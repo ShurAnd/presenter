@@ -30,7 +30,12 @@
 предпросмотр PDF и изображений без COM. Целевые тесты и реальный smoke — в
 [`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md). Этап 6.6 выполнен
 в сокращённом объёме: PDF-кэш и ImageRuntime, короткий smoke; 6.4/6.5
-отложены. Полная регрессия/Release — после этапа 7 и GUI. Навигация для
+отложены. Этапы 7.1–7.3 добавляют desired state и автоматическое восстановление
+после reconnect, 7.GUI встраивает трёхпанельное рабочее место оператора в
+основное окно. Этапы 8.1–8.2 стабилизируют удержание показа на Agent
+(TopMost PPTX, минимизация окна Agent, периодическая проверка порядка окон) и
+делает ручную синхронизацию принудительной, включая восстановление PowerPoint
+после чёрного экрана. Навигация для
 ИИ-агентов — [`../AGENTS.md`](../AGENTS.md).
 
 - [`design/STAGE5_2_1_HANDOFF.md`](design/STAGE5_2_1_HANDOFF.md) — реализация,
@@ -44,6 +49,12 @@
   контракты форматов, PreviewEngine, оператор, ShutdownBarrier, план 6.1–6.6.
 - [`design/STAGE6_PROGRESS.md`](design/STAGE6_PROGRESS.md) — накопительный журнал
   подэтапов 6.1–6.6; 6.1–6.3 и 6.6 (сокращённо) завершены, 6.4/6.5 отложены.
+- [`design/STAGE7_PROGRESS.md`](design/STAGE7_PROGRESS.md) — desired state,
+  восстановление после reconnect (7.1–7.3) и встроенное рабочее место
+  оператора (7.GUI).
+- [`design/STAGE8_PROGRESS.md`](design/STAGE8_PROGRESS.md) — удержание окна
+  показа на Agent (8.1) и принудительная ручная синхронизация PowerPoint
+  после чёрного экрана (8.2), причины, проверки и ограничения.
 - [`testing/STAGE5_2_3.md`](testing/STAGE5_2_3.md) — стабилизация 5.2.3:
   UI/OPERATOR-FIX, реальные сценарии, скриншоты и SKIP.
 - [`design/FLEET_INTEGRATION.md`](design/FLEET_INTEGRATION.md) — архитектура и

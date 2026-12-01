@@ -82,7 +82,10 @@ pub struct PendingSlide {
     pub sent: bool,
     pub accepted: bool,
     pub deadline: Instant,
-    pub error: Option<String>
+    pub error: Option<String>,
+    /// Ручная синхронизация: совпадение позиции не считается подтверждением
+    /// нормального показа, переход отправляется принудительно.
+    pub force: bool
 }
 
 #[derive(Clone, Debug)]
@@ -510,7 +513,7 @@ impl ShowCoordinator {
         if number == 0 || active.total_slides.is_some_and(|total| number > total) {
             return Err(format!("номер {} вне допустимого диапазона", if active.kind == Some(MaterialKind::Pdf) { "страницы" } else { "слайда" }));
         }
-        self.change_target(number, false, now, next_operation)
+        self.change_target(number, false, false, now, next_operation)
     }
 
     pub fn synchronize(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
@@ -524,13 +527,17 @@ impl ShowCoordinator {
         let number = active.target_slide
             .index()
             .ok_or("целевая позиция неизвестна")?;
-        self.change_target(number, true, now, next_operation)
+        // Ручная синхронизация должна дойти до Agent даже если последняя
+        // известная позиция уже совпадает: чёрный экран PowerPoint сохраняет
+        // номер слайда, но не нормальное отображение.
+        self.change_target(number, true, true, now, next_operation)
     }
 
     fn change_target(
         &mut self,
         number: u32,
         only_out_of_sync: bool,
+        force: bool,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
@@ -571,20 +578,25 @@ impl ShowCoordinator {
                 continue;
             }
             let local = participant.agent_id == LOCAL_TARGET;
-            if only_out_of_sync && !participant.needs_sync(number) {
+            if !force && only_out_of_sync && !participant.needs_sync(number) {
                 continue;
             }
             // Совпадение последней известной позиции не завершает операцию, если
             // ранее отправленный переход в другую позицию ещё может её изменить.
-            if participant.pending.is_none()
+            // Для ручной синхронизации совпадение номера не считается
+            // доказательством нормального отображения.
+            if !force
+                && participant.pending.is_none()
                 && participant.current_position == Some(ShowPosition::Indexed(number))
                 && !participant.conflicting_inflight(number)
             {
                 continue;
             }
-            if participant.pending.as_ref().is_some_and(|pending| {
-                pending.target_slide == number && pending.error.is_none() && !participant.conflicting_inflight(number)
-            }) {
+            if !force
+                && participant.pending.as_ref().is_some_and(|pending| {
+                    pending.target_slide == number && pending.error.is_none() && !participant.conflicting_inflight(number)
+                })
+            {
                 continue;
             }
             let operation_id = next_operation();
@@ -594,13 +606,23 @@ impl ShowCoordinator {
                 sent: false,
                 accepted: false,
                 deadline: now + timeout,
-                error: None
+                error: None,
+                force
             });
             if participant.phase == PresentationPhase::Shown {
                 if local {
                     // Локальный переход отправит Controller после проверки
                     // занятости COM; операция ещё не считается отправленной.
                     plan.local_target = Some(number);
+                } else if force {
+                    mark_inflight(participant);
+                    plan.commands.push(SlideCommand {
+                        agent_id: participant.agent_id.clone(),
+                        session_id: participant.session_id,
+                        show_id: participant.show_id,
+                        operation_id,
+                        position: ShowPosition::Indexed(number),
+                    });
                 } else {
                     send_pending(participant, &mut plan);
                 }
@@ -811,7 +833,8 @@ impl ShowCoordinator {
                                 sent: false,
                                 accepted: false,
                                 deadline: now + SLIDE_CONFIRM_TIMEOUT,
-                                error: None
+                                error: None,
+                                force: false
                             });
                         }
                         let operation_id = participant.pending.as_ref().map(|pending| pending.operation_id);
@@ -1087,14 +1110,16 @@ impl ShowCoordinator {
                 active.total_slides = Some(total);
             }
         }
-        let target = local.pending.as_ref().map(|pending| pending.target_slide);
-        if let Some(target) = target {
-            if current_position == Some(target)
+        let target = local.pending.as_ref().map(|pending| (pending.target_slide, pending.force));
+        if let Some((target, force)) = target {
+            if !force
+                && current_position == Some(target)
                 && local.inflight.is_none()
                 && !local.conflicting_inflight(target)
             {
                 // Позиция совпала, но физический COM-переход уже завершён
                 // (GotoCompleted получен) и не может изменить слайд позже.
+                // Ручная синхронизация не принимает совпадение за норму.
                 local.pending = None;
             } else if now >= local.pending.as_ref().map_or(now, |pending| pending.deadline) {
                 // Тайм-аут не отменяет уже отправленный COM-переход.
@@ -1115,7 +1140,8 @@ impl ShowCoordinator {
         if pending.sent || pending.error.is_some() || local.inflight.is_some() {
             return None;
         }
-        if local.current_position == Some(ShowPosition::Indexed(pending.target_slide))
+        if !pending.force
+            && local.current_position == Some(ShowPosition::Indexed(pending.target_slide))
             && local.inflight.is_none()
             && !local.conflicting_inflight(pending.target_slide)
         {
@@ -1501,7 +1527,10 @@ fn send_pending(participant: &mut Participant, plan: &mut NavigationPlan) {
     if pending.sent || participant.phase != PresentationPhase::Shown || !participant.online {
         return;
     }
-    if participant.current_position == Some(ShowPosition::Indexed(pending.target_slide)) && !participant.conflicting_inflight(pending.target_slide) {
+    if !pending.force
+        && participant.current_position == Some(ShowPosition::Indexed(pending.target_slide))
+        && !participant.conflicting_inflight(pending.target_slide)
+    {
         participant.pending = None;
         participant.inflight = None;
         return;
@@ -1606,10 +1635,15 @@ mod tests {
         assert_eq!(c.sync_summary(), Some((1, 2)));
         c.expire(now + Duration::from_secs(6));
         let plan = c.synchronize(now + Duration::from_secs(6), &mut next).unwrap();
-        assert_eq!(plan.commands.len(), 1);
-        assert_eq!(plan.commands[0].agent_id, "b");
-        assert_eq!(plan.commands[0].position, 2);
-        c.on_status("b", &status(20, 2, plan.commands[0].operation_id, 3), now);
+        assert_eq!(plan.commands.len(), 2, "ручная синхронизация заново отправляет и совпавшему участнику");
+        assert!(plan.commands.iter().all(|command| command.position == 2));
+        for (index, command) in plan.commands.iter().enumerate() {
+            c.on_status(
+                &command.agent_id,
+                &status(command.show_id, 2, command.operation_id, 3 + index as u64),
+                now,
+            );
+        }
         assert_eq!(c.sync_summary(), Some((2, 2)));
         let plan = c.next(now, &mut next).unwrap();
         assert!(plan.commands.iter().all(|command| command.position == 3));
@@ -1848,10 +1882,22 @@ mod tests {
         let failed = plan.commands[3].clone();
         c.on_reject(&failed.agent_id, failed.session_id, failed.operation_id, "COM busy".into());
         let repair = c.synchronize(now, &mut next).unwrap();
-        assert_eq!(repair.commands.len(), 1);
-        assert_eq!(repair.commands[0].agent_id, failed.agent_id);
-        for (index, command) in plan.commands.iter().enumerate().filter(|(index, _)| *index != 3) {
-            c.on_status(&command.agent_id, &status(command.show_id, 2, command.operation_id, 2 + index as u64), now);
+        assert_eq!(repair.commands.len(), 10, "ручная синхронизация охватывает всех участников");
+        assert!(repair
+            .commands
+            .iter()
+            .any(|command| command.agent_id == failed.agent_id));
+        for (index, command) in repair
+            .commands
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| command.agent_id != failed.agent_id)
+        {
+            c.on_status(
+                &command.agent_id,
+                &status(command.show_id, 2, command.operation_id, 20 + index as u64),
+                now,
+            );
         }
         assert_eq!(c.sync_summary(), Some((9, 10)));
         assert_eq!(c.close_active().close.len(), 10);
@@ -1918,6 +1964,43 @@ mod tests {
         c.on_status("a", &status(10, 1, *operations.last().unwrap(), 3), now);
         assert!(c.active().unwrap().participants["a"].pending.is_none());
         assert_eq!(c.active().unwrap().participants["a"].state(1), SlideSyncState::Synchronized);
+    }
+
+    #[test]
+    fn manual_sync_forces_goto_even_when_position_matches() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 100;
+        let mut next = || { id += 1; id };
+        assert!(
+            c.go_to(1, now, &mut next).unwrap().commands.is_empty(),
+            "обычный переход на совпадающую цель не дублируется"
+        );
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 1, "ручная синхронизация всегда доходит до Agent");
+        assert_eq!(sync.commands[0].position, ShowPosition::Indexed(1));
+    }
+
+    #[test]
+    fn manual_sync_forces_local_goto_even_when_position_matches() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![local_seed(50)]);
+        let now = Instant::now();
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        let mut id = 200;
+        let mut next = || { id += 1; id };
+        assert!(
+            c.go_to(1, now, &mut next).unwrap().local_target.is_none(),
+            "обычный переход на совпадающую цель не отправляется"
+        );
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.local_target, Some(1));
+        let (operation, slide) = c
+            .take_local_command()
+            .expect("ручная синхронизация не пропускает локальный GoTo по совпадению позиции");
+        assert_eq!(slide, 1);
+        assert!(operation > 0);
     }
 
     #[test]
@@ -2224,7 +2307,8 @@ mod tests {
             sent: true,
             accepted: false,
             deadline: Instant::now(),
-            error: Some("slide sync failed".into())
+            error: Some("slide sync failed".into()),
+            force: false
         });
         assert_eq!(shown.state(1), SlideSyncState::OutOfSync);
         shown.error = None;
@@ -2234,7 +2318,8 @@ mod tests {
             sent: true,
             accepted: true,
             deadline: Instant::now(),
-            error: Some("COM error".into())
+            error: Some("COM error".into()),
+            force: false
         });
         assert_eq!(shown.state(1), SlideSyncState::OutOfSync);
         shown.pending = None;

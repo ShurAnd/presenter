@@ -576,6 +576,40 @@ fn unique_stage_window(pid: u32, windows: &[(isize, u32, String)]) -> isize {
     if matching.next().is_some() { 0 } else { first }
 }
 
+/// Удержать актуальное окно слайд-шоу поверх обычных окон. Проверяет
+/// принадлежность процесса и класс окна, поэтому чужие PowerPoint-окна не
+/// затрагиваются. `SetWindowPos` отправляется только при фактическом нарушении;
+/// функция не активирует клавиатурный фокус.
+pub fn hold_slideshow_topmost(hwnd: isize, pid: u32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd == 0 || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if pid == 0 || owner != pid {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+        if class != "screenClass" && class != "PPTFrameClass" {
+            return false;
+        }
+        if GetWindowLongW(hwnd, -20) & 0x8 == 0 {
+            // HWND_TOPMOST = -1; без изменения размера, позиции и активации.
+            SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200);
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, pid);
+        false
+    }
+}
+
 /// Сцена «поверх всех окон» или обычное окно — напрямую через Windows. Команда уровня окна
 /// через egui/winit после первого показа PowerPoint повторно не срабатывала, и следующее
 /// слайд-шоу появлялось поверх фона ещё во время загрузки.
@@ -998,6 +1032,12 @@ enum RestartExit {
     Running,
 }
 
+/// `PpSlideShowState`: 1 Running, 2 Paused, 3 BlackScreen, 4 WhiteScreen,
+/// 5 Done. Нормальный показ — только Running/Paused.
+fn slideshow_state_is_normal(state: i64) -> bool {
+    matches!(state, 1 | 2)
+}
+
 fn restart_exit(result: Result<(), mpsc::RecvTimeoutError>) -> RestartExit {
     match result {
         Ok(()) => RestartExit::Confirmed,
@@ -1207,6 +1247,17 @@ mod placement_tests {
         assert!(!missing_object_message("Call was rejected by callee"));
         assert!(!missing_object_message(""));
         assert!(!missing_object_message("The remote procedure call failed"));
+    }
+
+    #[test]
+    fn slideshow_state_black_white_and_done_are_not_normal_display() {
+        use super::slideshow_state_is_normal;
+        assert!(slideshow_state_is_normal(1)); // Running
+        assert!(slideshow_state_is_normal(2)); // Paused
+        assert!(!slideshow_state_is_normal(3)); // BlackScreen
+        assert!(!slideshow_state_is_normal(4)); // WhiteScreen
+        assert!(!slideshow_state_is_normal(5)); // Done
+        assert!(!slideshow_state_is_normal(0));
     }
 
     #[test]
@@ -2743,6 +2794,38 @@ mod bridge {
             }
         }
 
+        /// Принудительный переход с восстановлением нормального состояния.
+        /// В состоянии `Done`/`BlackScreen`/`WhiteScreen` номер слайда может
+        /// оставаться прежним, поэтому одного `GotoSlide` недостаточно без
+        /// предварительного выхода из экранного состояния. Итог проверяется по
+        /// `State` и фактическому `SlideIndex`, а не по последней позиции.
+        fn goto_normalized(&self, view: &Disp, number: usize) -> R<()> {
+            let state = view.int("State").unwrap_or(1);
+            if matches!(state, 3 | 4 | 5) {
+                // Для BlackScreen/WhiteScreen PowerPoint принимает Running;
+                // для Done свойство может быть недоступно — тогда восстановит
+                // GotoSlide ниже.
+                let _ = view.put("State", i(1));
+            }
+            view.call("GotoSlide", &[i(number as i32)])?;
+            let state = view.int("State").unwrap_or(0);
+            let actual = view
+                .obj("Slide")
+                .and_then(|slide| slide.int("SlideIndex"))
+                .unwrap_or(0);
+            if !super::slideshow_state_is_normal(state) {
+                return Err(com::io(std::io::Error::other(format!(
+                    "PowerPoint не вернулся в нормальный показ (State={state})"
+                ))));
+            }
+            if actual != number as i64 {
+                return Err(com::io(std::io::Error::other(format!(
+                    "PowerPoint показал слайд {actual} вместо {number}"
+                ))));
+            }
+            Ok(())
+        }
+
         fn command_inner(&mut self, win: &Disp, req: Option<Req>) -> R<()> {
             let view = win.obj("View")?;
             match &req {
@@ -2762,7 +2845,7 @@ mod bridge {
                     view.call("Previous", &[])?;
                 }
                 Some(Req::Goto(n)) => {
-                    view.call("GotoSlide", &[i(*n as i32)])?;
+                    self.goto_normalized(&view, *n)?;
                 }
                 Some(Req::Media(action, id)) => {
                     // Видео на слайде — без мыши: через проигрыватель слайд-шоу.

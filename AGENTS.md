@@ -181,6 +181,9 @@ PowerPoint по командам Controller.
   PreviewEngine, оператор, ShutdownBarrier, план 6.1–6.6.
 - `docs/design/STAGE6_PROGRESS.md` — накопительный журнал подэтапов 6.1–6.6.
 - `docs/design/STAGE7_PROGRESS.md` — desired state, recovery 7.1–7.2 и статус проверок.
+- `docs/design/STAGE8_PROGRESS.md` — удержание окна показа на Agent (8.1),
+  принудительная ручная синхронизация PowerPoint после чёрного экрана (8.2),
+  причины, реальный smoke и ограничения.
 - `docs/testing/STAGE5_2_3.md` — испытания 5.2.3 и честный список SKIP.
 - `docs/testing/FLEET_LAB.md` — локальный стенд и ручные сценарии.
 - `docs/backlog.md` — технический долг и открытые задачи.
@@ -271,6 +274,15 @@ PowerPoint по командам Controller.
   `ShowCoordinator`, `PreviewEngine`, `ui.selected` и таймер. Новые конфигурации
   не открывают отдельное окно автоматически. Ручная визуальная приёмка активного
   показа передана пользователю; подробности — `docs/design/STAGE7_PROGRESS.md`.
+- 8.1–8.2 реализованы: окно активного показа PPTX/PDF/изображения удерживается
+  поверх обычных окон (PPTX — `HWND_TOPMOST` по PID и классу, PDF/изображения —
+  AlwaysOnTop сцены), основное окно Agent минимизируется и проверяется не чаще
+  500 мс, восстанавливается только после подтверждённого завершения. Ручная
+  синхронизация принудительно отправляет `GoToSlide` даже при совпадении позиции
+  и восстанавливает PowerPoint из `Done`/`BlackScreen`/`WhiteScreen`, проверяя
+  `State` и фактический `SlideIndex`. Целевые тесты и короткий smoke на одном lab
+  Agent — PASS; физические планшеты, несколько Agent, DPI 125/150 % и длительная
+  нагрузка — на ручную проверку. Подробности — `docs/design/STAGE8_PROGRESS.md`.
 
 ## Правила разработки
 

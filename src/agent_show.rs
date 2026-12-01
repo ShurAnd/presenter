@@ -189,6 +189,8 @@ pub(crate) struct AgentShow {
     /// Последняя Close сохраняется до освобождения и предыдущего, и нового показа.
     last_close_operation: u64,
     focus_polled: Instant,
+    /// Ограничение частоты проверки порядка окон/TopMost.
+    window_guard_at: Instant,
     esc_at: Option<Instant>,
 }
 
@@ -244,6 +246,7 @@ impl AgentShow {
             activation_in_flight: None,
             last_close_operation: 0,
             focus_polled: Instant::now(),
+            window_guard_at: Instant::now(),
             esc_at: None,
         }
     }
@@ -1067,11 +1070,6 @@ impl AgentShow {
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
-        if !self.stage_visible && self.main_minimized {
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
-            self.main_minimized = false;
-        }
         while let Ok(result) = self.bg_rx.try_recv() {
             self.bg_loading = false;
             if let Ok(frames) = result {
@@ -1094,6 +1092,7 @@ impl AgentShow {
             self.tick(ctx);
         }
         self.stage_window(ctx);
+        self.hold_show_windows(ctx);
         ppt::grab_esc(self.current.is_some());
         if self.current.is_some()
             || self.finishing.is_some()
@@ -1670,13 +1669,10 @@ impl AgentShow {
         if current.closing || current.phase != PptPhase::Shown || current.show_id != request.show_id {
             return;
         }
-        if self.status.current_slide == Some(request.slide) {
-            self.desired_goto = None;
-            self.status.operation_id = request.operation_id;
-            self.status.error = None;
-            self.dirty = true;
-            return;
-        }
+        // Не пропускаем GoToSlide при совпадении номера: после ухода за
+        // последний слайд PowerPoint остаётся в State=Done/BlackScreen, хотя
+        // последняя известная позиция может быть равна целевой. Ручная
+        // синхронизация должна принудительно восстановить нормальный показ.
         self.desired_goto = None;
         match self.host.goto_checked(current.com_gen, request.operation_id, request.slide as usize) {
             Ok(()) => {
@@ -1722,6 +1718,63 @@ impl AgentShow {
             self.close_local();
         } else {
             self.esc_at = Some(Instant::now());
+        }
+    }
+
+    /// Удержать показ поверх обычных окон и убрать с экрана основное окно
+    /// Agent. Проверки редкие (500 мс): при нормальном порядке ничего не
+    /// отправляется, при нарушении — один SetWindowPos/ Minimize.
+    fn hold_show_windows(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if now < self.window_guard_at {
+            return;
+        }
+        self.window_guard_at = now + Duration::from_millis(500);
+        let Some(current) = self.current.as_ref() else {
+            // Основное окно возвращаем только после фактического завершения
+            // показа и всех ожидающих/закрывающихся runtime, а не по одному
+            // признаку stage_visible.
+            if self.main_minimized
+                && self.finishing.is_none()
+                && self.queued_open.is_none()
+                && !self.stage_visible
+            {
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::Minimized(false),
+                );
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::Focus,
+                );
+                self.main_minimized = false;
+            }
+            return;
+        };
+        if current.closing {
+            return;
+        }
+        // Основное окно Agent не должно перекрывать показ. Минимизация уже
+        // используется существующим PPT-launch и не останавливает event loop.
+        if !self.main_minimized || !ppt::main_window_minimized(self.main_hwnd) {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::Minimized(true),
+            );
+            self.main_minimized = true;
+        }
+        match current.kind {
+            MaterialKind::PowerPoint if current.phase == PptPhase::Shown && current.hwnd != 0 => {
+                // Окно проверяется по PID и классу; чужие PowerPoint не трогаем.
+                // Невидимое/сменившееся окно не ошибка — повторим на следующем тике.
+                let _ = ppt::hold_slideshow_topmost(current.hwnd, self.host.powerpoint_pid());
+            }
+            MaterialKind::Pdf | MaterialKind::Image => {
+                // Сцена уже AlwaysOnTop; повторная дешёвая проверка закрывает
+                // случай, когда порядок окон был нарушен извне.
+                ppt::stage_topmost(true);
+            }
+            _ => {}
         }
     }
 
@@ -2300,6 +2353,31 @@ mod tests {
         show.close(2, 10);
         assert_eq!(show.desired_goto, None);
         assert_eq!(show.goto_in_flight, None);
+    }
+
+    #[test]
+    fn same_slide_goto_is_not_skipped_for_manual_sync() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.phase = PresentationPhase::Shown;
+        show.status.show_id = 10;
+        show.status.current_slide = Some(1);
+        show.desired_goto = Some(GotoRequest {
+            operation_id: 45,
+            show_id: 10,
+            slide: 1,
+        });
+        show.poll_goto();
+        assert!(
+            show.desired_goto.is_none(),
+            "GoTo должен быть отправлен в COM, а не пропущен по совпадению номера"
+        );
+        assert!(
+            show.status.error.is_some(),
+            "без запущенного моста попытка COM видна как ошибка, а не как успех"
+        );
     }
 
     #[test]
