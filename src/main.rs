@@ -22,6 +22,8 @@ mod network;
 mod pdf_preview;
 mod player;
 mod ppt;
+mod pptx_analysis;
+mod pptx_analysis_app;
 mod preview;
 mod preview_app;
 mod profile;
@@ -955,8 +957,10 @@ struct App {
     pdf_preview: pdf_preview::PdfPreview,
     /// Поколения, открытые веткой статического изображения (6.3), без COM/PDF.
     image_preview_generations: HashSet<u64>,
-    /// Фоновое чтение картинок и SHA-256 для предпросмотра.
+    /// Фоновое чтение картинок, SHA-256 и OOXML-анализа для предпросмотра.
     preview_worker: preview::PreviewWorker,
+    /// Автоматический анализ PPTX по идентичности содержимого (6.7.1).
+    pptx_analysis: pptx_analysis_app::PptxAnalysisBook,
     /// Текущее фоновое вычисление SHA-256/снимка для предпросмотра.
     preview_hash: Option<PreviewHashJob>,
     /// Последний проверенный SHA-256 и отпечаток снимка.
@@ -1287,6 +1291,7 @@ impl App {
             pdf_preview,
             image_preview_generations: HashSet::new(),
             preview_worker,
+            pptx_analysis: pptx_analysis_app::PptxAnalysisBook::default(),
             preview_hash: None,
             preview_verified: None,
             preview_snapshot: None,

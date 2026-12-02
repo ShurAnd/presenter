@@ -1189,6 +1189,12 @@ impl App {
                                 }
                             }
                         }
+                        if let Some((analysis, analysis_color, _)) = self.pptx_analysis_indicator(it.id) {
+                            info = format!("{info} · {analysis}");
+                            if col == ui_muted() {
+                                col = analysis_color;
+                            }
+                        }
                         let state_label = if is_active && is_sel {
                             "Текущий показ · Выбрано · "
                         } else if is_active {
@@ -1229,6 +1235,9 @@ impl App {
                         }
                         if !it.linked.is_empty() {
                             tooltip = format!("{tooltip}\nВидео по ссылке отсутствуют на сервере и не будут показаны:\n{}", it.linked.join("\n"));
+                        }
+                        if let Some((_, _, analysis)) = self.pptx_analysis_indicator(it.id) {
+                            tooltip = format!("{tooltip}\nАнализ PowerPoint:\n{analysis}");
                         }
                         let resp = resp.on_hover_text(tooltip);
                         if resp.clicked() {

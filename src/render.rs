@@ -126,6 +126,12 @@ pub enum Out {
         snapshot: PathBuf,
         result: Result<crate::preview::PreparedSnapshot, String>,
     },
+    /// OOXML-анализ завершён; принадлежность проверяется по всему запросу.
+    PptxAnalyzed {
+        request: crate::pptx_analysis_app::AnalysisRequest,
+        sha256: String,
+        result: Result<crate::pptx_analysis::PptxAnalysis, String>,
+    },
     /// Worker предпросмотра неожиданно завершился.
     PreviewWorkerDown { reason: String },
     ThumbErr { id: u64, page: usize },
@@ -252,87 +258,33 @@ fn prepare_inner(src: &Path) -> Result<(Option<PathBuf>, usize, Option<(f64, f64
 /// такие видео на экране не появятся. Ссылки — связи слайда с `TargetMode="External"` и типом
 /// video / audio / media; онлайн-видео (http) — не файл, их не считаем.
 pub fn linked_media(src: &Path) -> Vec<String> {
-    let Ok(f) = std::fs::File::open(src) else { return Vec::new() };
-    let Ok(mut zip) = zip::ZipArchive::new(f) else { return Vec::new() };
-    let rels: Vec<String> = zip
-        .file_names()
-        .filter_map(|n| n.ok())
-        .filter(|n| n.starts_with("ppt/slides/_rels/slide") && n.ends_with(".xml.rels"))
-        .map(|n| n.into_owned())
-        .collect();
-    let mut found: Vec<(usize, String)> = Vec::new();
-    for name in rels {
-        let slide: usize = name.trim_start_matches("ppt/slides/_rels/slide").trim_end_matches(".xml.rels").parse().unwrap_or(0);
-        let mut xml = String::new();
-        let Ok(mut entry) = zip.by_name(&name) else { continue };
-        if std::io::Read::read_to_string(&mut entry, &mut xml).is_err() {
+    let Ok(analysis) = crate::pptx_analysis::analyze_pptx(src) else {
+        return Vec::new();
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for dependency in analysis.external_dependencies {
+        if dependency.status != crate::pptx_analysis::ExternalStatus::Missing
+            || !matches!(
+                dependency.kind,
+                crate::pptx_analysis::ExternalKind::LinkedVideo
+                    | crate::pptx_analysis::ExternalKind::LinkedAudio
+                    | crate::pptx_analysis::ExternalKind::LinkedMedia
+            )
+        {
             continue;
         }
-        for rel in xml.split("<Relationship ").skip(1) {
-            let attr = |a: &str| rel.split(&format!("{a}=\"")).nth(1).and_then(|s| s.split('"').next()).map(xml_unescape);
-            let kind = attr("Type").unwrap_or_default();
-            let external = attr("TargetMode").is_some_and(|m| m == "External");
-            if !external || !(kind.ends_with("/video") || kind.ends_with("/audio") || kind.ends_with("/media")) {
-                continue;
-            }
-            let target = attr("Target").unwrap_or_default();
-            if target.starts_with("http://") || target.starts_with("https://") {
-                continue;
-            }
-            let path = link_path(&target, src);
-            if path.is_file() {
-                continue;
-            }
-            let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(target);
-            if !found.iter().any(|(s, f)| *s == slide && *f == file) {
-                found.push((slide, file));
-            }
-        }
+        let file = crate::pptx_analysis::resolve_local_target(src, &dependency.target)
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or(dependency.target);
+        found.insert((dependency.slide.unwrap_or(0), file));
     }
-    found.sort();
-    found.into_iter().map(|(s, f)| format!("{f} (слайд {s})")).collect()
+    found.into_iter().map(|(slide, file)| format!("{file} (слайд {slide})")).collect()
 }
 
-fn xml_unescape(s: &str) -> String {
-    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
-}
-
-/// Цель ссылки → путь: `file:///D:/Видео/a%20b.mp4`, `D:\Видео\a.mp4` или путь относительно PPTX.
-fn link_path(target: &str, pptx: &Path) -> PathBuf {
-    let t = target.strip_prefix("file:///").or_else(|| target.strip_prefix("file://")).unwrap_or(target);
-    // %XX → байты UTF-8.
-    let bytes = t.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    let p = PathBuf::from(String::from_utf8_lossy(&out).into_owned());
-    let absolute = p.is_absolute() || t.as_bytes().get(1) == Some(&b':') || t.starts_with("\\\\");
-    if absolute { p } else { pptx.parent().map_or(p.clone(), |d| d.join(&p)) }
-}
-
-/// PPTX — это zip-архив; слайды лежат в нём как ppt/slides/slideN.xml.
+/// PPTX — ZIP/OOXML; порядок задаёт presentation.xml, а не имена slideN.xml.
 fn count_slides(src: &Path) -> Result<usize, String> {
-    let f = std::fs::File::open(src).map_err(|e| format!("не удалось прочитать файл: {e}"))?;
-    let zip = zip::ZipArchive::new(f).map_err(|_| "файл повреждён или это не PPTX".to_string())?;
-    let n = zip
-        .file_names()
-        .filter_map(|n| n.ok())
-        .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
-        .count();
-    if n == 0 {
-        return Err("в презентации нет слайдов".into());
-    }
-    Ok(n)
+    crate::pptx_analysis::analyze_pptx(src).map(|analysis| analysis.slide_count)
 }
 
 /// Рендерит страницу так, чтобы она целиком вписалась в w×h пикселей.
@@ -803,25 +755,17 @@ mod tests {
 
     #[test]
     fn pptx_slide_count_ignores_related_files_and_notes() {
-        use std::io::Write;
-        let path = std::env::temp_dir().join(format!("presentator-slides-{}.pptx", crate::net::unique_prefix()));
-        {
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-            let opts = zip::write::SimpleFileOptions::default();
-            for name in [
-                "ppt/slides/slide1.xml",
-                "ppt/slides/slide2.xml",
-                "ppt/slides/_rels/slide1.xml.rels",
-                "ppt/notesSlides/slide3.xml",
-                "docProps/app.xml",
-            ] {
-                zip.start_file(name, opts).unwrap();
-                zip.write_all(b"<xml/>").unwrap();
-            }
-            zip.finish().unwrap();
-        }
+        let dir = crate::pptx_analysis::fixtures::scratch("render-count");
+        let path = dir.join("deck.pptx");
+        crate::pptx_analysis::fixtures::write_pptx(
+            &path,
+            &[
+                crate::pptx_analysis::fixtures::TestSlide::new("ppt/slides/slide1.xml"),
+                crate::pptx_analysis::fixtures::TestSlide::new("ppt/slides/slide2.xml"),
+            ],
+        );
         let result = count_slides(&path);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(result.unwrap(), 2);
     }
 
@@ -837,9 +781,9 @@ mod tests {
     #[test]
     fn media_link_path_decodes_percent_encoding() {
         let pptx = Path::new("C:/presentations/session.pptx");
-        let target = link_path("../media/clip%20one.mp4", pptx);
+        let target = crate::pptx_analysis::resolve_local_target(pptx, "../media/clip%20one.mp4").unwrap();
         assert_eq!(target.file_name().unwrap().to_string_lossy(), "clip one.mp4");
-        let target = link_path("file:///D:/Media/a%20b.mov", pptx);
+        let target = crate::pptx_analysis::resolve_local_target(pptx, "file:///D:/Media/a%20b.mov").unwrap();
         assert_eq!(target.file_name().unwrap().to_string_lossy(), "a b.mov");
     }
 
@@ -897,30 +841,25 @@ mod tests {
     /// внутрь, не существующий файл); %20 в пути раскодируется.
     #[test]
     fn finds_linked_media() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("presentator_linked_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        use crate::pptx_analysis::fixtures::*;
+        let dir = scratch("render-linked");
         let present = dir.join("есть.mp4");
         std::fs::write(&present, b"x").unwrap();
-        let rels = format!(
-            r#"<?xml version="1.0"?><Relationships>
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="file:///C:/нет/ролик%201.mp4" TargetMode="External"/>
-<Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2007/relationships/media" Target="file:///C:/нет/ролик%201.mp4" TargetMode="External"/>
-<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="file:///{}" TargetMode="External"/>
-<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="https://www.youtube.com/embed/x" TargetMode="External"/>
-<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="../media/media1.mp4"/>
-</Relationships>"#,
-            present.display().to_string().replace('\\', "/")
+        let pictures = format!(
+            "{}{}{}",
+            video_pic("rId1", Some("rId2")),
+            video_pic("rId3", None),
+            video_pic("rId4", None)
         );
+        let slide = media_slide(&pictures)
+            .rel("rId1", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video", "file:///C:/нет/ролик%201.mp4", true)
+            .rel("rId2", "http://schemas.microsoft.com/office/2007/relationships/media", "file:///C:/нет/ролик%201.mp4", true)
+            .rel("rId3", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video", &format!("file:///{}", present.display().to_string().replace('\\', "/")), true)
+            .rel("rId4", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video", "https://www.youtube.com/embed/x", true)
+            .rel("rId5", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video", "../media/media1.mp4", false);
         let pptx = dir.join("t.pptx");
-        let mut z = zip::ZipWriter::new(std::fs::File::create(&pptx).unwrap());
-        let opts = zip::write::SimpleFileOptions::default();
-        z.start_file("ppt/slides/_rels/slide3.xml.rels", opts).unwrap();
-        z.write_all(rels.as_bytes()).unwrap();
-        z.start_file("ppt/slides/slide3.xml", opts).unwrap();
-        z.write_all(b"<p/>").unwrap();
-        z.finish().unwrap();
-        assert_eq!(linked_media(&pptx), vec!["ролик 1.mp4 (слайд 3)".to_string()]);
+        write_pptx(&pptx, &[slide]);
+        assert_eq!(linked_media(&pptx), vec!["ролик 1.mp4 (слайд 1)".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
     use std::time::Instant;
@@ -1514,15 +1453,10 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_xml_entity_decoding_handles_all_standard_escapes() {
-        assert_eq!(xml_unescape("A&amp;B &lt;C&gt; &quot;D&quot; &apos;E&apos;"), "A&B <C> \"D\" 'E'");
-    }
-
-    #[test]
-    fn stage8_relative_links_decode_utf8_while_preserving_bad_escapes() {
-        let target = link_path("../media/%D1%82%D0%B5%D1%81%D1%82%20clip.mp4", Path::new("deck/one.pptx"));
+    fn stage8_relative_links_decode_utf8_and_reject_bad_escapes() {
+        let target = crate::pptx_analysis::resolve_local_target(Path::new("deck/one.pptx"), "../media/%D1%82%D0%B5%D1%81%D1%82%20clip.mp4").unwrap();
         assert_eq!(target.file_name().unwrap().to_string_lossy(), "тест clip.mp4");
-        assert!(link_path("a%Q2.mp4", Path::new("deck/one.pptx")).to_string_lossy().contains("%Q2"));
+        assert!(crate::pptx_analysis::resolve_local_target(Path::new("deck/one.pptx"), "a%Q2.mp4").is_err());
     }
 
     #[test]

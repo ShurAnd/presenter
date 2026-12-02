@@ -347,7 +347,7 @@ fn ok_text_color() -> Color32 {
 }
 
 /// Жёлтый/оранжевый текст предупреждения: в тёмной теме светлее.
-fn warn_text_color() -> Color32 {
+pub(crate) fn warn_text_color() -> Color32 {
     Color32::from_rgb(0xff, 0xc4, 0x5c)
 }
 
@@ -1139,6 +1139,9 @@ impl App {
             }
         });
         ui.add_space(3.0);
+        if let Some(id) = self.ui.selected {
+            self.pptx_analysis_details(ui, id);
+        }
         self.list(ui, view);
     }
 
@@ -3289,7 +3292,7 @@ impl App {
         let response = egui::CollapsingHeader::new(RichText::new("Материалы").size(13.0))
             .open(Some(open))
             .show(ui, |ui| {
-                let items: Vec<(u64, String, usize, crate::material::MaterialKind, Option<u64>)> = self
+                let items: Vec<(u64, String, usize, crate::material::MaterialKind, Option<u64>, Option<String>)> = self
                     .session
                     .items
                     .iter()
@@ -3299,7 +3302,8 @@ impl App {
                         let size = (kind == crate::material::MaterialKind::Video)
                             .then(|| std::fs::metadata(&item.src).ok().map(|meta| meta.len()))
                             .flatten();
-                        Some((item.id, item.name.clone(), item.pages, kind, size))
+                        let analysis = self.pptx_analysis_indicator(item.id).map(|(short, _, _)| short);
+                        Some((item.id, item.name.clone(), item.pages, kind, size, analysis))
                     })
                     .collect();
                 if items.is_empty() {
@@ -3311,7 +3315,7 @@ impl App {
                     .max_height(190.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (id, name, pages, kind, size) in items {
+                        for (id, name, pages, kind, size, analysis) in items {
                             let selected = self.ui.selected == Some(id);
                             let detail = if kind.supports_navigation() && pages > 0 {
                                 if kind == crate::material::MaterialKind::Pdf {
@@ -3324,7 +3328,8 @@ impl App {
                             } else {
                                 kind.label().to_string()
                             };
-                            if ui.selectable_label(selected, format!("{name} · {detail}")).clicked() {
+                            let analysis = analysis.map(|analysis| format!(" · {analysis}")).unwrap_or_default();
+                            if ui.selectable_label(selected, format!("{name} · {detail}{analysis}")).clicked() {
                                 self.ui.selected = Some(id);
                             }
                         }
@@ -3382,6 +3387,7 @@ impl App {
                     {
                         self.fleet_start_presentation(id);
                     }
+                    self.pptx_analysis_details(ui, id);
                     // Подробный служебный текст запуска (включая group_id)
                     // доступен в «Диагностике», а не в рабочей области.
                 } else {
@@ -4697,6 +4703,48 @@ mod tests {
             assert!(app.show_control.active().is_none());
             assert!(app.ui.status.contains("пока не реализован"));
         }
+    }
+
+    #[test]
+    fn pptx_analysis_warning_neither_switches_mode_nor_blocks_presentation_open() {
+        let dir = crate::pptx_analysis::fixtures::scratch("operator-analysis");
+        let path = dir.join("animated.pptx");
+        crate::pptx_analysis::fixtures::write_pptx(
+            &path,
+            &[crate::pptx_analysis::fixtures::TestSlide::new("ppt/slides/slide1.xml")],
+        );
+        let mut app = app();
+        app.show_control.set_local_selected(true);
+        app.show_control
+            .set_next_display_mode(show_coordinator::LOCAL_TARGET, material::DisplayMode::Raster);
+        app.session.items.push(Item {
+            id: 505,
+            name: "animated.pptx".into(),
+            kind: "PPTX".into(),
+            src: path.clone(),
+            pdf: None,
+            pages: 1,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        let analysis = crate::pptx_analysis::PptxAnalysis {
+            slide_count: 1,
+            animation_slides: std::collections::BTreeSet::from([1]),
+            ..crate::pptx_analysis::PptxAnalysis::default()
+        };
+        app.pptx_analysis.set_ready(505, path, "a", analysis);
+        let readiness = app.operator_material_readiness(505).unwrap();
+        assert_eq!((readiness.ready, readiness.total), (1, 1));
+        app.apply(Cmd::Open { id: 505 });
+        assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(505));
+        assert_eq!(
+            app.show_control.next_display_mode(show_coordinator::LOCAL_TARGET),
+            material::DisplayMode::Raster,
+            "предупреждение не переключает Raster в Native"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1862,7 +1862,11 @@ impl App {
                 Out::PreviewSnapshot { request_id, source, snapshot, result } => {
                     self.preview_handle_snapshot(request_id, source, snapshot, result);
                 }
+                Out::PptxAnalyzed { request, sha256, result } => {
+                    self.pptx_analysis_handle(request, sha256, result);
+                }
                 Out::PreviewWorkerDown { reason } => {
+                    self.pptx_analysis_worker_down(&reason);
                     self.preview_worker_unavailable(&reason);
                 }
                 Out::PreviewHash { request_id, path, result } => {

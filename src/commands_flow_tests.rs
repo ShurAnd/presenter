@@ -180,6 +180,7 @@ pub(crate) fn test_app() -> App {
         pdf_preview: pdf_preview::PdfPreview::new("hayro"),
         image_preview_generations: HashSet::new(),
         preview_worker,
+        pptx_analysis: pptx_analysis_app::PptxAnalysisBook::default(),
         preview_hash: None,
         preview_verified: None,
         preview_snapshot: None,

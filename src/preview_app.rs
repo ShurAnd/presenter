@@ -59,6 +59,7 @@ impl App {
     /// Целевой слайд и идентичность материала остаются у `ShowCoordinator`;
     /// движок не хранит состояние группы.
     pub(crate) fn preview_tick(&mut self, ctx: &egui::Context) {
+        self.pptx_analysis_tick();
         self.pdf_preview_poll(ctx);
         // Лабораторный режим: диагностическая панель сразу получает первый
         // PPTX, чтобы проверять движок без ручной настройки. Обычный Controller
@@ -1248,7 +1249,7 @@ fn preview_snapshot_path(
     }
 }
 
-fn preview_material_fingerprint(path: &Path) -> Option<(u64, SystemTime)> {
+pub(crate) fn preview_material_fingerprint(path: &Path) -> Option<(u64, SystemTime)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;

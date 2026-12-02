@@ -2234,6 +2234,7 @@ enum WorkerJob {
         expected: Option<String>,
         cancel: Arc<AtomicBool>,
     },
+    AnalyzePptx(crate::pptx_analysis_app::AnalysisRequest),
     Stop,
 }
 
@@ -2447,6 +2448,29 @@ impl PreviewWorker {
                             });
                             wake();
                         }
+                        WorkerJob::AnalyzePptx(request) => {
+                            if cancel.load(Ordering::SeqCst) {
+                                normal.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            let (sha256, result) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
+                                    crate::pptx_analysis_app::analyze_request(&request, &cancel)
+                                }),
+                            )
+                            .unwrap_or_else(|_| {
+                                (
+                                    request.expected_sha256.clone().unwrap_or_default(),
+                                    Err("внутренняя ошибка анализа PPTX".into()),
+                                )
+                            });
+                            let _ = out.send(crate::render::Out::PptxAnalyzed {
+                                request,
+                                sha256,
+                                result,
+                            });
+                            wake();
+                        }
                     }
                 }
             });
@@ -2548,6 +2572,13 @@ impl PreviewWorker {
             })
             .is_ok()
         })
+    }
+
+    pub fn analyze_pptx(&mut self, request: crate::pptx_analysis_app::AnalysisRequest) -> bool {
+        self.ensure();
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(WorkerJob::AnalyzePptx(request)).is_ok())
     }
 
     /// Завершить worker и подтвердить фактический выход. Используется
