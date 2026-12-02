@@ -2789,6 +2789,7 @@ mod tests {
             total_slides: total,
             state_seq: seq,
             display_mode: material::DisplayMode::Native,
+            video: None,
         };
         app.show_control.on_status(agent, &status, now);
     }
@@ -3071,6 +3072,7 @@ mod tests {
             total_slides: Some(10),
             state_seq: 1,
             display_mode: material::DisplayMode::Native,
+            video: None,
         };
         show.on_status("agent-a", &status, t0);
         timer.tick(&show, t0 + Duration::from_secs(5));
@@ -3149,6 +3151,7 @@ mod tests {
             total_slides: Some(10),
             state_seq: 1,
             display_mode: material::DisplayMode::Native,
+            video: None,
         };
         app.show_control
             .on_status("agent-a", &status, Instant::now());
@@ -3593,11 +3596,10 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_materials_are_listed_but_never_ready_or_started() {
+    fn unimplemented_audio_is_listed_but_never_ready_or_started() {
         let mut app = app();
         app.show_control.set_local_selected(true);
         for (index, (name, kind)) in [
-            ("clip.mp4", "ВИДЕО"),
             ("sound.mp3", "АУДИО"),
         ]
         .into_iter()

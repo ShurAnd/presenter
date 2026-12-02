@@ -1,10 +1,11 @@
 # STAGE6_PROGRESS — накопительный журнал этапа 6
 
 Дата начала: 30.11.2026; 6.2 завершён 01.12.2026, 6.3 — 01.12.2026,
-6.6 — 01.12.2026 в сокращённом объёме, 6.4.1 — 02.12.2026. Версия приложения
-3.2.0, Fleet Protocol 4, `.fleet` 2. Этапы 6.1–6.3 **ВЫПОЛНЕНЫ**; 6.6
-**ВЫПОЛНЕН (СОКРАЩЁННЫЙ ОБЪЁМ)**; 6.4.1 **ВЫПОЛНЕН**, сетевые 6.4.2–6.4.4 и
-6.5 не начаты. Общая контрольная точка перенесена после этапа 7 и GUI.
+6.6 — 01.12.2026 в сокращённом объёме, 6.4.1 — 02.12.2026, 6.4.2 — 02.12.2026.
+Версия приложения 3.2.0, Fleet Protocol 4, `.fleet` 2. Этапы 6.1–6.3
+**ВЫПОЛНЕНЫ**; 6.6 **ВЫПОЛНЕН (СОКРАЩЁННЫЙ ОБЪЁМ)**; 6.4.1–6.4.2
+**ВЫПОЛНЕНЫ**, 6.4.3–6.4.4 и 6.5 не начаты. Общая контрольная точка перенесена
+после этапа 7 и GUI.
 
 ## Исходное состояние
 
@@ -32,7 +33,7 @@
 | 6.1 — общая архитектура удалённого показа | ВЫПОЛНЕН | контракты форматов, capability, целевая регрессия и реальный PowerPoint smoke PASS |
 | 6.2 — удалённый PDF | **ВЫПОЛНЕН** | runtime/preview/UI завершены; REVIEW01–07 закрыты; реальный PDF Open/навигация/закрытие PASS |
 | 6.3 — удалённые изображения | **ВЫПОЛНЕН** | PNG/JPEG/BMP/WebP, Single, async decode, preview и оператор; реальный smoke PASS |
-| 6.4 — удалённое видео | **6.4.1 ВЫПОЛНЕН** | абсолютные команды, mute, Agent `VideoRuntime`; 6.4.2 сеть, 6.4.3 GUI, 6.4.4 председатель/восстановление не начаты |
+| 6.4 — удалённое видео | **6.4.1–6.4.2 ВЫПОЛНЕНЫ** | абсолютные команды/mute, Agent `VideoRuntime`, capability `video_show`, `VideoControl`/`VideoStatus`, групповое управление; 6.4.3 GUI/6.4.4 восстановление не начаты |
 | 6.5 — удалённое аудио | **ОТЛОЖЕН** | перенесён после 6.4; локальное аудио не менялось |
 | 6.6 — интеграция и приёмка | **ВЫПОЛНЕН (СОКРАЩЁННЫЙ ОБЪЁМ)** | PDF-кэш и ImageRuntime проверены; короткий smoke PASS; полная регрессия/Release — после этапа 7 и GUI |
 
@@ -457,3 +458,91 @@ TopMost-проверка не ослаблялась, тест не менялс
 проверка сетевых команд видео.
 
 Коммит 6.4.1: `feat: добавить Agent VideoRuntime и абсолютное управление видео 6.4.1`.
+
+### 6.4.2 — передача и групповое управление видео
+
+Дата: 02.12.2026. Исходный HEAD: `3a1a1cd`. Версия 3.2.0, Fleet Protocol 4,
+`.fleet` 2 сохранены.
+
+#### Capability и wire
+
+- `AgentCapabilities.video_show` (default false), одноимённое поле в
+  `HelloAck`/`Registered`. Видео **не добавлено** в `remote_show_materials`,
+  чтобы старый Controller не начал удалённый видеопоказ.
+- `PresentationCommand::VideoControl { operation_id, show_id, control }` с
+  `VideoControl::{Start,Pause,Resume,Stop,Restart,SetMuted}`. Prepare использует
+  существующий `Open` с `FileMeta` видео.
+- `PresentationStatus.video: Option<VideoStatus>`: generation, state
+  (Preparing/Ready/Playing/Paused/Stopped/Ended/Closing/Closed/Failed),
+  duration/position для диагностики, desired/confirmed mute, ошибки. Поле
+  отсутствует в старых сообщениях; `serde(default)`.
+- Новый Agent со старым Controller получает `video_show=false`, не объявляет
+  видео и не отправляет типизированный статус. Новый Controller со старым Agent
+  сохраняет остальные форматы и не отправляет `VideoControl`.
+
+#### Controller/Agent
+
+- `AgentShow` обрабатывает `VideoControl` только для текущего `show_id` и
+  монотонной истории `operation_id`; повтор/старая команда игнорируется.
+- `ShowCoordinator` хранит `VideoParticipantState` (фактический статус, desired
+  mute, pending, последняя операция), методы групповых команд и индивидуального
+  mute; Start не отправляется неготовому участнику, ошибки не отменяют
+  остальных.
+- `ui_fleet` отправляет `VideoControl` через существующий ControllerHandle,
+  обрабатывает `plan.video`, `local_video` и ошибки. Для локального Controller
+  реализованы абсолютные Start/Pause/Resume/Stop/Restart/Mute через существующий
+  локальный видеоплеер; полноценная GUI-панель — 6.4.3.
+- Передача видео переиспользует Fleet Transfer/SHA-256/.part/pin; FileReady не
+  считается VideoReady. `MaterialKind::Video.has_remote_runtime()` включён,
+  несовместимый Agent явно пропускается.
+
+#### Регрессия рисков 6.4.1
+
+- Новый `VideoRuntime` не создаётся, пока `AgentShow::finishing` не подтвердил
+  освобождение предыдущего материала; ожидание проверено отдельным тестом.
+- `VideoRuntime` хранит последнее абсолютное намерение Play/Pause/Stop.
+  Start→Pause до Playing, Pause→Resume до Paused, Stop→Start и поздний Ended
+  после Restart обрабатываются корректировкой/ожиданием, а не прежним
+  фактическим статусом. Повторные корректировки ограничены одним ожиданием.
+- `ShowCoordinator` игнорирует видео-статус с чужим `show_id`, не-Idle статус с
+  нулевым `show_id` и статус другого SHA-256. Позиция видео не используется для
+  навигации; GoToSlide для видео отклоняется.
+
+#### Проверки 6.4.2
+
+- `fleet::protocol::` — **20 passed**.
+- `show_coordinator::` — **159 passed**, включая смешанную готовность,
+  групповые Start/Stop/Mute, индивидуальный mute, stale `state_seq` и Close.
+- `fleet::tests::` — **83 passed, 2 ignored** (включая реальный
+  `stage642_video_fleet_smoke`).
+- `agent_show::` — **60 passed, 1 ignored**; `agent_video::` — **14 passed,
+  3 ignored**; `ui_fleet::` — **14 passed**; `ui_operator::` — **34 passed**.
+- `commands::flow_tests::` — 262 passed; `fleet::transfer::` — 34;
+  `fleet::sync::` — 18; `fleet::recovery::` — 11.
+- `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS.
+
+#### Реальный Fleet smoke
+
+`stage642_video_fleet_smoke` с настоящими loopback Controller и двумя Agent,
+проверенным видео из кэша: оба Agent получили файл, SHA-256 проверен, оба
+VideoRuntime достигли Ready, Start/Pause/Resume, individual mute (второй Agent
+не изменился), group mute/unmute, Stop/Restart, Close с подтверждённым Idle —
+**PASS**. Использован тестовый локальный цикл AgentShow без GUI-автоматизации;
+MFPlay и libmpv — PASS.
+
+#### Release 6.4.2
+
+`scripts/build_release.ps1 -SkipTests` — PASS. EXE: `target\release\presentator.exe`,
+размер **79 524 864** байт, SHA-256
+**971F0714AB174AC5D6C49E4B6F3B6219002AAB3D69BBD6A84510AB1E1BD52995**.
+
+#### Ограничения 6.4.2
+
+- Полноценная GUI-панель видео/звука и визуальная проверка — 6.4.3.
+- Полное восстановление после reconnect/restart и 7.4/8.8 — 6.4.4; текущий
+  reconnect сохраняет фактический runtime и не делает автоматический seek/Start.
+- Физические Agent, отдельные дисплеи, акустическая проверка mute и длительная
+  нагрузка — ручная приёмка.
+- Native video z-order FAIL O75-01 не изменён и не скрыт.
+
+Коммит 6.4.2: `feat: добавить передачу и групповое управление видео 6.4.2`.

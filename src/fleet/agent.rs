@@ -1422,14 +1422,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack)
+            (challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1573,12 +1573,13 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_show_return &= show_return;
             controller_chairman &= chairman_control;
             controller_chairman_ack &= chairman_ack;
+            controller_video &= video_show;
             (session_id, heartbeat_secs)
         }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
@@ -1612,6 +1613,9 @@ async fn run_once(
         let mut initial_presentation = presentation.borrow_and_update().clone();
         initial_presentation.session_id = session_id;
         initial_presentation.confirmed = true;
+        if !controller_video {
+            initial_presentation.video = None;
+        }
         if send_split(&mut sink, &AgentToController::PresentationState { status: initial_presentation }).await.is_err() {
             return session_outcome(Failure::Network("не удалось отправить состояние показа".into()), true);
         }
@@ -1657,6 +1661,9 @@ async fn run_once(
                 let mut status = presentation.borrow_and_update().clone();
                 status.session_id = session_id;
                 status.confirmed = true;
+                if !controller_video {
+                    status.video = None;
+                }
                 if controller_remote_show
                     && send_split(&mut sink, &AgentToController::PresentationState { status }).await.is_err()
                 {
@@ -1705,6 +1712,9 @@ async fn run_once(
                 // если watch уже содержит состояние нового показа.
                 status.session_id = session_id;
                 status.confirmed = true;
+                if !controller_video {
+                    status.video = None;
+                }
                 if controller_remote_show
                     && send_split(&mut sink, &AgentToController::PresentationState { status }).await.is_err()
                 {
@@ -1772,6 +1782,20 @@ async fn run_once(
                                         "[FleetAgent] STALE_PRESENTATION_COMMAND session={command_session} current={session_id} operation={}",
                                         command.operation_id()
                                     );
+                                    continue;
+                                }
+                                if matches!(command, PresentationCommand::VideoControl { .. }) && !controller_video {
+                                    let rejection = AgentToController::PresentationRejected {
+                                        session_id,
+                                        operation_id: command.operation_id(),
+                                        show_id: command.show_id(),
+                                        error: "Controller не поддерживает удалённое видео".into(),
+                                    };
+                                    if controller_remote_show
+                                        && send_split(&mut sink, &rejection).await.is_err()
+                                    {
+                                        return session_outcome(Failure::Network("не удалось отклонить видео-команду".into()), true);
+                                    }
                                     continue;
                                 }
                                 if matches!(command, PresentationCommand::GoToSlide { .. }) && !controller_slide_sync {
@@ -2423,6 +2447,7 @@ fn capabilities() -> AgentCapabilities {
         show_return: true,
         raster_slides: true,
         raster_show: true,
+        video_show: true,
         chairman_control: true,
         chairman_ack: true,
         remote_show_materials: vec![

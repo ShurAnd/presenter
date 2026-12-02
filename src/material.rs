@@ -78,7 +78,7 @@ impl MaterialKind {
     }
 
     pub fn has_remote_runtime(self) -> bool {
-        matches!(self, Self::PowerPoint | Self::Pdf | Self::Image)
+        matches!(self, Self::PowerPoint | Self::Pdf | Self::Image | Self::Video)
     }
 
     pub fn position_label(self) -> &'static str {
@@ -222,7 +222,7 @@ mod tests {
         assert!(MaterialKind::PowerPoint.has_remote_runtime());
         assert!(MaterialKind::Pdf.has_remote_runtime());
         assert!(MaterialKind::Image.has_remote_runtime());
-        assert!(!MaterialKind::Video.has_remote_runtime());
+        assert!(MaterialKind::Video.has_remote_runtime());
         assert!(!MaterialKind::Audio.has_remote_runtime());
     }
 }

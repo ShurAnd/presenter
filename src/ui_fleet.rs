@@ -305,6 +305,7 @@ impl App {
                         if transition_close {
                             self.show_control.transition_close_failed(&agent_id, error.clone());
                         }
+                        self.show_control.video_command_rejected(&agent_id, operation_id, error.clone());
                         self.show_control.on_reject(&agent_id, session_id, operation_id, error.clone());
                         jlog!(
                             "[FleetController] PRESENTATION_REJECTED_UI agent={agent_id} operation={operation_id} show={show_id} reason={error}"
@@ -1723,6 +1724,7 @@ impl App {
         let mut offline_seeds = std::collections::HashSet::new();
         let mut skipped = 0usize;
         let mut raster_unsupported = 0usize;
+        let mut video_unsupported = 0usize;
         for agent in self.fleet.registry.agents() {
             if !selected.contains(&agent.agent_id) {
                 continue;
@@ -1744,6 +1746,8 @@ impl App {
             if !supported {
                 if mode == crate::material::DisplayMode::Raster {
                     raster_unsupported += 1;
+                } else if kind == crate::material::MaterialKind::Video {
+                    video_unsupported += 1;
                 }
                 skipped += 1;
                 continue;
@@ -1788,6 +1792,8 @@ impl App {
             );
             self.ui.status = if selected.is_empty() && !local {
                 "Выберите устройства на панели «Цели показа»".into()
+            } else if video_unsupported > 0 {
+                "Ни одно выбранное устройство не поддерживает удалённое видео".into()
             } else if raster_unsupported > 0 {
                 "Ни одно выбранное устройство не поддерживает выбранный режим Raster".into()
             } else {
@@ -1964,6 +1970,69 @@ impl App {
             format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
         };
         self.operator_auto_open_after_start(sent > 0 || local);
+    }
+
+    fn apply_local_video_control(&mut self, control: fleet::protocol::VideoControl) {
+        let Some(show) = self.session.show.as_mut() else {
+            self.ui.status = "Локальный видеопоказ не открыт".into();
+            return;
+        };
+        let ShowKind::Video(video) = &mut show.kind else {
+            self.ui.status = "Локальный материал не является видео".into();
+            return;
+        };
+        match control {
+            fleet::protocol::VideoControl::Start => {
+                if matches!(video.state, VideoState::Armed | VideoState::Paused) {
+                    video.player.play();
+                }
+            }
+            fleet::protocol::VideoControl::Pause => {
+                if video.state == VideoState::Playing {
+                    video.player.pause();
+                }
+            }
+            fleet::protocol::VideoControl::Resume => {
+                if matches!(video.state, VideoState::Armed | VideoState::Paused) {
+                    video.player.resume();
+                }
+            }
+            fleet::protocol::VideoControl::Stop => video.player.stop(),
+            fleet::protocol::VideoControl::Restart => video.player.restart(),
+            fleet::protocol::VideoControl::SetMuted(muted) => video.player.set_muted(muted),
+        }
+        self.session.dirty = true;
+    }
+
+    /// Программный контракт 6.4.2; GUI 6.4.3 будет вызывать эти же методы.
+    #[allow(dead_code)]
+    pub(crate) fn fleet_video_control(
+        &mut self,
+        control: fleet::protocol::VideoControl,
+        agent_id: Option<&str>
+    ) -> Result<(), String> {
+        let mut next = || next_presentation_id();
+        let plan = match agent_id {
+            Some(agent_id) => self.show_control.video_control_agent(agent_id, control, &mut next)?,
+            None => self.show_control.video_control_all(control, &mut next)?,
+        };
+        let sent = plan.video.len();
+        let local = plan.local_video.is_some();
+        self.dispatch_navigation_plan(plan);
+        self.ui.status = format!(
+            "Видео: {}; отправлено {sent} Agent{}",
+            match control {
+                fleet::protocol::VideoControl::Start => "Start",
+                fleet::protocol::VideoControl::Pause => "Pause",
+                fleet::protocol::VideoControl::Resume => "Resume",
+                fleet::protocol::VideoControl::Stop => "Stop",
+                fleet::protocol::VideoControl::Restart => "Restart",
+                fleet::protocol::VideoControl::SetMuted(true) => "Mute",
+                fleet::protocol::VideoControl::SetMuted(false) => "Unmute",
+            },
+            if local { "; локальный Controller" } else { "" }
+        );
+        Ok(())
     }
 
     fn dispatch_close_targets(&mut self, targets: Vec<show_coordinator::SlideCommand>, now: Instant) -> (usize, usize) {
@@ -2249,6 +2318,43 @@ impl App {
         }
         for command in plan.transition_open {
             self.dispatch_transition_open(command, now);
+        }
+        for command in plan.video {
+            let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
+            if current != Some(command.session_id) {
+                failed += 1;
+                self.show_control.video_command_failed(
+                    &command.agent_id,
+                    "сессия Agent изменилась до отправки видео-команды".into()
+                );
+                jlog!(
+                    "[FleetController] STALE_VIDEO_COMMAND_DROPPED agent={} session={} current={current:?}",
+                    command.agent_id,
+                    command.session_id
+                );
+                continue;
+            }
+            let result = self.fleet.controller.handle.as_ref().map_or_else(
+                || Err("Fleet-сервер не запущен".to_string()),
+                |handle| handle.video_control(
+                    vec![(command.agent_id.clone(), command.session_id)],
+                    command.operation_id,
+                    command.show_id,
+                    command.control,
+                ),
+            );
+            if let Err(error) = result {
+                failed += 1;
+                self.show_control.video_command_failed(&command.agent_id, error.clone());
+                jlog!(
+                    "[FleetController] VIDEO_COMMAND_FAILED agent={} operation={} reason={error}",
+                    command.agent_id,
+                    command.operation_id
+                );
+            }
+        }
+        if let Some(control) = plan.local_video {
+            self.apply_local_video_control(control);
         }
         for command in plan.commands {
             let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);

@@ -2508,6 +2508,200 @@ fn drive_raster_native_actions(
 }
 
 #[test]
+#[ignore = "real Windows video + two loopback Agents; PRESENTATOR_STAGE12_NATIVE=I_UNDERSTAND"]
+fn stage642_video_fleet_smoke() {
+    use crate::fleet::protocol::{FileMeta, VideoControl, VideoPhase};
+    use crate::fleet::transfer::{sha256_file_cancellable, Cache};
+    use std::sync::atomic::AtomicBool;
+
+    assert_eq!(
+        std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(),
+        Some("I_UNDERSTAND")
+    );
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/3.0/video_10s.mp4");
+    assert!(fixture.is_file());
+    let root = std::env::temp_dir().join(format!("presentator_stage642_{}", crate::net::unique_prefix()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source_sha = sha256_file_cancellable(&fixture, &AtomicBool::new(false)).unwrap();
+    let source_size = std::fs::metadata(&fixture).unwrap().len();
+    let sync = sync::Handle::start(Arc::new(|| {}));
+    let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
+    let port = addr_port(&addr);
+    sync.set_materials(vec![sync::MaterialSource {
+        key: "i:1".into(),
+        name: "video_10s.mp4".into(),
+        path: fixture.clone(),
+    }]);
+    let cache_a = Arc::new(Mutex::new(Cache::open(&root.join("cache-a")).unwrap()));
+    let cache_b = Arc::new(Mutex::new(Cache::open(&root.join("cache-b")).unwrap()));
+    let (agent_a, _events_a) = start_agent_cached(agent_settings(port, "video-a", "Video A", false), SECRET, cache_a.clone());
+    let (agent_b, _events_b) = start_agent_cached(agent_settings(port, "video-b", "Video B", false), SECRET, cache_b.clone());
+    wait_sync(&sync, 20.0, |snapshot| {
+        ["video-a", "video-b"].iter().all(|id| {
+            snapshot.materials.get("i:1").is_some_and(|material| {
+                material.agents.get(*id).is_some_and(|agent| agent.ready)
+            })
+        })
+    }).expect("video transferred to both Agents");
+
+    let id_a = "video-a".to_string();
+    let id_b = "video-b".to_string();
+    let session_a = agent_a.current_session();
+    let session_b = agent_b.current_session();
+    assert!(session_a != 0 && session_b != 0);
+    let mut show_a = crate::agent_show::AgentShow::new(0, Some(cache_a));
+    let mut show_b = crate::agent_show::AgentShow::new(0, Some(cache_b));
+    let next_video_id = || {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(900_000);
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    };
+    let file = FileMeta {
+        sha256: source_sha,
+        size: source_size,
+        name: "video_10s.mp4".into()
+    };
+    let show_id = next_video_id();
+    controller.open_presentation(
+        vec![(id_a.clone(), session_a), (id_b.clone(), session_b)],
+        next_video_id(),
+        show_id,
+        file
+    ).unwrap();
+
+    let pump = |shows: &mut [&mut crate::agent_show::AgentShow],
+                agents: &[&crate::fleet::AgentHandle]| {
+        for index in 0..shows.len() {
+            for (session, command) in agents[index].drain_presentation_commands() {
+                shows[index].handle(session, command, agents[index]);
+            }
+            shows[index].poll_video_test();
+            if shows[index].take_dirty() {
+                agents[index].publish_presentation(shows[index].status().clone());
+            }
+            for released in shows[index].take_released() {
+                agents[index].publish_presentation_release(released);
+            }
+        }
+    };
+    let mut shows = [&mut show_a, &mut show_b];
+    let agents = [&agent_a, &agent_b];
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        pump(&mut shows, &agents);
+        let snapshot = controller.snapshot();
+        let ready = [&id_a, &id_b].iter().all(|id| {
+            snapshot.presentations.get(*id).is_some_and(|status| {
+                status.phase == crate::fleet::protocol::PresentationPhase::Shown
+                    && status.video.as_ref().is_some_and(|video| video.state == VideoPhase::Ready)
+            })
+        });
+        if ready { break; }
+        assert!(Instant::now() < deadline, "video did not become Ready");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let command = |control: VideoControl, targets: Vec<(String, u64)>| {
+        controller.video_control(targets, next_video_id(), show_id, control).unwrap();
+    };
+    command(VideoControl::Start, vec![(id_a.clone(), session_a), (id_b.clone(), session_b)]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        pump(&mut shows, &agents);
+        let snapshot = controller.snapshot();
+        let playing = [&id_a, &id_b].iter().all(|id| {
+            snapshot.presentations.get(*id).is_some_and(|status| {
+                status.video.as_ref().is_some_and(|video| video.state == VideoPhase::Playing)
+            })
+        });
+        if playing { break; }
+        assert!(Instant::now() < deadline, "video did not start on both Agents");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    command(VideoControl::Pause, vec![(id_a.clone(), session_a), (id_b.clone(), session_b)]);
+    command(VideoControl::Resume, vec![(id_a.clone(), session_a), (id_b.clone(), session_b)]);
+    command(VideoControl::SetMuted(true), vec![(id_a.clone(), session_a)]);
+    command(VideoControl::SetMuted(false), vec![(id_b.clone(), session_b)]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        pump(&mut shows, &agents);
+        let snapshot = controller.snapshot();
+        let a_muted = snapshot.presentations.get(&id_a)
+            .and_then(|status| status.video.as_ref())
+            .is_some_and(|video| video.muted_confirmed == Some(true));
+        let b_unmuted = snapshot.presentations.get(&id_b)
+            .and_then(|status| status.video.as_ref())
+            .is_some_and(|video| video.muted_confirmed == Some(false));
+        if a_muted && b_unmuted { break; }
+        assert!(Instant::now() < deadline, "individual mute was not confirmed independently");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    command(VideoControl::SetMuted(true), vec![(id_a.clone(), session_a), (id_b.clone(), session_b)]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        pump(&mut shows, &agents);
+        let snapshot = controller.snapshot();
+        let all_muted = [&id_a, &id_b].iter().all(|id| {
+            snapshot.presentations.get(*id)
+                .and_then(|status| status.video.as_ref())
+                .is_some_and(|video| video.muted_confirmed == Some(true))
+        });
+        if all_muted { break; }
+        assert!(Instant::now() < deadline, "group mute was not confirmed");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    command(VideoControl::SetMuted(false), vec![(id_a.clone(), session_a), (id_b.clone(), session_b)]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        pump(&mut shows, &agents);
+        let snapshot = controller.snapshot();
+        let all_unmuted = [&id_a, &id_b].iter().all(|id| {
+            snapshot.presentations.get(*id)
+                .and_then(|status| status.video.as_ref())
+                .is_some_and(|video| video.muted_confirmed == Some(false))
+        });
+        if all_unmuted { break; }
+        assert!(Instant::now() < deadline, "group unmute was not confirmed");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    command(VideoControl::Stop, vec![(id_a.clone(), session_a), (id_b.clone(), session_b)]);
+    std::thread::sleep(Duration::from_millis(250));
+    pump(&mut shows, &agents);
+    command(VideoControl::Restart, vec![(id_a.clone(), session_a), (id_b.clone(), session_b)]);
+    std::thread::sleep(Duration::from_millis(500));
+    pump(&mut shows, &agents);
+    controller.close_presentation(
+        vec![(id_a.clone(), session_a), (id_b.clone(), session_b)],
+        next_video_id(),
+        show_id
+    ).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        pump(&mut shows, &agents);
+        let snapshot = controller.snapshot();
+        let idle = [&id_a, &id_b].iter().all(|id| {
+            snapshot.presentations.get(*id).is_none_or(|status| {
+                status.phase == crate::fleet::protocol::PresentationPhase::Idle
+            })
+        });
+        if idle { break; }
+        assert!(Instant::now() < deadline, "video did not close on both Agents");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(shows);
+    drop(show_a);
+    drop(show_b);
+    agent_a.stop();
+    agent_b.stop();
+    controller.stop();
+    if let Some(done) = sync.stop_async() {
+        let _ = done.recv_timeout(Duration::from_secs(10));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "real PowerPoint + one loopback Agent; scripts/test_raster_stage7_img2.ps1"]
 fn stage7_img2_native_raster_fleet_smoke() {
     use crate::fleet::raster::{RasterSlideQuery, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};

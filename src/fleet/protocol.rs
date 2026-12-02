@@ -66,6 +66,11 @@ pub struct AgentCapabilities {
     /// признак, а не следствие `raster_slides`.
     #[serde(default)]
     pub raster_show: bool,
+    /// 6.4.2: Agent принимает Prepare/Start/Pause/Resume/Stop/Restart/
+    /// SetMuted/Close и передаёт типизированный статус видео. Отдельно от
+    /// локального `video`, чтобы старый Controller не начал удалённый показ.
+    #[serde(default)]
+    pub video_show: bool,
     /// Форматы с реализованным удалённым runtime. Пустой список у старого Agent
     /// означает только его прежний PowerPoint, а не все локальные движки.
     #[serde(default)]
@@ -81,6 +86,12 @@ pub struct AgentCapabilities {
 
 impl AgentCapabilities {
     pub fn declares_remote_show(&self, kind: MaterialKind) -> bool {
+        if kind == MaterialKind::Video {
+            // Видео согласуется отдельным capability video_show и намеренно
+            // не входит в remote_show_materials: старый Controller не должен
+            // увидеть его в старом списке и отправить Open.
+            return self.remote_show && self.video_show;
+        }
         self.remote_show
             && if self.remote_show_materials.is_empty() {
                 kind == MaterialKind::PowerPoint
@@ -91,7 +102,15 @@ impl AgentCapabilities {
 
     pub fn supports_remote_show(&self, kind: MaterialKind) -> bool {
         self.declares_remote_show(kind)
-            && (kind != MaterialKind::PowerPoint || self.powerpoint != Capability::Unavailable)
+            && if kind == MaterialKind::Video {
+                self.video && self.file_transfer
+            } else {
+                kind != MaterialKind::PowerPoint || self.powerpoint != Capability::Unavailable
+            }
+    }
+
+    pub fn supports_video_show(&self) -> bool {
+        self.supports_remote_show(MaterialKind::Video)
     }
 
     /// Raster не требует PowerPoint на Agent: нужны приём PNG и реализованный
@@ -423,7 +442,67 @@ pub struct PresentationStatus {
     pub state_seq: u64,
     /// Фактический способ отображения. Старые сообщения означают Native.
     #[serde(default)]
-    pub display_mode: DisplayMode
+    pub display_mode: DisplayMode,
+    /// Типизированное состояние видео 6.4.2. Старые Agent/Controller это поле
+    /// игнорируют; оно сериализуется только для принятого видео-capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoStatus>
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoPhase {
+    #[default]
+    Preparing,
+    Ready,
+    Playing,
+    Paused,
+    Stopped,
+    Ended,
+    Closing,
+    Closed,
+    Failed
+}
+
+#[allow(dead_code)] // используется GUI/диагностикой 6.4.3
+impl VideoPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoPhase::Preparing => "подготовка видео",
+            VideoPhase::Ready => "видео готово",
+            VideoPhase::Playing => "воспроизведение",
+            VideoPhase::Paused => "пауза",
+            VideoPhase::Stopped => "остановлено",
+            VideoPhase::Ended => "видео завершено",
+            VideoPhase::Closing => "закрытие видео",
+            VideoPhase::Closed => "видео закрыто",
+            VideoPhase::Failed => "ошибка видео"
+        }
+    }
+
+    pub fn is_ready(self) -> bool {
+        matches!(self, VideoPhase::Ready | VideoPhase::Playing | VideoPhase::Paused | VideoPhase::Stopped | VideoPhase::Ended)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct VideoStatus {
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub state: VideoPhase,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub position: Option<f64>,
+    #[serde(default)]
+    pub muted_desired: bool,
+    #[serde(default)]
+    pub muted_confirmed: Option<bool>,
+    #[serde(default)]
+    pub mute_error: Option<String>,
+    #[serde(default)]
+    pub playback_error: Option<String>
 }
 
 fn default_true() -> bool {
@@ -450,7 +529,8 @@ impl PresentationStatus {
             current_slide: None,
             total_slides: None,
             state_seq: 0,
-            display_mode: DisplayMode::Native
+            display_mode: DisplayMode::Native,
+            video: None
         }
     }
 }
@@ -470,6 +550,16 @@ pub fn is_release_of_other_show(
             && matches!(incoming.phase, PresentationPhase::Idle | PresentationPhase::Failed)
             && (previous.phase.is_active() || previous.phase == PresentationPhase::Failed)
     })
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum VideoControl {
+    Start,
+    Pause,
+    Resume,
+    Stop,
+    Restart,
+    SetMuted(bool)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -501,6 +591,13 @@ pub enum PresentationCommand {
         total_slides: u32,
         profile: String,
         export_version: u32
+    },
+    /// Абсолютные команды подготовленного VideoRuntime. Старые Agent этот
+    /// вариант не получают: Controller проверяет `video_show`.
+    VideoControl {
+        operation_id: u64,
+        show_id: u64,
+        control: VideoControl
     }
 }
 
@@ -510,7 +607,8 @@ impl PresentationCommand {
             PresentationCommand::Open { operation_id, .. }
             | PresentationCommand::Close { operation_id, .. }
             | PresentationCommand::GoToSlide { operation_id, .. }
-            | PresentationCommand::OpenRaster { operation_id, .. } => *operation_id
+            | PresentationCommand::OpenRaster { operation_id, .. }
+            | PresentationCommand::VideoControl { operation_id, .. } => *operation_id
         }
     }
 
@@ -519,7 +617,8 @@ impl PresentationCommand {
             PresentationCommand::Open { show_id, .. }
             | PresentationCommand::Close { show_id, .. }
             | PresentationCommand::GoToSlide { show_id, .. }
-            | PresentationCommand::OpenRaster { show_id, .. } => *show_id
+            | PresentationCommand::OpenRaster { show_id, .. }
+            | PresentationCommand::VideoControl { show_id, .. } => *show_id
         }
     }
 
@@ -560,7 +659,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         chairman_control: bool,
         #[serde(default)]
-        chairman_ack: bool
+        chairman_ack: bool,
+        #[serde(default)]
+        video_show: bool
     },
     AuthResult {
         ok: bool,
@@ -596,7 +697,10 @@ pub enum ControllerToAgent {
         #[serde(default)]
         chairman_control: bool,
         #[serde(default)]
-        chairman_ack: bool
+        chairman_ack: bool,
+        /// Controller принимает сетевые команды и статусы видео 6.4.2.
+        #[serde(default)]
+        video_show: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -1131,5 +1235,66 @@ mod raster_protocol_tests {
             slide_sync: true,
             ..AgentCapabilities::default()
         }.supports_raster_show());
+    }
+
+    #[test]
+    fn video_control_and_status_roundtrip_with_legacy_defaults() {
+        let command = ControllerToAgent::PresentationCommand {
+            session_id: 5,
+            command: PresentationCommand::VideoControl {
+                operation_id: 71,
+                show_id: 9,
+                control: VideoControl::SetMuted(true)
+            }
+        };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&command).unwrap()).unwrap(), command);
+        let mut status = PresentationStatus::idle();
+        status.session_id = 5;
+        status.show_id = 9;
+        status.phase = PresentationPhase::Shown;
+        status.video = Some(VideoStatus {
+            generation: 3,
+            state: VideoPhase::Playing,
+            duration: Some(120.0),
+            position: Some(12.5),
+            muted_desired: true,
+            muted_confirmed: Some(true),
+            mute_error: None,
+            playback_error: None
+        });
+        let message = AgentToController::PresentationState { status: status.clone() };
+        let encoded = encode(&message).unwrap();
+        assert!(encoded.contains("\"video\""));
+        assert_eq!(decode_agent::<AgentToController>(&encoded).unwrap(), message);
+        let legacy = decode_agent::<AgentToController>(
+            r#"{"t":"PresentationState","status":{"session_id":1,"operation_id":2,"show_id":3,"phase":"shown","file":null,"error":null,"focus":"not_applicable"}}"#
+        ).unwrap();
+        let AgentToController::PresentationState { status } = legacy else { panic!("PresentationState expected") };
+        assert!(status.video.is_none());
+        assert_eq!(status.display_mode, DisplayMode::Native);
+    }
+
+    #[test]
+    fn video_capability_requires_explicit_video_show_and_old_agents_stay_unsupported() {
+        let old = AgentCapabilities {
+            remote_show: true,
+            file_transfer: true,
+            video: true,
+            remote_show_materials: vec![MaterialKind::PowerPoint, MaterialKind::Pdf, MaterialKind::Image],
+            ..AgentCapabilities::default()
+        };
+        assert!(!old.supports_video_show());
+        let new = AgentCapabilities {
+            video_show: true,
+            ..old.clone()
+        };
+        assert!(new.supports_video_show());
+        assert!(new.supports_remote_show(MaterialKind::Video));
+        assert!(!new.remote_show_materials.contains(&MaterialKind::Video));
+        let legacy_registered = decode_controller::<ControllerToAgent>(
+            r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#
+        ).unwrap();
+        let ControllerToAgent::Registered { video_show, .. } = legacy_registered else { panic!("Registered") };
+        assert!(!video_show);
     }
 }

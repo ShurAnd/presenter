@@ -452,6 +452,16 @@ impl ControllerHandle {
         self.send_presentation(targets, PresentationCommand::GoToSlide { operation_id, show_id, slide_number })
     }
 
+    pub fn video_control(
+        &self,
+        targets: Vec<(String, u64)>,
+        operation_id: u64,
+        show_id: u64,
+        control: super::protocol::VideoControl
+    ) -> Result<(), String> {
+        self.send_presentation(targets, PresentationCommand::VideoControl { operation_id, show_id, control })
+    }
+
     pub fn send_show_return(
         &self,
         agent_id: String,
@@ -1437,6 +1447,7 @@ async fn run_server(
                             let session = sessions.get(&id);
                             let current_session = session.map_or(0, |s| s.session_id);
                             let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
+                            let video_control = matches!(command, PresentationCommand::VideoControl { .. });
                             let raster_open =
                                 command.display_mode() == crate::material::DisplayMode::Raster;
                             let open_kind = match &command {
@@ -1453,6 +1464,7 @@ async fn run_server(
                                             kind.is_some_and(|kind| rec.capabilities.supports_remote_show(kind))
                                         })
                                         && (!needs_slide_sync || rec.capabilities.slide_sync)
+                                        && (!video_control || rec.capabilities.supports_video_show())
                                         && rec.session_id == current_session
                                 });
                             let rejection = if bound_session == 0 || session.is_none() {
@@ -1777,7 +1789,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -2047,7 +2059,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {

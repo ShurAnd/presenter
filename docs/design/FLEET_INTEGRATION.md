@@ -588,6 +588,27 @@ Open/Close, но не получает GoToSlide. Новый Agent не отпр
 расширением (`.pptx`/`.ppsx`). Технический долг и риски ревью Kimi —
 [`docs/backlog.md`](../backlog.md).
 
+## Удалённое видео 6.4.2
+
+- `AgentCapabilities.video_show` и одноимённое поле `HelloAck`/`Registered`
+  согласуются отдельно от `remote_show_materials`. Новый Agent не добавляет
+  `Video` в старый список материалов, поэтому старый Controller не начинает
+  удалённый видеопоказ.
+- `PresentationCommand::VideoControl { operation_id, show_id, control }`
+  передаёт абсолютные `Start/Pause/Resume/Stop/Restart/SetMuted`; подготовка
+  использует существующий `Open` с `FileMeta` видео. `Toggle` и `GoToSlide` для
+  видео не используются.
+- `PresentationStatus.video: Option<VideoStatus>` содержит поколение, состояние,
+  длительность/позицию (диагностика), desired/confirmed mute и ошибки. Поле
+  отсутствует у старых Agent; старый Controller игнорирует неизвестное поле.
+- Команда привязана к `session_id`, `show_id`, `operation_id` и проверяется
+  текущей авторизованной сессией. Повторные/старые `VideoControl` отсекаются
+  монотонной историей Agent; повторный `Restart` не сбрасывает позицию.
+- Controller отправляет видео-команды только при `supports_video_show()`.
+  Новый Agent со старым Controller получает `video_show=false`, не объявляет
+  видео и не отправляет типизированный статус.
+- Новые поля имеют `serde(default)`, Protocol 4 и `.fleet` 2 не изменены.
+
 ## Реестр
 
 `AgentRegistry` хранится в памяти GUI Controller. Запись: AgentId, имя, адрес,

@@ -66,6 +66,15 @@ pub(crate) enum VideoCommand {
     SetMuted(bool)
 }
 
+/// Последнее абсолютное намерение оператора. Поздние события движка не
+/// считаются подтверждением новой команды и корректируются по этому значению.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayIntent {
+    Play,
+    Pause,
+    Stop
+}
+
 #[allow(dead_code)] // полный контракт нужен 6.4.2; часть команд пока вызывается из тестов
 trait VideoBackend: Send {
     fn start(&self);
@@ -93,9 +102,13 @@ pub(crate) struct VideoRuntime {
     status: VideoRuntimeStatus,
     last_restart_operation: Option<u64>,
     muted_pending: Option<bool>,
-    /// Start/Resume/Restart уже отправлены; следующие Pos могут вывести runtime
-    /// из Ended/Stopped в Playing/Paused.
-    play_requested: bool,
+    /// Последнее абсолютное намерение Start/Resume, Pause или Stop.
+    intent: PlayIntent,
+    /// Start/Resume/Restart отправлен и ещё не подтверждён фактическим Playing.
+    play_pending: bool,
+    /// Корректирующая команда уже отправлена; ждём следующий Pos, чтобы не
+    /// заполнять очередь движка повторами.
+    correction_pending: bool,
     closed: bool
 }
 
@@ -145,7 +158,9 @@ impl VideoRuntime {
             },
             last_restart_operation: None,
             muted_pending: None,
-            play_requested: false,
+            intent: PlayIntent::Stop,
+            play_pending: false,
+            correction_pending: false,
             closed: false
         }
     }
@@ -173,6 +188,60 @@ impl VideoRuntime {
                 VideoEvent::Pos { pos, dur, playing } => {
                     self.status.position = Some(pos);
                     self.status.duration = Some(dur);
+                    // Поздний Pos не подтверждает новую команду. Если фактическое
+                    // воспроизведение противоречит последнему намерению оператора,
+                    // отправляем одну корректирующую команду и ждём следующий Pos.
+                    if !self.correction_pending && self.status.state != VideoRuntimeState::Preparing {
+                        match self.intent {
+                            PlayIntent::Play => {
+                                if playing {
+                                    self.play_pending = false;
+                                    self.correction_pending = false;
+                                } else if !self.play_pending
+                                    && matches!(
+                                        self.status.state,
+                                        VideoRuntimeState::Playing
+                                            | VideoRuntimeState::Paused
+                                            | VideoRuntimeState::Stopped
+                                            | VideoRuntimeState::Ended
+                                    )
+                                {
+                                    // Resume/Start уже отправлен и подтверждения
+                                    // ещё нет: ждём следующий Pos, не дублируем.
+                                    if let Ok(backend) = self.backend() {
+                                        backend.resume();
+                                        self.correction_pending = true;
+                                    }
+                                }
+                            }
+                            PlayIntent::Pause => {
+                                if !playing {
+                                    self.correction_pending = false;
+                                } else if matches!(
+                                    self.status.state,
+                                    VideoRuntimeState::Ready | VideoRuntimeState::Playing
+                                ) {
+                                    if let Ok(backend) = self.backend() {
+                                        backend.pause();
+                                        self.correction_pending = true;
+                                    }
+                                }
+                            }
+                            PlayIntent::Stop => {
+                                if !playing {
+                                    self.correction_pending = false;
+                                } else if matches!(
+                                    self.status.state,
+                                    VideoRuntimeState::Ready | VideoRuntimeState::Playing
+                                ) {
+                                    if let Ok(backend) = self.backend() {
+                                        backend.stop();
+                                        self.correction_pending = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let next = match self.status.state {
                         VideoRuntimeState::Preparing => VideoRuntimeState::Preparing,
                         VideoRuntimeState::Ready => {
@@ -181,24 +250,42 @@ impl VideoRuntime {
                         VideoRuntimeState::Playing | VideoRuntimeState::Paused => {
                             if playing { VideoRuntimeState::Playing } else { VideoRuntimeState::Paused }
                         }
-                        VideoRuntimeState::Ended | VideoRuntimeState::Stopped if self.play_requested => {
+                        VideoRuntimeState::Ended | VideoRuntimeState::Stopped
+                            if self.intent == PlayIntent::Play =>
+                        {
                             if playing { VideoRuntimeState::Playing } else { VideoRuntimeState::Paused }
                         }
                         other => other
                     };
-                    if matches!(next, VideoRuntimeState::Playing | VideoRuntimeState::Paused) {
-                        self.play_requested = false;
-                    }
                     self.set_state(next, &mut events);
                 }
                 VideoEvent::Ended => {
                     self.status.position = Some(0.0);
-                    self.play_requested = false;
-                    self.set_state(VideoRuntimeState::Ended, &mut events);
+                    if self.intent == PlayIntent::Play
+                        && self.play_pending
+                        && self.status.state == VideoRuntimeState::Playing
+                    {
+                        // Завершение прежнего проигрывания, пока Restart ещё не
+                        // подтверждён. Не превращаем это в окончательный Ended.
+                        self.correction_pending = false;
+                    } else {
+                        self.intent = PlayIntent::Stop;
+                        self.play_pending = false;
+                        self.correction_pending = false;
+                        self.set_state(VideoRuntimeState::Ended, &mut events);
+                    }
                 }
                 VideoEvent::Stopped => {
                     self.status.position = Some(0.0);
-                    self.play_requested = false;
+                    if self.intent == PlayIntent::Play && self.play_pending {
+                        // Stop завершился раньше следующего Start; ждём Pos и
+                        // продолжаем добиваться последнего намерения Play.
+                        self.correction_pending = false;
+                    } else {
+                        self.intent = PlayIntent::Stop;
+                        self.play_pending = false;
+                        self.correction_pending = false;
+                    }
                     self.set_state(VideoRuntimeState::Stopped, &mut events);
                 }
                 VideoEvent::Mute { desired, confirmed, error } => {
@@ -211,7 +298,9 @@ impl VideoRuntime {
                 }
                 VideoEvent::Error(error) => {
                     self.status.error = Some(error);
-                    self.play_requested = false;
+                    self.intent = PlayIntent::Stop;
+                    self.play_pending = false;
+                    self.correction_pending = false;
                     self.set_state(VideoRuntimeState::Failed, &mut events);
                 }
                 VideoEvent::Closed => {
@@ -254,9 +343,15 @@ impl VideoRuntime {
         self.usable()?;
         match self.status.state {
             VideoRuntimeState::Preparing => Err("видео ещё готовится".into()),
-            VideoRuntimeState::Playing => Ok(()),
+            VideoRuntimeState::Playing
+                if self.intent == PlayIntent::Play && !self.play_pending =>
+            {
+                Ok(())
+            }
             _ => {
-                self.play_requested = true;
+                self.intent = PlayIntent::Play;
+                self.play_pending = true;
+                self.correction_pending = false;
                 self.backend()?.start();
                 Ok(())
             }
@@ -268,9 +363,15 @@ impl VideoRuntime {
         match self.status.state {
             VideoRuntimeState::Playing => {
                 self.backend()?.pause();
+                self.intent = PlayIntent::Pause;
+                self.play_pending = false;
+                self.correction_pending = false;
                 Ok(())
             }
             VideoRuntimeState::Ready | VideoRuntimeState::Paused | VideoRuntimeState::Stopped | VideoRuntimeState::Ended => {
+                self.intent = PlayIntent::Pause;
+                self.play_pending = false;
+                self.correction_pending = false;
                 Ok(())
             }
             VideoRuntimeState::Preparing => Err("видео ещё готовится".into()),
@@ -281,23 +382,35 @@ impl VideoRuntime {
     pub(crate) fn resume(&mut self) -> Result<(), String> {
         self.usable()?;
         match self.status.state {
-            VideoRuntimeState::Playing => Ok(()),
-            VideoRuntimeState::Ready | VideoRuntimeState::Paused | VideoRuntimeState::Stopped | VideoRuntimeState::Ended => {
-                self.play_requested = true;
-                self.backend()?.resume();
+            VideoRuntimeState::Playing
+                if self.intent == PlayIntent::Play && !self.play_pending =>
+            {
                 Ok(())
             }
             VideoRuntimeState::Preparing => Err("видео ещё готовится".into()),
+            VideoRuntimeState::Ready
+            | VideoRuntimeState::Paused
+            | VideoRuntimeState::Stopped
+            | VideoRuntimeState::Ended
+            | VideoRuntimeState::Playing => {
+                self.backend()?.resume();
+                self.intent = PlayIntent::Play;
+                self.play_pending = true;
+                self.correction_pending = false;
+                Ok(())
+            }
             _ => Err("видео нельзя продолжить".into())
         }
     }
 
     pub(crate) fn stop(&mut self) -> Result<(), String> {
         self.usable()?;
+        self.intent = PlayIntent::Stop;
+        self.play_pending = false;
         if matches!(self.status.state, VideoRuntimeState::Stopped | VideoRuntimeState::Ended) {
             return Ok(());
         }
-        self.play_requested = false;
+        self.correction_pending = false;
         self.backend()?.stop();
         Ok(())
     }
@@ -313,7 +426,9 @@ impl VideoRuntime {
         if operation_id != 0 {
             self.last_restart_operation = Some(operation_id);
         }
-        self.play_requested = true;
+        self.intent = PlayIntent::Play;
+        self.play_pending = true;
+        self.correction_pending = false;
         self.backend()?.restart();
         Ok(())
     }
@@ -502,6 +617,87 @@ mod tests {
         t.runtime.poll();
         t.runtime.resume().unwrap();
         assert_eq!(commands(&t), vec![MockCommand::Start, MockCommand::Pause, MockCommand::Resume]);
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Playing);
+    }
+
+    #[test]
+    fn pause_before_start_confirmation_applies_after_playing_event() {
+        let mut t = runtime(false);
+        ready(&mut t);
+        t.runtime.start().unwrap();
+        t.runtime.pause().unwrap();
+        assert_eq!(commands(&t), vec![MockCommand::Start], "пауза до Playing не запускает второй playback");
+        t.events.send(VideoEvent::Pos { pos: 0.1, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
+        assert_eq!(commands(&t), vec![MockCommand::Start, MockCommand::Pause]);
+        t.events.send(VideoEvent::Pos { pos: 0.2, dur: 10.0, playing: false }).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Paused);
+    }
+
+    #[test]
+    fn resume_before_pause_confirmation_keeps_last_intent_playing() {
+        let mut t = runtime(false);
+        ready(&mut t);
+        t.runtime.start().unwrap();
+        t.events.send(VideoEvent::Pos { pos: 0.1, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
+        t.runtime.pause().unwrap();
+        t.runtime.resume().unwrap();
+        assert_eq!(
+            commands(&t),
+            vec![MockCommand::Start, MockCommand::Pause, MockCommand::Resume],
+            "Resume после неподтверждённой паузы не должен молча теряться"
+        );
+        t.events.send(VideoEvent::Pos { pos: 0.2, dur: 10.0, playing: false }).unwrap();
+        t.runtime.poll();
+        assert_eq!(
+            t.runtime.intent,
+            PlayIntent::Play,
+            "поздняя пауза не отменяет последнее намерение Resume"
+        );
+        t.events.send(VideoEvent::Pos { pos: 0.3, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Playing);
+    }
+
+    #[test]
+    fn start_after_stop_before_confirmation_wins() {
+        let mut t = runtime(false);
+        ready(&mut t);
+        t.runtime.start().unwrap();
+        t.runtime.stop().unwrap();
+        t.runtime.start().unwrap();
+        assert_eq!(
+            commands(&t),
+            vec![MockCommand::Start, MockCommand::Stop, MockCommand::Start],
+            "Start после Stop не должен игнорироваться из-за прежнего Playing"
+        );
+        t.events.send(VideoEvent::Stopped).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Stopped);
+        t.events.send(VideoEvent::Pos { pos: 0.1, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Playing);
+    }
+
+    #[test]
+    fn stale_ended_does_not_cancel_restart_intent() {
+        let mut t = runtime(false);
+        ready(&mut t);
+        t.runtime.start().unwrap();
+        t.events.send(VideoEvent::Pos { pos: 1.0, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
+        t.runtime.restart(3).unwrap();
+        t.events.send(VideoEvent::Ended).unwrap();
+        t.runtime.poll();
+        assert_eq!(
+            t.runtime.status().state,
+            VideoRuntimeState::Playing,
+            "Ended прежнего проигрывания не отменяет новый Restart"
+        );
+        t.events.send(VideoEvent::Pos { pos: 0.1, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
         assert_eq!(t.runtime.status().state, VideoRuntimeState::Playing);
     }
 

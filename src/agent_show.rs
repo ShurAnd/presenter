@@ -40,6 +40,8 @@ struct AgentPresentation {
     image_release: Option<Receiver<()>>,
     raster_release: Option<Receiver<()>>,
     video_release: Option<Receiver<()>>,
+    /// Монотонная защита сетевых VideoControl от повторов и старых операций.
+    video_last_operation: u64,
     /// Ошибка открытия/закрытия. Показ с ошибкой не освобождает файл до
     /// подтверждённого `Closed`.
     failure: Option<String>,
@@ -79,6 +81,7 @@ impl AgentPresentation {
             image_release: None,
             raster_release: None,
             video_release: None,
+            video_last_operation: 0,
             failure: None,
         }
     }
@@ -651,6 +654,57 @@ impl AgentShow {
             PresentationCommand::GoToSlide { operation_id, show_id, slide_number } => {
                 self.go_to_slide(session_id, operation_id, show_id, slide_number, agent)
             }
+            PresentationCommand::VideoControl { operation_id, show_id, control } => {
+                self.video_control(session_id, operation_id, show_id, control, agent)
+            }
+        }
+    }
+
+    fn video_control(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        control: crate::fleet::protocol::VideoControl,
+        agent: &AgentHandle
+    ) {
+        let Some(current) = self.current.as_ref() else {
+            agent.reject_presentation(session_id, operation_id, show_id, "видео не открыто".into());
+            return;
+        };
+        if current.kind != MaterialKind::Video || current.show_id != show_id || current.closing {
+            agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к текущему видео".into());
+            return;
+        }
+        if operation_id == 0 {
+            agent.reject_presentation(session_id, operation_id, show_id, "нулевой идентификатор операции".into());
+            return;
+        }
+        // Монотонная история операций видео: повтор и любая более старая команда
+        // не должны менять уже более новое намерение. Хранится только последний
+        // номер — этого достаточно для строго возрастающих operation_id.
+        if operation_id <= current.video_last_operation {
+            jlog!(
+                "[AgentShow] VIDEO_STALE_COMMAND operation={operation_id} last={} show={show_id}",
+                current.video_last_operation
+            );
+            return;
+        }
+        self.current.as_mut().expect("current checked").video_last_operation = operation_id;
+        let command = match control {
+            crate::fleet::protocol::VideoControl::Start => agent_video::VideoCommand::Start,
+            crate::fleet::protocol::VideoControl::Pause => agent_video::VideoCommand::Pause,
+            crate::fleet::protocol::VideoControl::Resume => agent_video::VideoCommand::Resume,
+            crate::fleet::protocol::VideoControl::Stop => agent_video::VideoCommand::Stop,
+            crate::fleet::protocol::VideoControl::Restart => {
+                agent_video::VideoCommand::Restart { operation_id }
+            }
+            crate::fleet::protocol::VideoControl::SetMuted(muted) => {
+                agent_video::VideoCommand::SetMuted(muted)
+            }
+        };
+        if let Err(error) = self.video_command(command) {
+            agent.reject_presentation(session_id, operation_id, show_id, error);
         }
     }
 
@@ -1479,6 +1533,19 @@ impl AgentShow {
         self.status.focus = PresentationFocus::NotApplicable;
         self.status.display_mode = display_mode;
         self.status.error = None;
+        if kind == MaterialKind::Video {
+            let video = self.status.video.get_or_insert_with(|| crate::fleet::protocol::VideoStatus {
+                generation: current.com_gen,
+                state: crate::fleet::protocol::VideoPhase::Closing,
+                duration: None,
+                position: None,
+                muted_desired: false,
+                muted_confirmed: None,
+                mute_error: None,
+                playback_error: None,
+            });
+            video.state = crate::fleet::protocol::VideoPhase::Closing;
+        }
         self.dirty = true;
         if need_post {
             if display_mode == DisplayMode::Raster {
@@ -2161,6 +2228,31 @@ impl AgentShow {
         }
     }
 
+    fn video_protocol_status(status: &agent_video::VideoRuntimeStatus) -> crate::fleet::protocol::VideoStatus {
+        use agent_video::VideoRuntimeState as S;
+        use crate::fleet::protocol::VideoPhase as P;
+        crate::fleet::protocol::VideoStatus {
+            generation: status.generation,
+            state: match status.state {
+                S::Preparing => P::Preparing,
+                S::Ready => P::Ready,
+                S::Playing => P::Playing,
+                S::Paused => P::Paused,
+                S::Stopped => P::Stopped,
+                S::Ended => P::Ended,
+                S::Closing => P::Closing,
+                S::Closed => P::Closed,
+                S::Failed => P::Failed,
+            },
+            duration: status.duration,
+            position: status.position,
+            muted_desired: status.muted_desired,
+            muted_confirmed: status.muted_confirmed,
+            mute_error: status.mute_error.clone(),
+            playback_error: status.error.clone(),
+        }
+    }
+
     fn start_video(&mut self, gen: u64) {
         let Some(current) = self.current.as_mut() else { return };
         if current.closing || current.open_started {
@@ -2177,6 +2269,7 @@ impl AgentShow {
         ) {
             Ok(runtime) => {
                 current.open_started = true;
+                self.status.video = Some(Self::video_protocol_status(runtime.status()));
                 self.video = Some(runtime);
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
@@ -2192,6 +2285,7 @@ impl AgentShow {
         let Some(mut runtime) = self.video.take() else { return };
         let events = runtime.poll();
         let runtime_status = runtime.status().clone();
+        self.status.video = Some(Self::video_protocol_status(&runtime_status));
         self.video = Some(runtime);
         for event in events {
             match event {
@@ -2326,6 +2420,12 @@ impl AgentShow {
     fn tick(&mut self, ctx: &egui::Context) {
         let Some(current) = self.current.as_ref() else { return };
         if current.kind == MaterialKind::Video {
+            // Новый VideoRuntime не стартует, пока не подтверждено освобождение
+            // предыдущего показа: иначе два движка/окна пересекаются.
+            if self.finishing.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
             let gen = current.com_gen;
             if !current.open_started {
                 self.start_video(gen);
@@ -3073,6 +3173,16 @@ impl AgentShow {
         }
     }
 
+    /// Тестовый локальный цикл видео без egui-окна/сцены.
+    #[cfg(test)]
+    pub(crate) fn poll_video_test(&mut self) {
+        self.poll_resolve();
+        self.poll_video();
+        self.poll_video_release();
+        self.promote_queued();
+        self.tick(&egui::Context::default());
+    }
+
     pub(crate) fn stop_async(&mut self) -> Option<Receiver<()>> {
         self.stopping = true;
         self.reset_goto();
@@ -3260,6 +3370,70 @@ mod tests {
         show.current = Some(a);
         show.reject_new(1, 99, file("b.pptx", 'b'), "conflict".into());
         assert!(show.current.is_some(), "конфликт не должен вытеснять уже показанный материал");
+    }
+
+    #[test]
+    fn video_controls_are_bound_to_show_and_bounded_operation_history() {
+        let (events_tx, _events_rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events_tx,
+            Arc::new(|| {}),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        let mut current = current(1, 10, file("clip.mp4", 'a'));
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        let (runtime, events, commands) = agent_video::test_runtime(20, &"a".repeat(64), false);
+        show.video = Some(runtime);
+        events.send(video::VideoEvent::Ready(10.0)).unwrap();
+        show.poll_video();
+
+        show.video_control(1, 5, 10, crate::fleet::protocol::VideoControl::Start, &agent);
+        assert_eq!(commands.lock().unwrap().clone(), vec!["start"]);
+        events.send(video::VideoEvent::Pos { pos: 1.0, dur: 10.0, playing: true }).unwrap();
+        show.poll_video();
+        show.video_control(1, 5, 10, crate::fleet::protocol::VideoControl::Pause, &agent);
+        assert_eq!(
+            commands.lock().unwrap().clone(),
+            vec!["start"],
+            "повторная доставка той же operation_id не исполняется"
+        );
+        show.video_control(1, 4, 10, crate::fleet::protocol::VideoControl::Stop, &agent);
+        assert_eq!(
+            commands.lock().unwrap().clone(),
+            vec!["start"],
+            "старая operation_id после новой не исполняется"
+        );
+        show.video_control(1, 6, 10, crate::fleet::protocol::VideoControl::Pause, &agent);
+        events.send(video::VideoEvent::Pos { pos: 1.0, dur: 10.0, playing: false }).unwrap();
+        show.poll_video();
+        assert_eq!(commands.lock().unwrap().clone(), vec!["start", "pause"]);
+        show.video_control(1, 7, 11, crate::fleet::protocol::VideoControl::Stop, &agent);
+        assert_eq!(
+            commands.lock().unwrap().clone(),
+            vec!["start", "pause"],
+            "команда другого show_id отклоняется"
+        );
+    }
+
+    #[test]
+    fn new_video_waits_for_previous_runtime_release() {
+        let mut show = empty_show();
+        let mut old = current(1, 9, file("old.pptx", 'b'));
+        old.open_started = true;
+        old.closing = true;
+        show.finishing = Some(old);
+        let mut new = current(2, 10, file("clip.mp4", 'a'));
+        new.path = Some(PathBuf::from("C:\\agent-cache\\clip.mp4"));
+        show.current = Some(new);
+        show.tick(&egui::Context::default());
+        assert!(show.video.is_none(), "видео не стартует до освобождения прежнего runtime");
+        assert!(!show.current.as_ref().unwrap().open_started);
     }
 
     #[test]
