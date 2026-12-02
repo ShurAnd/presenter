@@ -40,6 +40,7 @@ fn stage12_native_video_play_end_rearm_and_replay() {
                 if ended == 1 { video.play(); }
             }
             Ok(VideoEvent::Error(message)) => panic!("Video engine failed: {message}"),
+            Ok(_) => {}
             Err(e) => panic!("Video playback did not finish twice: {e}"),
         }
     }
@@ -129,6 +130,7 @@ fn stage16_native_video_repeat_loops_then_stops_cleanly() {
             Ok(VideoEvent::Error(e)) => panic!("repeat playback failed: {e}"),
             Ok(VideoEvent::Ended) => panic!("repeat mode emitted Ended instead of looping"),
             Ok(VideoEvent::Ready(_)) => panic!("duplicate Ready during repeat"),
+            Ok(_) => {}
             Err(e) => panic!("video did not loop before deadline: {e}"),
         }
     }
@@ -236,6 +238,7 @@ fn stage14_native_video_invalid_media_then_valid_recovery() {
         }
         Ok(VideoEvent::Ready(_)) => panic!("invalid media unexpectedly became ready"),
         Ok(VideoEvent::Pos { .. }) | Ok(VideoEvent::Ended) => panic!("invalid media emitted playback events before Error"),
+        Ok(_) => {}
         Err(e) => panic!("invalid media did not produce a bounded error event: {e}"),
     }
     drop(invalid);
@@ -265,6 +268,7 @@ fn stage14_native_video_invalid_media_then_valid_recovery() {
                 break;
             }
             Ok(VideoEvent::Error(message)) => panic!("valid video failed after invalid input: {message}"),
+            Ok(_) => {}
             Err(e) => panic!("valid video did not recover and finish playback: {e}"),
         }
     }

@@ -1,10 +1,10 @@
 # STAGE6_PROGRESS — накопительный журнал этапа 6
 
 Дата начала: 30.11.2026; 6.2 завершён 01.12.2026, 6.3 — 01.12.2026,
-6.6 — 01.12.2026 в сокращённом объёме. Версия приложения 3.2.0,
-Fleet Protocol 4, `.fleet` 2. Этапы 6.1–6.3 **ВЫПОЛНЕНЫ**; 6.6
-**ВЫПОЛНЕН (СОКРАЩЁННЫЙ ОБЪЁМ)**; 6.4/6.5 отложены. Общая контрольная
-точка перенесена после этапа 7 и GUI.
+6.6 — 01.12.2026 в сокращённом объёме, 6.4.1 — 02.12.2026. Версия приложения
+3.2.0, Fleet Protocol 4, `.fleet` 2. Этапы 6.1–6.3 **ВЫПОЛНЕНЫ**; 6.6
+**ВЫПОЛНЕН (СОКРАЩЁННЫЙ ОБЪЁМ)**; 6.4.1 **ВЫПОЛНЕН**, сетевые 6.4.2–6.4.4 и
+6.5 не начаты. Общая контрольная точка перенесена после этапа 7 и GUI.
 
 ## Исходное состояние
 
@@ -32,8 +32,8 @@ Fleet Protocol 4, `.fleet` 2. Этапы 6.1–6.3 **ВЫПОЛНЕНЫ**; 6.6
 | 6.1 — общая архитектура удалённого показа | ВЫПОЛНЕН | контракты форматов, capability, целевая регрессия и реальный PowerPoint smoke PASS |
 | 6.2 — удалённый PDF | **ВЫПОЛНЕН** | runtime/preview/UI завершены; REVIEW01–07 закрыты; реальный PDF Open/навигация/закрытие PASS |
 | 6.3 — удалённые изображения | **ВЫПОЛНЕН** | PNG/JPEG/BMP/WebP, Single, async decode, preview и оператор; реальный smoke PASS |
-| 6.4 — удалённое видео | **ОТЛОЖЕН** | перенесён на срок после 6.6/этапа 7; локальное видео не менялось |
-| 6.5 — удалённое аудио | **ОТЛОЖЕН** | перенесён вместе с 6.4; локальное аудио не менялось |
+| 6.4 — удалённое видео | **6.4.1 ВЫПОЛНЕН** | абсолютные команды, mute, Agent `VideoRuntime`; 6.4.2 сеть, 6.4.3 GUI, 6.4.4 председатель/восстановление не начаты |
+| 6.5 — удалённое аудио | **ОТЛОЖЕН** | перенесён после 6.4; локальное аудио не менялось |
 | 6.6 — интеграция и приёмка | **ВЫПОЛНЕН (СОКРАЩЁННЫЙ ОБЪЁМ)** | PDF-кэш и ImageRuntime проверены; короткий smoke PASS; полная регрессия/Release — после этапа 7 и GUI |
 
 ## Журнал
@@ -368,8 +368,92 @@ PDF/Image. Блокирующих дефектов не выявлено; арх
 
 - Полный `cargo test`, Release, Clippy, audit, Vinteo, Fleet Lab 2/10 и
   расширенная приёмка.
-- 6.4 (видео) и 6.5 (аудио).
+- 6.4.2–6.4.4 (сеть/GUI/председатель и восстановление видео) и 6.5 (аудио).
 - Физические Agent/планшеты, сеть, многомониторность, 125/150 %, длительная
   нагрузка и визуальная приёмка GUI.
 
 Следующий этап — 7; самостоятельно не начинать.
+
+### 6.4.1 — видеодвижок и Agent VideoRuntime
+
+Дата: 02.12.2026. Исходный HEAD: `2f0c06d`. Версия 3.2.0, Fleet Protocol 4,
+`.fleet` 2 не изменялись; публичная Fleet capability видео не добавлялась.
+
+#### Что реализовано
+
+- `src/video.rs`: абсолютные команды `Pause`, `Resume`, `Stop`, `Restart`,
+  `SetMuted`; `start_prepared` для подготовки без playback; события `Stopped`,
+  `Mute` и `Closed`; `Closed` отправляется только после уничтожения окна,
+  Player/движка и `CoUninitialize`.
+- `src/player.rs`/Classic не переведены на новые команды; существующие
+  Start/Toggle/Repeat/Seek/Quit сохранены. Классический видеопоказ проверен
+  отдельным native-тестом.
+- libmpv mute — через собственное свойство `mute` с чтением подтверждения;
+  MFPlay — `SetMute`/`GetMute`; системная громкость Windows не затрагивается.
+- `src/agent_video.rs`: состояния Preparing/Ready/Playing/Paused/Stopped/Ended/
+  Closing/Closed/Failed, фактическая позиция/длительность, desired/confirmed
+  mute и ошибка. `Restart` дедуплицируется по `operation_id`; Start/Pause/Resume
+  абсолютные; ошибка mute не выдаётся за подтверждение и не останавливает видео.
+- `src/agent_show.rs`: поле `video`, `open` диспетчеризует `MaterialKind::Video`,
+  `start_video`/`poll_video`, `video_command`/`video_status` как локальный
+  контракт 6.4.1, `video_release`, закрытие через подтверждённый `Closed`,
+  pin файла до фактического освобождения, интеграция в `stop_async`
+  (ShutdownBarrier).
+- Видео использует существующий `Video` (libmpv/MFPlay), окно сцены, TopMost,
+  background и window guard; второго движка/оконной подсистемы нет.
+- Звук по умолчанию включён; `start_prepared` применяет mute до первого кадра.
+
+#### Автоматические проверки
+
+- `agent_video::` — **10 passed, 3 ignored** (ignored — реальные native
+  libmpv/MFPlay сценарии).
+- `agent_show::` — **58 passed, 1 ignored**, включая Close до worker, pin до
+  Closed, потерю release, Video→Video/PDF, shutdown и подтверждение Closed.
+- `video::flow_tests::` — **9 passed**; `agent_video::` — **10 passed,
+  3 ignored**.
+- `commands::flow_tests::` — 262 passed; `player::` — 14 passed; `audio::` —
+  6 passed; регрессии Agent PDF/Image/Raster — 8/3/7 passed.
+- `cargo check --all-targets` — PASS; `git diff --check` — PASS;
+  `scan_ui_symbols.py` — PASS.
+
+#### Реальный Windows smoke
+
+- libmpv, `tests/fixtures/3.0/video_10s.mp4`: Prepare → Ready без playback,
+  Start → Playing, Pause → Paused, Resume → Playing, Mute/Unmute, Restart,
+  Stop → Stopped, Close → Closed — PASS.
+- MFPlay (`PRESENTATOR_VIDEO=mf`) — тот же сценарий PASS; фактическое звуковое
+  подтверждение на слух — **SKIP**, проверено только состояние mute движка.
+- libmpv/MFPlay natural Ended без автоповтора — PASS.
+- libmpv/MFPlay повреждённый медиафайл → Failed без Ready/Playing — PASS.
+- `stage87_native_video_repeated_open_close_releases_windows_and_file` — PASS
+  (окна/файл освобождены), Classic `stage12_native_video_play_end_rearm_and_replay`
+  — PASS.
+- Полный Agent GUI smoke с видеоматериалом через Fleet — **SKIP**: сетевые
+  команды 6.4.1 ещё не реализованы; проверен локальный runtime-контракт.
+
+#### Native video z-order
+
+До и после изменений тест
+`video::win::layer_tests::stage18_native_video_stays_above_stage_and_loop_spare`
+воспроизводимо **FAIL**: `GW_HWNDPREV` stage не равен ожидаемому video HWND.
+TopMost-проверка не ослаблялась, тест не менялся. Новый VideoRuntime реально
+прошёл playback/close, но z-order требует отдельного расследования (O75-01).
+
+#### Файлы и ограничения
+
+- Изменены: `src/video.rs`, `src/agent_video.rs`, `src/agent_show.rs`,
+  `src/main.rs`, `src/video_flow_tests.rs`, `src/video_stage12_native_tests.rs`,
+  документация.
+- Нет сетевых сообщений, GUI-команд, председателя, reconnect-восстановления
+  видео (6.4.2–6.4.4), удалённого аудио (6.5), seek/временной синхронизации.
+- Полная регрессия, Clippy, audit, Vinteo и физические Agent не запускались.
+
+#### Release
+
+`scripts/build_release.ps1 -SkipTests` — PASS; `target\release\presentator.exe`,
+**79 515 648 байт**, SHA-256
+`a5f1cea218ea7fb0e6f00d45021265e54c944939e93630f266693056554d2fc2`.
+Регистрационный Fleet Lab smoke с двумя Agent (`-Port 16957`) — PASS; это не
+проверка сетевых команд видео.
+
+Коммит 6.4.1: `feat: добавить Agent VideoRuntime и абсолютное управление видео 6.4.1`.

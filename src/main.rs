@@ -5,6 +5,7 @@ mod agent_image;
 mod agent_pdf;
 mod agent_raster;
 mod agent_show;
+mod agent_video;
 mod background;
 mod commands;
 mod config;

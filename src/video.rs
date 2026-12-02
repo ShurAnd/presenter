@@ -29,6 +29,12 @@ pub enum VideoEvent {
     /// Видео доиграло до конца. Окно уже ушло под сцену, видео перемотано в начало и стоит на паузе —
     /// снова готово к запуску (без повторной загрузки).
     Ended,
+    /// Явная остановка: окно ушло под сцену, позиция сброшена, звук остановлен.
+    Stopped,
+    /// Подтверждение фактического состояния звука после SetMuted.
+    Mute { desired: bool, confirmed: Option<bool>, error: Option<String> },
+    /// Worker действительно освободил окно, движок и файловые ресурсы.
+    Closed,
     Error(String),
 }
 
@@ -37,6 +43,11 @@ enum VCmd {
     Raise,
     Repeat(bool),
     Toggle,
+    Pause,
+    Resume,
+    Stop,
+    Restart,
+    SetMuted(bool),
     Seek(f64),
     SeekTo(f64),
     Quit,
@@ -54,9 +65,27 @@ impl Video {
     /// `rect` — монитор для показа (физические пиксели); None — основной монитор.
     /// `repeat` — по окончании начинать заново (иначе — под сцену и в начало, ждать «старт»).
     pub fn start(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, repeat: bool, on_event: impl Fn(VideoEvent) + Send + 'static) -> Video {
+        Self::start_inner(src, windowed, rect, repeat, false, on_event)
+    }
+
+    /// Подготовить видео без запуска. `muted` применяется до первого кадра и
+    /// подтверждается событием `Mute`; сама подготовка не начинает playback.
+    pub fn start_prepared(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, muted: bool, on_event: impl Fn(VideoEvent) + Send + 'static) -> Video {
+        Self::start_inner(src, windowed, rect, false, muted, on_event)
+    }
+
+    fn start_inner(
+        src: &Path,
+        windowed: bool,
+        rect: Option<(i32, i32, i32, i32)>,
+        repeat: bool,
+        muted: bool,
+        on_event: impl Fn(VideoEvent) + Send + 'static
+    ) -> Video {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = tx.send(VCmd::Repeat(repeat));
+        let _ = tx.send(VCmd::SetMuted(muted));
         #[cfg(windows)]
         {
             let (id_tx, id_rx) = channel();
@@ -69,8 +98,9 @@ impl Video {
         }
         #[cfg(not(windows))]
         {
-            let _ = (src, windowed, rect, rx);
+            let _ = (src, windowed, rect, rx, muted);
             on_event(VideoEvent::Error("видео поддерживается только в Windows".into()));
+            on_event(VideoEvent::Closed);
             Video { tx, cancel }
         }
     }
@@ -108,6 +138,41 @@ impl Video {
 
     pub fn seek_to(&self, secs: f64) {
         self.send(VCmd::SeekTo(secs));
+    }
+
+    /// Абсолютная пауза: повторный вызов не возобновляет видео.
+    #[allow(dead_code)] // публичный контракт 6.4.2; используется AgentVideoRuntime
+    pub fn pause(&self) {
+        self.send(VCmd::Pause);
+    }
+
+    /// Абсолютное продолжение: повторный вызов не ставит видео на паузу.
+    #[allow(dead_code)]
+    pub fn resume(&self) {
+        self.send(VCmd::Resume);
+    }
+
+    /// Остановить воспроизведение, вернуть фон и подготовить начало.
+    #[allow(dead_code)]
+    pub fn stop(&self) {
+        self.send(VCmd::Stop);
+    }
+
+    /// Начать с начала. Идемпотентность по operation_id обеспечивает Agent
+    /// VideoRuntime; сам движок выполняет явный restart.
+    #[allow(dead_code)]
+    pub fn restart(&self) {
+        self.send(VCmd::Restart);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_muted(&self, muted: bool) {
+        self.send(VCmd::SetMuted(muted));
+    }
+
+    /// Запросить закрытие и подтверждение `Closed` от worker.
+    pub fn close(&self) {
+        self.send(VCmd::Quit);
     }
 }
 
@@ -170,10 +235,14 @@ mod win {
     trait Engine {
         fn tick(&mut self) -> Tick;
         fn play(&mut self);
+        fn pause(&mut self);
         fn toggle(&mut self);
         fn seek(&mut self, secs: f64, relative: bool);
         /// После конца: пауза и на `at` секунд от начала — снова готово к запуску.
         fn rearm(&mut self, at: f64);
+        /// Применить mute и вернуть фактически подтверждённое значение.
+        fn set_muted(&mut self, muted: bool) -> Result<bool, String>;
+        fn is_playing(&self) -> Option<bool>;
         /// Курсор над видео: виден при движении (сам прячется) или всегда скрыт.
         fn set_cursor(&mut self, _on: bool) {}
     }
@@ -248,6 +317,10 @@ mod win {
             let _ = self.mpv.set("pause", "no");
         }
 
+        fn pause(&mut self) {
+            let _ = self.mpv.set("pause", "yes");
+        }
+
         fn toggle(&mut self) {
             let _ = self.mpv.command(&["cycle", "pause"]);
         }
@@ -266,6 +339,17 @@ mod win {
             // `exact` — точно на этот момент, а не на ближайший опорный кадр.
             let _ = self.mpv.set("pause", "yes");
             let _ = self.mpv.command(&["seek", &format!("{at:.3}"), "absolute+exact"]);
+        }
+
+        fn set_muted(&mut self, muted: bool) -> Result<bool, String> {
+            self.mpv.set("mute", if muted { "yes" } else { "no" })?;
+            self.mpv
+                .get_flag("mute")
+                .ok_or_else(|| "libmpv не подтвердил состояние mute".to_string())
+        }
+
+        fn is_playing(&self) -> Option<bool> {
+            self.mpv.get_flag("pause").map(|paused| !paused)
         }
 
     }
@@ -341,6 +425,12 @@ mod win {
             }
         }
 
+        fn pause(&mut self) {
+            unsafe {
+                let _ = self.player.Pause();
+            }
+        }
+
         fn toggle(&mut self) {
             unsafe {
                 if self.player.GetState().ok() == Some(MFP_MEDIAPLAYER_STATE_PLAYING) {
@@ -368,6 +458,27 @@ mod win {
             unsafe {
                 let _ = self.player.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from((at * 1e7) as i64));
                 let _ = self.player.Pause();
+            }
+        }
+
+        fn set_muted(&mut self, muted: bool) -> Result<bool, String> {
+            unsafe {
+                self.player
+                    .SetMute(windows::Win32::Foundation::BOOL::from(muted))
+                    .map_err(|error| format!("MFPlay SetMute: {error}"))?;
+                self.player
+                    .GetMute()
+                    .map(|value| value.as_bool())
+                    .map_err(|error| format!("MFPlay GetMute: {error}"))
+            }
+        }
+
+        fn is_playing(&self) -> Option<bool> {
+            unsafe {
+                self.player
+                    .GetState()
+                    .ok()
+                    .map(|state| state == MFP_MEDIAPLAYER_STATE_PLAYING)
             }
         }
     }
@@ -524,9 +635,12 @@ mod win {
             Tick::default()
         }
         fn play(&mut self) {}
+        fn pause(&mut self) {}
         fn toggle(&mut self) {}
         fn seek(&mut self, _: f64, _: bool) {}
         fn rearm(&mut self, _: f64) {}
+        fn set_muted(&mut self, _: bool) -> Result<bool, String> { Ok(false) }
+        fn is_playing(&self) -> Option<bool> { None }
     }
 
     const OPEN_CANCELLED: &str = "video open cancelled";
@@ -588,6 +702,8 @@ mod win {
                 Err(e) => on_event(VideoEvent::Error(e)),
             }
             CoUninitialize();
+            // Подтверждение после уничтожения Player/окна/движка и CoUninitialize.
+            on_event(VideoEvent::Closed);
         }
     }
 
@@ -601,6 +717,9 @@ mod win {
         let timer = SetTimer(None, 0, TICK_MS, None);
         let mut stage_hwnd = HWND::default();
         let (mut started, mut repeat) = (false, false);
+        let mut muted = false;
+        let mut stop_pending = false;
+        let mut restart_pending = false;
         // Режим курсора — как выбран сейчас; меняется на лету (проверяем на каждом такте).
         let mut cursor = SHOW_CURSOR.load(Ordering::SeqCst);
         main.engine.set_cursor(cursor);
@@ -623,6 +742,62 @@ mod win {
                             started = true;
                             raise_playing_window(main.hwnd);
                             main.engine.play();
+                        }
+                        VCmd::Pause if main.ready && started => {
+                            if main.engine.is_playing() != Some(false) {
+                                main.engine.pause();
+                            }
+                        }
+                        VCmd::Resume if main.ready => {
+                            started = true;
+                            raise_playing_window(main.hwnd);
+                            main.engine.play();
+                        }
+                        VCmd::Stop => {
+                            restart_pending = false;
+                            if main.ready {
+                                started = false;
+                                stop_pending = false;
+                                crate::ppt::stage_topmost(true);
+                                let _ = SetWindowPos(main.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+                                main.engine.rearm(0.0);
+                                last_pos = None;
+                                on_event(VideoEvent::Stopped);
+                            } else {
+                                stop_pending = true;
+                            }
+                        }
+                        VCmd::Restart => {
+                            stop_pending = false;
+                            if main.ready {
+                                restart_pending = false;
+                                started = true;
+                                main.engine.rearm(0.0);
+                                raise_playing_window(main.hwnd);
+                                main.engine.play();
+                                last_pos = None;
+                            } else {
+                                restart_pending = true;
+                            }
+                        }
+                        VCmd::SetMuted(value) => {
+                            muted = value;
+                            let mut error = None;
+                            let mut confirmed = None;
+                            match main.engine.set_muted(value) {
+                                Ok(actual) => confirmed = Some(actual),
+                                Err(reason) => error = Some(reason),
+                            }
+                            if let Some(sp) = spare.as_mut() {
+                                if let Err(reason) = sp.engine.set_muted(value) {
+                                    error.get_or_insert(reason);
+                                }
+                            }
+                            on_event(VideoEvent::Mute {
+                                desired: value,
+                                confirmed,
+                                error,
+                            });
                         }
                         VCmd::Raise if started => raise_playing_window(main.hwnd),
                         VCmd::Toggle if started => main.engine.toggle(),
@@ -657,6 +832,7 @@ mod win {
                     spare = open_spare().ok();
                     if let Some(sp) = spare.as_mut() {
                         sp.engine.set_cursor(cursor);
+                        let _ = sp.engine.set_muted(muted);
                     }
                 }
                 if let Some(sp) = spare.as_mut() {
@@ -677,6 +853,22 @@ mod win {
                     if !main.ready {
                         main.ready = true;
                         on_event(VideoEvent::Ready(dur));
+                        if stop_pending {
+                            stop_pending = false;
+                            started = false;
+                            crate::ppt::stage_topmost(true);
+                            let _ = SetWindowPos(main.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+                            main.engine.rearm(0.0);
+                            last_pos = None;
+                            on_event(VideoEvent::Stopped);
+                        } else if restart_pending {
+                            restart_pending = false;
+                            started = true;
+                            main.engine.rearm(0.0);
+                            raise_playing_window(main.hwnd);
+                            main.engine.play();
+                            last_pos = None;
+                        }
                     }
                 }
                 if !main.ready {
@@ -767,6 +959,7 @@ mod tests {
                 Ok(VideoEvent::Pos { pos, dur, playing }) => println!("{:>6} ms pos={pos:.2}/{dur:.2} playing={playing}", t0.elapsed().as_millis()),
                 Ok(VideoEvent::Ended) => println!("{:>6} ms ENDED", t0.elapsed().as_millis()),
                 Ok(VideoEvent::Error(e)) => panic!("{e}"),
+                Ok(_) => {}
                 Err(_) => {}
             }
         }

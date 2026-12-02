@@ -39,6 +39,7 @@ struct AgentPresentation {
     pdf_release: Option<Receiver<()>>,
     image_release: Option<Receiver<()>>,
     raster_release: Option<Receiver<()>>,
+    video_release: Option<Receiver<()>>,
     /// Ошибка открытия/закрытия. Показ с ошибкой не освобождает файл до
     /// подтверждённого `Closed`.
     failure: Option<String>,
@@ -77,6 +78,7 @@ impl AgentPresentation {
             pdf_release: None,
             image_release: None,
             raster_release: None,
+            video_release: None,
             failure: None,
         }
     }
@@ -237,6 +239,7 @@ pub(crate) struct AgentShow {
     pdf: Option<agent_pdf::PdfRuntime>,
     image: Option<agent_image::ImageRuntime>,
     raster: Option<agent_raster::RasterRuntime>,
+    video: Option<agent_video::VideoRuntime>,
     rx: Receiver<AgentShowEvent>,
     cache: Option<fleet::transfer::SharedCache>,
     current: Option<AgentPresentation>,
@@ -492,6 +495,7 @@ impl AgentShow {
             pdf: None,
             image: None,
             raster: None,
+            video: None,
             rx,
             cache,
             current: None,
@@ -777,6 +781,7 @@ impl AgentShow {
             Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, agent),
             Some(MaterialKind::Pdf) => self.open_pdf(operation_id, show_id, file, agent),
             Some(MaterialKind::Image) => self.open_image(operation_id, show_id, file, agent),
+            Some(MaterialKind::Video) => self.open_video(operation_id, show_id, file, agent),
             Some(kind) => self.reject_new(
                 operation_id,
                 show_id,
@@ -797,6 +802,10 @@ impl AgentShow {
 
     fn open_image(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
         self.open_material(MaterialKind::Image, operation_id, show_id, file, agent);
+    }
+
+    fn open_video(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        self.open_material(MaterialKind::Video, operation_id, show_id, file, agent);
     }
 
     fn open_raster(
@@ -1479,6 +1488,7 @@ impl AgentShow {
                     MaterialKind::PowerPoint => self.host.close(),
                     MaterialKind::Pdf => self.stop_current_pdf(),
                     MaterialKind::Image => self.stop_current_image(),
+                    MaterialKind::Video => self.stop_current_video(),
                     _ => {}
                 }
             }
@@ -1506,6 +1516,7 @@ impl AgentShow {
                     MaterialKind::PowerPoint => self.host.close(),
                     MaterialKind::Pdf => self.stop_finishing_pdf(),
                     MaterialKind::Image => self.stop_finishing_image(),
+                    MaterialKind::Video => self.stop_finishing_video(),
                     _ => {}
                 }
             }
@@ -1551,6 +1562,26 @@ impl AgentShow {
             finishing.image_release = done;
         }
         if self.finishing.as_ref().is_some_and(|finishing| finishing.image_release.is_none()) {
+            self.release_finishing();
+        }
+    }
+
+    fn stop_current_video(&mut self) {
+        let done = self.video.take().and_then(|video| video.stop_async());
+        if let Some(current) = self.current.as_mut().filter(|current| current.kind == MaterialKind::Video) {
+            current.video_release = done;
+        }
+        if self.current.as_ref().is_some_and(|current| current.video_release.is_none()) {
+            self.finish_current();
+        }
+    }
+
+    fn stop_finishing_video(&mut self) {
+        let done = self.video.take().and_then(|video| video.stop_async());
+        if let Some(finishing) = self.finishing.as_mut().filter(|finishing| finishing.kind == MaterialKind::Video) {
+            finishing.video_release = done;
+        }
+        if self.finishing.as_ref().is_some_and(|finishing| finishing.video_release.is_none()) {
             self.release_finishing();
         }
     }
@@ -1707,10 +1738,59 @@ impl AgentShow {
         }
     }
 
+    fn poll_video_release(&mut self) {
+        let current_done = self.current.as_mut().and_then(|current| {
+            let done = current.video_release.as_ref()?.try_recv();
+            match done {
+                Ok(()) => Some(true),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if current.failure.is_none() {
+                        current.failure = Some(
+                            "подтверждение освобождения видео потеряно; ресурсы остаются удержанными".into(),
+                        );
+                    }
+                    Some(false)
+                }
+            }
+        });
+        match current_done {
+            Some(true) => self.finish_current(),
+            Some(false) => {
+                self.status.phase = PresentationPhase::Failed;
+                self.status.error = self.current.as_ref().and_then(|current| current.failure.clone());
+                self.dirty = true;
+            }
+            None => {}
+        }
+        let finishing_done = self.finishing.as_mut().and_then(|finishing| {
+            let done = finishing.video_release.as_ref()?.try_recv();
+            match done {
+                Ok(()) => Some(true),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if finishing.failure.is_none() {
+                        finishing.failure =
+                            Some("подтверждение освобождения предыдущего видео потеряно".into());
+                    }
+                    Some(false)
+                }
+            }
+        });
+        match finishing_done {
+            Some(true) => self.release_finishing(),
+            Some(false) => self.dirty = true,
+            None => {}
+        }
+    }
+
     /// Освободить ресурсы текущего показа. Вызывается только после
     /// подтверждённого `Closed`/PDF release (или если runtime не запускался).
     fn finish_current(&mut self) {
         let Some(old) = self.current.take() else { return };
+        if old.kind == MaterialKind::Video {
+            self.video = None;
+        }
         self.resolving = None;
         self.unpin_file(&old.file, old.pinned);
         self.clear_stage();
@@ -1753,6 +1833,9 @@ impl AgentShow {
 
     fn release_finishing(&mut self) {
         let Some(old) = self.finishing.take() else { return };
+        if old.kind == MaterialKind::Video {
+            self.video = None;
+        }
         self.unpin_file(&old.file, old.pinned);
         jlog!("[AgentShow] PREVIOUS_RELEASED show={}", old.show_id);
         self.push_released(
@@ -1848,9 +1931,11 @@ impl AgentShow {
         self.poll_pdf(ctx);
         self.poll_image(ctx);
         self.poll_raster(ctx);
+        self.poll_video();
         self.poll_pdf_release();
         self.poll_image_release();
         self.poll_raster_release();
+        self.poll_video_release();
         self.promote_queued();
         if !self.stopping {
             self.tick(ctx);
@@ -2076,6 +2161,134 @@ impl AgentShow {
         }
     }
 
+    fn start_video(&mut self, gen: u64) {
+        let Some(current) = self.current.as_mut() else { return };
+        if current.closing || current.open_started {
+            return;
+        }
+        let Some(path) = current.path.clone() else { return };
+        let rect = display::target("").map(|monitor| monitor.rect);
+        match agent_video::VideoRuntime::new(
+            gen,
+            &current.file.sha256,
+            path,
+            rect,
+            false
+        ) {
+            Ok(runtime) => {
+                current.open_started = true;
+                self.video = Some(runtime);
+                self.status.phase = PresentationPhase::Starting;
+                self.dirty = true;
+                jlog!("[AgentShow] VIDEO_OPEN show={gen}");
+            }
+            Err(error) => self.fail_current(format!("Видео не запущено: {error}")),
+        }
+    }
+
+    fn poll_video(&mut self) {
+        let Some(gen) = self.current.as_ref().filter(|current| current.kind == MaterialKind::Video)
+            .map(|current| current.com_gen) else { return };
+        let Some(mut runtime) = self.video.take() else { return };
+        let events = runtime.poll();
+        let runtime_status = runtime.status().clone();
+        self.video = Some(runtime);
+        for event in events {
+            match event {
+                agent_video::VideoRuntimeEvent::State(state) => {
+                    use agent_video::VideoRuntimeState as S;
+                    match state {
+                        S::Ready => {
+                            if self.status.phase != PresentationPhase::Shown {
+                                self.status.phase = PresentationPhase::Shown;
+                                self.status.focus = PresentationFocus::NotApplicable;
+                                self.status.error = None;
+                                self.dirty = true;
+                                jlog!("[AgentShow] VIDEO_READY show={gen}");
+                            }
+                        }
+                        S::Playing => {
+                            self.status.phase = PresentationPhase::Shown;
+                            self.status.error = None;
+                            self.dirty = true;
+                            jlog!("[AgentShow] VIDEO_PLAYING show={gen}");
+                        }
+                        S::Paused => {
+                            self.status.phase = PresentationPhase::Shown;
+                            self.status.error = None;
+                            self.dirty = true;
+                            jlog!("[AgentShow] VIDEO_PAUSED show={gen}");
+                        }
+                        S::Stopped => {
+                            self.status.phase = PresentationPhase::Shown;
+                            self.status.error = None;
+                            self.dirty = true;
+                            jlog!("[AgentShow] VIDEO_STOPPED show={gen}");
+                        }
+                        S::Ended => {
+                            self.status.phase = PresentationPhase::Shown;
+                            self.status.error = None;
+                            self.dirty = true;
+                            jlog!("[AgentShow] VIDEO_ENDED show={gen}");
+                        }
+                        S::Failed => {
+                            let error = runtime_status.error.clone().unwrap_or_else(|| "видео завершилось ошибкой".into());
+                            self.fail_current(format!("Видео: {error}"));
+                            return;
+                        }
+                        S::Closed => {
+                            if self.current.as_ref().is_some_and(|current| current.closing) {
+                                self.finish_current();
+                            } else {
+                                self.fail_current("видео закрыто без команды".into());
+                            }
+                            return;
+                        }
+                        S::Preparing | S::Closing => {}
+                    }
+                }
+                agent_video::VideoRuntimeEvent::Mute { confirmed, error, .. } => {
+                    if let Some(error) = error {
+                        self.status.error = Some(format!("Видео, звук: {error}"));
+                    } else if confirmed.is_some() {
+                        self.status.error = None;
+                    }
+                    self.dirty = true;
+                }
+                agent_video::VideoRuntimeEvent::Closed => {
+                    if self.current.as_ref().is_some_and(|current| current.closing) {
+                        self.finish_current();
+                    } else {
+                        self.fail_current("видео закрыто без команды".into());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Локальный контракт команд 6.4.1. Сетевые сообщения появятся в 6.4.2.
+    #[allow(dead_code)]
+    pub(crate) fn video_command(&mut self, command: agent_video::VideoCommand) -> Result<(), String> {
+        if self.current.as_ref().is_none_or(|current| current.kind != MaterialKind::Video) {
+            return Err("видео не является активным материалом".into());
+        }
+        let video = self.video.as_mut().ok_or_else(|| "VideoRuntime не запущен".to_string())?;
+        match command {
+            agent_video::VideoCommand::Start => video.start(),
+            agent_video::VideoCommand::Pause => video.pause(),
+            agent_video::VideoCommand::Resume => video.resume(),
+            agent_video::VideoCommand::Stop => video.stop(),
+            agent_video::VideoCommand::Restart { operation_id } => video.restart(operation_id),
+            agent_video::VideoCommand::SetMuted(muted) => video.set_muted(muted),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn video_status(&self) -> Option<agent_video::VideoRuntimeStatus> {
+        self.video.as_ref().map(|video| video.status().clone())
+    }
+
     fn image_presented(&mut self, gen: u64, _texture: egui::TextureHandle) {
         if !ppt::stage_window_ready() || !self.image_target_matches(gen) {
             return;
@@ -2112,6 +2325,13 @@ impl AgentShow {
 
     fn tick(&mut self, ctx: &egui::Context) {
         let Some(current) = self.current.as_ref() else { return };
+        if current.kind == MaterialKind::Video {
+            let gen = current.com_gen;
+            if !current.open_started {
+                self.start_video(gen);
+            }
+            return;
+        }
         if current.is_raster() {
             self.tick_raster(ctx);
             return;
@@ -2895,6 +3115,11 @@ impl AgentShow {
                 pending.push(done);
             }
         }
+        if let Some(video) = self.video.take() {
+            if let Some(done) = video.stop_async() {
+                pending.push(done);
+            }
+        }
         for presentation in [&mut self.current, &mut self.finishing] {
             if let Some(done) = presentation.as_mut().and_then(|presentation| presentation.pdf_release.take()) {
                 pending.push(done);
@@ -2903,6 +3128,9 @@ impl AgentShow {
                 pending.push(done);
             }
             if let Some(done) = presentation.as_mut().and_then(|presentation| presentation.raster_release.take()) {
+                pending.push(done);
+            }
+            if let Some(done) = presentation.as_mut().and_then(|presentation| presentation.video_release.take()) {
                 pending.push(done);
             }
         }
@@ -3734,8 +3962,15 @@ mod tests {
         show.open(6, 12, file("image.png", 'c'), &agent);
         assert_eq!(show.com_seq, generation, "повторный Image Open не создаёт второй runtime");
 
+        show.open(7, 13, file("clip.mp4", 'd'), &agent);
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::Video);
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+        let generation = show.com_seq;
+        show.open(8, 13, file("clip.mp4", 'd'), &agent);
+        assert_eq!(show.com_seq, generation, "повторный Video Open не создаёт второй runtime");
+
         let mut rejected = empty_show();
-        for name in ["clip.mp4", "sound.mp3", "unknown.exe"] {
+        for name in ["sound.mp3", "unknown.exe"] {
             rejected.open(3, 20, file(name, 'b'), &agent);
             assert_eq!(rejected.status.phase, PresentationPhase::Failed, "{name}");
             assert!(rejected.status.error.is_some(), "{name}");
@@ -3856,6 +4091,257 @@ mod pdf_lifecycle_tests {
         assert!(show.current.is_none());
         assert!(!cache.lock().unwrap().is_pinned(&"b".repeat(64)));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn video_presentation(file: FileMeta) -> AgentPresentation {
+        AgentPresentation::new(1, 10, 10, MaterialKind::Video, file, true)
+    }
+
+    #[test]
+    fn close_before_video_worker_start_finishes_without_runtime() {
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta { sha256: "a".repeat(64), size: 1, name: "clip.mp4".into() };
+        let mut current = video_presentation(file.clone());
+        current.pinned = false;
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Preparing;
+        show.close(2, 10);
+        assert!(show.current.is_none() && show.finishing.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+    }
+
+    #[test]
+    fn video_pin_is_released_only_by_worker_confirmation() {
+        let root = std::env::temp_dir().join(format!("presentator_video_pin_{}", crate::net::unique_prefix()));
+        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root).unwrap()));
+        let file = FileMeta { sha256: "c".repeat(64), size: 1, name: "clip.mp4".into() };
+        let mut show = AgentShow::new(0, Some(cache.clone()));
+        assert!(show.pin_file(&file));
+        let mut current = video_presentation(file.clone());
+        current.open_started = true;
+        current.closing = true;
+        current.close_operation = 2;
+        let (tx, rx) = channel();
+        current.video_release = Some(rx);
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Closing;
+        show.poll_video_release();
+        assert!(show.current.is_some());
+        assert!(cache.lock().unwrap().is_pinned(&"c".repeat(64)));
+        tx.send(()).unwrap();
+        show.poll_video_release();
+        assert!(show.current.is_none());
+        assert!(!cache.lock().unwrap().is_pinned(&"c".repeat(64)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lost_video_release_is_not_reported_as_closed() {
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta { sha256: "d".repeat(64), size: 1, name: "clip.mp4".into() };
+        let mut current = video_presentation(file.clone());
+        current.open_started = true;
+        current.closing = true;
+        let (_tx, rx) = channel();
+        drop(_tx);
+        current.video_release = Some(rx);
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Closing;
+        show.poll_video_release();
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        assert!(show.current.is_some());
+        assert!(show.status.error.as_deref().unwrap_or("").contains("видео"));
+    }
+
+    #[test]
+    fn video_runtime_commands_and_close_confirmation_are_integrated() {
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta { sha256: "e".repeat(64), size: 1, name: "clip.mp4".into() };
+        let mut current = video_presentation(file.clone());
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        let (runtime, events, commands) = agent_video::test_runtime(10, &file.sha256, false);
+        show.video = Some(runtime);
+
+        events.send(video::VideoEvent::Ready(10.0)).unwrap();
+        show.poll_video();
+        assert_eq!(show.status.phase, PresentationPhase::Shown);
+        show.video_command(agent_video::VideoCommand::Start).unwrap();
+        events.send(video::VideoEvent::Pos { pos: 1.0, dur: 10.0, playing: true }).unwrap();
+        show.poll_video();
+        assert_eq!(show.video_status().unwrap().state, agent_video::VideoRuntimeState::Playing);
+        show.video_command(agent_video::VideoCommand::Pause).unwrap();
+        events.send(video::VideoEvent::Pos { pos: 1.0, dur: 10.0, playing: false }).unwrap();
+        show.poll_video();
+        assert_eq!(show.video_status().unwrap().state, agent_video::VideoRuntimeState::Paused);
+        show.video_command(agent_video::VideoCommand::SetMuted(true)).unwrap();
+        events.send(video::VideoEvent::Mute { desired: true, confirmed: Some(true), error: None }).unwrap();
+        show.poll_video();
+        assert_eq!(show.video_status().unwrap().muted_confirmed, Some(true));
+
+        show.close(2, 10);
+        assert!(show.current.is_some(), "видео удерживается до Closed");
+        assert_eq!(show.status.phase, PresentationPhase::Closing);
+        events.send(video::VideoEvent::Closed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while show.current.is_some() && Instant::now() < deadline {
+            show.poll_video_release();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(show.current.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        let log = commands.lock().unwrap().clone();
+        assert!(log.contains(&"start"));
+        assert!(log.contains(&"pause"));
+        assert!(log.contains(&"mute"));
+        assert!(log.contains(&"close"));
+    }
+
+    #[test]
+    fn video_finishing_blocks_new_pdf_until_video_closed() {
+        let mut show = AgentShow::new(0, None);
+        let video_file = FileMeta { sha256: "1".repeat(64), size: 1, name: "clip.mp4".into() };
+        let mut current = video_presentation(video_file.clone());
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.file = Some(video_file);
+        show.status.phase = PresentationPhase::Shown;
+        let (runtime, events, _commands) = agent_video::test_runtime(12, &"1".repeat(64), false);
+        show.video = Some(runtime);
+
+        let pdf_file = FileMeta { sha256: "2".repeat(64), size: 2, name: "doc.pdf".into() };
+        let (_resolve_tx, resolve_rx) = channel();
+        show.begin_open(2, 20, MaterialKind::Pdf, pdf_file.clone(), resolve_rx, true);
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::Pdf);
+        assert_eq!(show.finishing.as_ref().unwrap().kind, MaterialKind::Video);
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+
+        events.send(video::VideoEvent::Closed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while show.finishing.is_some() && Instant::now() < deadline {
+            show.poll_video_release();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(show.finishing.is_none());
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::Pdf);
+    }
+
+    #[test]
+    fn video_a_to_video_b_waits_for_old_release_and_late_events_are_not_routed() {
+        let mut show = AgentShow::new(0, None);
+        let file_a = FileMeta { sha256: "3".repeat(64), size: 1, name: "a.mp4".into() };
+        let mut current = video_presentation(file_a.clone());
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.file = Some(file_a.clone());
+        show.status.phase = PresentationPhase::Shown;
+        let (runtime_a, events_a, _commands_a) = agent_video::test_runtime(13, &"3".repeat(64), false);
+        show.video = Some(runtime_a);
+
+        let file_b = FileMeta { sha256: "4".repeat(64), size: 1, name: "b.mp4".into() };
+        let (_resolve_tx, resolve_rx) = channel();
+        show.begin_open(2, 20, MaterialKind::Video, file_b.clone(), resolve_rx, true);
+        assert_eq!(show.current.as_ref().unwrap().file.sha256, file_b.sha256);
+        assert_eq!(show.finishing.as_ref().unwrap().file.sha256, file_a.sha256);
+        // Позднее событие старого runtime не должно попасть в новый: старый
+        // runtime уже передан watcher-у освобождения.
+        events_a.send(video::VideoEvent::Pos { pos: 9.0, dur: 10.0, playing: true }).unwrap();
+        events_a.send(video::VideoEvent::Closed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while show.finishing.is_some() && Instant::now() < deadline {
+            show.poll_video_release();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(show.finishing.is_none());
+        assert_eq!(show.current.as_ref().unwrap().file.sha256, file_b.sha256);
+        assert_eq!(show.status.show_id, 20);
+    }
+
+    #[test]
+    #[ignore = "real Windows media engine and AgentShow window; PRESENTATOR_STAGE12_NATIVE=I_UNDERSTAND"]
+    fn stage641_agent_show_video_runtime_real_engine_prepare_and_close() {
+        assert_eq!(
+            std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(),
+            Some("I_UNDERSTAND")
+        );
+        let path = std::env::var_os("TEST_VIDEO").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage12_video.mp4")
+        });
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta {
+            sha256: "9".repeat(64),
+            size: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(1),
+            name: "clip.mp4".into()
+        };
+        let mut current = video_presentation(file.clone());
+        current.path = Some(path);
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Preparing;
+        show.start_video(10);
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            show.poll_video();
+            if show.video_status().is_some_and(|status| status.state == agent_video::VideoRuntimeState::Ready) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "AgentShow video did not become Ready");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(show.status.phase, PresentationPhase::Shown);
+        show.video_command(agent_video::VideoCommand::Start).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            show.poll_video();
+            if show.video_status().is_some_and(|status| status.state == agent_video::VideoRuntimeState::Playing) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "AgentShow video did not start");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        show.video_command(agent_video::VideoCommand::SetMuted(true)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            show.poll_video();
+            if show.video_status().is_some_and(|status| status.muted_confirmed == Some(true)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "AgentShow video mute not confirmed");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        show.close(2, 10);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while show.current.is_some() && Instant::now() < deadline {
+            show.poll_video_release();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(show.current.is_none(), "AgentShow video was not released");
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+    }
+
+    #[test]
+    fn video_shutdown_waits_for_confirmed_closed() {
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta { sha256: "f".repeat(64), size: 1, name: "clip.mp4".into() };
+        let mut current = video_presentation(file.clone());
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Shown;
+        let (runtime, events, _commands) = agent_video::test_runtime(11, &"f".repeat(64), false);
+        show.video = Some(runtime);
+        let done = show.stop_async().expect("shutdown must wait for video");
+        assert_eq!(show.status.phase, PresentationPhase::Closing);
+        events.send(video::VideoEvent::Closed).unwrap();
+        assert!(done.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(show.current.is_some(), "shutdown не выдаёт ложный Idle до освобождения");
+        assert_eq!(show.status.phase, PresentationPhase::Closing);
     }
 
     #[test]

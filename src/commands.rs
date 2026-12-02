@@ -1743,6 +1743,13 @@ impl App {
                             self.ui.status = "Видео доиграло — снова готово к запуску (пробел или «Старт»)".into();
                             self.session.dirty = true;
                         }
+                        // Абсолютные Stop/Mute/Closed используются Agent VideoRuntime;
+                        // Classic не отправляет Stop и не показывает отдельный mute.
+                        video::VideoEvent::Stopped => {
+                            (v.state, v.pos) = (VideoState::Armed, 0.0);
+                            self.session.dirty = true;
+                        }
+                        video::VideoEvent::Mute { .. } | video::VideoEvent::Closed => {}
                         video::VideoEvent::Error(e) => {
                             self.close_show();
                             self.ui.status = format!("Видео: {e}");

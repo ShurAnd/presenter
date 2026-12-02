@@ -103,3 +103,23 @@ fn video_command_sender_survives_closed_receiver_without_panicking() {
     video.toggle();
     drop(video);
 }
+
+#[test]
+fn absolute_video_commands_are_distinct_and_ordered() {
+    let (video, rx) = mock();
+    video.pause();
+    video.resume();
+    video.stop();
+    video.restart();
+    video.set_muted(true);
+    video.set_muted(false);
+    drop(video);
+    assert!(matches!(rx.recv().unwrap(), VCmd::Pause));
+    assert!(matches!(rx.recv().unwrap(), VCmd::Resume));
+    assert!(matches!(rx.recv().unwrap(), VCmd::Stop));
+    assert!(matches!(rx.recv().unwrap(), VCmd::Restart));
+    assert!(matches!(rx.recv().unwrap(), VCmd::SetMuted(true)));
+    assert!(matches!(rx.recv().unwrap(), VCmd::SetMuted(false)));
+    assert!(matches!(rx.recv().unwrap(), VCmd::Quit));
+    assert!(rx.recv().is_err());
+}
