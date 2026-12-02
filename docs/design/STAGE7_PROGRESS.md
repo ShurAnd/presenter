@@ -481,7 +481,7 @@ Raster manifest) уже покрыты существующими тестами
   `video::` 8 (7 ignored), `player::` 14, `audio::` 6 — PASS.
 
 Release: `target\release\presentator.exe`, **79 411 200 байт**, SHA-256
-`164cf4d7dfc8613a03d082b81d095e1ea60bef5673d96ee4024b243681d3a94c`,
+`73c4fa2da296417b9fb3033825ce2f7269517a15cfd9e2a1044b65858850ccc8`,
 собран `scripts/build_release.ps1 -SkipTests` — PASS.
 
 Итоговый Release Fleet Lab smoke с двумя Agent (`test_fleet_lab.ps1 -Agents 2
