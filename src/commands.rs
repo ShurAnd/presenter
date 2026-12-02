@@ -859,7 +859,7 @@ impl App {
         match &s.kind {
             ShowKind::Ppt(p) => p.phase == PptPhase::Shown && s.zoom <= 1.0,
             ShowKind::Pdf(_) | ShowKind::Image(_) => s.zoom <= 1.0,
-            ShowKind::Video(v) => matches!(v.state, VideoState::Playing | VideoState::Paused) && s.zoom <= 1.0,
+            ShowKind::Video(v) => matches!(v.state, VideoState::Armed | VideoState::Playing | VideoState::Paused) && s.zoom <= 1.0,
         }
     }
 

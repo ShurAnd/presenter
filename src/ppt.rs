@@ -188,18 +188,31 @@ pub fn stage_window_ready() -> bool {
     true
 }
 
-/// Передний план принадлежит нашему процессу (главное окно Controller).
+#[cfg(any(windows, test))]
+fn own_window_class_accepts_show_input(class: &str) -> bool {
+    !matches!(class, "ConsoleWindowClass" | "PresentatorVideo")
+}
+
+/// Свой GUI/диалог может принимать ввод оператора; консоль и нативное окно
+/// видео клавиши сцены не обрабатывают и не должны считаться подтверждением.
+#[cfg(windows)]
+unsafe fn own_window_accepts_show_input(hwnd: isize) -> bool {
+    let mut pid = 0u32;
+    if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid != std::process::id() {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+    n > 0 && own_window_class_accepts_show_input(&String::from_utf16_lossy(&class[..n as usize]))
+}
+
+/// Передний план принадлежит окну, через которое оператор может работать.
 /// Нужно, чтобы авто-восстановление не отбирало фокус у собственного интерфейса.
 pub fn foreground_is_own_process() -> bool {
     #[cfg(windows)]
     unsafe {
         let fg = GetForegroundWindow();
-        if fg == 0 {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, &mut pid);
-        pid == std::process::id()
+        fg != 0 && own_window_accepts_show_input(fg)
     }
     #[cfg(not(windows))]
     {
@@ -364,7 +377,15 @@ fn diagnose_slideshow_windows(expected_pid: u32) {
 
 #[cfg(test)]
 mod slideshow_handle_tests {
-    use super::{unique_slideshow_window, unique_stage_window, STAGE_TITLE};
+    use super::{own_window_class_accepts_show_input, unique_slideshow_window, unique_stage_window, STAGE_TITLE};
+
+    #[test]
+    fn console_and_native_video_are_not_keyboard_targets_for_stage() {
+        assert!(!own_window_class_accepts_show_input("ConsoleWindowClass"));
+        assert!(!own_window_class_accepts_show_input("PresentatorVideo"));
+        assert!(own_window_class_accepts_show_input("Window Class"));
+        assert!(own_window_class_accepts_show_input("#32770"));
+    }
 
     fn window(hwnd: isize, pid: u32, class: &str, title: &str) -> (isize, u32, String, String) {
         (hwnd, pid, class.into(), title.into())
@@ -462,7 +483,7 @@ pub enum FocusProbe {
 
 /// Сравниваем корневые окна, чтобы дочерние HWND слайд-шоу не давали ложную тревогу.
 /// Дескриптор показа берём из PowerPoint COM, не ищем случайное окно другого показа.
-/// `allow_own_process` — для сцены/видео: любое окно Presentator считается своим.
+/// `allow_own_process` — для сцены/видео: свой GUI/диалог оператора тоже принимает клавиши.
 pub fn probe_focus(slideshow: isize, allow_own_process: bool) -> FocusProbe {
     #[cfg(windows)]
     unsafe {
@@ -514,11 +535,7 @@ pub fn probe_focus(slideshow: isize, allow_own_process: bool) -> FocusProbe {
         // с двумя мониторами) — не потеря фокуса: показ по-прежнему управляется
         // (клавиши в окне программы при включённой ⌨). Иначе обычная работа оператора
         // на сервере давала ложное «фокус сменился» у клиента.
-        let mut owner = 0u32;
-        if GetWindowThreadProcessId(front_root, &mut owner) != 0
-            && owner == std::process::id()
-            && allow_own_process
-        {
+        if allow_own_process && own_window_accepts_show_input(front_root) {
             return FocusProbe::Focused;
         }
         let mut buf = [0u16; 160];

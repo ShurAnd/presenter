@@ -3664,6 +3664,19 @@ fn auto_focus_policy_matrix() {
 }
 
 #[test]
+fn armed_fullscreen_video_is_eligible_for_focus_restore() {
+    let mut a = test_app();
+    stage8_video(&mut a, 1000);
+    let gen = a.session.show_gen;
+    a.stage.visible = true;
+    a.cfg.windowed = false;
+    assert!(!a.show_auto_focus_eligible(), "загрузка ещё не готова принимать Play");
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(30.0) });
+    assert_eq!(a.local_state().video.unwrap().state, VideoState::Armed);
+    assert!(a.show_auto_focus_eligible(), "подготовленное видео должно получить клавиатурную цель до Space");
+}
+
+#[test]
 fn fullscreen_lost_after_confirmation_starts_auto_restore() {
     let mut a = test_app();
     open_pdf(&mut a, 1001, 3);

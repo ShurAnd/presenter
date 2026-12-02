@@ -2669,6 +2669,10 @@ impl AgentShow {
     }
 
     fn stage_window(&mut self, ctx: &egui::Context) {
+        fn focus_needed(sent: bool, previous_top: Option<bool>, top: bool) -> bool {
+            top && (!sent || previous_top != Some(true))
+        }
+
         if !self.stage_visible {
             return;
         }
@@ -2733,6 +2737,11 @@ impl AgentShow {
                 } else {
                     egui::WindowLevel::Normal
                 }));
+            }
+            if focus_needed(sent, previous_top, top) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                let gen = self.current.as_ref().map_or(0, |current| current.com_gen);
+                jlog!("[AgentShow] STAGE_FOCUS_REQUESTED show={gen} previous_top={previous_top:?}");
             }
             if ctx.input(|i| i.viewport().close_requested()) {
                 close = true;
