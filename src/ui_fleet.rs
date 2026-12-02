@@ -80,19 +80,39 @@ fn pending_timeout_error(pending: &fleet::PendingPresentation, now: Instant) -> 
     }
 }
 
+static NEXT_PRESENTATION_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 fn next_presentation_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
+    use std::sync::atomic::Ordering;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(1);
-    let mut prev = NEXT.load(Ordering::SeqCst);
+    let mut prev = NEXT_PRESENTATION_ID.load(Ordering::SeqCst);
     loop {
         let next = now.max(prev.saturating_add(1)).max(1);
-        match NEXT.compare_exchange(prev, next, Ordering::SeqCst, Ordering::SeqCst) {
+        match NEXT_PRESENTATION_ID.compare_exchange(prev, next, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => return next,
             Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Не выдавать новые идентификаторы ниже сохранённых, даже если часы
+/// компьютера откатились назад.
+pub(crate) fn reserve_presentation_id_above(id: u64) {
+    use std::sync::atomic::Ordering;
+    let mut prev = NEXT_PRESENTATION_ID.load(Ordering::SeqCst);
+    while prev < id {
+        match NEXT_PRESENTATION_ID.compare_exchange(
+            prev,
+            id,
+            Ordering::SeqCst,
+            Ordering::SeqCst
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual
         }
     }
 }
@@ -190,6 +210,13 @@ impl App {
                         self.fleet.controller.chairman_deliveries.remove(&rec.agent_id);
                     }
                     self.show_control.authorize_session(&rec.agent_id, rec.session_id);
+                    self.show_control.update_remote_capabilities(
+                        &rec.agent_id,
+                        rec.capabilities.slide_sync,
+                        rec.capabilities.supports_chairman_control(),
+                        rec.capabilities.supports_raster_show(),
+                        rec.capabilities.supports_chairman_ack()
+                    );
                     // Ожидание прошлой сессии не должно перекрывать фактическое
                     // состояние после reconnect; ожидания новой сессии сохраняются.
                     self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
@@ -766,6 +793,11 @@ impl App {
     // ------------------------------------------------------------ Controller
 
     pub(crate) fn fleet_controller_start(&mut self, ctx: &egui::Context) {
+        if self.recovery_prompt.is_some() || self.recovery_load_error.is_some() {
+            self.ui.status =
+                "Сначала продолжите или завершите обнаруженное незавершённое мероприятие".into();
+            return;
+        }
         self.fleet.controller.closing.retain(|h| !h.finished());
         self.fleet
             .controller
@@ -868,7 +900,751 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------- 7.4 recovery
+
+    /// Загрузить сохранённое мероприятие. До решения оператора команды не
+    /// отправляются. Повреждённый файл не удаляется автоматически.
+    pub(crate) fn fleet_recovery_load_prompt(&mut self) {
+        let path = self.active_show_store.path().to_path_buf();
+        if self.active_show_store.write_disabled() {
+            self.recovery_load_error = self
+                .active_show_store
+                .last_error()
+                .map(|error| format!("состояние недоступно: {error}"))
+                .or_else(|| Some("состояние используется другим Controller".into()));
+            self.recovery_enabled = false;
+            return;
+        }
+        match fleet::recovery::load(&path) {
+            fleet::recovery::LoadOutcome::Missing => {
+                self.recovery_enabled = true;
+            }
+            fleet::recovery::LoadOutcome::Loaded(saved) => {
+                self.recovery_material_source = saved.material.source.clone();
+                self.recovery_material_item_id = saved.material.item_id;
+                self.recovery_prompt = Some(*saved);
+                self.recovery_enabled = false;
+            }
+            fleet::recovery::LoadOutcome::Completed => {
+                let _ = self.active_show_store.clear_completed();
+                self.recovery_enabled = true;
+            }
+            fleet::recovery::LoadOutcome::Unsupported(version) => {
+                self.recovery_load_error = Some(format!(
+                    "Файл состояния создан другой версией (формат {version}); восстановление не выполнено"
+                ));
+                self.recovery_enabled = false;
+            }
+            fleet::recovery::LoadOutcome::Invalid(error) => {
+                self.recovery_load_error = Some(format!(
+                    "Не удалось прочитать состояние мероприятия: {error}"
+                ));
+                self.recovery_enabled = false;
+            }
+        }
+    }
+
+    fn fleet_recovery_item_by_saved(
+        &self,
+        material: &fleet::recovery::SavedMaterial
+    ) -> Option<&Item> {
+        if let Some(id) = material.item_id {
+            if let Some(item) = self.session.items.iter().find(|item| item.id == id) {
+                let same_name = material_name(&item.name, &item.src).as_deref()
+                    == Some(material.name.as_str())
+                    || item.src.file_name().and_then(|name| name.to_str())
+                        == Some(material.name.as_str());
+                if same_name {
+                    return Some(item);
+                }
+            }
+        }
+        self.session.items.iter().find(|item| {
+            material_name(&item.name, &item.src).as_deref() == Some(material.name.as_str())
+                || item.src.file_name().and_then(|name| name.to_str())
+                    == Some(material.name.as_str())
+        })
+    }
+
+    fn fleet_recovery_item_for(&self, material: &fleet::protocol::FileMeta) -> Option<&Item> {
+        if let Some(id) = self.active_material_item_id() {
+            if let Some(item) = self.session.items.iter().find(|item| item.id == id) {
+                return Some(item);
+            }
+        }
+        self.session
+            .items
+            .iter()
+            .find(|item| {
+                material_name(&item.name, &item.src).as_deref() == Some(material.name.as_str())
+            })
+    }
+
+    fn fleet_recovery_material_state(
+        &self,
+        material: &fleet::recovery::SavedMaterial
+    ) -> String {
+        let Some(path) = self
+            .fleet_recovery_item_by_saved(material)
+            .map(|item| item.src.clone())
+            .or_else(|| material.source_path())
+        else {
+            return "локальный источник неизвестен; удалённые показы могут продолжиться из кэша Agent"
+                .into();
+        };
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() == material.size => {
+                "источник найден, размер совпадает; SHA-256 проверяется при продолжении".into()
+            }
+            Ok(meta) => format!(
+                "источник изменён: размер {} вместо {}; локальный показ не будет открыт",
+                meta.len(),
+                material.size
+            ),
+            Err(_) => "источник не найден; локальный показ не будет открыт".into()
+        }
+    }
+
+    fn fleet_recovery_snapshot(
+        &self,
+        force_closing: bool
+    ) -> Option<fleet::recovery::SavedActiveShow> {
+        let active = self.show_control.active()?;
+        let kind = active
+            .kind
+            .or_else(|| crate::material::MaterialKind::from_name(&active.material.name))?;
+        if !matches!(
+            kind,
+            crate::material::MaterialKind::PowerPoint
+                | crate::material::MaterialKind::Pdf
+                | crate::material::MaterialKind::Image
+        ) {
+            return None;
+        }
+        let item = self.fleet_recovery_item_for(&active.material);
+        let total = active
+            .total_slides
+            .or_else(|| {
+                item.and_then(|item| u32::try_from(item.pages).ok().filter(|pages| *pages > 0))
+            })
+            .or(if kind == crate::material::MaterialKind::Image {
+                Some(1)
+            } else {
+                None
+            });
+        let position = match active.target_slide {
+            crate::material::ShowPosition::Indexed(slide) => Some(slide.max(1)),
+            crate::material::ShowPosition::Single
+            | crate::material::ShowPosition::NotApplicable => None
+        };
+        let saved_started = self.show_control.started_elapsed(Instant::now()).map(|elapsed| {
+            fleet::recovery::now_unix_ms()
+                .saturating_sub(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+        });
+        let material = fleet::recovery::SavedMaterial {
+            sha256: active.material.sha256.clone(),
+            size: active.material.size,
+            name: active.material.name.clone(),
+            kind,
+            source: item
+                .map(|item| item.src.to_string_lossy().into_owned())
+                .or_else(|| self.recovery_material_source.clone()),
+            item_id: item.map(|item| item.id).or(self.recovery_material_item_id)
+        };
+        let participants: Vec<fleet::recovery::SavedParticipant> = active
+            .participants
+            .values()
+            .map(|participant| fleet::recovery::SavedParticipant {
+                agent_id: participant.agent_id.clone(),
+                show_id: participant.show_id,
+                display_mode: participant.display_mode,
+                locally_closed: participant.locally_closed
+            })
+            .collect();
+        if participants.is_empty() {
+            return None;
+        }
+        let retired: Vec<fleet::recovery::SavedRetired> = self
+            .show_control
+            .retired()
+            .filter_map(|retired| {
+                let kind = crate::material::MaterialKind::from_name(&retired.material.name)?;
+                if !matches!(
+                    kind,
+                    crate::material::MaterialKind::PowerPoint
+                        | crate::material::MaterialKind::Pdf
+                        | crate::material::MaterialKind::Image
+                ) {
+                    return None;
+                }
+                Some(fleet::recovery::SavedRetired {
+                    agent_id: retired.participant.agent_id.clone(),
+                    show_id: retired.participant.show_id,
+                    material: fleet::recovery::SavedMaterial {
+                        sha256: retired.material.sha256.clone(),
+                        size: retired.material.size,
+                        name: retired.material.name.clone(),
+                        kind,
+                        source: None,
+                        item_id: None
+                    }
+                })
+            })
+            .collect();
+        Some(fleet::recovery::SavedActiveShow {
+            version: fleet::recovery::STATE_VERSION,
+            phase: if force_closing || active.closing {
+                fleet::recovery::SavedPhase::Closing
+            } else {
+                fleet::recovery::SavedPhase::Active
+            },
+            group_id: active.group_id,
+            material,
+            position,
+            single: kind == crate::material::MaterialKind::Image,
+            total,
+            participants,
+            retired,
+            started_at_unix_ms: saved_started,
+            saved_at_unix_ms: fleet::recovery::now_unix_ms(),
+            chairman_appointment: self
+                .show_control
+                .chairman_appointment()
+                .map(str::to_string)
+                .or_else(|| self.recovery_chairman_hint.clone())
+        })
+    }
+
+    /// Критическое сохранение до отправки Open/Close. Возвращает false, если
+    /// запись не подтверждена; вызывающий код обязан показать предупреждение.
+    pub(crate) fn fleet_recovery_save_critical(&mut self, force_closing: bool) -> bool {
+        if !self.recovery_enabled || self.recovery_prompt.is_some() {
+            return false;
+        }
+        if let Some(snapshot) = self.fleet_recovery_snapshot(force_closing) {
+            match self.active_show_store.request_critical(&snapshot) {
+                Ok(()) => true,
+                Err(error) => {
+                    self.ui.status = format!(
+                        "Не удалось сохранить состояние восстановления: {error}"
+                    );
+                    false
+                }
+            }
+        } else if self.show_control.active().is_none() && self.active_show_store.tracking() {
+            let _ = self.active_show_store.clear_completed();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn fleet_recovery_flush(&mut self) {
+        if !self.recovery_enabled || self.recovery_prompt.is_some() {
+            return;
+        }
+        if let Some(snapshot) = self.fleet_recovery_snapshot(self.recovery_finish_pending) {
+            let _ = self.active_show_store.flush(Some(&snapshot));
+        } else if self.show_control.active().is_none() && self.active_show_store.tracking() {
+            let _ = self.active_show_store.clear_completed();
+        } else {
+            let _ = self.active_show_store.flush(None);
+        }
+    }
+
+    pub(crate) fn fleet_recovery_discard(&mut self) {
+        if self.active_show_store.write_disabled() {
+            self.ui.status =
+                "Состояние занято другим экземпляром Controller; очистка не выполнена".into();
+            return;
+        }
+        let _ = self.active_show_store.clear_completed();
+        self.recovery_prompt = None;
+        self.recovery_load_error = None;
+        self.recovery_enabled = true;
+        self.recovery_finish_pending = false;
+        self.recovery_local_pending = None;
+        self.recovery_local_hold = false;
+        self.recovery_local_seek = None;
+        self.recovery_source_error = None;
+        self.recovery_chairman_hint = None;
+        self.recovery_material_source = None;
+        self.recovery_material_item_id = None;
+        self.ui.status = "Сохранённое состояние мероприятия очищено".into();
+    }
+
+    /// Восстановить желаемую группу в существующем ShowCoordinator. Никакие
+    /// Open/GoTo здесь не отправляются: статусы придут после авторизации Agent.
+    pub(crate) fn fleet_recovery_continue(&mut self, finish: bool) {
+        let Some(saved) = self.recovery_prompt.take() else { return };
+        let max_id = saved
+            .group_id
+            .max(saved.participants.iter().map(|p| p.show_id).max().unwrap_or(0))
+            .max(saved.retired.iter().map(|r| r.show_id).max().unwrap_or(0));
+        reserve_presentation_id_above(max_id);
+        let item = self.fleet_recovery_item_by_saved(&saved.material);
+        let item_info = item.map(|item| {
+            (
+                item.id,
+                item.src.clone(),
+                u32::try_from(item.pages).ok().filter(|pages| *pages > 0)
+            )
+        });
+        let local_saved = saved
+            .participants
+            .iter()
+            .find(|participant| participant.agent_id == show_coordinator::LOCAL_TARGET)
+            .cloned();
+        let local_show_id = local_saved.as_ref().map(|_| next_presentation_id());
+        let mut seeds = Vec::with_capacity(saved.participants.len());
+        let mut modes = std::collections::BTreeMap::new();
+        for participant in &saved.participants {
+            let local = participant.agent_id == show_coordinator::LOCAL_TARGET;
+            let show_id = if local {
+                local_show_id.unwrap_or(participant.show_id)
+            } else {
+                participant.show_id
+            };
+            seeds.push(show_coordinator::ParticipantSeed {
+                agent_id: participant.agent_id.clone(),
+                session_id: 0,
+                show_id,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: participant.display_mode == crate::material::DisplayMode::Raster,
+                chairman_ack: false
+            });
+            if !local {
+                modes.insert(participant.agent_id.clone(), participant.display_mode);
+            }
+        }
+        let closing = finish || saved.is_closing();
+        self.show_control.start_with_modes(
+            saved.group_id,
+            saved.material.file_meta(),
+            seeds,
+            &modes
+        );
+        for participant in &saved.participants {
+            let local = participant.agent_id == show_coordinator::LOCAL_TARGET;
+            let show_id = if local {
+                local_show_id.unwrap_or(participant.show_id)
+            } else {
+                participant.show_id
+            };
+            self.show_control.restore_participant(
+                &participant.agent_id,
+                show_id,
+                participant.locally_closed
+            );
+        }
+        for retired in &saved.retired {
+            self.show_control.restore_retired_show(
+                &retired.agent_id,
+                retired.show_id,
+                retired.material.file_meta()
+            );
+        }
+        let total = saved
+            .total
+            .or_else(|| item_info.as_ref().and_then(|(_, _, pages)| *pages));
+        let elapsed = saved.started_at_unix_ms.map(|started| {
+            Duration::from_millis(
+                fleet::recovery::now_unix_ms()
+                    .saturating_sub(started)
+                    .min(u64::MAX)
+            )
+        });
+        self.show_control.restore_active_state_elapsed(
+            saved.show_position(),
+            total,
+            elapsed.map(|_| Instant::now()),
+            elapsed,
+            closing
+        );
+        self.recovery_chairman_hint = saved.chairman_appointment.clone();
+        self.recovery_material_source = saved.material.source.clone();
+        self.recovery_material_item_id = saved.material.item_id;
+        self.recovery_finish_pending = closing;
+        self.recovery_source_error = None;
+        self.recovery_local_hold = false;
+        self.recovery_local_pending = None;
+        self.recovery_local_seek = None;
+        if let (Some(local), Some((item_id, path, _))) = (&local_saved, &item_info) {
+            if !local.locally_closed && !closing {
+                let size_ok = std::fs::metadata(path)
+                    .is_ok_and(|meta| meta.len() == saved.material.size);
+                if !size_ok {
+                    self.recovery_local_hold = true;
+                    self.recovery_source_error = Some(format!(
+                        "Локальный источник материала изменён или отсутствует ({}). \
+                         Удалённые показы продолжаются, локальный не открывается.",
+                        saved.material.name
+                    ));
+                } else {
+                    self.recovery_local_hold = true;
+                    self.recovery_local_pending = Some(RecoveryLocalOpen {
+                        item_id: *item_id,
+                        show_id: local_show_id.unwrap_or(local.show_id),
+                        sha256: saved.material.sha256.clone(),
+                        target: saved.position.unwrap_or(1).max(1)
+                    });
+                    self.recovery_local_seek =
+                        (saved.position.unwrap_or(1) > 1).then_some(saved.position.unwrap_or(1));
+                }
+            }
+        }
+        if local_saved
+            .as_ref()
+            .is_some_and(|local| !local.locally_closed)
+            && !closing
+            && item_info.is_none()
+        {
+            self.recovery_local_hold = true;
+            self.recovery_source_error = Some(format!(
+                "Локальный материал «{}» не найден в списке; удалённые показы продолжаются, локальный не открывается.",
+                saved.material.name
+            ));
+        }
+        if let Some((item_id, path, _)) = &item_info {
+            self.recovery_material_item_id = Some(*item_id);
+            self.recovery_material_source = Some(path.to_string_lossy().into_owned());
+            self.preview_group_source = Some(PreviewGroupSource {
+                sha256: saved.material.sha256.clone(),
+                name: saved.material.name.clone(),
+                path: path.clone()
+            });
+            self.preview_material_error = None;
+            self.preview_selected = None;
+            self.ui.selected = Some(*item_id);
+            self.preview_select_item(*item_id);
+            if self.show_control.active().is_some_and(|active| {
+                active.participants.values().any(|participant| {
+                    participant.display_mode == crate::material::DisplayMode::Raster
+                })
+            }) {
+                self.raster.prepare_all(*item_id);
+            }
+        }
+        self.recovery_enabled = true;
+        self.recovery_prompt = None;
+        self.recovery_load_error = None;
+        // Если сервер уже был запущен до решения (например, из CLI), текущие
+        // авторизованные сессии должны быть привязаны к восстановленной группе.
+        for record in self.fleet.registry.agents().to_vec() {
+            if record.state == AgentConnectionState::Online {
+                self.show_control.authorize_session(&record.agent_id, record.session_id);
+                self.show_control.update_remote_capabilities(
+                    &record.agent_id,
+                    record.capabilities.slide_sync,
+                    record.capabilities.supports_chairman_control(),
+                    record.capabilities.supports_raster_show(),
+                    record.capabilities.supports_chairman_ack()
+                );
+            }
+        }
+        let saved_ok = self.fleet_recovery_save_critical(closing);
+        let suffix = if saved_ok {
+            ""
+        } else {
+            "; предупреждение: состояние не сохранено"
+        };
+        self.ui.status = if closing {
+            format!("Восстановлено завершение прежнего мероприятия; ожидание Agent{suffix}")
+        } else if self.fleet.controller.handle.is_some() {
+            format!("Мероприятие восстановлено; согласование с Agent{suffix}")
+        } else {
+            format!("Мероприятие восстановлено; запустите Fleet-сервер для согласования{suffix}")
+        };
+        jlog!(
+            "[FleetRecovery] RESTORED group={} material={} participants={} closing={closing} local={}",
+            saved.group_id,
+            saved.material.name,
+            saved.participants.len(),
+            local_saved.is_some()
+        );
+    }
+
+    fn fleet_recovery_try_local(&mut self, pending: &RecoveryLocalOpen, now: Instant) -> bool {
+        if let Some(show) = &self.session.show {
+            if show.id != pending.item_id || show.gen != pending.show_id {
+                self.recovery_source_error = Some(
+                    "Локальный показ занят другим материалом; восстановление локального участия пропущено"
+                        .into()
+                );
+                self.recovery_local_pending = None;
+                self.recovery_local_hold = false;
+                return true;
+            }
+            self.recovery_local_pending = None;
+            self.recovery_local_hold = false;
+            return true;
+        }
+        let Some(path) = self
+            .session
+            .items
+            .iter()
+            .find(|item| item.id == pending.item_id)
+            .map(|item| item.src.clone())
+        else {
+            self.recovery_source_error =
+                Some("Локальный материал исчез из списка; показ не открывается".into());
+            self.recovery_local_pending = None;
+            self.recovery_local_hold = false;
+            return true;
+        };
+        if let Some(verified) = &self.preview_verified {
+            if verified.source_path != path {
+                return false;
+            }
+            if !verified.sha256.eq_ignore_ascii_case(&pending.sha256) {
+                self.recovery_source_error = Some(
+                    "SHA-256 источника изменился; локальный показ не открывается, удалённые показы сохранены"
+                        .into()
+                );
+                self.recovery_local_pending = None;
+                self.recovery_local_hold = true;
+                return true;
+            }
+        } else {
+            if let Some(error) = self.preview_material_error.as_deref() {
+                self.recovery_source_error =
+                    Some(format!("Не удалось проверить локальный источник: {error}"));
+                self.recovery_local_pending = None;
+                self.recovery_local_hold = true;
+                return true;
+            }
+            return false;
+        }
+        if !self
+            .session
+            .items
+            .iter()
+            .find(|item| item.id == pending.item_id)
+            .is_some_and(|item| matches!(item.status, Status::Ready))
+        {
+            return false;
+        }
+        let show_id = if pending.show_id > self.session.show_gen {
+            pending.show_id
+        } else {
+            next_presentation_id()
+        };
+        if show_id != pending.show_id {
+            self.show_control.set_local_show_id(show_id);
+        }
+        self.session.show_gen = show_id.saturating_sub(1);
+        self.act(Cmd::Open { id: pending.item_id });
+        if self.session.show.as_ref().is_some_and(|show| show.gen == show_id) {
+            let pages = self
+                .session
+                .items
+                .iter()
+                .find(|item| item.id == pending.item_id)
+                .map(|item| item.pages.max(1) as u32);
+            self.show_control.on_local_position(
+                show_id,
+                fleet::protocol::PresentationPhase::Preparing,
+                None,
+                pages,
+                now
+            );
+            self.recovery_local_pending = None;
+            self.recovery_local_hold = false;
+            if pending.target > 1 {
+                self.recovery_local_seek = Some(pending.target);
+            }
+            self.ui.status = "Локальный показ восстанавливается".into();
+        } else {
+            self.recovery_source_error =
+                Some("Не удалось открыть локальный показ после восстановления".into());
+            self.recovery_local_pending = None;
+            self.recovery_local_hold = false;
+        }
+        true
+    }
+
+    pub(crate) fn fleet_recovery_state_tick(&mut self, now: Instant) {
+        self.active_show_store.tick(now);
+        if !self.recovery_enabled
+            || self.recovery_prompt.is_some()
+            || self.recovery_load_error.is_some()
+        {
+            return;
+        }
+        if self.recovery_finish_pending && self.fleet.controller.handle.is_some() {
+            self.fleet_close_presentations();
+            self.recovery_finish_pending = false;
+        }
+        if let Some(pending) = self.recovery_local_pending.clone() {
+            let _ = self.fleet_recovery_try_local(&pending, now);
+        }
+        if let Some(target) = self.recovery_local_seek {
+            let local = self.show_control.active().and_then(|active| {
+                active
+                    .participants
+                    .get(show_coordinator::LOCAL_TARGET)
+                    .map(|local| {
+                        (
+                            local.phase == fleet::protocol::PresentationPhase::Shown,
+                            local.current_position
+                        )
+                    })
+            });
+            if let Some((shown, current)) = local {
+                if shown {
+                    self.recovery_local_seek = None;
+                    if current != Some(crate::material::ShowPosition::Indexed(target)) {
+                        self.show_go_to(target);
+                    }
+                }
+            }
+        }
+        if now.duration_since(self.recovery_snapshot_at) < Duration::from_millis(250) {
+            return;
+        }
+        self.recovery_snapshot_at = now;
+        if self.show_control.active().is_some() {
+            if let Some(snapshot) = self.fleet_recovery_snapshot(self.recovery_finish_pending) {
+                let _ = self.active_show_store.request(&snapshot);
+            }
+        } else if self.show_control.retired().next().is_none()
+            && self.active_show_store.tracking()
+        {
+            let _ = self.active_show_store.clear_completed();
+        }
+    }
+
+    fn recovery_age_label(saved_at_unix_ms: u64) -> String {
+        let age = fleet::recovery::now_unix_ms().saturating_sub(saved_at_unix_ms);
+        if age < 60_000 {
+            "только что".into()
+        } else if age < 3_600_000 {
+            format!("{} мин назад", age / 60_000)
+        } else if age < 86_400_000 {
+            format!("{} ч назад", age / 3_600_000)
+        } else {
+            format!("{} дн назад", age / 86_400_000)
+        }
+    }
+
+    pub(crate) fn fleet_recovery_window(&mut self, ctx: &egui::Context) {
+        if self.recovery_prompt.is_none() && self.recovery_load_error.is_none() {
+            return;
+        }
+        let mut continue_action = None;
+        let mut finish_action = false;
+        let mut discard_action = false;
+        egui::Window::new("Незавершённое мероприятие")
+            .id(egui::Id::new("fleet-recovery-window"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                if let Some(error) = &self.recovery_load_error {
+                    ui.label(RichText::new(error).size(13.0).color(RED));
+                    ui.label(
+                        RichText::new(
+                            "Повреждённое состояние не будет восстановлено. Удалённые показы могут продолжать работать."
+                        )
+                        .size(11.0)
+                        .color(ui_muted())
+                    );
+                    if ui.add(cbutton("Сбросить состояние", GRAY)).clicked() {
+                        discard_action = true;
+                    }
+                    return;
+                }
+                let Some(saved) = &self.recovery_prompt else { return };
+                ui.label(
+                    RichText::new(format!("Материал: {}", saved.material.name))
+                        .size(14.0)
+                        .strong()
+                        .color(ui_ink())
+                );
+                let position = if saved.single {
+                    "изображение".to_string()
+                } else {
+                    format!(
+                        "слайд {} из {}",
+                        saved.position.unwrap_or(1),
+                        saved.total.map_or_else(|| "?".into(), |total| total.to_string())
+                    )
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{position} · участников: {} · сохранено {}",
+                        saved.participants.len(),
+                        Self::recovery_age_label(saved.saved_at_unix_ms)
+                    ))
+                    .size(11.5)
+                    .color(ui_muted())
+                );
+                let material_state = self.fleet_recovery_material_state(&saved.material);
+                ui.label(
+                    RichText::new(material_state.clone())
+                        .size(11.0)
+                        .color(if material_state.starts_with("источник найден") {
+                            GREEN
+                        } else if material_state.contains("изменён")
+                            || material_state.contains("не найден")
+                        {
+                            RED
+                        } else {
+                            GRAY
+                        })
+                );
+                if let Some(chairman) = &saved.chairman_appointment {
+                    ui.label(
+                        RichText::new(format!(
+                            "Сохранённое назначение председателя: {chairman} (полномочия не восстановлены)"
+                        ))
+                        .size(10.5)
+                        .color(ui_muted())
+                    );
+                }
+                ui.label(
+                    RichText::new(if saved.is_closing() {
+                        "Прежнее мероприятие уже завершалось. Продолжить закрытие известных показов?"
+                    } else {
+                        "Продолжить показ или завершить прежнее мероприятие?"
+                    })
+                    .size(11.5)
+                    .color(ui_ink())
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if !saved.is_closing()
+                        && ui.add(cbutton("Продолжить мероприятие", GREEN)).clicked()
+                    {
+                        continue_action = Some(false);
+                    }
+                    let finish_label = if saved.is_closing() {
+                        "Продолжить закрытие"
+                    } else {
+                        "Завершить прежнее мероприятие"
+                    };
+                    if ui.add(cbutton(finish_label, GRAY)).clicked() {
+                        finish_action = true;
+                        continue_action = None;
+                    }
+                });
+            });
+        if discard_action {
+            self.fleet_recovery_discard();
+        } else if finish_action {
+            self.fleet_recovery_continue(true);
+        } else if let Some(finish) = continue_action {
+            self.fleet_recovery_continue(finish);
+        }
+    }
+
     pub(crate) fn fleet_open_selected_presentation(&mut self) {
+        if self.recovery_prompt.is_some() || self.recovery_load_error.is_some() {
+            self.ui.status =
+                "Сначала продолжите или завершите обнаруженное незавершённое мероприятие".into();
+            return;
+        }
         let Some(id) = self.ui.selected else {
             jlog!("[FleetController] LAUNCH_REJECTED reason=no_material");
             self.ui.status = "Выберите материал для удалённого показа".into();
@@ -881,6 +1657,11 @@ impl App {
     /// Запуск выбранного материала на выбранных устройствах. Используется
     /// основным интерфейсом и окном оператора; отдельных Open/Close команд нет.
     pub(crate) fn fleet_start_presentation(&mut self, id: u64) {
+        if self.recovery_prompt.is_some() || self.recovery_load_error.is_some() {
+            self.ui.status =
+                "Сначала продолжите или завершите обнаруженное незавершённое мероприятие".into();
+            return;
+        }
         let Some(item) = self.session.items.iter().find(|it| it.id == id) else { return };
         let kind = crate::material::MaterialKind::from_name(&item.name)
             .or_else(|| crate::material::MaterialKind::from_path(&item.src));
@@ -1019,6 +1800,13 @@ impl App {
         // участник прежней группы, а не независимый материал.
         let old_local_group = self.local_group_show_gen();
         let plan = self.show_control.start_with_modes(group_id, file.clone(), seeds.clone(), &modes);
+        self.recovery_chairman_hint = None;
+        self.recovery_source_error = None;
+        self.recovery_material_item_id = Some(id);
+        self.recovery_material_source =
+            self.session.items.iter().find(|item| item.id == id)
+                .map(|item| item.src.to_string_lossy().into_owned());
+        self.fleet_recovery_save_critical(false);
         if kind == crate::material::MaterialKind::PowerPoint
             && self.show_control.active().is_some_and(|active| {
                 active
@@ -1210,6 +1998,11 @@ impl App {
         }
         let local_group = self.local_group_show_gen();
         let plan = self.show_control.close_active();
+        self.recovery_chairman_hint = None;
+        self.recovery_local_pending = None;
+        self.recovery_local_hold = false;
+        self.recovery_local_seek = None;
+        self.fleet_recovery_save_critical(true);
         if plan.close_local {
             if local_group.is_some_and(|gen| self.session.show.as_ref().is_some_and(|show| show.gen == gen)) {
                 // Закрывается именно локальный участник группы; посторонний
@@ -1990,6 +2783,12 @@ impl App {
             // группа продолжает удалённый показ и не закрывает новый материал.
             self.show_control.local_replaced();
         } else if let Some(gen) = self.local_group_participant_gen() {
+            if self.recovery_local_hold {
+                // Локальный runtime ещё не открыт после восстановления; не
+                // выдаём это за намеренный Escape.
+                self.pump_local_goto();
+                return;
+            }
             let no_live_document = self.ppt.closed_gens.contains(&gen)
                 || !self.ppt.opened_gens.contains(&gen);
             if no_live_document {
@@ -3538,9 +4337,50 @@ impl App {
             });
     }
 
+    fn fleet_recovery_diagnostics(&self, ui: &mut egui::Ui) {
+        let mut shown = false;
+        if let Some(error) = self.active_show_store.last_error() {
+            ui.label(
+                RichText::new(format!("Состояние восстановления: {error}"))
+                    .size(10.5)
+                    .color(RED)
+            );
+            shown = true;
+        }
+        if let Some(saved_at) = self.active_show_store.last_saved_at() {
+            ui.label(
+                RichText::new(format!(
+                    "Состояние мероприятия сохранено {}",
+                    Self::recovery_age_label(saved_at)
+                ))
+                .size(10.0)
+                .color(ui_muted())
+            );
+            shown = true;
+        }
+        if let Some(error) = &self.recovery_source_error {
+            ui.label(RichText::new(error).size(10.5).color(RED));
+            shown = true;
+        }
+        if let Some(hint) = &self.recovery_chairman_hint {
+            ui.label(
+                RichText::new(format!(
+                    "Прежний председатель: {hint}; полномочия не восстановлены"
+                ))
+                .size(10.0)
+                .color(ui_muted())
+            );
+            shown = true;
+        }
+        if shown {
+            ui.separator();
+        }
+    }
+
     pub(crate) fn fleet_controller_panel(&mut self, ui: &mut egui::Ui) {
         ui_card().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            self.fleet_recovery_diagnostics(ui);
             crate::ui_settings::section_tabs(ui, &mut self.ui.fleet_page, &[
                 "Устройства", "Сервер", "Безопасность и подключение", "Локальное тестирование", "Диагностика",
             ]);
@@ -4142,9 +4982,11 @@ mod tests {
     use super::{
         next_presentation_id, operator_name_override, pending_completed, pending_matches,
         pending_timeout_error, preserves_shown_state, close_presentation_target,
+        reserve_presentation_id_above,
     };
     use crate::fleet::{PendingPresentation, PendingPresentationKind};
     use crate::fleet::protocol::{PresentationPhase, PresentationStatus};
+    use crate::{fleet, show_coordinator};
     use std::time::{Duration, Instant};
 
     fn pending(kind: PendingPresentationKind, session: u64, operation: u64, now: Instant) -> PendingPresentation {
@@ -4297,11 +5139,90 @@ mod tests {
         let first = next_presentation_id();
         let second = next_presentation_id();
         assert!(first > 1 && second > first, "идентификаторы должны быть уникальны между запусками Controller");
+        // Даже если часы откатились, сохранённый show_id резервирует диапазон.
+        let saved = second.saturating_add(1_000_000);
+        reserve_presentation_id_above(saved);
+        assert!(next_presentation_id() > saved);
         // Даже при двух вызовах в одну микросекунду счётчик не повторяется.
         for _ in 0..1000 {
             let next = next_presentation_id();
-            assert!(next > second);
+            assert!(next > saved);
         }
+    }
+
+    #[test]
+    fn recovery_continue_restores_group_without_sending_commands() {
+        let mut app = crate::commands::flow_tests::test_app();
+        let path = std::env::temp_dir().join(format!(
+            "presentator_recovery_ui_{}.pptx",
+            crate::net::unique_prefix()
+        ));
+        std::fs::write(&path, b"test-presentation").unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        app.session.items.push(crate::Item {
+            id: 77,
+            name: "deck.pptx".into(),
+            kind: "PPTX".into(),
+            src: path.clone(),
+            pdf: None,
+            pages: 10,
+            status: crate::Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new()
+        });
+        app.recovery_prompt = Some(fleet::recovery::SavedActiveShow {
+            version: fleet::recovery::STATE_VERSION,
+            phase: fleet::recovery::SavedPhase::Active,
+            group_id: 700,
+            material: fleet::recovery::SavedMaterial {
+                sha256: "a".repeat(64),
+                size,
+                name: "deck.pptx".into(),
+                kind: crate::material::MaterialKind::PowerPoint,
+                source: Some(path.to_string_lossy().into_owned()),
+                item_id: Some(77)
+            },
+            position: Some(4),
+            single: false,
+            total: Some(10),
+            participants: vec![
+                fleet::recovery::SavedParticipant {
+                    agent_id: "agent-a".into(),
+                    show_id: 701,
+                    display_mode: crate::material::DisplayMode::Native,
+                    locally_closed: false
+                },
+                fleet::recovery::SavedParticipant {
+                    agent_id: show_coordinator::LOCAL_TARGET.into(),
+                    show_id: 702,
+                    display_mode: crate::material::DisplayMode::Native,
+                    locally_closed: false
+                }
+            ],
+            retired: Vec::new(),
+            started_at_unix_ms: Some(fleet::recovery::now_unix_ms().saturating_sub(120_000)),
+            saved_at_unix_ms: fleet::recovery::now_unix_ms(),
+            chairman_appointment: Some("agent-a".into())
+        });
+        app.fleet_recovery_continue(false);
+        let active = app.show_control.active().expect("группа восстановлена");
+        assert_eq!(active.group_id, 700);
+        assert_eq!(active.target_slide, crate::material::ShowPosition::Indexed(4));
+        assert_eq!(active.total_slides, Some(10));
+        assert_eq!(active.participants.len(), 2);
+        assert_eq!(
+            active.participants["agent-a"].show_id,
+            701,
+            "существующий runtime сохраняет show_id"
+        );
+        assert!(active.participants.contains_key(show_coordinator::LOCAL_TARGET));
+        assert!(app.show_control.started_elapsed(Instant::now()).unwrap()
+            >= Duration::from_secs(120));
+        assert!(app.recovery_local_pending.is_some());
+        assert!(app.fleet.controller.handle.is_none());
+        assert!(app.show_control.active().is_some(), "до сервера команды не отправляются");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

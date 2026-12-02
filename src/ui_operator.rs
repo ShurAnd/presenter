@@ -52,6 +52,8 @@ impl Default for OperatorState {
 struct OperatorTimer {
     group_id: Option<u64>,
     started_at: Option<Instant>,
+    /// Время до перезапуска Controller; не зависит от загрузки компьютера.
+    offset: Duration,
     frozen: Option<Duration>,
     material: String,
 }
@@ -63,6 +65,7 @@ impl OperatorTimer {
                 if self.group_id != Some(active.group_id) {
                     self.group_id = Some(active.group_id);
                     self.started_at = None;
+                    self.offset = show.timer_offset();
                     self.frozen = None;
                     self.material = active.material.name.clone();
                 }
@@ -72,7 +75,7 @@ impl OperatorTimer {
             }
             None => {
                 if let Some(started) = self.started_at.take() {
-                    self.frozen = Some(now.saturating_duration_since(started));
+                    self.frozen = Some(now.saturating_duration_since(started) + self.offset);
                 }
                 self.group_id = None;
             }
@@ -81,7 +84,7 @@ impl OperatorTimer {
 
     fn elapsed(&self, now: Instant) -> Option<Duration> {
         self.started_at
-            .map(|started| now.saturating_duration_since(started))
+            .map(|started| now.saturating_duration_since(started) + self.offset)
             .or(self.frozen)
     }
 

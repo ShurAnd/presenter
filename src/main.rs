@@ -891,7 +891,33 @@ struct App {
     fleet: fleet::FleetState,
     /// Выбор целей и активная группа синхронного показа.
     show_control: show_coordinator::ShowCoordinator,
-    /// Окно режима оператора (один immediate viewport общего App).
+    /// Долговременное состояние активного мероприятия Fleet (7.4).
+    active_show_store: fleet::recovery::ActiveShowStore,
+    /// Найденное при запуске незавершённое мероприятие до решения оператора.
+    recovery_prompt: Option<fleet::recovery::SavedActiveShow>,
+    /// Ошибка чтения/формата файла состояния.
+    recovery_load_error: Option<String>,
+    /// Разрешено ли сохранять/восстанавливать состояние текущего мероприятия.
+    recovery_enabled: bool,
+    /// Нужно ли после запуска сервера продолжить закрытие восстановленного показа.
+    recovery_finish_pending: bool,
+    /// Локальный показ, ожидающий подтверждения SHA-256 источника.
+    recovery_local_pending: Option<RecoveryLocalOpen>,
+    /// Не помечать локальный показ намеренно закрытым, пока идёт восстановление.
+    recovery_local_hold: bool,
+    /// Позиция, на которую нужно перейти после открытия локального показа.
+    recovery_local_seek: Option<u32>,
+    /// Ошибка источника/локального восстановления для интерфейса.
+    recovery_source_error: Option<String>,
+    /// Информационное прежнее назначение председателя (не полномочия).
+    recovery_chairman_hint: Option<String>,
+    /// Последний известный локальный источник материала для сохранения даже
+    /// при временно отсутствующем элементе списка.
+    recovery_material_source: Option<String>,
+    recovery_material_item_id: Option<u64>,
+    /// Ограничение частоты фонового сохранения позиции.
+    recovery_snapshot_at: Instant,
+    /// Окно оператора (один immediate viewport общего App).
     operator: ui_operator::OperatorState,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
@@ -972,6 +998,16 @@ pub(crate) struct PreviewGroupSource {
     sha256: String,
     name: String,
     path: PathBuf,
+}
+
+/// Локальный показ, который нужно открыть после решения продолжить
+/// восстановленное мероприятие, когда SHA-256 источника подтверждён.
+#[derive(Clone, Debug)]
+struct RecoveryLocalOpen {
+    item_id: u64,
+    show_id: u64,
+    sha256: String,
+    target: u32,
 }
 
 impl App {
@@ -1201,6 +1237,19 @@ impl App {
             switch_to: None,
             fleet,
             show_control: show_coordinator::ShowCoordinator::default(),
+            active_show_store: fleet::recovery::ActiveShowStore::open(fleet::recovery::state_path()),
+            recovery_prompt: None,
+            recovery_load_error: None,
+            recovery_enabled: false,
+            recovery_finish_pending: false,
+            recovery_local_pending: None,
+            recovery_local_hold: false,
+            recovery_local_seek: None,
+            recovery_source_error: None,
+            recovery_chairman_hint: None,
+            recovery_material_source: None,
+            recovery_material_item_id: None,
+            recovery_snapshot_at: Instant::now(),
             operator: ui_operator::OperatorState::default(),
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
@@ -1254,6 +1303,7 @@ impl App {
         // Локальный Controller всегда восстанавливает свой список, в том числе
         // после Controller → Agent → Controller.
         app.load_list(&ctx);
+        app.fleet_recovery_load_prompt();
         apply_titlebar(app.stage.main_hwnd, app.cfg.dark);
         if run_startup_cli {
             // Лабораторный Controller: скрипт запускает стенд одним процессом,
@@ -1344,6 +1394,7 @@ impl App {
         }
 
         let t = Instant::now();
+        self.fleet_recovery_flush();
         self.close_show();
         jlog!("[Shutdown] Show elapsed={}ms", t.elapsed().as_millis());
 
@@ -1427,6 +1478,7 @@ impl App {
         let preview_ctx = self.ctx.clone();
         self.preview_dispatch(&preview_ctx, preview_actions);
         self.preview_worker.stop();
+        self.fleet_recovery_flush();
         self.close_show();
         self.act(Cmd::AudioStop);
         // PowerPoint закрываем до выхода: скрытый процесс не должен остаться с файлом.
@@ -1486,6 +1538,7 @@ impl eframe::App for App {
         self.fleet_poll(ctx);
         self.fleet_publish_materials();
         self.show_control_tick();
+        self.fleet_recovery_state_tick(Instant::now());
         self.operator_tick(Instant::now());
         if self.mode == fleet::AppMode::Agent {
             // На случай встроенного запуска: компактный интерфейс агента.
@@ -1537,6 +1590,7 @@ impl eframe::App for App {
         self.ppt_focus_bar(ctx, &view);
         self.confirm_window(ctx);
         self.help_window(ctx);
+        self.fleet_recovery_window(ctx);
         egui::TopBottomPanel::bottom("bottom").frame(margin).show(ctx, |ui| self.bottom_bar(ui, &view));
         // Во время группового показа основной предпросмотр находится в центре
         // рабочего места; старая панель остаётся для независимого локального показа.

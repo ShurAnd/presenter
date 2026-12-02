@@ -153,7 +153,10 @@ pub struct RecoveryState {
     pub resume_transition: bool,
     /// Для Raster перед первым Open выполняется одна проверка фактического PNG
     /// на Agent через существующий Fleet Transfer.
-    pub asset_rechecked: bool
+    pub asset_rechecked: bool,
+    /// Состояние восстановлено после перезапуска Controller. Позволяет один раз
+    /// согласовать неизвестный runtime или выдать новому runtime новый show_id.
+    pub restored: bool
 }
 
 impl RecoveryState {
@@ -168,7 +171,8 @@ impl RecoveryState {
             retry_at: None,
             error: None,
             resume_transition: false,
-            asset_rechecked: false
+            asset_rechecked: false,
+            restored: false
         }
     }
 }
@@ -501,6 +505,9 @@ pub struct ShowCoordinator {
     chairman_intent_seq: u64,
     /// Монотонное поколение права управления; не связано с intent_seq позиции.
     authority_epoch: u64,
+    /// Дополнительное время мероприятия до перезапуска Controller. Таймер
+    /// складывает его с текущим Instant и не зависит от uptime компьютера.
+    timer_offset: Duration,
     /// Выбранный оператором режим для следующего запуска. Не является режимом
     /// активной группы и не подменяет желаемые режимы участников.
     next_display_modes: BTreeMap<String, DisplayMode>
@@ -1079,6 +1086,42 @@ impl ShowCoordinator {
         {
             return Err("подтверждение относится к другому runtime".into());
         }
+        let target = self
+            .active
+            .as_ref()
+            .and_then(|active| active.target_slide.index());
+        {
+            let Some(active) = self.active.as_ref() else {
+                return Err("мероприятие уже завершено".into());
+            };
+            if active.closing {
+                return Err("мероприятие завершается; полномочия не активируются".into());
+            }
+            if self.authorized.get(agent_id) != Some(&session_id) {
+                return Err("подтверждение пришло из неавторизованной сессии".into());
+            }
+            let Some(participant) = active.participants.get(agent_id) else {
+                return Err("кандидат больше не участвует в мероприятии".into());
+            };
+            if !participant.online || participant.session_id != session_id {
+                return Err("сессия кандидата больше не активна".into());
+            }
+            if participant.recovery.is_some() || participant.display_transition.is_some() {
+                transfer.phase = ChairmanTransferPhase::AwaitingPosition;
+                transfer.delivered = false;
+                transfer.retry_at = Some(now + CHAIRMAN_RETRY_DELAY);
+                transfer.deadline = now + CHAIRMAN_PREPARE_TIMEOUT;
+                transfer.error = Some("кандидат восстанавливается или переключает режим".into());
+                self.chairman_transfer = Some(transfer);
+                return Ok((false, NavigationPlan::default()));
+            }
+            if participant.phase != PresentationPhase::Shown
+                || participant.actual_display_mode != Some(DisplayMode::Native)
+                || participant.last_status_error.is_some()
+            {
+                return Err("Native runtime кандидата не подтверждён".into());
+            }
+        }
         if !ack.applied {
             transfer.delivered = false;
             transfer.authority_attempts = transfer.authority_attempts.saturating_add(1);
@@ -1098,12 +1141,16 @@ impl ShowCoordinator {
             self.chairman_transfer = Some(transfer);
             return Ok((false, NavigationPlan::default()));
         }
-        let (target, same_intent) = self
+        let total = self.active.as_ref().and_then(|active| active.total_slides);
+        if ack.slide.is_none_or(|slide| slide == 0)
+            || total.is_some_and(|total| ack.slide.is_some_and(|slide| slide > total))
+        {
+            return Err("подтверждённая позиция председателя вне диапазона".into());
+        }
+        let same_intent = self
             .active
             .as_ref()
-            .map_or((None, false), |active| {
-                (active.target_slide.index(), active.intent_seq == transfer.issued_intent_seq)
-            });
+            .is_some_and(|active| active.intent_seq == transfer.issued_intent_seq);
         let current_ok = self
             .active
             .as_ref()
@@ -1249,6 +1296,10 @@ impl ShowCoordinator {
                         .recovery
                         .as_ref()
                         .is_some_and(|recovery| recovery.resume_transition);
+                    let previous_restored = participant
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|recovery| recovery.restored);
                     participant.session_id = session_id;
                     participant.state_seq = 0;
                     participant.pending = None;
@@ -1268,6 +1319,7 @@ impl ShowCoordinator {
                     participant.recovery = (!participant.locally_closed).then(|| {
                         let mut recovery = RecoveryState::new(session_id, intent_seq);
                         recovery.resume_transition = interrupted_transition || previous_resume;
+                        recovery.restored = previous_restored;
                         recovery
                     });
                 }
@@ -1326,6 +1378,20 @@ impl ShowCoordinator {
 
     pub fn started_at(&self) -> Option<Instant> {
         self.active.as_ref().and_then(|active| active.started_at)
+    }
+
+    /// Полное время мероприятия, включая время отсутствия Controller после
+    /// перезапуска. Для обычного показа offset равен нулю.
+    pub fn started_elapsed(&self, now: Instant) -> Option<Duration> {
+        self.active.as_ref().and_then(|active| {
+            active
+                .started_at
+                .map(|started| now.saturating_duration_since(started) + self.timer_offset)
+        })
+    }
+
+    pub fn timer_offset(&self) -> Duration {
+        self.timer_offset
     }
 
     pub fn retired(&self) -> impl Iterator<Item = &RetiredShow> {
@@ -1408,6 +1474,7 @@ impl ShowCoordinator {
         let mut plan = StartPlan::default();
         self.chairman_transfer = None;
         self.chairman_intent_seq = self.chairman_intent_seq.saturating_add(1).max(1);
+        self.timer_offset = Duration::ZERO;
         self.revoke_authority("материал или мероприятие изменены");
         self.chairman_appointment = preserve.clone();
         if let Some(old) = self.active.take() {
@@ -1501,6 +1568,146 @@ impl ShowCoordinator {
             }
         }
         plan
+    }
+
+    /// Восстановить цель, размер и время старта после перезапуска Controller.
+    /// `started_at` уже пересчитан из wall-clock; простой не сбрасывает таймер.
+    #[cfg(test)]
+    pub fn restore_active_state(
+        &mut self,
+        target: ShowPosition,
+        total: Option<u32>,
+        started_at: Option<Instant>,
+        closing: bool
+    ) {
+        self.restore_active_state_elapsed(target, total, started_at, None, closing);
+    }
+
+    /// Вариант с уже накопленным временем: после перезагрузки компьютера
+    /// Instant не может указывать на момент до старта системы, поэтому
+    /// сохранённая длительность хранится отдельно.
+    pub fn restore_active_state_elapsed(
+        &mut self,
+        target: ShowPosition,
+        total: Option<u32>,
+        started_at: Option<Instant>,
+        elapsed: Option<Duration>,
+        closing: bool
+    ) {
+        if let Some(active) = self.active.as_mut() {
+            active.target_slide = target;
+            active.total_slides = total;
+            if let Some(elapsed) = elapsed {
+                active.started_at = Some(Instant::now());
+                self.timer_offset = elapsed;
+            } else {
+                active.started_at = started_at;
+                self.timer_offset = Duration::ZERO;
+            }
+            active.closing = closing;
+        }
+    }
+
+    /// Перевести сохранённого участника в состояние «фактических данных нет».
+    /// Сессия будет получена заново, а recovery согласует существующий runtime.
+    pub fn restore_participant(
+        &mut self,
+        agent_id: &str,
+        show_id: u64,
+        locally_closed: bool
+    ) {
+        let Some(active) = self.active.as_mut() else { return };
+        let intent_seq = active.intent_seq;
+        let Some(participant) = active.participants.get_mut(agent_id) else { return };
+        participant.show_id = show_id;
+        participant.locally_closed = locally_closed;
+        participant.session_id = 0;
+        participant.online = participant.agent_id == LOCAL_TARGET;
+        participant.phase = PresentationPhase::Preparing;
+        participant.current_position = None;
+        participant.total_slides = None;
+        participant.focus = PresentationFocus::NotApplicable;
+        participant.state_seq = 0;
+        participant.pending = None;
+        participant.inflight = None;
+        participant.actual_show_id = None;
+        participant.actual_material = None;
+        participant.actual_display_mode = None;
+        participant.last_status_error = None;
+        participant.error = None;
+        participant.display_transition = None;
+        participant.recovery = if participant.agent_id != LOCAL_TARGET && !locally_closed {
+            let mut recovery = RecoveryState::new(0, intent_seq);
+            recovery.restored = true;
+            Some(recovery)
+        } else {
+            None
+        };
+    }
+
+    /// Вернуть сведения о прежнем runtime, который нужно закрыть после
+    /// восстановления. Close будет отправлен только известному show_id.
+    pub fn restore_retired_show(&mut self, agent_id: &str, show_id: u64, material: FileMeta) {
+        if agent_id == LOCAL_TARGET || show_id == 0 {
+            return;
+        }
+        let seed = ParticipantSeed {
+            agent_id: agent_id.to_string(),
+            session_id: 0,
+            show_id,
+            slide_sync: true,
+            chairman_control: false,
+            raster_show: false,
+            chairman_ack: false
+        };
+        let mut participant = Participant::new(seed, DisplayMode::Native);
+        participant.online = false;
+        participant.phase = PresentationPhase::Preparing;
+        participant.actual_show_id = None;
+        participant.actual_material = None;
+        participant.recovery = None;
+        self.retired
+            .insert((agent_id.to_string(), show_id), RetiredShow { material, participant });
+    }
+
+    /// Обновить capability текущего Agent без изменения выбранного режима.
+    /// Нужно после восстановления и повторной авторизации.
+    pub fn update_remote_capabilities(
+        &mut self,
+        agent_id: &str,
+        slide_sync: bool,
+        chairman_control: bool,
+        raster_show: bool,
+        chairman_ack: bool
+    ) {
+        if let Some(active) = self.active.as_mut() {
+            if let Some(participant) = active.participants.get_mut(agent_id) {
+                participant.slide_sync = slide_sync;
+                participant.chairman_control = chairman_control;
+                participant.raster_show = raster_show;
+                participant.chairman_ack = chairman_ack;
+            }
+        }
+        for retired in self.retired.values_mut() {
+            if retired.participant.agent_id == agent_id {
+                retired.participant.slide_sync = slide_sync;
+            }
+        }
+    }
+
+    /// Обновить идентификатор локального runtime перед восстановленным Open.
+    /// Новый runtime не должен совпасть с уже использованным поколением.
+    pub fn set_local_show_id(&mut self, show_id: u64) {
+        let Some(active) = self.active.as_mut() else { return };
+        if let Some(local) = active.participants.get_mut(LOCAL_TARGET) {
+            local.show_id = show_id;
+            local.actual_show_id = None;
+            local.current_position = None;
+            local.total_slides = None;
+            local.phase = PresentationPhase::Preparing;
+            local.pending = None;
+            local.inflight = None;
+        }
     }
 
     pub fn request_display_mode(
@@ -2722,6 +2929,15 @@ impl ShowCoordinator {
         // дать фактическое состояние для восстановления активной группы B.
         let retired_release = matches!(status.phase, PresentationPhase::Idle | PresentationPhase::Failed)
             && self.retired.contains_key(&(agent_id.to_string(), status.show_id));
+        let retired_known = self
+            .retired
+            .get(&(agent_id.to_string(), status.show_id))
+            .is_some_and(|retired| {
+                status
+                    .file
+                    .as_ref()
+                    .is_none_or(|file| same_material(&retired.material, Some(file)))
+            });
         self.apply_retired_status(agent_id, status, trusted_session);
         let Some(active) = self.active.as_mut() else { return plan };
         let Some(participant) = active.participants.get_mut(agent_id) else { return plan };
@@ -2739,6 +2955,58 @@ impl ShowCoordinator {
         }
         if !status.confirmed {
             return plan;
+        }
+        let restored = participant
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.restored);
+        if restored {
+            let same = status
+                .file
+                .as_ref()
+                .is_some_and(|file| same_material(&active.material, Some(file)));
+            let foreign = status.phase != PresentationPhase::Idle
+                && status.file.is_some()
+                && !same;
+            if foreign {
+                if retired_known {
+                    // Это известный прежний runtime: сначала закрываем его,
+                    // активный показ не открываем поверх.
+                    if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.phase = RecoveryPhase::WaitingMaterial;
+                        recovery.error = Some("ожидается закрытие прежнего показа".into());
+                    }
+                } else {
+                    if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.phase = RecoveryPhase::Failed;
+                        recovery.error =
+                            Some("на устройстве другой показ; требуется ручная синхронизация".into());
+                    }
+                    participant.error =
+                        Some("на устройстве другой показ; требуется ручная синхронизация".into());
+                    jlog!(
+                        "[ShowCoordinator] RESTORE_CONFLICT agent={agent_id} show={} file={}",
+                        status.show_id,
+                        status.file.as_ref().map_or("?", |file| file.name.as_str())
+                    );
+                }
+                return plan;
+            }
+            if same && status.show_id != 0 {
+                // Тот же материал уже работает: принимаем существующий runtime,
+                // в том числе если его show_id отличается от сохранённого.
+                participant.show_id = status.show_id;
+                if let Some(recovery) = participant.recovery.as_mut() {
+                    recovery.restored = false;
+                }
+            } else if status.phase == PresentationPhase::Idle {
+                // Runtime отсутствует. Новый runtime не должен выглядеть как
+                // старый: выдаём новое поколение идентификатора.
+                participant.show_id = next_operation();
+                if let Some(recovery) = participant.recovery.as_mut() {
+                    recovery.restored = false;
+                }
+            }
         }
         let idle_without_file = status.phase == PresentationPhase::Idle && status.file.is_none();
         let desired = participant.show_id == status.show_id
@@ -6940,6 +7208,317 @@ mod tests {
         assert!(participant.pending.is_none());
         assert!(participant.inflight.is_none());
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(6));
+    }
+
+    fn restored_seed(id: &str, show_id: u64, mode: DisplayMode) -> ParticipantSeed {
+        ParticipantSeed {
+            agent_id: id.into(),
+            session_id: 0,
+            show_id,
+            slide_sync: true,
+            chairman_control: false,
+            raster_show: mode == DisplayMode::Raster,
+            chairman_ack: false
+        }
+    }
+
+    fn restored_group() -> (ShowCoordinator, Instant) {
+        let mut c = ShowCoordinator::default();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("b".to_string(), DisplayMode::Raster)
+        ]);
+        c.start_with_modes(
+            7_400,
+            file(),
+            vec![
+                restored_seed("a", 10, DisplayMode::Native),
+                restored_seed("b", 20, DisplayMode::Raster)
+            ],
+            &modes
+        );
+        c.restore_active_state(
+            ShowPosition::Indexed(3),
+            Some(10),
+            Some(Instant::now() - Duration::from_secs(30)),
+            false
+        );
+        c.restore_participant("a", 10, false);
+        c.restore_participant("b", 20, false);
+        let now = Instant::now();
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        c.update_remote_capabilities("a", true, false, false, false);
+        c.update_remote_capabilities("b", true, false, true, false);
+        (c, now)
+    }
+
+    #[test]
+    fn stage74_running_native_and_raster_are_accepted_without_open() {
+        let (mut c, now) = restored_group();
+        let mut next = || 9000;
+        let native = c.on_status_reconciled("a", &status(10, 3, 0, 1), now, &mut next);
+        assert!(native.open.is_empty());
+        assert!(native.commands.is_empty());
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+        let raster = c.on_status_reconciled("b", &raster_status(20, 3, 0, 1), now, &mut next);
+        assert!(raster.open.is_empty());
+        assert!(raster.commands.is_empty());
+        assert!(c.active().unwrap().participants["b"].recovery.is_none());
+        assert_eq!(c.sync_summary(), Some((2, 2)));
+    }
+
+    #[test]
+    fn stage74_running_runtime_with_changed_position_gets_absolute_goto() {
+        let (mut c, now) = restored_group();
+        let mut id = 9100;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let plan = c.on_status_reconciled("a", &status(10, 2, 0, 1), now, &mut next);
+        assert!(plan.open.is_empty());
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, 3);
+        assert_eq!(plan.commands[0].show_id, 10);
+    }
+
+    #[test]
+    fn stage74_missing_runtime_allocates_new_show_id_and_opens() {
+        let (mut c, now) = restored_group();
+        let mut id = 9200;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let mut idle = idle_without_file(10, 0, 2);
+        idle.session_id = 1;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert!(plan.open.is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.show_id, 9201, "новый runtime получает новый идентификатор");
+        assert_eq!(participant.recovery.as_ref().unwrap().phase, RecoveryPhase::WaitingMaterial);
+        let requests = c.recovery_requests();
+        let request = requests.iter().find(|request| request.agent_id == "a").unwrap();
+        assert_eq!(request.show_id, 9201);
+        assert_eq!(request.file, file());
+    }
+
+    #[test]
+    fn stage74_saved_local_exit_is_not_reopened() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            7_401,
+            file(),
+            vec![restored_seed("a", 10, DisplayMode::Native)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
+        );
+        c.restore_active_state(ShowPosition::Indexed(3), Some(10), Some(Instant::now()), false);
+        c.restore_participant("a", 10, true);
+        c.authorize_session("a", 1);
+        let now = Instant::now();
+        let mut idle = idle_without_file(10, 0, 2);
+        idle.session_id = 1;
+        let mut next = || 9300;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert!(plan.open.is_empty());
+        assert!(c.recovery_requests().is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.locally_closed);
+        assert!(participant.recovery.is_none());
+    }
+
+    #[test]
+    fn stage74_local_exit_while_controller_absent_is_not_reopened() {
+        let (mut c, now) = restored_group();
+        let mut idle = status(10, 0, 0, 2);
+        idle.phase = PresentationPhase::Idle;
+        idle.current_slide = None;
+        idle.session_id = 1;
+        let mut next = || 9350;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert!(plan.open.is_empty());
+        assert!(c.recovery_requests().is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.locally_closed);
+        assert!(participant.recovery.is_none());
+    }
+
+    #[test]
+    fn stage74_foreign_runtime_is_conflict_without_close_or_open() {
+        let (mut c, now) = restored_group();
+        let mut foreign = status(30, 2, 0, 1);
+        foreign.file = Some(other_file());
+        let mut next = || 9400;
+        let plan = c.on_status_reconciled("a", &foreign, now, &mut next);
+        assert!(plan.open.is_empty());
+        assert!(plan.commands.is_empty());
+        assert!(plan.close.is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+        assert!(participant.error.is_some());
+    }
+
+    #[test]
+    fn stage74_restored_retired_runtime_is_closed_after_authorization() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            7_402,
+            file(),
+            vec![restored_seed("a", 10, DisplayMode::Native)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
+        );
+        c.restore_active_state(ShowPosition::Indexed(3), Some(10), Some(Instant::now()), false);
+        c.restore_participant("a", 10, false);
+        c.restore_retired_show("b", 44, other_file());
+        c.authorize_session("b", 5);
+        let now = Instant::now();
+        let mut id = 9500;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let close = c.retired_close_requests(now, &mut next);
+        assert_eq!(close.len(), 1);
+        assert_eq!(close[0].agent_id, "b");
+        assert_eq!(close[0].show_id, 44);
+        assert_eq!(close[0].position, ShowPosition::NotApplicable);
+    }
+
+    #[test]
+    fn stage74_restored_timer_keeps_elapsed_across_reboot() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            7_403,
+            file(),
+            vec![restored_seed("a", 10, DisplayMode::Native)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
+        );
+        c.restore_active_state_elapsed(
+            ShowPosition::Indexed(3),
+            Some(10),
+            Some(Instant::now()),
+            Some(Duration::from_secs(90)),
+            false
+        );
+        let elapsed = c.started_elapsed(Instant::now()).unwrap();
+        assert!(elapsed >= Duration::from_secs(90));
+        assert!(elapsed < Duration::from_secs(92));
+    }
+
+    #[test]
+    fn stage74_restored_mode_mismatch_uses_display_transition_without_open() {
+        let (mut c, now) = restored_group();
+        let mut next = || 9700;
+        let plan = c.on_status_reconciled("b", &status(20, 3, 0, 1), now, &mut next);
+        assert!(plan.open.is_empty());
+        assert!(plan.commands.is_empty());
+        let participant = &c.active().unwrap().participants["b"];
+        assert!(participant.display_transition.is_some());
+        assert_eq!(
+            participant.display_transition.as_ref().unwrap().phase,
+            DisplayTransitionPhase::Preparing
+        );
+    }
+
+    #[test]
+    fn stage74_open_in_flight_is_not_repeated() {
+        let (mut c, now) = restored_group();
+        let mut preparing = status(10, 3, 0, 1);
+        preparing.phase = PresentationPhase::Preparing;
+        let mut next = || 9800;
+        let plan = c.on_status_reconciled("a", &preparing, now, &mut next);
+        assert!(plan.open.is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(
+            participant.recovery.as_ref().map(|recovery| recovery.phase),
+            Some(RecoveryPhase::Opening)
+        );
+    }
+
+    #[test]
+    fn stage74_saved_material_change_replaces_known_retired_runtime() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            7_404,
+            other_file(),
+            vec![restored_seed("a", 30, DisplayMode::Native)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
+        );
+        c.restore_active_state(ShowPosition::Indexed(2), Some(10), Some(Instant::now()), false);
+        c.restore_participant("a", 30, false);
+        c.restore_retired_show("a", 10, file());
+        c.authorize_session("a", 1);
+        let now = Instant::now();
+        let mut next = || 9900;
+        let plan = c.on_status_reconciled("a", &status(10, 1, 0, 1), now, &mut next);
+        assert!(plan.open.is_empty(), "старый runtime сначала известен как retired");
+        assert!(c.recovery_requests().iter().any(|request| {
+            request.agent_id == "a" && request.show_id == 30 && request.file == other_file()
+        }));
+        let mut new_shown = status(30, 2, 0, 2);
+        new_shown.file = Some(other_file());
+        let plan = c.on_status_reconciled("a", &new_shown, now, &mut next);
+        assert!(plan.open.is_empty());
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+    }
+
+    #[test]
+    fn stage74_restored_chairman_authority_is_not_restored() {
+        let (c, _) = restored_group();
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert!(c.chairman_state_for_agent("a").is_none());
+        assert!(c.chairman_state_for_agent("b").is_none());
+    }
+
+    #[test]
+    fn stage74_restored_closing_group_sends_close_without_open() {
+        let (mut c, now) = restored_group();
+        c.restore_active_state(
+            ShowPosition::Indexed(3),
+            Some(10),
+            Some(Instant::now()),
+            true
+        );
+        let mut id = 9600;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let plan = c.on_status_reconciled("a", &status(10, 3, 0, 2), now, &mut next);
+        assert!(plan.open.is_empty());
+        assert_eq!(plan.close.len(), 1);
+        assert_eq!(plan.close[0].show_id, 10);
+    }
+
+    #[test]
+    fn stage7_chair2_invalid_ack_does_not_activate_or_change_target() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        let before = c.active().unwrap().target_slide;
+        c.active.as_mut().unwrap().total_slides = Some(5);
+        let out_of_range = ChairmanAuthorityAck {
+            state: Some(state.clone()),
+            applied: true,
+            slide: Some(99),
+            sequence: 0,
+            error: None
+        };
+        assert!(c.on_chairman_ack("a", 1, &out_of_range, now).is_err());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(c.active().unwrap().target_slide, before);
+        let wrong_session = ChairmanAuthorityAck {
+            state: Some(state),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("a", 2, &wrong_session, now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(c.active().unwrap().target_slide, before);
     }
 
     #[test]

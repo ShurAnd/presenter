@@ -63,6 +63,7 @@ PowerPoint по командам Controller.
 | Предпросмотр оператора (этап 5.2.1) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Raster: подготовка, передача, показ, режимы и восстановление (7.IMG.2–7.IMG.5) | `src/raster.rs`, `src/fleet/raster.rs`, `src/fleet/sync.rs`, `src/fleet/transfer.rs`, `src/agent_raster.rs`, `src/agent_show.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs` |
 | Режим председателя (7.CHAIR.1–7.CHAIR.2) | `src/show_coordinator.rs`, `src/agent_show.rs`, `src/fleet/protocol.rs`, `src/fleet/agent.rs`, `src/fleet/controller.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs`, `src/ui.rs` |
+| Восстановление Controller после аварии (7.4) | `src/fleet/recovery.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/main.rs` |
 | Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
@@ -358,6 +359,17 @@ PowerPoint по командам Controller.
   возвращают. Protocol 4, `.fleet` 2 и 3.2.0 сохранены; визуальный PowerPoint
   smoke и физические Agent — ручная приёмка. Подробности и точки 7.4 —
   `docs/design/STAGE7_CHAIR_PROGRESS.md`.
+- 7.4 восстанавливает активное мероприятие после аварии Controller через
+  отдельный `fleet_active_show.json` профиля: материал/SHA-256, участники,
+  сохранённые show_id, режимы, цель, retired и Closing. Запись атомарная,
+  ограничена 64 КиБ, обычная навигация coalesce ≤700 мс; критические изменения
+  сохраняются до Open/Close. После Continue существующий `ShowCoordinator`
+  согласует статусы: исправный Native/Raster принимается без Open, разница
+  позиции — GoTo, режим — DisplayTransition, отсутствие runtime — RecoveryState
+  с новым show_id. Локальный источник проверяется по SHA-256; полномочия
+  председателя не восстанавливаются. Целевой crash-smoke с независимым Agent —
+  SKIP из-за Lab Job Object и GUI-автоматизации; подробности —
+  `docs/design/STAGE7_PROGRESS.md`.
 - 7.CHAIR.1 реализовал базового председателя на Native PPTX:
   `ChairmanAuthority`, `authority_epoch`, `chairman_control`, событие
   `ChairmanNavigation`, групповую рассылку через `change_target` и блокировку
