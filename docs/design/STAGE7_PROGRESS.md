@@ -347,7 +347,7 @@ timeout, backoff+jitter, ограниченные очереди Controller/Agen
 - Автоматический reconnect использует существующий backoff; новые сетевые
   worker и протокольные сообщения не добавлялись.
 
-Коммит 7.5.1: будет указан в итоговом отчёте после создания.
+Коммит 7.5.1: `5fb6901` (`test: покрыть сетевую устойчивость Fleet 7.5.1`).
 
 ### 7.5.2 — устойчивость передачи файлов и кэша
 
@@ -398,7 +398,7 @@ Raster manifest) уже покрыты существующими тестами
   приёмка.
 - Новый протокол, докачка и глобальная очистка не добавлялись.
 
-Коммит 7.5.2: будет указан в итоговом отчёте.
+Коммит 7.5.2: `6970d89` (`fix: сохранять кэш при ошибке публикации файла 7.5.2`).
 
 ### 7.5.3 — устойчивость движков показа
 
@@ -458,4 +458,41 @@ Raster manifest) уже покрыты существующими тестами
 - Native video z-order тест остаётся FAIL; это отдельный риск, не скрытый
   ослаблением проверки.
 
-Коммит 7.5.3: будет указан в итоговом отчёте.
+Коммит 7.5.3: `ac458c9` (`test: покрыть жизненный цикл Raster и движков 7.5.3`).
+
+### Итоговые проверки 7.5
+
+- `cargo check --all-targets` — PASS.
+- `git diff --check` — PASS.
+- `python scripts/scan_ui_symbols.py` — PASS.
+- `show_coordinator::` — **155 passed**.
+- `fleet::tests::` — **83 passed, 1 ignored**.
+- `presentation_tests::` — **9 passed**.
+- `fleet::recovery::` — **11 passed**.
+- `fleet::transfer::` — **34 passed**.
+- `fleet::sync::` — **18 passed**.
+- `agent_show::` — **51 passed**.
+- `ui_fleet::` — **14 passed**; `ui_operator::` — **34 passed**.
+- Дополнительно в 7.5.3: `agent_pdf::` 8, `agent_image::` 3,
+  `agent_raster::` 7, `commands::flow_tests::` 262, `render::` 44 (4 ignored),
+  `video::` 8 (7 ignored), `player::` 14, `audio::` 6 — PASS.
+
+Release: `target\release\presentator.exe`, **79 411 200 байт**, SHA-256
+`164cf4d7dfc8613a03d082b81d095e1ea60bef5673d96ee4024b243681d3a94c`,
+собран `scripts/build_release.ps1 -SkipTests` — PASS.
+
+Итоговый Release Fleet Lab smoke с двумя Agent (`test_fleet_lab.ps1 -Agents 2
+-Port 16955`) — PASS: два реальных Agent зарегистрированы с уникальными
+AgentId, Controller завершился кодом 0 и закрыл только своих процессов. Это
+**registration smoke**, а не проверка аварийного восстановления показа.
+
+Оставшиеся FAIL/SKIP:
+
+- Native video z-order тест — FAIL (см. 7.5.3), отдельный риск.
+- Реальное аварийное завершение PowerPoint — SKIP по безопасности.
+- Физические Agent, потеря Wi-Fi на каждой стадии, DPI 125/150 % и длительная
+  нагрузка — ручная приёмка.
+- Полный `cargo test`, Clippy, audit и Vinteo не запускались по регламенту.
+
+Коммиты 7.5: `5fb6901`, `6970d89`, `ac458c9`; финальный коммит документации —
+`HEAD` после его создания. Push/merge/tag не выполнялись.

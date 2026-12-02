@@ -187,7 +187,9 @@ PowerPoint по командам Controller.
 - `docs/design/STAGE6_HANDOFF.md` — передача этапу 6: контракты форматов,
   PreviewEngine, оператор, ShutdownBarrier, план 6.1–6.6.
 - `docs/design/STAGE6_PROGRESS.md` — накопительный журнал подэтапов 6.1–6.6.
-- `docs/design/STAGE7_PROGRESS.md` — desired state, recovery 7.1–7.2 и статус проверок.
+- `docs/design/STAGE7_PROGRESS.md` — desired state, recovery 7.1–7.4, 7.GUI,
+  7.RETURN и комплексная аварийная устойчивость 7.5 (сеть, передача/кэш,
+  движки) со статусом проверок.
 - `docs/design/STAGE8_PROGRESS.md` — удержание окна показа на Agent (8.1),
   принудительная ручная синхронизация PowerPoint после чёрного экрана (8.2),
   клавиатурный фокус локального/удалённого показа (8.3), освобождение ресурсов
@@ -391,6 +393,14 @@ PowerPoint по командам Controller.
   `ChairmanAuthority`, `authority_epoch`, `chairman_control`, событие
   `ChairmanNavigation`, групповую рассылку через `change_target` и блокировку
   обычной навигации. История сохранена в том же документе.
+- 7.5 выполнен как аудит и регрессия аварийной устойчивости: сеть (7.5.1),
+  передача и кэш (7.5.2), движки (7.5.3). Подтверждён и исправлен один дефект
+  публикации кэша (BUG-752-01); добавлены регрессии для одновременного offline
+  нескольких Agent, смешанной Native/Raster-группы, Restore All, Close до
+  запуска Raster и потери подтверждения освобождения Raster. Native video
+  z-order тест воспроизводимо FAIL (`src/video.rs:435`) и вынесен на отдельное
+  расследование; TopMost-проверка не ослаблялась. Подробности, коммиты и
+  ограничения — `docs/design/STAGE7_PROGRESS.md`.
 
 ## Правила разработки
 
