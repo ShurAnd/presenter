@@ -392,6 +392,16 @@ fn chairman_crown(ui: &mut egui::Ui) {
     }
 }
 
+fn chairman_phase_label(phase: crate::show_coordinator::ChairmanTransferPhase) -> &'static str {
+    use crate::show_coordinator::ChairmanTransferPhase;
+    match phase {
+        ChairmanTransferPhase::Preparing => "переключение режимов",
+        ChairmanTransferPhase::AwaitingPosition => "ожидание позиции",
+        ChairmanTransferPhase::AwaitingAuthority => "подтверждение полномочий",
+        ChairmanTransferPhase::Failed => "ошибка назначения",
+    }
+}
+
 fn sync_label(state: SlideSyncState) -> &'static str {
     match state {
         SlideSyncState::Synchronized => "синхронизирован",
@@ -424,8 +434,17 @@ struct ParticipantView {
     recovering: bool,
     chairman: bool,
     chairman_capable: bool,
+    chairman_candidate: bool,
     error: Option<String>,
     retired: bool,
+}
+
+#[derive(Clone)]
+struct ChairmanTransferView {
+    candidate_id: String,
+    candidate_name: String,
+    phase: crate::show_coordinator::ChairmanTransferPhase,
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -441,6 +460,7 @@ struct GroupView {
     retired: Vec<ParticipantView>,
     synced: Option<(usize, usize)>,
     chairman_name: Option<String>,
+    transfer: Option<ChairmanTransferView>,
 }
 
 #[derive(Clone, Default)]
@@ -491,6 +511,10 @@ impl App {
             crate::show_coordinator::ControlSource::Chairman(agent_id) => Some(agent_id),
             crate::show_coordinator::ControlSource::Operator => None,
         };
+        let candidate_id = self
+            .show_control
+            .chairman_transfer()
+            .map(|transfer| transfer.candidate.clone());
         let mut participants = Vec::new();
         for participant in active.participants.values() {
             let name = if participant.agent_id == LOCAL_TARGET {
@@ -530,6 +554,8 @@ impl App {
                 recovering: participant.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
                 chairman: chairman_id.as_deref() == Some(participant.agent_id.as_str()),
                 chairman_capable: participant.chairman_control,
+                chairman_candidate: candidate_id.as_deref()
+                    == Some(participant.agent_id.as_str()),
                 error,
                 retired: false,
             });
@@ -565,6 +591,7 @@ impl App {
                     recovering: p.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
                     chairman: false,
                     chairman_capable: p.chairman_control,
+                    chairman_candidate: false,
                     error: p
                         .pending
                         .as_ref()
@@ -574,10 +601,10 @@ impl App {
                 }
             })
             .collect();
-        let chairman_name = chairman_id.as_ref().and_then(|agent_id| {
+        let name_of = |agent_id: &str| -> String {
             participants
                 .iter()
-                .find(|participant| &participant.agent_id == agent_id)
+                .find(|participant| participant.agent_id == agent_id)
                 .map(|participant| participant.name.clone())
                 .or_else(|| {
                     self.fleet
@@ -585,7 +612,16 @@ impl App {
                         .get(agent_id)
                         .map(|record| record.name.clone())
                 })
-                .or_else(|| Some(agent_id.clone()))
+                .unwrap_or_else(|| agent_id.to_string())
+        };
+        let chairman_name = chairman_id.as_deref().map(name_of);
+        let transfer = self.show_control.chairman_transfer().map(|transfer| {
+            ChairmanTransferView {
+                candidate_id: transfer.candidate.clone(),
+                candidate_name: name_of(&transfer.candidate),
+                phase: transfer.phase,
+                error: transfer.error.clone(),
+            }
         });
         Some(GroupView {
             group_id: active.group_id,
@@ -599,6 +635,7 @@ impl App {
             retired,
             synced: self.show_control.sync_summary(),
             chairman_name,
+            transfer,
         })
     }
 
@@ -826,6 +863,7 @@ impl App {
         let mut bulk_mode: Option<crate::material::DisplayMode> = None;
         let mut mode_action: Option<(String, crate::material::DisplayMode, bool)> = None;
         let mut chairman_action: Option<String> = None;
+        let mut chairman_cancel = false;
         let mut records = self.fleet.registry.agents().to_vec();
         if let Some(group) = &group {
             for participant in &group.participants {
@@ -1082,12 +1120,50 @@ impl App {
                                                 .strong()
                                                 .color(ui_accent()),
                                         );
-                                    } else if ui
-                                        .add(cbutton("Назначить председателем", GRAY))
-                                        .on_hover_text("Передать навигацию этому Native Agent")
-                                        .clicked()
+                                    } else if let Some(transfer) = group
+                                        .as_ref()
+                                        .and_then(|group| group.transfer.as_ref())
+                                        .filter(|_| {
+                                            participant.is_some_and(|p| p.chairman_candidate)
+                                        })
                                     {
-                                        chairman_action = Some(record.agent_id.clone());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Кандидат · {}",
+                                                chairman_phase_label(transfer.phase)
+                                            ))
+                                            .size(10.0)
+                                            .strong()
+                                            .color(if transfer.phase
+                                                == crate::show_coordinator::ChairmanTransferPhase::Failed
+                                            {
+                                                RED
+                                            } else {
+                                                ui_accent()
+                                            }),
+                                        );
+                                        if ui.add(cbutton("Отменить", GRAY)).clicked() {
+                                            chairman_cancel = true;
+                                        }
+                                    } else {
+                                        let label = if group
+                                            .as_ref()
+                                            .and_then(|group| group.chairman_name.as_ref())
+                                            .is_some()
+                                        {
+                                            "Сменить председателя"
+                                        } else {
+                                            "Назначить председателем"
+                                        };
+                                        if ui
+                                            .add(cbutton(label, GRAY))
+                                            .on_hover_text(
+                                                "Автоматически подготовить Native PowerPoint и Raster остальных"
+                                            )
+                                            .clicked()
+                                        {
+                                            chairman_action = Some(record.agent_id.clone());
+                                        }
                                     }
                                 });
                             }
@@ -1166,6 +1242,9 @@ impl App {
         }
         if let Some(agent_id) = chairman_action {
             self.show_assign_chairman(&agent_id);
+        }
+        if chairman_cancel {
+            self.show_cancel_chairman();
         }
         self.operator_diagnostics(ui, group.as_ref());
     }
@@ -1786,6 +1865,13 @@ impl App {
                             }),
                     );
                 }
+                if let Some(agent_id) = self.show_control.chairman_appointment() {
+                    ui.label(
+                        RichText::new(format!("Назначение председателя: {agent_id}"))
+                            .size(10.0)
+                            .color(ui_muted()),
+                    );
+                }
                 let stats = self.preview.stats();
                 ui.label(
                     RichText::new(format!(
@@ -1839,17 +1925,55 @@ impl App {
         self.operator_preview_status(ui, group);
         let chairman_active = group.chairman_name.is_some();
         ui.horizontal_wrapped(|ui| {
-            let source = if let Some(name) = &group.chairman_name {
-                format!("Управление: председатель {name}")
-            } else {
-                "Управление: оператор".to_string()
-            };
-            if chairman_active {
+            if let Some(name) = &group.chairman_name {
                 chairman_crown(ui);
-            }
-            ui.label(RichText::new(source).size(10.5).strong().color(if chairman_active { ui_accent() } else { ui_muted() }));
-            if chairman_active && ui.add(cbutton("Перехватить управление", GREEN)).clicked() {
-                self.show_capture_control();
+                ui.label(
+                    RichText::new(format!("Управление: председатель {name}"))
+                        .size(10.5)
+                        .strong()
+                        .color(ui_accent()),
+                );
+                if ui.add(cbutton("Перехватить управление", GREEN)).clicked() {
+                    self.show_capture_control();
+                }
+            } else if let Some(transfer) = &group.transfer {
+                ui.label(
+                    RichText::new(format!(
+                        "Подготовка председателя: {} · {}",
+                        transfer.candidate_name,
+                        chairman_phase_label(transfer.phase)
+                    ))
+                    .size(10.5)
+                    .strong()
+                    .color(if transfer.phase
+                        == crate::show_coordinator::ChairmanTransferPhase::Failed
+                    {
+                        RED
+                    } else {
+                        ui_accent()
+                    }),
+                );
+                if ui.add(cbutton("Отменить назначение", GRAY)).clicked() {
+                    self.show_cancel_chairman();
+                }
+                if transfer.phase == crate::show_coordinator::ChairmanTransferPhase::Failed
+                    && ui.add(cbutton("Повторить", BLUE)).clicked()
+                {
+                    self.show_assign_chairman(&transfer.candidate_id);
+                }
+                if ui.add(cbutton("Перехватить управление", GREEN)).clicked() {
+                    self.show_capture_control();
+                }
+                if let Some(error) = &transfer.error {
+                    ui.label(RichText::new(error).size(9.5).color(RED));
+                }
+            } else {
+                ui.label(
+                    RichText::new("Управление: оператор")
+                        .size(10.5)
+                        .strong()
+                        .color(ui_muted()),
+                );
             }
         });
         let target = group.target;
@@ -2544,7 +2668,7 @@ mod tests {
                 session_id: 1,
                 show_id: 100 + index as u64,
                 slide_sync: true,
-            chairman_control: false,
+            chairman_control: false, raster_show: false, chairman_ack: false,
             })
             .collect();
         let handles = seeds
@@ -2841,7 +2965,7 @@ mod tests {
             session_id: 1,
             show_id: 11,
             slide_sync: true,
-            chairman_control: false,
+            chairman_control: false, raster_show: false, chairman_ack: false,
         }];
         let _ = show.start(1, meta(SHA), seeds);
         let mut timer = OperatorTimer::default();
@@ -2871,7 +2995,7 @@ mod tests {
             session_id: 2,
             show_id: 22,
             slide_sync: true,
-            chairman_control: false,
+            chairman_control: false, raster_show: false, chairman_ack: false,
         }];
         let _ = show.start(2, meta(SHA), seeds);
         timer.tick(&show, t0 + Duration::from_secs(20));
@@ -3384,7 +3508,7 @@ mod tests {
                 session_id: 0,
                 show_id: 600,
                 slide_sync: true,
-            chairman_control: false,
+            chairman_control: false, raster_show: false, chairman_ack: false,
             }],
         );
         assert!(plan.close.is_empty());
@@ -3403,7 +3527,7 @@ mod tests {
                 session_id: 1,
                 show_id: 700,
                 slide_sync: true,
-            chairman_control: false,
+            chairman_control: false, raster_show: false, chairman_ack: false,
             }],
         );
         app.preview.select_material(&"a".repeat(64), "photo.png", "photo.png");

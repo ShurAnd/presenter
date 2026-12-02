@@ -1,7 +1,7 @@
 use crate::jlog;
 use crate::fleet::protocol::{
-    ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta, PresentationFocus, PresentationPhase,
-    PresentationStatus, ShowReturnPhase, ShowReturnState
+    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta,
+    PresentationFocus, PresentationPhase, PresentationStatus, ShowReturnPhase, ShowReturnState
 };
 use crate::material::{DisplayMode, MaterialKind, ShowPosition};
 use std::collections::{BTreeMap, HashSet};
@@ -19,6 +19,12 @@ const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECOVERY_OPENS: u8 = 3;
 const MAX_RETIRED_CLOSE_SENDS: u8 = 3;
+/// Подготовка режимов и позиции перед выдачей полномочий.
+const CHAIRMAN_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Ожидание подтверждения применения полномочий Agent.
+const CHAIRMAN_AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
+const CHAIRMAN_RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_CHAIRMAN_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlideSyncState {
@@ -55,6 +61,70 @@ pub struct ChairmanAuthority {
     pub material_sha256: String,
     pub authority_epoch: u64,
     pub last_sequence: u64
+}
+
+/// Этап автоматической подготовки председателя. Назначение устройства,
+/// действующие полномочия и подготовка хранятся отдельно.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChairmanTransferPhase {
+    /// Ожидание переключения режимов и готовности кандидата.
+    Preparing,
+    /// Кандидат уже Native, но позиция/подтверждение ещё не актуальны.
+    AwaitingPosition,
+    /// Полномочия отправлены, ожидается ack Agent.
+    AwaitingAuthority,
+    /// Подготовка остановлена; управление у оператора, показана причина.
+    Failed
+}
+
+#[derive(Clone, Debug)]
+pub struct ChairmanTransfer {
+    pub candidate: String,
+    pub session_id: u64,
+    /// Поколение намерения назначения. Отличает A→B→C и поздние ack.
+    pub intent_seq: u64,
+    pub phase: ChairmanTransferPhase,
+    pub authority_epoch: u64,
+    pub show_id: u64,
+    pub material_sha256: String,
+    /// Поколение цели, при котором было выдано это право. Позволяет отличить
+    /// ручной переход председателя от изменения цели оператором.
+    pub issued_intent_seq: u64,
+    pub requires_ack: bool,
+    pub delivered: bool,
+    pub delivery_attempts: u8,
+    pub authority_attempts: u8,
+    pub retry_at: Option<Instant>,
+    pub deadline: Instant,
+    pub error: Option<String>
+}
+
+impl ChairmanTransfer {
+    fn new(
+        candidate: String,
+        session_id: u64,
+        intent_seq: u64,
+        requires_ack: bool,
+        now: Instant
+    ) -> Self {
+        Self {
+            candidate,
+            session_id,
+            intent_seq,
+            phase: ChairmanTransferPhase::Preparing,
+            authority_epoch: 0,
+            show_id: 0,
+            material_sha256: String::new(),
+            issued_intent_seq: 0,
+            requires_ack,
+            delivered: false,
+            delivery_attempts: 0,
+            authority_attempts: 0,
+            retry_at: None,
+            deadline: now + CHAIRMAN_PREPARE_TIMEOUT,
+            error: None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +226,11 @@ pub struct ParticipantSeed {
     pub session_id: u64,
     pub show_id: u64,
     pub slide_sync: bool,
-    pub chairman_control: bool
+    pub chairman_control: bool,
+    /// Agent поддерживает удалённый RasterRuntime.
+    pub raster_show: bool,
+    /// Agent подтверждает применение полномочий.
+    pub chairman_ack: bool
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +254,10 @@ pub struct Participant {
     pub slide_sync: bool,
     /// Agent поддерживает право самостоятельной навигации председателя.
     pub chairman_control: bool,
+    /// Agent поддерживает удалённый RasterRuntime.
+    pub raster_show: bool,
+    /// Agent подтверждает применение полномочий.
+    pub chairman_ack: bool,
     /// Способ показа, выбранный для этого участника. У локального Controller
     /// всегда Native; удалённые участники могут использовать Raster.
     pub display_mode: DisplayMode,
@@ -218,6 +296,8 @@ impl Participant {
             show_id: seed.show_id,
             slide_sync: seed.slide_sync,
             chairman_control: seed.chairman_control,
+            raster_show: seed.raster_show,
+            chairman_ack: seed.chairman_ack,
             display_mode,
             actual_display_mode: None,
             display_transition: None,
@@ -413,6 +493,12 @@ pub struct ShowCoordinator {
     authorized: BTreeMap<String, u64>,
     /// Единственный председатель активного мероприятия.
     chairman: Option<ChairmanAuthority>,
+    /// Выбранное оператором устройство, которое сохраняется между PPTX-докладами.
+    chairman_appointment: Option<String>,
+    /// Текущая автоматическая подготовка/согласование полномочий.
+    chairman_transfer: Option<ChairmanTransfer>,
+    /// Поколение намерения назначения; отдельно от authority_epoch и intent_seq.
+    chairman_intent_seq: u64,
     /// Монотонное поколение права управления; не связано с intent_seq позиции.
     authority_epoch: u64,
     /// Выбранный оператором режим для следующего запуска. Не является режимом
@@ -440,22 +526,48 @@ impl ShowCoordinator {
         }
     }
 
+    /// Текущая автоматическая подготовка выбранного кандидата.
+    pub fn chairman_transfer(&self) -> Option<&ChairmanTransfer> {
+        self.chairman_transfer.as_ref()
+    }
+
+    /// Выбранное оператором устройство, сохраняемое между PPTX-докладами.
+    pub fn chairman_appointment(&self) -> Option<&str> {
+        self.chairman_appointment.as_deref()
+    }
+
     pub fn chairman_state_for_agent(&self, agent_id: &str) -> Option<ChairmanAuthorityState> {
-        let chairman = self.chairman.as_ref()?;
-        if chairman.agent_id != agent_id
-            || self.authorized.get(agent_id) != Some(&chairman.session_id)
+        if let Some(chairman) = self.chairman.as_ref() {
+            if chairman.agent_id == agent_id
+                && self.authorized.get(agent_id) == Some(&chairman.session_id)
+            {
+                return Some(ChairmanAuthorityState {
+                    show_id: chairman.show_id,
+                    presentation_sha256: chairman.material_sha256.clone(),
+                    authority_epoch: chairman.authority_epoch
+                });
+            }
+        }
+        let transfer = self.chairman_transfer.as_ref()?;
+        if transfer.candidate != agent_id
+            || transfer.phase != ChairmanTransferPhase::AwaitingAuthority
+            || transfer.authority_epoch == 0
+            || self.authorized.get(agent_id) != Some(&transfer.session_id)
         {
             return None;
         }
         Some(ChairmanAuthorityState {
-            show_id: chairman.show_id,
-            presentation_sha256: chairman.material_sha256.clone(),
-            authority_epoch: chairman.authority_epoch
+            show_id: transfer.show_id,
+            presentation_sha256: transfer.material_sha256.clone(),
+            authority_epoch: transfer.authority_epoch
         })
     }
 
-    pub fn assign_chairman(&mut self, agent_id: &str) -> Result<(), String> {
-        let (session_id, show_id, material_sha256, already) = {
+    /// Начать автоматическую подготовку председателя. Кандидат может сейчас
+    /// быть в Raster: режимы переключаются существующими переходами 7.IMG.4.
+    /// `Ok(false)` означает, что это устройство уже действует как председатель.
+    pub fn begin_chairman_transfer(&mut self, agent_id: &str, now: Instant) -> Result<bool, String> {
+        let (session_id, requires_ack, modes) = {
             let active = self.active.as_ref().ok_or("нет активного мероприятия")?;
             if active.closing {
                 return Err("мероприятие завершается".into());
@@ -463,29 +575,13 @@ impl ShowCoordinator {
             if active.kind != Some(MaterialKind::PowerPoint) {
                 return Err("председатель поддерживается только для PowerPoint".into());
             }
-            let not_raster: Vec<&str> = active
-                .participants
-                .values()
-                .filter(|participant| {
-                    participant.agent_id != agent_id
-                        && participant.agent_id != LOCAL_TARGET
-                        && participant.display_mode != DisplayMode::Raster
-                })
-                .map(|participant| participant.agent_id.as_str())
-                .collect();
-            if !not_raster.is_empty() {
-                return Err(format!(
-                    "сначала переведите остальных участников в Raster: {}",
-                    not_raster.join(", ")
-                ));
+            if agent_id == LOCAL_TARGET {
+                return Err("локальный Controller не может быть удалённым председателем".into());
             }
             let participant = active
                 .participants
                 .get(agent_id)
                 .ok_or("Agent не участвует в активном мероприятии")?;
-            if agent_id == LOCAL_TARGET {
-                return Err("локальный Controller не может быть удалённым председателем".into());
-            }
             if !participant.chairman_control {
                 return Err("Agent не поддерживает режим председателя".into());
             }
@@ -498,79 +594,117 @@ impl ShowCoordinator {
             if participant.locally_closed {
                 return Err("показ Agent локально закрыт; сначала восстановите его".into());
             }
-            if participant.recovery.is_some() || participant.display_transition.is_some() {
-                return Err("Agent восстанавливается или переключает режим".into());
-            }
-            if participant.pending.is_some() || participant.inflight.is_some() {
-                return Err("у Agent есть незавершённая команда навигации".into());
-            }
-            if participant.phase != PresentationPhase::Shown {
-                return Err("фактический показ Agent ещё не подтверждён".into());
-            }
             if participant.last_status_error.is_some() {
                 return Err("Native runtime Agent сообщил ошибку".into());
             }
-            if participant.display_mode != DisplayMode::Native
-                || participant.actual_display_mode != Some(DisplayMode::Native)
-            {
-                return Err("председатель должен показывать PPTX в режиме Native".into());
+            let unsupported: Vec<&str> = active
+                .participants
+                .values()
+                .filter(|other| {
+                    other.agent_id != agent_id
+                        && other.agent_id != LOCAL_TARGET
+                        && !other.raster_show
+                })
+                .map(|other| other.agent_id.as_str())
+                .collect();
+            if !unsupported.is_empty() {
+                return Err(format!(
+                    "остальные участники не поддерживают Raster: {}",
+                    unsupported.join(", ")
+                ));
             }
-            if participant.show_id == 0
-                || participant.actual_show_id != Some(participant.show_id)
-                || participant.current_position != Some(active.target_slide)
-            {
-                return Err("Agent не находится на актуальной целевой позиции".into());
-            }
-            if !participant.actual_material.as_ref().is_some_and(|file| {
-                file.sha256.eq_ignore_ascii_case(&active.material.sha256)
-                    && file.size == active.material.size
-            }) {
-                return Err("фактический материал Agent не совпадает с активным PPTX".into());
-            }
-            let already = self.chairman.as_ref().is_some_and(|chairman| {
+            if self.chairman.as_ref().is_some_and(|chairman| {
                 chairman.agent_id == agent_id
                     && chairman.session_id == participant.session_id
-                    && chairman.show_id == participant.show_id
-                    && chairman.material_sha256.eq_ignore_ascii_case(&active.material.sha256)
-            });
-            (
-                participant.session_id,
-                participant.show_id,
-                active.material.sha256.clone(),
-                already
-            )
+            }) && self.chairman_transfer.is_none()
+            {
+                return Ok(false);
+            }
+            if self.chairman_transfer.as_ref().is_some_and(|transfer| {
+                transfer.candidate == agent_id && transfer.phase != ChairmanTransferPhase::Failed
+            }) {
+                return Ok(false);
+            }
+            let modes: Vec<(String, DisplayMode)> = active
+                .participants
+                .values()
+                .filter(|other| other.agent_id != LOCAL_TARGET)
+                .map(|other| {
+                    (
+                        other.agent_id.clone(),
+                        if other.agent_id == agent_id {
+                            DisplayMode::Native
+                        } else {
+                            DisplayMode::Raster
+                        }
+                    )
+                })
+                .collect();
+            (participant.session_id, participant.chairman_ack, modes)
         };
-        if already {
-            return Ok(());
+        self.chairman_intent_seq = self.chairman_intent_seq.saturating_add(1).max(1);
+        let intent_seq = self.chairman_intent_seq;
+        self.chairman_transfer = None;
+        // Прежнее право отзывается до любых переключений. На время подготовки
+        // управление принадлежит оператору.
+        self.revoke_authority("назначен новый председатель");
+        self.chairman_appointment = Some(agent_id.to_string());
+        for (id, mode) in modes {
+            let locally_closed = self
+                .active
+                .as_ref()
+                .and_then(|active| active.participants.get(&id))
+                .is_some_and(|participant| participant.locally_closed);
+            if locally_closed {
+                if let Some(participant) = self
+                    .active
+                    .as_mut()
+                    .and_then(|active| active.participants.get_mut(&id))
+                {
+                    participant.display_mode = mode;
+                    participant.error = None;
+                }
+                continue;
+            }
+            if let Err(error) = self.request_display_mode(&id, mode, now) {
+                self.abort_chairman_control("не удалось подготовить режимы");
+                return Err(error);
+            }
         }
-        self.revoke_chairman("назначен новый председатель");
-        self.authority_epoch = self.authority_epoch.saturating_add(1).max(1);
-        self.chairman = Some(ChairmanAuthority {
-            agent_id: agent_id.to_string(),
+        self.chairman_transfer = Some(ChairmanTransfer::new(
+            agent_id.to_string(),
             session_id,
-            show_id,
-            material_sha256,
-            authority_epoch: self.authority_epoch,
-            last_sequence: 0
-        });
+            intent_seq,
+            requires_ack,
+            now
+        ));
         jlog!(
-            "[ShowCoordinator] CHAIRMAN_ASSIGN agent={agent_id} session={session_id} show={show_id} epoch={}",
-            self.authority_epoch
+            "[ShowCoordinator] CHAIRMAN_PREPARE agent={agent_id} session={session_id} intent={intent_seq} ack={requires_ack}"
         );
-        Ok(())
+        Ok(true)
     }
 
-    /// Оператор немедленно забирает управление. Epoch увеличивается, поэтому
-    /// поздние события прежнего председателя уже не принимаются.
-    pub fn capture_control(&mut self) -> Result<(), String> {
-        if self.chairman.is_none() {
-            return Err("активного председателя нет".into());
+    /// Отменить только подготовку. Уже выполненные переключения режимов не
+    /// откатываются: устройства продолжают показ в фактическом режиме.
+    pub fn cancel_chairman_transfer(&mut self) -> Result<(), String> {
+        if self.chairman_transfer.is_none() {
+            return Err("нет подготовки председателя".into());
         }
-        self.revoke_chairman("управление перехвачено оператором");
+        self.abort_chairman_control("назначение председателя отменено");
         Ok(())
     }
 
-    fn revoke_chairman(&mut self, reason: &str) -> bool {
+    fn abort_chairman_control(&mut self, reason: &str) {
+        let had_transfer = self.chairman_transfer.take().is_some();
+        let had_chairman = self.chairman.is_some();
+        let had_appointment = self.chairman_appointment.take().is_some();
+        if had_transfer || had_chairman || had_appointment {
+            self.chairman_intent_seq = self.chairman_intent_seq.saturating_add(1).max(1);
+        }
+        self.revoke_authority(reason);
+    }
+
+    fn revoke_authority(&mut self, reason: &str) -> bool {
         let Some(old) = self.chairman.take() else { return false };
         self.authority_epoch = self.authority_epoch.saturating_add(1).max(1);
         jlog!(
@@ -581,11 +715,456 @@ impl ShowCoordinator {
         true
     }
 
+    fn fail_chairman_transfer(&mut self, reason: &str) {
+        if let Some(transfer) = self.chairman_transfer.as_mut() {
+            transfer.phase = ChairmanTransferPhase::Failed;
+            transfer.delivered = false;
+            transfer.error = Some(reason.to_string());
+        }
+        jlog!("[ShowCoordinator] CHAIRMAN_PREPARE_FAILED reason={reason}");
+    }
+
+    /// Проверить готовность и при необходимости выдать новое поколение права.
+    /// Возвращённое состояние должно быть доставлено Agent; активация произойдёт
+    /// только после подтверждения (или успешной доставки для Agent 7.CHAIR.1).
+    pub fn chairman_prepare_tick(
+        &mut self,
+        now: Instant
+    ) -> Result<Option<ChairmanAuthorityState>, String> {
+        let Some(mut transfer) = self.chairman_transfer.clone() else { return Ok(None) };
+        if transfer.phase == ChairmanTransferPhase::Failed {
+            return Ok(None);
+        }
+        let Some(active) = self.active.as_ref() else {
+            self.abort_chairman_control("мероприятие завершено");
+            return Err("мероприятие завершено".into());
+        };
+        if active.closing {
+            self.abort_chairman_control("мероприятие завершается");
+            return Err("мероприятие завершается".into());
+        }
+        if active.kind != Some(MaterialKind::PowerPoint) {
+            self.abort_chairman_control("активный материал больше не PowerPoint");
+            return Err("активный материал больше не PowerPoint".into());
+        }
+        let Some(participant) = active.participants.get(&transfer.candidate) else {
+            self.abort_chairman_control("кандидат исключён из группы");
+            return Err("кандидат исключён из группы".into());
+        };
+        let fatal = if !participant.chairman_control {
+            Some("Agent больше не поддерживает председателя".to_string())
+        } else if !participant.online {
+            Some("кандидат потерял связь".to_string())
+        } else if self.authorized.get(&transfer.candidate) != Some(&participant.session_id)
+            || participant.session_id != transfer.session_id
+        {
+            Some("сессия кандидата больше не авторизована".to_string())
+        } else if participant.locally_closed {
+            Some("кандидат локально закрыл показ".to_string())
+        } else if participant.phase == PresentationPhase::Failed
+            || participant.last_status_error.is_some()
+        {
+            Some("Native runtime кандидата сообщил ошибку".to_string())
+        } else if participant.display_mode != DisplayMode::Native {
+            Some("кандидат переключён из Native".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = fatal {
+            self.abort_chairman_control(&reason);
+            return Err(reason);
+        }
+        let transition_error = {
+            let candidate_error = participant
+                .display_transition
+                .as_ref()
+                .filter(|transition| transition.phase == DisplayTransitionPhase::Failed)
+                .and_then(|transition| transition.error.clone())
+                .or_else(|| {
+                    participant
+                        .recovery
+                        .as_ref()
+                        .filter(|recovery| recovery.phase == RecoveryPhase::Failed)
+                        .and_then(|recovery| recovery.error.clone())
+                });
+            candidate_error.or_else(|| {
+                active.participants.values().find_map(|other| {
+                    if other.agent_id == transfer.candidate || other.agent_id == LOCAL_TARGET {
+                        return None;
+                    }
+                    other
+                        .display_transition
+                        .as_ref()
+                        .filter(|transition| transition.phase == DisplayTransitionPhase::Failed)
+                        .and_then(|transition| transition.error.clone())
+                        .or_else(|| {
+                            other
+                                .recovery
+                                .as_ref()
+                                .filter(|recovery| recovery.phase == RecoveryPhase::Failed)
+                                .and_then(|recovery| recovery.error.clone())
+                        })
+                })
+            })
+        };
+        if let Some(error) = transition_error {
+            let reason = format!("не удалось подготовить режим: {error}");
+            self.fail_chairman_transfer(&reason);
+            return Err(reason);
+        }
+        let candidate_ready = self.chairman_candidate_ready(&transfer);
+        let others_ready = self.chairman_others_ready(&transfer);
+        if let Some(reason) = candidate_ready.err().or(others_ready.err()) {
+            transfer.error = Some(reason);
+            let timed_out = now >= transfer.deadline;
+            self.chairman_transfer = Some(transfer);
+            if timed_out {
+                let reason = "не удалось подготовить председателя за отведённое время";
+                self.fail_chairman_transfer(reason);
+                return Err(reason.into());
+            }
+            return Ok(None);
+        }
+        let target = active.target_slide.index().ok_or("целевая позиция неизвестна")?;
+        let issue_intent_seq = active.intent_seq;
+        let show_id = participant.show_id;
+        let material_sha256 = active.material.sha256.clone();
+        if transfer.phase == ChairmanTransferPhase::AwaitingAuthority {
+            let position_changed = participant.current_position != Some(ShowPosition::Indexed(target))
+                || participant.pending.is_some()
+                || participant.inflight.is_some();
+            if position_changed {
+                transfer.phase = ChairmanTransferPhase::AwaitingPosition;
+                transfer.delivered = false;
+                transfer.retry_at = Some(now + CHAIRMAN_RETRY_DELAY);
+                transfer.error = Some("позиция изменилась во время согласования".into());
+                transfer.deadline = now + CHAIRMAN_PREPARE_TIMEOUT;
+                self.chairman_transfer = Some(transfer);
+                return Ok(None);
+            }
+            if transfer.requires_ack {
+                if now < transfer.deadline {
+                    self.chairman_transfer = Some(transfer);
+                    return Ok(None);
+                }
+                if transfer.authority_attempts >= MAX_CHAIRMAN_ATTEMPTS {
+                    let reason = "Agent не подтвердил полномочия председателя";
+                    self.fail_chairman_transfer(reason);
+                    return Err(reason.into());
+                }
+                transfer.phase = ChairmanTransferPhase::AwaitingPosition;
+                transfer.delivered = false;
+                transfer.retry_at = Some(now + CHAIRMAN_RETRY_DELAY);
+                transfer.error = Some("нет подтверждения полномочий; повтор".into());
+                transfer.deadline = now + CHAIRMAN_PREPARE_TIMEOUT;
+                self.chairman_transfer = Some(transfer);
+                return Ok(None);
+            }
+            if transfer.delivered {
+                self.activate_chairman(&transfer, 0);
+                return Ok(None);
+            }
+            if now < transfer.deadline {
+                self.chairman_transfer = Some(transfer);
+                return Ok(None);
+            }
+            let reason = "полномочия не доставлены Agent";
+            self.fail_chairman_transfer(reason);
+            return Err(reason.into());
+        }
+        if transfer.retry_at.is_some_and(|retry| now < retry) {
+            self.chairman_transfer = Some(transfer);
+            return Ok(None);
+        }
+        if transfer.authority_attempts >= MAX_CHAIRMAN_ATTEMPTS {
+            let reason = "исчерпаны попытки выдачи полномочий председателя";
+            self.fail_chairman_transfer(reason);
+            return Err(reason.into());
+        }
+        transfer.authority_attempts = transfer.authority_attempts.saturating_add(1);
+        self.authority_epoch = self.authority_epoch.saturating_add(1).max(1);
+        transfer.phase = ChairmanTransferPhase::AwaitingAuthority;
+        transfer.authority_epoch = self.authority_epoch;
+        transfer.show_id = show_id;
+        transfer.material_sha256 = material_sha256.clone();
+        transfer.issued_intent_seq = issue_intent_seq;
+        transfer.delivered = false;
+        transfer.retry_at = None;
+        transfer.deadline = now + CHAIRMAN_AUTHORITY_TIMEOUT;
+        transfer.error = None;
+        let epoch = transfer.authority_epoch;
+        self.chairman_transfer = Some(transfer);
+        jlog!(
+            "[ShowCoordinator] CHAIRMAN_AUTHORITY agent={} show={show_id} epoch={epoch} intent={}",
+            self.chairman_appointment.as_deref().unwrap_or("?"),
+            self.chairman_transfer
+                .as_ref()
+                .map_or(0, |transfer| transfer.intent_seq)
+        );
+        Ok(Some(ChairmanAuthorityState {
+            show_id,
+            presentation_sha256: material_sha256,
+            authority_epoch: epoch
+        }))
+    }
+
+    fn chairman_candidate_ready(&self, transfer: &ChairmanTransfer) -> Result<(), String> {
+        let active = self.active.as_ref().ok_or("нет активного мероприятия")?;
+        let participant = active
+            .participants
+            .get(&transfer.candidate)
+            .ok_or("кандидат исключён из группы")?;
+        if participant.recovery.is_some() || participant.display_transition.is_some() {
+            return Err("кандидат восстанавливается или переключает режим".into());
+        }
+        if participant.pending.is_some() || participant.inflight.is_some() {
+            return Err("у кандидата есть незавершённая команда навигации".into());
+        }
+        if participant.phase != PresentationPhase::Shown {
+            return Err("фактический показ кандидата ещё не подтверждён".into());
+        }
+        if participant.actual_display_mode != Some(DisplayMode::Native) {
+            return Err("кандидат ещё не показывает Native".into());
+        }
+        if participant.show_id == 0 || participant.actual_show_id != Some(participant.show_id) {
+            return Err("runtime кандидата ещё не подтверждён".into());
+        }
+        if !participant.actual_material.as_ref().is_some_and(|file| {
+            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                && file.size == active.material.size
+        }) {
+            return Err("фактический материал кандидата не совпадает с активным PPTX".into());
+        }
+        if participant.current_position != Some(active.target_slide) {
+            return Err("кандидат ещё не на актуальной целевой позиции".into());
+        }
+        Ok(())
+    }
+
+    fn chairman_others_ready(&self, transfer: &ChairmanTransfer) -> Result<(), String> {
+        let Some(active) = self.active.as_ref() else { return Err("нет активного мероприятия".into()) };
+        for other in active.participants.values() {
+            if other.agent_id == transfer.candidate || other.agent_id == LOCAL_TARGET {
+                continue;
+            }
+            if !other.raster_show {
+                return Err(format!("{} не поддерживает Raster", other.agent_id));
+            }
+            if !other.online || other.locally_closed {
+                // Offline/локально закрытый Agent сохраняет назначенный Raster и
+                // восстанавливается существующим механизмом; его фактическое
+                // состояние сейчас не подтверждено.
+                continue;
+            }
+            if other.display_mode != DisplayMode::Raster {
+                return Err(format!("{} не переключён в Raster", other.agent_id));
+            }
+            if other.recovery.is_some() || other.display_transition.is_some() {
+                return Err(format!("{} ещё переключает режим", other.agent_id));
+            }
+            if other.phase != PresentationPhase::Shown
+                || other.actual_display_mode != Some(DisplayMode::Raster)
+            {
+                return Err(format!("{} ещё не подтвердил Raster", other.agent_id));
+            }
+        }
+        Ok(())
+    }
+
+    fn activate_chairman(&mut self, transfer: &ChairmanTransfer, last_sequence: u64) {
+        self.chairman = Some(ChairmanAuthority {
+            agent_id: transfer.candidate.clone(),
+            session_id: transfer.session_id,
+            show_id: transfer.show_id,
+            material_sha256: transfer.material_sha256.clone(),
+            authority_epoch: transfer.authority_epoch,
+            last_sequence
+        });
+        self.chairman_transfer = None;
+        jlog!(
+            "[ShowCoordinator] CHAIRMAN_ACTIVE agent={} show={} epoch={} seq={last_sequence}",
+            transfer.candidate,
+            transfer.show_id,
+            transfer.authority_epoch
+        );
+    }
+
+    /// Результат постановки сообщения в очередь сессии Agent. Успех ещё не
+    /// означает применение; для Agent 7.CHAIR.1 это единственная доступная
+    /// точка подтверждения доставки.
+    pub fn on_chairman_authority_delivered(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        state: &Option<ChairmanAuthorityState>,
+        result: &Result<(), String>,
+        now: Instant
+    ) {
+        let Some(mut transfer) = self.chairman_transfer.clone() else { return };
+        if transfer.candidate != agent_id || transfer.session_id != session_id {
+            return;
+        }
+        let Some(state) = state.as_ref() else { return };
+        if state.authority_epoch != transfer.authority_epoch {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                transfer.delivered = true;
+                transfer.error = None;
+                // Для ack-совместимого Agent окно ожидания начинается после
+                // доставки, а не после постановки в очередь Controller.
+                transfer.deadline = now + CHAIRMAN_AUTHORITY_TIMEOUT;
+                self.chairman_transfer = Some(transfer);
+            }
+            Err(error) => {
+                transfer.delivered = false;
+                transfer.delivery_attempts = transfer.delivery_attempts.saturating_add(1);
+                transfer.error = Some(error.clone());
+                if transfer.delivery_attempts >= MAX_CHAIRMAN_ATTEMPTS {
+                    self.chairman_transfer = Some(transfer);
+                    self.fail_chairman_transfer("не удалось доставить полномочия Agent");
+                } else {
+                    transfer.retry_at = Some(now + CHAIRMAN_RETRY_DELAY);
+                    transfer.deadline = now + CHAIRMAN_AUTHORITY_TIMEOUT;
+                    self.chairman_transfer = Some(transfer);
+                }
+            }
+        }
+    }
+
+    /// Agent подтвердил применение/отзыв только после проверки Native runtime.
+    /// Краткая форма для тестов; UI использует `on_chairman_ack_reconciled`,
+    /// чтобы принять фактическую позицию председателя и сразу разослать её.
+    #[cfg(test)]
+    pub fn on_chairman_ack(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        ack: &ChairmanAuthorityAck,
+        now: Instant
+    ) -> Result<bool, String> {
+        self.on_chairman_ack_reconciled(agent_id, session_id, ack, now, &mut || 0)
+            .map(|(active, _)| active)
+    }
+
+    pub fn on_chairman_ack_reconciled(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        ack: &ChairmanAuthorityAck,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<(bool, NavigationPlan), String> {
+        let Some(mut transfer) = self.chairman_transfer.clone() else {
+            // Поздний ack после активации/отзыва не меняет текущее состояние.
+            return Ok((false, NavigationPlan::default()));
+        };
+        if transfer.candidate != agent_id || transfer.session_id != session_id {
+            return Ok((false, NavigationPlan::default()));
+        }
+        let Some(state) = ack.state.as_ref() else {
+            // Подтверждение отзыва не делает оператора председателем.
+            return Ok((false, NavigationPlan::default()));
+        };
+        if state.authority_epoch != transfer.authority_epoch
+            || transfer.phase != ChairmanTransferPhase::AwaitingAuthority
+        {
+            return Ok((false, NavigationPlan::default()));
+        }
+        if state.show_id != transfer.show_id
+            || !state
+                .presentation_sha256
+                .eq_ignore_ascii_case(&transfer.material_sha256)
+        {
+            return Err("подтверждение относится к другому runtime".into());
+        }
+        if !ack.applied {
+            transfer.delivered = false;
+            transfer.authority_attempts = transfer.authority_attempts.saturating_add(1);
+            transfer.error = Some(
+                ack.error
+                    .clone()
+                    .unwrap_or_else(|| "Agent не применил полномочия".into())
+            );
+            if transfer.authority_attempts >= MAX_CHAIRMAN_ATTEMPTS {
+                self.chairman_transfer = Some(transfer);
+                self.fail_chairman_transfer("Agent не применил полномочия председателя");
+                return Err("Agent не применил полномочия председателя".into());
+            }
+            transfer.phase = ChairmanTransferPhase::AwaitingPosition;
+            transfer.retry_at = Some(now + CHAIRMAN_RETRY_DELAY);
+            transfer.deadline = now + CHAIRMAN_PREPARE_TIMEOUT;
+            self.chairman_transfer = Some(transfer);
+            return Ok((false, NavigationPlan::default()));
+        }
+        let (target, same_intent) = self
+            .active
+            .as_ref()
+            .map_or((None, false), |active| {
+                (active.target_slide.index(), active.intent_seq == transfer.issued_intent_seq)
+            });
+        let current_ok = self
+            .active
+            .as_ref()
+            .and_then(|active| active.participants.get(agent_id))
+            .is_some_and(|participant| {
+                participant.current_position == target.map(ShowPosition::Indexed)
+                    && participant.pending.is_none()
+                    && participant.inflight.is_none()
+            });
+        if current_ok && ack.slide == target {
+            self.activate_chairman(&transfer, ack.sequence);
+            return Ok((true, NavigationPlan::default()));
+        }
+        if same_intent {
+            if let Some(slide) = ack.slide {
+                // Оператор не менял цель. Фактическая позиция председателя —
+                // согласованная исходная точка; первый переход не теряется.
+                if let Some(active) = self.active.as_mut() {
+                    if let Some(participant) = active.participants.get_mut(agent_id) {
+                        participant.current_position = Some(ShowPosition::Indexed(slide));
+                        participant.pending = None;
+                        participant.inflight = None;
+                    }
+                }
+                self.activate_chairman(&transfer, ack.sequence);
+                let plan = self.change_target(
+                    slide,
+                    false,
+                    false,
+                    now,
+                    next_operation,
+                    Some(agent_id)
+                )?;
+                return Ok((true, plan));
+            }
+        }
+        // Оператор изменил цель во время согласования. Полномочия этого
+        // поколения снимаются; после выхода на новую цель будет выдано новое.
+        transfer.phase = ChairmanTransferPhase::AwaitingPosition;
+        transfer.delivered = false;
+        transfer.retry_at = Some(now + CHAIRMAN_RETRY_DELAY);
+        transfer.deadline = now + CHAIRMAN_PREPARE_TIMEOUT;
+        transfer.error = Some("позиция изменилась до применения полномочий".into());
+        self.chairman_transfer = Some(transfer);
+        Ok((false, NavigationPlan::default()))
+    }
+
+    /// Оператор немедленно забирает управление в любом состоянии подготовки.
+    pub fn capture_control(&mut self) -> Result<(), String> {
+        if self.chairman.is_none() && self.chairman_transfer.is_none() {
+            return Err("активного председателя нет".into());
+        }
+        self.abort_chairman_control("управление перехвачено оператором");
+        Ok(())
+    }
+
     /// Проверить, что право всё ещё относится к живому Native-показу.
     pub fn validate_chairman(&mut self) -> Option<String> {
         let reason = self.chairman_invalidation_reason();
         if let Some(reason) = &reason {
-            self.revoke_chairman(reason);
+            self.abort_chairman_control(reason);
         }
         reason
     }
@@ -652,10 +1231,14 @@ impl ShowCoordinator {
     /// Текущая авторизованная сессия Agent из реестра Controller.
     pub fn authorize_session(&mut self, agent_id: &str, session_id: u64) {
         self.authorized.insert(agent_id.to_string(), session_id);
-        if self.chairman.as_ref().is_some_and(|chairman| {
+        let authority_changed = self.chairman.as_ref().is_some_and(|chairman| {
             chairman.agent_id == agent_id && chairman.session_id != session_id
-        }) {
-            self.revoke_chairman("сессия председателя изменилась");
+        });
+        let candidate_changed = self.chairman_transfer.as_ref().is_some_and(|transfer| {
+            transfer.candidate == agent_id && transfer.session_id != session_id
+        });
+        if authority_changed || candidate_changed {
+            self.abort_chairman_control("сессия председателя изменилась");
         }
         if let Some(active) = self.active.as_mut() {
             let intent_seq = active.intent_seq;
@@ -707,7 +1290,7 @@ impl ShowCoordinator {
     /// Fleet-сервер остановлен: соединения больше не авторизованы, но сведения
     /// о возможных показах сохраняются до подтверждённого состояния.
     pub fn revoke_sessions(&mut self) {
-        self.revoke_chairman("авторизованные сессии отозваны");
+        self.abort_chairman_control("авторизованные сессии отозваны");
         self.authorized.clear();
         if let Some(active) = self.active.as_mut() {
             for participant in active.participants.values_mut() {
@@ -802,8 +1385,31 @@ impl ShowCoordinator {
     ) -> StartPlan {
         let ids: HashSet<String> = seeds.iter().map(|seed| seed.agent_id.clone()).collect();
         let kind = MaterialKind::from_name(&material.name);
+        // Штатная замена PPTX сохраняет выбранное устройство, но не старое
+        // право: новый материал получает новое поколение после подтверждения.
+        let preserve = if kind == Some(MaterialKind::PowerPoint) {
+            self.chairman_appointment
+                .clone()
+                .filter(|agent_id| {
+                    seeds
+                        .iter()
+                        .any(|seed| {
+                            &seed.agent_id == agent_id && seed.chairman_control
+                        })
+                        && seeds.iter().all(|seed| {
+                            seed.agent_id == LOCAL_TARGET
+                                || &seed.agent_id == agent_id
+                                || seed.raster_show
+                        })
+                })
+        } else {
+            None
+        };
         let mut plan = StartPlan::default();
-        self.revoke_chairman("материал или мероприятие изменены");
+        self.chairman_transfer = None;
+        self.chairman_intent_seq = self.chairman_intent_seq.saturating_add(1).max(1);
+        self.revoke_authority("материал или мероприятие изменены");
+        self.chairman_appointment = preserve.clone();
         if let Some(old) = self.active.take() {
             for (agent_id, mut participant) in old.participants {
                 // Open восстановления уже отправлен, но Agent ещё не подтвердил
@@ -857,6 +1463,10 @@ impl ShowCoordinator {
                 .map(|seed| {
                     let mode = if seed.agent_id == LOCAL_TARGET || kind != Some(MaterialKind::PowerPoint) {
                         DisplayMode::Native
+                    } else if preserve.as_deref() == Some(seed.agent_id.as_str()) {
+                        DisplayMode::Native
+                    } else if preserve.is_some() {
+                        DisplayMode::Raster
                     } else {
                         modes.get(&seed.agent_id).copied().unwrap_or(DisplayMode::Native)
                     };
@@ -869,6 +1479,27 @@ impl ShowCoordinator {
             closing: false,
             intent_seq: group_id
         });
+        if let Some(agent_id) = preserve {
+            if let Some(participant) = self
+                .active
+                .as_ref()
+                .and_then(|active| active.participants.get(&agent_id))
+            {
+                let session_id = participant.session_id;
+                let requires_ack = participant.chairman_ack;
+                self.chairman_transfer = Some(ChairmanTransfer::new(
+                    agent_id.clone(),
+                    session_id,
+                    self.chairman_intent_seq,
+                    requires_ack,
+                    Instant::now()
+                ));
+                jlog!(
+                    "[ShowCoordinator] CHAIRMAN_PRESERVE agent={agent_id} session={session_id} intent={}",
+                    self.chairman_intent_seq
+                );
+            }
+        }
         plan
     }
 
@@ -896,11 +1527,38 @@ impl ShowCoordinator {
             if mode == DisplayMode::Raster && !participant.slide_sync {
                 return Err("Agent не поддерживает абсолютную навигацию Raster".into());
             }
+            if mode == DisplayMode::Raster && !participant.raster_show {
+                return Err("Agent не поддерживает RasterRuntime".into());
+            }
+        }
+        if let Some(transfer) = self.chairman_transfer.as_ref() {
+            if transfer.phase != ChairmanTransferPhase::Failed {
+                if transfer.candidate == agent_id && mode != DisplayMode::Native {
+                    return Err("кандидат в председатели должен оставаться Native".into());
+                }
+                if transfer.candidate != agent_id && mode == DisplayMode::Native {
+                    return Err(
+                        "во время подготовки председателя другой Agent нельзя перевести в Native; перехватите управление"
+                            .into()
+                    );
+                }
+            }
+        }
+        if self
+            .chairman
+            .as_ref()
+            .is_some_and(|chairman| chairman.agent_id != agent_id)
+            && mode == DisplayMode::Native
+        {
+            return Err(
+                "при действующем председателе обычного участника нельзя перевести в Native; перехватите управление"
+                    .into()
+            );
         }
         if mode == DisplayMode::Raster
             && self.chairman.as_ref().is_some_and(|chairman| chairman.agent_id == agent_id)
         {
-            self.revoke_chairman("председатель переключается в Raster");
+            self.abort_chairman_control("председатель переключается в Raster");
         }
         // Режим активного показа и режим следующего запуска хранятся отдельно:
         // временное переключение во время мероприятия не меняет конфигурацию
@@ -973,11 +1631,13 @@ impl ShowCoordinator {
         }
         participant.pending = None;
         participant.inflight = None;
-        let mut transition = DisplayTransition::preparing(mode, participant.show_id, now);
         if !participant.online {
-            transition.phase = DisplayTransitionPhase::Failed;
-            transition.error = Some("Agent не подключён; переключение ждёт повторной попытки".into());
+            // Offline Agent сохраняет назначенный режим; recovery при
+            // подключении откроет его без второго автомата переключения.
+            participant.display_transition = None;
+            return Ok(());
         }
+        let transition = DisplayTransition::preparing(mode, participant.show_id, now);
         participant.display_transition = Some(transition);
         Ok(())
     }
@@ -1235,7 +1895,7 @@ impl ShowCoordinator {
 
     pub fn close_active(&mut self) -> StartPlan {
         let mut plan = StartPlan::default();
-        self.revoke_chairman("мероприятие завершается");
+        self.abort_chairman_control("мероприятие завершается");
         if let Some(active) = self.active.as_mut() {
             active.closing = true;
             active.intent_seq = active.intent_seq.saturating_add(1);
@@ -1687,14 +2347,49 @@ impl ShowCoordinator {
         }
         let sequence = event.sequence;
         let slide = event.slide;
+        let target_slide = active.target_slide;
+        let pending_op = active.participants.get(agent_id).and_then(|participant| {
+            participant
+                .pending
+                .as_ref()
+                .map(|pending| pending.operation_id)
+                .or_else(|| participant.inflight.map(|(operation_id, _)| operation_id))
+        });
+        if let Some(operation_id) = pending_op {
+            if event.goto_operation_id != operation_id {
+                // Событие могло быть создано до прихода GoTo Controller.
+                // Принять его как новую цель нельзя: команда ещё может
+                // изменить фактический слайд.
+                if let Some(chairman) = self.chairman.as_mut() {
+                    chairman.last_sequence = sequence;
+                }
+                jlog!(
+                    "[ShowCoordinator] CHAIRMAN_NAV_DEFERRED agent={agent_id} slide={slide} seq={sequence} pending_op={operation_id} event_op={}",
+                    event.goto_operation_id
+                );
+                return Ok(NavigationPlan::default());
+            }
+            // Agent подтвердил, что событие наблюдено уже после завершения
+            // команды Controller. Это самостоятельный переход, а не её эхо.
+            if let Some(active) = self.active.as_mut() {
+                if let Some(participant) = active.participants.get_mut(agent_id) {
+                    participant.pending = None;
+                    participant.inflight = None;
+                }
+            }
+        }
+        if target_slide == ShowPosition::Indexed(slide) {
+            if let Some(chairman) = self.chairman.as_mut() {
+                chairman.last_sequence = sequence;
+            }
+            return Ok(NavigationPlan::default());
+        }
         if let Some(chairman) = self.chairman.as_mut() {
             chairman.last_sequence = sequence;
         }
         if let Some(active) = self.active.as_mut() {
             if let Some(participant) = active.participants.get_mut(agent_id) {
                 participant.current_position = Some(ShowPosition::Indexed(slide));
-                participant.pending = None;
-                participant.inflight = None;
             }
         }
         jlog!(
@@ -1794,11 +2489,13 @@ impl ShowCoordinator {
                 participant.inflight = None;
             }
             self.finish_active_if_closed();
+            self.validate_chairman();
             return plan;
         }
 
         self.apply_retired_status(agent_id, status, trusted_session);
         self.finish_active_if_closed();
+        self.validate_chairman();
         plan
     }
 
@@ -2856,8 +3553,13 @@ impl ShowCoordinator {
     }
 
     pub fn remove_agent(&mut self, agent_id: &str) {
-        if self.chairman.as_ref().is_some_and(|chairman| chairman.agent_id == agent_id) {
-            self.revoke_chairman("председатель удалён из участников");
+        if self.chairman.as_ref().is_some_and(|chairman| chairman.agent_id == agent_id)
+            || self
+                .chairman_transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.candidate == agent_id)
+        {
+            self.abort_chairman_control("председатель удалён из участников");
         }
         self.authorized.remove(agent_id);
         self.selected_targets.remove(agent_id);
@@ -2872,10 +3574,14 @@ impl ShowCoordinator {
     }
 
     pub fn on_offline(&mut self, agent_id: &str, session_id: u64) {
-        if self.chairman.as_ref().is_some_and(|chairman| {
+        let authority = self.chairman.as_ref().is_some_and(|chairman| {
             chairman.agent_id == agent_id && chairman.session_id == session_id
-        }) {
-            self.revoke_chairman("председатель потерял связь");
+        });
+        let candidate = self.chairman_transfer.as_ref().is_some_and(|transfer| {
+            transfer.candidate == agent_id && transfer.session_id == session_id
+        });
+        if authority || candidate {
+            self.abort_chairman_control("председатель потерял связь");
         }
         if let Some(active) = self.active.as_mut() {
             if let Some(participant) = active.participants.get_mut(agent_id) {
@@ -3113,7 +3819,7 @@ mod tests {
     }
 
     fn seed(id: &str, show_id: u64) -> ParticipantSeed {
-        ParticipantSeed { agent_id: id.into(), session_id: 1, show_id, slide_sync: true, chairman_control: false }
+        ParticipantSeed { agent_id: id.into(), session_id: 1, show_id, slide_sync: true, chairman_control: false, raster_show: true, chairman_ack: false }
     }
 
     fn coordinator(two: bool) -> ShowCoordinator {
@@ -3604,6 +4310,8 @@ mod tests {
             show_id,
             slide_sync: true,
             chairman_control: false,
+            raster_show: false,
+            chairman_ack: false,
         }
     }
 
@@ -3813,7 +4521,7 @@ mod tests {
         let mut c = coordinator(false);
         c.start(2, file(), vec![
             seed("a", 10),
-            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true, chairman_control: false },
+            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true, chairman_control: false, raster_show: false, chairman_ack: false },
         ]);
         let now = Instant::now();
         c.on_local_position(49, PresentationPhase::Shown, Some(8), Some(10), now);
@@ -3848,7 +4556,7 @@ mod tests {
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![
             seed("a", 10),
-            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true, chairman_control: false },
+            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true, chairman_control: false, raster_show: false, chairman_ack: false },
         ]);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -3933,7 +4641,7 @@ mod tests {
     }
 
     fn local_seed(show_id: u64) -> ParticipantSeed {
-        ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id, slide_sync: true, chairman_control: false }
+        ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id, slide_sync: true, chairman_control: false, raster_show: false, chairman_ack: false }
     }
 
     #[test]
@@ -5666,6 +6374,8 @@ mod tests {
             show_id,
             slide_sync: true,
             chairman_control: true,
+            raster_show: true,
+            chairman_ack: true,
         }
     }
 
@@ -5695,39 +6405,190 @@ mod tests {
             slide,
             authority_epoch: epoch,
             sequence,
+            goto_operation_id: 0,
+        }
+    }
+
+    fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
+        ParticipantSeed {
+            agent_id: id.into(),
+            session_id: 1,
+            show_id,
+            slide_sync: true,
+            chairman_control: true,
+            raster_show: true,
+            chairman_ack: false,
+        }
+    }
+
+    fn force_ready(c: &mut ShowCoordinator, agent_id: &str, mode: DisplayMode, show_id: u64) {
+        let target = c.active().unwrap().target_slide;
+        let material = c.active().unwrap().material.clone();
+        let participant = c
+            .active
+            .as_mut()
+            .unwrap()
+            .participants
+            .get_mut(agent_id)
+            .unwrap();
+        participant.display_mode = mode;
+        participant.actual_display_mode = Some(mode);
+        participant.show_id = show_id;
+        participant.actual_show_id = Some(show_id);
+        participant.actual_material = Some(material);
+        participant.phase = PresentationPhase::Shown;
+        participant.current_position = Some(target);
+        participant.display_transition = None;
+        participant.recovery = None;
+        participant.pending = None;
+        participant.inflight = None;
+        participant.locally_closed = false;
+        participant.last_status_error = None;
+        participant.error = None;
+    }
+
+    fn force_all_ready(c: &mut ShowCoordinator) {
+        let desired: Vec<(String, DisplayMode, u64)> = c
+            .active()
+            .unwrap()
+            .participants
+            .values()
+            .filter(|participant| participant.agent_id != LOCAL_TARGET)
+            .map(|participant| {
+                (
+                    participant.agent_id.clone(),
+                    participant.display_mode,
+                    participant.show_id
+                )
+            })
+            .collect();
+        for (agent_id, mode, show_id) in desired {
+            force_ready(c, &agent_id, mode, show_id);
+        }
+    }
+
+    /// Тестовое проведение полного согласования: режимы считаются
+    /// переключёнными, затем выдаётся новое поколение и приходит ack.
+    fn complete_assignment(
+        c: &mut ShowCoordinator,
+        agent_id: &str,
+        now: Instant
+    ) -> Result<u64, String> {
+        if let ControlSource::Chairman(current) = c.control_source() {
+            if current == agent_id {
+                return Ok(c.chairman_state_for_agent(agent_id).unwrap().authority_epoch);
+            }
+        }
+        let started = c.begin_chairman_transfer(agent_id, now)?;
+        if !started && c.chairman_transfer().is_none() {
+            return Err("подготовка не началась".into());
+        }
+        force_all_ready(c);
+        let existing = c.chairman_transfer().and_then(|transfer| {
+            (transfer.phase == ChairmanTransferPhase::AwaitingAuthority).then(|| {
+                ChairmanAuthorityState {
+                    show_id: transfer.show_id,
+                    presentation_sha256: transfer.material_sha256.clone(),
+                    authority_epoch: transfer.authority_epoch
+                }
+            })
+        });
+        let state = match existing {
+            Some(state) => state,
+            None => c
+                .chairman_prepare_tick(now)?
+                .ok_or_else(|| "полномочия не выданы".to_string())?,
+        };
+        let session_id = c
+            .active()
+            .unwrap()
+            .participants
+            .get(agent_id)
+            .unwrap()
+            .session_id;
+        c.on_chairman_authority_delivered(
+            agent_id,
+            session_id,
+            &Some(state.clone()),
+            &Ok(()),
+            now
+        );
+        let target = c.active().unwrap().target_slide.index().unwrap();
+        let ack = ChairmanAuthorityAck {
+            state: Some(state.clone()),
+            applied: true,
+            slide: Some(target),
+            sequence: 0,
+            error: None
+        };
+        c.on_chairman_ack(agent_id, session_id, &ack, now)?;
+        if c.control_source() == ControlSource::Chairman(agent_id.into()) {
+            Ok(state.authority_epoch)
+        } else {
+            Err("председатель не активирован".into())
         }
     }
 
     #[test]
-    fn stage7_chair_assignment_requires_native_ready_and_capability() {
+    fn stage7_chair2_assignment_requires_capability_and_prepares_position() {
         let (mut c, now) = chairman_group();
-        let mut next = || 1;
-        assert!(c.assign_chairman("b").is_err(), "без capability нельзя");
-        assert!(c.assign_chairman("missing").is_err());
-        c.on_status("a", &status(10, 2, 0, 2), now);
-        assert!(c.assign_chairman("a").is_err(), "не на целевой позиции");
-        c.go_to(2, now, &mut next).unwrap();
-        c.assign_chairman("a").unwrap();
-        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
-        let state = c.chairman_state_for_agent("a").unwrap();
-        assert_eq!(state.show_id, 10);
-        assert_eq!(state.authority_epoch, 1);
-        assert!(c.chairman_state_for_agent("b").is_none());
+        assert!(c.begin_chairman_transfer("b", now).is_err(), "без capability нельзя");
+        assert!(c.begin_chairman_transfer("missing", now).is_err());
         let mut local = ShowCoordinator::default();
         local.start(1, file(), vec![chairman_seed("a", 10), show_coordinator_local_seed(50)]);
         local.on_status("a", &status(10, 1, 0, 1), now);
         local.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
-        assert!(local.assign_chairman(LOCAL_TARGET).is_err());
+        assert!(local.begin_chairman_transfer(LOCAL_TARGET, now).is_err());
         let mut pdf = ShowCoordinator::default();
         pdf.start(
             1,
             FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pdf".into() },
             vec![chairman_seed("a", 10)]
         );
-        assert!(pdf.assign_chairman("a").is_err());
+        assert!(pdf.begin_chairman_transfer("a", now).is_err());
 
-        let mut mixed = ShowCoordinator::default();
-        mixed.start_with_modes(
+        let (mut position, now) = chairman_group();
+        position.on_status("a", &status(10, 2, 0, 2), now);
+        assert!(position.begin_chairman_transfer("a", now).unwrap());
+        assert!(position.chairman_prepare_tick(now).unwrap().is_none());
+        assert!(position
+            .chairman_transfer()
+            .unwrap()
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("позиции")));
+        position.cancel_chairman_transfer().unwrap();
+        assert_eq!(position.control_source(), ControlSource::Operator);
+
+        let mut unsupported = ShowCoordinator::default();
+        let mut no_raster = seed("b", 20);
+        no_raster.raster_show = false;
+        unsupported.start_with_modes(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), no_raster],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Native),
+            ])
+        );
+        unsupported.authorize_session("a", 1);
+        unsupported.authorize_session("b", 1);
+        unsupported.on_status("a", &status(10, 1, 0, 1), now);
+        unsupported.on_status("b", &status(20, 1, 0, 1), now);
+        let error = unsupported.begin_chairman_transfer("a", now).unwrap_err();
+        assert!(error.contains("Raster"), "несовместимый Agent отклонён до смены режимов: {error}");
+        assert_eq!(
+            unsupported.active().unwrap().participants["b"].display_mode,
+            DisplayMode::Native,
+            "режимы не изменены до проверки совместимости"
+        );
+    }
+
+    #[test]
+    fn stage7_chair2_auto_assigns_raster_candidate_by_switching_modes() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
             1,
             file(),
             vec![chairman_seed("a", 10), seed("b", 20)],
@@ -5736,18 +6597,415 @@ mod tests {
                 ("b".to_string(), DisplayMode::Native),
             ])
         );
-        mixed.authorize_session("a", 1);
-        mixed.authorize_session("b", 1);
-        mixed.on_status("a", &status(10, 1, 0, 1), now);
-        mixed.on_status("b", &status(20, 1, 0, 1), now);
-        let error = mixed.assign_chairman("a").unwrap_err();
-        assert!(error.contains("Raster"), "остальные участники должны быть Raster: {error}");
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        assert_eq!(
+            c.active().unwrap().participants["b"].display_mode,
+            DisplayMode::Raster
+        );
     }
 
     #[test]
-    fn stage7_chair_navigation_updates_group_without_reverse_goto() {
+    fn stage7_chair2_switch_a_to_b_does_not_restart_third_participant() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![
+                chairman_seed("a", 10),
+                chairman_seed("b", 20),
+                seed("c", 30),
+            ],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Raster),
+                ("c".to_string(), DisplayMode::Raster),
+            ])
+        );
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        c.authorize_session("c", 1);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        let c_show = c.active().unwrap().participants["c"].show_id;
+        assert!(c.begin_chairman_transfer("b", now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(c.active().unwrap().participants["a"].display_mode, DisplayMode::Raster);
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Native);
+        assert!(c.active().unwrap().participants["a"].display_transition.is_some());
+        assert!(c.active().unwrap().participants["b"].display_transition.is_some());
+        assert!(c.active().unwrap().participants["c"].display_transition.is_none());
+        assert_eq!(c.active().unwrap().participants["c"].show_id, c_show);
+        complete_assignment(&mut c, "b", now).unwrap();
+        assert_eq!(c.control_source(), ControlSource::Chairman("b".into()));
+        assert_eq!(c.active().unwrap().participants["c"].show_id, c_show);
+    }
+
+    #[test]
+    fn stage7_chair2_target_change_during_preparation_uses_latest() {
         let (mut c, now) = chairman_group();
-        c.assign_chairman("a").unwrap();
+        let mut next_id = 5000;
+        let mut next = || {
+            next_id += 1;
+            next_id
+        };
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        c.go_to(5, now, &mut next).unwrap();
+        force_all_ready(&mut c);
+        complete_assignment(&mut c, "a", now).unwrap();
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(5));
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 5000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let plan = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 1, 10), now, &mut next)
+            .unwrap();
+        assert_eq!(plan.commands[0].position, 10);
+    }
+
+    #[test]
+    fn stage7_chair2_fast_a_b_c_uses_last_intent_and_ignores_stale_ack() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![
+                chairman_seed("a", 10),
+                chairman_seed("b", 20),
+                chairman_seed("c", 30),
+            ],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Raster),
+                ("c".to_string(), DisplayMode::Raster),
+            ])
+        );
+        for id in ["a", "b", "c"] {
+            c.authorize_session(id, 1);
+        }
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        assert!(c.begin_chairman_transfer("b", now).unwrap());
+        force_all_ready(&mut c);
+        let b_state = c.chairman_prepare_tick(now).unwrap().expect("b authority");
+        assert!(c.begin_chairman_transfer("c", now).unwrap());
+        assert_eq!(c.chairman_transfer().unwrap().candidate, "c");
+        force_all_ready(&mut c);
+        let c_state = c.chairman_prepare_tick(now).unwrap().expect("c authority");
+        assert!(c_state.authority_epoch > b_state.authority_epoch);
+        let stale = ChairmanAuthorityAck {
+            state: Some(b_state),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("b", 1, &stale, now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        complete_assignment(&mut c, "c", now).unwrap();
+        assert_eq!(c.control_source(), ControlSource::Chairman("c".into()));
+    }
+
+    #[test]
+    fn stage7_chair2_delivery_failures_are_bounded() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        for _ in 0..3 {
+            c.on_chairman_authority_delivered(
+                "a",
+                1,
+                &Some(state.clone()),
+                &Err("очередь заполнена".into()),
+                now
+            );
+        }
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(
+            c.chairman_transfer().unwrap().phase,
+            ChairmanTransferPhase::Failed
+        );
+        assert!(c.chairman_transfer().unwrap().error.is_some());
+        // Повторная попытка явно начинает новую подготовку.
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        assert_eq!(
+            c.chairman_transfer().unwrap().phase,
+            ChairmanTransferPhase::Preparing
+        );
+    }
+
+    #[test]
+    fn stage7_chair2_ack_timeout_issues_new_epoch_and_ignores_old_ack() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let first = c.chairman_prepare_tick(now).unwrap().unwrap();
+        let later = now + CHAIRMAN_AUTHORITY_TIMEOUT + Duration::from_millis(1);
+        assert!(c.chairman_prepare_tick(later).unwrap().is_none());
+        let retry = later + CHAIRMAN_RETRY_DELAY + Duration::from_millis(1);
+        let second = c.chairman_prepare_tick(retry).unwrap().unwrap();
+        assert!(second.authority_epoch > first.authority_epoch);
+        let old_ack = ChairmanAuthorityAck {
+            state: Some(first),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("a", 1, &old_ack, retry).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        let new_ack = ChairmanAuthorityAck {
+            state: Some(second),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(c.on_chairman_ack("a", 1, &new_ack, retry).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+    }
+
+    #[test]
+    fn stage7_chair2_capture_during_preparation_cancels_and_ignores_ack() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        c.capture_control().unwrap();
+        assert!(c.chairman_transfer().is_none());
+        assert!(c.chairman_appointment().is_none());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        let late = ChairmanAuthorityAck {
+            state: Some(state),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("a", 1, &late, now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+    }
+
+    #[test]
+    fn stage7_chair2_candidate_offline_and_native_error_clear_appointment() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        c.on_offline("a", 1);
+        assert!(c.chairman_transfer().is_none());
+        assert!(c.chairman_appointment().is_none());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+
+        let (mut error, now) = chairman_group();
+        assert!(error.begin_chairman_transfer("a", now).unwrap());
+        let mut failed = status(10, 1, 0, 2);
+        failed.phase = PresentationPhase::Failed;
+        failed.error = Some("Native runtime error".into());
+        error.on_status("a", &failed, now);
+        assert!(error.chairman_prepare_tick(now).is_err());
+        assert!(error.chairman_transfer().is_none());
+        assert!(error.chairman_appointment().is_none());
+        assert_eq!(error.control_source(), ControlSource::Operator);
+    }
+
+    #[test]
+    fn stage7_chair2_pptx_replacement_preserves_device_with_new_epoch() {
+        let (mut c, now) = chairman_group();
+        let old_epoch = complete_assignment(&mut c, "a", now).unwrap();
+        let plan = c.start(2, other_file(), vec![chairman_seed("a", 30), seed("b", 40)]);
+        assert!(plan.close.is_empty());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(c.chairman_appointment(), Some("a"));
+        assert_eq!(c.active().unwrap().material, other_file());
+        assert_eq!(
+            c.active().unwrap().participants["a"].display_mode,
+            DisplayMode::Native
+        );
+        assert_eq!(
+            c.active().unwrap().participants["b"].display_mode,
+            DisplayMode::Raster
+        );
+        assert!(c.chairman_transfer().is_some());
+        let new_epoch = complete_assignment(&mut c, "a", now).unwrap();
+        assert!(new_epoch > old_epoch, "новый материал получает новое поколение");
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+    }
+
+    #[test]
+    fn stage7_chair2_reconnect_does_not_restore_authority_or_appointment() {
+        let (mut c, now) = chairman_group();
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        c.authorize_session("a", 2);
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert!(c.chairman_appointment().is_none());
+        let mut reconnected = status(10, 1, 0, 2);
+        reconnected.session_id = 2;
+        c.on_status("a", &reconnected, now);
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert!(c
+            .on_chairman_navigation("a", 2, &chairman_event(epoch, 5, 6), now, &mut || 1)
+            .is_err());
+    }
+
+    #[test]
+    fn stage7_chair2_close_during_transfer_clears_everything() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        c.close_active();
+        assert!(c.chairman_transfer().is_none());
+        assert!(c.chairman_appointment().is_none());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert!(c.active().unwrap().closing);
+    }
+
+    #[test]
+    fn stage7_chair2_legacy_chairman_without_ack_activates_after_delivery() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![chairman_legacy_seed("a", 10), seed("b", 20)],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Raster),
+            ])
+        );
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        assert!(!c.chairman_transfer().unwrap().requires_ack);
+        c.on_chairman_authority_delivered("a", 1, &Some(state), &Ok(()), now);
+        assert!(c.chairman_prepare_tick(now).unwrap().is_none());
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+    }
+
+    #[test]
+    fn stage7_chair2_navigation_does_not_clear_pending_controller_command() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        {
+            let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+            participant.pending = Some(PendingSlide {
+                operation_id: 777,
+                target_slide: 5,
+                sent: true,
+                accepted: false,
+                deadline: now + SLIDE_CONFIRM_TIMEOUT,
+                error: None,
+                force: true
+            });
+            participant.inflight = Some((777, 5));
+        }
+        let mut id = 6000;
+        let mut next = || { id += 1; id };
+        let mut stale = chairman_event(epoch, 1, 6);
+        stale.goto_operation_id = 0;
+        let plan = c
+            .on_chairman_navigation("a", 1, &stale, now, &mut next)
+            .unwrap();
+        assert!(plan.commands.is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.pending.is_some());
+        assert!(participant.inflight.is_some());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        // Событие, наблюдённое уже после завершения GoTo Controller, является
+        // самостоятельным переходом и освобождает операцию.
+        let mut after_goto = chairman_event(epoch, 2, 6);
+        after_goto.goto_operation_id = 777;
+        let plan = c
+            .on_chairman_navigation("a", 1, &after_goto, now, &mut next)
+            .unwrap();
+        assert_eq!(plan.commands[0].position, 6);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.pending.is_none());
+        assert!(participant.inflight.is_none());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(6));
+    }
+
+    #[test]
+    fn stage7_chair2_ack_position_change_without_operator_intent_is_adopted() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        // Председатель успел перейти на слайд 4 после проверки готовности,
+        // но до применения полномочий; цель оператора не менялась.
+        let ack = ChairmanAuthorityAck {
+            state: Some(state),
+            applied: true,
+            slide: Some(4),
+            sequence: 0,
+            error: None
+        };
+        let mut id = 7000;
+        let mut next = || { id += 1; id };
+        let (active, plan) = c
+            .on_chairman_ack_reconciled("a", 1, &ack, now, &mut next)
+            .unwrap();
+        assert!(active);
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(4));
+        assert!(plan.commands.iter().all(|command| command.agent_id == "b"));
+        assert_eq!(plan.commands[0].position, 4);
+    }
+
+    #[test]
+    fn stage7_chair2_operator_target_change_during_ack_reissues_authority() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let first = c.chairman_prepare_tick(now).unwrap().unwrap();
+        let mut id = 7100;
+        let mut next = || { id += 1; id };
+        c.go_to(5, now, &mut next).unwrap();
+        let stale = ChairmanAuthorityAck {
+            state: Some(first.clone()),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("a", 1, &stale, now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        force_all_ready(&mut c);
+        let retry = now + CHAIRMAN_RETRY_DELAY + Duration::from_millis(1);
+        let second = c.chairman_prepare_tick(retry).unwrap().unwrap();
+        assert!(second.authority_epoch > first.authority_epoch);
+        let ack = ChairmanAuthorityAck {
+            state: Some(second),
+            applied: true,
+            slide: Some(5),
+            sequence: 0,
+            error: None
+        };
+        assert!(c.on_chairman_ack("a", 1, &ack, retry).unwrap());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(5));
+    }
+
+    #[test]
+    fn stage7_chair2_navigation_updates_group_without_reverse_goto() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
         let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
         let mut id = 4000;
         let mut next = || { id += 1; id };
@@ -5768,11 +7026,11 @@ mod tests {
     }
 
     #[test]
-    fn stage7_chair_ordinary_agent_and_stale_epoch_do_not_change_target() {
+    fn stage7_chair2_ordinary_agent_and_stale_epoch_do_not_change_target() {
         let (mut c, now) = chairman_group();
         let mut id = 4100;
         let mut next = || { id += 1; id };
-        c.assign_chairman("a").unwrap();
+        complete_assignment(&mut c, "a", now).unwrap();
         let mut old_epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
         let before = c.active().unwrap().target_slide;
         assert!(c
@@ -5799,12 +7057,11 @@ mod tests {
     }
 
     #[test]
-    fn stage7_chair_capture_restores_operator_navigation_and_epoch_is_monotonic() {
+    fn stage7_chair2_capture_restores_operator_navigation_and_epoch_is_monotonic() {
         let (mut c, now) = chairman_group();
         let mut id = 4200;
         let mut next = || { id += 1; id };
-        c.assign_chairman("a").unwrap();
-        let first_epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let first_epoch = complete_assignment(&mut c, "a", now).unwrap();
         assert!(c.next(now, &mut next).is_err());
         assert!(c.prev(now, &mut next).is_err());
         assert!(c.go_to(2, now, &mut next).is_err());
@@ -5813,17 +7070,9 @@ mod tests {
         let before = c.active().unwrap().target_slide;
         c.go_to(2, now, &mut next).unwrap();
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
-        // Ручная команда ещё не подтверждена; для проверки нового назначения
-        // завершаем её так, как это сделал бы подтверждённый статус.
-        {
-            let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
-            participant.pending = None;
-            participant.inflight = None;
-            participant.current_position = Some(ShowPosition::Indexed(2));
-        }
-        c.assign_chairman("a").unwrap();
-        let second_epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
-        assert!(second_epoch > first_epoch + 1, "отзыв и назначение увеличивают поколение");
+        force_all_ready(&mut c);
+        let second_epoch = complete_assignment(&mut c, "a", now).unwrap();
+        assert!(second_epoch > first_epoch, "отзыв и назначение увеличивают поколение");
         assert!(c
             .on_chairman_navigation("a", 1, &chairman_event(first_epoch, 3, 7), now, &mut next)
             .is_err());
@@ -5832,9 +7081,9 @@ mod tests {
     }
 
     #[test]
-    fn stage7_chair_revokes_on_offline_error_local_exit_material_and_close() {
+    fn stage7_chair2_revokes_on_offline_error_local_exit_material_and_close() {
         let (mut c, now) = chairman_group();
-        c.assign_chairman("a").unwrap();
+        complete_assignment(&mut c, "a", now).unwrap();
         c.on_offline("a", 1);
         assert_eq!(c.control_source(), ControlSource::Operator);
         c.authorize_session("a", 2);
@@ -5842,34 +7091,34 @@ mod tests {
         assert_eq!(c.control_source(), ControlSource::Operator, "reconnect не возвращает власть");
 
         let (mut error, now) = chairman_group();
-        error.assign_chairman("a").unwrap();
+        complete_assignment(&mut error, "a", now).unwrap();
         let mut failed = status(10, 1, 0, 2);
         failed.error = Some("Native runtime error".into());
         error.on_status("a", &failed, now);
-        assert!(error.validate_chairman().is_some());
         assert_eq!(error.control_source(), ControlSource::Operator);
+        assert!(error.chairman_appointment().is_none());
 
         let (mut local, now) = chairman_group();
-        local.assign_chairman("a").unwrap();
+        complete_assignment(&mut local, "a", now).unwrap();
         local.on_status("a", &idle_without_file(10, 0, 2), now);
         local.validate_chairman();
         assert_eq!(local.control_source(), ControlSource::Operator);
 
         let (mut material, _) = chairman_group();
-        material.assign_chairman("a").unwrap();
+        complete_assignment(&mut material, "a", now).unwrap();
         material.start(2, other_file(), vec![chairman_seed("a", 30)]);
         assert_eq!(material.control_source(), ControlSource::Operator);
 
         let (mut closed, _) = chairman_group();
-        closed.assign_chairman("a").unwrap();
+        complete_assignment(&mut closed, "a", now).unwrap();
         closed.close_active();
         assert_eq!(closed.control_source(), ControlSource::Operator);
     }
 
     #[test]
-    fn stage7_chair_arbitrary_slide_jump_and_fast_changes_use_latest_target() {
+    fn stage7_chair2_arbitrary_slide_jump_and_fast_changes_use_latest_target() {
         let (mut c, now) = chairman_group();
-        c.assign_chairman("a").unwrap();
+        complete_assignment(&mut c, "a", now).unwrap();
         let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
         let mut id = 4300;
         let mut next = || { id += 1; id };

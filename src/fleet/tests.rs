@@ -262,6 +262,7 @@ fn chairman_authority_roundtrips_real_agent_session() {
         _ => panic!("Agent не зарегистрировался")
     };
     assert!(record.capabilities.chairman_control);
+    assert!(record.capabilities.chairman_ack);
     let state = crate::fleet::protocol::ChairmanAuthorityState {
         show_id: 44,
         presentation_sha256: "a".repeat(64),
@@ -270,17 +271,27 @@ fn chairman_authority_roundtrips_real_agent_session() {
     controller
         .send_chairman_authority(record.agent_id.clone(), record.session_id, Some(state.clone()))
         .unwrap();
+    match wait_controller(&events, 5.0, |event| matches!(event, FleetEvent::ChairmanAuthorityDelivery { .. })) {
+        Some(FleetEvent::ChairmanAuthorityDelivery { agent_id, session_id, state: delivered, result }) => {
+            assert_eq!(agent_id, "chair-agent");
+            assert_eq!(session_id, record.session_id);
+            assert_eq!(delivered, Some(state.clone()));
+            assert!(result.is_ok(), "полномочия поставлены в очередь сессии");
+        }
+        _ => panic!("Controller не подтвердил постановку полномочий в очередь")
+    }
     let end = Instant::now() + Duration::from_secs(5);
     while agent.chairman_authority() != Some(state.clone()) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert_eq!(agent.chairman_authority(), Some(state), "право получено реальной сессией Agent");
+    assert_eq!(agent.chairman_authority(), Some(state.clone()), "право получено реальной сессией Agent");
     let navigation = crate::fleet::protocol::ChairmanNavigationEvent {
         show_id: 44,
         presentation_sha256: "a".repeat(64),
         slide: 3,
         authority_epoch: 9,
         sequence: 1,
+        goto_operation_id: 0,
     };
     agent.send_chairman_navigation(navigation.clone()).unwrap();
     match wait_controller(&events, 5.0, |event| matches!(event, FleetEvent::ChairmanNavigation { .. })) {
@@ -290,6 +301,22 @@ fn chairman_authority_roundtrips_real_agent_session() {
             assert_eq!(event, navigation);
         }
         _ => panic!("Controller не получил событие председателя")
+    }
+    let ack = crate::fleet::protocol::ChairmanAuthorityAck {
+        state: Some(state.clone()),
+        applied: true,
+        slide: Some(3),
+        sequence: 1,
+        error: None
+    };
+    agent.send_chairman_authority_ack(ack.clone()).unwrap();
+    match wait_controller(&events, 5.0, |event| matches!(event, FleetEvent::ChairmanAuthorityAck { .. })) {
+        Some(FleetEvent::ChairmanAuthorityAck { agent_id, session_id, ack: received }) => {
+            assert_eq!(agent_id, "chair-agent");
+            assert_eq!(session_id, record.session_id);
+            assert_eq!(received, ack);
+        }
+        _ => panic!("Controller не получил подтверждение полномочий")
     }
     controller
         .send_chairman_authority(record.agent_id, record.session_id, None)

@@ -1304,7 +1304,7 @@ mod tests {
                 session_id: 1,
                 show_id: 11,
                 slide_sync: true,
-                chairman_control: false,
+                chairman_control: false, raster_show: false, chairman_ack: false,
             }],
         );
         app.preview_group_source = Some(PreviewGroupSource {

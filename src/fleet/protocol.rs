@@ -72,7 +72,11 @@ pub struct AgentCapabilities {
     pub remote_show_materials: Vec<MaterialKind>,
     /// Agent умеет самостоятельно сообщать о навигации председателя.
     #[serde(default)]
-    pub chairman_control: bool
+    pub chairman_control: bool,
+    /// Agent подтверждает применение или отзыв полномочий председателя.
+    /// Отдельный признак нужен для совместимости с Agent 7.CHAIR.1.
+    #[serde(default)]
+    pub chairman_ack: bool
 }
 
 impl AgentCapabilities {
@@ -102,6 +106,12 @@ impl AgentCapabilities {
             && self.supports_remote_show(MaterialKind::PowerPoint)
             && self.slide_sync
     }
+
+    /// Новый механизм подтверждения полномочий. Старый Agent 7.CHAIR.1
+    /// продолжает работать как председатель без типизированного ack.
+    pub fn supports_chairman_ack(&self) -> bool {
+        self.supports_chairman_control() && self.chairman_ack
+    }
 }
 
 /// Переданное право управления показом одному Agent. Пустое состояние
@@ -120,7 +130,24 @@ pub struct ChairmanNavigationEvent {
     pub presentation_sha256: String,
     pub slide: u32,
     pub authority_epoch: u64,
-    pub sequence: u64
+    pub sequence: u64,
+    /// Последний успешно завершённый GoTo Controller на Agent. Позволяет
+    /// отличить ручной переход после команды от запоздавшего события до неё.
+    #[serde(default)]
+    pub goto_operation_id: u64
+}
+
+/// Подтверждение фактического применения полномочий Agent. `state = None`
+/// означает отзыв. `slide` и `sequence` фиксируют базовую позицию, на которой
+/// Agent начал самостоятельную навигацию.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChairmanAuthorityAck {
+    pub state: Option<ChairmanAuthorityState>,
+    pub applied: bool,
+    pub slide: Option<u32>,
+    #[serde(default)]
+    pub sequence: u64,
+    pub error: Option<String>
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -230,6 +257,12 @@ pub enum AgentToController {
     ChairmanNavigation {
         session_id: u64,
         event: ChairmanNavigationEvent
+    },
+    /// Применение или отзыв полномочий подтверждён самим Agent после проверки
+    /// актуального Native runtime и установки базовой позиции.
+    ChairmanAuthorityAck {
+        session_id: u64,
+        ack: ChairmanAuthorityAck
     },
     /// Команда отклонена без изменения фактического показа.
     PresentationRejected {
@@ -525,7 +558,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         show_return: bool,
         #[serde(default)]
-        chairman_control: bool
+        chairman_control: bool,
+        #[serde(default)]
+        chairman_ack: bool
     },
     AuthResult {
         ok: bool,
@@ -559,7 +594,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         show_return: bool,
         #[serde(default)]
-        chairman_control: bool
+        chairman_control: bool,
+        #[serde(default)]
+        chairman_ack: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -733,6 +770,7 @@ mod tests {
         assert!(!caps.file_transfer);
         assert!(!caps.show_return);
         assert!(!caps.chairman_control);
+        assert!(!caps.chairman_ack);
     }
 
     #[test]
@@ -749,28 +787,58 @@ mod tests {
             presentation_sha256: "a".repeat(64),
             slide: 10,
             authority_epoch: 7,
-            sequence: 3
+            sequence: 3,
+            goto_operation_id: 0
         };
         let navigation = AgentToController::ChairmanNavigation { session_id: 4, event: event.clone() };
         assert_eq!(decode_agent::<AgentToController>(&encode(&navigation).unwrap()).unwrap(), navigation);
+        let ack = ChairmanAuthorityAck {
+            state: Some(state),
+            applied: true,
+            slide: Some(10),
+            sequence: 3,
+            error: None
+        };
+        let message = AgentToController::ChairmanAuthorityAck { session_id: 4, ack: ack.clone() };
+        assert_eq!(decode_agent::<AgentToController>(&encode(&message).unwrap()).unwrap(), message);
+        let revoked = ChairmanAuthorityAck {
+            state: None,
+            applied: true,
+            slide: None,
+            sequence: 0,
+            error: None
+        };
+        let message = AgentToController::ChairmanAuthorityAck { session_id: 4, ack: revoked };
+        assert_eq!(decode_agent::<AgentToController>(&encode(&message).unwrap()).unwrap(), message);
         let legacy: ControllerToAgent =
             decode_controller(r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#).unwrap();
         match legacy {
-            ControllerToAgent::Registered { chairman_control, .. } => assert!(!chairman_control),
+            ControllerToAgent::Registered { chairman_control, chairman_ack, .. } => {
+                assert!(!chairman_control);
+                assert!(!chairman_ack);
+            }
             other => panic!("ожидалось Registered: {other:?}")
         }
         let caps: AgentCapabilities = serde_json::from_str(
             r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"slide_sync":true}"#
         ).unwrap();
         assert!(!caps.chairman_control);
+        assert!(!caps.chairman_ack);
         assert!(!caps.supports_chairman_control());
+        assert!(!caps.supports_chairman_ack());
+        let legacy_chair: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"slide_sync":true,"chairman_control":true}"#
+        ).unwrap();
+        assert!(legacy_chair.supports_chairman_control());
+        assert!(!legacy_chair.supports_chairman_ack());
         assert!(AgentCapabilities {
             chairman_control: true,
+            chairman_ack: true,
             remote_show: true,
             slide_sync: true,
             powerpoint: Capability::Detected,
             ..AgentCapabilities::default()
-        }.supports_chairman_control());
+        }.supports_chairman_ack());
     }
 
     #[test]

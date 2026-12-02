@@ -121,6 +121,8 @@ pub struct ControllerUi {
     pub return_states: HashMap<String, (u64, Option<protocol::ShowReturnState>)>,
     /// Последнее разосланное право председателя.
     pub chairman_states: HashMap<String, (u64, Option<protocol::ChairmanAuthorityState>)>,
+    /// Доставка полномочий, ожидающая результата очереди сессии Agent.
+    pub chairman_deliveries: HashMap<String, ChairmanDelivery>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +143,15 @@ pub struct PendingPresentation {
     pub ack_deadline: Instant,
     pub result_deadline: Instant,
     pub error: Option<String>,
+}
+
+/// Ожидание результата постановки полномочий в очередь сессии Agent.
+#[derive(Clone, Debug)]
+pub struct ChairmanDelivery {
+    pub session_id: u64,
+    pub state: Option<protocol::ChairmanAuthorityState>,
+    pub attempts: u8,
+    pub retry_at: Instant,
 }
 
 impl Default for ControllerUi {
@@ -184,6 +195,7 @@ impl Default for ControllerUi {
             pending_presentations: HashMap::new(),
             return_states: HashMap::new(),
             chairman_states: HashMap::new(),
+            chairman_deliveries: HashMap::new(),
         }
     }
 }

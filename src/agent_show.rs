@@ -2,8 +2,8 @@ use super::*;
 use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
 use fleet::protocol::{
-    ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta, PresentationCommand, PresentationFocus,
-    PresentationPhase, PresentationStatus,
+    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta,
+    PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
 };
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 
@@ -284,34 +284,125 @@ pub(crate) struct AgentShow {
     /// Позиция, полученная выполнением GoToSlide Controller, не является
     /// самостоятельной навигацией председателя.
     chairman_suppress_slide: Option<u32>,
-    chairman_events: Vec<ChairmanNavigationEvent>,
+    /// Последний успешно выполненный GoTo Controller для этого runtime.
+    chairman_last_goto: u64,
+    /// Ограниченное накопление: хранится только последняя позиция.
+    chairman_pending: Option<ChairmanNavigationEvent>,
+    chairman_receipt: u64,
+    chairman_ack: Option<ChairmanAuthorityAck>,
 }
 
 impl AgentShow {
-    /// Обновить право председателя из авторизованной сессии Controller.
-    /// Смена epoch/show сбрасывает базовую позицию: старые наблюдения и
-    /// накопленные события не становятся командами новой власти.
-    pub(crate) fn set_chairman_authority(&mut self, authority: Option<ChairmanAuthorityState>) {
-        if self.chairman_authority == authority {
+    /// Применить новую доставку права. Подтверждение отправляется только после
+    /// проверки точного Native runtime и установки базовой позиции.
+    pub(crate) fn apply_chairman_update(
+        &mut self,
+        receipt: u64,
+        authority: Option<ChairmanAuthorityState>
+    ) {
+        if receipt == self.chairman_receipt {
             return;
         }
-        self.chairman_authority = authority;
+        self.chairman_receipt = receipt;
+        if authority.is_some() && self.chairman_authority == authority {
+            // Повторная доставка того же поколения: сохраняем базовую позицию
+            // и ещё не отправленный самостоятельный переход, но подтверждаем
+            // получение заново.
+            let state = authority.expect("checked");
+            if self.chairman_runtime_matches(&state) {
+                self.chairman_ack = Some(ChairmanAuthorityAck {
+                    state: Some(state),
+                    applied: true,
+                    slide: self.chairman_baseline.or(self.status.current_slide),
+                    sequence: self.chairman_sequence,
+                    error: None
+                });
+            } else {
+                self.chairman_authority = None;
+                self.chairman_baseline = None;
+                self.chairman_ack = Some(ChairmanAuthorityAck {
+                    state: Some(state),
+                    applied: false,
+                    slide: self.status.current_slide,
+                    sequence: 0,
+                    error: Some("Native runtime больше не совпадает с полномочиями".into())
+                });
+            }
+            return;
+        }
+        self.chairman_authority = None;
         self.chairman_baseline = None;
         self.chairman_sequence = 0;
         self.chairman_suppress_slide = None;
-        self.chairman_events.clear();
-        if self
-            .chairman_authority
-            .as_ref()
-            .is_some_and(|authority| self.chairman_runtime_matches(authority))
-        {
-            self.chairman_baseline = self.status.current_slide;
+        self.chairman_last_goto = 0;
+        self.chairman_pending = None;
+        match authority {
+            None => {
+                self.chairman_ack = Some(ChairmanAuthorityAck {
+                    state: None,
+                    applied: true,
+                    slide: self.status.current_slide,
+                    sequence: 0,
+                    error: None
+                });
+            }
+            Some(state) => {
+                if self.chairman_runtime_matches(&state) {
+                    let slide = self.status.current_slide;
+                    self.chairman_baseline = slide;
+                    self.chairman_authority = Some(state.clone());
+                    self.chairman_ack = Some(ChairmanAuthorityAck {
+                        state: Some(state),
+                        applied: true,
+                        slide,
+                        sequence: 0,
+                        error: None
+                    });
+                } else {
+                    self.chairman_ack = Some(ChairmanAuthorityAck {
+                        state: Some(state),
+                        applied: false,
+                        slide: self.status.current_slide,
+                        sequence: 0,
+                        error: Some(
+                            "Native runtime кандидата ещё не подтверждён на этом show/SHA".into()
+                        )
+                    });
+                }
+            }
         }
     }
 
-    /// События самостоятельной навигации, готовые к отправке Controller.
-    pub(crate) fn take_chairman_navigation(&mut self) -> Vec<ChairmanNavigationEvent> {
-        std::mem::take(&mut self.chairman_events)
+    /// Соединение потеряно: локальное право больше не действует, ack не шлём.
+    pub(crate) fn clear_chairman_authority(&mut self) {
+        self.chairman_authority = None;
+        self.chairman_baseline = None;
+        self.chairman_sequence = 0;
+        self.chairman_suppress_slide = None;
+        self.chairman_last_goto = 0;
+        self.chairman_pending = None;
+        self.chairman_ack = None;
+        self.chairman_receipt = 0;
+    }
+
+    pub(crate) fn take_chairman_ack(&mut self) -> Option<ChairmanAuthorityAck> {
+        self.chairman_ack.take()
+    }
+
+    /// Последняя ещё не отправленная позиция. Новое изменение заменяет её.
+    pub(crate) fn chairman_navigation(&self) -> Option<ChairmanNavigationEvent> {
+        self.chairman_pending.clone()
+    }
+
+    /// Очистить только после того, как событие принято сетевой очередью.
+    pub(crate) fn confirm_chairman_navigation(&mut self, sequence: u64) {
+        if self
+            .chairman_pending
+            .as_ref()
+            .is_some_and(|event| event.sequence == sequence)
+        {
+            self.chairman_pending = None;
+        }
     }
 
     fn chairman_runtime_matches(&self, authority: &ChairmanAuthorityState) -> bool {
@@ -363,12 +454,14 @@ impl AgentShow {
             Some(previous) if previous != current => {
                 self.chairman_sequence = self.chairman_sequence.saturating_add(1).max(1);
                 self.chairman_baseline = Some(current);
-                self.chairman_events.push(ChairmanNavigationEvent {
+                // Последняя позиция заменяет ещё не отправленную.
+                self.chairman_pending = Some(ChairmanNavigationEvent {
                     show_id: authority.show_id,
                     presentation_sha256: authority.presentation_sha256,
                     slide: current,
                     authority_epoch: authority.authority_epoch,
                     sequence: self.chairman_sequence,
+                    goto_operation_id: self.chairman_last_goto,
                 });
             }
             Some(_) => {}
@@ -436,7 +529,10 @@ impl AgentShow {
             chairman_baseline: None,
             chairman_sequence: 0,
             chairman_suppress_slide: None,
-            chairman_events: Vec::new(),
+            chairman_last_goto: 0,
+            chairman_pending: None,
+            chairman_receipt: 0,
+            chairman_ack: None,
         }
     }
 
@@ -2344,7 +2440,7 @@ impl AgentShow {
                     }
                 }
             }
-            ppt::PptEvent::Pos(current, total) => self.update_position(current, total),
+            ppt::PptEvent::Pos(current, total) => self.update_position(gen, current, total),
             ppt::PptEvent::Slide(_)
             | ppt::PptEvent::Zoom(_)
             | ppt::PptEvent::ZoomFailed(_)
@@ -2357,7 +2453,16 @@ impl AgentShow {
         }
     }
 
-    fn update_position(&mut self, current: usize, total: usize) {
+    fn update_position(&mut self, gen: u64, current: usize, total: usize) {
+        // Позиция закрывающегося прежнего runtime не относится к действующему
+        // показу и не должна создавать событие председателя.
+        if !self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.com_gen == gen && !current.closing)
+        {
+            return;
+        }
         let current = u32::try_from(current).ok().filter(|current| *current > 0);
         let total = u32::try_from(total).ok().filter(|total| *total > 0);
         let changed = self.status.current_slide != current || self.status.total_slides != total;
@@ -2384,6 +2489,7 @@ impl AgentShow {
             return;
         }
         self.status.operation_id = pending.operation_id;
+        let succeeded = result.is_ok();
         if self.desired_goto.is_none() {
             self.status.error = match result {
                 Err(error) => Some(format!("переход PowerPoint не выполнен: {error}")),
@@ -2394,6 +2500,9 @@ impl AgentShow {
         if self.status.current_slide == Some(pending.slide) {
             // Результат команды Controller не становится самостоятельной
             // навигацией председателя.
+            if succeeded {
+                self.chairman_last_goto = pending.operation_id;
+            }
             self.chairman_suppress_slide = Some(pending.slide);
             self.chairman_baseline = Some(pending.slide);
         }
@@ -3174,7 +3283,8 @@ mod tests {
         show.status.state_seq = 9;
         assert!(show.take_dirty());
         assert_eq!(show.status.state_seq, 10);
-        show.update_position(3, 12);
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.update_position(10, 3, 12);
         assert_eq!(show.status.current_slide, Some(3));
         assert_eq!(show.status.total_slides, Some(12));
     }
@@ -3189,9 +3299,9 @@ mod tests {
             com_gen: 10,
             deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
         });
-        show.update_position(4, 10);
+        show.update_position(10, 4, 10);
         assert!(show.goto_in_flight.is_some());
-        show.update_position(5, 10);
+        show.update_position(10, 5, 10);
         assert!(show.goto_in_flight.is_some(), "позиция не отменяет выполняющийся COM-вызов");
         show.goto_completed(10, 44, Ok(()));
         assert!(show.goto_in_flight.is_none());
@@ -3213,24 +3323,123 @@ mod tests {
             presentation_sha256: file.sha256.clone(),
             authority_epoch: 5,
         };
-        show.set_chairman_authority(Some(authority));
-        show.update_position(2, 10);
-        let events = show.take_chairman_navigation();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].show_id, 10);
-        assert_eq!(events[0].slide, 2);
-        assert_eq!(events[0].authority_epoch, 5);
-        assert_eq!(events[0].sequence, 1);
-        show.update_position(2, 10);
-        assert!(show.take_chairman_navigation().is_empty(), "повтор позиции не событие");
-        show.update_position(7, 10);
-        let events = show.take_chairman_navigation();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].slide, 7);
-        assert_eq!(events[0].sequence, 2);
-        show.set_chairman_authority(None);
-        show.update_position(8, 10);
-        assert!(show.take_chairman_navigation().is_empty(), "после отзыва событий нет");
+        show.apply_chairman_update(1, Some(authority.clone()));
+        let ack = show.take_chairman_ack().expect("ack применения");
+        assert!(ack.applied);
+        assert_eq!(ack.slide, Some(1));
+        assert_eq!(ack.state, Some(authority));
+        show.update_position(10, 2, 10);
+        let event = show.chairman_navigation().expect("событие позиции");
+        assert_eq!(event.show_id, 10);
+        assert_eq!(event.slide, 2);
+        assert_eq!(event.authority_epoch, 5);
+        assert_eq!(event.sequence, 1);
+        show.confirm_chairman_navigation(event.sequence);
+        show.update_position(10, 2, 10);
+        assert!(show.chairman_navigation().is_none(), "повтор позиции не событие");
+        show.update_position(10, 7, 10);
+        let event = show.chairman_navigation().expect("последняя позиция");
+        assert_eq!(event.slide, 7);
+        assert_eq!(event.sequence, 2);
+        show.confirm_chairman_navigation(event.sequence);
+        show.apply_chairman_update(2, None);
+        assert!(show.take_chairman_ack().is_some_and(|ack| ack.applied && ack.state.is_none()));
+        show.update_position(10, 8, 10);
+        assert!(show.chairman_navigation().is_none(), "после отзыва событий нет");
+    }
+
+    #[test]
+    fn chairman_navigation_coalesces_to_last_position_until_confirmed() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256,
+            authority_epoch: 5,
+        }));
+        show.update_position(10, 3, 10);
+        show.update_position(10, 9, 10);
+        show.update_position(10, 4, 10);
+        let event = show.chairman_navigation().expect("только последняя позиция");
+        assert_eq!(event.slide, 4);
+        assert_eq!(event.sequence, 3);
+        // Новое изменение до подтверждения заменяет событие.
+        show.update_position(10, 6, 10);
+        assert_eq!(show.chairman_navigation().map(|event| event.slide), Some(6));
+        show.confirm_chairman_navigation(3);
+        assert!(show.chairman_navigation().is_some(), "старый sequence не очищает новое");
+        show.confirm_chairman_navigation(4);
+        assert!(show.chairman_navigation().is_none());
+    }
+
+    #[test]
+    fn chairman_ack_requires_matching_native_runtime() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
+            show_id: 99,
+            presentation_sha256: "b".repeat(64),
+            authority_epoch: 1,
+        }));
+        let ack = show.take_chairman_ack().expect("отказ применения");
+        assert!(!ack.applied);
+        assert!(ack.error.is_some());
+        assert!(show.chairman_navigation().is_none());
+    }
+
+    #[test]
+    fn cleared_chairman_can_be_reapplied_after_reconnect_with_same_receipt() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        let state = ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256,
+            authority_epoch: 5,
+        };
+        show.apply_chairman_update(1, Some(state.clone()));
+        assert!(show.take_chairman_ack().is_some());
+        show.clear_chairman_authority();
+        show.apply_chairman_update(1, Some(state.clone()));
+        let ack = show.take_chairman_ack().expect("повторное применение после reconnect");
+        assert!(ack.applied);
+        assert_eq!(ack.state, Some(state));
+    }
+
+    #[test]
+    fn finishing_runtime_pos_does_not_change_current_runtime_or_navigation() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        let mut finishing = current(2, 20, file.clone());
+        finishing.com_gen = 20;
+        show.finishing = Some(finishing);
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(4);
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256,
+            authority_epoch: 5,
+        }));
+        show.update_position(20, 9, 10);
+        assert_eq!(show.status.current_slide, Some(4), "finishing Pos не меняет позицию");
+        assert!(show.chairman_navigation().is_none());
     }
 
     #[test]
@@ -3242,27 +3451,26 @@ mod tests {
         show.status.file = Some(file.clone());
         show.status.phase = PresentationPhase::Shown;
         show.status.current_slide = Some(1);
-        show.set_chairman_authority(Some(ChairmanAuthorityState {
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
             show_id: 10,
             presentation_sha256: file.sha256.clone(),
             authority_epoch: 3,
         }));
         let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5 };
         show.desired_goto = Some(request);
-        show.update_position(5, 10);
-        assert!(show.take_chairman_navigation().is_empty(), "команда Controller не событие");
+        show.update_position(10, 5, 10);
+        assert!(show.chairman_navigation().is_none(), "команда Controller не событие");
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
             deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
         });
         show.goto_completed(10, 44, Ok(()));
-        show.update_position(5, 10);
-        assert!(show.take_chairman_navigation().is_empty(), "поздний Pos команды подавлен");
-        show.update_position(6, 10);
-        let events = show.take_chairman_navigation();
-        assert_eq!(events.len(), 1, "после команды новая ручная навигация принимается");
-        assert_eq!(events[0].slide, 6);
+        show.update_position(10, 5, 10);
+        assert!(show.chairman_navigation().is_none(), "поздний Pos команды подавлен");
+        show.update_position(10, 6, 10);
+        let event = show.chairman_navigation().expect("после команды новая ручная навигация");
+        assert_eq!(event.slide, 6);
     }
 
     #[test]
@@ -3274,13 +3482,13 @@ mod tests {
         show.status.file = Some(file);
         show.status.phase = PresentationPhase::Shown;
         show.status.current_slide = Some(1);
-        show.set_chairman_authority(Some(ChairmanAuthorityState {
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
             show_id: 99,
             presentation_sha256: "b".repeat(64),
             authority_epoch: 1,
         }));
-        show.update_position(2, 10);
-        assert!(show.take_chairman_navigation().is_empty(), "чужой show/SHA не даёт события");
+        show.update_position(10, 2, 10);
+        assert!(show.chairman_navigation().is_none(), "чужой show/SHA не даёт события");
     }
 
     #[test]

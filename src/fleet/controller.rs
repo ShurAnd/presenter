@@ -3,10 +3,11 @@
 
 use super::auth;
 use super::protocol::{
-    encode, AgentToController, AuthRejectCode, ChairmanAuthorityState, ChairmanNavigationEvent,
-    CommandOutcome, ControllerToAgent, DisconnectReason, FileMeta, FleetCommand,
-    PresentationCommand, PresentationStatus, FLEET_PROTOCOL_VERSION, COMMAND_TIMEOUT_SECS,
-    HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
+    encode, AgentToController, AuthRejectCode, ChairmanAuthorityAck, ChairmanAuthorityState,
+    ChairmanNavigationEvent, CommandOutcome, ControllerToAgent, DisconnectReason, FileMeta,
+    FleetCommand, PresentationCommand, PresentationStatus, FLEET_PROTOCOL_VERSION,
+    COMMAND_TIMEOUT_SECS, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS,
+    MAX_MESSAGE_BYTES,
 };
 use super::registry::{AgentConnectionState, AgentRecord as Record};
 use super::tls::ControllerIdentity;
@@ -80,6 +81,20 @@ pub enum FleetEvent {
         agent_id: String,
         session_id: u64,
         event: ChairmanNavigationEvent
+    },
+    /// Сервер поставил полномочия в очередь конкретной сессии Agent либо
+    /// отклонил отправку. Это ещё не подтверждение применения Agent.
+    ChairmanAuthorityDelivery {
+        agent_id: String,
+        session_id: u64,
+        state: Option<ChairmanAuthorityState>,
+        result: Result<(), String>
+    },
+    /// Agent применил или отклонил полномочия после проверки runtime.
+    ChairmanAuthorityAck {
+        agent_id: String,
+        session_id: u64,
+        ack: ChairmanAuthorityAck
     },
     /// Команда показа отклонена до/вместо изменения физического состояния.
     PresentationRejected {
@@ -690,6 +705,11 @@ enum Internal {
         session_id: u64,
         event: ChairmanNavigationEvent
     },
+    ChairmanAuthorityAck {
+        agent_id: String,
+        session_id: u64,
+        ack: ChairmanAuthorityAck
+    },
     PresentationRejected { agent_id: String, session_id: u64, operation_id: u64, show_id: u64, error: String },
     Rejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
 }
@@ -1128,6 +1148,11 @@ async fn run_server(
                             agent_id, session_id, event,
                         });
                     }
+                    Internal::ChairmanAuthorityAck { agent_id, session_id, ack } => {
+                        emit(&ev, &wake, FleetEvent::ChairmanAuthorityAck {
+                            agent_id, session_id, ack,
+                        });
+                    }
                     Internal::PresentationRejected { agent_id, session_id, operation_id, show_id, error } => {
                         emit(&ev, &wake, FleetEvent::PresentationRejected {
                             agent_id, session_id, operation_id, show_id, error,
@@ -1372,15 +1397,40 @@ async fn run_server(
                             record.session_id == session_id
                                 && record.capabilities.supports_chairman_control()
                         });
-                        if capable
-                            && security.session_state(&agent_id) == SessionState::Allowed
-                            && session.is_some_and(|session| session.session_id == session_id)
-                        {
-                            let _ = session.expect("checked").tx.try_send(ControllerToAgent::ChairmanAuthority {
-                                session_id,
-                                state,
-                            });
-                        }
+                        let error = if !capable {
+                            Some("Agent не поддерживает режим председателя или сессия изменилась".to_string())
+                        } else if security.session_state(&agent_id) != SessionState::Allowed {
+                            Some("устройство офлайн; полномочия не сохранены для будущей сессии".to_string())
+                        } else if !session.is_some_and(|session| session.session_id == session_id) {
+                            Some("сессия Agent уже закрыта".to_string())
+                        } else {
+                            None
+                        };
+                        let result = if let Some(error) = error {
+                            Err(error)
+                        } else {
+                            session
+                                .expect("checked")
+                                .tx
+                                .try_send(ControllerToAgent::ChairmanAuthority {
+                                    session_id,
+                                    state: state.clone(),
+                                })
+                                .map_err(|error| match error {
+                                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                                        "очередь сессии Agent заполнена".to_string()
+                                    }
+                                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                                        "сессия Agent закрыта".to_string()
+                                    }
+                                })
+                        };
+                        emit(&ev, &wake, FleetEvent::ChairmanAuthorityDelivery {
+                            agent_id,
+                            session_id,
+                            state,
+                            result,
+                        });
                     }
                     ControllerReq::Presentation { targets, command } => {
                         for (id, bound_session) in targets {
@@ -1727,7 +1777,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -1997,7 +2047,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -2176,6 +2226,15 @@ async fn session_loop(
                                 if session_id == session && hello.capabilities.supports_chairman_control() {
                                     if internal.send(Internal::ChairmanNavigation {
                                         agent_id: hello.agent_id.clone(), session_id, event,
+                                    }).await.is_err() {
+                                        break Err("сервер остановлен".to_string());
+                                    }
+                                }
+                            }
+                            Ok(AgentToController::ChairmanAuthorityAck { session_id, ack }) => {
+                                if session_id == session && hello.capabilities.supports_chairman_ack() {
+                                    if internal.send(Internal::ChairmanAuthorityAck {
+                                        agent_id: hello.agent_id.clone(), session_id, ack,
                                     }).await.is_err() {
                                         break Err("сервер остановлен".to_string());
                                     }
