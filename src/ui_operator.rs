@@ -1,4 +1,4 @@
-﻿//! Рабочее место технического оператора (этап 5.2.2).
+//! Рабочее место технического оператора (этап 5.2.2).
 //!
 //! Окно — отдельный immediate viewport того же `App`: команды, сеть, COM и
 //! предпросмотр остаются в одном Controller. `ShowCoordinator` остаётся
@@ -419,6 +419,61 @@ fn sync_label(state: SlideSyncState) -> &'static str {
     }
 }
 
+fn restore_label(outcome: crate::show_coordinator::RestoreOutcome) -> &'static str {
+    use crate::show_coordinator::RestoreOutcome;
+    match outcome {
+        RestoreOutcome::AlreadyHealthy => "Показ уже исправен",
+        RestoreOutcome::Restored => "Показ восстановлен",
+        RestoreOutcome::InProgress => "Восстановление выполняется",
+        RestoreOutcome::Unavailable => "Устройство недоступно",
+        RestoreOutcome::Impossible => "Восстановление невозможно",
+        RestoreOutcome::Unconfirmed => "Результат не подтверждён"
+    }
+}
+
+fn restore_color(outcome: crate::show_coordinator::RestoreOutcome) -> Color32 {
+    use crate::show_coordinator::RestoreOutcome;
+    match outcome {
+        RestoreOutcome::AlreadyHealthy | RestoreOutcome::Restored => ok_text_color(),
+        RestoreOutcome::InProgress => BLUE,
+        RestoreOutcome::Unavailable | RestoreOutcome::Unconfirmed => warn_text_color(),
+        RestoreOutcome::Impossible => RED
+    }
+}
+
+fn restore_summary(participants: &[ParticipantView]) -> Option<String> {
+    use crate::show_coordinator::RestoreOutcome;
+    let results: Vec<_> = participants.iter().filter_map(|participant| participant.restore.as_ref()).collect();
+    if results.is_empty() {
+        return None;
+    }
+    let count = |outcome| results.iter().filter(|result| result.outcome == outcome).count();
+    let mut parts = Vec::new();
+    for (outcome, label) in [
+        (RestoreOutcome::AlreadyHealthy, "уже исправны"),
+        (RestoreOutcome::Restored, "восстановлены"),
+        (RestoreOutcome::InProgress, "выполняется"),
+        (RestoreOutcome::Unavailable, "недоступны"),
+        (RestoreOutcome::Impossible, "невозможно"),
+        (RestoreOutcome::Unconfirmed, "не подтверждены")
+    ] {
+        let count = count(outcome);
+        if count > 0 {
+            parts.push(format!("{label}: {count}"));
+        }
+    }
+    let failed = count(RestoreOutcome::Unavailable) + count(RestoreOutcome::Impossible) + count(RestoreOutcome::Unconfirmed);
+    let succeeded = count(RestoreOutcome::AlreadyHealthy) + count(RestoreOutcome::Restored);
+    let prefix = if failed > 0 && succeeded > 0 {
+        "Частичный результат восстановления"
+    } else if count(RestoreOutcome::InProgress) > 0 {
+        "Восстановление показа"
+    } else {
+        "Результат восстановления"
+    };
+    Some(format!("{prefix} — {}", parts.join(" · ")))
+}
+
 #[derive(Clone)]
 struct ParticipantView {
     agent_id: String,
@@ -434,7 +489,7 @@ struct ParticipantView {
     sync: SlideSyncState,
     focus: PresentationFocus,
     locally_closed: bool,
-    recovering: bool,
+    restore: Option<crate::show_coordinator::RestoreResult>,
     chairman: bool,
     chairman_capable: bool,
     chairman_candidate: bool,
@@ -554,7 +609,7 @@ impl App {
                 sync: participant.state_in_group(active),
                 focus: participant.focus,
                 locally_closed: participant.locally_closed,
-                recovering: participant.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
+                restore: self.show_control.restore_result(&participant.agent_id),
                 chairman: chairman_id.as_deref() == Some(participant.agent_id.as_str()),
                 chairman_capable: participant.chairman_control,
                 chairman_candidate: candidate_id.as_deref()
@@ -591,7 +646,7 @@ impl App {
                     sync: p.state(active.target_slide),
                     focus: p.focus,
                     locally_closed: p.locally_closed,
-                    recovering: p.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
+                    restore: None,
                     chairman: false,
                     chairman_capable: p.chairman_control,
                     chairman_candidate: false,
@@ -1323,14 +1378,28 @@ impl App {
         if let Some(error) = participant.transition_error.as_deref() {
             ui.label(RichText::new(error).size(9.5).color(RED));
         }
-        if participant.locally_closed && !participant.retired && group.is_some_and(|group| !group.closing) {
+        if !participant.retired && group.is_some_and(|group| !group.closing) {
+            let running = participant.restore.as_ref().is_some_and(|result| {
+                result.outcome == crate::show_coordinator::RestoreOutcome::InProgress
+            });
             if ui
-                .add_enabled(!participant.recovering, cbutton("Восстановить показ", GREEN))
-                .on_hover_text("Восстановить актуальный материал только на этом Agent")
+                .add_enabled(!running, cbutton("Восстановить показ", GREEN))
+                .on_hover_text("Проверить и восстановить актуальный материал, режим, позицию и окно только на этом устройстве")
                 .clicked()
             {
                 self.show_restore_agent(&participant.agent_id);
             }
+        }
+        if let Some(result) = &participant.restore {
+            ui.label(
+                RichText::new(restore_label(result.outcome))
+                    .size(10.0)
+                    .strong()
+                    .color(restore_color(result.outcome))
+            );
+            ui.add(
+                egui::Label::new(RichText::new(&result.detail).size(9.5).color(ui_muted())).wrap()
+            );
         }
         if participant.focus == PresentationFocus::Unconfirmed {
             ui.label(
@@ -1623,6 +1692,15 @@ impl App {
                 {
                     self.fleet_close_presentations();
                 }
+                let can_restore = group.is_some_and(|group| !group.closing)
+                    && !self.show_control.restore_running();
+                if ui
+                    .add_enabled(can_restore, cbutton("Восстановить показ на всех устройствах", GREEN))
+                    .on_hover_text("Без завершения мероприятия: сначала окно и позиция, повторное открытие только при неисправном runtime")
+                    .clicked()
+                {
+                    self.show_restore_all();
+                }
                 let desync = group.is_some_and(|group| {
                     group
                         .synced
@@ -1678,6 +1756,11 @@ impl App {
                 controls(ui);
             }
         });
+        if let Some(summary) = group.and_then(|group| restore_summary(&group.participants)) {
+            ui.add(
+                egui::Label::new(RichText::new(summary).size(10.0).color(ui_muted())).wrap()
+            );
+        }
         if let Some(alert) = alert {
             ui.add(
                 egui::Label::new(RichText::new(alert).size(10.0).color(RED)).truncate(),
@@ -3183,11 +3266,74 @@ mod tests {
         app.operator.open = false;
         assert_eq!(app.session.show.as_ref().map(|show| show.gen), Some(local_gen));
 
+        app.show_restore_all();
+        assert_eq!(
+            app.session.show.as_ref().map(|show| show.gen),
+            Some(local_gen),
+            "комплексное восстановление группы не закрывает независимый локальный материал"
+        );
         app.fleet_close_presentations();
         assert_eq!(
             app.session.show.as_ref().map(|show| show.gen),
             Some(local_gen),
             "закрытие группы не закрывает независимый локальный материал"
+        );
+    }
+
+    fn stage88_local_app() -> App {
+        let mut app = app();
+        app.session.items.push(Item {
+            id: 77,
+            name: "deck.pptx".into(),
+            kind: "PPTX".into(),
+            src: std::env::temp_dir().join("stage88-local.pptx"),
+            pdf: None,
+            pages: 10,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        app.recovery_material_item_id = Some(77);
+        app.show_control.start(
+            1,
+            meta(SHA),
+            vec![ParticipantSeed {
+                agent_id: LOCAL_TARGET.into(),
+                session_id: 0,
+                show_id: 30,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            }],
+        );
+        app
+    }
+
+    #[test]
+    fn stage88_local_reopen_waits_for_source_verification() {
+        let mut app = stage88_local_app();
+        app.show_restore_agent(LOCAL_TARGET);
+        assert!(app.recovery_local_pending.is_some());
+        assert!(app.recovery_local_hold);
+        assert!(app.session.show.is_none(), "до SHA-256 новый runtime не создан");
+        assert_eq!(
+            app.show_control.restore_result(LOCAL_TARGET).unwrap().outcome,
+            crate::show_coordinator::RestoreOutcome::InProgress
+        );
+    }
+
+    #[test]
+    fn stage88_local_unconfirmed_release_blocks_reopen() {
+        let mut app = stage88_local_app();
+        app.ppt.opened_gens.insert(30);
+        app.show_restore_agent(LOCAL_TARGET);
+        assert!(app.recovery_local_pending.is_none());
+        assert!(app.session.show.is_none());
+        assert_eq!(
+            app.show_control.restore_result(LOCAL_TARGET).unwrap().outcome,
+            crate::show_coordinator::RestoreOutcome::Unconfirmed
         );
     }
 

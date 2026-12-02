@@ -1468,7 +1468,9 @@ impl App {
 
     pub(crate) fn fleet_recovery_state_tick(&mut self, now: Instant) {
         self.active_show_store.tick(now);
-        if !self.recovery_enabled
+        let stage88_local = self.show_control.restore_result(show_coordinator::LOCAL_TARGET)
+            .is_some_and(|result| result.outcome == show_coordinator::RestoreOutcome::InProgress);
+        if (!self.recovery_enabled && !stage88_local)
             || self.recovery_prompt.is_some()
             || self.recovery_load_error.is_some()
         {
@@ -2637,6 +2639,15 @@ impl App {
         if self.ppt.goto_in_flight.is_some() {
             return;
         }
+        let restore_activation = self.show_control.restore_result(show_coordinator::LOCAL_TARGET)
+            .is_some_and(|result| result.outcome == show_coordinator::RestoreOutcome::InProgress)
+            && (self.ppt.activation_in_flight.is_some()
+                || self.session.show.as_ref().is_some_and(|show| {
+                    matches!(&show.kind, ShowKind::Ppt(ppt) if matches!(ppt.phase, PptPhase::WaitingComActivation { .. } | PptPhase::ActivatingFocus { .. }))
+                }));
+        if restore_activation {
+            return;
+        }
         let Some((operation_id, slide)) = self.show_control.take_local_command() else { return };
         match self.ppt.host.goto_checked(show_id, operation_id, slide as usize) {
             Ok(()) => self.ppt.goto_in_flight = Some((show_id, operation_id)),
@@ -2762,14 +2773,158 @@ impl App {
         }
     }
 
+    pub(crate) fn show_restore_all(&mut self) {
+        self.show_restore_targets(None);
+    }
+
     pub(crate) fn show_restore_agent(&mut self, agent_id: &str) {
-        match self.show_control.restore_agent(agent_id) {
-            Ok(plan) => {
+        self.show_restore_targets(Some(agent_id));
+    }
+
+    fn show_restore_targets(&mut self, agent_id: Option<&str>) {
+        let now = Instant::now();
+        let local_requested = self.show_control.active().is_some_and(|active| {
+            active.participants.contains_key(show_coordinator::LOCAL_TARGET)
+                && agent_id.is_none_or(|agent_id| agent_id == show_coordinator::LOCAL_TARGET)
+        });
+        let local_matches = self.stage88_local_show_matches();
+        let local_conflict = local_requested && self.session.show.is_some() && !local_matches;
+        let local_missing = local_requested && self.session.show.is_none();
+        let mut next = || next_presentation_id();
+        let result = match agent_id {
+            Some(agent_id) => self.show_control.restore_agent_at(agent_id, now, &mut next),
+            None => self.show_control.restore_all(now, &mut next)
+        };
+        match result {
+            Ok(mut plan) => {
+                if local_conflict {
+                    plan.local_target = None;
+                    self.show_control.cancel_local_restore(
+                        "Локальный показ занят независимым материалом; он не закрыт и не заменён".into()
+                    );
+                } else if local_missing {
+                    let local_gen = self.local_group_participant_gen();
+                    let release_unconfirmed = local_gen.is_some_and(|gen| {
+                        self.ppt.opened_gens.contains(&gen) && !self.ppt.closed_gens.contains(&gen)
+                    });
+                    if release_unconfirmed {
+                        plan.local_target = None;
+                        self.show_control.fail_restore(
+                            show_coordinator::LOCAL_TARGET,
+                            show_coordinator::RestoreOutcome::Unconfirmed,
+                            "Прежний локальный runtime ещё не подтвердил освобождение; новый не создан".into()
+                        );
+                    } else if let Err(error) = self.stage88_schedule_local_restore() {
+                        plan.local_target = None;
+                        self.show_control.fail_restore(
+                            show_coordinator::LOCAL_TARGET,
+                            show_coordinator::RestoreOutcome::Impossible,
+                            error
+                        );
+                    }
+                } else if local_requested && local_matches {
+                    self.recovery_source_error = None;
+                    self.show_control.on_local_focus(fleet::protocol::PresentationFocus::Unknown);
+                    self.act(Cmd::RestoreFocus);
+                }
                 self.dispatch_navigation_plan(plan);
-                self.ui.status = "Восстановление показа запрошено для выбранного Agent".into();
+                self.ui.status = "Комплексное восстановление запрошено; итоги показаны по каждому устройству".into();
                 self.fleet_recovery_tick();
+                self.show_control.restore_tick(Instant::now());
             }
             Err(error) => self.ui.status = error,
+        }
+    }
+
+    fn stage88_local_show_matches(&self) -> bool {
+        let Some(show) = self.session.show.as_ref() else { return false };
+        let Some(active) = self.show_control.active() else { return false };
+        let Some(local) = active.participants.get(show_coordinator::LOCAL_TARGET) else { return false };
+        if local.show_id != show.gen {
+            return false;
+        }
+        if let Some(item_id) = self.recovery_material_item_id {
+            if item_id != show.id {
+                return false;
+            }
+        }
+        self.fleet.controller.sync.as_ref().is_none_or(|sync| {
+            let snapshot = sync.snapshot();
+            snapshot.materials.get(&format!("i:{}", show.id)).and_then(|material| material.file.as_ref())
+                .is_none_or(|file| {
+                    file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                        && file.size == active.material.size
+                })
+        })
+    }
+
+    fn stage88_schedule_local_restore(&mut self) -> Result<(), String> {
+        let (show_id, target, sha256, kind) = {
+            let active = self.show_control.active().ok_or("нет активной группы показа")?;
+            let local = active.participants.get(show_coordinator::LOCAL_TARGET)
+                .ok_or("локальный Controller не участвует в активном показе")?;
+            (
+                local.show_id,
+                active.target_slide.index().unwrap_or(1),
+                active.material.sha256.clone(),
+                active.kind
+            )
+        };
+        let item_id = self.active_material_item_id().or(self.recovery_material_item_id)
+            .filter(|item_id| self.session.items.iter().any(|item| item.id == *item_id))
+            .ok_or("Локальный материал не найден в списке; повторное открытие невозможно")?;
+        self.recovery_source_error = None;
+        self.recovery_local_hold = true;
+        self.recovery_local_seek = None;
+        self.recovery_local_pending = Some(RecoveryLocalOpen {
+            item_id,
+            show_id,
+            sha256,
+            target
+        });
+        self.preview_select_item(item_id);
+        if kind == Some(crate::material::MaterialKind::Video) {
+            self.show_control.note_restore(
+                show_coordinator::LOCAL_TARGET,
+                "Видео будет открыто заново; прежняя временная позиция не восстанавливается".into()
+            );
+        }
+        Ok(())
+    }
+
+    fn stage88_pump_local_restore(&mut self) {
+        if self.session.show.is_some() || self.recovery_local_hold {
+            return;
+        }
+        if !self.show_control.restore_result(show_coordinator::LOCAL_TARGET)
+            .is_some_and(|result| result.outcome == show_coordinator::RestoreOutcome::InProgress)
+        {
+            return;
+        }
+        let local_idle = self.show_control.active().is_some_and(|active| {
+            active.participants.get(show_coordinator::LOCAL_TARGET).is_some_and(|local| {
+                matches!(local.phase, fleet::protocol::PresentationPhase::Idle | fleet::protocol::PresentationPhase::Failed)
+            })
+        });
+        if !local_idle {
+            return;
+        }
+        let local_gen = self.local_group_participant_gen();
+        let release_unconfirmed = local_gen.is_some_and(|gen| {
+            self.ppt.opened_gens.contains(&gen) && !self.ppt.closed_gens.contains(&gen)
+        });
+        if release_unconfirmed {
+            self.show_control.fail_restore(
+                show_coordinator::LOCAL_TARGET,
+                show_coordinator::RestoreOutcome::Unconfirmed,
+                "Прежний локальный runtime ещё не подтвердил освобождение; новый не создан".into()
+            );
+        } else if let Err(error) = self.stage88_schedule_local_restore() {
+            self.show_control.fail_restore(
+                show_coordinator::LOCAL_TARGET,
+                show_coordinator::RestoreOutcome::Impossible,
+                error
+            );
         }
     }
 
@@ -2777,6 +2932,27 @@ impl App {
         let now = Instant::now();
         self.show_control.expire(now);
         self.show_control.expire_transitions(now);
+        let local_focus = match &self.ppt.focus {
+            PptFocus::Ok => fleet::protocol::PresentationFocus::Confirmed,
+            PptFocus::Lost { .. } | PptFocus::RestoreFailed { .. } => {
+                fleet::protocol::PresentationFocus::Unconfirmed
+            }
+            PptFocus::Unknown | PptFocus::Restoring { .. } => fleet::protocol::PresentationFocus::Unknown
+        };
+        self.show_control.on_local_focus(local_focus);
+        if self.show_control.restore_result(show_coordinator::LOCAL_TARGET)
+            .is_some_and(|result| result.outcome == show_coordinator::RestoreOutcome::InProgress)
+        {
+            if let Some(error) = self.recovery_source_error.clone() {
+                self.show_control.fail_restore(
+                    show_coordinator::LOCAL_TARGET,
+                    show_coordinator::RestoreOutcome::Impossible,
+                    error
+                );
+            }
+        }
+        self.show_control.restore_tick(now);
+        self.stage88_pump_local_restore();
         if let Some(reason) = self.show_control.validate_chairman() {
             self.ui.status = format!("Управление возвращено оператору: {reason}");
         }

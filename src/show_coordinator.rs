@@ -25,6 +25,47 @@ const CHAIRMAN_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 const CHAIRMAN_AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
 const CHAIRMAN_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_CHAIRMAN_ATTEMPTS: u8 = 3;
+const RESTORE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(150);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    AlreadyHealthy,
+    Restored,
+    InProgress,
+    Unavailable,
+    Impossible,
+    Unconfirmed
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreResult {
+    pub outcome: RestoreOutcome,
+    pub detail: String
+}
+
+#[derive(Clone, Debug)]
+struct RestoreOperation {
+    group_id: u64,
+    material_sha256: String,
+    deadline: Instant,
+    action_required: bool,
+    result: RestoreResult
+}
+
+impl RestoreOperation {
+    fn new(group_id: u64, material_sha256: String, now: Instant) -> Self {
+        Self {
+            group_id,
+            material_sha256,
+            deadline: now + RESTORE_CONFIRM_TIMEOUT,
+            action_required: false,
+            result: RestoreResult {
+                outcome: RestoreOutcome::InProgress,
+                detail: "Проверка фактического состояния показа".into()
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlideSyncState {
@@ -510,7 +551,10 @@ pub struct ShowCoordinator {
     timer_offset: Duration,
     /// Выбранный оператором режим для следующего запуска. Не является режимом
     /// активной группы и не подменяет желаемые режимы участников.
-    next_display_modes: BTreeMap<String, DisplayMode>
+    next_display_modes: BTreeMap<String, DisplayMode>,
+    /// Явные операции 8.8. Ключ — участник активной группы; результаты не
+    /// переносятся на другой group_id или материал.
+    restore_operations: BTreeMap<String, RestoreOperation>
 }
 
 impl ShowCoordinator {
@@ -1472,6 +1516,7 @@ impl ShowCoordinator {
             None
         };
         let mut plan = StartPlan::default();
+        self.restore_operations.clear();
         self.chairman_transfer = None;
         self.chairman_intent_seq = self.chairman_intent_seq.saturating_add(1).max(1);
         self.timer_offset = Duration::ZERO;
@@ -2102,6 +2147,7 @@ impl ShowCoordinator {
 
     pub fn close_active(&mut self) -> StartPlan {
         let mut plan = StartPlan::default();
+        self.restore_operations.clear();
         self.abort_chairman_control("мероприятие завершается");
         if let Some(active) = self.active.as_mut() {
             active.closing = true;
@@ -2197,10 +2243,309 @@ impl ShowCoordinator {
         Ok(NavigationPlan::default())
     }
 
+    /// Прежний программный вход 7.RETURN сохранён для вызывающего кода.
+    #[allow(dead_code)]
     pub fn restore_agent(&mut self, agent_id: &str) -> Result<NavigationPlan, String> {
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         let participant = active.participants.get(agent_id).ok_or("Agent не участвует в активном мероприятии")?;
         self.request_return(agent_id, participant.session_id, participant.show_id, active.intent_seq)
+    }
+
+    pub fn restore_agent_at(
+        &mut self,
+        agent_id: &str,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        if !self.active.as_ref().is_some_and(|active| active.participants.contains_key(agent_id)) {
+            return Err("Agent не участвует в активном мероприятии".into());
+        }
+        self.restore_selected(&HashSet::from([agent_id.to_string()]), now, next_operation)
+    }
+
+    pub fn restore_all(
+        &mut self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        let ids = active.participants.keys().cloned().collect();
+        self.restore_selected(&ids, now, next_operation)
+    }
+
+    fn restore_selected(
+        &mut self,
+        ids: &HashSet<String>,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        let (group_id, material_sha256, kind, closing) = self
+            .active
+            .as_ref()
+            .map(|active| (active.group_id, active.material.sha256.clone(), active.kind, active.closing))
+            .ok_or("нет активной группы показа")?;
+        if closing {
+            return Err("группа показа закрывается".into());
+        }
+        let mut started = Vec::new();
+        for agent_id in ids {
+            if !self.active.as_ref().is_some_and(|active| active.participants.contains_key(agent_id)) {
+                continue;
+            }
+            if self.restore_operations.get(agent_id).is_some_and(|operation| {
+                operation.group_id == group_id
+                    && operation.material_sha256 == material_sha256
+                    && operation.result.outcome == RestoreOutcome::InProgress
+            }) {
+                continue;
+            }
+            self.restore_operations.insert(
+                agent_id.clone(),
+                RestoreOperation::new(group_id, material_sha256.clone(), now)
+            );
+            started.push(agent_id.clone());
+        }
+        let mut navigation = HashSet::new();
+        for agent_id in started {
+            let needs_action = {
+                let active = self.active.as_mut().expect("active checked");
+                let participant = active.participants.get_mut(&agent_id).expect("participant checked");
+                if !participant.online {
+                    continue;
+                }
+                if agent_id == LOCAL_TARGET {
+                    active.kind == Some(MaterialKind::PowerPoint)
+                        || participant.phase != PresentationPhase::Shown
+                        || participant.current_position != Some(active.target_slide)
+                        || participant.last_status_error.is_some()
+                } else if let Some(recovery) = participant.recovery.as_mut() {
+                    if recovery.phase == RecoveryPhase::Failed {
+                        *recovery = RecoveryState::new(participant.session_id, active.intent_seq);
+                        recovery.phase = RecoveryPhase::WaitingMaterial;
+                        participant.pending = None;
+                        participant.inflight = None;
+                        participant.error = None;
+                    }
+                    true
+                } else if participant.display_transition.is_some() {
+                    true
+                } else {
+                    let material_ok = participant.actual_material.as_ref().is_some_and(|file| {
+                        file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                            && file.size == active.material.size
+                    });
+                    let wrong_runtime = participant.locally_closed
+                        || matches!(participant.phase, PresentationPhase::Idle | PresentationPhase::Failed)
+                        || (participant.phase == PresentationPhase::Shown
+                            && (participant.actual_show_id != Some(participant.show_id) || !material_ok));
+                    if wrong_runtime {
+                        begin_return(participant, active.intent_seq);
+                        true
+                    } else if participant.phase == PresentationPhase::Shown
+                        && participant.actual_display_mode != Some(participant.display_mode)
+                    {
+                        participant.display_transition = Some(DisplayTransition::preparing(
+                            participant.display_mode,
+                            participant.show_id,
+                            now
+                        ));
+                        true
+                    } else {
+                        active.kind == Some(MaterialKind::PowerPoint)
+                            || participant.current_position != Some(active.target_slide)
+                            || participant.pending.is_some()
+                            || participant.inflight.is_some()
+                            || participant.last_status_error.is_some()
+                    }
+                }
+            };
+            if !needs_action {
+                continue;
+            }
+            if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                operation.action_required = true;
+                operation.result.detail = if kind == Some(MaterialKind::Video) {
+                    "Проверка окна без seek и без перезапуска воспроизведения".into()
+                } else {
+                    "Восстановление использует актуальное целевое состояние".into()
+                };
+            }
+            if kind.is_some_and(MaterialKind::supports_navigation) {
+                navigation.insert(agent_id);
+            }
+        }
+        for agent_id in ids {
+            if !self.active.as_ref().is_some_and(|active| {
+                active.participants.get(agent_id).is_some_and(|participant| participant.online)
+            }) {
+                if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+                    if operation.group_id == group_id && operation.material_sha256 == material_sha256 {
+                        operation.result = RestoreResult {
+                            outcome: RestoreOutcome::Unavailable,
+                            detail: "Устройство недоступно; команда не поставлена в очередь".into()
+                        };
+                    }
+                }
+            }
+        }
+        let plan = if navigation.is_empty() {
+            NavigationPlan::default()
+        } else {
+            let target = self.active.as_ref().and_then(|active| active.target_slide.index())
+                .ok_or("целевая позиция неизвестна")?;
+            self.change_target_filtered(target, true, true, now, next_operation, &navigation)?
+        };
+        self.restore_tick(now);
+        Ok(plan)
+    }
+
+    pub fn restore_result(&self, agent_id: &str) -> Option<RestoreResult> {
+        let active = self.active.as_ref()?;
+        let operation = self.restore_operations.get(agent_id)?;
+        (operation.group_id == active.group_id
+            && operation.material_sha256 == active.material.sha256)
+            .then(|| operation.result.clone())
+    }
+
+    pub fn restore_running(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.participants.keys().any(|agent_id| {
+                self.restore_result(agent_id).is_some_and(|result| result.outcome == RestoreOutcome::InProgress)
+            })
+        })
+    }
+
+    pub fn fail_restore(&mut self, agent_id: &str, outcome: RestoreOutcome, detail: String) {
+        if matches!(outcome, RestoreOutcome::AlreadyHealthy | RestoreOutcome::Restored | RestoreOutcome::InProgress) {
+            return;
+        }
+        if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+            operation.result = RestoreResult { outcome, detail: detail.clone() };
+            jlog!("[ShowCoordinator] RESTORE_88 agent={agent_id} result={outcome:?} detail={detail}");
+        }
+    }
+
+    pub fn note_restore(&mut self, agent_id: &str, detail: String) {
+        if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+            if operation.result.outcome == RestoreOutcome::InProgress {
+                operation.result.detail = detail;
+            }
+        }
+    }
+
+    pub fn cancel_local_restore(&mut self, detail: String) {
+        if let Some(local) = self.active.as_mut().and_then(|active| active.participants.get_mut(LOCAL_TARGET)) {
+            local.pending = None;
+            local.inflight = None;
+        }
+        self.fail_restore(LOCAL_TARGET, RestoreOutcome::Impossible, detail);
+    }
+
+    pub fn restore_tick(&mut self, now: Instant) {
+        let active_ids: Vec<String> = self.restore_operations.iter()
+            .filter(|(_, operation)| operation.result.outcome == RestoreOutcome::InProgress)
+            .map(|(agent_id, _)| agent_id.clone())
+            .collect();
+        for agent_id in active_ids {
+            if agent_id == LOCAL_TARGET {
+                continue;
+            }
+            let Some(active) = self.active.as_mut() else { break };
+            let Some(participant) = active.participants.get_mut(&agent_id) else { continue };
+            if !participant.online || participant.recovery.is_some() || participant.display_transition.is_some() {
+                continue;
+            }
+            let material_ok = participant.actual_material.as_ref().is_some_and(|file| {
+                file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                    && file.size == active.material.size
+            });
+            let wrong_runtime = participant.locally_closed
+                || matches!(participant.phase, PresentationPhase::Idle | PresentationPhase::Failed)
+                || (participant.phase == PresentationPhase::Shown
+                    && (participant.actual_show_id != Some(participant.show_id) || !material_ok));
+            if wrong_runtime {
+                begin_return(participant, active.intent_seq);
+                if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                    operation.action_required = true;
+                }
+            } else if participant.phase == PresentationPhase::Shown
+                && participant.actual_display_mode != Some(participant.display_mode)
+            {
+                participant.display_transition = Some(DisplayTransition::preparing(
+                    participant.display_mode,
+                    participant.show_id,
+                    now
+                ));
+                if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                    operation.action_required = true;
+                }
+            }
+        }
+        let Some(active) = self.active.as_ref() else {
+            self.restore_operations.clear();
+            return;
+        };
+        self.restore_operations.retain(|_, operation| {
+            operation.group_id == active.group_id && operation.material_sha256 == active.material.sha256
+        });
+        for (agent_id, operation) in &mut self.restore_operations {
+            if operation.result.outcome != RestoreOutcome::InProgress {
+                continue;
+            }
+            let Some(participant) = active.participants.get(agent_id) else { continue };
+            let update = if !participant.online {
+                Some((RestoreOutcome::Unavailable, "Устройство недоступно; команда не поставлена в очередь".into()))
+            } else if let Some(error) = participant.pending.as_ref().and_then(|pending| pending.error.clone()) {
+                Some((RestoreOutcome::Unconfirmed, error))
+            } else if let Some(recovery) = participant.recovery.as_ref().filter(|recovery| recovery.phase == RecoveryPhase::Failed) {
+                let detail = recovery.error.clone().or_else(|| participant.error.clone())
+                    .unwrap_or_else(|| "существующий механизм восстановления завершился ошибкой".into());
+                Some((RestoreOutcome::Impossible, detail))
+            } else if let Some(transition) = participant.display_transition.as_ref().filter(|transition| transition.phase == DisplayTransitionPhase::Failed) {
+                let detail = transition.error.clone().or_else(|| participant.error.clone())
+                    .unwrap_or_else(|| "не удалось восстановить назначенный режим Native/Raster".into());
+                Some((RestoreOutcome::Unconfirmed, detail))
+            } else if restore_participant_ready(active, participant) {
+                match participant.focus {
+                    PresentationFocus::Unconfirmed => Some((
+                        RestoreOutcome::Unconfirmed,
+                        "Показ и позиция подтверждены, но клавиатурный фокус не подтверждён".into()
+                    )),
+                    PresentationFocus::Unknown if now < operation.deadline => None,
+                    PresentationFocus::Unknown => Some((
+                        RestoreOutcome::Unconfirmed,
+                        "Показ подтверждён, но состояние клавиатурного фокуса неизвестно".into()
+                    )),
+                    _ => Some((
+                        if operation.action_required { RestoreOutcome::Restored } else { RestoreOutcome::AlreadyHealthy },
+                        if operation.action_required {
+                            "Актуальные материал, режим и позиция подтверждены".into()
+                        } else {
+                            "Перезапуск и дополнительные команды не потребовались".into()
+                        }
+                    ))
+                }
+            } else if participant.phase == PresentationPhase::Failed
+                && participant.recovery.is_none()
+                && participant.display_transition.is_none()
+            {
+                Some((
+                    RestoreOutcome::Impossible,
+                    participant.error.clone().unwrap_or_else(|| "runtime показа завершился ошибкой".into())
+                ))
+            } else if now >= operation.deadline {
+                Some((
+                    RestoreOutcome::Unconfirmed,
+                    "Срок подтверждения истёк; timeout не считается закрытием или восстановлением runtime".into()
+                ))
+            } else {
+                None
+            };
+            if let Some((outcome, detail)) = update {
+                operation.result = RestoreResult { outcome, detail: detail.clone() };
+                jlog!("[ShowCoordinator] RESTORE_88 agent={agent_id} result={outcome:?} detail={detail}");
+            }
+        }
     }
 
     pub fn return_state(&self, agent_id: &str) -> Option<ShowReturnState> {
@@ -2401,6 +2746,48 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64,
         exclude_agent: Option<&str>
     ) -> Result<NavigationPlan, String> {
+        self.change_target_inner(
+            number,
+            only_out_of_sync,
+            force,
+            now,
+            next_operation,
+            exclude_agent,
+            None
+        )
+    }
+
+    fn change_target_filtered(
+        &mut self,
+        number: u32,
+        only_out_of_sync: bool,
+        force: bool,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+        include_agents: &HashSet<String>
+    ) -> Result<NavigationPlan, String> {
+        self.change_target_inner(
+            number,
+            only_out_of_sync,
+            force,
+            now,
+            next_operation,
+            None,
+            Some(include_agents)
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn change_target_inner(
+        &mut self,
+        number: u32,
+        only_out_of_sync: bool,
+        force: bool,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+        exclude_agent: Option<&str>,
+        include_agents: Option<&HashSet<String>>
+    ) -> Result<NavigationPlan, String> {
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         active.target_slide = ShowPosition::Indexed(number);
         active.intent_seq = active.intent_seq.saturating_add(1);
@@ -2408,6 +2795,9 @@ impl ShowCoordinator {
         let material_sha = active.material.sha256.clone();
         let mut plan = NavigationPlan::default();
         for participant in active.participants.values_mut() {
+            if include_agents.is_some_and(|ids| !ids.contains(&participant.agent_id)) {
+                continue;
+            }
             if exclude_agent == Some(participant.agent_id.as_str()) {
                 // Председатель уже показал эту позицию сам; обратный GoTo ему
                 // не отправляется даже при совпадении номера.
@@ -3593,6 +3983,16 @@ impl ShowCoordinator {
         }
     }
 
+    pub fn on_local_focus(&mut self, focus: PresentationFocus) {
+        if let Some(local) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(LOCAL_TARGET))
+        {
+            local.focus = focus;
+        }
+    }
+
     /// Локальный переход, который нужно отправить в COM (GotoChecked).
     /// Вызывается после получения подтверждённой позиции/фазы Shown.
     pub fn take_local_command(&mut self) -> Option<(u64, u32)> {
@@ -3664,6 +4064,7 @@ impl ShowCoordinator {
     /// Локальный показ заменён независимым материалом: убираем его из active,
     /// но сохраняем retired до подтверждения Closed, не закрывая новый показ.
     pub fn local_replaced(&mut self) {
+        self.restore_operations.remove(LOCAL_TARGET);
         let Some(active) = self.active.as_mut() else { return;
         };
         let Some(local) = active.participants.remove(LOCAL_TARGET) else { return;
@@ -3831,6 +4232,7 @@ impl ShowCoordinator {
         }
         self.authorized.remove(agent_id);
         self.selected_targets.remove(agent_id);
+        self.restore_operations.remove(agent_id);
         if let Some(active) = self.active.as_mut() {
             active.participants.remove(agent_id);
             if active.participants.is_empty() {
@@ -3903,6 +4305,23 @@ impl ShowCoordinator {
             .count();
         Some((synced, total))
     }
+}
+
+fn restore_participant_ready(active: &ActiveShow, participant: &Participant) -> bool {
+    participant.online
+        && participant.phase == PresentationPhase::Shown
+        && participant.actual_show_id == Some(participant.show_id)
+        && participant.actual_display_mode == Some(participant.display_mode)
+        && participant.actual_material.as_ref().is_some_and(|file| {
+            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                && file.size == active.material.size
+        })
+        && participant.current_position == Some(active.target_slide)
+        && participant.pending.is_none()
+        && participant.inflight.is_none()
+        && participant.recovery.is_none()
+        && participant.display_transition.is_none()
+        && participant.last_status_error.is_none()
 }
 
 fn begin_return(participant: &mut Participant, intent_seq: u64) {
@@ -7737,5 +8156,325 @@ mod tests {
             c.active().unwrap().participants["a"].state_in_group(c.active().unwrap()),
             SlideSyncState::OutOfSync
         );
+    }
+
+    #[test]
+    fn stage88_01_no_active_show_does_not_start_event() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let mut id = 8000;
+        let mut next = || { id += 1; id };
+        assert!(c.restore_all(now, &mut next).is_err());
+        assert!(c.restore_agent_at("a", now, &mut next).is_err());
+        assert!(c.active.is_none());
+        assert!(c.restore_operations.is_empty());
+    }
+
+    #[test]
+    fn stage88_02_healthy_show_is_not_reopened_or_navigated() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, pdf_file(), vec![seed("a", 10)]);
+        c.on_status("a", &pdf_status(10, 1, 0, 1, 1), now);
+        let mut id = 8010;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert!(plan.commands.is_empty());
+        assert!(plan.open.is_empty());
+        assert!(plan.close.is_empty());
+        assert_eq!(c.active().unwrap().participants["a"].show_id, 10);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::AlreadyHealthy);
+    }
+
+    #[test]
+    fn stage88_03_lagging_agent_gets_absolute_goto_without_open() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(3);
+        let mut id = 8020;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(3));
+        assert!(plan.open.is_empty());
+        assert_eq!(c.active().unwrap().participants["a"].show_id, 10);
+    }
+
+    #[test]
+    fn stage88_04_wrong_material_uses_existing_recovery_open() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        {
+            let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+            participant.phase = PresentationPhase::Shown;
+            participant.actual_show_id = Some(10);
+            participant.actual_material = Some(other_file());
+            participant.actual_display_mode = Some(DisplayMode::Native);
+            participant.current_position = position(1);
+        }
+        let mut id = 8030;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert!(plan.commands.is_empty(), "чужой материал не получает GoTo");
+        let requests = c.recovery_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].file, file());
+        assert_eq!(requests[0].show_id, 10);
+    }
+
+    #[test]
+    fn stage88_05_missing_runtime_is_opened_once_at_current_target() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        assert!(c.active().unwrap().participants["a"].locally_closed);
+        let mut id = 8040;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_agent_at("a", now, &mut next).unwrap();
+        assert!(plan.commands.is_empty());
+        assert_eq!(c.recovery_requests().len(), 1);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::InProgress);
+    }
+
+    #[test]
+    fn stage88_06_offline_agent_is_unavailable_without_queued_open() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_offline("a", 1);
+        let mut id = 8050;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert!(plan.commands.is_empty());
+        assert!(c.recovery_requests().is_empty());
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::Unavailable);
+    }
+
+    #[test]
+    fn stage88_07_partial_group_success_does_not_hide_offline_agent() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.on_offline("b", 1);
+        let mut id = 8060;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].agent_id, "a");
+        assert_eq!(c.restore_result("b").unwrap().outcome, RestoreOutcome::Unavailable);
+        let operation = plan.commands[0].operation_id;
+        c.on_status("a", &status(10, 1, operation, 2), now);
+        c.restore_tick(now);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::Restored);
+        assert_eq!(c.restore_result("b").unwrap().outcome, RestoreOutcome::Unavailable);
+    }
+
+    #[test]
+    fn stage88_08_individual_restore_does_not_touch_other_participant() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        let mut id = 8070;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_agent_at("b", now, &mut next).unwrap();
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].agent_id, "b");
+        assert!(c.active().unwrap().participants["a"].pending.is_none());
+        assert!(c.restore_result("a").is_none());
+    }
+
+    #[test]
+    fn stage88_09_replaced_independent_local_material_is_not_a_target() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10), local_seed(30)]);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.local_replaced();
+        let mut id = 8080;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert!(plan.local_target.is_none());
+        assert!(plan.close.is_empty());
+        assert!(c.restore_result(LOCAL_TARGET).is_none());
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].agent_id, "a");
+    }
+
+    #[test]
+    fn stage88_10_excluded_agent_never_receives_restore_open() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.start(2, file(), vec![seed("a", 30)]);
+        c.on_status("a", &status(30, 1, 0, 1), now);
+        let mut id = 8090;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert!(plan.commands.iter().all(|command| command.agent_id != "b"));
+        assert!(plan.open.iter().all(|command| command.agent_id != "b"));
+        assert!(c.recovery_requests().iter().all(|command| command.agent_id != "b"));
+        assert!(c.restore_result("b").is_none());
+    }
+
+    #[test]
+    fn stage88_11_repeated_click_does_not_create_competing_operation() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 8100;
+        let mut next = || { id += 1; id };
+        let first = c.restore_all(now, &mut next).unwrap();
+        let operation = first.commands[0].operation_id;
+        let second = c.restore_all(now + Duration::from_millis(10), &mut next).unwrap();
+        assert!(second.commands.is_empty());
+        assert!(second.open.is_empty());
+        assert_eq!(c.active().unwrap().participants["a"].pending.as_ref().unwrap().operation_id, operation);
+    }
+
+    #[test]
+    fn stage88_12_material_change_invalidates_restore_operation() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 8110;
+        let mut next = || { id += 1; id };
+        c.restore_all(now, &mut next).unwrap();
+        c.start(2, other_file(), vec![seed("a", 30)]);
+        assert!(c.restore_result("a").is_none());
+        assert!(c.recovery_requests().is_empty());
+        c.on_status("a", &status(10, 1, 0, 2), now);
+        assert!(c.active().unwrap().participants["a"].pending.is_none());
+    }
+
+    #[test]
+    fn stage88_13_close_during_restore_cancels_operation_without_reopen() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 8120;
+        let mut next = || { id += 1; id };
+        c.restore_all(now, &mut next).unwrap();
+        c.close_active();
+        assert!(c.restore_result("a").is_none());
+        assert!(c.restore_all(now, &mut next).is_err());
+        assert!(c.recovery_requests().is_empty());
+    }
+
+    #[test]
+    fn stage88_14_stale_response_does_not_complete_new_target_generation() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 8130;
+        let mut next = || { id += 1; id };
+        let first = c.restore_all(now, &mut next).unwrap();
+        let stale_operation = first.commands[0].operation_id;
+        let latest = c.go_to(2, now, &mut next).unwrap();
+        let latest_operation = latest.commands[0].operation_id;
+        c.on_status("a", &status(10, 1, stale_operation, 2), now);
+        c.restore_tick(now);
+        let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.pending.as_ref().unwrap().operation_id, latest_operation);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::InProgress);
+        c.on_status("a", &status(10, 2, latest_operation, 3), now);
+        c.restore_tick(now);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::Restored);
+    }
+
+    #[test]
+    fn stage88_15_unconfirmed_old_runtime_release_blocks_new_open() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        let mut id = 8140;
+        let mut next = || { id += 1; id };
+        c.restore_all(now, &mut next).unwrap();
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
+        assert_eq!(close.position, ShowPosition::NotApplicable);
+        assert!(c.begin_transition_open("a", now, &mut next).unwrap().is_none());
+        c.restore_tick(now + RESTORE_CONFIRM_TIMEOUT);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::Unconfirmed);
+        assert!(c.recovery_requests().is_empty());
+    }
+
+    #[test]
+    fn stage88_16_native_and_raster_keep_assigned_modes() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let modes = BTreeMap::from([("a".into(), DisplayMode::Native), ("b".into(), DisplayMode::Raster)]);
+        c.start_with_modes(1, file(), vec![seed("a", 10), seed("b", 20)], &modes);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        let mut id = 8150;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert_eq!(plan.commands.len(), 2);
+        assert!(plan.open.is_empty());
+        assert_eq!(c.active().unwrap().participants["a"].display_mode, DisplayMode::Native);
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Raster);
+        assert!(c.recovery_requests().is_empty());
+    }
+
+    #[test]
+    fn stage88_17_healthy_video_has_no_restart_seek_or_time_sync() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let video = FileMeta { sha256: "v".repeat(64), size: 9, name: "clip.mp4".into() };
+        c.start(1, video.clone(), vec![local_seed(30)]);
+        {
+            let local = c.active.as_mut().unwrap().participants.get_mut(LOCAL_TARGET).unwrap();
+            local.phase = PresentationPhase::Shown;
+            local.actual_show_id = Some(30);
+            local.actual_material = Some(video);
+            local.actual_display_mode = Some(DisplayMode::Native);
+            local.current_position = Some(ShowPosition::NotApplicable);
+            local.focus = PresentationFocus::Confirmed;
+        }
+        let mut id = 8160;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert!(plan.commands.is_empty());
+        assert!(plan.open.is_empty());
+        assert!(plan.local_target.is_none());
+        assert_eq!(c.active().unwrap().participants[LOCAL_TARGET].show_id, 30);
+        assert_eq!(c.restore_result(LOCAL_TARGET).unwrap().outcome, RestoreOutcome::AlreadyHealthy);
+    }
+
+    #[test]
+    fn stage88_18_windows_focus_denial_is_not_reported_as_success() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        let mut initial = status(10, 1, 0, 1);
+        initial.focus = PresentationFocus::Unconfirmed;
+        initial.error = Some("Показ виден, но клавиатурный фокус не подтверждён".into());
+        c.on_status("a", &initial, now);
+        let mut id = 8170;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        let operation = plan.commands[0].operation_id;
+        let mut response = status(10, 1, operation, 2);
+        response.focus = PresentationFocus::Unconfirmed;
+        c.on_status("a", &response, now);
+        c.restore_tick(now);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::Unconfirmed);
+        assert_ne!(c.restore_result("a").unwrap().outcome, RestoreOutcome::Restored);
+        assert!(c.recovery_requests().is_empty());
+    }
+
+    #[test]
+    fn stage88_runtime_lost_during_navigation_escalates_to_existing_recovery() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 8180;
+        let mut next = || { id += 1; id };
+        c.restore_all(now, &mut next).unwrap();
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        c.restore_tick(now);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::InProgress);
+        assert_eq!(c.recovery_requests().len(), 1);
     }
 }
