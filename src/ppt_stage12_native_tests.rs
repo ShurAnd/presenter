@@ -470,6 +470,7 @@ fn event_label(event: &PptEvent) -> &'static str {
     match event {
         PptEvent::Ready(..) => "Ready",
         PptEvent::Pos(..) => "Pos",
+        PptEvent::Click { .. } => "Click",
         PptEvent::Ended => "Ended",
         PptEvent::Closed => "Closed",
         PptEvent::CloseFailed(_) => "CloseFailed",

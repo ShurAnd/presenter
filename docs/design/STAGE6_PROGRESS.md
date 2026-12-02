@@ -904,6 +904,111 @@ Agent не требуются для локального анализа и не
 
 ### Release
 
-`scripts/build_release.ps1 -SkipTests` — PASS.
+`scripts/build_release.ps1 -SkipTests` - PASS.
 `target\release\presentator.exe`: **79 989 760 байт**, SHA-256
 **14BFEA19BD737B8ECFCA619CF3EB96FB561CBD697C49A14DFDEC512899227D7E**.
+
+## 6.7.2. Синхронизация шагов Native-анимаций
+
+### Фактическая семантика PowerPoint COM
+
+Проверено на созданной средствами PowerPoint презентации: слайд 1 без
+анимаций, слайд 2 с тремя последовательными появлениями по щелчку, слайд 3 без
+анимаций.
+
+- На слайде 1 `GetClickIndex=0`, `GetClickCount=0`.
+- `Next` на слайд 2 даёт `ClickIndex=0`, `ClickCount=3`; следующие `Next` —
+  `1`, `2`, `3`, затем переход на слайд 3 с `0/0`.
+- `Previous` со слайда 3 возвращает слайд 2 в состояние `ClickIndex=3`.
+- `GotoSlide(2)` сбрасывает обычные анимации в `0/3`.
+- `GotoClick(0..3)` на текущем слайде задаёт точный шаг; `GotoClick(-1)`
+  даёт `0`, `GotoClick(-2)` — `3` (после всех анимаций).
+- `GotoClick` не меняет слайд; для другого слайда нужен `GotoSlide`, затем
+  `GotoClick` при необходимости.
+- `ClickIndex` отражает позицию шага, но не доказывает завершение визуального
+  эффекта. `GotoClick` может запускать связанные эффекты встроенного медиа.
+- Отрицательные служебные MsoClickState не преобразуются в `unsigned` и не
+  публикуются как шаг; неизвестное значение остаётся `None`, а не нулём.
+
+### Контракт и координатор
+
+- Capability `slide_animations` (`serde(default)`) требует `slide_sync` и
+  удалённого Native PowerPoint. Старые Agent её не получают.
+- `PresentationStatus.click_index/click_count: Option<i32>` — совместимые поля;
+  `PresentationCommand::GoToClick { operation_id, show_id, slide_number,
+  click_index }` — абсолютная команда. Старые Agent продолжают получать
+  `GoToSlide`.
+- `ShowCoordinator` хранит `target_click`, `target_click_count`, фактические
+  `current_click/current_click_count` и `inflight_click`; синхронизация
+  сравнивает и слайд, и шаг для Native с capability.
+- Next: если `click < count`, `GoToClick(click+1)` без `GotoSlide`; после
+  последнего шага — следующий слайд с `ClickIndex=0`.
+- Prev: если `click > 0`, `GoToClick(click-1)`; с начала слайда — предыдущий
+  слайд через `GoToSlide` и `GoToClick(-2)` (после всех анимаций), как делает
+  сам PowerPoint.
+- Прямой выбор слайда/миниатюры остаётся `GoToSlide` и даёт начальное
+  состояние анимаций. Raster получает только номер слайда; отсутствие шагов
+  не делает его рассинхронизированным.
+- Если данных COM нет, Agent старый или состав Native неоднороден, остаётся
+  обычная навигация по слайдам, а оператор видит явное ограничение.
+- Повторные/запоздалые команды защищены `session_id`, `operation_id`,
+  `state_seq` и проверкой актуального show/SHA; шаг не перезапускается
+  повторно.
+
+### Agent, GUI и ограничения
+
+- COM worker получил `PptEvent::Click`, `Req::GotoClickChecked` и
+  `Host::goto_click_checked`; `GetClickIndex/GetClickCount` читаются после
+  каждой команды и при открытии.
+- Agent обновляет статус при изменении только ClickIndex, без смены слайда.
+- GUI показывает «Слайд N из M · Шаг K из C» для Native, когда COM дал
+  достоверные значения; для Raster — только номер слайда. Кнопки/клавиши
+  Next/Prev учитывают шаги; прямой GoTo остаётся переходом по слайду.
+- Reconnect принимает фактические SlideIndex/ClickIndex и не переоткрывает
+  исправный показ; при несовпадении шага команда не отправляется
+  автоматически, чтобы не запускать эффекты вслепую. Полная интеграция с 7.4,
+  председателем и Restore 8.8 оставлена на 6.7.4.
+- Не реализованы: покадровая синхронизация, собственный движок анимаций,
+  Raster-анимации, сложные триггеры, автоматические эффекты по времени,
+  управление встроенным видео/аудио.
+
+### Проверки 6.7.2
+
+- `show_coordinator::` — **175 passed**.
+- `agent_show::` — **63 passed, 1 ignored**.
+- `ui_operator::` — **48 passed**; `ui_fleet::` — **16 passed**.
+- `fleet::protocol::` — **22 passed**.
+- `pptx_analysis::` — **29 passed, 1 ignored**.
+- `agent_pdf::` 8, `agent_image::` 3, `agent_raster::` 7, `ppt::` 64
+  (14 ignored), `commands::flow_tests::` 266, `shutdown` 14 (1 ignored).
+- `cargo check --all-targets`, `git diff --check`,
+  `python scripts/scan_ui_symbols.py` — PASS.
+
+### Реальный smoke 6.7.2
+
+Release Controller + один lab Agent, `anim_test.pptx`, группа Native:
+
+- начальное состояние подтверждено: слайд 1, `ClickIndex=0`, `ClickCount=0`;
+- Next: слайд 2, `0/3`; далее `GOTO_CLICK` 1, 2, 3 и фактические
+  `CLICK_POSITION` 1/3, 2/3, 3/3;
+- Next: слайд 3, `0/0`; Prev: слайд 2, фактический `ClickIndex=3`;
+- визуально подтверждены появление только «Step 1», затем «Step 1+2», затем
+  «Step 1+2+3» на слайде 2;
+- прямой `GotoSlide(2)` на тестовой презентации через COM сбросил шаг в `0/3`.
+
+SKIP:
+
+- два Native Agent на одной lab-машине используют один экземпляр PowerPoint;
+  второй показ не получил окно (`окно показа не готово`), поэтому сценарий
+  «два Native Agent» не подтверждён на этом стенде;
+- смешанная Native/Raster-группа в реальном GUI не проверена: для Controller
+  нужен отдельный экземпляр PowerPoint, а на стенде он конфликтует с Native
+  Agent. Маршрутизация Native/Raster покрыта unit-тестом;
+- физические Agent/планшеты, DPI 125/150 % и длительная нагрузка — ручная
+  приёмка.
+
+### Release 6.7.2
+
+`scripts/build_release.ps1 -SkipTests` — PASS.
+`target\release\presentator.exe`: **80 009 728 байт**, SHA-256
+**F49D713920D521BEA2A28D75EC8996D4DC15B154A0D1A1AC1CA9EBB0B9BDCBCD**.

@@ -781,6 +781,8 @@ struct PptState {
     closed_gens: HashSet<u64>,
     /// Последняя фактическая позиция COM: (поколение, слайд, всего).
     pos: Option<(u64, u32, u32)>,
+    /// 6.7.2: фактический шаг анимации: (поколение, ClickIndex, ClickCount).
+    click: Option<(u64, Option<i32>, Option<i32>)>,
     /// Проверяемый локальный переход, ожидающий `GotoCompleted`.
     goto_in_flight: Option<(u64, u64)>,
     /// Когда потеря фокуса впервые замечена (для подтверждения ~300 мс).
@@ -1188,6 +1190,7 @@ impl App {
                 opened_gens: HashSet::new(),
                 closed_gens: HashSet::new(),
                 pos: None,
+                click: None,
                 goto_in_flight: None,
                 lost_since: None,
                 focus_ok_since: None,

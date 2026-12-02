@@ -15,6 +15,14 @@ pub enum PptEvent {
     Ready(usize, isize),
     /// Текущий слайд (с единицы) и всего слайдов.
     Pos(usize, usize),
+    /// 6.7.2: текущий шаг обычных анимаций и их количество на слайде.
+    /// `None` — COM не дал достоверного неотрицательного значения; служебные
+    /// MsoClickState (-1/-2) не публикуются как шаг.
+    Click {
+        slide: usize,
+        click_index: Option<i32>,
+        click_count: Option<i32>
+    },
     /// Показ завершён (в том числе закрыт на самом сервере).
     Ended,
     /// Запрошенное через Host::close закрытие фактически выполнено COM worker.
@@ -70,6 +78,11 @@ enum Req {
     Goto(usize),
     /// Подтверждаемый переход конкретного поколения удалённого показа.
     GotoChecked { gen: u64, request_id: u64, slide: usize },
+    /// 6.7.2: абсолютный переход к слайду и шагу анимации. `click < 0`
+    /// допускается только как служебное значение -2 (после всех анимаций).
+    GotoClickChecked { gen: u64, request_id: u64, slide: usize, click: i32 },
+    /// Внутренняя абсолютная операция перехода к слайду/шагу.
+    GotoClick { slide: usize, click: i32 },
     /// Подтверждаемая активация окна показа: ответ придёт событием `ActivateCompleted`
     /// с тем же `request_id` (и поколением показа `gen`).
     Activate { gen: u64, request_id: u64 },
@@ -1648,6 +1661,29 @@ impl Host {
         self.post_checked(Req::GotoChecked { gen, request_id, slide: n })
     }
 
+    /// 6.7.2: подтверждаемый абсолютный переход к тому же или другому слайду
+    /// и шагу анимации. Отрицательное значение допустимо только -2.
+    pub fn goto_click_checked(
+        &self,
+        gen: u64,
+        request_id: u64,
+        n: usize,
+        click: i32
+    ) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже заменён или закрыт".into());
+        }
+        if click < -2 {
+            return Err("недопустимый шаг анимации".into());
+        }
+        self.post_checked(Req::GotoClickChecked {
+            gen,
+            request_id,
+            slide: n,
+            click
+        })
+    }
+
     /// Курсор в слайд-шоу: `true` — стрелка при движении мыши (PowerPoint прячет её сам),
     /// `false` — всегда скрыт. Действует сразу и на следующие показы.
     pub fn set_cursor(&self, on: bool) {
@@ -2272,6 +2308,7 @@ mod bridge {
         /// Папка слайдов презентации — туда же перечень фигур слайда (для разбора, если видео не нашлось).
         sdir: Option<PathBuf>,
         last_pos: Option<(usize, usize)>,
+        last_click: Option<(usize, Option<i32>, Option<i32>)>,
         /// Документ предпросмотра оператора: отдельно от показа (`pres`/`win`).
         preview: Option<Disp>,
         preview_generation: u64,
@@ -2300,6 +2337,7 @@ mod bridge {
                 mlast: None,
                 sdir: None,
                 last_pos: None,
+                last_click: None,
                 preview: None,
                 preview_generation: 0,
                 preview_total: 0,
@@ -2448,6 +2486,21 @@ mod bridge {
             self.emit_for(gen, PptEvent::GotoCompleted { request_id, result });
         }
 
+        fn goto_click_checked(&mut self, gen: u64, request_id: u64, slide: usize, click: i32) {
+            let host_current = self.ctx.current.load(Ordering::SeqCst);
+            let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
+                Err("устаревший запрос анимации".into())
+            } else if click < -2 {
+                Err("недопустимый шаг анимации".into())
+            } else if let Some(win) = self.win.clone() {
+                self.command_inner(&win, Some(Req::GotoClick { slide, click }))
+                    .map_err(|error| error.message())
+            } else {
+                Err("окно показа не открыто".into())
+            };
+            self.emit_for(gen, PptEvent::GotoCompleted { request_id, result });
+        }
+
         /// Пока PowerPoint выполняет запрос — для показателя «PowerPoint не отвечает».
         fn busy(&mut self, f: impl FnOnce(&mut Self)) {
             if self.owns_flags() {
@@ -2548,6 +2601,7 @@ mod bridge {
                     }
                     self.sid = sid;
                     self.last_pos = None;
+                    self.last_click = None;
                     // Новый документ пока не освобождён. Если Open не удался и
                     // закрытие подтверждено, флаг вернётся в true ниже.
                     self.set_local_show_released(false);
@@ -2586,6 +2640,9 @@ mod bridge {
                 }
                 Req::Activate { gen, request_id } => self.activate(gen, request_id),
                 Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
+                Req::GotoClickChecked { gen, request_id, slide, click } => {
+                    self.goto_click_checked(gen, request_id, slide, click)
+                }
                 Req::Cursor(c) => {
                     self.cursor = c;
                     // Показа ещё нет (напоминание перед открытием) — применится при открытии.
@@ -2664,6 +2721,23 @@ mod bridge {
             // покажет фон, а reveal вернёт презентацию после готовности.
             super::hide_slideshow(hwnd);
             self.emit(PptEvent::Ready(self.total, hwnd));
+            if let Some(view) = self.win.as_ref().and_then(|win| win.obj("View").ok()) {
+                let slide = view
+                    .obj("Slide")
+                    .and_then(|slide| slide.int("SlideIndex"))
+                    .ok()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let (click_index, click_count) = Self::click_state(&view);
+                if slide > 0 {
+                    self.last_click = Some((slide, click_index, click_count));
+                    self.emit(PptEvent::Click {
+                        slide,
+                        click_index,
+                        click_count
+                    });
+                }
+            }
             self.sdir = slides;
             if let Some(dir) = self.sdir.clone() {
                 let _ = self.plan_slides(&dir, width);
@@ -2837,6 +2911,22 @@ mod bridge {
         /// оставаться прежним, поэтому одного `GotoSlide` недостаточно без
         /// предварительного выхода из экранного состояния. Итог проверяется по
         /// `State` и фактическому `SlideIndex`, а не по последней позиции.
+        /// Фактический ClickIndex/ClickCount. Служебные отрицательные
+        /// MsoClickState не публикуются как шаг и не превращаются в ноль.
+        fn click_state(view: &Disp) -> (Option<i32>, Option<i32>) {
+            let index = view
+                .int("GetClickIndex")
+                .ok()
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|value| *value >= 0);
+            let count = view
+                .int("GetClickCount")
+                .ok()
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|value| *value >= 0);
+            (index, count)
+        }
+
         fn goto_normalized(&self, view: &Disp, number: usize) -> R<()> {
             let state = view.int("State").unwrap_or(1);
             if matches!(state, 3 | 4 | 5) {
@@ -2885,6 +2975,25 @@ mod bridge {
                 Some(Req::Goto(n)) => {
                     self.goto_normalized(&view, *n)?;
                 }
+                Some(Req::GotoClick { slide, click }) => {
+                    let current = view.obj("Slide")?.int("SlideIndex")?.max(0) as usize;
+                    if current != *slide {
+                        // GotoSlide проверяет State и фактический SlideIndex и
+                        // сбрасывает обычные анимации в начальное состояние.
+                        self.goto_normalized(&view, *slide)?;
+                    }
+                    if *click >= 0 {
+                        // На том же слайде GotoSlide не нужен; GotoClick(0)
+                        // возвращает к началу, GotoClick(n) — к шагу n.
+                        if *click > 0 || current == *slide {
+                            view.call("GotoClick", &[i(*click)])?;
+                        }
+                    } else if *click == -2 {
+                        // MsoClickState: после всех анимаций. Нужен для
+                        // Previous с начала следующего слайда.
+                        view.call("GotoClick", &[i(-2)])?;
+                    }
+                }
                 Some(Req::Media(action, id)) => {
                     // Видео на слайде — без мыши: через проигрыватель слайд-шоу.
                     let name = match action.as_str() {
@@ -2908,6 +3017,15 @@ mod bridge {
             if self.last_pos != Some((cur, self.total)) {
                 self.last_pos = Some((cur, self.total));
                 self.emit(PptEvent::Pos(cur, self.total));
+            }
+            let (click_index, click_count) = Self::click_state(&view);
+            if self.last_click != Some((cur, click_index, click_count)) {
+                self.last_click = Some((cur, click_index, click_count));
+                self.emit(PptEvent::Click {
+                    slide: cur,
+                    click_index,
+                    click_count
+                });
             }
             self.media_report(&view);
             Ok(())

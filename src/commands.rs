@@ -546,6 +546,7 @@ impl App {
             }
             self.ppt.goto_in_flight = None;
             self.ppt.pos = None;
+            self.ppt.click = None;
         }
         self.ui.goto_buf.clear();
         self.render.thumb_failed.clear();
@@ -1525,6 +1526,7 @@ impl App {
                         self.session.dirty |= !matches!(
                             ev,
                             ppt::PptEvent::Pos(..)
+                                | ppt::PptEvent::Click { .. }
                                 | ppt::PptEvent::Slide(_)
                                 | ppt::PptEvent::ActivateCompleted { .. }
                                 | ppt::PptEvent::GotoCompleted { .. }
@@ -1566,6 +1568,13 @@ impl App {
                                     }
                                     (s.page, s.pages) = (page, pages);
                                 }
+                            }
+                            ppt::PptEvent::Click {
+                                slide: _,
+                                click_index,
+                                click_count
+                            } => {
+                                self.ppt.click = Some((gen, click_index, click_count));
                             }
                             // Мост сохранил слайд картинкой — превью может его прочитать.
                             ppt::PptEvent::Slide(n) => {

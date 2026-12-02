@@ -221,6 +221,10 @@ impl App {
                         &rec.agent_id,
                         rec.capabilities.supports_video_chairman(),
                     );
+                    self.show_control.update_slide_animation_capability(
+                        &rec.agent_id,
+                        rec.capabilities.supports_slide_animations(),
+                    );
                     // Ожидание прошлой сессии не должно перекрывать фактическое
                     // состояние после reconnect; ожидания новой сессии сохраняются.
                     self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
@@ -1427,6 +1431,10 @@ impl App {
                     &record.agent_id,
                     record.capabilities.supports_video_chairman(),
                 );
+                self.show_control.update_slide_animation_capability(
+                    &record.agent_id,
+                    record.capabilities.supports_slide_animations(),
+                );
             }
         }
         let save_error = self.fleet_recovery_save_critical(closing).err();
@@ -1925,6 +1933,10 @@ impl App {
                 self.show_control.update_video_chairman_capability(
                     &seed.agent_id,
                     record.capabilities.supports_video_chairman(),
+                );
+                self.show_control.update_slide_animation_capability(
+                    &seed.agent_id,
+                    record.capabilities.supports_slide_animations(),
                 );
             }
         }
@@ -2507,6 +2519,9 @@ impl App {
     fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
         let mut failed = 0usize;
         let now = Instant::now();
+        if let Some(notice) = &plan.notice {
+            self.ui.status = notice.clone();
+        }
         let (_, close_failed) = self.dispatch_close_targets(plan.close, now);
         failed += close_failed;
         for command in plan.open {
@@ -2580,15 +2595,42 @@ impl App {
                 self.recheck_active_raster(&command.agent_id, position);
             }
             if let Some(handle) = &self.fleet.controller.handle {
-                if handle
-                    .go_to_slide(
+                let animation_click = command.click_index.filter(|_| {
+                    self.show_control.active().is_some_and(|active| {
+                        active.kind == Some(crate::material::MaterialKind::PowerPoint)
+                            && active.participants.get(&command.agent_id).is_some_and(|participant| {
+                                participant.animation_sync
+                                    && participant.display_mode
+                                        == crate::material::DisplayMode::Native
+                            })
+                    })
+                });
+                if let Some(click) = animation_click {
+                    jlog!(
+                        "[FleetController] GOTO_CLICK agent={} show={} slide={} click={} operation={}",
+                        command.agent_id,
+                        command.show_id,
+                        position,
+                        click,
+                        command.operation_id
+                    );
+                }
+                let result = match animation_click {
+                    Some(click) => handle.go_to_click(
                         vec![(command.agent_id.clone(), command.session_id)],
                         command.operation_id,
                         command.show_id,
                         position,
+                        click
+                    ),
+                    None => handle.go_to_slide(
+                        vec![(command.agent_id.clone(), command.session_id)],
+                        command.operation_id,
+                        command.show_id,
+                        position
                     )
-                    .is_err()
-                {
+                };
+                if result.is_err() {
                     failed += 1;
                 }
             }
@@ -2950,8 +2992,17 @@ impl App {
         if restore_activation {
             return;
         }
-        let Some((operation_id, slide)) = self.show_control.take_local_command() else { return };
-        match self.ppt.host.goto_checked(show_id, operation_id, slide as usize) {
+        let Some((operation_id, slide, click)) = self.show_control.take_local_command_clicked() else { return };
+        let result = match click {
+            Some(click) => self.ppt.host.goto_click_checked(
+                show_id,
+                operation_id,
+                slide as usize,
+                click
+            ),
+            None => self.ppt.host.goto_checked(show_id, operation_id, slide as usize)
+        };
+        match result {
             Ok(()) => self.ppt.goto_in_flight = Some((show_id, operation_id)),
             Err(error) => self.show_control.on_local_goto_result(show_id, operation_id, Err(error)),
         }
@@ -3350,7 +3401,21 @@ impl App {
                 .filter(|(pos_gen, _, total)| *pos_gen == gen && *total > 0)
                 .map(|(_, _, total)| total)
                 .or_else(|| u32::try_from(pages).ok());
-            self.show_control.on_local_position(gen, phase, current, total, now);
+            let (click_index, click_count) = self
+                .ppt
+                .click
+                .filter(|(click_gen, _, _)| *click_gen == gen)
+                .map(|(_, index, count)| (index, count))
+                .unwrap_or((None, None));
+            self.show_control.on_local_position_clicked(
+                gen,
+                phase,
+                current,
+                total,
+                click_index,
+                click_count,
+                now
+            );
         } else if self.session.show.is_some() {
             // Независимый материал заменил локального участника группы:
             // группа продолжает удалённый показ и не закрывает новый материал.

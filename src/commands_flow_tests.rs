@@ -78,6 +78,7 @@ pub(crate) fn test_app() -> App {
             opened_gens: HashSet::new(),
             closed_gens: HashSet::new(),
             pos: None,
+            click: None,
             goto_in_flight: None,
             lost_since: None,
             focus_ok_since: None,

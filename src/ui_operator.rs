@@ -488,6 +488,8 @@ struct ParticipantView {
     actual_material: Option<String>,
     actual: Option<crate::material::ShowPosition>,
     total: Option<u32>,
+    click_index: Option<i32>,
+    click_count: Option<i32>,
     sync: SlideSyncState,
     focus: PresentationFocus,
     locally_closed: bool,
@@ -541,6 +543,8 @@ struct GroupView {
     kind: Option<crate::material::MaterialKind>,
     target: u32,
     total: Option<u32>,
+    target_click: Option<i32>,
+    click_count: Option<i32>,
     closing: bool,
     participants: Vec<ParticipantView>,
     retired: Vec<ParticipantView>,
@@ -872,6 +876,8 @@ impl App {
                 actual_material: participant.actual_material.as_ref().map(|file| file.name.clone()),
                 actual: participant.current_position,
                 total: participant.total_slides,
+                click_index: participant.current_click,
+                click_count: participant.current_click_count,
                 sync: participant.state_in_group(active),
                 focus: participant.focus,
                 locally_closed: participant.locally_closed,
@@ -923,6 +929,8 @@ impl App {
                     actual_material: p.actual_material.as_ref().map(|file| file.name.clone()),
                     actual: p.current_position,
                     total: p.total_slides,
+                    click_index: p.current_click,
+                    click_count: p.current_click_count,
                     sync: p.state(active.target_slide),
                     focus: p.focus,
                     locally_closed: p.locally_closed,
@@ -984,6 +992,14 @@ impl App {
             kind: active.kind,
             target: active.target_slide.index().unwrap_or(0),
             total: active.total_slides,
+            target_click: active.target_click,
+            click_count: active.target_click_count.or_else(|| {
+                let target = active.target_slide;
+                participants
+                    .iter()
+                    .find(|participant| participant.actual == Some(target))
+                    .and_then(|participant| participant.click_count)
+            }),
             closing: active.closing,
             participants,
             retired,
@@ -1797,10 +1813,20 @@ impl App {
         let word = position_word(group.and_then(|group| group.kind));
         let position = match participant.actual {
             Some(crate::material::ShowPosition::Single) => "изображение".to_string(),
-            Some(position) => format!(
-                "{word} {position} / {}",
-                participant.total.map_or_else(|| "?".into(), |total| total.to_string())
-            ),
+            Some(position) => {
+                let mut text = format!(
+                    "{word} {position} / {}",
+                    participant.total.map_or_else(|| "?".into(), |total| total.to_string())
+                );
+                if let (Some(click), Some(count)) =
+                    (participant.click_index, participant.click_count)
+                {
+                    if click > 0 || count > 0 {
+                        text.push_str(&format!(" · шаг {click} / {count}"));
+                    }
+                }
+                text
+            }
             None => format!("{word} ?"),
         };
         ui.add(
@@ -2128,8 +2154,26 @@ impl App {
                             let total = self
                                 .operator_total(group)
                                 .map_or_else(|| "?".into(), |total| total.to_string());
+                            let mut text = format!("{} / {}", group.target, total);
+                            let native_steps = group.kind
+                                == Some(crate::material::MaterialKind::PowerPoint)
+                                && group.participants.iter().any(|participant| {
+                                    participant.click_index.is_some()
+                                        || participant.click_count.is_some()
+                                });
+                            if native_steps {
+                                if let (Some(click), Some(count)) =
+                                    (group.target_click, group.click_count)
+                                {
+                                    if click >= 0 && (click > 0 || count > 0) {
+                                        text.push_str(&format!(" · шаг {click} / {count}"));
+                                    } else if click == -2 {
+                                        text.push_str(" · шаг: после всех");
+                                    }
+                                }
+                            }
                             ui.label(
-                                RichText::new(format!("{} / {}", group.target, total))
+                                RichText::new(text)
                                     .size(13.0)
                                     .strong()
                                     .color(ui_accent()),
@@ -3862,11 +3906,59 @@ mod tests {
             confirmed: true,
             current_slide: slide,
             total_slides: total,
+            click_index: None,
+            click_count: None,
             state_seq: seq,
             display_mode: material::DisplayMode::Native,
             video: None,
         };
         app.show_control.on_status(agent, &status, now);
+    }
+
+    fn send_status_click(
+        app: &mut App,
+        agent: &str,
+        show: u64,
+        seq: u64,
+        slide: u32,
+        click: i32,
+        count: i32,
+        now: Instant,
+    ) {
+        let mut status = PresentationStatus::idle();
+        status.session_id = 1;
+        status.show_id = show;
+        status.phase = PresentationPhase::Shown;
+        status.current_slide = Some(slide);
+        status.total_slides = Some(10);
+        status.click_index = Some(click);
+        status.click_count = Some(count);
+        status.state_seq = seq;
+        status.file = Some(meta(SHA));
+        app.show_control.on_status(agent, &status, now);
+    }
+
+    #[test]
+    fn stage672_operator_view_shows_step_only_for_native_animation() {
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a"]);
+        app.show_control
+            .update_slide_animation_capability("agent-a", true);
+        send_status_click(&mut app, "agent-a", handles[0].1, 1, 2, 0, 3, Instant::now());
+        let mut id = 9100;
+        app.show_control
+            .next(Instant::now(), &mut || {
+                id += 1;
+                id
+            })
+            .unwrap();
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.target, 2);
+        assert_eq!(group.target_click, Some(1));
+        assert_eq!(group.click_count, Some(3));
+        let participant = &group.participants[0];
+        assert_eq!(participant.click_index, Some(0));
+        assert_eq!(participant.click_count, Some(3));
     }
 
     fn shown(app: &mut App, handles: &[(String, u64)], slide: u32, total: u32, now: Instant) {
@@ -4145,6 +4237,8 @@ mod tests {
             confirmed: true,
             current_slide: Some(1),
             total_slides: Some(10),
+            click_index: None,
+            click_count: None,
             state_seq: 1,
             display_mode: material::DisplayMode::Native,
             video: None,
@@ -4224,6 +4318,8 @@ mod tests {
             confirmed: true,
             current_slide: Some(1),
             total_slides: Some(10),
+            click_index: None,
+            click_count: None,
             state_seq: 1,
             display_mode: material::DisplayMode::Native,
             video: None,

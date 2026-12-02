@@ -459,6 +459,26 @@ impl ControllerHandle {
         self.send_presentation(targets, PresentationCommand::GoToSlide { operation_id, show_id, slide_number })
     }
 
+    /// 6.7.2: абсолютный переход к шагу анимации Native PowerPoint.
+    pub fn go_to_click(
+        &self,
+        targets: Vec<(String, u64)>,
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+        click_index: i32
+    ) -> Result<(), String> {
+        self.send_presentation(
+            targets,
+            PresentationCommand::GoToClick {
+                operation_id,
+                show_id,
+                slide_number,
+                click_index
+            }
+        )
+    }
+
     pub fn video_control(
         &self,
         targets: Vec<(String, u64)>,
@@ -1154,8 +1174,16 @@ async fn run_server(
                     }
                     Internal::Presentation { agent_id, session_id, status } => {
                         jlog!(
-                            "[FleetController] PRESENTATION_STATE agent={} session={} operation={} show={} phase={:?} focus={:?}",
-                            agent_id, session_id, status.operation_id, status.show_id, status.phase, status.focus
+                            "[FleetController] PRESENTATION_STATE agent={} session={} operation={} show={} phase={:?} focus={:?} slide={:?} click={:?}/{:?}",
+                            agent_id,
+                            session_id,
+                            status.operation_id,
+                            status.show_id,
+                            status.phase,
+                            status.focus,
+                            status.current_slide,
+                            status.click_index,
+                            status.click_count
                         );
                         snapshot_presentation(&snapshot, &agent_id, session_id, status.clone());
                         emit(&ev, &wake, FleetEvent::PresentationState { agent_id, status });
@@ -1464,6 +1492,7 @@ async fn run_server(
                             let session = sessions.get(&id);
                             let current_session = session.map_or(0, |s| s.session_id);
                             let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
+                            let needs_slide_animations = matches!(command, PresentationCommand::GoToClick { .. });
                             let video_control = matches!(command, PresentationCommand::VideoControl { .. });
                             let raster_open =
                                 command.display_mode() == crate::material::DisplayMode::Raster;
@@ -1481,6 +1510,8 @@ async fn run_server(
                                             kind.is_some_and(|kind| rec.capabilities.supports_remote_show(kind))
                                         })
                                         && (!needs_slide_sync || rec.capabilities.slide_sync)
+                                        && (!needs_slide_animations
+                                            || rec.capabilities.supports_slide_animations())
                                         && (!video_control || rec.capabilities.supports_video_show())
                                         && rec.session_id == current_session
                                 });
@@ -1495,6 +1526,8 @@ async fn run_server(
                                     "эта сборка Agent не поддерживает удалённый показ изображений слайдов".into()
                                 } else if open_kind.is_some() {
                                     "эта сборка Agent не поддерживает удалённый показ этого формата".into()
+                                } else if needs_slide_animations {
+                                    "эта сборка Agent не поддерживает синхронизацию шагов анимации".into()
                                 } else if needs_slide_sync {
                                     "эта сборка Agent не поддерживает синхронизацию слайдов".into()
                                 } else {
@@ -1806,7 +1839,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -2076,7 +2109,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {

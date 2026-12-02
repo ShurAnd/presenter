@@ -55,6 +55,10 @@ pub struct AgentCapabilities {
     /// Абсолютные переходы и фактическая позиция PowerPoint (этап 5).
     #[serde(default)]
     pub slide_sync: bool,
+    /// 6.7.2: Agent сообщает ClickIndex/ClickCount и принимает абсолютный
+    /// GoToClick для обычных пошаговых анимаций Native PowerPoint.
+    #[serde(default)]
+    pub slide_animations: bool,
     /// Явный запрос возврата в активный показ после локального выхода.
     #[serde(default)]
     pub show_return: bool,
@@ -116,6 +120,14 @@ impl AgentCapabilities {
 
     pub fn supports_video_show(&self) -> bool {
         self.supports_remote_show(MaterialKind::Video)
+    }
+
+    /// Пошаговые анимации Native PowerPoint требуют прежней синхронизации
+    /// слайдов и собственной capability 6.7.2.
+    pub fn supports_slide_animations(&self) -> bool {
+        self.slide_animations
+            && self.slide_sync
+            && self.supports_remote_show(MaterialKind::PowerPoint)
     }
 
     /// Raster не требует PowerPoint на Agent: нужны приём PNG и реализованный
@@ -475,6 +487,14 @@ pub struct PresentationStatus {
     pub current_slide: Option<u32>,
     #[serde(default)]
     pub total_slides: Option<u32>,
+    /// 6.7.2: фактический шаг обычных анимаций текущего слайда Native
+    /// PowerPoint. `None` — COM не дал достоверного значения. Отрицательные
+    /// служебные MsoClickState не публикуются как шаг.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_index: Option<i32>,
+    /// 6.7.2: количество шагов анимации на текущем слайде, если известно.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_count: Option<i32>,
     /// Монотонная версия состояния внутри Agent; защита от запоздалых сообщений.
     #[serde(default)]
     pub state_seq: u64,
@@ -570,6 +590,8 @@ impl PresentationStatus {
             confirmed: true,
             current_slide: None,
             total_slides: None,
+            click_index: None,
+            click_count: None,
             state_seq: 0,
             display_mode: DisplayMode::Native,
             video: None
@@ -623,6 +645,14 @@ pub enum PresentationCommand {
         show_id: u64,
         slide_number: u32
     },
+    /// 6.7.2: абсолютный переход к шагу обычных анимаций Native PowerPoint.
+    /// `click_index` неотрицателен; слайд и шаг проверяет Agent.
+    GoToClick {
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+        click_index: i32
+    },
     /// Открыть исходный PPTX в режиме последовательности PNG. Старые Agent
     /// этот вариант не получают: Controller проверяет отдельную capability.
     OpenRaster {
@@ -649,6 +679,7 @@ impl PresentationCommand {
             PresentationCommand::Open { operation_id, .. }
             | PresentationCommand::Close { operation_id, .. }
             | PresentationCommand::GoToSlide { operation_id, .. }
+            | PresentationCommand::GoToClick { operation_id, .. }
             | PresentationCommand::OpenRaster { operation_id, .. }
             | PresentationCommand::VideoControl { operation_id, .. } => *operation_id
         }
@@ -659,6 +690,7 @@ impl PresentationCommand {
             PresentationCommand::Open { show_id, .. }
             | PresentationCommand::Close { show_id, .. }
             | PresentationCommand::GoToSlide { show_id, .. }
+            | PresentationCommand::GoToClick { show_id, .. }
             | PresentationCommand::OpenRaster { show_id, .. }
             | PresentationCommand::VideoControl { show_id, .. } => *show_id
         }
@@ -696,6 +728,9 @@ pub enum ControllerToAgent {
         remote_show: bool,
         #[serde(default)]
         slide_sync: bool,
+        /// Controller принимает ClickIndex/ClickCount и GoToClick 6.7.2.
+        #[serde(default)]
+        slide_animations: bool,
         #[serde(default)]
         show_return: bool,
         #[serde(default)]
@@ -736,6 +771,9 @@ pub enum ControllerToAgent {
         remote_show: bool,
         #[serde(default)]
         slide_sync: bool,
+        /// Controller принимает ClickIndex/ClickCount и GoToClick 6.7.2.
+        #[serde(default)]
+        slide_animations: bool,
         #[serde(default)]
         show_return: bool,
         #[serde(default)]
@@ -1358,6 +1396,50 @@ mod raster_protocol_tests {
         };
         assert!(!video_show);
         assert!(!chairman_video);
+    }
+
+    #[test]
+    fn slide_animation_command_and_legacy_status_are_compatible() {
+        let command = PresentationCommand::GoToClick {
+            operation_id: 7,
+            show_id: 11,
+            slide_number: 2,
+            click_index: 3
+        };
+        let message = ControllerToAgent::PresentationCommand {
+            session_id: 1,
+            command: command.clone()
+        };
+        assert_eq!(
+            decode_controller::<ControllerToAgent>(&encode(&message).unwrap()).unwrap(),
+            message
+        );
+        let idle: PresentationStatus = serde_json::from_str(
+            r#"{"session_id":1,"operation_id":0,"show_id":2,"phase":"shown","file":null,"error":null,"focus":"not_applicable"}"#
+        )
+        .unwrap();
+        assert_eq!(idle.click_index, None);
+        assert_eq!(idle.click_count, None);
+        let legacy = decode_controller::<ControllerToAgent>(
+            r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#
+        )
+        .unwrap();
+        let ControllerToAgent::Registered { slide_animations, .. } = legacy else {
+            panic!("Registered expected")
+        };
+        assert!(!slide_animations, "старый Controller не объявляет шаги");
+        let old_agent = AgentCapabilities {
+            slide_sync: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(!old_agent.supports_slide_animations());
+        let new_agent = AgentCapabilities {
+            slide_animations: true,
+            slide_sync: true,
+            remote_show: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(new_agent.supports_slide_animations());
     }
 
     #[test]

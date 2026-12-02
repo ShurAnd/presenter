@@ -136,6 +136,8 @@ struct GotoRequest {
     operation_id: u64,
     show_id: u64,
     slide: u32,
+    /// 6.7.2: абсолютный шаг анимации; None — обычный GoToSlide.
+    click: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -756,6 +758,19 @@ impl AgentShow {
             PresentationCommand::GoToSlide { operation_id, show_id, slide_number } => {
                 self.go_to_slide(session_id, operation_id, show_id, slide_number, agent)
             }
+            PresentationCommand::GoToClick {
+                operation_id,
+                show_id,
+                slide_number,
+                click_index
+            } => self.go_to_click(
+                session_id,
+                operation_id,
+                show_id,
+                slide_number,
+                click_index,
+                agent
+            ),
             PresentationCommand::VideoControl { operation_id, show_id, control } => {
                 self.video_control(session_id, operation_id, show_id, control, agent)
             }
@@ -845,7 +860,7 @@ impl AgentShow {
             agent.reject_presentation(session_id, operation_id, show_id, format!("номер {} вне допустимого диапазона", if kind == MaterialKind::Pdf { "страницы" } else { "слайда" }));
             return;
         }
-        let request = GotoRequest { operation_id, show_id, slide: slide_number };
+        let request = GotoRequest { operation_id, show_id, slide: slide_number, click: None };
         if self.desired_goto == Some(request) || self.goto_in_flight.is_some_and(|flight| flight.request == request) {
             return;
         }
@@ -855,6 +870,85 @@ impl AgentShow {
         self.status.error = None;
         self.dirty = true;
         jlog!("[AgentShow] GOTO_ACCEPTED operation={operation_id} show={show_id} slide={slide_number}");
+    }
+
+    fn go_to_click(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+        click_index: i32,
+        agent: &AgentHandle
+    ) {
+        let Some(current) = self
+            .current
+            .as_ref()
+            .filter(|current| current.show_id == show_id && !current.closing)
+        else {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "команда не относится к активному показу".into()
+            );
+            return;
+        };
+        if current.kind != MaterialKind::PowerPoint
+            || current.display_mode != DisplayMode::Native
+        {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "шаги анимации поддерживает только Native PowerPoint".into()
+            );
+            return;
+        }
+        if slide_number == 0
+            || self
+                .status
+                .total_slides
+                .is_some_and(|total| slide_number > total)
+        {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                format!("номер слайда {slide_number} вне допустимого диапазона")
+            );
+            return;
+        }
+        if click_index < -2 {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "недопустимый шаг анимации".into()
+            );
+            return;
+        }
+        let request = GotoRequest {
+            operation_id,
+            show_id,
+            slide: slide_number,
+            click: Some(click_index)
+        };
+        if self.desired_goto == Some(request)
+            || self
+                .goto_in_flight
+                .is_some_and(|flight| flight.request == request)
+        {
+            return;
+        }
+        self.desired_goto = Some(request);
+        self.status.operation_id = operation_id;
+        self.status.show_id = show_id;
+        self.status.error = None;
+        self.dirty = true;
+        jlog!(
+            "[AgentShow] GOTO_CLICK_ACCEPTED operation={operation_id} show={show_id} slide={slide_number} click={click_index}"
+        );
     }
 
     fn go_to_raster(
@@ -886,7 +980,7 @@ impl AgentShow {
         }
         if self.current.as_ref().is_none_or(|current| current.show_id != show_id || current.closing) {
             // Open ещё в очереди: цель будет применена после создания runtime.
-            self.desired_goto = Some(GotoRequest { operation_id, show_id, slide: slide_number });
+            self.desired_goto = Some(GotoRequest { operation_id, show_id, slide: slide_number, click: None });
             self.status.operation_id = operation_id;
             self.status.show_id = show_id;
             self.status.error = Some(format!("Raster: ожидается открытие показа для слайда {slide_number}"));
@@ -2048,6 +2142,8 @@ impl AgentShow {
         self.raster_wait_slide = None;
         self.status.current_slide = None;
         self.status.total_slides = None;
+        self.status.click_index = None;
+        self.status.click_count = None;
         self.stage_visible = false;
         self.stage_sent = false;
         self.stage_top = None;
@@ -2207,6 +2303,8 @@ impl AgentShow {
         }
         let Some(confirmed) = self.pdf.as_mut().and_then(|pdf| pdf.confirm_presented(page, texture)) else { return };
         self.status.current_slide = Some(confirmed);
+        self.status.click_index = None;
+        self.status.click_count = None;
         self.status.phase = PresentationPhase::Shown;
         self.status.focus = PresentationFocus::NotApplicable;
         self.status.error = None;
@@ -2275,6 +2373,8 @@ impl AgentShow {
         };
         self.raster_wait_slide = None;
         self.status.current_slide = Some(confirmed);
+        self.status.click_index = None;
+        self.status.click_count = None;
         if let Some(total) = self.raster.as_ref().and_then(agent_raster::RasterRuntime::total) {
             self.status.total_slides = Some(total);
         }
@@ -2498,6 +2598,8 @@ impl AgentShow {
         self.status.focus = PresentationFocus::NotApplicable;
         self.status.current_slide = None;
         self.status.total_slides = None;
+        self.status.click_index = None;
+        self.status.click_count = None;
         self.status.error = None;
         self.dirty = true;
         jlog!("[AgentShow] IMAGE_PRESENTED show={gen}");
@@ -2865,6 +2967,11 @@ impl AgentShow {
                 }
             }
             ppt::PptEvent::Pos(current, total) => self.update_position(gen, current, total),
+            ppt::PptEvent::Click {
+                slide,
+                click_index,
+                click_count
+            } => self.update_click(gen, slide, click_index, click_count),
             ppt::PptEvent::Slide(_)
             | ppt::PptEvent::Zoom(_)
             | ppt::PptEvent::ZoomFailed(_)
@@ -2890,12 +2997,69 @@ impl AgentShow {
         let current = u32::try_from(current).ok().filter(|current| *current > 0);
         let total = u32::try_from(total).ok().filter(|total| *total > 0);
         let changed = self.status.current_slide != current || self.status.total_slides != total;
+        if self.status.current_slide != current {
+            // Старый шаг не относится к новому слайду; Click придёт следом.
+            self.status.click_index = None;
+            self.status.click_count = None;
+        }
         self.status.current_slide = current;
         self.status.total_slides = total;
         if changed || self.goto_in_flight.is_none() {
             self.dirty = true;
         }
         self.observe_chairman_position(current);
+    }
+
+    fn update_click(
+        &mut self,
+        gen: u64,
+        slide: usize,
+        click_index: Option<i32>,
+        click_count: Option<i32>
+    ) {
+        let Some(current) = self.current.as_ref() else { return };
+        if current.com_gen != gen || current.closing {
+            return;
+        }
+        if current.kind != MaterialKind::PowerPoint
+            || current.display_mode != crate::material::DisplayMode::Native
+        {
+            return;
+        }
+        let slide = u32::try_from(slide).ok().filter(|slide| *slide > 0);
+        let changed = self.status.current_slide != slide
+            || self.status.click_index != click_index
+            || self.status.click_count != click_count;
+        if let Some(slide) = slide {
+            self.status.current_slide = Some(slide);
+        }
+        self.status.click_index = click_index;
+        self.status.click_count = click_count;
+        if changed {
+            self.dirty = true;
+            jlog!(
+                "[AgentShow] CLICK_POSITION show={} slide={:?} index={:?} count={:?}",
+                self.status.show_id,
+                self.status.current_slide,
+                click_index,
+                click_count
+            );
+        }
+        self.observe_chairman_position(self.status.current_slide);
+    }
+
+    fn goto_matches_status(&self, request: &GotoRequest) -> bool {
+        if self.status.current_slide != Some(request.slide) {
+            return false;
+        }
+        match request.click {
+            None => true,
+            Some(-2) => {
+                self.status.click_index.is_some()
+                    && self.status.click_index == self.status.click_count
+            }
+            Some(click) => self.status.click_index == Some(click)
+        }
     }
 
     fn goto_completed(&mut self, gen: u64, request_id: u64, result: Result<(), String>) {
@@ -2917,11 +3081,11 @@ impl AgentShow {
         if self.desired_goto.is_none() {
             self.status.error = match result {
                 Err(error) => Some(format!("переход PowerPoint не выполнен: {error}")),
-                Ok(()) if self.status.current_slide == Some(pending.slide) => None,
+                Ok(()) if self.goto_matches_status(&pending) => None,
                 Ok(()) => Some("COM-переход завершён, но фактическая позиция не подтверждена".into()),
             };
         }
-        if self.status.current_slide == Some(pending.slide) {
+        if self.goto_matches_status(&pending) {
             // Результат команды Controller не становится самостоятельной
             // навигацией председателя.
             if succeeded {
@@ -2930,7 +3094,7 @@ impl AgentShow {
             self.chairman_suppress_slide = Some(pending.slide);
             self.chairman_baseline = Some(pending.slide);
         }
-        if self.desired_goto == Some(pending) && self.status.current_slide == Some(pending.slide) {
+        if self.desired_goto == Some(pending) && self.goto_matches_status(&pending) {
             self.desired_goto = None;
         }
         self.dirty = true;
@@ -2985,7 +3149,20 @@ impl AgentShow {
         // последняя известная позиция может быть равна целевой. Ручная
         // синхронизация должна принудительно восстановить нормальный показ.
         self.desired_goto = None;
-        match self.host.goto_checked(current.com_gen, request.operation_id, request.slide as usize) {
+        let result = match request.click {
+            Some(click) => self.host.goto_click_checked(
+                current.com_gen,
+                request.operation_id,
+                request.slide as usize,
+                click
+            ),
+            None => self.host.goto_checked(
+                current.com_gen,
+                request.operation_id,
+                request.slide as usize
+            )
+        };
+        match result {
             Ok(()) => {
                 self.goto_in_flight = Some(GotoFlight {
                     request,
@@ -3863,7 +4040,7 @@ mod tests {
     fn goto_confirmation_requires_actual_target_and_explicit_com_completion() {
         let mut show = empty_show();
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
-        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5 };
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None };
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
@@ -3877,6 +4054,46 @@ mod tests {
         assert!(show.goto_in_flight.is_none());
         assert_eq!(show.status.operation_id, 44);
         assert_eq!(show.status.error, None);
+    }
+
+    #[test]
+    fn stage672_click_status_matches_absolute_step_without_fake_zero() {
+        let mut show = empty_show();
+        let file = file("deck.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Shown;
+        show.update_click(10, 2, Some(1), Some(3));
+        assert_eq!(show.status.current_slide, Some(2));
+        assert_eq!(show.status.click_index, Some(1));
+        assert_eq!(show.status.click_count, Some(3));
+        let request = GotoRequest {
+            operation_id: 7,
+            show_id: 10,
+            slide: 2,
+            click: Some(1)
+        };
+        assert!(show.goto_matches_status(&request));
+        let wrong = GotoRequest {
+            click: Some(2),
+            ..request
+        };
+        assert!(!show.goto_matches_status(&wrong));
+        let after_all = GotoRequest {
+            click: Some(-2),
+            ..request
+        };
+        assert!(!show.goto_matches_status(&after_all));
+        show.update_click(10, 2, Some(3), Some(3));
+        assert!(show.goto_matches_status(&after_all));
+        // Служебное отрицательное значение не превращается в шаг 0.
+        show.update_click(10, 2, None, Some(3));
+        assert_eq!(show.status.click_index, None);
+        assert!(!show.goto_matches_status(&GotoRequest {
+            click: Some(0),
+            ..request
+        }));
     }
 
     #[test]
@@ -4110,7 +4327,7 @@ mod tests {
             presentation_sha256: file.sha256.clone(),
             authority_epoch: 3,
         }));
-        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5 };
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None };
         show.desired_goto = Some(request);
         show.update_position(10, 5, 10);
         assert!(show.chairman_navigation().is_none(), "команда Controller не событие");
@@ -4149,7 +4366,7 @@ mod tests {
     fn transition_while_starting_is_deferred_and_close_clears_it() {
         let mut show = empty_show();
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
-        show.desired_goto = Some(GotoRequest { operation_id: 7, show_id: 10, slide: 4 });
+        show.desired_goto = Some(GotoRequest { operation_id: 7, show_id: 10, slide: 4, click: None });
         show.poll_goto();
         assert!(show.desired_goto.is_some(), "Preparing не вызывает COM");
         show.close(2, 10);
@@ -4170,6 +4387,7 @@ mod tests {
             operation_id: 45,
             show_id: 10,
             slide: 1,
+            click: None,
         });
         show.poll_goto();
         assert!(
@@ -4186,7 +4404,7 @@ mod tests {
     fn goto_timeout_marks_unconfirmed_without_releasing_com_flight() {
         let mut show = empty_show();
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
-        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5 };
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None };
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
@@ -4195,7 +4413,7 @@ mod tests {
         show.poll_goto();
         assert!(show.goto_in_flight.is_some());
         assert!(show.status.error.as_deref().is_some_and(|error| error.contains("COM-вызов")));
-        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 10, slide: 6 });
+        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 10, slide: 6, click: None });
         show.poll_goto();
         assert_eq!(show.goto_in_flight.unwrap().request, request, "новый COM не запускается параллельно");
         show.goto_completed(10, 44, Ok(()));
@@ -4209,7 +4427,7 @@ mod tests {
         show.current = Some(current(2, 20, file("b.pptx", 'b')));
         show.status.operation_id = 200;
         show.goto_in_flight = Some(GotoFlight {
-            request: GotoRequest { operation_id: 44, show_id: 10, slide: 5 },
+            request: GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None },
             com_gen: 10,
             deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
         });
@@ -4223,7 +4441,7 @@ mod tests {
     fn close_of_other_show_does_not_cancel_new_navigation() {
         let mut show = empty_show();
         show.current = Some(current(2, 20, file("b.pptx", 'b')));
-        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 20, slide: 6 });
+        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 20, slide: 6, click: None });
         show.close(9, 10);
         assert_eq!(show.desired_goto.unwrap().show_id, 20);
         assert_eq!(show.current.as_ref().unwrap().show_id, 20);
