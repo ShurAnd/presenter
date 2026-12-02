@@ -841,16 +841,12 @@ impl VerifiedObject {
             return Err("каталог objects кэша имеет недопустимый тип".into());
         }
         let object = cache.object_path(&self.sha, &self.ext);
-        if std::fs::symlink_metadata(&object).is_ok() {
-            if cache.is_pinned(&self.sha) {
-                let _ = std::fs::remove_file(&part);
-                return Err("объект кэша используется активным показом; замена запрещена".into());
-            }
-            if let Err(e) = std::fs::remove_file(&object) {
-                let _ = std::fs::remove_file(&part);
-                return Err(format!("не удалось заменить объект кэша: {e}"));
-            }
+        if std::fs::symlink_metadata(&object).is_ok() && cache.is_pinned(&self.sha) {
+            let _ = std::fs::remove_file(&part);
+            return Err("объект кэша используется активным показом; замена запрещена".into());
         }
+        // rename заменяет существующий файл атомарно. Не удаляем прежний
+        // проверенный объект заранее: при ошибке публикации он должен остаться.
         std::fs::rename(&part, &object).map_err(|e| {
             let _ = std::fs::remove_file(&part);
             format!("не удалось опубликовать файл в кэше: {e}")
@@ -1414,6 +1410,48 @@ mod tests {
         assert!(verified.publish(&mut c).is_err(), "подмена используемого объекта запрещена");
         assert_eq!(std::fs::read(&path).unwrap(), data);
         c.unpin(&sha);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_replaces_existing_unpinned_object() {
+        let root = scratch("publish_replace");
+        let mut c = Cache::open(&root).unwrap();
+        let data = b"replace verified object";
+        let path = ingest(&mut c, 1, "deck.pdf", data).unwrap();
+        let sha = hex(&Sha256::digest(data));
+        let mut incoming = c.begin(2, &sha, data.len() as u64, "deck.pdf").unwrap();
+        incoming.append(0, data).unwrap();
+        let published = incoming.verify().unwrap().publish(&mut c).unwrap();
+        assert_eq!(published, path);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(c.is_ready(&sha, data.len() as u64));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_publish_keeps_previous_verified_object() {
+        let root = scratch("publish_keep_old");
+        let mut c = Cache::open(&root).unwrap();
+        let data = b"previous verified object";
+        let path = ingest(&mut c, 1, "deck.pdf", data).unwrap();
+        let sha = hex(&Sha256::digest(data));
+        assert!(c.is_ready(&sha, data.len() as u64));
+
+        // Публикация невозможна: part исчез между verify и publish (например,
+        // внешняя очистка/ошибка ФС). Прежний проверенный объект не должен быть
+        // удалён до успешного rename.
+        let part = root.join("incoming").join("missing.part");
+        let broken = VerifiedObject {
+            part: Some(part),
+            sha: sha.clone(),
+            size: data.len() as u64,
+            name: "deck.pdf".into(),
+            ext: "pdf".into()
+        };
+        assert!(broken.publish(&mut c).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(c.is_ready(&sha, data.len() as u64));
         let _ = std::fs::remove_dir_all(&root);
     }
 
