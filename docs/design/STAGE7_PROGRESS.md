@@ -399,3 +399,63 @@ Raster manifest) уже покрыты существующими тестами
 - Новый протокол, докачка и глобальная очистка не добавлялись.
 
 Коммит 7.5.2: будет указан в итоговом отчёте.
+
+### 7.5.3 — устойчивость движков показа
+
+Дата: 02.12.2026. Исходный HEAD: `6970d89`.
+
+#### Аудит
+
+Проверены жизненный цикл Native PowerPoint/COM, Raster, PDFium/Hayro,
+изображений, libmpv, локального аудио, `AgentShow`, `ShutdownBarrier`,
+освобождение ресурсов 8.7 и комплексное восстановление 8.8.
+
+Подтверждённых **программных** дефектов в обработке ошибок движков не найдено:
+ошибка открытия переводит runtime в `Failed`, закрытие без подтверждения не
+выдаётся за Idle, поздние worker-события отсекаются по generation, а 8.8
+использует существующие `RecoveryState`/`DisplayTransition`. Добавлены две
+регрессии для непокрытых состояний Raster:
+
+- `close_before_raster_worker_start_finishes_without_runtime` — Close до
+  запуска Raster worker завершается Idle без COM/runtime;
+- `lost_raster_release_is_not_reported_as_closed` — потеря подтверждения
+  освобождения Raster переводит показ в `Failed`, сохраняет ресурс и не
+  показывает ложный Closed/Idle.
+
+Существующие тесты Native/PDF/Image/Raster/video/audio покрывают ошибки
+открытия, CloseFailed, поздние результаты, stale generation, повторное открытие
+после ошибки и отсутствие ложного освобождения.
+
+#### FAIL: Native video z-order
+
+Существующий Windows-тест
+`video::win::layer_tests::stage18_native_video_stays_above_stage_and_loop_spare`
+воспроизводимо **FAIL** на `src/video.rs:435`. После
+`keep_stage_below_video` фактический `GW_HWNDPREV` stage отличается от
+ожидаемого video HWND; у обоих окон `WS_EX_TOPMOST` уже снят, поэтому это не
+подтверждает сохранение TopMost-дефекта. Тест не изменялся и проверка TopMost не
+ослаблялась. Причина требует отдельного расследования изоляции z-order/окон
+рабочего стола; исправление оконной подсистемы в 7.5 не выполнялось.
+
+#### Проверки 7.5.3
+
+- `agent_show::` — **51 passed**.
+- `agent_pdf::` — **8 passed**; `agent_image::` — **3 passed**;
+  `agent_raster::` — **7 passed**.
+- `commands::flow_tests::` — **262 passed**.
+- `render::` — **44 passed, 4 ignored**; `video::` — **8 passed, 7 ignored**.
+- `player::` — **14 passed**; `audio::` — **6 passed**.
+- `cargo check --all-targets` — PASS.
+- `git diff --check` — PASS.
+
+#### Ограничения 7.5.3
+
+- Аварийное завершение реального PowerPoint не выполнялось: в окружении нет
+  достоверно принадлежащего тесту процесса, а завершать чужие процессы запрещено.
+  Сценарий остаётся на ручную/изолированную приёмку.
+- Реальные видео/PDF smoke с физическими Agent, DPI 125/150 % и длительной
+  нагрузкой — ручная приёмка.
+- Native video z-order тест остаётся FAIL; это отдельный риск, не скрытый
+  ослаблением проверки.
+
+Коммит 7.5.3: будет указан в итоговом отчёте.

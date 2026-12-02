@@ -3056,6 +3056,38 @@ mod tests {
     }
 
     #[test]
+    fn close_before_raster_worker_start_finishes_without_runtime() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.display_mode = DisplayMode::Raster;
+        show.current = Some(presentation);
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Preparing;
+        show.close(2, 10);
+        assert!(show.current.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+    }
+
+    #[test]
+    fn lost_raster_release_is_not_reported_as_closed() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.display_mode = DisplayMode::Raster;
+        presentation.raster_release = Some(rx);
+        show.current = Some(presentation);
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Closing;
+        show.poll_raster_release();
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        assert!(show.current.is_some(), "неподтверждённый runtime не освобождается");
+        assert!(show.status.error.as_deref().unwrap_or("").contains("Raster"));
+    }
+
+    #[test]
     fn close_during_start_waits_for_actual_closed_event() {
         let mut show = empty_show();
         let mut presentation = current(1, 10, file("a.pptx", 'a'));
