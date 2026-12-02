@@ -225,6 +225,10 @@ impl App {
                         &rec.agent_id,
                         rec.capabilities.supports_slide_animations(),
                     );
+                    self.show_control.update_embedded_media_capability(
+                        &rec.agent_id,
+                        rec.capabilities.supports_embedded_media(),
+                    );
                     // Ожидание прошлой сессии не должно перекрывать фактическое
                     // состояние после reconnect; ожидания новой сессии сохраняются.
                     self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
@@ -1435,6 +1439,10 @@ impl App {
                     &record.agent_id,
                     record.capabilities.supports_slide_animations(),
                 );
+                self.show_control.update_embedded_media_capability(
+                    &record.agent_id,
+                    record.capabilities.supports_embedded_media(),
+                );
             }
         }
         let save_error = self.fleet_recovery_save_critical(closing).err();
@@ -1937,6 +1945,10 @@ impl App {
                 self.show_control.update_slide_animation_capability(
                     &seed.agent_id,
                     record.capabilities.supports_slide_animations(),
+                );
+                self.show_control.update_embedded_media_capability(
+                    &seed.agent_id,
+                    record.capabilities.supports_embedded_media(),
                 );
             }
         }
@@ -2530,6 +2542,40 @@ impl App {
         for command in plan.transition_open {
             self.dispatch_transition_open(command, now);
         }
+        for command in plan.media {
+            let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
+            if current != Some(command.session_id) {
+                failed += 1;
+                continue;
+            }
+            if let Some(handle) = &self.fleet.controller.handle {
+                let result = handle.media_control(
+                    vec![(command.agent_id.clone(), command.session_id)],
+                    command.operation_id,
+                    command.show_id,
+                    command.presentation_sha256.clone(),
+                    command.slide_number,
+                    command.shape_id,
+                    command.control
+                );
+                if result.is_err() {
+                    failed += 1;
+                }
+            }
+        }
+        if let Some((operation_id, shape_id, control)) = plan.local_media {
+            let name = match control {
+                crate::fleet::protocol::MediaControl::Play => "play",
+                crate::fleet::protocol::MediaControl::Pause => "pause",
+                crate::fleet::protocol::MediaControl::Resume => "resume",
+                crate::fleet::protocol::MediaControl::Stop => "stop",
+                crate::fleet::protocol::MediaControl::Restart => "restart"
+            };
+            jlog!(
+                "[FleetController] LOCAL_MEDIA operation={operation_id} shape={shape_id} action={name}"
+            );
+            self.ppt.host.media(name, shape_id);
+        }
         for command in plan.video {
             let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
             if current != Some(command.session_id) {
@@ -3032,6 +3078,29 @@ impl App {
         }
     }
 
+    pub(crate) fn show_media(
+        &mut self,
+        shape_id: i32,
+        control: crate::fleet::protocol::MediaControl
+    ) {
+        let Some(slide) = self
+            .show_control
+            .active()
+            .and_then(|active| active.target_slide.index())
+        else {
+            self.ui.status = "Нет активного слайда для управления медиа".into();
+            return;
+        };
+        let mut next = || next_presentation_id();
+        match self.show_control.media_control(slide, shape_id, control, &mut next) {
+            Ok(plan) => {
+                self.ui.status.clear();
+                self.dispatch_navigation_plan(plan);
+            }
+            Err(error) => self.ui.status = error,
+        }
+    }
+
     pub(crate) fn show_go_to(&mut self, number: u32) {
         let now = Instant::now();
         let mut next = || next_presentation_id();
@@ -3416,6 +3485,40 @@ impl App {
                 click_count,
                 now
             );
+            if self.ppt.media_polled.elapsed() >= std::time::Duration::from_millis(500) {
+                self.ppt.media_polled = now;
+                self.ppt.host.media_poll();
+            }
+            let media = self
+                .session
+                .show
+                .as_ref()
+                .and_then(|show| match &show.kind {
+                    ShowKind::Ppt(p) if p.media.0 == show.page + 1 => Some(
+                        p.media
+                            .1
+                            .iter()
+                            .map(|item| crate::fleet::protocol::MediaObjectStatus {
+                                shape_id: item.id,
+                                name: item.name.clone(),
+                                video: item.video,
+                                state: item.state_known.then_some(match item.state {
+                                    0 => crate::fleet::protocol::MediaPlaybackState::Playing,
+                                    1 => crate::fleet::protocol::MediaPlaybackState::Paused,
+                                    2 => crate::fleet::protocol::MediaPlaybackState::Stopped,
+                                    _ => crate::fleet::protocol::MediaPlaybackState::NotStarted
+                                }),
+                                position: item.pos_known.then_some(item.pos),
+                                duration: item.dur_known.then_some(item.dur),
+                                rect: item.rect
+                            })
+                            .collect()
+                    ),
+                    _ => None
+                });
+            if let Some(slide) = current {
+                self.show_control.on_local_media(gen, slide, media);
+            }
         } else if self.session.show.is_some() {
             // Независимый материал заменил локального участника группы:
             // группа продолжает удалённый показ и не закрывает новый материал.

@@ -108,7 +108,9 @@ pub enum PptFocus {
 pub enum MediaAction {
     Play,
     Pause,
+    Resume,
     Stop,
+    Restart,
 }
 
 /// Видео или звук на текущем слайде PowerPoint.

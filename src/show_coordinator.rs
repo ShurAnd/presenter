@@ -1,7 +1,8 @@
 use crate::jlog;
 use crate::fleet::protocol::{
     ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta,
-    PresentationFocus, PresentationPhase, PresentationStatus, ShowReturnPhase, ShowReturnState
+    MediaControl, MediaObjectStatus, PresentationFocus, PresentationPhase, PresentationStatus,
+    ShowReturnPhase, ShowReturnState
 };
 use crate::material::{DisplayMode, MaterialKind, ShowPosition};
 use std::collections::{BTreeMap, HashSet};
@@ -366,6 +367,10 @@ pub struct Participant {
     pub current_click_count: Option<i32>,
     /// Agent поддерживает GoToClick/ClickIndex. Raster и старые Agent — false.
     pub animation_sync: bool,
+    /// 6.7.3: поддерживает управление встроенным медиа Native PowerPoint.
+    pub embedded_media: bool,
+    /// Подтверждённый список медиа текущего слайда; None — недоступен.
+    pub current_media: Option<Vec<MediaObjectStatus>>,
     pub total_slides: Option<u32>,
     /// Клавиатурный фокус Agent — отдельное от синхронизации позиции состояние.
     pub focus: PresentationFocus,
@@ -413,6 +418,8 @@ impl Participant {
             current_click: None,
             current_click_count: None,
             animation_sync: local,
+            embedded_media: local,
+            current_media: None,
             total_slides: None,
             focus: PresentationFocus::NotApplicable,
             state_seq: 0,
@@ -603,9 +610,23 @@ pub struct VideoParticipantState {
     pub last_operation: u64
 }
 
+#[derive(Clone, Debug)]
+pub struct MediaGroupCommand {
+    pub agent_id: String,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub operation_id: u64,
+    pub presentation_sha256: String,
+    pub slide_number: u32,
+    pub shape_id: i32,
+    pub control: MediaControl
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NavigationPlan {
     pub commands: Vec<SlideCommand>,
+    /// 6.7.3: команды встроенному медиа Native-участников.
+    pub media: Vec<MediaGroupCommand>,
     pub open: Vec<OpenCommand>,
     /// Open, созданный управляемым переключением режима, а не recovery.
     pub transition_open: Vec<OpenCommand>,
@@ -617,6 +638,8 @@ pub struct NavigationPlan {
     pub local_target: Option<u32>,
     /// Шаг анимации для локального Controller, если задан.
     pub local_click: Option<i32>,
+    /// 6.7.3: команда медиа локальному Controller: operation, Shape.Id, действие.
+    pub local_media: Option<(u64, i32, MediaControl)>,
     /// Явное ограничение навигации, которое оператор должен увидеть.
     pub notice: Option<String>
 }
@@ -2559,6 +2582,16 @@ impl ShowCoordinator {
         }
     }
 
+    pub fn update_embedded_media_capability(&mut self, agent_id: &str, supported: bool) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            participant.embedded_media = supported;
+        }
+    }
+
     pub fn update_video_chairman_capability(&mut self, agent_id: &str, supported: bool) {
         if let Some(participant) = self
             .active
@@ -3817,6 +3850,92 @@ impl ShowCoordinator {
             return Err(format!("номер {} вне допустимого диапазона", if active.kind == Some(MaterialKind::Pdf) { "страницы" } else { "слайда" }));
         }
         self.change_target(number, false, false, now, next_operation, None)
+    }
+
+    /// 6.7.3: управление одним встроенным медиаобъектом текущего слайда на
+    /// всех подходящих Native-участниках. Raster и старые Agent пропускаются.
+    pub fn media_control(
+        &mut self,
+        slide: u32,
+        shape_id: i32,
+        control: MediaControl,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        if self.chairman.is_some() {
+            return Err("управление у председателя; перехватите управление".into());
+        }
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        if active.kind != Some(MaterialKind::PowerPoint) {
+            return Err("встроенное медиа доступно только для Native PowerPoint".into());
+        }
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
+        if active.target_slide.index() != Some(slide) {
+            return Err("медиа относится не к текущему слайду".into());
+        }
+        let material_sha = active.material.sha256.clone();
+        let mut plan = NavigationPlan::default();
+        let mut skipped = 0usize;
+        for participant in active.participants.values() {
+            if !participant.online || participant.display_mode != DisplayMode::Native {
+                skipped += 1;
+                continue;
+            }
+            if participant.phase != PresentationPhase::Shown
+                || participant.locally_closed
+                || participant.actual_show_id != Some(participant.show_id)
+                || participant.current_position != Some(ShowPosition::Indexed(slide))
+                || !participant.actual_material.as_ref().is_some_and(|file| {
+                    file.sha256.eq_ignore_ascii_case(&material_sha)
+                        && file.size == active.material.size
+                })
+            {
+                skipped += 1;
+                continue;
+            }
+            let local = participant.agent_id == LOCAL_TARGET;
+            let media_present = participant
+                .current_media
+                .as_ref()
+                .is_some_and(|media| media.iter().any(|item| item.shape_id == shape_id));
+            if !local && !media_present {
+                skipped += 1;
+                continue;
+            }
+            let operation_id = next_operation();
+            if local {
+                plan.local_media = Some((operation_id, shape_id, control));
+                continue;
+            }
+            if !participant.embedded_media {
+                skipped += 1;
+                continue;
+            }
+            plan.media.push(MediaGroupCommand {
+                agent_id: participant.agent_id.clone(),
+                session_id: participant.session_id,
+                show_id: participant.show_id,
+                operation_id,
+                presentation_sha256: material_sha.clone(),
+                slide_number: slide,
+                shape_id,
+                control
+            });
+        }
+        if plan.media.is_empty() && plan.local_media.is_none() {
+            return Err(if skipped > 0 {
+                "нет Native-участников с подтверждённым медиаобъектом".into()
+            } else {
+                "медиаобъект не найден на текущем слайде".into()
+            });
+        }
+        if skipped > 0 {
+            plan.notice = Some(format!(
+                "Управление медиа применено не ко всем участникам: пропущено {skipped}"
+            ));
+        }
+        Ok(plan)
     }
 
     /// Ручная синхронизация может повторить восстановление или согласование
@@ -5274,11 +5393,16 @@ impl ShowCoordinator {
         local.actual_show_id = (phase != PresentationPhase::Idle).then_some(show_id);
         local.actual_material = (phase != PresentationPhase::Idle).then_some(material);
         local.last_status_error = None;
+        let previous_position = local.current_position;
         local.current_position = if active.kind == Some(MaterialKind::Image) {
             (phase == PresentationPhase::Shown).then_some(ShowPosition::Single)
         } else {
             current_position.map(ShowPosition::Indexed)
         };
+        if previous_position != local.current_position {
+            // Устаревшие медиаконтролы не должны пережить смену слайда.
+            local.current_media = None;
+        }
         if active.kind == Some(MaterialKind::PowerPoint) && phase == PresentationPhase::Shown {
             local.current_click = click_index;
             local.current_click_count = click_count;
@@ -5322,6 +5446,27 @@ impl ShowCoordinator {
                 local.error.get_or_insert_with(|| "локальная позиция PowerPoint не подтверждена".into());
             }
         }
+    }
+
+    /// 6.7.3: подтверждённый список медиа локального Native-слайда.
+    pub fn on_local_media(
+        &mut self,
+        show_id: u64,
+        slide: u32,
+        media: Option<Vec<MediaObjectStatus>>
+    ) {
+        let Some(active) = self.active.as_mut() else { return };
+        if active.kind != Some(MaterialKind::PowerPoint) {
+            return;
+        }
+        let Some(local) = active.participants.get_mut(LOCAL_TARGET) else { return };
+        if local.show_id != show_id
+            || local.phase != PresentationPhase::Shown
+            || local.current_position != Some(ShowPosition::Indexed(slide))
+        {
+            return;
+        }
+        local.current_media = media;
     }
 
     /// Фактическое состояние локального видеопроигрывателя группы. Позиция
@@ -5875,13 +6020,19 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
     participant.actual_display_mode =
         (status.phase != PresentationPhase::Idle).then_some(status.display_mode);
     participant.online = status.confirmed;
+    let previous_position = participant.current_position;
     participant.current_position = current_position;
+    if previous_position != current_position {
+        participant.current_media = None;
+    }
     if kind == Some(MaterialKind::PowerPoint) && status.display_mode == DisplayMode::Native {
         participant.current_click = status.click_index;
         participant.current_click_count = status.click_count;
+        participant.current_media = status.media.clone();
     } else {
         participant.current_click = None;
         participant.current_click_count = None;
+        participant.current_media = None;
     }
     participant.total_slides = status.total_slides;
     participant.focus = status.focus;
@@ -6071,6 +6222,29 @@ mod tests {
         status
     }
 
+    fn media_obj(id: i32, video: bool) -> MediaObjectStatus {
+        MediaObjectStatus {
+            shape_id: id,
+            name: format!("media-{id}"),
+            video,
+            state: Some(crate::fleet::protocol::MediaPlaybackState::NotStarted),
+            position: Some(0),
+            duration: Some(10),
+            rect: [0.0, 0.0, 0.2, 0.2]
+        }
+    }
+
+    fn status_with_media(
+        show_id: u64,
+        slide: u32,
+        media: Vec<MediaObjectStatus>,
+        seq: u64
+    ) -> PresentationStatus {
+        let mut status = status(show_id, slide, 0, seq);
+        status.media = Some(media);
+        status
+    }
+
     fn enable_animation(c: &mut ShowCoordinator, ids: &[&str]) {
         for id in ids {
             c.update_slide_animation_capability(id, true);
@@ -6193,6 +6367,82 @@ mod tests {
         let active = c.active().unwrap();
         // Raster не считается рассинхронизированным из-за отсутствия шагов.
         assert_ne!(active.participants["b"].state_in_group(active), SlideSyncState::OutOfSync);
+    }
+
+    #[test]
+    fn stage673_media_control_targets_selected_shape_and_skips_unavailable() {
+        use crate::fleet::protocol::MediaControl;
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10), seed("b", 20)]);
+        c.update_embedded_media_capability("a", true);
+        c.update_embedded_media_capability("b", true);
+        c.on_status(
+            "a",
+            &status_with_media(10, 1, vec![media_obj(5, true), media_obj(6, false)], 1),
+            now
+        );
+        c.on_status(
+            "b",
+            &status_with_media(20, 1, vec![media_obj(5, true), media_obj(6, false)], 1),
+            now
+        );
+        let mut id = 7100;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let plan = c.media_control(1, 6, MediaControl::Restart, &mut next).unwrap();
+        assert_eq!(plan.media.len(), 2);
+        assert!(plan.media.iter().all(|command| command.shape_id == 6));
+        assert!(plan.media.iter().all(|command| command.control == MediaControl::Restart));
+        assert_eq!(plan.commands.len(), 0, "медиа не меняет слайд");
+        assert!(c.media_control(1, 7, MediaControl::Play, &mut next).is_err());
+        assert!(c.media_control(2, 5, MediaControl::Play, &mut next).is_err());
+
+        // Один Agent без подтверждённого списка не блокирует второго.
+        let mut no_media = status(10, 1, 0, 2);
+        no_media.media = None;
+        c.on_status("a", &no_media, now);
+        let plan = c.media_control(1, 5, MediaControl::Play, &mut next).unwrap();
+        assert_eq!(plan.media.len(), 1);
+        assert_eq!(plan.media[0].agent_id, "b");
+
+        // Старый Agent без capability не получает команду.
+        c.update_embedded_media_capability("b", false);
+        assert!(c.media_control(1, 5, MediaControl::Play, &mut next).is_err());
+    }
+
+    #[test]
+    fn stage673_media_control_mixed_raster_and_local_controller() {
+        use crate::fleet::protocol::MediaControl;
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let mut modes = BTreeMap::new();
+        modes.insert("b".to_string(), DisplayMode::Raster);
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10), seed("b", 20), show_coordinator_local_seed(30)],
+            &modes
+        );
+        c.update_embedded_media_capability("a", true);
+        c.on_status("a", &status_with_media(10, 1, vec![media_obj(5, true)], 1), now);
+        let mut raster = raster_status(20, 1, 0, 1);
+        raster.media = None;
+        c.on_status("b", &raster, now);
+        c.on_local_position_clicked(30, PresentationPhase::Shown, Some(1), Some(10), Some(0), Some(0), now);
+        c.on_local_media(30, 1, Some(vec![media_obj(5, true)]));
+        let mut id = 7200;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let plan = c.media_control(1, 5, MediaControl::Play, &mut next).unwrap();
+        assert_eq!(plan.media.len(), 1);
+        assert_eq!(plan.media[0].agent_id, "a");
+        assert!(plan.local_media.is_some(), "локальный Controller управляется через COM");
+        assert!(plan.notice.is_some(), "Raster пропущен с явным предупреждением");
     }
 
     #[test]

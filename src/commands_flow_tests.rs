@@ -79,6 +79,7 @@ pub(crate) fn test_app() -> App {
             closed_gens: HashSet::new(),
             pos: None,
             click: None,
+            media_polled: Instant::now(),
             goto_in_flight: None,
             lost_since: None,
             focus_ok_since: None,
@@ -373,7 +374,8 @@ fn command_ppt_media_is_visible_only_on_matching_slide() {
             zoom_busy: None, zoom_up: false,
             media: (3, vec![ppt::Media {
                 id: 17, name: "clip".into(), video: true, state: 3,
-                pos: 0, dur: 90, rect: [0.1, 0.2, 0.7, 0.8],
+                state_known: false, pos: 0, pos_known: false, dur: 90, dur_known: true,
+                rect: [0.1, 0.2, 0.7, 0.8],
             }]),
         }),
         gen: 1, opened: Instant::now(), zoom: 1.0, center: (0.5, 0.5),
@@ -2095,7 +2097,8 @@ fn stage8_ppt_media_event_reaches_current_slide() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let gen = a.session.show_gen;
     let media = ppt::Media { id: 18, name: "sound".into(), video: false, state: 3,
-        pos: 0, dur: 42, rect: [0.0, 0.0, 1.0, 1.0] };
+        state_known: false, pos: 0, pos_known: false, dur: 42, dur_known: true,
+        rect: [0.0, 0.0, 1.0, 1.0] };
     stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Media(1, vec![media]) });
     assert_eq!(a.slide_media().len(), 1);
     assert_eq!(a.slide_media()[0].id, 18);

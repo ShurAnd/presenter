@@ -416,7 +416,9 @@ impl App {
                     let a = match action {
                         MediaAction::Play => "play",
                         MediaAction::Pause => "pause",
+                        MediaAction::Resume => "resume",
                         MediaAction::Stop => "stop",
+                        MediaAction::Restart => "restart",
                     };
                     self.ppt.host.media(a, id);
                 }
@@ -1594,6 +1596,21 @@ impl App {
                                     p.media = (slide, list);
                                 }
                                 self.session.dirty = true;
+                            }
+                            ppt::PptEvent::MediaError(slide, error) => {
+                                if let Some(ShowKind::Ppt(p)) = self.session.show.as_mut().map(|s| &mut s.kind) {
+                                    // Ошибка перечисления не выдаётся за отсутствие медиа.
+                                    p.media = (slide, Vec::new());
+                                }
+                                self.ui.status = format!("PowerPoint: список медиа недоступен: {error}");
+                                self.session.dirty = true;
+                            }
+                            ppt::PptEvent::MediaCompleted { request_id, result } => {
+                                if let Err(error) = result {
+                                    self.ui.status = format!(
+                                        "PowerPoint: команда медиа {request_id} не выполнена: {error}"
+                                    );
+                                }
                             }
                             ppt::PptEvent::ZoomFailed(e) => {
                                 if let Some(ShowKind::Ppt(p)) = self.session.show.as_mut().map(|s| &mut s.kind) {

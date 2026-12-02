@@ -1435,14 +1435,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, show_return, chairman_control, chairman_ack, video_show, chairman_video } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show, slide_sync, slide_animations, show_return, chairman_control, chairman_ack, video_show, chairman_video)
+            (challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1586,10 +1586,11 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, show_return, chairman_control, chairman_ack, video_show, chairman_video }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_slide_animations &= slide_animations;
+            controller_embedded_media &= embedded_media;
             controller_show_return &= show_return;
             controller_chairman &= chairman_control;
             controller_chairman_ack &= chairman_ack;
@@ -1604,7 +1605,7 @@ async fn run_once(
     let _session_guard = SessionGuard(session_shared);
     session_shared.store(session_id, Ordering::SeqCst);
     jlog!(
-        "[FleetAgent] CAPABILITIES slide_sync={controller_slide_sync} slide_animations={controller_slide_animations}"
+        "[FleetAgent] CAPABILITIES slide_sync={controller_slide_sync} slide_animations={controller_slide_animations} embedded_media={controller_embedded_media}"
     );
     chairman_ack_enabled.store(controller_chairman_ack, Ordering::SeqCst);
     agent_snapshot_lock(snapshot).show_return = None;
@@ -2464,6 +2465,7 @@ fn capabilities() -> AgentCapabilities {
         file_transfer: true,
         slide_sync: true,
         slide_animations: true,
+        embedded_media: true,
         show_return: true,
         raster_slides: true,
         raster_show: true,

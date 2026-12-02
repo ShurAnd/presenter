@@ -783,6 +783,8 @@ struct PptState {
     pos: Option<(u64, u32, u32)>,
     /// 6.7.2: фактический шаг анимации: (поколение, ClickIndex, ClickCount).
     click: Option<(u64, Option<i32>, Option<i32>)>,
+    /// 6.7.3: ограничение частоты опроса встроенного медиа.
+    media_polled: Instant,
     /// Проверяемый локальный переход, ожидающий `GotoCompleted`.
     goto_in_flight: Option<(u64, u64)>,
     /// Когда потеря фокуса впервые замечена (для подтверждения ~300 мс).
@@ -1191,6 +1193,7 @@ impl App {
                 closed_gens: HashSet::new(),
                 pos: None,
                 click: None,
+                media_polled: Instant::now(),
                 goto_in_flight: None,
                 lost_since: None,
                 focus_ok_since: None,

@@ -478,6 +478,8 @@ fn event_label(event: &PptEvent) -> &'static str {
         PptEvent::Zoom(_) => "Zoom",
         PptEvent::ZoomFailed(_) => "ZoomFailed",
         PptEvent::Media(..) => "Media",
+        PptEvent::MediaError(..) => "MediaError",
+        PptEvent::MediaCompleted { .. } => "MediaCompleted",
         PptEvent::ActivateCompleted { .. } => "ActivateCompleted",
         PptEvent::GotoCompleted { .. } => "GotoCompleted",
         PptEvent::PreviewOpened { .. } => "PreviewOpened",

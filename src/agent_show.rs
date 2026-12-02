@@ -3,8 +3,8 @@ use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
 use fleet::protocol::{
     ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, ChairmanVideoCommand,
-    ChairmanVideoControl, FileMeta, PresentationCommand, PresentationFocus, PresentationPhase,
-    PresentationStatus,
+    ChairmanVideoControl, FileMeta, MediaControl, MediaObjectStatus, MediaPlaybackState,
+    PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
 };
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 
@@ -320,6 +320,12 @@ pub(crate) struct AgentShow {
     /// Команда, введённая в окне показа. Agent передаёт её Controller, который
     /// проверяет полномочия и выполняет групповую операцию.
     chairman_video_action: Option<ChairmanVideoControl>,
+    /// 6.7.3: подтверждённый список встроенных медиа текущего слайда.
+    media: Option<Vec<ppt::Media>>,
+    media_slide: Option<u32>,
+    media_error: Option<String>,
+    media_last_operation: u64,
+    media_polled: Instant,
 }
 
 impl AgentShow {
@@ -582,6 +588,10 @@ impl AgentShow {
         let state_seq = self.status.state_seq;
         self.status = PresentationStatus::idle();
         self.status.state_seq = state_seq;
+        self.media = None;
+        self.media_slide = None;
+        self.media_error = None;
+        self.media_last_operation = 0;
     }
 
     pub(crate) fn new(main_hwnd: isize, cache: Option<fleet::transfer::SharedCache>) -> Self {
@@ -644,6 +654,11 @@ impl AgentShow {
             chairman_ack: None,
             chairman_video_sequence: 0,
             chairman_video_action: None,
+            media: None,
+            media_slide: None,
+            media_error: None,
+            media_last_operation: 0,
+            media_polled: Instant::now(),
         }
     }
 
@@ -771,8 +786,129 @@ impl AgentShow {
                 click_index,
                 agent
             ),
+            PresentationCommand::MediaControl {
+                operation_id,
+                show_id,
+                presentation_sha256,
+                slide_number,
+                shape_id,
+                control
+            } => self.media_control(
+                session_id,
+                operation_id,
+                show_id,
+                &presentation_sha256,
+                slide_number,
+                shape_id,
+                control,
+                agent
+            ),
             PresentationCommand::VideoControl { operation_id, show_id, control } => {
                 self.video_control(session_id, operation_id, show_id, control, agent)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn media_control(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        presentation_sha256: &str,
+        slide_number: u32,
+        shape_id: i32,
+        control: MediaControl,
+        agent: &AgentHandle
+    ) {
+        let Some(current) = self.current.as_ref() else {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "медиа не открыто".into()
+            );
+            return;
+        };
+        if current.kind != MaterialKind::PowerPoint
+            || current.display_mode != DisplayMode::Native
+            || current.show_id != show_id
+            || current.closing
+        {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "команда не относится к текущему Native PowerPoint".into()
+            );
+            return;
+        }
+        if !current
+            .file
+            .sha256
+            .eq_ignore_ascii_case(presentation_sha256)
+        {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "команда относится к другому материалу".into()
+            );
+            return;
+        }
+        if self.status.current_slide != Some(slide_number) {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "слайд медиа уже изменился".into()
+            );
+            return;
+        }
+        if operation_id == 0 || operation_id <= self.media_last_operation {
+            jlog!(
+                "[AgentShow] MEDIA_STALE operation={operation_id} last={} show={show_id}",
+                self.media_last_operation
+            );
+            return;
+        }
+        let Some(media) = self.media.as_ref() else {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "список медиа текущего слайда не подтверждён".into()
+            );
+            return;
+        };
+        if !media.iter().any(|item| item.id == shape_id) {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "медиаобъект отсутствует на текущем слайде".into()
+            );
+            return;
+        }
+        self.media_last_operation = operation_id;
+        match self.host.media_checked(
+            current.com_gen,
+            operation_id,
+            slide_number as usize,
+            shape_id,
+            control
+        ) {
+            Ok(()) => {
+                self.status.operation_id = operation_id;
+                self.status.show_id = show_id;
+                self.status.error = None;
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] MEDIA_ACCEPTED operation={operation_id} show={show_id} slide={slide_number} shape={shape_id} control={control:?}"
+                );
+            }
+            Err(error) => {
+                agent.reject_presentation(session_id, operation_id, show_id, error);
             }
         }
     }
@@ -2188,6 +2324,7 @@ impl AgentShow {
             }
         }
         self.poll_resolve();
+        self.poll_media_status();
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 AgentShowEvent::Ppt(gen, event) => self.ppt_event(gen, event),
@@ -2480,6 +2617,22 @@ impl AgentShow {
                 jlog!("[AgentShow] VIDEO_OPEN show={gen}");
             }
             Err(error) => self.fail_current(format!("Видео не запущено: {error}")),
+        }
+    }
+
+    fn poll_media_status(&mut self) {
+        if self.media_polled.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        let active = self.current.as_ref().is_some_and(|current| {
+            current.kind == MaterialKind::PowerPoint
+                && current.display_mode == DisplayMode::Native
+                && !current.closing
+        }) && self.status.phase == PresentationPhase::Shown
+            && self.status.current_slide.is_some();
+        if active {
+            self.media_polled = Instant::now();
+            self.host.media_poll();
         }
     }
 
@@ -2972,10 +3125,47 @@ impl AgentShow {
                 click_index,
                 click_count
             } => self.update_click(gen, slide, click_index, click_count),
+            ppt::PptEvent::Media(slide, media) => {
+                if self.current.as_ref().is_some_and(|current| {
+                    current.com_gen == gen
+                        && current.kind == MaterialKind::PowerPoint
+                        && current.display_mode == DisplayMode::Native
+                        && !current.closing
+                }) {
+                    self.media = Some(media);
+                    self.media_slide = u32::try_from(slide).ok();
+                    self.media_error = None;
+                    self.refresh_media_status();
+                    self.dirty = true;
+                }
+            }
+            ppt::PptEvent::MediaError(slide, error) => {
+                if self.current.as_ref().is_some_and(|current| {
+                    current.com_gen == gen
+                        && current.kind == MaterialKind::PowerPoint
+                        && current.display_mode == DisplayMode::Native
+                }) {
+                    self.media = None;
+                    self.media_slide = u32::try_from(slide).ok();
+                    self.media_error = Some(error);
+                    self.refresh_media_status();
+                    self.dirty = true;
+                }
+            }
+            ppt::PptEvent::MediaCompleted { request_id, result } => {
+                let current_match = self
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.com_gen == gen && !current.closing);
+                if current_match {
+                    self.status.operation_id = request_id;
+                    self.status.error = result.err();
+                    self.dirty = true;
+                }
+            }
             ppt::PptEvent::Slide(_)
             | ppt::PptEvent::Zoom(_)
             | ppt::PptEvent::ZoomFailed(_)
-            | ppt::PptEvent::Media(..)
             | ppt::PptEvent::ActivateCompleted { .. }
             | ppt::PptEvent::GotoCompleted { .. }
             | ppt::PptEvent::PreviewOpened { .. }
@@ -2998,9 +3188,10 @@ impl AgentShow {
         let total = u32::try_from(total).ok().filter(|total| *total > 0);
         let changed = self.status.current_slide != current || self.status.total_slides != total;
         if self.status.current_slide != current {
-            // Старый шаг не относится к новому слайду; Click придёт следом.
+            // Старый шаг и медиа не относятся к новому слайду.
             self.status.click_index = None;
             self.status.click_count = None;
+            self.clear_media();
         }
         self.status.current_slide = current;
         self.status.total_slides = total;
@@ -3031,6 +3222,9 @@ impl AgentShow {
             || self.status.click_index != click_index
             || self.status.click_count != click_count;
         if let Some(slide) = slide {
+            if self.status.current_slide != Some(slide) {
+                self.clear_media();
+            }
             self.status.current_slide = Some(slide);
         }
         self.status.click_index = click_index;
@@ -3046,6 +3240,46 @@ impl AgentShow {
             );
         }
         self.observe_chairman_position(self.status.current_slide);
+    }
+
+    fn media_protocol_list(media: &[ppt::Media]) -> Vec<MediaObjectStatus> {
+        media
+            .iter()
+            .map(|item| MediaObjectStatus {
+                shape_id: item.id,
+                name: item.name.clone(),
+                video: item.video,
+                state: item.state_known.then_some(match item.state {
+                    0 => MediaPlaybackState::Playing,
+                    1 => MediaPlaybackState::Paused,
+                    2 => MediaPlaybackState::Stopped,
+                    _ => MediaPlaybackState::NotStarted
+                }),
+                position: item.pos_known.then_some(item.pos),
+                duration: item.dur_known.then_some(item.dur),
+                rect: item.rect
+            })
+            .collect()
+    }
+
+    fn refresh_media_status(&mut self) {
+        let native_ppt = self.current.as_ref().is_some_and(|current| {
+            current.kind == MaterialKind::PowerPoint
+                && current.display_mode == DisplayMode::Native
+                && !current.closing
+        }) && self.media_slide == self.status.current_slide;
+        self.status.media = if native_ppt {
+            self.media.as_ref().map(|media| Self::media_protocol_list(media))
+        } else {
+            None
+        };
+    }
+
+    fn clear_media(&mut self) {
+        self.media = None;
+        self.media_slide = None;
+        self.media_error = None;
+        self.status.media = None;
     }
 
     fn goto_matches_status(&self, request: &GotoRequest) -> bool {
@@ -4054,6 +4288,41 @@ mod tests {
         assert!(show.goto_in_flight.is_none());
         assert_eq!(show.status.operation_id, 44);
         assert_eq!(show.status.error, None);
+    }
+
+    #[test]
+    fn stage673_media_status_does_not_turn_unknown_into_zero() {
+        let known = ppt::Media {
+            id: 4,
+            name: "clip".into(),
+            video: true,
+            state: 0,
+            state_known: true,
+            pos: 3,
+            pos_known: true,
+            dur: 10,
+            dur_known: true,
+            rect: [0.0, 0.0, 1.0, 1.0]
+        };
+        let unknown = ppt::Media {
+            id: 5,
+            name: "sound".into(),
+            video: false,
+            state: 3,
+            state_known: false,
+            pos: 0,
+            pos_known: false,
+            dur: 0,
+            dur_known: false,
+            rect: [0.0, 0.0, 0.0, 0.0]
+        };
+        let mapped = AgentShow::media_protocol_list(&[known, unknown]);
+        assert_eq!(mapped[0].state, Some(crate::fleet::protocol::MediaPlaybackState::Playing));
+        assert_eq!(mapped[0].position, Some(3));
+        assert_eq!(mapped[0].duration, Some(10));
+        assert_eq!(mapped[1].state, None);
+        assert_eq!(mapped[1].position, None);
+        assert_eq!(mapped[1].duration, None);
     }
 
     #[test]

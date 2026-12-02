@@ -36,6 +36,12 @@ pub enum PptEvent {
     ZoomFailed(String),
     /// Видео и звук на текущем слайде (номер слайда с единицы) — их можно запускать без мыши.
     Media(usize, Vec<Media>),
+    /// 6.7.3: перечисление медиа текущего слайда недоступно; пустой список
+    /// нельзя выдавать за подтверждённое отсутствие объектов.
+    MediaError(usize, String),
+    /// 6.7.3: подтверждение команды медиа. Успешный COM-вызов не означает
+    /// Playing; состояние берётся из следующего Media/Player-опроса.
+    MediaCompleted { request_id: u64, result: Result<(), String> },
     /// Ответ на `Host::activate`: COM `Activate` действительно завершился (успех или ошибка).
     ActivateCompleted { request_id: u64, result: Result<(), String> },
     /// Вызов COM GotoSlide завершился; только после этого ожидание снимается.
@@ -62,9 +68,13 @@ pub struct Media {
     /// Состояние проигрывателя PowerPoint: 0 — играет, 1 — пауза, 2 — остановлен, 3 — «не готов»
     /// (так до первого запуска; `Play` при этом работает — проверено 16.10.2026).
     pub state: u8,
-    /// Позиция и длительность, с.
+    /// COM действительно вернул State/CurrentPosition.
+    pub state_known: bool,
+    pub pos_known: bool,
+    /// Позиция и длительность, с. `dur_known=false` — Length недоступна.
     pub pos: u32,
     pub dur: u32,
+    pub dur_known: bool,
     /// Где на слайде: лево, верх, право, низ в долях слайда — для рамок на миниатюре.
     pub rect: [f32; 4],
 }
@@ -83,6 +93,14 @@ enum Req {
     GotoClickChecked { gen: u64, request_id: u64, slide: usize, click: i32 },
     /// Внутренняя абсолютная операция перехода к слайду/шагу.
     GotoClick { slide: usize, click: i32 },
+    /// 6.7.3: подтверждаемое управление встроенным медиа.
+    MediaChecked {
+        gen: u64,
+        request_id: u64,
+        slide: usize,
+        shape_id: i32,
+        control: crate::fleet::protocol::MediaControl
+    },
     /// Подтверждаемая активация окна показа: ответ придёт событием `ActivateCompleted`
     /// с тем же `request_id` (и поколением показа `gen`).
     Activate { gen: u64, request_id: u64 },
@@ -106,6 +124,8 @@ enum Req {
     Cursor(i32),
     /// Видео на слайде: `Play` / `Pause` / `Stop` и номер фигуры.
     Media(String, i32),
+    /// Периодический опрос фактического состояния медиа текущего слайда.
+    MediaPoll,
     Close(u64),
     Quit,
 }
@@ -1696,6 +1716,32 @@ impl Host {
         self.post(Req::Media(action.to_string(), id));
     }
 
+    /// 6.7.3: обновить фактическое состояние медиа без изменения показа.
+    pub fn media_poll(&self) {
+        self.post(Req::MediaPoll);
+    }
+
+    /// 6.7.3: подтверждаемое управление встроенным медиа текущего слайда.
+    pub fn media_checked(
+        &self,
+        gen: u64,
+        request_id: u64,
+        slide: usize,
+        shape_id: i32,
+        control: crate::fleet::protocol::MediaControl
+    ) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже заменён или закрыт".into());
+        }
+        self.post_checked(Req::MediaChecked {
+            gen,
+            request_id,
+            slide,
+            shape_id,
+            control
+        })
+    }
+
     /// Сохранить слайд `slide` (с единицы) картинкой шириной `width` в файл `path` — для увеличения.
     /// Готово — событие `Zoom(slide)`.
     pub fn export_zoom(&self, slide: usize, width: u32, path: &Path) {
@@ -2274,6 +2320,7 @@ mod bridge {
         name: String,
         video: bool,
         len: u32,
+        len_known: bool,
         left: f64,
         top: f64,
         w: f64,
@@ -2305,6 +2352,7 @@ mod bridge {
         mslide: i64,
         mlist: Vec<MShape>,
         mlast: Option<(usize, Vec<Media>)>,
+        merror: Option<(usize, String)>,
         /// Папка слайдов презентации — туда же перечень фигур слайда (для разбора, если видео не нашлось).
         sdir: Option<PathBuf>,
         last_pos: Option<(usize, usize)>,
@@ -2335,6 +2383,7 @@ mod bridge {
                 mslide: -1,
                 mlist: Vec::new(),
                 mlast: None,
+                merror: None,
                 sdir: None,
                 last_pos: None,
                 last_click: None,
@@ -2484,6 +2533,83 @@ mod bridge {
                 Err("окно показа не открыто".into())
             };
             self.emit_for(gen, PptEvent::GotoCompleted { request_id, result });
+        }
+
+        fn media_checked(
+            &mut self,
+            gen: u64,
+            request_id: u64,
+            slide: usize,
+            shape_id: i32,
+            control: crate::fleet::protocol::MediaControl
+        ) {
+            use crate::fleet::protocol::MediaControl;
+            let host_current = self.ctx.current.load(Ordering::SeqCst);
+            let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
+                Err("устаревшая команда медиа".to_string())
+            } else if let Some(win) = self.win.clone() {
+                (|| -> R<()> {
+                    let view = win.obj("View")?;
+                    let current = view.obj("Slide")?.int("SlideIndex")?.max(0) as usize;
+                    if current != slide {
+                        return Err(com::io(std::io::Error::other(format!(
+                            "слайд медиа изменился: {current} вместо {slide}"
+                        ))));
+                    }
+                    let shapes = view.obj("Slide")?.obj("Shapes")?;
+                    let count = shapes.int("Count").unwrap_or(0);
+                    let mut found = false;
+                    for k in 1..=count {
+                        let Ok(shape) = shapes.obj_at("Item", &[i(k as i32)]) else { continue };
+                        if shape.int("Id").ok() != Some(shape_id as i64) {
+                            continue;
+                        }
+                        let media = shape.obj("MediaFormat").is_ok()
+                            || shape
+                                .obj("PlaceholderFormat")
+                                .and_then(|p| p.int("ContainedType"))
+                                .is_ok_and(|c| c == 16);
+                        if !media {
+                            break;
+                        }
+                        found = true;
+                        break;
+                    }
+                    if !found {
+                        return Err(com::io(std::io::Error::other(format!(
+                            "медиаобъект {shape_id} не найден на слайде {slide}"
+                        ))));
+                    }
+                    let player = view.obj_at("Player", &[i(shape_id)])?;
+                    match control {
+                        MediaControl::Play | MediaControl::Resume => {
+                            player.call("Play", &[])?;
+                        }
+                        MediaControl::Pause => {
+                            player.call("Pause", &[])?;
+                        }
+                        MediaControl::Stop => {
+                            player.call("Stop", &[])?;
+                        }
+                        MediaControl::Restart => {
+                            player.call("Stop", &[])?;
+                            player.call("Play", &[])?;
+                        }
+                    }
+                    Ok(())
+                })()
+                .map_err(|error| error.message())
+            } else {
+                Err("окно показа не открыто".into())
+            };
+            if result.is_ok() {
+                if let Some(win) = self.win.clone() {
+                    if let Ok(view) = win.obj("View") {
+                        self.media_report(&view);
+                    }
+                }
+            }
+            self.emit_for(gen, PptEvent::MediaCompleted { request_id, result });
         }
 
         fn goto_click_checked(&mut self, gen: u64, request_id: u64, slide: usize, click: i32) {
@@ -2643,6 +2769,18 @@ mod bridge {
                 Req::GotoClickChecked { gen, request_id, slide, click } => {
                     self.goto_click_checked(gen, request_id, slide, click)
                 }
+                Req::MediaChecked {
+                    gen,
+                    request_id,
+                    slide,
+                    shape_id,
+                    control
+                } => self.media_checked(gen, request_id, slide, shape_id, control),
+                Req::MediaPoll => {
+                    if let Some(view) = self.win.as_ref().and_then(|win| win.obj("View").ok()) {
+                        self.media_report(&view);
+                    }
+                }
                 Req::Cursor(c) => {
                     self.cursor = c;
                     // Показа ещё нет (напоминание перед открытием) — применится при открытии.
@@ -2737,6 +2875,7 @@ mod bridge {
                         click_count
                     });
                 }
+                self.media_report(&view);
             }
             self.sdir = slides;
             if let Some(dir) = self.sdir.clone() {
@@ -2882,6 +3021,7 @@ mod bridge {
                 self.mslide = -1;
                 self.mlist.clear();
                 self.mlast = None;
+                self.merror = None;
                 Ok(())
             } else {
                 Err(errors.join("; "))
@@ -2996,12 +3136,22 @@ mod bridge {
                 }
                 Some(Req::Media(action, id)) => {
                     // Видео на слайде — без мыши: через проигрыватель слайд-шоу.
-                    let name = match action.as_str() {
-                        "play" => "Play",
-                        "pause" => "Pause",
-                        _ => "Stop",
-                    };
-                    view.obj_at("Player", &[i(*id)])?.call(name, &[])?;
+                    let player = view.obj_at("Player", &[i(*id)])?;
+                    match action.as_str() {
+                        "play" | "resume" => {
+                            player.call("Play", &[])?;
+                        }
+                        "pause" => {
+                            player.call("Pause", &[])?;
+                        }
+                        "restart" => {
+                            player.call("Stop", &[])?;
+                            player.call("Play", &[])?;
+                        }
+                        _ => {
+                            player.call("Stop", &[])?;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -3034,10 +3184,27 @@ mod bridge {
         /// Видео и звук на текущем слайде, их состояние и позиция — программе, только если что-то
         /// изменилось. Фигуры перебираем только при смене слайда, на опросе — лишь проигрыватели.
         fn media_report(&mut self, view: &Disp) {
-            let report = self.media_list(view).unwrap_or((0, Vec::new()));
-            if self.mlast.as_ref() != Some(&report) {
-                self.mlast = Some(report.clone());
-                self.emit(PptEvent::Media(report.0, report.1));
+            match self.media_list(view) {
+                Ok(report) => {
+                    self.merror = None;
+                    if self.mlast.as_ref() != Some(&report) {
+                        self.mlast = Some(report.clone());
+                        self.emit(PptEvent::Media(report.0, report.1));
+                    }
+                }
+                Err(error) => {
+                    let slide = view
+                        .obj("Slide")
+                        .and_then(|slide| slide.int("SlideIndex"))
+                        .ok()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(0);
+                    let report = (slide, error.message());
+                    if self.merror.as_ref() != Some(&report) {
+                        self.merror = Some(report.clone());
+                        self.emit(PptEvent::MediaError(report.0, report.1));
+                    }
+                }
             }
         }
 
@@ -3062,16 +3229,22 @@ mod bridge {
             let mut out = Vec::with_capacity(self.mlist.len());
             for m in &mut self.mlist {
                 let (mut state, mut pos) = (3u8, 0u32);
+                let mut state_known = false;
+                let mut pos_known = false;
                 if m.player.is_none() {
                     m.player = view.obj_at("Player", &[i(m.id)]).ok();
                 }
                 if let Some(p) = &m.player {
-                    match (p.int("State"), p.num("CurrentPosition")) {
-                        (Ok(st), Ok(c)) => {
-                            state = st.clamp(0, 3) as u8;
-                            pos = (c / 1000.0).floor().max(0.0) as u32;
-                        }
-                        _ => m.player = None,
+                    if let Ok(st) = p.int("State") {
+                        state = st.clamp(0, 3) as u8;
+                        state_known = true;
+                    }
+                    if let Ok(c) = p.num("CurrentPosition") {
+                        pos = (c / 1000.0).floor().max(0.0) as u32;
+                        pos_known = true;
+                    }
+                    if !state_known && !pos_known {
+                        m.player = None;
                     }
                 }
                 out.push(Media {
@@ -3079,8 +3252,11 @@ mod bridge {
                     name: m.name.clone(),
                     video: m.video,
                     state,
+                    state_known,
                     pos,
+                    pos_known,
                     dur: m.len,
+                    dur_known: m.len_known,
                     rect: [(m.left / sw) as f32, (m.top / sh) as f32, ((m.left + m.w) / sw) as f32, ((m.top + m.h) / sh) as f32],
                 });
             }
@@ -3486,12 +3662,14 @@ mod bridge {
             // MediaType: 2 — звук, 3 — видео.
             let kind = sh.int("MediaType").unwrap_or(3);
             // Длительность — у самой фигуры: Player.Duration у PowerPoint пустой (проверено 18.10.2026).
-            let len = format.and_then(|f| f.num("Length").ok()).map_or(0, |l| (l / 1000.0).round().max(0.0) as u32);
+            let length = format.and_then(|f| f.num("Length").ok());
+            let len = length.map_or(0, |l| (l / 1000.0).round().max(0.0) as u32);
             list.push(MShape {
                 id: sh.int("Id").unwrap_or(0) as i32,
                 name: sh.text("Name").unwrap_or_default(),
                 video: kind != 2,
                 len,
+                len_known: length.is_some(),
                 left: sh.num("Left").unwrap_or(0.0),
                 top: sh.num("Top").unwrap_or(0.0),
                 w: sh.num("Width").unwrap_or(0.0),

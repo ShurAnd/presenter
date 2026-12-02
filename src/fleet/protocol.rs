@@ -59,6 +59,10 @@ pub struct AgentCapabilities {
     /// GoToClick для обычных пошаговых анимаций Native PowerPoint.
     #[serde(default)]
     pub slide_animations: bool,
+    /// 6.7.3: Agent управляет встроенными видео/аудио текущего слайда Native
+    /// PowerPoint по абсолютному Shape.Id.
+    #[serde(default)]
+    pub embedded_media: bool,
     /// Явный запрос возврата в активный показ после локального выхода.
     #[serde(default)]
     pub show_return: bool,
@@ -126,6 +130,14 @@ impl AgentCapabilities {
     /// слайдов и собственной capability 6.7.2.
     pub fn supports_slide_animations(&self) -> bool {
         self.slide_animations
+            && self.slide_sync
+            && self.supports_remote_show(MaterialKind::PowerPoint)
+    }
+
+    /// 6.7.3: управление встроенным медиа доступно только Native PowerPoint
+    /// с подтверждённой синхронизацией слайдов.
+    pub fn supports_embedded_media(&self) -> bool {
+        self.embedded_media
             && self.slide_sync
             && self.supports_remote_show(MaterialKind::PowerPoint)
     }
@@ -470,6 +482,33 @@ pub enum PresentationFocus {
 
 /// Фактическое состояние показа Agent. `Preparing`/`Starting` — только признак
 /// принятой работы, `Shown` отправляется после вывода окна PowerPoint.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPlaybackState {
+    Playing,
+    Paused,
+    Stopped,
+    NotStarted
+}
+
+/// Встроенный видео/аудиообъект текущего слайда Native PowerPoint.
+/// `None` в полях означает, что COM не дал достоверного значения.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MediaObjectStatus {
+    pub shape_id: i32,
+    pub name: String,
+    pub video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<MediaPlaybackState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u32>,
+    /// Координаты для рамок на миниатюре: лево, верх, право, низ в долях.
+    #[serde(default)]
+    pub rect: [f32; 4]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PresentationStatus {
     pub session_id: u64,
@@ -495,6 +534,10 @@ pub struct PresentationStatus {
     /// 6.7.2: количество шагов анимации на текущем слайде, если известно.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub click_count: Option<i32>,
+    /// 6.7.3: `None` — перечисление недоступно или ошибка COM; `Some(empty)` —
+    /// достоверно подтверждённое отсутствие медиа на текущем слайде.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<MediaObjectStatus>>,
     /// Монотонная версия состояния внутри Agent; защита от запоздалых сообщений.
     #[serde(default)]
     pub state_seq: u64,
@@ -592,6 +635,7 @@ impl PresentationStatus {
             total_slides: None,
             click_index: None,
             click_count: None,
+            media: None,
             state_seq: 0,
             display_mode: DisplayMode::Native,
             video: None
@@ -626,6 +670,16 @@ pub enum VideoControl {
     SetMuted(bool)
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaControl {
+    Play,
+    Pause,
+    Resume,
+    Stop,
+    Restart
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "c")]
 pub enum PresentationCommand {
@@ -652,6 +706,16 @@ pub enum PresentationCommand {
         show_id: u64,
         slide_number: u32,
         click_index: i32
+    },
+    /// 6.7.3: абсолютное управление встроенным медиа по Shape.Id текущего
+    /// слайда Native PowerPoint. SHA-256 и слайд проверяются Agent.
+    MediaControl {
+        operation_id: u64,
+        show_id: u64,
+        presentation_sha256: String,
+        slide_number: u32,
+        shape_id: i32,
+        control: MediaControl
     },
     /// Открыть исходный PPTX в режиме последовательности PNG. Старые Agent
     /// этот вариант не получают: Controller проверяет отдельную capability.
@@ -680,6 +744,7 @@ impl PresentationCommand {
             | PresentationCommand::Close { operation_id, .. }
             | PresentationCommand::GoToSlide { operation_id, .. }
             | PresentationCommand::GoToClick { operation_id, .. }
+            | PresentationCommand::MediaControl { operation_id, .. }
             | PresentationCommand::OpenRaster { operation_id, .. }
             | PresentationCommand::VideoControl { operation_id, .. } => *operation_id
         }
@@ -691,6 +756,7 @@ impl PresentationCommand {
             | PresentationCommand::Close { show_id, .. }
             | PresentationCommand::GoToSlide { show_id, .. }
             | PresentationCommand::GoToClick { show_id, .. }
+            | PresentationCommand::MediaControl { show_id, .. }
             | PresentationCommand::OpenRaster { show_id, .. }
             | PresentationCommand::VideoControl { show_id, .. } => *show_id
         }
@@ -731,6 +797,9 @@ pub enum ControllerToAgent {
         /// Controller принимает ClickIndex/ClickCount и GoToClick 6.7.2.
         #[serde(default)]
         slide_animations: bool,
+        /// Controller принимает управление встроенным медиа 6.7.3.
+        #[serde(default)]
+        embedded_media: bool,
         #[serde(default)]
         show_return: bool,
         #[serde(default)]
@@ -774,6 +843,9 @@ pub enum ControllerToAgent {
         /// Controller принимает ClickIndex/ClickCount и GoToClick 6.7.2.
         #[serde(default)]
         slide_animations: bool,
+        /// Controller принимает управление встроенным медиа 6.7.3.
+        #[serde(default)]
+        embedded_media: bool,
         #[serde(default)]
         show_return: bool,
         #[serde(default)]
@@ -1396,6 +1468,42 @@ mod raster_protocol_tests {
         };
         assert!(!video_show);
         assert!(!chairman_video);
+    }
+
+    #[test]
+    fn embedded_media_command_roundtrip_and_legacy_defaults() {
+        let command = PresentationCommand::MediaControl {
+            operation_id: 9,
+            show_id: 22,
+            presentation_sha256: "a".repeat(64),
+            slide_number: 3,
+            shape_id: 7,
+            control: MediaControl::Restart
+        };
+        let message = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: command.clone()
+        };
+        assert_eq!(
+            decode_controller::<ControllerToAgent>(&encode(&message).unwrap()).unwrap(),
+            message
+        );
+        let idle: PresentationStatus = serde_json::from_str(
+            r#"{"session_id":1,"operation_id":0,"show_id":2,"phase":"shown","file":null,"error":null,"focus":"not_applicable"}"#
+        )
+        .unwrap();
+        assert_eq!(idle.media, None, "старый Agent не подтверждает медиа");
+        let old = AgentCapabilities {
+            slide_sync: true,
+            remote_show: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(!old.supports_embedded_media());
+        let new = AgentCapabilities {
+            embedded_media: true,
+            ..old
+        };
+        assert!(new.supports_embedded_media());
     }
 
     #[test]

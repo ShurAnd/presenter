@@ -490,6 +490,7 @@ struct ParticipantView {
     total: Option<u32>,
     click_index: Option<i32>,
     click_count: Option<i32>,
+    media: Option<Vec<crate::fleet::protocol::MediaObjectStatus>>,
     sync: SlideSyncState,
     focus: PresentationFocus,
     locally_closed: bool,
@@ -545,6 +546,8 @@ struct GroupView {
     total: Option<u32>,
     target_click: Option<i32>,
     click_count: Option<i32>,
+    /// Медиа текущего слайда: None — список недоступен.
+    media: Option<Vec<crate::fleet::protocol::MediaObjectStatus>>,
     closing: bool,
     participants: Vec<ParticipantView>,
     retired: Vec<ParticipantView>,
@@ -878,6 +881,7 @@ impl App {
                 total: participant.total_slides,
                 click_index: participant.current_click,
                 click_count: participant.current_click_count,
+                media: participant.current_media.clone(),
                 sync: participant.state_in_group(active),
                 focus: participant.focus,
                 locally_closed: participant.locally_closed,
@@ -931,6 +935,7 @@ impl App {
                     total: p.total_slides,
                     click_index: p.current_click,
                     click_count: p.current_click_count,
+                    media: p.current_media.clone(),
                     sync: p.state(active.target_slide),
                     focus: p.focus,
                     locally_closed: p.locally_closed,
@@ -1000,6 +1005,11 @@ impl App {
                     .find(|participant| participant.actual == Some(target))
                     .and_then(|participant| participant.click_count)
             }),
+            media: participants
+                .iter()
+                .find(|participant| participant.agent_id == LOCAL_TARGET)
+                .and_then(|participant| participant.media.clone())
+                .or_else(|| participants.iter().find_map(|participant| participant.media.clone())),
             closing: active.closing,
             participants,
             retired,
@@ -2967,6 +2977,140 @@ impl App {
         }
     }
 
+    fn operator_media_panel(&mut self, ui: &mut egui::Ui, group: &GroupView) {
+        use crate::fleet::protocol::{MediaControl, MediaPlaybackState};
+        let Some(media) = &group.media else {
+            if group
+                .participants
+                .iter()
+                .any(|participant| participant.desired_mode == crate::material::DisplayMode::Raster)
+            {
+                ui.label(
+                    RichText::new("Встроенный медиаконтент недоступен для Raster")
+                        .size(10.0)
+                        .color(ui_muted()),
+                );
+            } else if group
+                .participants
+                .iter()
+                .any(|participant| participant.desired_mode == crate::material::DisplayMode::Native)
+            {
+                ui.label(
+                    RichText::new("Встроенные медиа текущего слайда недоступны или ещё не подтверждены")
+                        .size(10.0)
+                        .color(ui_muted()),
+                );
+            }
+            return;
+        };
+        if media.is_empty() {
+            return;
+        }
+        ui.add_space(3.0);
+        egui::Frame::new()
+            .fill(ui_surface_alt())
+            .inner_margin(egui::Margin::symmetric(7, 5))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Встроенные медиа слайда")
+                        .size(11.5)
+                        .strong()
+                        .color(ui_ink()),
+                );
+                for item in media {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(if item.video { "Видео" } else { "Аудио" })
+                                .size(9.5)
+                                .strong()
+                                .color(ui_accent()),
+                        );
+                        ui.label(
+                            RichText::new(if item.name.trim().is_empty() {
+                                format!("объект {}", item.shape_id)
+                            } else {
+                                item.name.clone()
+                            })
+                            .size(10.0)
+                            .color(ui_ink()),
+                        );
+                        let state = group
+                            .participants
+                            .iter()
+                            .find_map(|participant| {
+                                participant.media.as_ref().and_then(|media| {
+                                    media.iter().find(|m| m.shape_id == item.shape_id)
+                                })
+                            })
+                            .and_then(|m| m.state);
+                        let state_label = match state {
+                            Some(MediaPlaybackState::Playing) => "играет",
+                            Some(MediaPlaybackState::Paused) => "пауза",
+                            Some(MediaPlaybackState::Stopped) => "остановлено",
+                            Some(MediaPlaybackState::NotStarted) => "не запускалось",
+                            None => "состояние неизвестно"
+                        };
+                        ui.label(RichText::new(state_label).size(9.5).color(ui_muted()));
+                        if let (Some(pos), Some(dur)) = (item.position, item.duration) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {}",
+                                    fmt_seconds(pos as f64),
+                                    fmt_seconds(dur as f64)
+                                ))
+                                .size(9.5)
+                                .color(ui_muted()),
+                            );
+                        }
+                        let pause = state == Some(MediaPlaybackState::Playing);
+                        let resume = state == Some(MediaPlaybackState::Paused);
+                        let play = matches!(
+                            state,
+                            None | Some(MediaPlaybackState::Stopped)
+                                | Some(MediaPlaybackState::NotStarted)
+                        );
+                        if ui.add_enabled(play, cbutton("Играть", GREEN)).clicked() {
+                            self.show_media(item.shape_id, MediaControl::Play);
+                        }
+                        if ui.add_enabled(pause, cbutton("Пауза", BLUE)).clicked() {
+                            self.show_media(item.shape_id, MediaControl::Pause);
+                        }
+                        if ui.add_enabled(resume, cbutton("Продолжить", BLUE)).clicked() {
+                            self.show_media(item.shape_id, MediaControl::Resume);
+                        }
+                        if ui.add_enabled(!play || pause || resume, cbutton("Стоп", RED)).clicked() {
+                            self.show_media(item.shape_id, MediaControl::Stop);
+                        }
+                        if ui.add(cbutton("С начала", GRAY)).clicked() {
+                            self.show_media(item.shape_id, MediaControl::Restart);
+                        }
+                    });
+                    let mut states = Vec::new();
+                    for participant in &group.participants {
+                        let Some(media) = &participant.media else { continue };
+                        let Some(item) = media.iter().find(|m| m.shape_id == item.shape_id) else {
+                            continue;
+                        };
+                        let label = match item.state {
+                            Some(MediaPlaybackState::Playing) => "играет",
+                            Some(MediaPlaybackState::Paused) => "пауза",
+                            Some(MediaPlaybackState::Stopped) => "стоп",
+                            Some(MediaPlaybackState::NotStarted) => "не запускалось",
+                            None => "?"
+                        };
+                        states.push(format!("{}: {label}", participant.name));
+                    }
+                    if !states.is_empty() {
+                        ui.label(
+                            RichText::new(states.join(" · "))
+                                .size(9.0)
+                                .color(ui_muted()),
+                        );
+                    }
+                }
+            });
+    }
+
     fn operator_current(
         &mut self,
         ui: &mut egui::Ui,
@@ -2993,6 +3137,9 @@ impl App {
             return;
         }
         self.operator_preview_status(ui, group);
+        if group.kind == Some(crate::material::MaterialKind::PowerPoint) {
+            self.operator_media_panel(ui, group);
+        }
         let chairman_active = group.chairman_name.is_some();
         ui.horizontal_wrapped(|ui| {
             if let Some(name) = &group.chairman_name {
@@ -3908,6 +4055,7 @@ mod tests {
             total_slides: total,
             click_index: None,
             click_count: None,
+            media: None,
             state_seq: seq,
             display_mode: material::DisplayMode::Native,
             video: None,
@@ -3936,6 +4084,55 @@ mod tests {
         status.state_seq = seq;
         status.file = Some(meta(SHA));
         app.show_control.on_status(agent, &status, now);
+    }
+
+    #[test]
+    fn stage673_operator_media_view_clears_on_slide_change() {
+        use crate::fleet::protocol::{MediaObjectStatus, MediaPlaybackState};
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a"]);
+        let media = vec![
+            MediaObjectStatus {
+                shape_id: 5,
+                name: "VideoA".into(),
+                video: true,
+                state: Some(MediaPlaybackState::Playing),
+                position: Some(2),
+                duration: Some(10),
+                rect: [0.0, 0.0, 0.2, 0.2]
+            },
+            MediaObjectStatus {
+                shape_id: 6,
+                name: "AudioB".into(),
+                video: false,
+                state: Some(MediaPlaybackState::NotStarted),
+                position: Some(0),
+                duration: Some(10),
+                rect: [0.2, 0.0, 0.4, 0.2]
+            }
+        ];
+        let mut status = PresentationStatus::idle();
+        status.session_id = 1;
+        status.show_id = handles[0].1;
+        status.phase = PresentationPhase::Shown;
+        status.current_slide = Some(1);
+        status.total_slides = Some(3);
+        status.state_seq = 1;
+        status.file = Some(meta(SHA));
+        status.media = Some(media);
+        app.show_control.on_status("agent-a", &status, Instant::now());
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.media.as_ref().unwrap().len(), 2);
+        assert_eq!(
+            group.participants[0].media.as_ref().unwrap()[0].shape_id,
+            5
+        );
+
+        status.current_slide = Some(2);
+        status.state_seq = 2;
+        status.media = None;
+        app.show_control.on_status("agent-a", &status, Instant::now());
+        assert!(app.operator_group_view().unwrap().media.is_none());
     }
 
     #[test]
@@ -4239,6 +4436,7 @@ mod tests {
             total_slides: Some(10),
             click_index: None,
             click_count: None,
+            media: None,
             state_seq: 1,
             display_mode: material::DisplayMode::Native,
             video: None,
@@ -4320,6 +4518,7 @@ mod tests {
             total_slides: Some(10),
             click_index: None,
             click_count: None,
+            media: None,
             state_seq: 1,
             display_mode: material::DisplayMode::Native,
             video: None,

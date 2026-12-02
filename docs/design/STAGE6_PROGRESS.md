@@ -1009,6 +1009,110 @@ SKIP:
 
 ### Release 6.7.2
 
-`scripts/build_release.ps1 -SkipTests` — PASS.
+`scripts/build_release.ps1 -SkipTests` - PASS.
 `target\release\presentator.exe`: **80 009 728 байт**, SHA-256
 **F49D713920D521BEA2A28D75EC8996D4DC15B154A0D1A1AC1CA9EBB0B9BDCBCD**.
+
+## 6.7.3. Управление встроенным медиаконтентом PowerPoint
+
+### Фактическая семантика COM Player
+
+Проверено на тестовой презентации с двумя встроенными видео, аудио и
+последовательной анимацией:
+
+- `Player.State`: 0 — Playing, 1 — Paused, 2 — Stopped, 3 — NotStarted;
+- `Play` после `Pause` продолжает с текущей позиции, а не начинает заново;
+- `Stop` переводит в State=2 и CurrentPosition=0;
+- `Play` после `Stop` начинает с начала;
+- `Restart` безопасно реализован как `Stop` + `Play`;
+- успешный вызов COM не считается подтверждением визуального Playing: статус
+  берётся из последующего опроса Player;
+- `MediaFormat.Volume` в активном слайд-шоу читается, но установка
+  `Volume`/`Muted` завершается ошибкой «Object does not exist»; у `Player` нет
+  свойств Volume/Muted. Безопасное управление громкостью во время показа не
+  подтверждено, поэтому кнопки mute не добавлялись;
+- `Shape.Id` стабилен при повторном открытии того же PPTX; в тестовой
+  презентации на слайде 1 два видео имели Id 3 и 4, на слайде 2 — видео 3 и
+  аудио 4. Сопоставление выполняется по `(slide, Shape.Id)`, не по имени или
+  порядку.
+
+### Сетевой контракт и координатор
+
+- Capability `embedded_media` (`serde(default)`) требует Native PowerPoint и
+  `slide_sync`; Raster и старые Agent её не получают.
+- `PresentationStatus.media: Option<Vec<MediaObjectStatus>>`: `None` — список
+  недоступен/ошибка COM, `Some(empty)` — достоверное отсутствие медиа.
+- `MediaObjectStatus`: `shape_id`, имя, видео/аудио, `state: Option<_>`,
+  `position/duration: Option<u32>`, координаты. Неизвестные значения остаются
+  `None`, не превращаются в 0/NotStarted.
+- `PresentationCommand::MediaControl { operation_id, show_id,
+  presentation_sha256, slide_number, shape_id, control }`;
+  `MediaControl = Play/Pause/Resume/Stop/Restart`.
+- Agent проверяет сессию, show, SHA-256, фактический слайд, наличие Shape.Id в
+  подтверждённом списке и монотонный `operation_id`; устаревшая команда не
+  запускает объект другого слайда/презентации.
+- `ShowCoordinator` отправляет команду только Native-участникам с актуальным
+  материалом, слайдом и подтверждённым медиаобъектом. Raster/старые Agent
+  пропускаются с предупреждением; ошибка одного Agent не блокирует остальных.
+  Локальный Controller управляется существующим COM worker, только если он
+  входит в группу. Независимый локальный показ не затрагивается.
+
+### GUI и поведение
+
+- В рабочем месте оператора появился компактный блок «Встроенные медиа слайда»:
+  имя, видео/аудио, состояние, позиция/длительность, Play/Pause/Resume/Stop/
+  Restart и состояния участников. Одинаковая логика во встроенном и отдельном
+  окне оператора. Группового ползунка перемотки нет.
+- Для Raster показывается недоступность встроенного медиа; для Native без
+  подтверждённого списка — честное «недоступно или не подтверждено».
+- При смене слайда старые медиаконтролы немедленно исчезают.
+- Медиа не запускается автоматически из-за восстановления связи или
+  наблюдения Playing на другом Agent; авторские PlayOnEntry/анимации остаются
+  за PowerPoint. В синтетическом тесте автозапуск на slide entry через
+  `GotoSlide` не сработал — дополнительный Play не отправлялся.
+- Встроенное видео и аудио не извлекаются, libmpv/MFPlay для PPTX не
+  используются; временная синхронизация и seek не реализованы.
+- Председатель, 7.4 и Restore 8.8 для встроенного медиа оставлены на 6.7.4.
+
+### Проверки 6.7.3
+
+- `show_coordinator::` — **177 passed**.
+- `agent_show::` — **64 passed, 1 ignored**.
+- `ui_operator::` — **49 passed**; `ui_fleet::` — **16 passed**.
+- `fleet::protocol::` — **23 passed**.
+- `pptx_analysis::` — **29 passed, 1 ignored**.
+- `ppt::` — **64 passed, 14 ignored**; `commands::flow_tests::` — 266.
+- `cargo check --all-targets`, `git diff --check`,
+  `python scripts/scan_ui_symbols.py` — PASS.
+
+### Реальный smoke 6.7.3
+
+Release Controller + один Native Agent, презентация `media_test.pptx`:
+
+- на слайде 1 обнаружены два видео (`VideoA`, `VideoB`), оба показаны
+  отдельными строками;
+- `Play` для `VideoA` запустил только его; `VideoB` остался NotStarted;
+- через GUI подтверждены `Play`, `Pause`, `Resume`, `Stop`, `Restart`;
+- на слайде 2 обнаружены видео и аудио; `Play` и `Stop` для аудио
+  подтверждены фактическим `MEDIA_ACCEPTED` и состоянием Player;
+- при переходе на слайд 2 старые контролы слайда 1 исчезли, появились медиа
+  слайда 2; на слайде 3 медиаблок исчез;
+- шаги анимаций 6.7.2 продолжают отображаться и работать;
+- SHA-256 исходного PPTX: `9C3C5E5D1B426492F1F3A1A961ABD17C5A0F89A3D43752DE70E71F6CA59685A5`,
+  размер и mtime не изменились после показа.
+
+SKIP:
+
+- два Native Agent на одной lab-машине конфликтуют за PowerPoint — повторно не
+  исследовалось;
+- смешанная Native/Raster-группа в реальном GUI не проверена; маршрутизация
+  покрыта unit-тестами;
+- акустическая проверка громкости невозможна: COM-управление Volume/Muted в
+  активном slideshow не подтверждено;
+- физические планшеты, DPI 125/150 % и длительная нагрузка — ручная приёмка.
+
+### Release 6.7.3
+
+`scripts/build_release.ps1 -SkipTests` — PASS.
+`target\release\presentator.exe`: **80 134 656 байт**, SHA-256
+**AAF137F7EA0ED1E4EC4DB6D2D1F70F6F8C7866872BF645CF9DADF5CAB751AFEF**.

@@ -189,6 +189,9 @@ impl App {
                     if ui.add_enabled(m.state <= 1, cbutton("■ Стоп", RED)).on_hover_text("Остановить и вернуть в начало").clicked() {
                         cmds.push(Cmd::PptMedia { id: m.id, action: MediaAction::Stop });
                     }
+                    if ui.add(cbutton("С начала", GRAY)).on_hover_text("Стоп и запуск с начала").clicked() {
+                        cmds.push(Cmd::PptMedia { id: m.id, action: MediaAction::Restart });
+                    }
                 });
                 if row.response.hovered() || ui.rect_contains_pointer(row.response.rect) {
                     hover = Some(i);
