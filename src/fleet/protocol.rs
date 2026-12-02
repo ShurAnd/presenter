@@ -69,7 +69,10 @@ pub struct AgentCapabilities {
     /// Форматы с реализованным удалённым runtime. Пустой список у старого Agent
     /// означает только его прежний PowerPoint, а не все локальные движки.
     #[serde(default)]
-    pub remote_show_materials: Vec<MaterialKind>
+    pub remote_show_materials: Vec<MaterialKind>,
+    /// Agent умеет самостоятельно сообщать о навигации председателя.
+    #[serde(default)]
+    pub chairman_control: bool
 }
 
 impl AgentCapabilities {
@@ -92,6 +95,32 @@ impl AgentCapabilities {
     pub fn supports_raster_show(&self) -> bool {
         self.remote_show && self.raster_slides && self.raster_show && self.slide_sync
     }
+
+    /// Председатель первого подэтапа — только Native PowerPoint на Agent.
+    pub fn supports_chairman_control(&self) -> bool {
+        self.chairman_control
+            && self.supports_remote_show(MaterialKind::PowerPoint)
+            && self.slide_sync
+    }
+}
+
+/// Переданное право управления показом одному Agent. Пустое состояние
+/// означает отзыв права; epoch не переиспользуется.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChairmanAuthorityState {
+    pub show_id: u64,
+    pub presentation_sha256: String,
+    pub authority_epoch: u64
+}
+
+/// Самостоятельная навигация председателя из подтверждённого Native runtime.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChairmanNavigationEvent {
+    pub show_id: u64,
+    pub presentation_sha256: String,
+    pub slide: u32,
+    pub authority_epoch: u64,
+    pub sequence: u64
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,6 +226,11 @@ pub enum AgentToController {
     PresentationState { status: PresentationStatus },
     /// Явный запрос возврата; исполняется только в текущей авторизованной сессии.
     ShowReturnRequest { session_id: u64, show_id: u64, intent_seq: u64 },
+    /// Подтверждённая самостоятельная навигация председателя.
+    ChairmanNavigation {
+        session_id: u64,
+        event: ChairmanNavigationEvent
+    },
     /// Команда отклонена без изменения фактического показа.
     PresentationRejected {
         session_id: u64,
@@ -489,7 +523,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         slide_sync: bool,
         #[serde(default)]
-        show_return: bool
+        show_return: bool,
+        #[serde(default)]
+        chairman_control: bool
     },
     AuthResult {
         ok: bool,
@@ -521,7 +557,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         slide_sync: bool,
         #[serde(default)]
-        show_return: bool
+        show_return: bool,
+        #[serde(default)]
+        chairman_control: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -535,6 +573,8 @@ pub enum ControllerToAgent {
     },
     /// Отправляется только Agent с согласованной capability `show_return`.
     ShowReturnState { session_id: u64, state: Option<ShowReturnState> },
+    /// Право самостоятельной навигации; только Agent с `chairman_control`.
+    ChairmanAuthority { session_id: u64, state: Option<ChairmanAuthorityState> },
     /// Предложение файла: Agent проверяет кэш и отвечает FileOfferResult.
     /// `raster` отправляется только Agent с capability `raster_slides`.
     FileOffer {
@@ -692,6 +732,45 @@ mod tests {
         .unwrap();
         assert!(!caps.file_transfer);
         assert!(!caps.show_return);
+        assert!(!caps.chairman_control);
+    }
+
+    #[test]
+    fn chairman_authority_and_navigation_roundtrip_with_legacy_defaults() {
+        let state = ChairmanAuthorityState {
+            show_id: 21,
+            presentation_sha256: "a".repeat(64),
+            authority_epoch: 7
+        };
+        let authority = ControllerToAgent::ChairmanAuthority { session_id: 4, state: Some(state.clone()) };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&authority).unwrap()).unwrap(), authority);
+        let event = ChairmanNavigationEvent {
+            show_id: 21,
+            presentation_sha256: "a".repeat(64),
+            slide: 10,
+            authority_epoch: 7,
+            sequence: 3
+        };
+        let navigation = AgentToController::ChairmanNavigation { session_id: 4, event: event.clone() };
+        assert_eq!(decode_agent::<AgentToController>(&encode(&navigation).unwrap()).unwrap(), navigation);
+        let legacy: ControllerToAgent =
+            decode_controller(r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#).unwrap();
+        match legacy {
+            ControllerToAgent::Registered { chairman_control, .. } => assert!(!chairman_control),
+            other => panic!("ожидалось Registered: {other:?}")
+        }
+        let caps: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"slide_sync":true}"#
+        ).unwrap();
+        assert!(!caps.chairman_control);
+        assert!(!caps.supports_chairman_control());
+        assert!(AgentCapabilities {
+            chairman_control: true,
+            remote_show: true,
+            slide_sync: true,
+            powerpoint: Capability::Detected,
+            ..AgentCapabilities::default()
+        }.supports_chairman_control());
     }
 
     #[test]

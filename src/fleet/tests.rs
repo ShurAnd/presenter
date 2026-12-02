@@ -245,6 +245,65 @@ fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Recei
     (h, rx)
 }
 
+#[test]
+fn chairman_authority_roundtrips_real_agent_session() {
+    let root = std::env::temp_dir().join(format!(
+        "presentator_chair_authority_{}",
+        crate::net::unique_prefix()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let cache = Arc::new(Mutex::new(crate::fleet::transfer::Cache::open(&root.join("cache")).unwrap()));
+    let (controller, events, addr, _security) = start_controller_sync(0, None);
+    let port = addr_port(&addr);
+    let cfg = agent_settings(port, "chair-agent", "Chair Agent", false);
+    let (agent, _agent_events) = start_agent_cached(cfg, SECRET, cache);
+    let record = match wait_controller(&events, 10.0, |event| matches!(event, FleetEvent::AgentUpsert(_))) {
+        Some(FleetEvent::AgentUpsert(record)) => record,
+        _ => panic!("Agent не зарегистрировался")
+    };
+    assert!(record.capabilities.chairman_control);
+    let state = crate::fleet::protocol::ChairmanAuthorityState {
+        show_id: 44,
+        presentation_sha256: "a".repeat(64),
+        authority_epoch: 9,
+    };
+    controller
+        .send_chairman_authority(record.agent_id.clone(), record.session_id, Some(state.clone()))
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while agent.chairman_authority() != Some(state.clone()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(agent.chairman_authority(), Some(state), "право получено реальной сессией Agent");
+    let navigation = crate::fleet::protocol::ChairmanNavigationEvent {
+        show_id: 44,
+        presentation_sha256: "a".repeat(64),
+        slide: 3,
+        authority_epoch: 9,
+        sequence: 1,
+    };
+    agent.send_chairman_navigation(navigation.clone()).unwrap();
+    match wait_controller(&events, 5.0, |event| matches!(event, FleetEvent::ChairmanNavigation { .. })) {
+        Some(FleetEvent::ChairmanNavigation { agent_id, session_id, event }) => {
+            assert_eq!(agent_id, "chair-agent");
+            assert_eq!(session_id, record.session_id);
+            assert_eq!(event, navigation);
+        }
+        _ => panic!("Controller не получил событие председателя")
+    }
+    controller
+        .send_chairman_authority(record.agent_id, record.session_id, None)
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while agent.chairman_authority().is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(agent.chairman_authority().is_none(), "отзыв права доставлен");
+    agent.stop();
+    controller.stop();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn start_agent_cached(
     mut settings: AgentSettings,
     secret: &str,

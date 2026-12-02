@@ -2,7 +2,8 @@ use super::*;
 use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
 use fleet::protocol::{
-    FileMeta, PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
+    ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta, PresentationCommand, PresentationFocus,
+    PresentationPhase, PresentationStatus,
 };
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 
@@ -276,9 +277,104 @@ pub(crate) struct AgentShow {
     /// Ограничение частоты проверки порядка окон/TopMost.
     window_guard_at: Instant,
     esc_at: Option<Instant>,
+    /// Право председателя действует только для точного show/SHA/epoch.
+    chairman_authority: Option<ChairmanAuthorityState>,
+    chairman_baseline: Option<u32>,
+    chairman_sequence: u64,
+    /// Позиция, полученная выполнением GoToSlide Controller, не является
+    /// самостоятельной навигацией председателя.
+    chairman_suppress_slide: Option<u32>,
+    chairman_events: Vec<ChairmanNavigationEvent>,
 }
 
 impl AgentShow {
+    /// Обновить право председателя из авторизованной сессии Controller.
+    /// Смена epoch/show сбрасывает базовую позицию: старые наблюдения и
+    /// накопленные события не становятся командами новой власти.
+    pub(crate) fn set_chairman_authority(&mut self, authority: Option<ChairmanAuthorityState>) {
+        if self.chairman_authority == authority {
+            return;
+        }
+        self.chairman_authority = authority;
+        self.chairman_baseline = None;
+        self.chairman_sequence = 0;
+        self.chairman_suppress_slide = None;
+        self.chairman_events.clear();
+        if self
+            .chairman_authority
+            .as_ref()
+            .is_some_and(|authority| self.chairman_runtime_matches(authority))
+        {
+            self.chairman_baseline = self.status.current_slide;
+        }
+    }
+
+    /// События самостоятельной навигации, готовые к отправке Controller.
+    pub(crate) fn take_chairman_navigation(&mut self) -> Vec<ChairmanNavigationEvent> {
+        std::mem::take(&mut self.chairman_events)
+    }
+
+    fn chairman_runtime_matches(&self, authority: &ChairmanAuthorityState) -> bool {
+        let Some(current) = self.current.as_ref() else { return false };
+        !current.closing
+            && current.show_id == authority.show_id
+            && current.display_mode == DisplayMode::Native
+            && current.file.sha256.eq_ignore_ascii_case(&authority.presentation_sha256)
+            && self.status.phase == PresentationPhase::Shown
+            && self.status.show_id == authority.show_id
+            && self
+                .status
+                .file
+                .as_ref()
+                .is_some_and(|file| file.sha256.eq_ignore_ascii_case(&authority.presentation_sha256))
+    }
+
+    fn observe_chairman_position(&mut self, current: Option<u32>) {
+        let Some(authority) = self.chairman_authority.clone() else {
+            self.chairman_baseline = None;
+            return;
+        };
+        if !self.chairman_runtime_matches(&authority) {
+            self.chairman_baseline = None;
+            return;
+        }
+        let Some(current) = current else {
+            self.chairman_baseline = None;
+            return;
+        };
+        if self.desired_goto.is_some() || self.goto_in_flight.is_some() {
+            // Результат команды Controller не является самостоятельным выбором.
+            self.chairman_baseline = Some(current);
+            return;
+        }
+        if self.chairman_suppress_slide == Some(current) {
+            self.chairman_suppress_slide = None;
+            self.chairman_baseline = Some(current);
+            return;
+        }
+        if self
+            .chairman_suppress_slide
+            .is_some_and(|suppressed| suppressed != current)
+        {
+            self.chairman_suppress_slide = None;
+        }
+        match self.chairman_baseline {
+            None => self.chairman_baseline = Some(current),
+            Some(previous) if previous != current => {
+                self.chairman_sequence = self.chairman_sequence.saturating_add(1).max(1);
+                self.chairman_baseline = Some(current);
+                self.chairman_events.push(ChairmanNavigationEvent {
+                    show_id: authority.show_id,
+                    presentation_sha256: authority.presentation_sha256,
+                    slide: current,
+                    authority_epoch: authority.authority_epoch,
+                    sequence: self.chairman_sequence,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Сбросить состояние к Idle, сохранив монотонную версию. Иначе Controller
     /// отбросит подтверждённый Idle как устаревший и группа останется Closing.
     fn reset_status_preserving_seq(&mut self) {
@@ -336,6 +432,11 @@ impl AgentShow {
             focus_polled: Instant::now(),
             window_guard_at: Instant::now(),
             esc_at: None,
+            chairman_authority: None,
+            chairman_baseline: None,
+            chairman_sequence: 0,
+            chairman_suppress_slide: None,
+            chairman_events: Vec::new(),
         }
     }
 
@@ -2265,6 +2366,7 @@ impl AgentShow {
         if changed || self.goto_in_flight.is_none() {
             self.dirty = true;
         }
+        self.observe_chairman_position(current);
     }
 
     fn goto_completed(&mut self, gen: u64, request_id: u64, result: Result<(), String>) {
@@ -2288,6 +2390,12 @@ impl AgentShow {
                 Ok(()) if self.status.current_slide == Some(pending.slide) => None,
                 Ok(()) => Some("COM-переход завершён, но фактическая позиция не подтверждена".into()),
             };
+        }
+        if self.status.current_slide == Some(pending.slide) {
+            // Результат команды Controller не становится самостоятельной
+            // навигацией председателя.
+            self.chairman_suppress_slide = Some(pending.slide);
+            self.chairman_baseline = Some(pending.slide);
         }
         if self.desired_goto == Some(pending) && self.status.current_slide == Some(pending.slide) {
             self.desired_goto = None;
@@ -3089,6 +3197,90 @@ mod tests {
         assert!(show.goto_in_flight.is_none());
         assert_eq!(show.status.operation_id, 44);
         assert_eq!(show.status.error, None);
+    }
+
+    #[test]
+    fn chairman_navigation_is_emitted_only_for_independent_native_change() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        let authority = ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256.clone(),
+            authority_epoch: 5,
+        };
+        show.set_chairman_authority(Some(authority));
+        show.update_position(2, 10);
+        let events = show.take_chairman_navigation();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].show_id, 10);
+        assert_eq!(events[0].slide, 2);
+        assert_eq!(events[0].authority_epoch, 5);
+        assert_eq!(events[0].sequence, 1);
+        show.update_position(2, 10);
+        assert!(show.take_chairman_navigation().is_empty(), "повтор позиции не событие");
+        show.update_position(7, 10);
+        let events = show.take_chairman_navigation();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].slide, 7);
+        assert_eq!(events[0].sequence, 2);
+        show.set_chairman_authority(None);
+        show.update_position(8, 10);
+        assert!(show.take_chairman_navigation().is_empty(), "после отзыва событий нет");
+    }
+
+    #[test]
+    fn controller_goto_is_not_reported_as_chairman_navigation() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.set_chairman_authority(Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256.clone(),
+            authority_epoch: 3,
+        }));
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5 };
+        show.desired_goto = Some(request);
+        show.update_position(5, 10);
+        assert!(show.take_chairman_navigation().is_empty(), "команда Controller не событие");
+        show.goto_in_flight = Some(GotoFlight {
+            request,
+            com_gen: 10,
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        show.goto_completed(10, 44, Ok(()));
+        show.update_position(5, 10);
+        assert!(show.take_chairman_navigation().is_empty(), "поздний Pos команды подавлен");
+        show.update_position(6, 10);
+        let events = show.take_chairman_navigation();
+        assert_eq!(events.len(), 1, "после команды новая ручная навигация принимается");
+        assert_eq!(events[0].slide, 6);
+    }
+
+    #[test]
+    fn chairman_navigation_requires_exact_show_and_material_identity() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file);
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.set_chairman_authority(Some(ChairmanAuthorityState {
+            show_id: 99,
+            presentation_sha256: "b".repeat(64),
+            authority_epoch: 1,
+        }));
+        show.update_position(2, 10);
+        assert!(show.take_chairman_navigation().is_empty(), "чужой show/SHA не даёт события");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::jlog;
 use crate::fleet::protocol::{
-    FileMeta, PresentationFocus, PresentationPhase, PresentationStatus, ShowReturnPhase, ShowReturnState
+    ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta, PresentationFocus, PresentationPhase,
+    PresentationStatus, ShowReturnPhase, ShowReturnState
 };
 use crate::material::{DisplayMode, MaterialKind, ShowPosition};
 use std::collections::{BTreeMap, HashSet};
@@ -38,6 +39,22 @@ struct RetiredCloseState {
     operation_id: u64,
     sends: u8,
     retry_at: Option<Instant>
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlSource {
+    Operator,
+    Chairman(String)
+}
+
+#[derive(Clone, Debug)]
+pub struct ChairmanAuthority {
+    pub agent_id: String,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub material_sha256: String,
+    pub authority_epoch: u64,
+    pub last_sequence: u64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +155,8 @@ pub struct ParticipantSeed {
     pub agent_id: String,
     pub session_id: u64,
     pub show_id: u64,
-    pub slide_sync: bool
+    pub slide_sync: bool,
+    pub chairman_control: bool
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +178,8 @@ pub struct Participant {
     pub session_id: u64,
     pub show_id: u64,
     pub slide_sync: bool,
+    /// Agent поддерживает право самостоятельной навигации председателя.
+    pub chairman_control: bool,
     /// Способ показа, выбранный для этого участника. У локального Controller
     /// всегда Native; удалённые участники могут использовать Raster.
     pub display_mode: DisplayMode,
@@ -197,6 +217,7 @@ impl Participant {
             session_id: seed.session_id,
             show_id: seed.show_id,
             slide_sync: seed.slide_sync,
+            chairman_control: seed.chairman_control,
             display_mode,
             actual_display_mode: None,
             display_transition: None,
@@ -390,6 +411,10 @@ pub struct ShowCoordinator {
     retired_close_ops: BTreeMap<(String, u64), RetiredCloseState>,
     /// Текущая авторизованная сессия Agent. Статусы других сессий не применяются.
     authorized: BTreeMap<String, u64>,
+    /// Единственный председатель активного мероприятия.
+    chairman: Option<ChairmanAuthority>,
+    /// Монотонное поколение права управления; не связано с intent_seq позиции.
+    authority_epoch: u64,
     /// Выбранный оператором режим для следующего запуска. Не является режимом
     /// активной группы и не подменяет желаемые режимы участников.
     next_display_modes: BTreeMap<String, DisplayMode>
@@ -408,9 +433,230 @@ impl ShowCoordinator {
         self.local_selected = selected;
     }
 
+    pub fn control_source(&self) -> ControlSource {
+        match &self.chairman {
+            Some(chairman) => ControlSource::Chairman(chairman.agent_id.clone()),
+            None => ControlSource::Operator
+        }
+    }
+
+    pub fn chairman_state_for_agent(&self, agent_id: &str) -> Option<ChairmanAuthorityState> {
+        let chairman = self.chairman.as_ref()?;
+        if chairman.agent_id != agent_id
+            || self.authorized.get(agent_id) != Some(&chairman.session_id)
+        {
+            return None;
+        }
+        Some(ChairmanAuthorityState {
+            show_id: chairman.show_id,
+            presentation_sha256: chairman.material_sha256.clone(),
+            authority_epoch: chairman.authority_epoch
+        })
+    }
+
+    pub fn assign_chairman(&mut self, agent_id: &str) -> Result<(), String> {
+        let (session_id, show_id, material_sha256, already) = {
+            let active = self.active.as_ref().ok_or("нет активного мероприятия")?;
+            if active.closing {
+                return Err("мероприятие завершается".into());
+            }
+            if active.kind != Some(MaterialKind::PowerPoint) {
+                return Err("председатель поддерживается только для PowerPoint".into());
+            }
+            let not_raster: Vec<&str> = active
+                .participants
+                .values()
+                .filter(|participant| {
+                    participant.agent_id != agent_id
+                        && participant.agent_id != LOCAL_TARGET
+                        && participant.display_mode != DisplayMode::Raster
+                })
+                .map(|participant| participant.agent_id.as_str())
+                .collect();
+            if !not_raster.is_empty() {
+                return Err(format!(
+                    "сначала переведите остальных участников в Raster: {}",
+                    not_raster.join(", ")
+                ));
+            }
+            let participant = active
+                .participants
+                .get(agent_id)
+                .ok_or("Agent не участвует в активном мероприятии")?;
+            if agent_id == LOCAL_TARGET {
+                return Err("локальный Controller не может быть удалённым председателем".into());
+            }
+            if !participant.chairman_control {
+                return Err("Agent не поддерживает режим председателя".into());
+            }
+            if !participant.online {
+                return Err("Agent не подключён".into());
+            }
+            if self.authorized.get(agent_id) != Some(&participant.session_id) {
+                return Err("сессия Agent не авторизована".into());
+            }
+            if participant.locally_closed {
+                return Err("показ Agent локально закрыт; сначала восстановите его".into());
+            }
+            if participant.recovery.is_some() || participant.display_transition.is_some() {
+                return Err("Agent восстанавливается или переключает режим".into());
+            }
+            if participant.pending.is_some() || participant.inflight.is_some() {
+                return Err("у Agent есть незавершённая команда навигации".into());
+            }
+            if participant.phase != PresentationPhase::Shown {
+                return Err("фактический показ Agent ещё не подтверждён".into());
+            }
+            if participant.last_status_error.is_some() {
+                return Err("Native runtime Agent сообщил ошибку".into());
+            }
+            if participant.display_mode != DisplayMode::Native
+                || participant.actual_display_mode != Some(DisplayMode::Native)
+            {
+                return Err("председатель должен показывать PPTX в режиме Native".into());
+            }
+            if participant.show_id == 0
+                || participant.actual_show_id != Some(participant.show_id)
+                || participant.current_position != Some(active.target_slide)
+            {
+                return Err("Agent не находится на актуальной целевой позиции".into());
+            }
+            if !participant.actual_material.as_ref().is_some_and(|file| {
+                file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                    && file.size == active.material.size
+            }) {
+                return Err("фактический материал Agent не совпадает с активным PPTX".into());
+            }
+            let already = self.chairman.as_ref().is_some_and(|chairman| {
+                chairman.agent_id == agent_id
+                    && chairman.session_id == participant.session_id
+                    && chairman.show_id == participant.show_id
+                    && chairman.material_sha256.eq_ignore_ascii_case(&active.material.sha256)
+            });
+            (
+                participant.session_id,
+                participant.show_id,
+                active.material.sha256.clone(),
+                already
+            )
+        };
+        if already {
+            return Ok(());
+        }
+        self.revoke_chairman("назначен новый председатель");
+        self.authority_epoch = self.authority_epoch.saturating_add(1).max(1);
+        self.chairman = Some(ChairmanAuthority {
+            agent_id: agent_id.to_string(),
+            session_id,
+            show_id,
+            material_sha256,
+            authority_epoch: self.authority_epoch,
+            last_sequence: 0
+        });
+        jlog!(
+            "[ShowCoordinator] CHAIRMAN_ASSIGN agent={agent_id} session={session_id} show={show_id} epoch={}",
+            self.authority_epoch
+        );
+        Ok(())
+    }
+
+    /// Оператор немедленно забирает управление. Epoch увеличивается, поэтому
+    /// поздние события прежнего председателя уже не принимаются.
+    pub fn capture_control(&mut self) -> Result<(), String> {
+        if self.chairman.is_none() {
+            return Err("активного председателя нет".into());
+        }
+        self.revoke_chairman("управление перехвачено оператором");
+        Ok(())
+    }
+
+    fn revoke_chairman(&mut self, reason: &str) -> bool {
+        let Some(old) = self.chairman.take() else { return false };
+        self.authority_epoch = self.authority_epoch.saturating_add(1).max(1);
+        jlog!(
+            "[ShowCoordinator] CHAIRMAN_REVOKE agent={} epoch={} reason={reason}",
+            old.agent_id,
+            self.authority_epoch
+        );
+        true
+    }
+
+    /// Проверить, что право всё ещё относится к живому Native-показу.
+    pub fn validate_chairman(&mut self) -> Option<String> {
+        let reason = self.chairman_invalidation_reason();
+        if let Some(reason) = &reason {
+            self.revoke_chairman(reason);
+        }
+        reason
+    }
+
+    fn chairman_invalidation_reason(&self) -> Option<String> {
+        let chairman = self.chairman.as_ref()?;
+        let Some(active) = self.active.as_ref() else {
+            return Some("мероприятие завершено".into());
+        };
+        if active.closing {
+            return Some("мероприятие завершается".into());
+        }
+        if active.kind != Some(MaterialKind::PowerPoint) {
+            return Some("активный материал больше не PowerPoint".into());
+        }
+        if !chairman.material_sha256.eq_ignore_ascii_case(&active.material.sha256) {
+            return Some("материал мероприятия изменился".into());
+        }
+        let Some(participant) = active.participants.get(&chairman.agent_id) else {
+            return Some("председатель исключён из группы".into());
+        };
+        if !participant.chairman_control {
+            return Some("Agent больше не поддерживает председателя".into());
+        }
+        if !participant.online {
+            return Some("председатель потерял связь".into());
+        }
+        if self.authorized.get(&chairman.agent_id) != Some(&chairman.session_id)
+            || participant.session_id != chairman.session_id
+        {
+            return Some("сессия председателя больше не авторизована".into());
+        }
+        if participant.locally_closed {
+            return Some("председатель локально закрыл показ".into());
+        }
+        if participant.recovery.is_some() || participant.display_transition.is_some() {
+            return Some("председатель восстанавливается или переключает режим".into());
+        }
+        if participant.phase != PresentationPhase::Shown {
+            return Some("показ председателя не подтверждён".into());
+        }
+        if participant.display_mode != DisplayMode::Native
+            || participant.actual_display_mode != Some(DisplayMode::Native)
+        {
+            return Some("председатель больше не показывает Native".into());
+        }
+        if participant.show_id != chairman.show_id
+            || participant.actual_show_id != Some(chairman.show_id)
+        {
+            return Some("runtime председателя изменился".into());
+        }
+        if !participant.actual_material.as_ref().is_some_and(|file| {
+            file.sha256.eq_ignore_ascii_case(&chairman.material_sha256)
+                && file.size == active.material.size
+        }) {
+            return Some("материал фактического показа председателя изменился".into());
+        }
+        if participant.last_status_error.is_some() {
+            return Some("Native runtime председателя сообщил ошибку".into());
+        }
+        None
+    }
+
     /// Текущая авторизованная сессия Agent из реестра Controller.
     pub fn authorize_session(&mut self, agent_id: &str, session_id: u64) {
         self.authorized.insert(agent_id.to_string(), session_id);
+        if self.chairman.as_ref().is_some_and(|chairman| {
+            chairman.agent_id == agent_id && chairman.session_id != session_id
+        }) {
+            self.revoke_chairman("сессия председателя изменилась");
+        }
         if let Some(active) = self.active.as_mut() {
             let intent_seq = active.intent_seq;
             if let Some(participant) = active.participants.get_mut(agent_id) {
@@ -461,6 +707,7 @@ impl ShowCoordinator {
     /// Fleet-сервер остановлен: соединения больше не авторизованы, но сведения
     /// о возможных показах сохраняются до подтверждённого состояния.
     pub fn revoke_sessions(&mut self) {
+        self.revoke_chairman("авторизованные сессии отозваны");
         self.authorized.clear();
         if let Some(active) = self.active.as_mut() {
             for participant in active.participants.values_mut() {
@@ -556,6 +803,7 @@ impl ShowCoordinator {
         let ids: HashSet<String> = seeds.iter().map(|seed| seed.agent_id.clone()).collect();
         let kind = MaterialKind::from_name(&material.name);
         let mut plan = StartPlan::default();
+        self.revoke_chairman("материал или мероприятие изменены");
         if let Some(old) = self.active.take() {
             for (agent_id, mut participant) in old.participants {
                 // Open восстановления уже отправлен, но Agent ещё не подтвердил
@@ -648,6 +896,11 @@ impl ShowCoordinator {
             if mode == DisplayMode::Raster && !participant.slide_sync {
                 return Err("Agent не поддерживает абсолютную навигацию Raster".into());
             }
+        }
+        if mode == DisplayMode::Raster
+            && self.chairman.as_ref().is_some_and(|chairman| chairman.agent_id == agent_id)
+        {
+            self.revoke_chairman("председатель переключается в Raster");
         }
         // Режим активного показа и режим следующего запуска хранятся отдельно:
         // временное переключение во время мероприятия не меняет конфигурацию
@@ -982,6 +1235,7 @@ impl ShowCoordinator {
 
     pub fn close_active(&mut self) -> StartPlan {
         let mut plan = StartPlan::default();
+        self.revoke_chairman("мероприятие завершается");
         if let Some(active) = self.active.as_mut() {
             active.closing = true;
             active.intent_seq = active.intent_seq.saturating_add(1);
@@ -1117,6 +1371,9 @@ impl ShowCoordinator {
     }
 
     pub fn next(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
+        if self.chairman.is_some() {
+            return Err("управление у председателя; перехватите управление".into());
+        }
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         let target = active.target_slide
             .index()
@@ -1132,6 +1389,9 @@ impl ShowCoordinator {
     }
 
     pub fn prev(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
+        if self.chairman.is_some() {
+            return Err("управление у председателя; перехватите управление".into());
+        }
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         let target = active
             .target_slide
@@ -1148,6 +1408,9 @@ impl ShowCoordinator {
     }
 
     pub fn go_to(&mut self, number: u32, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
+        if self.chairman.is_some() {
+            return Err("управление у председателя; перехватите управление".into());
+        }
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -1158,7 +1421,7 @@ impl ShowCoordinator {
         if number == 0 || active.total_slides.is_some_and(|total| number > total) {
             return Err(format!("номер {} вне допустимого диапазона", if active.kind == Some(MaterialKind::Pdf) { "страницы" } else { "слайда" }));
         }
-        self.change_target(number, false, false, now, next_operation)
+        self.change_target(number, false, false, now, next_operation, None)
     }
 
     /// Ручная синхронизация может повторить восстановление или согласование
@@ -1259,7 +1522,7 @@ impl ShowCoordinator {
         // известная позиция уже совпадает: чёрный экран PowerPoint сохраняет
         // номер слайда, но не нормальное отображение. Локально закрытые показы
         // восстанавливаются через тот же recovery, остальные участники не перезапускаются.
-        self.change_target(number, true, true, now, next_operation)
+        self.change_target(number, true, true, now, next_operation, None)
     }
 
     fn change_target(
@@ -1268,7 +1531,8 @@ impl ShowCoordinator {
         only_out_of_sync: bool,
         force: bool,
         now: Instant,
-        next_operation: &mut dyn FnMut() -> u64
+        next_operation: &mut dyn FnMut() -> u64,
+        exclude_agent: Option<&str>
     ) -> Result<NavigationPlan, String> {
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         active.target_slide = ShowPosition::Indexed(number);
@@ -1277,6 +1541,11 @@ impl ShowCoordinator {
         let material_sha = active.material.sha256.clone();
         let mut plan = NavigationPlan::default();
         for participant in active.participants.values_mut() {
+            if exclude_agent == Some(participant.agent_id.as_str()) {
+                // Председатель уже показал эту позицию сам; обратный GoTo ему
+                // не отправляется даже при совпадении номера.
+                continue;
+            }
             if force
                 && participant.online
                 && participant.agent_id != LOCAL_TARGET
@@ -1378,6 +1647,61 @@ impl ShowCoordinator {
             }
         }
         Ok(plan)
+    }
+
+    /// Самостоятельная навигация председателя. Событие принимается только по
+    /// точной идентичности права и runtime; цель меняется через существующий
+    /// `change_target`, но самому председателю GoTo не отправляется.
+    pub fn on_chairman_navigation(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        event: &ChairmanNavigationEvent,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        if let Some(reason) = self.validate_chairman() {
+            return Err(reason);
+        }
+        let Some(active) = self.active.as_ref() else {
+            return Err("мероприятие завершено".into());
+        };
+        let Some(chairman) = self.chairman.as_ref() else {
+            return Err("управление принадлежит оператору".into());
+        };
+        if chairman.agent_id != agent_id
+            || chairman.session_id != session_id
+            || chairman.show_id != event.show_id
+            || chairman.authority_epoch != event.authority_epoch
+            || !chairman.material_sha256.eq_ignore_ascii_case(&event.presentation_sha256)
+            || !event.presentation_sha256.eq_ignore_ascii_case(&active.material.sha256)
+        {
+            return Err("событие председателя не соответствует текущей власти".into());
+        }
+        if event.slide == 0 || active.total_slides.is_some_and(|total| event.slide > total) {
+            return Err("позиция председателя вне диапазона".into());
+        }
+        if event.sequence <= chairman.last_sequence {
+            // Повтор или запоздавшее событие прежнего наблюдения.
+            return Ok(NavigationPlan::default());
+        }
+        let sequence = event.sequence;
+        let slide = event.slide;
+        if let Some(chairman) = self.chairman.as_mut() {
+            chairman.last_sequence = sequence;
+        }
+        if let Some(active) = self.active.as_mut() {
+            if let Some(participant) = active.participants.get_mut(agent_id) {
+                participant.current_position = Some(ShowPosition::Indexed(slide));
+                participant.pending = None;
+                participant.inflight = None;
+            }
+        }
+        jlog!(
+            "[ShowCoordinator] CHAIRMAN_NAV agent={agent_id} slide={slide} epoch={} seq={sequence}",
+            event.authority_epoch
+        );
+        self.change_target(slide, false, false, now, next_operation, Some(agent_id))
     }
 
     #[cfg(test)]
@@ -2532,6 +2856,9 @@ impl ShowCoordinator {
     }
 
     pub fn remove_agent(&mut self, agent_id: &str) {
+        if self.chairman.as_ref().is_some_and(|chairman| chairman.agent_id == agent_id) {
+            self.revoke_chairman("председатель удалён из участников");
+        }
         self.authorized.remove(agent_id);
         self.selected_targets.remove(agent_id);
         if let Some(active) = self.active.as_mut() {
@@ -2545,6 +2872,11 @@ impl ShowCoordinator {
     }
 
     pub fn on_offline(&mut self, agent_id: &str, session_id: u64) {
+        if self.chairman.as_ref().is_some_and(|chairman| {
+            chairman.agent_id == agent_id && chairman.session_id == session_id
+        }) {
+            self.revoke_chairman("председатель потерял связь");
+        }
         if let Some(active) = self.active.as_mut() {
             if let Some(participant) = active.participants.get_mut(agent_id) {
                 if participant.session_id == session_id {
@@ -2781,7 +3113,7 @@ mod tests {
     }
 
     fn seed(id: &str, show_id: u64) -> ParticipantSeed {
-        ParticipantSeed { agent_id: id.into(), session_id: 1, show_id, slide_sync: true }
+        ParticipantSeed { agent_id: id.into(), session_id: 1, show_id, slide_sync: true, chairman_control: false }
     }
 
     fn coordinator(two: bool) -> ShowCoordinator {
@@ -3271,6 +3603,7 @@ mod tests {
             session_id: 0,
             show_id,
             slide_sync: true,
+            chairman_control: false,
         }
     }
 
@@ -3480,7 +3813,7 @@ mod tests {
         let mut c = coordinator(false);
         c.start(2, file(), vec![
             seed("a", 10),
-            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true },
+            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true, chairman_control: false },
         ]);
         let now = Instant::now();
         c.on_local_position(49, PresentationPhase::Shown, Some(8), Some(10), now);
@@ -3515,7 +3848,7 @@ mod tests {
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![
             seed("a", 10),
-            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true },
+            ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id: 50, slide_sync: true, chairman_control: false },
         ]);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -3600,7 +3933,7 @@ mod tests {
     }
 
     fn local_seed(show_id: u64) -> ParticipantSeed {
-        ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id, slide_sync: true }
+        ParticipantSeed { agent_id: LOCAL_TARGET.into(), session_id: 0, show_id, slide_sync: true, chairman_control: false }
     }
 
     #[test]
@@ -5324,6 +5657,236 @@ mod tests {
             command.agent_id == "a" && command.show_id == 10 && command.session_id == 2
         }), "поздний Raster Open получает Close");
         assert!(c.recover_open(&request, now, &mut next).open.is_empty());
+    }
+
+    fn chairman_seed(id: &str, show_id: u64) -> ParticipantSeed {
+        ParticipantSeed {
+            agent_id: id.into(),
+            session_id: 1,
+            show_id,
+            slide_sync: true,
+            chairman_control: true,
+        }
+    }
+
+    fn chairman_group() -> (ShowCoordinator, Instant) {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), seed("b", 20)],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Raster),
+            ])
+        );
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        (c, now)
+    }
+
+    fn chairman_event(epoch: u64, sequence: u64, slide: u32) -> ChairmanNavigationEvent {
+        ChairmanNavigationEvent {
+            show_id: 10,
+            presentation_sha256: file().sha256,
+            slide,
+            authority_epoch: epoch,
+            sequence,
+        }
+    }
+
+    #[test]
+    fn stage7_chair_assignment_requires_native_ready_and_capability() {
+        let (mut c, now) = chairman_group();
+        let mut next = || 1;
+        assert!(c.assign_chairman("b").is_err(), "без capability нельзя");
+        assert!(c.assign_chairman("missing").is_err());
+        c.on_status("a", &status(10, 2, 0, 2), now);
+        assert!(c.assign_chairman("a").is_err(), "не на целевой позиции");
+        c.go_to(2, now, &mut next).unwrap();
+        c.assign_chairman("a").unwrap();
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        let state = c.chairman_state_for_agent("a").unwrap();
+        assert_eq!(state.show_id, 10);
+        assert_eq!(state.authority_epoch, 1);
+        assert!(c.chairman_state_for_agent("b").is_none());
+        let mut local = ShowCoordinator::default();
+        local.start(1, file(), vec![chairman_seed("a", 10), show_coordinator_local_seed(50)]);
+        local.on_status("a", &status(10, 1, 0, 1), now);
+        local.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        assert!(local.assign_chairman(LOCAL_TARGET).is_err());
+        let mut pdf = ShowCoordinator::default();
+        pdf.start(
+            1,
+            FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pdf".into() },
+            vec![chairman_seed("a", 10)]
+        );
+        assert!(pdf.assign_chairman("a").is_err());
+
+        let mut mixed = ShowCoordinator::default();
+        mixed.start_with_modes(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), seed("b", 20)],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Native),
+            ])
+        );
+        mixed.authorize_session("a", 1);
+        mixed.authorize_session("b", 1);
+        mixed.on_status("a", &status(10, 1, 0, 1), now);
+        mixed.on_status("b", &status(20, 1, 0, 1), now);
+        let error = mixed.assign_chairman("a").unwrap_err();
+        assert!(error.contains("Raster"), "остальные участники должны быть Raster: {error}");
+    }
+
+    #[test]
+    fn stage7_chair_navigation_updates_group_without_reverse_goto() {
+        let (mut c, now) = chairman_group();
+        c.assign_chairman("a").unwrap();
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 4000;
+        let mut next = || { id += 1; id };
+        let plan = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 1, 3), now, &mut next)
+            .unwrap();
+        assert!(plan.commands.iter().all(|command| command.agent_id == "b"),
+            "председатель не получает обратный GoTo");
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, 3);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+        assert_eq!(c.sync_summary(), Some((1, 2)));
+        let mut confirmed = status(10, 3, 0, 2);
+        confirmed.session_id = 1;
+        let repeat = c.on_status("a", &confirmed, now);
+        assert!(repeat.commands.is_empty(), "подтверждение статуса не создаёт команду");
+        assert!(c.chairman_state_for_agent("a").is_some());
+    }
+
+    #[test]
+    fn stage7_chair_ordinary_agent_and_stale_epoch_do_not_change_target() {
+        let (mut c, now) = chairman_group();
+        let mut id = 4100;
+        let mut next = || { id += 1; id };
+        c.assign_chairman("a").unwrap();
+        let mut old_epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let before = c.active().unwrap().target_slide;
+        assert!(c
+            .on_chairman_navigation("b", 1, &chairman_event(old_epoch, 1, 5), now, &mut next)
+            .is_err());
+        let mut wrong_sha = chairman_event(old_epoch, 1, 5);
+        wrong_sha.presentation_sha256 = "b".repeat(64);
+        assert!(c
+            .on_chairman_navigation("a", 1, &wrong_sha, now, &mut next)
+            .is_err());
+        let mut wrong_show = chairman_event(old_epoch, 1, 5);
+        wrong_show.show_id = 99;
+        assert!(c
+            .on_chairman_navigation("a", 1, &wrong_show, now, &mut next)
+            .is_err());
+        assert_eq!(c.active().unwrap().target_slide, before);
+        c.capture_control().unwrap();
+        old_epoch = 1;
+        assert!(c
+            .on_chairman_navigation("a", 1, &chairman_event(old_epoch, 2, 6), now, &mut next)
+            .is_err());
+        assert_eq!(c.active().unwrap().target_slide, before, "старый epoch игнорируется");
+        assert_eq!(c.control_source(), ControlSource::Operator);
+    }
+
+    #[test]
+    fn stage7_chair_capture_restores_operator_navigation_and_epoch_is_monotonic() {
+        let (mut c, now) = chairman_group();
+        let mut id = 4200;
+        let mut next = || { id += 1; id };
+        c.assign_chairman("a").unwrap();
+        let first_epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        assert!(c.next(now, &mut next).is_err());
+        assert!(c.prev(now, &mut next).is_err());
+        assert!(c.go_to(2, now, &mut next).is_err());
+        assert!(c.synchronize(now, &mut next).is_ok(), "ручная синхронизация разрешена");
+        c.capture_control().unwrap();
+        let before = c.active().unwrap().target_slide;
+        c.go_to(2, now, &mut next).unwrap();
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+        // Ручная команда ещё не подтверждена; для проверки нового назначения
+        // завершаем её так, как это сделал бы подтверждённый статус.
+        {
+            let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+            participant.pending = None;
+            participant.inflight = None;
+            participant.current_position = Some(ShowPosition::Indexed(2));
+        }
+        c.assign_chairman("a").unwrap();
+        let second_epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        assert!(second_epoch > first_epoch + 1, "отзыв и назначение увеличивают поколение");
+        assert!(c
+            .on_chairman_navigation("a", 1, &chairman_event(first_epoch, 3, 7), now, &mut next)
+            .is_err());
+        assert_ne!(c.active().unwrap().target_slide, ShowPosition::Indexed(7));
+        assert_eq!(before, ShowPosition::Indexed(1));
+    }
+
+    #[test]
+    fn stage7_chair_revokes_on_offline_error_local_exit_material_and_close() {
+        let (mut c, now) = chairman_group();
+        c.assign_chairman("a").unwrap();
+        c.on_offline("a", 1);
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        c.authorize_session("a", 2);
+        c.on_status("a", &status(10, 1, 0, 2), now);
+        assert_eq!(c.control_source(), ControlSource::Operator, "reconnect не возвращает власть");
+
+        let (mut error, now) = chairman_group();
+        error.assign_chairman("a").unwrap();
+        let mut failed = status(10, 1, 0, 2);
+        failed.error = Some("Native runtime error".into());
+        error.on_status("a", &failed, now);
+        assert!(error.validate_chairman().is_some());
+        assert_eq!(error.control_source(), ControlSource::Operator);
+
+        let (mut local, now) = chairman_group();
+        local.assign_chairman("a").unwrap();
+        local.on_status("a", &idle_without_file(10, 0, 2), now);
+        local.validate_chairman();
+        assert_eq!(local.control_source(), ControlSource::Operator);
+
+        let (mut material, _) = chairman_group();
+        material.assign_chairman("a").unwrap();
+        material.start(2, other_file(), vec![chairman_seed("a", 30)]);
+        assert_eq!(material.control_source(), ControlSource::Operator);
+
+        let (mut closed, _) = chairman_group();
+        closed.assign_chairman("a").unwrap();
+        closed.close_active();
+        assert_eq!(closed.control_source(), ControlSource::Operator);
+    }
+
+    #[test]
+    fn stage7_chair_arbitrary_slide_jump_and_fast_changes_use_latest_target() {
+        let (mut c, now) = chairman_group();
+        c.assign_chairman("a").unwrap();
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 4300;
+        let mut next = || { id += 1; id };
+        let first = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 1, 10), now, &mut next)
+            .unwrap();
+        assert!(first.commands.iter().all(|command| command.agent_id == "b"));
+        assert_eq!(first.commands[0].position, 10);
+        let back = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 2, 3), now, &mut next)
+            .unwrap();
+        assert!(back.commands.iter().all(|command| command.agent_id == "b"));
+        assert_eq!(back.commands[0].position, 3);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+        assert!(c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 2, 10), now, &mut next)
+            .is_ok_and(|plan| plan.commands.is_empty()), "устаревшая последовательность не применяется");
     }
 
     #[test]

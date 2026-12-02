@@ -1,4 +1,4 @@
-//! Рабочее место технического оператора (этап 5.2.2).
+﻿//! Рабочее место технического оператора (этап 5.2.2).
 //!
 //! Окно — отдельный immediate viewport того же `App`: команды, сеть, COM и
 //! предпросмотр остаются в одном Controller. `ShowCoordinator` остаётся
@@ -360,6 +360,38 @@ fn sync_color(state: SlideSyncState) -> Color32 {
     }
 }
 
+/// Небольшая корона председателя, нарисованная средствами темы. Отдельный
+/// Unicode-символ не используется: проверка интерфейса запрещает такие значки.
+fn chairman_crown(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(13.0, 11.0), egui::Sense::hover());
+    let color = ui_accent();
+    let painter = ui.painter();
+    let left = rect.left();
+    let right = rect.right();
+    let top = rect.top();
+    let bottom = rect.bottom();
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(left, bottom - 4.0), egui::pos2(right, bottom)),
+        1.0,
+        color,
+    );
+    for (center, half) in [
+        (left + 2.5, 2.5),
+        ((left + right) * 0.5, 3.0),
+        (right - 2.5, 2.5),
+    ] {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(center - half, bottom - 3.0),
+                egui::pos2(center, top),
+                egui::pos2(center + half, bottom - 3.0),
+            ],
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
+}
+
 fn sync_label(state: SlideSyncState) -> &'static str {
     match state {
         SlideSyncState::Synchronized => "синхронизирован",
@@ -390,6 +422,8 @@ struct ParticipantView {
     focus: PresentationFocus,
     locally_closed: bool,
     recovering: bool,
+    chairman: bool,
+    chairman_capable: bool,
     error: Option<String>,
     retired: bool,
 }
@@ -406,6 +440,7 @@ struct GroupView {
     participants: Vec<ParticipantView>,
     retired: Vec<ParticipantView>,
     synced: Option<(usize, usize)>,
+    chairman_name: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -452,6 +487,10 @@ impl App {
 
     fn operator_group_view(&self) -> Option<GroupView> {
         let active = self.show_control.active()?;
+        let chairman_id = match self.show_control.control_source() {
+            crate::show_coordinator::ControlSource::Chairman(agent_id) => Some(agent_id),
+            crate::show_coordinator::ControlSource::Operator => None,
+        };
         let mut participants = Vec::new();
         for participant in active.participants.values() {
             let name = if participant.agent_id == LOCAL_TARGET {
@@ -489,6 +528,8 @@ impl App {
                 focus: participant.focus,
                 locally_closed: participant.locally_closed,
                 recovering: participant.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
+                chairman: chairman_id.as_deref() == Some(participant.agent_id.as_str()),
+                chairman_capable: participant.chairman_control,
                 error,
                 retired: false,
             });
@@ -522,6 +563,8 @@ impl App {
                     focus: p.focus,
                     locally_closed: p.locally_closed,
                     recovering: p.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
+                    chairman: false,
+                    chairman_capable: p.chairman_control,
                     error: p
                         .pending
                         .as_ref()
@@ -531,6 +574,19 @@ impl App {
                 }
             })
             .collect();
+        let chairman_name = chairman_id.as_ref().and_then(|agent_id| {
+            participants
+                .iter()
+                .find(|participant| &participant.agent_id == agent_id)
+                .map(|participant| participant.name.clone())
+                .or_else(|| {
+                    self.fleet
+                        .registry
+                        .get(agent_id)
+                        .map(|record| record.name.clone())
+                })
+                .or_else(|| Some(agent_id.clone()))
+        });
         Some(GroupView {
             group_id: active.group_id,
             material: active.material.name.clone(),
@@ -542,6 +598,7 @@ impl App {
             participants,
             retired,
             synced: self.show_control.sync_summary(),
+            chairman_name,
         })
     }
 
@@ -768,6 +825,7 @@ impl App {
         });
         let mut bulk_mode: Option<crate::material::DisplayMode> = None;
         let mut mode_action: Option<(String, crate::material::DisplayMode, bool)> = None;
+        let mut chairman_action: Option<String> = None;
         let mut records = self.fleet.registry.agents().to_vec();
         if let Some(group) = &group {
             for participant in &group.participants {
@@ -1007,6 +1065,32 @@ impl App {
                                     ui.label(RichText::new("Raster недоступен").size(9.0).color(ui_muted()));
                                 }
                             });
+                            let chairman_group = participating
+                                && group.as_ref().and_then(|group| group.kind)
+                                    == Some(crate::material::MaterialKind::PowerPoint);
+                            if chairman_group && participant.is_some_and(|p| p.chairman_capable) {
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(chairman) = participant.filter(|p| p.chairman) {
+                                        let slide = chairman
+                                            .actual
+                                            .and_then(crate::material::ShowPosition::index)
+                                            .map_or_else(|| "?".to_string(), |slide| slide.to_string());
+                                        chairman_crown(ui);
+                                        ui.label(
+                                            RichText::new(format!("Председатель · слайд {slide} · Native"))
+                                                .size(10.0)
+                                                .strong()
+                                                .color(ui_accent()),
+                                        );
+                                    } else if ui
+                                        .add(cbutton("Назначить председателем", GRAY))
+                                        .on_hover_text("Передать навигацию этому Native Agent")
+                                        .clicked()
+                                    {
+                                        chairman_action = Some(record.agent_id.clone());
+                                    }
+                                });
+                            }
                             if let Some(participant) = participant {
                                 self.operator_device_participant(ui, participant, group.as_ref());
                             }
@@ -1079,6 +1163,9 @@ impl App {
             });
         if let Some((agent_id, mode, active)) = mode_action {
             self.apply_agent_display_mode(&agent_id, mode, active);
+        }
+        if let Some(agent_id) = chairman_action {
+            self.show_assign_chairman(&agent_id);
         }
         self.operator_diagnostics(ui, group.as_ref());
     }
@@ -1750,6 +1837,21 @@ impl App {
             return;
         };
         self.operator_preview_status(ui, group);
+        let chairman_active = group.chairman_name.is_some();
+        ui.horizontal_wrapped(|ui| {
+            let source = if let Some(name) = &group.chairman_name {
+                format!("Управление: председатель {name}")
+            } else {
+                "Управление: оператор".to_string()
+            };
+            if chairman_active {
+                chairman_crown(ui);
+            }
+            ui.label(RichText::new(source).size(10.5).strong().color(if chairman_active { ui_accent() } else { ui_muted() }));
+            if chairman_active && ui.add(cbutton("Перехватить управление", GREEN)).clicked() {
+                self.show_capture_control();
+            }
+        });
         let target = group.target;
         let total = self.operator_total(group);
         let mut nav = None;
@@ -1760,6 +1862,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let enabled = !group.closing
+                && !chairman_active
                 && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
             if ui
                 .add_enabled(enabled && target > 1, cbutton("«", GRAY))
@@ -1832,7 +1935,7 @@ impl App {
             self.operator.goto_error = None;
             self.show_go_to(number);
         }
-        if handle_keys {
+        if handle_keys && !chairman_active {
             self.operator_handle_keys_idle(ui.ctx(), group);
         }
         ui.add_space(2.0);
@@ -2357,7 +2460,7 @@ impl App {
                         ui_muted()
                     },
                 );
-                if response.clicked() {
+                if response.clicked() && group.chairman_name.is_none() {
                     clicked = Some(slide);
                 }
             }
@@ -2441,6 +2544,7 @@ mod tests {
                 session_id: 1,
                 show_id: 100 + index as u64,
                 slide_sync: true,
+            chairman_control: false,
             })
             .collect();
         let handles = seeds
@@ -2737,6 +2841,7 @@ mod tests {
             session_id: 1,
             show_id: 11,
             slide_sync: true,
+            chairman_control: false,
         }];
         let _ = show.start(1, meta(SHA), seeds);
         let mut timer = OperatorTimer::default();
@@ -2766,6 +2871,7 @@ mod tests {
             session_id: 2,
             show_id: 22,
             slide_sync: true,
+            chairman_control: false,
         }];
         let _ = show.start(2, meta(SHA), seeds);
         timer.tick(&show, t0 + Duration::from_secs(20));
@@ -3278,6 +3384,7 @@ mod tests {
                 session_id: 0,
                 show_id: 600,
                 slide_sync: true,
+            chairman_control: false,
             }],
         );
         assert!(plan.close.is_empty());
@@ -3296,6 +3403,7 @@ mod tests {
                 session_id: 1,
                 show_id: 700,
                 slide_sync: true,
+            chairman_control: false,
             }],
         );
         app.preview.select_material(&"a".repeat(64), "photo.png", "photo.png");

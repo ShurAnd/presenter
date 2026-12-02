@@ -247,10 +247,25 @@ impl AgentApp {
             }
         }
         self.poll_cache_clear(ctx);
+        let chairman_authority = if self.fleet.agent.state == AgentLinkState::Connected {
+            self.fleet.agent.handle.as_ref().and_then(|handle| handle.chairman_authority())
+        } else {
+            None
+        };
+        self.show.set_chairman_authority(chairman_authority);
         self.show.poll(ctx);
         if self.show.take_dirty() {
             if let Some(agent) = self.fleet.agent.handle.as_ref() {
                 agent.publish_presentation(self.show.status().clone());
+            }
+        }
+        let chairman_navigation = self.show.take_chairman_navigation();
+        if let Some(agent) = self.fleet.agent.handle.as_ref() {
+            for event in chairman_navigation {
+                if let Err(error) = agent.send_chairman_navigation(event) {
+                    jlog!("[FleetAgent] CHAIRMAN_NAVIGATION_DROP reason={error}");
+                    break;
+                }
             }
         }
         let released = self.show.take_released();

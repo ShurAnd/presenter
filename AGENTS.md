@@ -62,6 +62,7 @@ PowerPoint по командам Controller.
 | Профили и пути данных | `src/profile.rs`, `src/config.rs` |
 | Предпросмотр оператора (этап 5.2.1) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Raster: подготовка, передача, показ, режимы и восстановление (7.IMG.2–7.IMG.5) | `src/raster.rs`, `src/fleet/raster.rs`, `src/fleet/sync.rs`, `src/fleet/transfer.rs`, `src/agent_raster.rs`, `src/agent_show.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs` |
+| Режим председателя (7.CHAIR.1) | `src/show_coordinator.rs`, `src/agent_show.rs`, `src/fleet/protocol.rs`, `src/fleet/agent.rs`, `src/fleet/controller.rs`, `src/ui_fleet.rs`, `src/ui_operator.rs`, `src/ui.rs` |
 | Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
@@ -192,6 +193,9 @@ PowerPoint по командам Controller.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
   передача и manifest 7.IMG.2, RasterRuntime и протокол 7.IMG.3, индивидуальные
   режимы и переходы 7.IMG.4, проверки и точки интеграции 7.IMG.5.
+- `docs/design/STAGE7_CHAIR_PROGRESS.md` — режим председателя 7.CHAIR.1:
+  authority_epoch, событие самостоятельной навигации, групповая рассылка и
+  точки интеграции 7.CHAIR.2.
 - `docs/testing/STAGE5_2_3.md` — испытания 5.2.3 и честный список SKIP.
 - `docs/testing/FLEET_LAB.md` — локальный стенд и ручные сценарии.
 - `docs/backlog.md` — технический долг и открытые задачи.
@@ -340,6 +344,17 @@ PowerPoint по командам Controller.
   после Escape и ручная синхронизация используют тот же recovery; Native, PDF и
   изображения не менялись. Целевые тесты PASS; визуальный smoke — ручная
   проверка. Подробности — `docs/design/STAGE7_IMG_PROGRESS.md`.
+- 7.CHAIR.1 реализует одного председателя на Native PPTX: `ChairmanAuthority`
+  с монотонным `authority_epoch`, capability `chairman_control`, отдельное
+  событие `ChairmanNavigation` с абсолютным SlideIndex, проверку сессии/show/
+  SHA-256/epoch/sequence и групповую рассылку через существующий
+  `change_target` с явным исключением председателя. Оператор видит источник
+  управления, назначает председателя и перехватывает управление; обычная
+  навигация координатора при активном председателе отклоняется. Право
+  отзывается при offline/Escape/ошибке/смене материала/закрытии/исключении.
+  Автоматическая смена председателя и независимые группы — 7.CHAIR.2.
+  Protocol 4, `.fleet` 2 и 3.2.0 сохранены; визуальный smoke — ручная проверка.
+  Подробности — `docs/design/STAGE7_CHAIR_PROGRESS.md`.
 
 ## Правила разработки
 

@@ -165,6 +165,7 @@ impl App {
                     self.fleet.registry.mark_all_offline("сервер недоступен");
                     self.fleet.controller.control_pending.clear();
                     self.fleet.controller.pending_presentations.clear();
+                    self.fleet.controller.chairman_states.clear();
                     self.show_control.revoke_sessions();
                     self.fleet.controller.handle = None;
                     self.fleet.controller.rx = None;
@@ -174,11 +175,15 @@ impl App {
                     self.fleet.registry.mark_all_offline("сервер остановлен");
                     self.fleet.controller.control_pending.clear();
                     self.fleet.controller.pending_presentations.clear();
+                    self.fleet.controller.chairman_states.clear();
                     self.show_control.revoke_sessions();
                     self.fleet.controller.handle = None;
                     self.fleet.controller.rx = None;
                 }
                 FleetEvent::AgentUpsert(rec) => {
+                    if self.fleet.controller.chairman_states.get(&rec.agent_id).is_some_and(|(session, _)| *session != rec.session_id) {
+                        self.fleet.controller.chairman_states.remove(&rec.agent_id);
+                    }
                     self.show_control.authorize_session(&rec.agent_id, rec.session_id);
                     // Ожидание прошлой сессии не должно перекрывать фактическое
                     // состояние после reconnect; ожидания новой сессии сохраняются.
@@ -203,6 +208,7 @@ impl App {
                         }
                     }
                     self.show_control.on_offline(&agent_id, session_id);
+                    self.fleet.controller.chairman_states.remove(&agent_id);
                     jlog!("[FleetController] REGISTRY_OFFLINE id={agent_id} session={session_id} reason={error}");
                 }
                 FleetEvent::AgentRejected { agent_id, name, address, reason, incompatible } => {
@@ -218,6 +224,7 @@ impl App {
                     self.fleet.controller.selected.remove(&agent_id);
                     self.fleet.controller.presentations.remove(&agent_id);
                     self.fleet.controller.pending_presentations.retain(|(id, _), _| id != &agent_id);
+                    self.fleet.controller.chairman_states.remove(&agent_id);
                     self.fleet.controller.control_pending.retain(|key| !key.ends_with(&format!(":{agent_id}")));
                     jlog!("[FleetController] Устройство удалено из реестра: {agent_id}");
                 }
@@ -280,6 +287,48 @@ impl App {
                             self.ui.status = format!("Возврат отклонён: {error}");
                             jlog!("[FleetController] SHOW_RETURN_REJECTED agent={agent_id} session={session_id} show={show_id} intent={intent_seq} reason={error}");
                         }
+                    }
+                }
+                FleetEvent::ChairmanNavigation { agent_id, session_id, event } => {
+                    let current = self
+                        .fleet
+                        .registry
+                        .agents()
+                        .iter()
+                        .find(|agent| agent.agent_id == agent_id)
+                        .map(|agent| agent.session_id);
+                    if current == Some(session_id) {
+                        let now = Instant::now();
+                        let mut next = || next_presentation_id();
+                        match self.show_control.on_chairman_navigation(
+                            &agent_id,
+                            session_id,
+                            &event,
+                            now,
+                            &mut next
+                        ) {
+                            Ok(plan) => {
+                                self.dispatch_navigation_plan(plan);
+                                self.ui.status = format!(
+                                    "Председатель: слайд {}",
+                                    event.slide
+                                );
+                            }
+                            Err(error) => {
+                                jlog!(
+                                    "[FleetController] CHAIRMAN_NAV_REJECTED agent={agent_id} session={session_id} show={} slide={} epoch={} seq={} reason={error}",
+                                    event.show_id,
+                                    event.slide,
+                                    event.authority_epoch,
+                                    event.sequence
+                                );
+                                self.ui.status = format!("Навигация председателя отклонена: {error}");
+                            }
+                        }
+                    } else {
+                        jlog!(
+                            "[FleetController] STALE_CHAIRMAN_NAV agent={agent_id} session={session_id} current={current:?}"
+                        );
                     }
                 }
                 FleetEvent::PresentationState { agent_id, status } => {
@@ -401,6 +450,7 @@ impl App {
         self.fleet_recovery_tick();
         self.fleet_presentation_pending_tick();
         self.fleet_return_tick();
+        self.fleet_chairman_tick();
         if self.fleet.controller.handle.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -830,6 +880,7 @@ impl App {
                 session_id: agent.session_id,
                 show_id: next_presentation_id(),
                 slide_sync: agent.capabilities.slide_sync,
+                chairman_control: agent.capabilities.supports_chairman_control(),
             });
             modes.insert(agent.agent_id.clone(), mode);
         }
@@ -840,6 +891,7 @@ impl App {
                 session_id: 0,
                 show_id: self.session.show_gen.saturating_add(1),
                 slide_sync: true,
+                chairman_control: false,
             });
         }
         if seeds.is_empty() {
@@ -1708,6 +1760,26 @@ impl App {
         }
     }
 
+    pub(crate) fn show_assign_chairman(&mut self, agent_id: &str) {
+        match self.show_control.assign_chairman(agent_id) {
+            Ok(()) => {
+                self.ui.status = format!("Председателем назначен {agent_id}");
+                self.fleet_chairman_tick();
+            }
+            Err(error) => self.ui.status = format!("Нельзя назначить председателя: {error}"),
+        }
+    }
+
+    pub(crate) fn show_capture_control(&mut self) {
+        match self.show_control.capture_control() {
+            Ok(()) => {
+                self.ui.status = "Управление возвращено оператору".into();
+                self.fleet_chairman_tick();
+            }
+            Err(error) => self.ui.status = error,
+        }
+    }
+
     pub(crate) fn show_restore_agent(&mut self, agent_id: &str) {
         match self.show_control.restore_agent(agent_id) {
             Ok(plan) => {
@@ -1723,6 +1795,9 @@ impl App {
         let now = Instant::now();
         self.show_control.expire(now);
         self.show_control.expire_transitions(now);
+        if let Some(reason) = self.show_control.validate_chairman() {
+            self.ui.status = format!("Управление возвращено оператору: {reason}");
+        }
         let mut next = || next_presentation_id();
         let transition_nav = self.show_control.sync_transition_targets(now, &mut next);
         self.dispatch_navigation_plan(transition_nav);
@@ -1926,6 +2001,40 @@ impl App {
             }
             if handle.send_show_return(record.agent_id.clone(), record.session_id, state.clone()).is_ok() {
                 self.fleet.controller.return_states.insert(record.agent_id, (record.session_id, state));
+            }
+        }
+    }
+
+    fn fleet_chairman_tick(&mut self) {
+        if let Some(reason) = self.show_control.validate_chairman() {
+            self.ui.status = format!("Управление возвращено оператору: {reason}");
+        }
+        let Some(handle) = self.fleet.controller.handle.as_ref() else {
+            self.fleet.controller.chairman_states.clear();
+            return;
+        };
+        let records = self.fleet.registry.agents().to_vec();
+        let known: std::collections::HashSet<String> = records.iter().map(|record| record.agent_id.clone()).collect();
+        self.fleet.controller.chairman_states.retain(|agent_id, _| known.contains(agent_id));
+        for record in records {
+            if record.state != AgentConnectionState::Online || !record.capabilities.supports_chairman_control() {
+                self.fleet.controller.chairman_states.remove(&record.agent_id);
+                continue;
+            }
+            let state = self.show_control.chairman_state_for_agent(&record.agent_id);
+            if state.is_none() && !self.fleet.controller.chairman_states.contains_key(&record.agent_id) {
+                continue;
+            }
+            if self.fleet.controller.chairman_states.get(&record.agent_id)
+                == Some(&(record.session_id, state.clone()))
+            {
+                continue;
+            }
+            if handle
+                .send_chairman_authority(record.agent_id.clone(), record.session_id, state.clone())
+                .is_ok()
+            {
+                self.fleet.controller.chairman_states.insert(record.agent_id, (record.session_id, state));
             }
         }
     }

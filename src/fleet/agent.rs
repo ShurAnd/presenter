@@ -184,6 +184,8 @@ pub struct AgentHandle {
     session_id: Arc<std::sync::atomic::AtomicU64>,
     cache_jobs: Option<tokio::sync::mpsc::UnboundedSender<CacheJob>>,
     rejections: tokio::sync::mpsc::UnboundedSender<AgentToController>,
+    /// Право председателя, выданное текущей авторизованной сессией.
+    chairman_authority: Arc<std::sync::Mutex<Option<(u64, super::protocol::ChairmanAuthorityState)>>>,
 }
 
 impl AgentHandle {
@@ -265,6 +267,32 @@ impl AgentHandle {
             return Err("нет связи с Controller".into());
         }
         self.rejections.send(AgentToController::ShowReturnRequest { session_id, show_id, intent_seq })
+            .map_err(|_| "сетевой клиент Agent остановлен".to_string())
+    }
+
+    pub fn chairman_authority(&self) -> Option<super::protocol::ChairmanAuthorityState> {
+        let session_id = self.current_session();
+        if session_id == 0 {
+            return None;
+        }
+        self.chairman_authority
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|(session, _)| *session == session_id)
+            .map(|(_, state)| state.clone())
+    }
+
+    pub fn send_chairman_navigation(
+        &self,
+        event: super::protocol::ChairmanNavigationEvent
+    ) -> Result<(), String> {
+        let session_id = self.current_session();
+        if session_id == 0 {
+            return Err("нет связи с Controller".into());
+        }
+        self.rejections
+            .send(AgentToController::ChairmanNavigation { session_id, event })
             .map_err(|_| "сетевой клиент Agent остановлен".to_string())
     }
 
@@ -669,6 +697,7 @@ pub fn start_with_cache(
     let done = Arc::new(AtomicBool::new(false));
     let snapshot: SharedAgentSnapshot = Arc::new(std::sync::Mutex::new(AgentSnapshot::default()));
     let session_id = Arc::new(AtomicU64::new(0));
+    let chairman_authority = Arc::new(std::sync::Mutex::new(None));
     let (command_tx, command_rx) = tokio::sync::mpsc::channel::<(u64, PresentationCommand)>(16);
     let (presentation_status, presentation_rx) = tokio::sync::watch::channel(PresentationStatus::idle());
     let (presentation_releases, presentation_release_rx) =
@@ -686,6 +715,7 @@ pub fn start_with_cache(
     }
     let (thread_signals, done_thread, snapshot_thread) = (signals.clone(), done.clone(), snapshot.clone());
     let session_thread = session_id.clone();
+    let chairman_thread = chairman_authority.clone();
     let cache_jobs_handle = cache.as_ref().map(|_| cache_jobs.clone());
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -719,7 +749,7 @@ pub fn start_with_cache(
         });
         runtime.block_on(run_agent(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
-            presentation_rx, session_thread, rejection_rx, presentation_release_rx,
+            presentation_rx, session_thread, chairman_thread, rejection_rx, presentation_release_rx,
         ));
         done_thread.store(true, Ordering::SeqCst);
     });
@@ -737,6 +767,7 @@ pub fn start_with_cache(
         session_id,
         cache_jobs: cache_jobs_handle,
         rejections,
+        chairman_authority,
     }
 }
 
@@ -865,6 +896,7 @@ async fn run_agent(
     command_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
     presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_id: Arc<AtomicU64>,
+    chairman_authority: Arc<std::sync::Mutex<Option<(u64, super::protocol::ChairmanAuthorityState)>>>,
     mut rejection_rx: tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     mut presentation_release_rx: tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
 ) {
@@ -910,6 +942,7 @@ async fn run_agent(
             command_tx.clone(),
             presentation.clone(),
             &session_id,
+            &chairman_authority,
             &mut rejection_rx,
             &mut presentation_release_rx,
         )
@@ -1283,10 +1316,12 @@ async fn run_once(
     command_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
     mut presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_shared: &Arc<AtomicU64>,
+    chairman_authority: &Arc<std::sync::Mutex<Option<(u64, super::protocol::ChairmanAuthorityState)>>>,
     rejection_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     presentation_release_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
 ) -> RunOutcome {
     session_shared.store(0, Ordering::SeqCst);
+    *chairman_authority.lock().unwrap_or_else(|error| error.into_inner()) = None;
     while rejection_rx.try_recv().is_ok() {}
     if secret.len() < 32 {
         return fail(Failure::Config(
@@ -1328,14 +1363,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_show_return) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, show_return } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_show_return, mut controller_chairman) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show, slide_sync, show_return)
+            (challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1479,10 +1514,11 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, show_return }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, show_return, chairman_control }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_show_return &= show_return;
+            controller_chairman &= chairman_control;
             (session_id, heartbeat_secs)
         }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
@@ -1567,8 +1603,11 @@ async fn run_once(
                 }
             }
             Some(rejection) = rejection_rx.recv() => {
-                let supported = !matches!(rejection, AgentToController::ShowReturnRequest { .. })
-                    || controller_show_return;
+                let supported = match &rejection {
+                    AgentToController::ShowReturnRequest { .. } => controller_show_return,
+                    AgentToController::ChairmanNavigation { .. } => controller_chairman,
+                    _ => true,
+                };
                 if controller_remote_show && supported && send_split(&mut sink, &rejection).await.is_err() {
                     return session_outcome(Failure::Network("не удалось отправить команду показа".into()), true);
                 }
@@ -1616,6 +1655,15 @@ async fn run_once(
                                 if state_session == session_id && controller_show_return {
                                     last_rx = Instant::now();
                                     agent_snapshot_lock(snapshot).show_return = state;
+                                    emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
+                                }
+                            }
+                            Ok(ControllerToAgent::ChairmanAuthority { session_id: state_session, state }) => {
+                                if state_session == session_id && controller_chairman {
+                                    last_rx = Instant::now();
+                                    *chairman_authority
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner()) = state.map(|state| (session_id, state));
                                     emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
                                 }
                             }
@@ -2278,6 +2326,7 @@ fn capabilities() -> AgentCapabilities {
         show_return: true,
         raster_slides: true,
         raster_show: true,
+        chairman_control: true,
         remote_show_materials: vec![
             crate::material::MaterialKind::PowerPoint,
             crate::material::MaterialKind::Pdf,

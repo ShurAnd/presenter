@@ -811,6 +811,10 @@ impl App {
             }
         }
         ui.horizontal_wrapped(|ui| {
+            let chairman_active = matches!(
+                self.show_control.control_source(),
+                crate::show_coordinator::ControlSource::Chairman(_)
+            );
             if !single_image && ui.add_enabled(active, cbutton("◀ Назад", GRAY)).clicked() {
                 self.act(Cmd::Prev);
             }
@@ -820,10 +824,10 @@ impl App {
             if local_independent {
                 ui.separator();
                 ui.label(RichText::new("Группа").color(ui_muted()));
-                if ui.add_enabled(group_active, cbutton("◀", GRAY)).on_hover_text("Предыдущий слайд группы").clicked() {
+                if ui.add_enabled(group_active && !chairman_active, cbutton("◀", GRAY)).on_hover_text("Предыдущий слайд группы").clicked() {
                     self.show_prev();
                 }
-                if ui.add_enabled(group_active, cbutton("▶", GRAY)).on_hover_text("Следующий слайд группы").clicked() {
+                if ui.add_enabled(group_active && !chairman_active, cbutton("▶", GRAY)).on_hover_text("Следующий слайд группы").clicked() {
                     self.show_next();
                 }
                 if ui.add_enabled(group_active, cbutton("Синхр.", BLUE)).on_hover_text("Синхронизировать группу").clicked() {

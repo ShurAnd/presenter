@@ -119,6 +119,8 @@ pub struct ControllerUi {
     pub pending_presentations: HashMap<(String, u64), PendingPresentation>,
     /// Последнее отправленное Agent состояние возможности возврата.
     pub return_states: HashMap<String, (u64, Option<protocol::ShowReturnState>)>,
+    /// Последнее разосланное право председателя.
+    pub chairman_states: HashMap<String, (u64, Option<protocol::ChairmanAuthorityState>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +183,7 @@ impl Default for ControllerUi {
             presentations: HashMap::new(),
             pending_presentations: HashMap::new(),
             return_states: HashMap::new(),
+            chairman_states: HashMap::new(),
         }
     }
 }

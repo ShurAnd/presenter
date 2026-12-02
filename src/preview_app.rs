@@ -1,4 +1,4 @@
-//! Связь движка предпросмотра с Controller: события COM/PDF renderer,
+﻿//! Связь движка предпросмотра с Controller: события COM/PDF renderer,
 //! проверенный снимок материала, фоновая загрузка и синхронизация целевой
 //! позиции с `ShowCoordinator`. Временная панель 5.2.1 доступна только в lab-режиме.
 
@@ -1304,6 +1304,7 @@ mod tests {
                 session_id: 1,
                 show_id: 11,
                 slide_sync: true,
+                chairman_control: false,
             }],
         );
         app.preview_group_source = Some(PreviewGroupSource {
