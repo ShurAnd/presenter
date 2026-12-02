@@ -8549,6 +8549,37 @@ mod tests {
     }
 
     #[test]
+    fn stage751_manual_restore_and_auto_recovery_share_one_open() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 8230;
+        let mut next = || { id += 1; id };
+        c.restore_all(now, &mut next).unwrap();
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        let plan = c.on_status_reconciled("a", &initial, now, &mut next);
+        assert!(plan.open.is_empty());
+        let requests = c.recovery_requests();
+        assert_eq!(requests.len(), 1, "автоматическое восстановление не дублирует Open");
+        let open = c.recover_open(&requests[0], now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        c.restore_tick(now);
+        assert_eq!(
+            c.recovery_requests().len(),
+            0,
+            "ручная операция не создаёт второй Open после отправки recovery Open"
+        );
+        assert_eq!(
+            c.restore_result("a").map(|result| result.outcome),
+            Some(RestoreOutcome::InProgress)
+        );
+    }
+
+    #[test]
     fn stage751_offline_during_restore_is_reported_without_open_or_second_operation() {
         let mut c = coordinator(false);
         let now = Instant::now();

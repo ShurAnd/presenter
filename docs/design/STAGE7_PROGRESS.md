@@ -324,11 +324,14 @@ timeout, backoff+jitter, ограниченные очереди Controller/Agen
   назначенные режимы, отправляется только актуальный `GoToSlide`;
 - `stage751_offline_during_restore_is_reported_without_open_or_second_operation`
   — отключение во время Restore All даёт `Unavailable` без Open и без второго
-  конкурирующего перехода; повторное ручное восстановление не дублирует Open.
+  конкурирующего перехода; повторное ручное восстановление не дублирует Open;
+- `stage751_manual_restore_and_auto_recovery_share_one_open` — ручной Restore All
+  и автоматический recovery после нового процесса Agent используют один Open,
+  не создавая второй операции.
 
 #### Проверки 7.5.1
 
-- `cargo test --bin presentator show_coordinator::` — **155 passed**.
+- `cargo test --bin presentator show_coordinator::` — **156 passed**.
 - `cargo test --bin presentator fleet::tests::` — **83 passed, 1 ignored**
   (reconnect, duplicate AgentId, heartbeat, stale sessions, busy port, stop,
   file-cache integration).
@@ -465,7 +468,7 @@ Raster manifest) уже покрыты существующими тестами
 - `cargo check --all-targets` — PASS.
 - `git diff --check` — PASS.
 - `python scripts/scan_ui_symbols.py` — PASS.
-- `show_coordinator::` — **155 passed**.
+- `show_coordinator::` — **156 passed**.
 - `fleet::tests::` — **83 passed, 1 ignored**.
 - `presentation_tests::` — **9 passed**.
 - `fleet::recovery::` — **11 passed**.
@@ -494,5 +497,6 @@ AgentId, Controller завершился кодом 0 и закрыл тольк
   нагрузка — ручная приёмка.
 - Полный `cargo test`, Clippy, audit и Vinteo не запускались по регламенту.
 
-Коммиты 7.5: `5fb6901`, `6970d89`, `ac458c9`; финальный коммит документации —
-`HEAD` после его создания. Push/merge/tag не выполнялись.
+Основные коммиты 7.5: `5fb6901`, `6970d89`, `ac458c9`; дополнительный тест
+совместного ручного/автоматического восстановления — отдельным коммитом после
+`6445543`. Push/merge/tag не выполнялись.
