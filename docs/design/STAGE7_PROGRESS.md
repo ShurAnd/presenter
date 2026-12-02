@@ -290,3 +290,61 @@ Release: `target\release\presentator.exe` (79 238 144 байта, 02.12.2026 12:
   PowerPoint проверен целевыми тестами.
 - Несколько физических Agent, потеря Wi-Fi на каждой стадии, DPI 125/150 % и
   длительная нагрузка — ручная приёмка.
+
+## 7.5 — комплексная аварийная устойчивость
+
+Этап объединяет 7.5.1 (сеть), 7.5.2 (передача файлов и кэш) и 7.5.3
+(движки показа). Сохраняются версия 3.2.0, Fleet Protocol 4, `.fleet` 2 и
+существующие `ShowCoordinator`/`RecoveryState`/`ShutdownBarrier`; новые
+подсистемы восстановления не вводятся.
+
+### 7.5.1 — устойчивость сети
+
+Дата: 02.12.2026. Исходный HEAD: `52b7a3f`.
+
+#### Аудит и результат
+
+Проверены существующие механизмы: HMAC/TLS-сессии, heartbeat и inactivity
+timeout, backoff+jitter, ограниченные очереди Controller/Agent, фиксация
+авторизованной сессии, фильтрация устаревших `session_id`/`show_id`/
+`operation_id`, `RecoveryState` 7.1–7.5 и ручное восстановление 8.8.
+
+Подтверждённых дефектов в сети **не найдено**. Поведение при потере связи уже
+разделяет транспортный разрыв и фактическое освобождение runtime: timeout не
+считается закрытием, старые сессии не меняют новый показ, а после reconnect
+применяется актуальная цель, а не накопленная очередь команд.
+
+Добавлены регрессионные тесты для ранее непокрытых комбинаций:
+
+- `stage751_two_offline_agents_get_latest_target_after_reconnect` — два Agent
+  одновременно offline, смена цели не ставится в очередь, после reconnect
+  каждый получает последнюю абсолютную позицию без Open;
+- `stage751_mixed_native_raster_group_restores_modes_after_reconnect` — Native и
+  Raster участники одновременно теряют связь; после reconnect сохраняются
+  назначенные режимы, отправляется только актуальный `GoToSlide`;
+- `stage751_offline_during_restore_is_reported_without_open_or_second_operation`
+  — отключение во время Restore All даёт `Unavailable` без Open и без второго
+  конкурирующего перехода; повторное ручное восстановление не дублирует Open.
+
+#### Проверки 7.5.1
+
+- `cargo test --bin presentator show_coordinator::` — **155 passed**.
+- `cargo test --bin presentator fleet::tests::` — **83 passed, 1 ignored**
+  (reconnect, duplicate AgentId, heartbeat, stale sessions, busy port, stop,
+  file-cache integration).
+- `cargo test --bin presentator presentation_tests::` — **9 passed**.
+- `cargo test --bin presentator fleet::recovery::` — **11 passed**.
+- `cargo check --all-targets` — PASS.
+- `git diff --check` — PASS.
+
+#### Ограничения 7.5.1
+
+- Реальный сценарий «Controller недоступен, Agent продолжает показ, затем
+  возвращается» проверен существующими сетевыми тестами и не заменяет
+  физическое отключение Wi-Fi/сети.
+- Одновременная потеря нескольких физических Agent, DPI 125/150 % и длительная
+  нагрузка — ручная приёмка.
+- Автоматический reconnect использует существующий backoff; новые сетевые
+  worker и протокольные сообщения не добавлялись.
+
+Коммит 7.5.1: будет указан в итоговом отчёте после создания.

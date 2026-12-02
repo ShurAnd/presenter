@@ -8477,4 +8477,101 @@ mod tests {
         assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::InProgress);
         assert_eq!(c.recovery_requests().len(), 1);
     }
+
+    #[test]
+    fn stage751_two_offline_agents_get_latest_target_after_reconnect() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.on_offline("a", 1);
+        c.on_offline("b", 1);
+        let mut id = 8200;
+        let mut next = || { id += 1; id };
+        let plan = c.go_to(5, now, &mut next).unwrap();
+        assert!(plan.commands.is_empty(), "offline Agent не получает накопленный GoTo");
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(5));
+
+        c.authorize_session("a", 2);
+        c.authorize_session("b", 2);
+        let mut a = status(10, 1, 0, 2);
+        a.session_id = 2;
+        let plan = c.on_status_reconciled("a", &a, now, &mut next);
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(5));
+        assert!(plan.open.is_empty());
+        let mut b = status(20, 1, 0, 2);
+        b.session_id = 2;
+        let plan = c.on_status_reconciled("b", &b, now, &mut next);
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(5));
+        assert!(plan.open.is_empty());
+        assert!(c.recovery_requests().is_empty());
+    }
+
+    #[test]
+    fn stage751_mixed_native_raster_group_restores_modes_after_reconnect() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("b".to_string(), DisplayMode::Raster)
+        ]);
+        c.start_with_modes(1, file(), vec![seed("a", 10), seed("b", 20)], &modes);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_offline("a", 1);
+        c.on_offline("b", 1);
+        let mut id = 8210;
+        let mut next = || { id += 1; id };
+        c.go_to(4, now, &mut next).unwrap();
+        c.authorize_session("a", 2);
+        c.authorize_session("b", 2);
+
+        let mut native = status(10, 1, 0, 2);
+        native.session_id = 2;
+        let plan = c.on_status_reconciled("a", &native, now, &mut next);
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(4));
+        assert!(plan.open.is_empty());
+        let mut raster = raster_status(20, 1, 0, 2);
+        raster.session_id = 2;
+        let plan = c.on_status_reconciled("b", &raster, now, &mut next);
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(4));
+        assert!(plan.open.is_empty());
+        let active = c.active().unwrap();
+        assert_eq!(active.participants["a"].display_mode, DisplayMode::Native);
+        assert_eq!(active.participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(active.participants["a"].actual_display_mode, Some(DisplayMode::Native));
+        assert_eq!(active.participants["b"].actual_display_mode, Some(DisplayMode::Raster));
+        assert!(c.recovery_requests().is_empty());
+    }
+
+    #[test]
+    fn stage751_offline_during_restore_is_reported_without_open_or_second_operation() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 8220;
+        let mut next = || { id += 1; id };
+        let first = c.restore_all(now, &mut next).unwrap();
+        assert_eq!(first.commands.len(), 1);
+        let operation = first.commands[0].operation_id;
+        c.on_offline("a", 1);
+        c.restore_tick(now);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::Unavailable);
+        assert!(c.recovery_requests().is_empty(), "offline restore не ставит Open в очередь");
+
+        c.authorize_session("a", 2);
+        let mut shown = status(10, 1, operation, 2);
+        shown.session_id = 2;
+        let plan = c.on_status_reconciled("a", &shown, now, &mut next);
+        assert!(plan.open.is_empty());
+        let retry = c.restore_all(now, &mut next).unwrap();
+        assert_eq!(retry.open.len(), 0, "ручной повтор не дублирует Open");
+        assert_eq!(c.recovery_requests().len(), 0);
+        let pending = c.active().unwrap().participants["a"].pending.as_ref().unwrap();
+        assert_ne!(pending.operation_id, operation, "повтор создаёт новую операцию только для навигации");
+    }
 }
