@@ -419,3 +419,40 @@ powershell -ExecutionPolicy Bypass -File scripts/test_fleet_lab.ps1 -Agents 10 -
 - Автоматического восстановления desired state после reconnect нет (этап 7).
 - Синхронизация анимаций и заметки докладчика не реализованы.
 - Аппаратная приёмка этапов 4–5.2.3 не завершена.
+
+## 15. Итоговый контракт удалённого видео после 6.4.4
+
+- Удалённое видео объявляется отдельной capability `video_show`; полномочия
+  председателя — отдельной `chairman_video`. `remote_show_materials` видео не
+  содержит. Старые Agent и Controller совместимы: отсутствующие поля читаются
+  как `false`.
+- Материал передаётся существующим Fleet Transfer и проверяется по SHA-256;
+  Agent открывает `VideoRuntime` через `PresentationCommand::Open` с `FileMeta`.
+  Абсолютные команды `Start/Pause/Resume/Stop/Restart/SetMuted` привязаны к
+  `session_id`, `operation_id` и фактическому `show_id`.
+- Временная позиция не является целью группы: нет seek, синхронизации часов,
+  drift correction и автоматического выравнивания. Видео не переключает
+  Native/Raster и не использует GoToSlide.
+- Звук по умолчанию включён. Желаемый mute хранится отдельно от
+  подтверждённого; Start/Resume/Restart не выполняются, пока при desired
+  mute=true нет актуального подтверждения. Ошибка mute блокирует запуск.
+- Председатель видео: `ChairmanVideoControl` + `ChairmanVideoCommand`
+  (`show_id`, SHA-256, `authority_epoch`, `sequence`). Controller проверяет
+  авторизованную сессию, материал, epoch и sequence; команда применяется тем же
+  `ShowCoordinator`. Председатель не управляет звуком, материалом, составом
+  группы, назначением и завершением. Offline/смена сессии/revoke отзывают
+  полномочия; reconnect не возвращает их автоматически.
+- Agent-председатель управляет из окна показа: Space — Start/Pause/Resume по
+  фактической фазе, S — Stop, R — Restart. Обычный Agent команд не отправляет.
+- 7.4 сохраняет видео без слайдовой позиции (`position=None`,
+  `single=false`, `total=None`) и с совместимым `SavedParticipant.muted`.
+  После аварии Controller фактические Playing/Paused/Ended принимаются,
+  отсутствующий runtime готовится до Ready, mute применяется повторно, но
+  Start/Restart/Resume/seek автоматически не выполняются.
+- 8.8 для видео использует прежние результаты Restore и отдельный
+  `VideoRecovery`: AlreadyHealthy/Restored/InProgress/Unavailable/Impossible/
+  Unconfirmed. Локальный Controller подготавливается без запуска; независимое
+  локальное видео не затрагивается. Повторный Restore All не создаёт второй
+  Open.
+- Известное ограничение: Native video z-order O75-01 остаётся FAIL; TopMost не
+  ослаблен. Физическая приёмка, DPI 125/150 % и несколько устройств — вручную.

@@ -8,6 +8,22 @@ use fleet::protocol::{
 };
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 
+/// Space в окне показа не является Toggle: действие выводится из фактической
+/// фазы, поэтому при неоднозначном состоянии команда не отправляется.
+pub(crate) fn video_space_action(
+    phase: crate::fleet::protocol::VideoPhase
+) -> Option<ChairmanVideoControl> {
+    use crate::fleet::protocol::VideoPhase;
+    match phase {
+        VideoPhase::Playing => Some(ChairmanVideoControl::Pause),
+        VideoPhase::Paused => Some(ChairmanVideoControl::Resume),
+        VideoPhase::Ready | VideoPhase::Stopped | VideoPhase::Ended => {
+            Some(ChairmanVideoControl::Start)
+        }
+        _ => None
+    }
+}
+
 const GOTO_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 /// Передача PNG может быть заметно дольше COM-перехода. Ожидание не считается
 /// завершённым переходом, а по истечении срока остаётся ручная синхронизация.
@@ -299,6 +315,9 @@ pub(crate) struct AgentShow {
     chairman_ack: Option<ChairmanAuthorityAck>,
     /// Отдельная последовательность команд видео; не смешивается с навигацией.
     chairman_video_sequence: u64,
+    /// Команда, введённая в окне показа. Agent передаёт её Controller, который
+    /// проверяет полномочия и выполняет групповую операцию.
+    chairman_video_action: Option<ChairmanVideoControl>,
 }
 
 impl AgentShow {
@@ -471,6 +490,11 @@ impl AgentShow {
                 .is_some_and(|authority| self.chairman_runtime_matches(authority))
     }
 
+    /// Команда, введённая клавишей в окне показа. Забирается ровно один раз.
+    pub(crate) fn take_chairman_video_action(&mut self) -> Option<ChairmanVideoControl> {
+        self.chairman_video_action.take()
+    }
+
     /// Следующее намерение председателя. Controller проверит epoch/sequence.
     pub(crate) fn chairman_video_command(
         &mut self,
@@ -617,6 +641,7 @@ impl AgentShow {
             chairman_receipt: 0,
             chairman_ack: None,
             chairman_video_sequence: 0,
+            chairman_video_action: None,
         }
     }
 
@@ -3129,6 +3154,11 @@ impl AgentShow {
         let pdf_nav_state = self.pdf.as_ref().map(|pdf| (pdf.position.desired(), pdf.position.total()));
         let mut local_pdf_page = None;
         let mut bg_drawn = false;
+        // Видеоокно Agent не активируется, поэтому клавиши приходят в окно
+        // показа. Управление доступно только действующему председателю.
+        let video_chair = self.chairman_video_ready();
+        let video_phase = self.status.video.as_ref().map(|video| video.state);
+        let mut video_action = None;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("agent-stage"), builder, |ctx, _| {
             if !sent || previous_top != Some(top) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if top {
@@ -3145,6 +3175,21 @@ impl AgentShow {
             if ctx.input(|i| i.viewport().close_requested()) {
                 close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            if video_chair {
+                if let Some(phase) = video_phase {
+                    video_action = ctx.input_mut(|input| {
+                        if input.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
+                            video_space_action(phase)
+                        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::S) {
+                            Some(ChairmanVideoControl::Stop)
+                        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::R) {
+                            Some(ChairmanVideoControl::Restart)
+                        } else {
+                            None
+                        }
+                    });
+                }
             }
             if let Some((desired, total)) = pdf_nav_state {
                 local_pdf_page = ctx.input(|i| {
@@ -3220,6 +3265,9 @@ impl AgentShow {
         });
         self.stage_sent = true;
         self.stage_top = Some(top);
+        if video_action.is_some() {
+            self.chairman_video_action = video_action;
+        }
         self.bg_shown |= bg_drawn;
         ppt::stage_topmost(top);
         if let Some(monitor) = display::target("") {
@@ -3829,6 +3877,37 @@ mod tests {
         assert!(show.goto_in_flight.is_none());
         assert_eq!(show.status.operation_id, 44);
         assert_eq!(show.status.error, None);
+    }
+
+    #[test]
+    fn stage644_video_space_is_absolute_and_never_toggle() {
+        use crate::fleet::protocol::{ChairmanVideoControl, VideoPhase};
+        assert_eq!(
+            video_space_action(VideoPhase::Playing),
+            Some(ChairmanVideoControl::Pause)
+        );
+        assert_eq!(
+            video_space_action(VideoPhase::Paused),
+            Some(ChairmanVideoControl::Resume)
+        );
+        for phase in [
+            VideoPhase::Ready,
+            VideoPhase::Stopped,
+            VideoPhase::Ended
+        ] {
+            assert_eq!(
+                video_space_action(phase),
+                Some(ChairmanVideoControl::Start)
+            );
+        }
+        for phase in [
+            VideoPhase::Preparing,
+            VideoPhase::Failed,
+            VideoPhase::Closing,
+            VideoPhase::Closed
+        ] {
+            assert_eq!(video_space_action(phase), None);
+        }
     }
 
     #[test]

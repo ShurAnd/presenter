@@ -870,6 +870,37 @@ LabManager. Подробная инструкция — `docs/testing/FLEET_LAB.
   действующего бессрочного файла может зарегистрировать устройство, пока не
   исчерпан лимит.
 
+## Председатель видео 6.4.4
+
+- `AgentCapabilities.chairman_video` (совместимое `serde(default)`) требует
+  `video_show`; `supports_video_chairman()` используется Controller при
+  назначении и доставке полномочий. Старый Agent не получает полномочия и
+  команды.
+- `AgentToController::ChairmanVideoCommand { session_id, command }`, где
+  `ChairmanVideoCommand { show_id, presentation_sha256, authority_epoch,
+  sequence, control }`, а `ChairmanVideoControl` содержит только
+  `start/pause/resume/stop/restart`. Сообщение попадает в
+  `FleetEvent::ChairmanVideoCommand` и обрабатывается существующим
+  `ShowCoordinator`.
+- Controller проверяет авторизованную сессию, активный `MaterialKind::Video`,
+  `show_id`, SHA-256 материала, актуальный `VideoRuntime`, `authority_epoch` и
+  `sequence`. Повтор, устаревший epoch, чужая сессия, другой материал,
+  команда обычного Agent или команда после отзыва отклоняются без изменения
+  показа.
+- Полномочия не дают доступа к mute, выбору материала, составу группы,
+  назначению председателя и завершению мероприятия. Отзыв, offline и смена
+  сессии возвращают управление оператору; reconnect не восстанавливает
+  полномочия автоматически. Назначение может пережить переход
+  PowerPoint → видео → PowerPoint только как информация, с новым epoch и
+  повторным подтверждением.
+- Временная позиция видео не передаётся как цель группы: нет seek,
+  временной синхронизации, drift correction и автоматического выравнивания.
+  Видео не переключает Native/Raster и не использует GoToSlide.
+- 7.4: видео сохраняется в `SavedActiveShow` версии 1 без позиции слайда,
+  с `SavedParticipant.muted: Option<bool>`. 8.8: отдельный `VideoRecovery`
+  готовит отсутствующий runtime до Ready, но не запускает воспроизведение.
+  Protocol 4 и `.fleet` 2 не изменялись.
+
 ## План расширения
 
 Этап 5 добавил выбор получателей и синхронное управление слайдами. Последующие

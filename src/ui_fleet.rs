@@ -6042,6 +6042,31 @@ mod tests {
         assert!(app.show_control.video_status("agent-a").is_none());
         assert!(app.recovery_prompt.is_none());
         assert!(!app.recovery_finish_pending);
+        // Agent подключился и прислал исходный Idle: отсутствующий VideoRuntime
+        // готовится заново, воспроизведение не запускается.
+        app.show_control.authorize_session("agent-a", 1);
+        let mut idle = fleet::protocol::PresentationStatus::idle();
+        idle.session_id = 1;
+        idle.confirmed = true;
+        let mut id = 9000;
+        let plan = app.show_control.on_status_reconciled(
+            "agent-a",
+            &idle,
+            std::time::Instant::now(),
+            &mut || {
+                id += 1;
+                id
+            }
+        );
+        assert_eq!(plan.open.len(), 1, "recovery continue должен открыть VideoRuntime");
+        assert!(plan.video.iter().all(|command| {
+            !matches!(
+                command.control,
+                fleet::protocol::VideoControl::Start
+                    | fleet::protocol::VideoControl::Resume
+                    | fleet::protocol::VideoControl::Restart
+            )
+        }));
     }
 
     #[test]

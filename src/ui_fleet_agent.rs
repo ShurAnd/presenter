@@ -262,6 +262,9 @@ impl AgentApp {
             None => self.show.clear_chairman_authority(),
         }
         self.show.poll(ctx);
+        if let Some(control) = self.show.take_chairman_video_action() {
+            self.send_chairman_video(control);
+        }
         if self.show.take_dirty() {
             if let Some(agent) = self.fleet.agent.handle.as_ref() {
                 agent.publish_presentation(self.show.status().clone());
@@ -631,7 +634,7 @@ impl AgentApp {
                     .color(ui_accent()),
             );
             ui.label(
-                RichText::new("Доступны запуск, пауза, продолжение, стоп и повтор с начала. Звук, материал, состав группы и завершение остаются у оператора.")
+                RichText::new("Запуск, пауза, продолжение, стоп и повтор с начала. В окне показа: Space — запуск/пауза/продолжение, S — стоп, R — с начала. Звук, материал, состав группы и завершение остаются у оператора.")
                     .size(10.5)
                     .color(ui_muted()),
             );
@@ -652,20 +655,7 @@ impl AgentApp {
                     action = Some(fleet::protocol::ChairmanVideoControl::Restart);
                 }
             });
-            let space_action = match state {
-                Some(fleet::protocol::VideoPhase::Playing) => {
-                    Some(fleet::protocol::ChairmanVideoControl::Pause)
-                }
-                Some(fleet::protocol::VideoPhase::Paused) => {
-                    Some(fleet::protocol::ChairmanVideoControl::Resume)
-                }
-                Some(
-                    fleet::protocol::VideoPhase::Ready
-                    | fleet::protocol::VideoPhase::Stopped
-                    | fleet::protocol::VideoPhase::Ended
-                ) => Some(fleet::protocol::ChairmanVideoControl::Start),
-                _ => None
-            };
+            let space_action = state.and_then(agent_show::video_space_action);
             if let Some(control) = space_action {
                 let focused = ui.ctx().input(|input| {
                     input.viewport().focused.unwrap_or(true)
