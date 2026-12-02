@@ -409,8 +409,8 @@ struct Shared {
     /// Controller пересоздан или приложение закрывается: фоновые PDF-потоки
     /// должны завершиться, чтобы не накапливаться при смене режима.
     stop: AtomicBool,
-    /// Открытый документ — один на все потоки Hayro.
-    hayro_doc: Mutex<Option<(PathBuf, Arc<Pdf>)>>,
+    /// Открытый документ и epoch очереди — один на все потоки Hayro.
+    hayro_doc: Mutex<Option<(PathBuf, u64, Arc<Pdf>)>>,
     prepare_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -492,6 +492,8 @@ impl Renderer {
             q.epoch = q.epoch.wrapping_add(1);
             q.jobs.clear();
             q.wanted.clear();
+            drop(q);
+            self.shared.hayro_doc.lock().unwrap_or_else(|e| e.into_inner()).take();
             self.shared.cv.notify_all();
         }
         Ok(())
@@ -539,6 +541,9 @@ impl Renderer {
         q.jobs.clear();
         q.wanted.clear();
         q.pdf = None;
+        drop(q);
+        self.shared.hayro_doc.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.shared.cv.notify_all();
     }
 
     /// Остановить потоки рендера и вернуть сигнал их фактического завершения.
@@ -621,11 +626,11 @@ fn hayro_worker(shared: &Shared, out: &Sender<Out>, wake: &(dyn Fn() + Send + Sy
     while let Some((key, path, epoch)) = next_job(shared, PdfEngine::Hayro) {
         let doc = {
             let mut d = shared.hayro_doc.lock().unwrap_or_else(|e| e.into_inner());
-            match d.as_ref().filter(|(p, _)| *p == path) {
-                Some((_, pdf)) => Ok(pdf.clone()),
+            match d.as_ref().filter(|(p, cached_epoch, _)| *p == path && *cached_epoch == epoch) {
+                Some((_, _, pdf)) => Ok(pdf.clone()),
                 None => load_pdf(&path).map(|pdf| {
                     let pdf = Arc::new(pdf);
-                    *d = Some((path.clone(), pdf.clone()));
+                    *d = Some((path.clone(), epoch, pdf.clone()));
                     pdf
                 }),
             }
@@ -667,17 +672,20 @@ fn pdfium_worker(shared: &Shared, out: &Sender<Out>, wake: &(dyn Fn() + Send + S
         }
     };
     let _ = ready.send(Ok(()));
-    let mut cached: Option<(PathBuf, PdfDocument<'_>)> = None;
+    let mut cached: Option<(PathBuf, u64, PdfDocument<'_>)> = None;
     'worker: loop {
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        enum Work { Prepare(u64, PathBuf), Page(PageKey, PathBuf, u64) }
+        enum Work { Prepare(u64, PathBuf, u64), Page(PageKey, PathBuf, u64) }
         let task = {
             let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if shared.stop.load(Ordering::SeqCst) {
                     break 'worker;
+                }
+                if cached.as_ref().is_some_and(|(_, epoch, _)| *epoch != q.epoch) {
+                    cached = None;
                 }
                 // Показ важнее предварительного подсчёта страниц других файлов.
                 if !q.jobs.is_empty() && q.engine == PdfEngine::Pdfium {
@@ -688,7 +696,7 @@ fn pdfium_worker(shared: &Shared, out: &Sender<Out>, wake: &(dyn Fn() + Send + S
                 }
                 if !q.pdfium_prepares.is_empty() {
                     let (id, path) = q.pdfium_prepares.remove(0);
-                    break Work::Prepare(id, path);
+                    break Work::Prepare(id, path, q.epoch);
                 }
                 let (guard, _) = shared
                     .cv
@@ -697,17 +705,22 @@ fn pdfium_worker(shared: &Shared, out: &Sender<Out>, wake: &(dyn Fn() + Send + S
                 q = guard;
             }
         };
-        let path = match &task { Work::Prepare(_, p) | Work::Page(_, p, _) => p.clone() };
+        let (path, epoch) = match &task {
+            Work::Prepare(_, path, epoch) | Work::Page(_, path, epoch) => (path.clone(), *epoch),
+        };
         let _pdfium_serial = PDFIUM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        if cached.as_ref().is_none_or(|(p, _)| p != &path) {
+        if cached.as_ref().is_none_or(|(p, cached_epoch, _)| p != &path || *cached_epoch != epoch) {
             cached = None; // Сначала закрываем прошлый документ, освобождая память.
             if let Ok(doc) = pdfium.load_pdf_from_file(&path, None) {
-                cached = Some((path.clone(), doc));
+                cached = Some((path.clone(), epoch, doc));
             }
         }
-        let opened = cached.as_ref().filter(|(p, _)| p == &path).map(|(_, d)| d);
+        let opened = cached
+            .as_ref()
+            .filter(|(p, cached_epoch, _)| p == &path && *cached_epoch == epoch)
+            .map(|(_, _, d)| d);
         match task {
-            Work::Prepare(id, _) => {
+            Work::Prepare(id, _, _) => {
                 let mut size = None;
                 let result = opened.ok_or_else(|| "PDFium не смог открыть документ".to_string())
                     .and_then(|doc| {
@@ -1605,6 +1618,56 @@ mod stage8_tests {
         }
         renderer.cancel();
     }
+    #[test]
+    fn stage87_cancel_releases_hayro_document_cache() {
+        let scratch = Scratch::new();
+        let path = scratch.file("cancel.pdf");
+        std::fs::write(&path, minimal_test_pdf()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let renderer = Renderer::new(tx, || {}, "hayro");
+        let key = PageKey { id: 8700, page: 0, w: 144, h: 108, thumb: false, view: FULL_VIEW };
+        renderer.want(&path, vec![key]);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(15)), Ok(Out::Page { key: actual, .. }) if actual == key));
+        assert!(renderer.shared.hayro_doc.lock().unwrap().is_some());
+        renderer.cancel();
+        assert!(renderer.shared.hayro_doc.lock().unwrap().is_none(), "Close должен освобождать документ Hayro");
+    }
+
+    #[test]
+    fn stage87_pdfium_cancel_allows_rename_and_reopen() {
+        let scratch = Scratch::new();
+        let path = scratch.file("cancel.pdf");
+        std::fs::write(&path, minimal_test_pdf()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut renderer = Renderer::new(tx, || {}, "pdfium");
+        assert_eq!(renderer.engine(), PdfEngine::Pdfium, "{:?}", renderer.pdfium_error());
+        let key = PageKey { id: 8701, page: 0, w: 144, h: 108, thumb: false, view: FULL_VIEW };
+        renderer.want(&path, vec![key]);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(15)), Ok(Out::Page { key: actual, .. }) if actual == key));
+        renderer.cancel();
+
+        let renamed = scratch.file("released.pdf");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut last_error = None;
+        while std::time::Instant::now() < deadline {
+            match std::fs::rename(&path, &renamed) {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        assert!(last_error.is_none(), "PDFium удержал файл после Close: {last_error:?}");
+
+        renderer.want(&renamed, vec![key]);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(15)), Ok(Out::Page { key: actual, .. }) if actual == key));
+        renderer.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
     #[test]
     fn stage15_hayro_bad_page_then_crop_and_full_render_on_same_renderer() {
         let scratch = Scratch::new();

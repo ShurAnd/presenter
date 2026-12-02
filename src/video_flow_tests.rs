@@ -5,7 +5,7 @@ use std::sync::mpsc::Receiver;
 fn mock() -> (Video, Receiver<VCmd>) {
     let (tx, rx) = channel();
     // Invalid thread id on Windows: waking it is harmless; no GUI thread is created.
-    (Video { tx, #[cfg(windows)] thread: 0 }, rx)
+    (Video { tx, cancel: Arc::new(AtomicBool::new(false)), #[cfg(windows)] thread: 0 }, rx)
 }
 
 #[test]

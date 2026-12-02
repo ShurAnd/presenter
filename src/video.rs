@@ -12,6 +12,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
 
 /// Курсор над видео виден при движении мыши (галочка «Показать курсор»); иначе скрыт.
 static SHOW_CURSOR: AtomicBool = AtomicBool::new(false);
@@ -44,6 +45,7 @@ enum VCmd {
 /// Пока жив этот объект — видео открыто. При уничтожении проигрыватель и его окно закрываются.
 pub struct Video {
     tx: Sender<VCmd>,
+    cancel: Arc<AtomicBool>,
     #[cfg(windows)]
     thread: u32,
 }
@@ -53,21 +55,23 @@ impl Video {
     /// `repeat` — по окончании начинать заново (иначе — под сцену и в начало, ждать «старт»).
     pub fn start(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, repeat: bool, on_event: impl Fn(VideoEvent) + Send + 'static) -> Video {
         let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         let _ = tx.send(VCmd::Repeat(repeat));
         #[cfg(windows)]
         {
             let (id_tx, id_rx) = channel();
             let src = src.to_path_buf();
-            std::thread::spawn(move || win::run(&src, windowed, rect, rx, id_tx, on_event));
+            let worker_cancel = cancel.clone();
+            std::thread::spawn(move || win::run(&src, windowed, rect, rx, id_tx, worker_cancel, on_event));
             let thread = id_rx.recv().unwrap_or(0);
             win::wake(thread);
-            Video { tx, thread }
+            Video { tx, cancel, thread }
         }
         #[cfg(not(windows))]
         {
             let _ = (src, windowed, rect, rx);
             on_event(VideoEvent::Error("видео поддерживается только в Windows".into()));
-            Video { tx }
+            Video { tx, cancel }
         }
     }
 
@@ -109,6 +113,7 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
         self.send(VCmd::Quit);
     }
 }
@@ -118,16 +123,17 @@ impl Drop for Video {
 #[cfg(test)]
 pub(crate) fn mock_for_tests() -> Video {
     let (tx, _rx) = channel::<VCmd>();
-    Video { tx, #[cfg(windows)] thread: 0 }
+    Video { tx, cancel: Arc::new(AtomicBool::new(false)), #[cfg(windows)] thread: 0 }
 }
 
 #[cfg(windows)]
 mod win {
     use super::{VCmd, VideoEvent, SHOW_CURSOR};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use crate::mpv;
     use std::path::Path;
     use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::Arc;
     use windows::core::{w, HSTRING, PCWSTR, PROPVARIANT};
     use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
@@ -523,9 +529,18 @@ mod win {
         fn rearm(&mut self, _: f64) {}
     }
 
+    const OPEN_CANCELLED: &str = "video open cancelled";
+
     /// Окно (видно, но под сценой) и движок: libmpv, если не вышло — MFPlay.
-    unsafe fn open_player(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>) -> Result<Player, String> {
+    unsafe fn open_player(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, cancel: &AtomicBool) -> Result<Player, String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(OPEN_CANCELLED.into());
+        }
         let hwnd = create_window(windowed, rect).map_err(|e| e.message().to_string())?;
+        if cancel.load(Ordering::SeqCst) {
+            let _ = DestroyWindow(hwnd);
+            return Err(OPEN_CANCELLED.into());
+        }
         // Окно видно, но лежит под сценой (она поверх всех окон): в него уже выводится первый кадр.
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         // Явно в самый низ: новое окно иначе встаёт выше обычных окон, и если сцена вдруг
@@ -539,6 +554,11 @@ mod win {
                 .map_err(|e| format!("{mpv_err}; Media Foundation: {}", e.message())),
         };
         match engine {
+            Ok(engine) if cancel.load(Ordering::SeqCst) => {
+                drop(engine);
+                let _ = DestroyWindow(hwnd);
+                Err(OPEN_CANCELLED.into())
+            }
             Ok(engine) => Ok(Player { hwnd, engine, ready: false }),
             Err(e) => {
                 let _ = DestroyWindow(hwnd);
@@ -547,15 +567,24 @@ mod win {
         }
     }
 
-    pub fn run(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, rx: Receiver<VCmd>, id_tx: Sender<u32>, on_event: impl Fn(VideoEvent)) {
+    pub fn run(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, rx: Receiver<VCmd>, id_tx: Sender<u32>, cancel: Arc<AtomicBool>, on_event: impl Fn(VideoEvent)) {
         unsafe {
             // Очередь сообщений потока должна существовать до того, как в неё начнут писать.
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             let _ = id_tx.send(GetCurrentThreadId());
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            match open_player(src, windowed, rect) {
-                Ok(main) => event_loop(main, &|| open_player(src, windowed, rect), &rx, &on_event),
+            let opened = if cancel.load(Ordering::SeqCst) {
+                Err(OPEN_CANCELLED.into())
+            } else {
+                open_player(src, windowed, rect, &cancel)
+            };
+            match opened {
+                Ok(main) if !cancel.load(Ordering::SeqCst) => {
+                    event_loop(main, &|| open_player(src, windowed, rect, &cancel), &rx, &on_event)
+                }
+                Ok(_) => {}
+                Err(e) if e == OPEN_CANCELLED => {}
                 Err(e) => on_event(VideoEvent::Error(e)),
             }
             CoUninitialize();

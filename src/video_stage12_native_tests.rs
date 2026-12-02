@@ -140,6 +140,72 @@ fn stage16_native_video_repeat_loops_then_stops_cleanly() {
     drop(video);
 }
 
+#[cfg(windows)]
+fn stage87_video_window_count() -> usize {
+    extern "system" {
+        fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
+    }
+    unsafe extern "system" fn count_window(hwnd: isize, data: isize) -> i32 {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let mut class = [0u16; 32];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) as usize;
+        if pid == std::process::id() && String::from_utf16_lossy(&class[..len]) == "PresentatorVideo" {
+            *(data as *mut usize) += 1;
+        }
+        1
+    }
+    let mut count = 0;
+    unsafe { EnumWindows(count_window, &mut count as *mut usize as isize); }
+    count
+}
+
+fn stage87_pause(point: &str) {
+    let key = format!("PRESENTATOR_STAGE87_{}", point.to_ascii_uppercase());
+    if let Some(ms) = std::env::var(key).ok().and_then(|value| value.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+#[test]
+#[ignore = "requires a Windows interactive test session and real media engine"]
+fn stage87_native_video_repeated_open_close_releases_windows_and_file() {
+    assert_eq!(std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(), Some("I_UNDERSTAND"));
+    stage87_pause("baseline");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage12_video.mp4");
+    let mut path = std::env::temp_dir().join(format!("presentator_stage87_{}.mp4", crate::net::unique_prefix()));
+    std::fs::copy(fixture, &path).unwrap();
+    let mut cleanup = TemporaryFile(path.clone());
+    for cycle in 0..6 {
+        let (tx, rx) = channel();
+        let video = Video::start(&path, false, Some((-3500, -3500, 160, 90)), false, move |event| {
+            let _ = tx.send(event);
+        });
+        match cycle % 3 {
+            1 => stage15_wait_video(&rx, "Ready before Close", |event| matches!(event, VideoEvent::Ready(_))),
+            2 => {
+                stage15_wait_video(&rx, "Ready before Play", |event| matches!(event, VideoEvent::Ready(_)));
+                video.play();
+                stage15_wait_video(&rx, "playing before Close", |event| matches!(event, VideoEvent::Pos { playing: true, .. }));
+            }
+            _ => {}
+        }
+        drop(video);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stage87_video_window_count() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(stage87_video_window_count(), 0, "video window survived Close in cycle {cycle}");
+        let next = path.with_file_name(format!("presentator_stage87_next_{}.mp4", crate::net::unique_prefix()));
+        std::fs::rename(&path, &next).expect("video engine must release the source after Close");
+        path = next;
+        cleanup.0 = path.clone();
+    }
+    stage87_pause("after");
+}
+
 #[test]
 #[ignore = "requires a Windows interactive test session and real media engine; scripts/verify_stage14.ps1 -Native"]
 fn stage14_native_video_invalid_media_then_valid_recovery() {

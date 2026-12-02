@@ -106,6 +106,69 @@ fn stage12_native_ppt_missing_file_then_recover() {
     host.shutdown();
 }
 
+fn stage87_pause(point: &str) {
+    let key = format!("PRESENTATOR_STAGE87_{}", point.to_ascii_uppercase());
+    if let Some(ms) = std::env::var(key).ok().and_then(|value| value.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+fn stage87_close(host: &Host, rx: &mpsc::Receiver<(u64, PptEvent)>, sid: u64) {
+    for attempt in 1..=3 {
+        host.close_generation(sid);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "Close was not confirmed after attempt {attempt}");
+            let (actual, event) = rx.recv_timeout(left).unwrap();
+            assert_eq!(actual, sid, "event from unexpected presentation");
+            match event {
+                PptEvent::Closed => return,
+                PptEvent::CloseFailed(error) => {
+                    eprintln!("STAGE87 PPT sid={sid} CloseFailed attempt={attempt}: {error}");
+                    break;
+                }
+                PptEvent::Error(error) => panic!("PowerPoint error during Close: {error}"),
+                _ => {}
+            }
+        }
+    }
+    panic!("PowerPoint did not release the document after three Close attempts");
+}
+
+#[test]
+#[ignore = "requires real PowerPoint and an isolated Windows desktop"]
+fn stage87_native_ppt_repeated_open_close_releases_document() {
+    let fixture = preflight();
+    stage87_pause("baseline");
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+    let mut path = std::env::temp_dir().join(format!("presentator_stage87_{}.pptx", crate::net::unique_prefix()));
+    std::fs::copy(fixture, &path).unwrap();
+    let mut cleanup = Temp(path.clone());
+    let (tx, rx) = mpsc::channel();
+    let host = Host::new(move |sid, event| {
+        eprintln!("STAGE87 PPT sid={sid} event={}", event_label(&event));
+        let _ = tx.send((sid, event));
+    });
+    for cycle in 0..6u64 {
+        let sid = 8700 + cycle;
+        host.open(sid, &path, true, "", None, 480).unwrap();
+        if cycle % 2 == 1 {
+            await_event(&rx, sid, "Ready before Close", |event| matches!(event, PptEvent::Ready(3, hwnd) if *hwnd != 0));
+        }
+        stage87_close(&host, &rx, sid);
+        let next = path.with_file_name(format!("presentator_stage87_next_{}.pptx", crate::net::unique_prefix()));
+        std::fs::rename(&path, &next).expect("PowerPoint must release the source after Closed");
+        path = next;
+        cleanup.0 = path.clone();
+    }
+    host.shutdown();
+    stage87_pause("after");
+}
+
 fn wait_for_process_exit(pid: u32) {
     use std::process::Command;
 
