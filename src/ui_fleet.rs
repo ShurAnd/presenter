@@ -217,6 +217,10 @@ impl App {
                         rec.capabilities.supports_raster_show(),
                         rec.capabilities.supports_chairman_ack()
                     );
+                    self.show_control.update_video_chairman_capability(
+                        &rec.agent_id,
+                        rec.capabilities.supports_video_chairman(),
+                    );
                     // Ожидание прошлой сессии не должно перекрывать фактическое
                     // состояние после reconnect; ожидания новой сессии сохраняются.
                     self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
@@ -363,6 +367,47 @@ impl App {
                     } else {
                         jlog!(
                             "[FleetController] STALE_CHAIRMAN_NAV agent={agent_id} session={session_id} current={current:?}"
+                        );
+                    }
+                }
+                FleetEvent::ChairmanVideoCommand { agent_id, session_id, command } => {
+                    let current = self
+                        .fleet
+                        .registry
+                        .agents()
+                        .iter()
+                        .find(|agent| agent.agent_id == agent_id)
+                        .map(|agent| agent.session_id);
+                    if current == Some(session_id) {
+                        let mut next = || next_presentation_id();
+                        match self.show_control.on_chairman_video_command(
+                            &agent_id,
+                            session_id,
+                            &command,
+                            &mut next
+                        ) {
+                            Ok(plan) => {
+                                let sent = plan.video.len();
+                                self.dispatch_navigation_plan(plan);
+                                self.ui.status = format!(
+                                    "Председатель видео: {:?}; команд отправлено: {sent}",
+                                    command.control
+                                );
+                            }
+                            Err(error) => {
+                                jlog!(
+                                    "[FleetController] CHAIRMAN_VIDEO_REJECTED agent={agent_id} session={session_id} show={} epoch={} seq={} reason={error}",
+                                    command.show_id,
+                                    command.authority_epoch,
+                                    command.sequence
+                                );
+                                self.ui.status =
+                                    format!("Команда председателя видео отклонена: {error}");
+                            }
+                        }
+                    } else {
+                        jlog!(
+                            "[FleetController] STALE_CHAIRMAN_VIDEO agent={agent_id} session={session_id} current={current:?}"
                         );
                     }
                 }
@@ -1360,6 +1405,10 @@ impl App {
                     record.capabilities.supports_raster_show(),
                     record.capabilities.supports_chairman_ack()
                 );
+                self.show_control.update_video_chairman_capability(
+                    &record.agent_id,
+                    record.capabilities.supports_video_chairman(),
+                );
             }
         }
         let save_error = self.fleet_recovery_save_critical(closing).err();
@@ -1831,6 +1880,17 @@ impl App {
         let previous_material_item_id = self.recovery_material_item_id;
         let previous_source_error = self.recovery_source_error.clone();
         let plan = self.show_control.start_with_modes(group_id, file.clone(), seeds.clone(), &modes);
+        for seed in &seeds {
+            if seed.agent_id == show_coordinator::LOCAL_TARGET {
+                continue;
+            }
+            if let Some(record) = self.fleet.registry.get(&seed.agent_id) {
+                self.show_control.update_video_chairman_capability(
+                    &seed.agent_id,
+                    record.capabilities.supports_video_chairman(),
+                );
+            }
+        }
         self.recovery_chairman_hint = None;
         self.recovery_source_error = None;
         self.recovery_material_item_id = Some(id);
@@ -2946,9 +3006,16 @@ impl App {
                 self.ui.status =
                     "Подготовка председателя: переключение режимов и позиции".into();
                 // Raster остальным готовится существующим механизмом 7.IMG.2.
-                if let Some(item_id) = self.active_material_item_id() {
-                    self.raster.prepare_all(item_id);
-                    self.preview_select_item(item_id);
+                if self
+                    .show_control
+                    .active()
+                    .and_then(|active| active.kind)
+                    == Some(crate::material::MaterialKind::PowerPoint)
+                {
+                    if let Some(item_id) = self.active_material_item_id() {
+                        self.raster.prepare_all(item_id);
+                        self.preview_select_item(item_id);
+                    }
                 }
                 self.fleet_chairman_tick();
             }
@@ -3419,10 +3486,14 @@ impl App {
             .controller
             .chairman_deliveries
             .retain(|agent_id, _| known.contains(agent_id));
+        let active_kind = self.show_control.active().and_then(|active| active.kind);
         for record in records {
-            if record.state != AgentConnectionState::Online
-                || !record.capabilities.supports_chairman_control()
-            {
+            let chairman_supported = if active_kind == Some(crate::material::MaterialKind::Video) {
+                record.capabilities.supports_video_chairman()
+            } else {
+                record.capabilities.supports_chairman_control()
+            };
+            if record.state != AgentConnectionState::Online || !chairman_supported {
                 self.fleet.controller.chairman_states.remove(&record.agent_id);
                 self.fleet.controller.chairman_deliveries.remove(&record.agent_id);
                 continue;

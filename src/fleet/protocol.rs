@@ -81,7 +81,12 @@ pub struct AgentCapabilities {
     /// Agent подтверждает применение или отзыв полномочий председателя.
     /// Отдельный признак нужен для совместимости с Agent 7.CHAIR.1.
     #[serde(default)]
-    pub chairman_ack: bool
+    pub chairman_ack: bool,
+    /// 6.4.4: Agent принимает полномочия председателя для группового видео и
+    /// отправляет типизированные Start/Pause/Resume/Stop/Restart. Отдельно от
+    /// PowerPoint chairman_control.
+    #[serde(default)]
+    pub chairman_video: bool
 }
 
 impl AgentCapabilities {
@@ -131,6 +136,12 @@ impl AgentCapabilities {
     pub fn supports_chairman_ack(&self) -> bool {
         self.supports_chairman_control() && self.chairman_ack
     }
+
+    /// Председатель видео требует подтверждённого video_show и отдельного
+    /// capability. Старый Agent не получает ни полномочий, ни команд.
+    pub fn supports_video_chairman(&self) -> bool {
+        self.supports_video_show() && self.chairman_video
+    }
 }
 
 /// Переданное право управления показом одному Agent. Пустое состояние
@@ -140,6 +151,28 @@ pub struct ChairmanAuthorityState {
     pub show_id: u64,
     pub presentation_sha256: String,
     pub authority_epoch: u64
+}
+
+/// Разрешённые председателю видео абсолютные команды. Mute, выбор материала,
+/// состав группы и Close сюда намеренно не входят.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChairmanVideoControl {
+    Start,
+    Pause,
+    Resume,
+    Stop,
+    Restart
+}
+
+/// Намерение председателя, проверенное Controller по authority/show/SHA/epoch.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChairmanVideoCommand {
+    pub show_id: u64,
+    pub presentation_sha256: String,
+    pub authority_epoch: u64,
+    pub sequence: u64,
+    pub control: ChairmanVideoControl
 }
 
 /// Самостоятельная навигация председателя из подтверждённого Native runtime.
@@ -282,6 +315,11 @@ pub enum AgentToController {
     ChairmanAuthorityAck {
         session_id: u64,
         ack: ChairmanAuthorityAck
+    },
+    /// Абсолютное намерение председателя для активного группового видео.
+    ChairmanVideoCommand {
+        session_id: u64,
+        command: ChairmanVideoCommand
     },
     /// Команда отклонена без изменения фактического показа.
     PresentationRejected {
@@ -665,7 +703,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         chairman_ack: bool,
         #[serde(default)]
-        video_show: bool
+        video_show: bool,
+        #[serde(default)]
+        chairman_video: bool
     },
     AuthResult {
         ok: bool,
@@ -704,7 +744,10 @@ pub enum ControllerToAgent {
         chairman_ack: bool,
         /// Controller принимает сетевые команды и статусы видео 6.4.2.
         #[serde(default)]
-        video_show: bool
+        video_show: bool,
+        /// Controller принимает команды председателя видео 6.4.4.
+        #[serde(default)]
+        chairman_video: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -1277,6 +1320,44 @@ mod raster_protocol_tests {
         let AgentToController::PresentationState { status } = legacy else { panic!("PresentationState expected") };
         assert!(status.video.is_none());
         assert_eq!(status.display_mode, DisplayMode::Native);
+    }
+
+    #[test]
+    fn chairman_video_command_roundtrip_and_legacy_capability_defaults() {
+        let command = ChairmanVideoCommand {
+            show_id: 21,
+            presentation_sha256: "a".repeat(64),
+            authority_epoch: 7,
+            sequence: 4,
+            control: ChairmanVideoControl::Restart
+        };
+        let message = AgentToController::ChairmanVideoCommand { session_id: 4, command };
+        assert_eq!(
+            decode_agent::<AgentToController>(&encode(&message).unwrap()).unwrap(),
+            message
+        );
+        let old = AgentCapabilities {
+            remote_show: true,
+            video: true,
+            video_show: true,
+            file_transfer: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(!old.supports_video_chairman());
+        let new = AgentCapabilities {
+            chairman_video: true,
+            ..old
+        };
+        assert!(new.supports_video_chairman());
+        let legacy = decode_controller::<ControllerToAgent>(
+            r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#
+        )
+        .unwrap();
+        let ControllerToAgent::Registered { video_show, chairman_video, .. } = legacy else {
+            panic!("Registered expected")
+        };
+        assert!(!video_show);
+        assert!(!chairman_video);
     }
 
     #[test]

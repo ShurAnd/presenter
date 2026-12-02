@@ -494,6 +494,7 @@ struct ParticipantView {
     restore: Option<crate::show_coordinator::RestoreResult>,
     chairman: bool,
     chairman_capable: bool,
+    video_chairman_capable: bool,
     chairman_candidate: bool,
     error: Option<String>,
     retired: bool,
@@ -649,6 +650,7 @@ fn video_can_restart(group: &GroupView) -> bool {
                             | VideoPhase::Ended
                     )
                 )
+                && video_mute_safe(participant)
         })
 }
 
@@ -876,6 +878,7 @@ impl App {
                 restore: self.show_control.restore_result(&participant.agent_id),
                 chairman: chairman_id.as_deref() == Some(participant.agent_id.as_str()),
                 chairman_capable: participant.chairman_control,
+                video_chairman_capable: participant.chairman_video,
                 chairman_candidate: candidate_id.as_deref()
                     == Some(participant.agent_id.as_str()),
                 error,
@@ -926,6 +929,7 @@ impl App {
                     restore: None,
                     chairman: false,
                     chairman_capable: p.chairman_control,
+                    video_chairman_capable: p.chairman_video,
                     chairman_candidate: false,
                     error: p
                         .pending
@@ -1485,10 +1489,23 @@ impl App {
                                     }
                                 });
                             }
+                            let group_kind = group.as_ref().and_then(|group| group.kind);
                             let chairman_group = participating
-                                && group.as_ref().and_then(|group| group.kind)
-                                    == Some(crate::material::MaterialKind::PowerPoint);
-                            if chairman_group && participant.is_some_and(|p| p.chairman_capable) {
+                                && matches!(
+                                    group_kind,
+                                    Some(
+                                        crate::material::MaterialKind::PowerPoint
+                                            | crate::material::MaterialKind::Video
+                                    )
+                                );
+                            let chairman_capable = participant.is_some_and(|p| {
+                                if group_kind == Some(crate::material::MaterialKind::Video) {
+                                    p.video_chairman_capable
+                                } else {
+                                    p.chairman_capable
+                                }
+                            });
+                            if chairman_group && chairman_capable {
                                 ui.horizontal_wrapped(|ui| {
                                     if let Some(chairman) = participant.filter(|p| p.chairman) {
                                         let slide = chairman
@@ -1497,7 +1514,11 @@ impl App {
                                             .map_or_else(|| "?".to_string(), |slide| slide.to_string());
                                         chairman_crown(ui);
                                         ui.label(
-                                            RichText::new(format!("Председатель · слайд {slide} · Native"))
+                                            RichText::new(if group_kind == Some(crate::material::MaterialKind::Video) {
+                                                "Председатель · видео".to_string()
+                                            } else {
+                                                format!("Председатель · слайд {slide} · Native")
+                                            })
                                                 .size(10.0)
                                                 .strong()
                                                 .color(ui_accent()),
@@ -1537,11 +1558,14 @@ impl App {
                                         } else {
                                             "Назначить председателем"
                                         };
+                                        let tip = if group_kind == Some(crate::material::MaterialKind::Video) {
+                                            "Назначить председателя видео; остальные участники не переключаются в Raster"
+                                        } else {
+                                            "Автоматически подготовить Native PowerPoint и Raster остальных"
+                                        };
                                         if ui
                                             .add(cbutton(label, GRAY))
-                                            .on_hover_text(
-                                                "Автоматически подготовить Native PowerPoint и Raster остальных"
-                                            )
+                                            .on_hover_text(tip)
                                             .clicked()
                                         {
                                             chairman_action = Some(record.agent_id.clone());
@@ -2507,6 +2531,44 @@ impl App {
                     .color(ui_muted()),
             );
         });
+        if let Some(name) = &group.chairman_name {
+            ui.horizontal_wrapped(|ui| {
+                chairman_crown(ui);
+                ui.label(
+                    RichText::new(format!("Управление видео: председатель {name}"))
+                        .size(10.5)
+                        .strong()
+                        .color(ui_accent()),
+                );
+                if ui.add(cbutton("Забрать управление", GRAY)).clicked() {
+                    self.show_capture_control();
+                }
+            });
+        } else if let Some(transfer) = &group.transfer {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Подготовка председателя видео: {} · {}",
+                        transfer.candidate_name,
+                        chairman_phase_label(transfer.phase)
+                    ))
+                    .size(10.0)
+                    .color(if transfer.phase
+                        == crate::show_coordinator::ChairmanTransferPhase::Failed
+                    {
+                        RED
+                    } else {
+                        ui_accent()
+                    }),
+                );
+                if ui.add(cbutton("Отменить назначение", GRAY)).clicked() {
+                    self.show_cancel_chairman();
+                }
+                if let Some(error) = &transfer.error {
+                    ui.label(RichText::new(error).size(9.5).color(RED));
+                }
+            });
+        }
         let state_text = if group.closing {
             "Завершение показа".to_string()
         } else if counts.online == 0 {

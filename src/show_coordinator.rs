@@ -100,8 +100,12 @@ pub struct ChairmanAuthority {
     pub session_id: u64,
     pub show_id: u64,
     pub material_sha256: String,
+    pub kind: MaterialKind,
     pub authority_epoch: u64,
-    pub last_sequence: u64
+    /// Последняя последовательность навигации PowerPoint.
+    pub last_sequence: u64,
+    /// Отдельная последовательность команд видео.
+    pub last_video_sequence: u64
 }
 
 /// Этап автоматической подготовки председателя. Назначение устройства,
@@ -122,6 +126,8 @@ pub enum ChairmanTransferPhase {
 pub struct ChairmanTransfer {
     pub candidate: String,
     pub session_id: u64,
+    /// Формат, для которого выдаётся право: PowerPoint или Video.
+    pub kind: MaterialKind,
     /// Поколение намерения назначения. Отличает A→B→C и поздние ack.
     pub intent_seq: u64,
     pub phase: ChairmanTransferPhase,
@@ -144,6 +150,7 @@ impl ChairmanTransfer {
     fn new(
         candidate: String,
         session_id: u64,
+        kind: MaterialKind,
         intent_seq: u64,
         requires_ack: bool,
         now: Instant
@@ -151,6 +158,7 @@ impl ChairmanTransfer {
         Self {
             candidate,
             session_id,
+            kind,
             intent_seq,
             phase: ChairmanTransferPhase::Preparing,
             authority_epoch: 0,
@@ -303,6 +311,8 @@ pub struct Participant {
     pub raster_show: bool,
     /// Agent подтверждает применение полномочий.
     pub chairman_ack: bool,
+    /// Agent поддерживает полномочия председателя для группового видео.
+    pub chairman_video: bool,
     /// Способ показа, выбранный для этого участника. У локального Controller
     /// всегда Native; удалённые участники могут использовать Raster.
     pub display_mode: DisplayMode,
@@ -343,6 +353,7 @@ impl Participant {
             show_id: seed.show_id,
             slide_sync: seed.slide_sync,
             chairman_control: seed.chairman_control,
+            chairman_video: false,
             raster_show: seed.raster_show,
             chairman_ack: seed.chairman_ack,
             display_mode,
@@ -643,13 +654,16 @@ impl ShowCoordinator {
     /// быть в Raster: режимы переключаются существующими переходами 7.IMG.4.
     /// `Ok(false)` означает, что это устройство уже действует как председатель.
     pub fn begin_chairman_transfer(&mut self, agent_id: &str, now: Instant) -> Result<bool, String> {
-        let (session_id, requires_ack, modes) = {
+        let (session_id, requires_ack, modes, kind) = {
             let active = self.active.as_ref().ok_or("нет активного мероприятия")?;
             if active.closing {
                 return Err("мероприятие завершается".into());
             }
-            if active.kind != Some(MaterialKind::PowerPoint) {
-                return Err("председатель поддерживается только для PowerPoint".into());
+            let kind = active
+                .kind
+                .ok_or("формат активного материала неизвестен")?;
+            if !matches!(kind, MaterialKind::PowerPoint | MaterialKind::Video) {
+                return Err("председатель поддерживается только для PowerPoint и видео".into());
             }
             if agent_id == LOCAL_TARGET {
                 return Err("локальный Controller не может быть удалённым председателем".into());
@@ -658,8 +672,17 @@ impl ShowCoordinator {
                 .participants
                 .get(agent_id)
                 .ok_or("Agent не участвует в активном мероприятии")?;
-            if !participant.chairman_control {
-                return Err("Agent не поддерживает режим председателя".into());
+            let supported = if kind == MaterialKind::Video {
+                participant.chairman_video
+            } else {
+                participant.chairman_control
+            };
+            if !supported {
+                return Err(if kind == MaterialKind::Video {
+                    "Agent не поддерживает полномочия председателя видео".into()
+                } else {
+                    "Agent не поддерживает режим председателя".into()
+                });
             }
             if !participant.online {
                 return Err("Agent не подключён".into());
@@ -671,27 +694,63 @@ impl ShowCoordinator {
                 return Err("показ Agent локально закрыт; сначала восстановите его".into());
             }
             if participant.last_status_error.is_some() {
-                return Err("Native runtime Agent сообщил ошибку".into());
+                return Err("runtime Agent сообщил ошибку".into());
             }
-            let unsupported: Vec<&str> = active
-                .participants
-                .values()
-                .filter(|other| {
-                    other.agent_id != agent_id
-                        && other.agent_id != LOCAL_TARGET
-                        && !other.raster_show
-                })
-                .map(|other| other.agent_id.as_str())
-                .collect();
-            if !unsupported.is_empty() {
-                return Err(format!(
-                    "остальные участники не поддерживают Raster: {}",
-                    unsupported.join(", ")
-                ));
+            if kind == MaterialKind::Video {
+                let video = participant
+                    .video
+                    .status
+                    .as_ref()
+                    .filter(|video| {
+                        !matches!(
+                            video.state,
+                            crate::fleet::protocol::VideoPhase::Failed
+                                | crate::fleet::protocol::VideoPhase::Closing
+                                | crate::fleet::protocol::VideoPhase::Closed
+                        )
+                    })
+                    .ok_or("актуальный VideoRuntime не подтверждён")?;
+                if participant.phase == PresentationPhase::Failed {
+                    return Err("VideoRuntime Agent сообщил ошибку".into());
+                }
+                if participant.actual_show_id != Some(participant.show_id) {
+                    return Err("фактический show_id видео не подтверждён".into());
+                }
+                if !participant.actual_material.as_ref().is_some_and(|file| {
+                    file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                        && file.size == active.material.size
+                }) {
+                    return Err("фактический материал видео не совпадает с активным".into());
+                }
+                if video.material_sha256.is_empty()
+                    || !video
+                        .material_sha256
+                        .eq_ignore_ascii_case(&active.material.sha256)
+                {
+                    return Err("VideoRuntime относится к другому материалу".into());
+                }
+            } else {
+                let unsupported: Vec<&str> = active
+                    .participants
+                    .values()
+                    .filter(|other| {
+                        other.agent_id != agent_id
+                            && other.agent_id != LOCAL_TARGET
+                            && !other.raster_show
+                    })
+                    .map(|other| other.agent_id.as_str())
+                    .collect();
+                if !unsupported.is_empty() {
+                    return Err(format!(
+                        "остальные участники не поддерживают Raster: {}",
+                        unsupported.join(", ")
+                    ));
+                }
             }
             if self.chairman.as_ref().is_some_and(|chairman| {
                 chairman.agent_id == agent_id
                     && chairman.session_id == participant.session_id
+                    && chairman.kind == kind
             }) && self.chairman_transfer.is_none()
             {
                 return Ok(false);
@@ -701,22 +760,31 @@ impl ShowCoordinator {
             }) {
                 return Ok(false);
             }
-            let modes: Vec<(String, DisplayMode)> = active
-                .participants
-                .values()
-                .filter(|other| other.agent_id != LOCAL_TARGET)
-                .map(|other| {
-                    (
-                        other.agent_id.clone(),
-                        if other.agent_id == agent_id {
-                            DisplayMode::Native
-                        } else {
-                            DisplayMode::Raster
-                        }
-                    )
-                })
-                .collect();
-            (participant.session_id, participant.chairman_ack, modes)
+            let modes: Vec<(String, DisplayMode)> = if kind == MaterialKind::Video {
+                Vec::new()
+            } else {
+                active
+                    .participants
+                    .values()
+                    .filter(|other| other.agent_id != LOCAL_TARGET)
+                    .map(|other| {
+                        (
+                            other.agent_id.clone(),
+                            if other.agent_id == agent_id {
+                                DisplayMode::Native
+                            } else {
+                                DisplayMode::Raster
+                            }
+                        )
+                    })
+                    .collect()
+            };
+            (
+                participant.session_id,
+                participant.chairman_ack,
+                modes,
+                kind
+            )
         };
         self.chairman_intent_seq = self.chairman_intent_seq.saturating_add(1).max(1);
         let intent_seq = self.chairman_intent_seq;
@@ -750,6 +818,7 @@ impl ShowCoordinator {
         self.chairman_transfer = Some(ChairmanTransfer::new(
             agent_id.to_string(),
             session_id,
+            kind,
             intent_seq,
             requires_ack,
             now
@@ -819,15 +888,25 @@ impl ShowCoordinator {
             self.abort_chairman_control("мероприятие завершается");
             return Err("мероприятие завершается".into());
         }
-        if active.kind != Some(MaterialKind::PowerPoint) {
-            self.abort_chairman_control("активный материал больше не PowerPoint");
-            return Err("активный материал больше не PowerPoint".into());
+        let active_kind = active
+            .kind
+            .ok_or_else(|| "формат материала неизвестен".to_string())?;
+        if active_kind != transfer.kind
+            || !matches!(active_kind, MaterialKind::PowerPoint | MaterialKind::Video)
+        {
+            self.abort_chairman_control("активный материал больше не поддерживает председателя");
+            return Err("активный материал изменился".into());
         }
         let Some(participant) = active.participants.get(&transfer.candidate) else {
             self.abort_chairman_control("кандидат исключён из группы");
             return Err("кандидат исключён из группы".into());
         };
-        let fatal = if !participant.chairman_control {
+        let supported = if active_kind == MaterialKind::Video {
+            participant.chairman_video
+        } else {
+            participant.chairman_control
+        };
+        let fatal = if !supported {
             Some("Agent больше не поддерживает председателя".to_string())
         } else if !participant.online {
             Some("кандидат потерял связь".to_string())
@@ -840,7 +919,25 @@ impl ShowCoordinator {
         } else if participant.phase == PresentationPhase::Failed
             || participant.last_status_error.is_some()
         {
-            Some("Native runtime кандидата сообщил ошибку".to_string())
+            Some("runtime кандидата сообщил ошибку".to_string())
+        } else if active_kind == MaterialKind::Video {
+            if !participant
+                .video
+                .status
+                .as_ref()
+                .is_some_and(|video| {
+                    !matches!(
+                        video.state,
+                        crate::fleet::protocol::VideoPhase::Failed
+                            | crate::fleet::protocol::VideoPhase::Closing
+                            | crate::fleet::protocol::VideoPhase::Closed
+                    )
+                })
+            {
+                Some("VideoRuntime кандидата не подтверждён".to_string())
+            } else {
+                None
+            }
         } else if participant.display_mode != DisplayMode::Native {
             Some("кандидат переключён из Native".to_string())
         } else {
@@ -901,14 +998,24 @@ impl ShowCoordinator {
             }
             return Ok(None);
         }
-        let target = active.target_slide.index().ok_or("целевая позиция неизвестна")?;
+        let target = if active_kind == MaterialKind::Video {
+            None
+        } else {
+            Some(
+                active
+                    .target_slide
+                    .index()
+                    .ok_or("целевая позиция неизвестна")?
+            )
+        };
         let issue_intent_seq = active.intent_seq;
         let show_id = participant.show_id;
         let material_sha256 = active.material.sha256.clone();
         if transfer.phase == ChairmanTransferPhase::AwaitingAuthority {
-            let position_changed = participant.current_position != Some(ShowPosition::Indexed(target))
-                || participant.pending.is_some()
-                || participant.inflight.is_some();
+            let position_changed = active_kind == MaterialKind::PowerPoint
+                && (participant.current_position != target.map(ShowPosition::Indexed)
+                    || participant.pending.is_some()
+                    || participant.inflight.is_some());
             if position_changed {
                 transfer.phase = ChairmanTransferPhase::AwaitingPosition;
                 transfer.delivered = false;
@@ -990,8 +1097,46 @@ impl ShowCoordinator {
             .participants
             .get(&transfer.candidate)
             .ok_or("кандидат исключён из группы")?;
-        if participant.recovery.is_some() || participant.display_transition.is_some() {
-            return Err("кандидат восстанавливается или переключает режим".into());
+        if participant.display_transition.is_some() {
+            return Err("кандидат переключает режим".into());
+        }
+        if participant.show_id == 0 || participant.actual_show_id != Some(participant.show_id) {
+            return Err("runtime кандидата ещё не подтверждён".into());
+        }
+        if !participant.actual_material.as_ref().is_some_and(|file| {
+            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                && file.size == active.material.size
+        }) {
+            return Err("фактический материал кандидата не совпадает с активным".into());
+        }
+        if active.kind == Some(MaterialKind::Video) {
+            if participant.recovery.is_some() {
+                return Err("кандидат восстанавливает VideoRuntime".into());
+            }
+            let video = participant
+                .video
+                .status
+                .as_ref()
+                .ok_or("VideoRuntime кандидата не подтверждён")?;
+            if matches!(
+                video.state,
+                crate::fleet::protocol::VideoPhase::Failed
+                    | crate::fleet::protocol::VideoPhase::Closing
+                    | crate::fleet::protocol::VideoPhase::Closed
+            ) {
+                return Err("VideoRuntime кандидата недоступен".into());
+            }
+            if video.material_sha256.is_empty()
+                || !video
+                    .material_sha256
+                    .eq_ignore_ascii_case(&active.material.sha256)
+            {
+                return Err("VideoRuntime кандидата относится к другому материалу".into());
+            }
+            return Ok(());
+        }
+        if participant.recovery.is_some() {
+            return Err("кандидат восстанавливается".into());
         }
         if participant.pending.is_some() || participant.inflight.is_some() {
             return Err("у кандидата есть незавершённая команда навигации".into());
@@ -1002,15 +1147,6 @@ impl ShowCoordinator {
         if participant.actual_display_mode != Some(DisplayMode::Native) {
             return Err("кандидат ещё не показывает Native".into());
         }
-        if participant.show_id == 0 || participant.actual_show_id != Some(participant.show_id) {
-            return Err("runtime кандидата ещё не подтверждён".into());
-        }
-        if !participant.actual_material.as_ref().is_some_and(|file| {
-            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
-                && file.size == active.material.size
-        }) {
-            return Err("фактический материал кандидата не совпадает с активным PPTX".into());
-        }
         if participant.current_position != Some(active.target_slide) {
             return Err("кандидат ещё не на актуальной целевой позиции".into());
         }
@@ -1019,6 +1155,9 @@ impl ShowCoordinator {
 
     fn chairman_others_ready(&self, transfer: &ChairmanTransfer) -> Result<(), String> {
         let Some(active) = self.active.as_ref() else { return Err("нет активного мероприятия".into()) };
+        if active.kind == Some(MaterialKind::Video) {
+            return Ok(());
+        }
         for other in active.participants.values() {
             if other.agent_id == transfer.candidate || other.agent_id == LOCAL_TARGET {
                 continue;
@@ -1053,8 +1192,10 @@ impl ShowCoordinator {
             session_id: transfer.session_id,
             show_id: transfer.show_id,
             material_sha256: transfer.material_sha256.clone(),
+            kind: transfer.kind,
             authority_epoch: transfer.authority_epoch,
-            last_sequence
+            last_sequence,
+            last_video_sequence: 0
         });
         self.chairman_transfer = None;
         jlog!(
@@ -1184,7 +1325,21 @@ impl ShowCoordinator {
                 self.chairman_transfer = Some(transfer);
                 return Ok((false, NavigationPlan::default()));
             }
-            if participant.phase != PresentationPhase::Shown
+            if transfer.kind == MaterialKind::Video {
+                if participant.last_status_error.is_some()
+                    || participant.phase == PresentationPhase::Failed
+                    || !participant.video.status.as_ref().is_some_and(|video| {
+                        !matches!(
+                            video.state,
+                            crate::fleet::protocol::VideoPhase::Failed
+                                | crate::fleet::protocol::VideoPhase::Closing
+                                | crate::fleet::protocol::VideoPhase::Closed
+                        )
+                    })
+                {
+                    return Err("VideoRuntime кандидата не подтверждён".into());
+                }
+            } else if participant.phase != PresentationPhase::Shown
                 || participant.actual_display_mode != Some(DisplayMode::Native)
                 || participant.last_status_error.is_some()
             {
@@ -1209,6 +1364,36 @@ impl ShowCoordinator {
             transfer.deadline = now + CHAIRMAN_PREPARE_TIMEOUT;
             self.chairman_transfer = Some(transfer);
             return Ok((false, NavigationPlan::default()));
+        }
+        if transfer.kind == MaterialKind::Video {
+            let active = self.active.as_ref().ok_or("мероприятие уже завершено")?;
+            let participant = active
+                .participants
+                .get(agent_id)
+                .ok_or("кандидат больше не участвует в мероприятии")?;
+            let video = participant
+                .video
+                .status
+                .as_ref()
+                .ok_or("VideoRuntime кандидата не подтверждён")?;
+            if matches!(
+                video.state,
+                crate::fleet::protocol::VideoPhase::Failed
+                    | crate::fleet::protocol::VideoPhase::Closing
+                    | crate::fleet::protocol::VideoPhase::Closed
+            ) {
+                return Err("VideoRuntime кандидата недоступен".into());
+            }
+            if video.material_sha256.is_empty()
+                || !video
+                    .material_sha256
+                    .eq_ignore_ascii_case(&transfer.material_sha256)
+                || participant.actual_show_id != Some(transfer.show_id)
+            {
+                return Err("подтверждение относится к другому видео".into());
+            }
+            self.activate_chairman(&transfer, 0);
+            return Ok((true, NavigationPlan::default()));
         }
         let total = self.active.as_ref().and_then(|active| active.total_slides);
         if ack.slide.is_none_or(|slide| slide == 0)
@@ -1293,8 +1478,12 @@ impl ShowCoordinator {
         if active.closing {
             return Some("мероприятие завершается".into());
         }
-        if active.kind != Some(MaterialKind::PowerPoint) {
-            return Some("активный материал больше не PowerPoint".into());
+        let active_kind = active.kind?;
+        if active_kind != chairman.kind {
+            return Some("формат материала мероприятия изменился".into());
+        }
+        if !matches!(active_kind, MaterialKind::PowerPoint | MaterialKind::Video) {
+            return Some("активный материал больше не поддерживает председателя".into());
         }
         if !chairman.material_sha256.eq_ignore_ascii_case(&active.material.sha256) {
             return Some("материал мероприятия изменился".into());
@@ -1318,6 +1507,25 @@ impl ShowCoordinator {
         }
         if participant.recovery.is_some() || participant.display_transition.is_some() {
             return Some("председатель восстанавливается или переключает режим".into());
+        }
+        if active_kind == MaterialKind::Video {
+            let video = participant.video.status.as_ref()?;
+            if matches!(
+                video.state,
+                crate::fleet::protocol::VideoPhase::Failed
+                    | crate::fleet::protocol::VideoPhase::Closing
+                    | crate::fleet::protocol::VideoPhase::Closed
+            ) {
+                return Some("VideoRuntime председателя недоступен".into());
+            }
+            if video.material_sha256.is_empty()
+                || !video
+                    .material_sha256
+                    .eq_ignore_ascii_case(&chairman.material_sha256)
+            {
+                return Some("VideoRuntime председателя относится к другому материалу".into());
+            }
+            return None;
         }
         if participant.phase != PresentationPhase::Shown {
             return Some("показ председателя не подтверждён".into());
@@ -1525,23 +1733,25 @@ impl ShowCoordinator {
         let kind = MaterialKind::from_name(&material.name);
         // Штатная замена PPTX сохраняет выбранное устройство, но не старое
         // право: новый материал получает новое поколение после подтверждения.
-        let preserve = if kind == Some(MaterialKind::PowerPoint) {
-            self.chairman_appointment
-                .clone()
-                .filter(|agent_id| {
-                    seeds
-                        .iter()
-                        .any(|seed| {
-                            &seed.agent_id == agent_id && seed.chairman_control
-                        })
-                        && seeds.iter().all(|seed| {
-                            seed.agent_id == LOCAL_TARGET
-                                || &seed.agent_id == agent_id
-                                || seed.raster_show
-                        })
-                })
-        } else {
-            None
+        let preserve = match kind {
+            Some(MaterialKind::PowerPoint) => self.chairman_appointment.clone().filter(|agent_id| {
+                seeds
+                    .iter()
+                    .any(|seed| &seed.agent_id == agent_id && seed.chairman_control)
+                    && seeds.iter().all(|seed| {
+                        seed.agent_id == LOCAL_TARGET
+                            || &seed.agent_id == agent_id
+                            || seed.raster_show
+                    })
+            }),
+            // Для видео информационное назначение сохраняется, но старое
+            // право не переносится: epoch будет выдан заново после Ready.
+            Some(MaterialKind::Video) => self.chairman_appointment.clone().filter(|agent_id| {
+                seeds
+                    .iter()
+                    .any(|seed| &seed.agent_id == agent_id && seed.agent_id != LOCAL_TARGET)
+            }),
+            _ => None
         };
         let mut plan = StartPlan::default();
         self.restore_operations.clear();
@@ -1620,6 +1830,11 @@ impl ShowCoordinator {
             intent_seq: group_id
         });
         if let Some(agent_id) = preserve {
+            let kind = self
+                .active
+                .as_ref()
+                .and_then(|active| active.kind)
+                .unwrap_or(MaterialKind::PowerPoint);
             if let Some(participant) = self
                 .active
                 .as_ref()
@@ -1630,6 +1845,7 @@ impl ShowCoordinator {
                 self.chairman_transfer = Some(ChairmanTransfer::new(
                     agent_id.clone(),
                     session_id,
+                    kind,
                     self.chairman_intent_seq,
                     requires_ack,
                     Instant::now()
@@ -1673,6 +1889,7 @@ impl ShowCoordinator {
                     control,
                     crate::fleet::protocol::VideoControl::Start
                         | crate::fleet::protocol::VideoControl::Resume
+                        | crate::fleet::protocol::VideoControl::Restart
                 );
                 if play_command && !mute_safe {
                     // Не запускаем звук вопреки выбранному mute: ждём
@@ -1687,7 +1904,8 @@ impl ShowCoordinator {
             }
             let eligible = match control {
                 crate::fleet::protocol::VideoControl::Start
-                | crate::fleet::protocol::VideoControl::Resume => {
+                | crate::fleet::protocol::VideoControl::Resume
+                | crate::fleet::protocol::VideoControl::Restart => {
                     !participant.video.desired_muted
                         || video.is_some_and(|status| status.muted_confirmed == Some(true))
                 }
@@ -1859,6 +2077,9 @@ impl ShowCoordinator {
         let mut plan = NavigationPlan::default();
         let trusted = self.authorized.get(agent_id) == Some(&status.session_id);
         self.apply_retired_status(agent_id, status, trusted);
+        if let Some(reason) = self.validate_chairman() {
+            jlog!("[ShowCoordinator] CHAIRMAN_REVOKED_ON_VIDEO_STATUS reason={reason}");
+        }
         let Some(active) = self.active.as_mut() else { return plan };
         if active.kind != Some(MaterialKind::Video) {
             return plan;
@@ -2081,6 +2302,18 @@ impl ShowCoordinator {
             if retired.participant.agent_id == agent_id {
                 retired.participant.slide_sync = slide_sync;
             }
+        }
+    }
+
+    /// Отдельное capability председателя видео согласуется независимо от
+    /// PowerPoint chairman_control.
+    pub fn update_video_chairman_capability(&mut self, agent_id: &str, supported: bool) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            participant.chairman_video = supported;
         }
     }
 
@@ -3256,6 +3489,65 @@ impl ShowCoordinator {
     /// Самостоятельная навигация председателя. Событие принимается только по
     /// точной идентичности права и runtime; цель меняется через существующий
     /// `change_target`, но самому председателю GoTo не отправляется.
+    /// Команда председателя для активного видео. Controller проверяет
+    /// авторизованную сессию, show/SHA/epoch/sequence и применяет ту же
+    /// абсолютную групповую операцию, что и оператор. Звук, материал, состав
+    /// группы и Close этим путём недоступны.
+    pub fn on_chairman_video_command(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        command: &crate::fleet::protocol::ChairmanVideoCommand,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        if let Some(reason) = self.validate_chairman() {
+            return Err(reason);
+        }
+        let active = self.active.as_ref().ok_or("мероприятие завершено")?;
+        if active.kind != Some(MaterialKind::Video) || active.closing {
+            return Err("активное видео недоступно для председателя".into());
+        }
+        let Some(chairman) = self.chairman.as_ref() else {
+            return Err("председатель не назначен".into());
+        };
+        if chairman.kind != MaterialKind::Video
+            || chairman.agent_id != agent_id
+            || chairman.session_id != session_id
+            || chairman.show_id != command.show_id
+            || chairman.authority_epoch != command.authority_epoch
+            || !chairman
+                .material_sha256
+                .eq_ignore_ascii_case(&command.presentation_sha256)
+        {
+            return Err("команда председателя не соответствует текущему видео".into());
+        }
+        if command.sequence <= chairman.last_video_sequence {
+            return Ok(NavigationPlan::default());
+        }
+        let control = match command.control {
+            crate::fleet::protocol::ChairmanVideoControl::Start => {
+                crate::fleet::protocol::VideoControl::Start
+            }
+            crate::fleet::protocol::ChairmanVideoControl::Pause => {
+                crate::fleet::protocol::VideoControl::Pause
+            }
+            crate::fleet::protocol::ChairmanVideoControl::Resume => {
+                crate::fleet::protocol::VideoControl::Resume
+            }
+            crate::fleet::protocol::ChairmanVideoControl::Stop => {
+                crate::fleet::protocol::VideoControl::Stop
+            }
+            crate::fleet::protocol::ChairmanVideoControl::Restart => {
+                crate::fleet::protocol::VideoControl::Restart
+            }
+        };
+        let plan = self.video_control_all(control, next_operation)?;
+        if let Some(chairman) = self.chairman.as_mut() {
+            chairman.last_video_sequence = command.sequence;
+        }
+        Ok(plan)
+    }
+
     pub fn on_chairman_navigation(
         &mut self,
         agent_id: &str,
@@ -9183,6 +9475,205 @@ mod tests {
             c.active().unwrap().participants[LOCAL_TARGET].phase,
             PresentationPhase::Shown
         );
+    }
+
+    fn video_chair_seed(id: &str, show_id: u64) -> ParticipantSeed {
+        ParticipantSeed {
+            agent_id: id.into(),
+            session_id: 1,
+            show_id,
+            slide_sync: true,
+            chairman_control: true,
+            raster_show: false,
+            chairman_ack: true
+        }
+    }
+
+    fn enable_video_chairman(c: &mut ShowCoordinator, ids: &[&str]) {
+        for id in ids {
+            c.update_video_chairman_capability(id, true);
+        }
+    }
+
+    fn video_chair_status(
+        show_id: u64,
+        state: crate::fleet::protocol::VideoPhase,
+        seq: u64,
+        muted_confirmed: Option<bool>,
+        mute_error: Option<&str>
+    ) -> PresentationStatus {
+        let mut status = video_status(show_id, state, seq);
+        if let Some(video) = status.video.as_mut() {
+            video.muted_confirmed = muted_confirmed;
+            video.mute_error = mute_error.map(str::to_owned);
+            video.muted_desired = muted_confirmed == Some(true);
+        }
+        status
+    }
+
+    #[test]
+    fn stage644_restart_respects_latest_mute_policy() {
+        use crate::fleet::protocol::{VideoControl, VideoPhase};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(
+            5000,
+            video_file(),
+            vec![video_chair_seed("a", 10), video_chair_seed("b", 20)]
+        );
+        c.on_status("a", &video_chair_status(10, VideoPhase::Ready, 1, Some(false), None), now);
+        c.on_status("b", &video_chair_status(20, VideoPhase::Ready, 1, Some(false), None), now);
+        let mut id = 9700;
+        let mut next = || { id += 1; id };
+        // Mute → Unmute → Mute: актуально последнее желаемое значение.
+        c.video_set_muted_all(true, &mut next).unwrap();
+        c.video_set_muted_all(false, &mut next).unwrap();
+        c.video_set_muted_all(true, &mut next).unwrap();
+        let blocked = c.video_control_all(VideoControl::Restart, &mut next).unwrap();
+        assert!(blocked.video.is_empty(), "Restart не обходит неподтверждённый mute");
+        // Устаревшее подтверждение false не считается подтверждением последнего mute.
+        c.on_status("a", &video_chair_status(10, VideoPhase::Ready, 2, Some(false), None), now);
+        c.on_status("b", &video_chair_status(20, VideoPhase::Ready, 2, Some(false), None), now);
+        assert!(
+            c.video_control_all(VideoControl::Restart, &mut next)
+                .unwrap()
+                .video
+                .is_empty()
+        );
+        c.on_status("a", &video_chair_status(10, VideoPhase::Ready, 3, None, Some("mute failed")), now);
+        c.on_status("b", &video_chair_status(20, VideoPhase::Ready, 3, None, Some("mute failed")), now);
+        assert!(
+            c.video_control_all(VideoControl::Restart, &mut next)
+                .unwrap()
+                .video
+                .is_empty(),
+            "ошибка mute запрещает запуск"
+        );
+        c.on_status("a", &video_chair_status(10, VideoPhase::Ready, 4, Some(true), None), now);
+        c.on_status("b", &video_chair_status(20, VideoPhase::Ready, 4, Some(true), None), now);
+        let allowed = c.video_control_all(VideoControl::Restart, &mut next).unwrap();
+        assert_eq!(allowed.video.len(), 2, "подтверждённый mute разрешает Restart");
+        c.video_set_muted_all(false, &mut next).unwrap();
+        let audible = c.video_control_all(VideoControl::Restart, &mut next).unwrap();
+        assert_eq!(audible.video.len(), 2, "при включённом звуке Restart разрешён");
+    }
+
+    #[test]
+    fn stage644_video_chairman_assigns_controls_and_revokes() {
+        use crate::fleet::protocol::{
+            ChairmanVideoCommand, ChairmanVideoControl, VideoControl, VideoPhase
+        };
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(
+            5000,
+            video_file(),
+            vec![video_chair_seed("a", 10), video_chair_seed("b", 20)]
+        );
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        enable_video_chairman(&mut c, &["a", "b"]);
+        c.on_status("a", &video_chair_status(10, VideoPhase::Ready, 1, Some(false), None), now);
+        c.on_status("b", &video_chair_status(20, VideoPhase::Ready, 1, Some(false), None), now);
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        let state = c.chairman_prepare_tick(now).unwrap().expect("video authority");
+        let ack = crate::fleet::protocol::ChairmanAuthorityAck {
+            state: Some(state.clone()),
+            applied: true,
+            slide: None,
+            sequence: 0,
+            error: None
+        };
+        c.on_chairman_authority_delivered("a", 1, &Some(state.clone()), &Ok(()), now);
+        c.on_chairman_ack_reconciled("a", 1, &ack, now, &mut || 1).unwrap();
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        assert!(c.chairman_state_for_agent("a").is_some());
+        let mut id = 9800;
+        let mut next = || { id += 1; id };
+        let command = ChairmanVideoCommand {
+            show_id: 10,
+            presentation_sha256: video_file().sha256,
+            authority_epoch: state.authority_epoch,
+            sequence: 1,
+            control: ChairmanVideoControl::Start
+        };
+        let plan = c.on_chairman_video_command("a", 1, &command, &mut next).unwrap();
+        assert_eq!(plan.video.len(), 2);
+        assert!(plan.video.iter().all(|command| command.control == VideoControl::Start));
+        let duplicate = c.on_chairman_video_command("a", 1, &command, &mut next).unwrap();
+        assert!(duplicate.video.is_empty(), "повтор sequence не исполняется");
+        let mut stale = command.clone();
+        stale.sequence = 2;
+        stale.authority_epoch = stale.authority_epoch.saturating_sub(1);
+        assert!(c.on_chairman_video_command("a", 1, &stale, &mut next).is_err());
+        let mut ordinary = command.clone();
+        ordinary.sequence = 3;
+        assert!(c.on_chairman_video_command("b", 1, &ordinary, &mut next).is_err());
+        let mut pause = command.clone();
+        pause.sequence = 4;
+        pause.control = ChairmanVideoControl::Pause;
+        assert_eq!(
+            c.on_chairman_video_command("a", 1, &pause, &mut next)
+                .unwrap()
+                .video
+                .len(),
+            2
+        );
+        c.capture_control().unwrap();
+        let mut after_revoke = command.clone();
+        after_revoke.sequence = 5;
+        assert!(c.on_chairman_video_command("a", 1, &after_revoke, &mut next).is_err());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+    }
+
+    #[test]
+    fn stage644_video_chairman_assignment_rejects_missing_runtime_and_reissues_for_new_material() {
+        use crate::fleet::protocol::VideoPhase;
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, video_file(), vec![video_chair_seed("a", 10)]);
+        enable_video_chairman(&mut c, &["a"]);
+        c.authorize_session("a", 1);
+        assert!(
+            c.begin_chairman_transfer("a", now)
+                .unwrap_err()
+                .contains("VideoRuntime")
+        );
+        c.on_status("a", &video_chair_status(10, VideoPhase::Ready, 1, Some(false), None), now);
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        let first = c.chairman_prepare_tick(now).unwrap().expect("authority");
+        c.on_chairman_authority_delivered("a", 1, &Some(first.clone()), &Ok(()), now);
+        c.on_chairman_ack_reconciled(
+            "a",
+            1,
+            &crate::fleet::protocol::ChairmanAuthorityAck {
+                state: Some(first.clone()),
+                applied: true,
+                slide: None,
+                sequence: 0,
+                error: None
+            },
+            now,
+            &mut || 1
+        )
+        .unwrap();
+        // Новый доклад с тем же проверенным видео: назначение сохраняется,
+        // старое право отзывается и epoch выдаётся заново.
+        c.start(2, video_file(), vec![video_chair_seed("a", 30)]);
+        enable_video_chairman(&mut c, &["a"]);
+        assert_eq!(c.chairman_appointment(), Some("a"));
+        assert!(c.chairman_state_for_agent("a").is_none());
+        c.on_status("a", &video_chair_status(30, VideoPhase::Ready, 1, Some(false), None), now);
+        c.authorize_session("a", 1);
+        // start_with_modes уже создала подготовку для сохранённого назначения;
+        // повторный begin может вернуть false, но новое право всё равно выдаётся.
+        let _ = c.begin_chairman_transfer("a", now).unwrap();
+        let second = c.chairman_prepare_tick(now).unwrap().expect("new authority");
+        assert!(
+            second.authority_epoch > first.authority_epoch,
+            "epoch не переносится на новый материал"
+        );
+        assert_eq!(second.show_id, 30);
     }
 
     #[test]

@@ -565,6 +565,126 @@ impl AgentApp {
         true
     }
 
+    fn send_chairman_video(
+        &mut self,
+        control: fleet::protocol::ChairmanVideoControl
+    ) {
+        let Some(agent) = self.fleet.agent.handle.as_ref() else {
+            self.fleet.agent.status = "Нет связи с Controller".into();
+            return;
+        };
+        match self.show.chairman_video_command(control) {
+            Ok(command) => {
+                if let Err(error) = agent.send_chairman_video_command(command) {
+                    self.fleet.agent.status = error;
+                }
+            }
+            Err(error) => self.fleet.agent.status = error
+        }
+    }
+
+    fn chairman_video_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show.chairman_video_ready() {
+            return;
+        }
+        let state = self
+            .show
+            .status()
+            .video
+            .as_ref()
+            .map(|video| video.state);
+        let can_start = matches!(
+            state,
+            Some(
+                fleet::protocol::VideoPhase::Ready
+                    | fleet::protocol::VideoPhase::Stopped
+                    | fleet::protocol::VideoPhase::Ended
+            )
+        );
+        let can_pause = state == Some(fleet::protocol::VideoPhase::Playing);
+        let can_resume = state == Some(fleet::protocol::VideoPhase::Paused);
+        let can_stop = matches!(
+            state,
+            Some(
+                fleet::protocol::VideoPhase::Ready
+                    | fleet::protocol::VideoPhase::Playing
+                    | fleet::protocol::VideoPhase::Paused
+                    | fleet::protocol::VideoPhase::Ended
+            )
+        );
+        let can_restart = matches!(
+            state,
+            Some(
+                fleet::protocol::VideoPhase::Ready
+                    | fleet::protocol::VideoPhase::Playing
+                    | fleet::protocol::VideoPhase::Paused
+                    | fleet::protocol::VideoPhase::Stopped
+                    | fleet::protocol::VideoPhase::Ended
+            )
+        );
+        let mut action = None;
+        ui_card().show(ui, |ui| {
+            ui.label(
+                RichText::new("Председатель видео")
+                    .size(14.0)
+                    .strong()
+                    .color(ui_accent()),
+            );
+            ui.label(
+                RichText::new("Доступны запуск, пауза, продолжение, стоп и повтор с начала. Звук, материал, состав группы и завершение остаются у оператора.")
+                    .size(10.5)
+                    .color(ui_muted()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(can_start, cbutton("Запустить", GREEN)).clicked() {
+                    action = Some(fleet::protocol::ChairmanVideoControl::Start);
+                }
+                if ui.add_enabled(can_pause, cbutton("Пауза", BLUE)).clicked() {
+                    action = Some(fleet::protocol::ChairmanVideoControl::Pause);
+                }
+                if ui.add_enabled(can_resume, cbutton("Продолжить", BLUE)).clicked() {
+                    action = Some(fleet::protocol::ChairmanVideoControl::Resume);
+                }
+                if ui.add_enabled(can_stop, cbutton("Стоп", GRAY)).clicked() {
+                    action = Some(fleet::protocol::ChairmanVideoControl::Stop);
+                }
+                if ui.add_enabled(can_restart, cbutton("С начала", GRAY)).clicked() {
+                    action = Some(fleet::protocol::ChairmanVideoControl::Restart);
+                }
+            });
+            let space_action = match state {
+                Some(fleet::protocol::VideoPhase::Playing) => {
+                    Some(fleet::protocol::ChairmanVideoControl::Pause)
+                }
+                Some(fleet::protocol::VideoPhase::Paused) => {
+                    Some(fleet::protocol::ChairmanVideoControl::Resume)
+                }
+                Some(
+                    fleet::protocol::VideoPhase::Ready
+                    | fleet::protocol::VideoPhase::Stopped
+                    | fleet::protocol::VideoPhase::Ended
+                ) => Some(fleet::protocol::ChairmanVideoControl::Start),
+                _ => None
+            };
+            if let Some(control) = space_action {
+                let focused = ui.ctx().input(|input| {
+                    input.viewport().focused.unwrap_or(true)
+                });
+                if focused
+                    && !ui.ctx().wants_keyboard_input()
+                    && ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+                    })
+                {
+                    action = Some(control);
+                }
+            }
+        });
+        if let Some(control) = action {
+            self.send_chairman_video(control);
+        }
+    }
+
     fn show_return_panel(&mut self, ui: &mut egui::Ui) {
         if self.show.is_active() {
             return;
@@ -938,9 +1058,10 @@ impl eframe::App for AgentApp {
                     let kind = presentation.file.as_ref().and_then(|file| material::MaterialKind::from_name(&file.name));
                     let pdf = kind == Some(material::MaterialKind::Pdf);
                     let image = kind == Some(material::MaterialKind::Image);
+                    let video = kind == Some(material::MaterialKind::Video);
                     ui_card().show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let title = if image { "Изображение на этом устройстве" } else if pdf { "PDF на этом устройстве" } else { "Текущее мероприятие" };
+                            let title = if image { "Изображение на этом устройстве" } else if video { "Видео на этом устройстве" } else if pdf { "PDF на этом устройстве" } else { "Текущее мероприятие" };
                             ui.label(RichText::new(title).size(14.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_enabled(self.show.is_active(), cbutton("Закрыть показ", GRAY)).clicked() {
@@ -949,7 +1070,27 @@ impl eframe::App for AgentApp {
                             });
                         });
                         ui.label(RichText::new(presentation.phase.label()).size(12.0).color(ui_ink()));
-                        if presentation.phase == fleet::protocol::PresentationPhase::Shown {
+                        if video {
+                            if let Some(status) = &presentation.video {
+                                let position = status
+                                    .position
+                                    .zip(status.duration)
+                                    .map_or_else(
+                                        || status.state.label().to_string(),
+                                        |(position, duration)| {
+                                            format!(
+                                                "{}: {:02}:{:02} / {:02}:{:02}",
+                                                status.state.label(),
+                                                position.max(0.0) as u64 / 60,
+                                                position.max(0.0) as u64 % 60,
+                                                duration.max(0.0) as u64 / 60,
+                                                duration.max(0.0) as u64 % 60
+                                            )
+                                        }
+                                    );
+                                ui.label(RichText::new(position).size(11.0).color(ui_muted()));
+                            }
+                        } else if presentation.phase == fleet::protocol::PresentationPhase::Shown {
                             let position = if image {
                                 "Изображение показано".to_string()
                             } else {
@@ -982,6 +1123,7 @@ impl eframe::App for AgentApp {
                             ui.label(RichText::new(error).size(11.5).color(RED));
                         }
                     });
+                    self.chairman_video_panel(ui);
                     self.show_return_panel(ui);
                 } else {
                     ui.add_space(8.0);

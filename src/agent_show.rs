@@ -2,8 +2,9 @@ use super::*;
 use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
 use fleet::protocol::{
-    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta,
-    PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
+    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, ChairmanVideoCommand,
+    ChairmanVideoControl, FileMeta, PresentationCommand, PresentationFocus, PresentationPhase,
+    PresentationStatus,
 };
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 
@@ -296,6 +297,8 @@ pub(crate) struct AgentShow {
     chairman_pending: Option<ChairmanNavigationEvent>,
     chairman_receipt: u64,
     chairman_ack: Option<ChairmanAuthorityAck>,
+    /// Отдельная последовательность команд видео; не смешивается с навигацией.
+    chairman_video_sequence: u64,
 }
 
 impl AgentShow {
@@ -319,7 +322,7 @@ impl AgentShow {
                 self.chairman_ack = Some(ChairmanAuthorityAck {
                     state: Some(state),
                     applied: true,
-                    slide: self.chairman_baseline.or(self.status.current_slide),
+                    slide: self.chairman_ack_slide(),
                     sequence: self.chairman_sequence,
                     error: None
                 });
@@ -329,9 +332,9 @@ impl AgentShow {
                 self.chairman_ack = Some(ChairmanAuthorityAck {
                     state: Some(state),
                     applied: false,
-                    slide: self.status.current_slide,
+                    slide: self.chairman_ack_slide(),
                     sequence: 0,
-                    error: Some("Native runtime больше не совпадает с полномочиями".into())
+                    error: Some("runtime больше не совпадает с полномочиями".into())
                 });
             }
             return;
@@ -342,19 +345,23 @@ impl AgentShow {
         self.chairman_suppress_slide = None;
         self.chairman_last_goto = 0;
         self.chairman_pending = None;
+        self.chairman_video_sequence = 0;
         match authority {
             None => {
                 self.chairman_ack = Some(ChairmanAuthorityAck {
                     state: None,
                     applied: true,
-                    slide: self.status.current_slide,
+                    slide: self.chairman_ack_slide(),
                     sequence: 0,
                     error: None
                 });
             }
             Some(state) => {
                 if self.chairman_runtime_matches(&state) {
-                    let slide = self.status.current_slide;
+                    let is_video = self.current.as_ref().is_some_and(|current| {
+                        current.kind == MaterialKind::Video
+                    });
+                    let slide = (!is_video).then_some(self.status.current_slide).flatten();
                     self.chairman_baseline = slide;
                     self.chairman_authority = Some(state.clone());
                     self.chairman_ack = Some(ChairmanAuthorityAck {
@@ -368,10 +375,10 @@ impl AgentShow {
                     self.chairman_ack = Some(ChairmanAuthorityAck {
                         state: Some(state),
                         applied: false,
-                        slide: self.status.current_slide,
+                        slide: self.chairman_ack_slide(),
                         sequence: 0,
                         error: Some(
-                            "Native runtime кандидата ещё не подтверждён на этом show/SHA".into()
+                            "runtime кандидата ещё не подтверждён на этом show/SHA".into()
                         )
                     });
                 }
@@ -389,6 +396,7 @@ impl AgentShow {
         self.chairman_pending = None;
         self.chairman_ack = None;
         self.chairman_receipt = 0;
+        self.chairman_video_sequence = 0;
     }
 
     pub(crate) fn take_chairman_ack(&mut self) -> Option<ChairmanAuthorityAck> {
@@ -411,11 +419,22 @@ impl AgentShow {
         }
     }
 
+    fn chairman_ack_slide(&self) -> Option<u32> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.kind == MaterialKind::Video)
+        {
+            None
+        } else {
+            self.chairman_baseline.or(self.status.current_slide)
+        }
+    }
+
     fn chairman_runtime_matches(&self, authority: &ChairmanAuthorityState) -> bool {
         let Some(current) = self.current.as_ref() else { return false };
-        !current.closing
+        let identity = !current.closing
             && current.show_id == authority.show_id
-            && current.display_mode == DisplayMode::Native
             && current.file.sha256.eq_ignore_ascii_case(&authority.presentation_sha256)
             && self.status.phase == PresentationPhase::Shown
             && self.status.show_id == authority.show_id
@@ -423,10 +442,67 @@ impl AgentShow {
                 .status
                 .file
                 .as_ref()
-                .is_some_and(|file| file.sha256.eq_ignore_ascii_case(&authority.presentation_sha256))
+                .is_some_and(|file| file.sha256.eq_ignore_ascii_case(&authority.presentation_sha256));
+        if !identity {
+            return false;
+        }
+        if current.kind == MaterialKind::Video {
+            self.status.video.as_ref().is_some_and(|video| {
+                !matches!(
+                    video.state,
+                    crate::fleet::protocol::VideoPhase::Failed
+                        | crate::fleet::protocol::VideoPhase::Closing
+                        | crate::fleet::protocol::VideoPhase::Closed
+                )
+            })
+        } else {
+            current.display_mode == DisplayMode::Native
+        }
+    }
+
+    /// Действующие полномочия относятся именно к текущему подтверждённому видео.
+    pub(crate) fn chairman_video_ready(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|current| current.kind == MaterialKind::Video)
+            && self
+                .chairman_authority
+                .as_ref()
+                .is_some_and(|authority| self.chairman_runtime_matches(authority))
+    }
+
+    /// Следующее намерение председателя. Controller проверит epoch/sequence.
+    pub(crate) fn chairman_video_command(
+        &mut self,
+        control: ChairmanVideoControl
+    ) -> Result<ChairmanVideoCommand, String> {
+        if !self.chairman_video_ready() {
+            return Err("нет действующих полномочий председателя видео".into());
+        }
+        let authority = self
+            .chairman_authority
+            .as_ref()
+            .expect("checked")
+            .clone();
+        self.chairman_video_sequence = self.chairman_video_sequence.saturating_add(1).max(1);
+        Ok(ChairmanVideoCommand {
+            show_id: authority.show_id,
+            presentation_sha256: authority.presentation_sha256,
+            authority_epoch: authority.authority_epoch,
+            sequence: self.chairman_video_sequence,
+            control
+        })
     }
 
     fn observe_chairman_position(&mut self, current: Option<u32>) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.kind == MaterialKind::Video)
+        {
+            self.chairman_baseline = None;
+            return;
+        }
         let Some(authority) = self.chairman_authority.clone() else {
             self.chairman_baseline = None;
             return;
@@ -540,6 +616,7 @@ impl AgentShow {
             chairman_pending: None,
             chairman_receipt: 0,
             chairman_ack: None,
+            chairman_video_sequence: 0,
         }
     }
 
@@ -3752,6 +3829,59 @@ mod tests {
         assert!(show.goto_in_flight.is_none());
         assert_eq!(show.status.operation_id, 44);
         assert_eq!(show.status.error, None);
+    }
+
+    #[test]
+    fn chairman_video_authority_requires_current_video_and_emits_absolute_commands() {
+        use crate::fleet::protocol::{ChairmanVideoControl, VideoPhase, VideoStatus};
+        let mut show = empty_show();
+        let file = file("clip.mp4", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.video = Some(VideoStatus {
+            generation: 10,
+            material_sha256: file.sha256.clone(),
+            state: VideoPhase::Ready,
+            duration: Some(10.0),
+            position: Some(0.0),
+            muted_desired: false,
+            muted_confirmed: Some(false),
+            mute_error: None,
+            playback_error: None
+        });
+        let authority = ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256.clone(),
+            authority_epoch: 7
+        };
+        show.apply_chairman_update(1, Some(authority.clone()));
+        let ack = show.take_chairman_ack().expect("video ack");
+        assert!(ack.applied);
+        assert_eq!(ack.slide, None, "видео не передаёт номер слайда");
+        assert!(show.chairman_video_ready());
+        let start = show
+            .chairman_video_command(ChairmanVideoControl::Start)
+            .unwrap();
+        assert_eq!(start.sequence, 1);
+        assert_eq!(start.show_id, 10);
+        assert_eq!(start.authority_epoch, 7);
+        let pause = show
+            .chairman_video_command(ChairmanVideoControl::Pause)
+            .unwrap();
+        assert_eq!(pause.sequence, 2);
+        show.apply_chairman_update(2, None);
+        assert!(!show.chairman_video_ready());
+        assert!(show
+            .chairman_video_command(ChairmanVideoControl::Stop)
+            .is_err());
+        let mut wrong = authority;
+        wrong.presentation_sha256 = "b".repeat(64);
+        show.apply_chairman_update(3, Some(wrong));
+        let ack = show.take_chairman_ack().expect("rejected ack");
+        assert!(!ack.applied);
+        assert!(ack.error.is_some());
     }
 
     #[test]

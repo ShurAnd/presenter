@@ -303,6 +303,19 @@ impl AgentHandle {
             .clone()
     }
 
+    pub fn send_chairman_video_command(
+        &self,
+        command: super::protocol::ChairmanVideoCommand
+    ) -> Result<(), String> {
+        let session_id = self.current_session();
+        if session_id == 0 {
+            return Err("нет связи с Controller".into());
+        }
+        self.rejections
+            .send(AgentToController::ChairmanVideoCommand { session_id, command })
+            .map_err(|_| "очередь Agent остановлена".to_string())
+    }
+
     pub fn send_chairman_navigation(&self, event: ChairmanNavigationEvent) -> Result<(), String> {
         let session_id = self.current_session();
         if session_id == 0 {
@@ -1422,14 +1435,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show, chairman_video } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show)
+            (challenge, file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show, chairman_video)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1573,13 +1586,14 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, show_return, chairman_control, chairman_ack, video_show, chairman_video }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_show_return &= show_return;
             controller_chairman &= chairman_control;
             controller_chairman_ack &= chairman_ack;
             controller_video &= video_show;
+            controller_chairman_video &= chairman_video;
             (session_id, heartbeat_secs)
         }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
@@ -1701,6 +1715,7 @@ async fn run_once(
                 let supported = match &rejection {
                     AgentToController::ShowReturnRequest { .. } => controller_show_return,
                     AgentToController::ChairmanNavigation { .. } => controller_chairman,
+                    AgentToController::ChairmanVideoCommand { .. } => controller_chairman_video,
                     _ => true,
                 };
                 if controller_remote_show && supported && send_split(&mut sink, &rejection).await.is_err() {
@@ -2450,6 +2465,7 @@ fn capabilities() -> AgentCapabilities {
         video_show: true,
         chairman_control: true,
         chairman_ack: true,
+        chairman_video: true,
         remote_show_materials: vec![
             crate::material::MaterialKind::PowerPoint,
             crate::material::MaterialKind::Pdf,

@@ -4,8 +4,9 @@
 use super::auth;
 use super::protocol::{
     encode, AgentToController, AuthRejectCode, ChairmanAuthorityAck, ChairmanAuthorityState,
-    ChairmanNavigationEvent, CommandOutcome, ControllerToAgent, DisconnectReason, FileMeta,
-    FleetCommand, PresentationCommand, PresentationStatus, FLEET_PROTOCOL_VERSION,
+    ChairmanNavigationEvent, ChairmanVideoCommand, CommandOutcome, ControllerToAgent,
+    DisconnectReason, FileMeta, FleetCommand, PresentationCommand, PresentationStatus,
+    FLEET_PROTOCOL_VERSION,
     COMMAND_TIMEOUT_SECS, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS,
     MAX_MESSAGE_BYTES,
 };
@@ -81,6 +82,12 @@ pub enum FleetEvent {
         agent_id: String,
         session_id: u64,
         event: ChairmanNavigationEvent
+    },
+    /// Намерение председателя для активного группового видео.
+    ChairmanVideoCommand {
+        agent_id: String,
+        session_id: u64,
+        command: ChairmanVideoCommand
     },
     /// Сервер поставил полномочия в очередь конкретной сессии Agent либо
     /// отклонил отправку. Это ещё не подтверждение применения Agent.
@@ -715,6 +722,11 @@ enum Internal {
         session_id: u64,
         event: ChairmanNavigationEvent
     },
+    ChairmanVideoCommand {
+        agent_id: String,
+        session_id: u64,
+        command: ChairmanVideoCommand
+    },
     ChairmanAuthorityAck {
         agent_id: String,
         session_id: u64,
@@ -1156,6 +1168,11 @@ async fn run_server(
                     Internal::ChairmanNavigation { agent_id, session_id, event } => {
                         emit(&ev, &wake, FleetEvent::ChairmanNavigation {
                             agent_id, session_id, event,
+                        });
+                    }
+                    Internal::ChairmanVideoCommand { agent_id, session_id, command } => {
+                        emit(&ev, &wake, FleetEvent::ChairmanVideoCommand {
+                            agent_id, session_id, command,
                         });
                     }
                     Internal::ChairmanAuthorityAck { agent_id, session_id, ack } => {
@@ -1789,7 +1806,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -2059,7 +2076,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -2238,6 +2255,15 @@ async fn session_loop(
                                 if session_id == session && hello.capabilities.supports_chairman_control() {
                                     if internal.send(Internal::ChairmanNavigation {
                                         agent_id: hello.agent_id.clone(), session_id, event,
+                                    }).await.is_err() {
+                                        break Err("сервер остановлен".to_string());
+                                    }
+                                }
+                            }
+                            Ok(AgentToController::ChairmanVideoCommand { session_id, command }) => {
+                                if session_id == session && hello.capabilities.supports_video_chairman() {
+                                    if internal.send(Internal::ChairmanVideoCommand {
+                                        agent_id: hello.agent_id.clone(), session_id, command,
                                     }).await.is_err() {
                                         break Err("сервер остановлен".to_string());
                                     }
