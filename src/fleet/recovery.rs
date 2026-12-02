@@ -20,6 +20,8 @@ pub const STATE_FILE_NAME: &str = "fleet_active_show.json";
 pub const STATE_VERSION: u32 = 1;
 pub const MAX_STATE_BYTES: u64 = 64 * 1024;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(700);
+/// Даже при непрерывной навигации состояние должно попасть на диск не позже.
+const SAVE_MAX_DELAY: Duration = Duration::from_secs(2);
 const SAVE_RETRY: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,18 +348,12 @@ struct WriteGate {
     last_seq: u64
 }
 
-fn write_durable(
+fn write_durable_unlocked(
     path: &Path,
-    seq: u64,
-    bytes: &[u8],
-    gate: &Arc<Mutex<WriteGate>>
+    bytes: &[u8]
 ) -> Result<u64, String> {
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err("состояние превышает допустимый размер".into());
-    }
-    let mut gate = gate.lock().unwrap_or_else(|error| error.into_inner());
-    if seq < gate.last_seq {
-        return Ok(0);
     }
     let parent = path
         .parent()
@@ -386,21 +382,40 @@ fn write_durable(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("не удалось сохранить состояние: {error}"));
     }
-    gate.last_seq = seq;
     Ok(now_unix_ms())
+}
+
+fn write_durable(
+    path: &Path,
+    seq: u64,
+    bytes: &[u8],
+    gate: &Arc<Mutex<WriteGate>>
+) -> Result<u64, String> {
+    let mut gate = gate.lock().unwrap_or_else(|error| error.into_inner());
+    if seq < gate.last_seq {
+        return Ok(0);
+    }
+    let saved_at = write_durable_unlocked(path, bytes)?;
+    gate.last_seq = seq;
+    Ok(saved_at)
 }
 
 pub struct ActiveShowStore {
     path: PathBuf,
-    _lock: Option<FileLock>,
+    _lock: Option<Arc<FileLock>>,
     tx: Option<SyncSender<(u64, Vec<u8>)>>,
     results: Receiver<SaveResult>,
     gate: Arc<Mutex<WriteGate>>,
     next_seq: u64,
     pending: Option<(u64, Vec<u8>)>,
+    pending_content: Option<Vec<u8>>,
+    pending_since: Option<Instant>,
     pending_deadline: Option<Instant>,
     in_flight: Option<(u64, Vec<u8>)>,
+    in_flight_content: Option<Vec<u8>>,
     last_written: Option<Vec<u8>>,
+    last_content: Option<Vec<u8>>,
+    ignore_results_before: u64,
     last_saved_at: Option<u64>,
     last_error: Option<String>,
     write_disabled: Option<String>,
@@ -419,9 +434,14 @@ impl ActiveShowStore {
             gate: Arc::new(Mutex::new(WriteGate::default())),
             next_seq: 0,
             pending: None,
+            pending_content: None,
+            pending_since: None,
             pending_deadline: None,
             in_flight: None,
+            in_flight_content: None,
             last_written: None,
+            last_content: None,
+            ignore_results_before: 0,
             last_saved_at: None,
             last_error: None,
             write_disabled: None,
@@ -432,7 +452,7 @@ impl ActiveShowStore {
     pub fn open(path: PathBuf) -> Self {
         let mut write_disabled = None;
         let lock = match FileLock::acquire_with(&path, Duration::ZERO) {
-            Ok(lock) => Some(lock),
+            Ok(lock) => Some(Arc::new(lock)),
             Err(error) => {
                 write_disabled = Some(format!(
                     "запись состояния отключена: {error}"
@@ -442,13 +462,16 @@ impl ActiveShowStore {
         };
         let gate = Arc::new(Mutex::new(WriteGate::default()));
         let (results_tx, results) = std::sync::mpsc::channel();
-        let tx = if lock.is_some() {
+        let tx = if let Some(writer_lock) = lock.as_ref().cloned() {
             let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(1);
             let path = path.clone();
             let gate = gate.clone();
             std::thread::Builder::new()
                 .name("fleet-active-show-save".into())
                 .spawn(move || {
+                    // Блокировка живёт вместе с worker: даже после Drop store
+                    // поздняя запись не выполнится без владения writer lock.
+                    let _writer_lock = writer_lock;
                     while let Ok((seq, bytes)) = rx.recv() {
                         let result = write_durable(&path, seq, &bytes, &gate);
                         let saved_at = result.as_ref().copied().unwrap_or(0);
@@ -472,9 +495,14 @@ impl ActiveShowStore {
             gate,
             next_seq: 0,
             pending: None,
+            pending_content: None,
+            pending_since: None,
             pending_deadline: None,
             in_flight: None,
+            in_flight_content: None,
             last_written: None,
+            last_content: None,
+            ignore_results_before: 0,
             last_saved_at: None,
             last_error: write_disabled.clone(),
             write_disabled,
@@ -502,6 +530,14 @@ impl ActiveShowStore {
         self.write_disabled.is_some() || self.tx.is_none()
     }
 
+    /// Отменить ещё не начатую фоновую запись, не меняя основной файл.
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.pending_content = None;
+        self.pending_since = None;
+        self.pending_deadline = None;
+    }
+
     fn next_seq(&mut self) -> u64 {
         self.next_seq = self.next_seq.saturating_add(1).max(1);
         self.next_seq
@@ -517,15 +553,44 @@ impl ActiveShowStore {
         Ok(bytes)
     }
 
-    /// Обычное изменение: последняя позиция сохраняется с задержкой.
+    fn content_bytes(&self, state: &SavedActiveShow) -> Result<Vec<u8>, String> {
+        let mut content = state.clone();
+        // Время сохранения не является содержательным изменением и не должно
+        // бесконечно откладывать запись. Подставляем валидную метку, чтобы
+        // content-ключ не зависел от момента снимка.
+        content.saved_at_unix_ms = content.started_at_unix_ms.unwrap_or(1).max(1);
+        self.serialize(&content)
+    }
+
+    /// Обычное изменение: последняя позиция сохраняется с задержкой. Повтор
+    /// того же содержимого не переносит deadline; при непрерывной навигации
+    /// действует жёсткий предел SAVE_MAX_DELAY.
     pub fn request(&mut self, state: &SavedActiveShow) -> Result<(), String> {
         self.tracking = true;
-        let bytes = self.serialize(state)?;
-        if self.last_written.as_ref() == Some(&bytes) {
+        let content = self.content_bytes(state)?;
+        if self.pending_content.as_ref() == Some(&content) {
             return Ok(());
         }
+        if self.last_content.as_ref() == Some(&content) && self.in_flight.is_none() {
+            // Состояние уже на диске, а более новое ещё не отправлено.
+            self.cancel_pending();
+            return Ok(());
+        }
+        let bytes = self.serialize(state)?;
+        let now = Instant::now();
+        let first = self.pending_since.unwrap_or(now);
+        if self.pending.is_none() {
+            self.pending_since = Some(now);
+        }
         self.pending = Some((self.next_seq(), bytes));
-        self.pending_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+        self.pending_content = Some(content);
+        let debounce = now + SAVE_DEBOUNCE;
+        let max_deadline = first + SAVE_MAX_DELAY;
+        self.pending_deadline = Some(
+            self.pending_deadline
+                .map_or(debounce, |deadline| deadline.min(debounce))
+                .min(max_deadline)
+        );
         Ok(())
     }
 
@@ -534,6 +599,7 @@ impl ActiveShowStore {
     pub fn request_critical(&mut self, state: &SavedActiveShow) -> Result<(), String> {
         self.tracking = true;
         let bytes = self.serialize(state)?;
+        let content = self.content_bytes(state)?;
         if self.write_disabled() {
             let error = self
                 .last_error()
@@ -545,15 +611,25 @@ impl ActiveShowStore {
         match write_durable(&self.path, seq, &bytes, &self.gate) {
             Ok(saved_at) => {
                 self.last_written = Some(bytes);
+                self.last_content = Some(content);
                 self.last_saved_at = Some(saved_at);
                 self.last_error = None;
                 self.pending = None;
+                self.pending_content = None;
+                self.pending_since = None;
                 self.pending_deadline = None;
+                // Запись с меньшим seq уже не актуальна: её результат не
+                // должен перезаписать last_content и заблокировать tick.
+                self.ignore_results_before = seq;
+                self.in_flight = None;
+                self.in_flight_content = None;
                 Ok(())
             }
             Err(error) => {
                 self.last_error = Some(error.clone());
                 self.pending = Some((seq, bytes));
+                self.pending_content = Some(content);
+                self.pending_since = Some(Instant::now());
                 self.pending_deadline = Some(Instant::now() + SAVE_RETRY);
                 Err(error)
             }
@@ -562,12 +638,26 @@ impl ActiveShowStore {
 
     pub fn tick(&mut self, now: Instant) {
         while let Ok(result) = self.results.try_recv() {
-            if self.in_flight.as_ref().is_some_and(|(seq, _)| *seq == result.seq) {
+            if result.seq <= self.ignore_results_before {
+                // Результат записи, инвалидированной критическим сохранением
+                // или подтверждённым completed.
+                continue;
+            }
+            let matching = self.in_flight.as_ref().is_some_and(|(seq, _)| *seq == result.seq);
+            if matching {
                 if let Some((_, bytes)) = self.in_flight.take() {
+                    let content = self.in_flight_content.take();
                     if result.result.is_ok() {
-                        self.last_written = Some(bytes);
+                        // Если уже есть более новое неотправленное состояние,
+                        // диск вскоре будет содержать его, а не этот результат.
+                        if self.pending.is_none() {
+                            self.last_written = Some(bytes);
+                            self.last_content = content;
+                        }
                     } else if self.pending.is_none() {
                         self.pending = Some((result.seq, bytes));
+                        self.pending_content = content;
+                        self.pending_since = Some(now);
                         self.pending_deadline = Some(now + SAVE_RETRY);
                     }
                 }
@@ -593,19 +683,24 @@ impl ActiveShowStore {
             self.pending = Some((seq, bytes));
             return;
         };
+        let content = self.pending_content.take();
         match tx.try_send((seq, bytes.clone())) {
             Ok(()) => {
                 self.in_flight = Some((seq, bytes));
+                self.in_flight_content = content;
+                self.pending_since = None;
                 self.pending_deadline = None;
             }
             Err(TrySendError::Full(_)) => {
                 self.pending = Some((seq, bytes));
+                self.pending_content = content;
                 self.pending_deadline = Some(now + Duration::from_millis(100));
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.write_disabled = Some("worker сохранения состояния остановлен".into());
                 self.last_error = self.write_disabled.clone();
                 self.pending = Some((seq, bytes));
+                self.pending_content = content;
             }
         }
     }
@@ -616,13 +711,20 @@ impl ActiveShowStore {
             return self.request_critical(state);
         }
         if let Some((seq, bytes)) = self.pending.take() {
+            let content = self.pending_content.take();
             if !self.write_disabled() {
                 if let Ok(saved_at) = write_durable(&self.path, seq, &bytes, &self.gate) {
                     self.last_saved_at = Some(saved_at);
                     self.last_written = Some(bytes);
+                    self.last_content = content;
                     self.last_error = None;
+                    self.ignore_results_before = seq;
+                    self.in_flight = None;
+                    self.in_flight_content = None;
                 }
             }
+            self.pending_since = None;
+            self.pending_deadline = None;
         }
         self.last_error.clone().map_or(Ok(()), Err)
     }
@@ -630,38 +732,58 @@ impl ActiveShowStore {
     /// После подтверждённого завершения состояние удаляется. Если удалить файл
     /// нельзя, пишется безопасная запись Completed, которая не воскрешает показ.
     pub fn clear_completed(&mut self) -> Result<(), String> {
-        self.tracking = false;
-        self.pending = None;
-        self.pending_deadline = None;
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {
-                self.last_written = None;
-                self.last_saved_at = None;
-                self.last_error = None;
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.last_written = None;
-                self.last_saved_at = None;
-                return Ok(());
-            }
-            Err(_) => {}
+        if self._lock.is_none() {
+            let error = self
+                .last_error()
+                .unwrap_or("нет владения writer lock для очистки состояния")
+                .to_string();
+            self.last_error = Some(error.clone());
+            return Err(error);
         }
         let state = SavedActiveShow::completed(now_unix_ms());
         let bytes = self.serialize(&state)?;
         let seq = self.next_seq();
-        match write_durable(&self.path, seq, &bytes, &self.gate) {
-            Ok(saved_at) => {
-                self.last_saved_at = Some(saved_at);
-                self.last_written = Some(bytes);
-                self.last_error = None;
-                Ok(())
-            }
-            Err(error) => {
-                self.last_error = Some(error.clone());
-                Err(error)
+        // Инвалидируем все старые записи до удаления/Completed. Worker,
+        // получивший старый seq, увидит gate и не изменит файл.
+        self.ignore_results_before = seq;
+        self.pending = None;
+        self.pending_content = None;
+        self.pending_since = None;
+        self.pending_deadline = None;
+        self.in_flight = None;
+        self.in_flight_content = None;
+
+        let mut gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+        gate.last_seq = seq;
+        let removed = match std::fs::remove_file(&self.path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false
+        };
+        if !removed {
+            match write_durable_unlocked(&self.path, &bytes) {
+                Ok(saved_at) => {
+                    // gate.last_seq уже равен seq; Completed защищает от
+                    // восстановления Active даже при позднем worker.
+                    self.last_saved_at = Some(saved_at);
+                    self.last_written = Some(bytes);
+                    self.last_content = None;
+                    self.last_error = None;
+                    self.tracking = false;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    return Err(error);
+                }
             }
         }
+        self.last_written = None;
+        self.last_saved_at = None;
+        self.last_content = None;
+        self.last_error = None;
+        self.tracking = false;
+        Ok(())
     }
 }
 
@@ -776,6 +898,50 @@ mod tests {
             LoadOutcome::Loaded(saved) => assert_eq!(saved.position, Some(3)),
             other => panic!("прежнее состояние должно сохраниться: {other:?}")
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_compares_content_and_does_not_extend_deadline() {
+        let mut store = ActiveShowStore::inert();
+        let mut value = state();
+        store.request(&value).unwrap();
+        let first_seq = store.pending.as_ref().unwrap().0;
+        let first_deadline = store.pending_deadline.unwrap();
+        let first_since = store.pending_since.unwrap();
+        value.saved_at_unix_ms = value.saved_at_unix_ms.saturating_add(60_000);
+        store.request(&value).unwrap();
+        assert_eq!(store.pending.as_ref().unwrap().0, first_seq);
+        assert_eq!(store.pending_deadline, Some(first_deadline));
+        for step in 0..6 {
+            std::thread::sleep(Duration::from_millis(80));
+            value.position = Some(4 + step);
+            store.request(&value).unwrap();
+            assert!(
+                store.pending_deadline.unwrap() <= first_since + SAVE_MAX_DELAY,
+                "непрерывная навигация не должна откладывать запись бесконечно"
+            );
+        }
+        assert!(store.pending.as_ref().unwrap().0 > first_seq);
+    }
+
+    #[test]
+    fn completed_clear_blocks_late_worker_write_and_requires_lock() {
+        let dir = dir("clear");
+        let path = state_path_for(&dir);
+        let mut store = ActiveShowStore::open(path.clone());
+        let active = state();
+        store.request_critical(&active).unwrap();
+        let active_bytes = serde_json::to_vec(&active).unwrap();
+        store.clear_completed().unwrap();
+        assert!(!matches!(load(&path), LoadOutcome::Loaded(_)));
+        // Поздний worker со старым seq не должен вернуть Active.
+        assert_eq!(
+            write_durable(&path, 1, &active_bytes, &store.gate).unwrap(),
+            0
+        );
+        assert!(!matches!(load(&path), LoadOutcome::Loaded(_)));
+        assert!(ActiveShowStore::inert().clear_completed().is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

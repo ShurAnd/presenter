@@ -1115,27 +1115,30 @@ impl App {
         })
     }
 
-    /// Критическое сохранение до отправки Open/Close. Возвращает false, если
-    /// запись не подтверждена; вызывающий код обязан показать предупреждение.
-    pub(crate) fn fleet_recovery_save_critical(&mut self, force_closing: bool) -> bool {
-        if !self.recovery_enabled || self.recovery_prompt.is_some() {
-            return false;
+    /// Критическое сохранение до отправки Open/Close. `Ok(())` означает, что
+    /// байты уже на диске; вызывающий код обязан отменить команды при ошибке.
+    pub(crate) fn fleet_recovery_save_critical(
+        &mut self,
+        force_closing: bool
+    ) -> Result<(), String> {
+        if self.recovery_prompt.is_some() {
+            return Err("решение о восстановлении ещё не принято".into());
+        }
+        if !self.recovery_enabled {
+            return if self.recovery_load_error.is_some() {
+                Err("сохранение состояния восстановления недоступно".into())
+            } else {
+                // Восстановление не инициализировано (например, в тестах):
+                // отдельного сохранения нет, команды можно выполнять.
+                Ok(())
+            };
         }
         if let Some(snapshot) = self.fleet_recovery_snapshot(force_closing) {
-            match self.active_show_store.request_critical(&snapshot) {
-                Ok(()) => true,
-                Err(error) => {
-                    self.ui.status = format!(
-                        "Не удалось сохранить состояние восстановления: {error}"
-                    );
-                    false
-                }
-            }
+            self.active_show_store.request_critical(&snapshot)
         } else if self.show_control.active().is_none() && self.active_show_store.tracking() {
-            let _ = self.active_show_store.clear_completed();
-            true
+            self.active_show_store.clear_completed()
         } else {
-            false
+            Err("нет активного мероприятия для сохранения".into())
         }
     }
 
@@ -1343,12 +1346,11 @@ impl App {
                 );
             }
         }
-        let saved_ok = self.fleet_recovery_save_critical(closing);
-        let suffix = if saved_ok {
-            ""
-        } else {
-            "; предупреждение: состояние не сохранено"
-        };
+        let save_error = self.fleet_recovery_save_critical(closing).err();
+        let suffix = save_error
+            .as_ref()
+            .map(|error| format!("; ошибка сохранения: {error}"))
+            .unwrap_or_default();
         self.ui.status = if closing {
             format!("Восстановлено завершение прежнего мероприятия; ожидание Agent{suffix}")
         } else if self.fleet.controller.handle.is_some() {
@@ -1473,8 +1475,9 @@ impl App {
             return;
         }
         if self.recovery_finish_pending && self.fleet.controller.handle.is_some() {
-            self.fleet_close_presentations();
-            self.recovery_finish_pending = false;
+            if self.fleet_close_presentations() {
+                self.recovery_finish_pending = false;
+            }
         }
         if let Some(pending) = self.recovery_local_pending.clone() {
             let _ = self.fleet_recovery_try_local(&pending, now);
@@ -1799,6 +1802,11 @@ impl App {
         // Прежний локальный показ закрывается только если это действительно
         // участник прежней группы, а не независимый материал.
         let old_local_group = self.local_group_show_gen();
+        let previous_control = self.show_control.clone();
+        let previous_chairman_hint = self.recovery_chairman_hint.clone();
+        let previous_material_source = self.recovery_material_source.clone();
+        let previous_material_item_id = self.recovery_material_item_id;
+        let previous_source_error = self.recovery_source_error.clone();
         let plan = self.show_control.start_with_modes(group_id, file.clone(), seeds.clone(), &modes);
         self.recovery_chairman_hint = None;
         self.recovery_source_error = None;
@@ -1806,7 +1814,23 @@ impl App {
         self.recovery_material_source =
             self.session.items.iter().find(|item| item.id == id)
                 .map(|item| item.src.to_string_lossy().into_owned());
-        self.fleet_recovery_save_critical(false);
+        if let Err(error) = self.fleet_recovery_save_critical(false) {
+            // Команды ещё не отправлены. Возвращаем координатор к прежней
+            // группе, чтобы неудачная запись не потеряла её и не оставила
+            // новую группу без сохранённого намерения.
+            self.show_control = previous_control;
+            self.recovery_chairman_hint = previous_chairman_hint;
+            self.recovery_material_source = previous_material_source;
+            self.recovery_material_item_id = previous_material_item_id;
+            self.recovery_source_error = previous_source_error;
+            self.active_show_store.cancel_pending();
+            let _ = self.fleet_recovery_save_critical(false);
+            self.ui.status = format!(
+                "Запуск отменён: не удалось сохранить состояние восстановления ({error}); прежняя группа сохранена"
+            );
+            jlog!("[FleetController] LAUNCH_ABORTED reason=state_save {error}");
+            return;
+        }
         if kind == crate::material::MaterialKind::PowerPoint
             && self.show_control.active().is_some_and(|active| {
                 active
@@ -1991,18 +2015,30 @@ impl App {
         (sent, failed)
     }
 
-    pub(crate) fn fleet_close_presentations(&mut self) {
+    pub(crate) fn fleet_close_presentations(&mut self) -> bool {
         if self.show_control.active().is_none() && self.show_control.retired().next().is_none() {
             self.ui.status = "Нет активной группы показа".into();
-            return;
+            return true;
         }
+        let previous_control = self.show_control.clone();
         let local_group = self.local_group_show_gen();
         let plan = self.show_control.close_active();
+        if let Err(error) = self.fleet_recovery_save_critical(true) {
+            // Ни local Close, ни команды Agent не отправлены: старая группа
+            // остаётся рабочей, а сохранённое состояние — прежним.
+            self.show_control = previous_control;
+            self.active_show_store.cancel_pending();
+            let _ = self.fleet_recovery_save_critical(false);
+            self.ui.status = format!(
+                "Завершение мероприятия отменено: не удалось сохранить состояние ({error}); группа продолжает работу"
+            );
+            jlog!("[FleetController] CLOSE_ABORTED reason=state_save {error}");
+            return false;
+        }
         self.recovery_chairman_hint = None;
         self.recovery_local_pending = None;
         self.recovery_local_hold = false;
         self.recovery_local_seek = None;
-        self.fleet_recovery_save_critical(true);
         if plan.close_local {
             if local_group.is_some_and(|gen| self.session.show.as_ref().is_some_and(|show| show.gen == gen)) {
                 // Закрывается именно локальный участник группы; посторонний
@@ -2026,6 +2062,7 @@ impl App {
         } else {
             format!("Закрытие группы: {sent}; ошибок очереди: {failed}; повтор доступен")
         };
+        true
     }
 
     /// Поколение локального показа, который принадлежит активной группе.
@@ -5148,6 +5185,134 @@ mod tests {
             let next = next_presentation_id();
             assert!(next > saved);
         }
+    }
+
+    #[test]
+    fn recovery_close_aborts_without_saving_when_record_is_unavailable() {
+        // Второй store удерживает writer lock в другом потоке: критическая
+        // запись обязана завершиться ошибкой, а группа — остаться рабочей.
+        let path = std::env::temp_dir().join(format!(
+            "presentator_recovery_abort_{}.json",
+            crate::net::unique_prefix()
+        ));
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let store = fleet::recovery::ActiveShowStore::open(holder_path);
+            opened_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(store);
+        });
+        opened_rx.recv().unwrap();
+
+        let mut app = crate::commands::flow_tests::test_app();
+        app.active_show_store = fleet::recovery::ActiveShowStore::open(path.clone());
+        assert!(app.active_show_store.write_disabled());
+        app.recovery_enabled = true;
+        app.show_control.start(
+            700,
+            fleet::protocol::FileMeta {
+                sha256: "a".repeat(64),
+                size: 1,
+                name: "deck.pptx".into()
+            },
+            vec![show_coordinator::ParticipantSeed {
+                agent_id: "agent-a".into(),
+                session_id: 1,
+                show_id: 701,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false
+            }]
+        );
+
+        assert!(
+            !app.fleet_close_presentations(),
+            "закрытие не должно начинаться без подтверждённой записи"
+        );
+        let active = app.show_control.active().expect("прежняя группа сохранена");
+        assert_eq!(active.group_id, 700);
+        assert!(!active.closing, "группа продолжает работу");
+        assert!(
+            app.ui.status.contains("Завершение мероприятия отменено"),
+            "оператор должен видеть причину: {}",
+            app.ui.status
+        );
+
+        drop(app);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recovery_finish_true_writes_closing_record() {
+        let mut app = crate::commands::flow_tests::test_app();
+        let path = std::env::temp_dir().join(format!(
+            "presentator_recovery_finish_{}.json",
+            crate::net::unique_prefix()
+        ));
+        app.active_show_store = fleet::recovery::ActiveShowStore::open(path.clone());
+        app.recovery_enabled = true;
+        let source = std::env::temp_dir().join(format!(
+            "presentator_recovery_finish_{}.pptx",
+            crate::net::unique_prefix()
+        ));
+        std::fs::write(&source, b"test-presentation").unwrap();
+        let size = std::fs::metadata(&source).unwrap().len();
+        app.session.items.push(crate::Item {
+            id: 78,
+            name: "deck.pptx".into(),
+            kind: "PPTX".into(),
+            src: source.clone(),
+            pdf: None,
+            pages: 10,
+            status: crate::Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new()
+        });
+        app.recovery_prompt = Some(fleet::recovery::SavedActiveShow {
+            version: fleet::recovery::STATE_VERSION,
+            phase: fleet::recovery::SavedPhase::Active,
+            group_id: 800,
+            material: fleet::recovery::SavedMaterial {
+                sha256: "a".repeat(64),
+                size,
+                name: "deck.pptx".into(),
+                kind: crate::material::MaterialKind::PowerPoint,
+                source: Some(source.to_string_lossy().into_owned()),
+                item_id: Some(78)
+            },
+            position: Some(2),
+            single: false,
+            total: Some(10),
+            participants: vec![fleet::recovery::SavedParticipant {
+                agent_id: "agent-a".into(),
+                show_id: 801,
+                display_mode: crate::material::DisplayMode::Native,
+                locally_closed: false
+            }],
+            retired: Vec::new(),
+            started_at_unix_ms: Some(fleet::recovery::now_unix_ms()),
+            saved_at_unix_ms: fleet::recovery::now_unix_ms(),
+            chairman_appointment: None
+        });
+
+        app.fleet_recovery_continue(true);
+        assert!(app.recovery_finish_pending);
+        assert!(app.show_control.active().unwrap().closing);
+        match fleet::recovery::load(&path) {
+            fleet::recovery::LoadOutcome::Loaded(saved) => {
+                assert!(saved.is_closing(), "на диске должна быть запись Closing");
+                assert_eq!(saved.group_id, 800);
+            }
+            other => panic!("ожидалась запись Closing: {other:?}")
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&source);
     }
 
     #[test]
