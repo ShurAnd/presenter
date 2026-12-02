@@ -1020,6 +1020,11 @@ impl PreviewEngine {
 
     /// Метаданные доступны только после полной проверки готового файла.
     #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn raster_request_priority(&self, key: &PreviewKey) -> Option<PreviewPriority> {
+        self.requests.get(key).map(|meta| meta.priority)
+    }
+
     pub fn raster_image(&self, key: &PreviewKey) -> Option<&RasterImageMetadata> {
         if self.state(&key) != PreviewState::Ready || !self.raster_requests.contains(key) {
             return None;

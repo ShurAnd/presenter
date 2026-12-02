@@ -34,6 +34,10 @@ pub struct RasterPreparation {
     staged: HashMap<PreviewKey, RasterSource>,
     retired: HashSet<PathBuf>,
     prepare_all: Option<u64>,
+    /// Текущая цель восстановления Raster: её PNG готовится и передаётся с
+    /// приоритетом Current, даже если диагностический предпросмотр смотрит
+    /// другой слайд.
+    recovery_target: Option<(u64, u32)>,
     current_item: Option<u64>,
     current_sha: Option<String>,
     retry_failed: bool,
@@ -67,6 +71,7 @@ impl RasterPreparation {
             staged: HashMap::new(),
             retired: HashSet::new(),
             prepare_all: None,
+            recovery_target: None,
             current_item: None,
             current_sha: None,
             retry_failed: false,
@@ -89,9 +94,22 @@ impl RasterPreparation {
         self.published.clear();
     }
 
+    /// Целевой слайд восстановления Raster. `None` возвращает обычный
+    /// приоритет активного предпросмотра.
+    pub fn set_recovery_target(&mut self, item_id: u64, slide: u32) {
+        self.recovery_target = Some((item_id, slide.max(1)));
+    }
+
+    pub fn clear_recovery_target(&mut self) {
+        self.recovery_target = None;
+    }
+
     pub fn remove_item(&mut self, item_id: u64, preview: &mut PreviewEngine, sync: Option<&SyncHandle>) {
         if self.prepare_all == Some(item_id) {
             self.prepare_all = None;
+        }
+        if self.recovery_target.is_some_and(|(id, _)| id == item_id) {
+            self.recovery_target = None;
         }
         if self.current_item == Some(item_id) {
             for key in std::mem::take(&mut self.requested) {
@@ -152,9 +170,17 @@ impl RasterPreparation {
             self.retry_failed = false;
         }
 
-        let target = preview.target_slide().unwrap_or(1).clamp(1, total.max(1));
+        let recovery = self
+            .recovery_target
+            .filter(|(id, _)| Some(*id) == item_id)
+            .map(|(_, slide)| slide);
+        let recovery_active = recovery.is_some();
+        let target = recovery
+            .or_else(|| preview.target_slide())
+            .unwrap_or(1)
+            .clamp(1, total.max(1));
         let mut wanted = BTreeSet::new();
-        if capable || prepare_all {
+        if capable || prepare_all || recovery_active {
             for slide in [Some(target), target.checked_add(1).filter(|slide| *slide <= total), target.checked_sub(1)]
                 .into_iter()
                 .flatten()
@@ -653,6 +679,33 @@ mod tests {
         assert!(manager.published.is_empty());
         assert_eq!(manager.current_sha.as_deref(), Some(sha_b.as_str()));
         drop(manager);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_target_gets_current_priority_even_without_prepare_all() {
+        let root = scratch("recovery-priority");
+        let mut engine = PreviewEngine::new(PreviewCache::open(root.join("preview")).unwrap());
+        let mut manager = RasterPreparation::new(engine.cache().root());
+        let sha = "a".repeat(64);
+        engine.select_material(&sha, "a.pptx", root.join("a.pptx"));
+        let (generation, request_id) = match engine.tick().into_iter().next().unwrap() {
+            crate::preview::PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("ожидалось открытие: {other:?}"),
+        };
+        engine.on_open(generation, request_id, Ok((200, 16.0 / 9.0, 0.0)));
+        engine.set_target(1);
+        manager.set_recovery_target(7, 5);
+        manager.tick(Some(7), &mut engine, None);
+        let key = engine.raster_key(5, RASTER_1920X1080_PNG).unwrap();
+        assert!(manager.requested.contains(&key), "целевой PNG восстановления запрошен");
+        assert_eq!(
+            engine.raster_request_priority(&key),
+            Some(PreviewPriority::Current),
+            "цель восстановления приоритетнее фоновой подготовки"
+        );
+        manager.clear_recovery_target();
+        manager.remove_item(7, &mut engine, None);
         let _ = std::fs::remove_dir_all(root);
     }
 

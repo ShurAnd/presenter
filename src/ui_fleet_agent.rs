@@ -555,9 +555,7 @@ impl AgentApp {
         let requested = self.return_requested.is_some_and(|(session, show, intent, _)| {
             session == session_id && show == state.show_id && intent == state.intent_seq
         });
-        let raster = state.display_mode == material::DisplayMode::Raster;
-        let can_request = !raster
-            && connected
+        let can_request = connected
             && matches!(state.phase, fleet::protocol::ShowReturnPhase::Ready | fleet::protocol::ShowReturnPhase::Failed)
             && !requested;
         ui.add_space(6.0);
@@ -581,8 +579,6 @@ impl AgentApp {
             }
             let note = if !connected {
                 "Возвращение недоступно: нет связи с Controller".to_string()
-            } else if raster {
-                "Возврат показа изображений слайдов появится на этапе 7.IMG.5".to_string()
             } else if requested {
                 "Запрос отправлен; ожидание Controller…".to_string()
             } else {

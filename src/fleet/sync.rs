@@ -148,6 +148,29 @@ impl Snapshot {
             .and_then(|status| status.agents.get(agent_id))
             .and_then(|agent| agent.slides.get(&slide))
     }
+
+    /// Готовность конкретного PNG с полной Raster-идентичностью исходника,
+    /// профиля и версии экспорта. Номер слайда без этих полей не доказательство.
+    pub fn raster_slide_checked(
+        &self,
+        material_key: &str,
+        presentation_sha256: &str,
+        profile: &str,
+        export_version: u32,
+        agent_id: &str,
+        slide: u32,
+    ) -> Option<&RasterSlideTransferState> {
+        self.raster
+            .values()
+            .find(|status| {
+                status.material_key == material_key
+                    && status.presentation_sha256.eq_ignore_ascii_case(presentation_sha256)
+                    && status.profile == profile
+                    && status.export_version == export_version
+            })
+            .and_then(|status| status.agents.get(agent_id))
+            .and_then(|agent| agent.slides.get(&slide))
+    }
 }
 
 /// Запрос на отмену конкретной передачи. Идёт отдельным неограниченным
@@ -193,6 +216,13 @@ pub enum TransferResponse {
 pub enum Input {
     SetMaterials(Vec<MaterialSource>),
     SetRasterTasks(Vec<RasterSource>),
+    RecheckRaster {
+        agent_id: String,
+        material_key: String,
+        profile: String,
+        export_version: u32,
+        slide: u32,
+    },
     AgentOnline {
         agent_id: String,
         session_id: u64,
@@ -332,6 +362,26 @@ impl Handle {
         let _ = self.tx.send(Input::SetRasterTasks(tasks));
     }
 
+    /// Проверить ранее доставленный PNG на конкретном Agent заново. Сбрасывает
+    /// локальное Ready в Unknown и запускает существующий Offer/Verify; если
+    /// файл был вытеснен или повреждён, Agent ответит NeedUpload.
+    pub fn recheck_raster_slide(
+        &self,
+        agent_id: String,
+        material_key: String,
+        profile: String,
+        export_version: u32,
+        slide: u32,
+    ) {
+        let _ = self.tx.send(Input::RecheckRaster {
+            agent_id,
+            material_key,
+            profile,
+            export_version,
+            slide,
+        });
+    }
+
     pub fn retry(&self) {
         let _ = self.tx.send(Input::Retry);
     }
@@ -420,6 +470,9 @@ impl Manager {
                 Ok(Input::Stop) => break,
                 Ok(Input::SetMaterials(items)) => self.set_materials(items),
                 Ok(Input::SetRasterTasks(tasks)) => self.set_raster_tasks(tasks),
+                Ok(Input::RecheckRaster { agent_id, material_key, profile, export_version, slide }) => {
+                    self.recheck_raster(&agent_id, &material_key, &profile, export_version, slide);
+                }
                 Ok(Input::AgentOnline { agent_id, session_id, file_transfer, raster_slides, io }) => {
                     self.agent_online(agent_id, session_id, file_transfer, raster_slides, io);
                 }
@@ -515,6 +568,36 @@ impl Manager {
             }
         }
         self.hash_pending_materials();
+        self.publish(true);
+    }
+
+    fn recheck_raster(
+        &mut self,
+        agent_id: &str,
+        material_key: &str,
+        profile: &str,
+        export_version: u32,
+        slide: u32,
+    ) {
+        let Some(task) = self.raster_tasks.iter().find(|task| {
+            task.material_key == material_key
+                && task.metadata.profile == profile
+                && task.metadata.export_version == export_version
+                && task.metadata.slide == slide
+        }) else {
+            return;
+        };
+        let key = task.key.clone();
+        let Some(agent) = self.agents.get_mut(agent_id) else { return };
+        if agent.active.as_ref().is_some_and(|active| active.key == key) {
+            return;
+        }
+        if let Some(state) = agent.raster_files.get_mut(&key) {
+            state.state = FileState::Unknown;
+        }
+        crate::jlog!(
+            "[FileSync] RASTER_RECHECK agent={agent_id} material={material_key} slide={slide} profile={profile} v{export_version}"
+        );
         self.publish(true);
     }
 
@@ -2447,6 +2530,119 @@ mod raster_tests {
     }
 
     #[test]
+    fn raster_slide_checked_requires_source_profile_and_export_version() {
+        use crate::fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
+        let mut slide = HashMap::new();
+        slide.insert(3, RasterSlideTransferState::Ready);
+        let mut agents = HashMap::new();
+        agents.insert("a".to_string(), RasterAgentStatus {
+            ready: 1,
+            total: 3,
+            slides: slide,
+            ..RasterAgentStatus::default()
+        });
+        let mut raster = HashMap::new();
+        raster.insert("i:1:1920:v1".into(), RasterMaterialStatus {
+            material_key: "i:1".into(),
+            presentation_sha256: "a".repeat(64),
+            profile: RASTER_PROFILE_1920X1080.into(),
+            export_version: RASTER_EXPORT_VERSION,
+            total_slides: 3,
+            agents,
+        });
+        let snapshot = Snapshot { raster, ..Snapshot::default() };
+        assert_eq!(
+            snapshot.raster_slide_checked(
+                "i:1",
+                &"a".repeat(64),
+                RASTER_PROFILE_1920X1080,
+                RASTER_EXPORT_VERSION,
+                "a",
+                3
+            ),
+            Some(&RasterSlideTransferState::Ready)
+        );
+        assert!(snapshot.raster_slide_checked(
+            "i:1",
+            &"b".repeat(64),
+            RASTER_PROFILE_1920X1080,
+            RASTER_EXPORT_VERSION,
+            "a",
+            3
+        ).is_none(), "чужой SHA-256 исходника");
+        assert!(snapshot.raster_slide_checked(
+            "i:1",
+            &"a".repeat(64),
+            "other-profile",
+            RASTER_EXPORT_VERSION,
+            "a",
+            3
+        ).is_none(), "чужой профиль");
+        assert!(snapshot.raster_slide_checked(
+            "i:1",
+            &"a".repeat(64),
+            RASTER_PROFILE_1920X1080,
+            RASTER_EXPORT_VERSION + 1,
+            "a",
+            3
+        ).is_none(), "другая версия экспорта");
+    }
+
+    #[test]
+    fn recheck_ready_raster_slide_reoffers_and_keeps_original_ready() {
+        let root = super::tests::scratch("raster_recheck");
+        let original = root.join("deck.pptx");
+        std::fs::write(&original, b"original").unwrap();
+        let handle = Handle::start(Arc::new(|| {}));
+        handle.set_materials(vec![MaterialSource {
+            key: "i:1".into(),
+            name: "deck.pptx".into(),
+            path: original,
+        }]);
+        handle.set_raster_tasks(vec![task(&root, 1, 1, b"png", RasterPriority::Current)]);
+        let (mut ctrl, _data, _cancel) = online(&handle, "agent", 1, true);
+        let mut original_done = false;
+        let mut raster_done = false;
+        for _ in 0..2 {
+            let (transfer_id, file, raster) = offer(&mut ctrl);
+            if let Some(metadata) = raster {
+                assert_eq!(metadata.slide, 1);
+                cached(&handle, "agent", 1, transfer_id);
+                wait_slide(&handle, 1, 1);
+                raster_done = true;
+            } else {
+                assert_eq!(file.name, "deck.pptx");
+                cached(&handle, "agent", 1, transfer_id);
+                super::tests::wait_ready(&handle, "i:1", 1);
+                original_done = true;
+            }
+        }
+        assert!(original_done && raster_done);
+
+        handle.recheck_raster_slide(
+            "agent".into(),
+            "i:1".into(),
+            RASTER_PROFILE_1920X1080.into(),
+            RASTER_EXPORT_VERSION,
+            1,
+        );
+        let (again_id, _, again) = offer(&mut ctrl);
+        assert_eq!(again.expect("raster metadata").slide, 1);
+        assert!(
+            !matches!(
+                handle.snapshot().raster_slide("i:1", "agent", 1),
+                Some(RasterSlideTransferState::Ready)
+            ),
+            "до повторного Cached готовность не гарантируется"
+        );
+        cached(&handle, "agent", 1, again_id);
+        wait_slide(&handle, 1, 1);
+        assert!(handle.snapshot().materials["i:1"].agents["agent"].ready, "оригинальный PPTX не затронут");
+        let _ = handle.stop_async();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn addressed_tasks_and_removal_do_not_touch_original() {
         let root = super::tests::scratch("raster_targets");
         let original = root.join("deck.pptx");
@@ -2471,9 +2667,13 @@ mod raster_tests {
         handle.set_raster_tasks(Vec::new());
         let cancelled = super::tests::recv_unbounded(&mut cancel, Duration::from_secs(5)).unwrap();
         assert_eq!(cancelled.transfer_id, raster_id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.snapshot().raster.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let snapshot = handle.snapshot();
         assert!(snapshot.materials["i:1"].agents["agent"].ready);
-        assert!(snapshot.raster.is_empty());
+        assert!(snapshot.raster.is_empty(), "снимок не обновился: {:?}", snapshot.raster);
         let _ = handle.stop_async();
         let _ = std::fs::remove_dir_all(root);
     }

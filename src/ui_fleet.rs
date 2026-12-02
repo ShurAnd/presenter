@@ -1258,6 +1258,18 @@ impl App {
                 failed += 1;
                 continue;
             };
+            let raster_participant = self.show_control.active().is_some_and(|active| {
+                active.participants.get(&command.agent_id).is_some_and(|participant| {
+                    participant.online
+                        && participant.display_mode == crate::material::DisplayMode::Raster
+                })
+            });
+            if raster_participant {
+                // Agent может сохранить предыдущий кадр, если файл целевого
+                // PNG вытеснен или повреждён. Обычная навигация и recovery
+                // заново запускают существующий Transfer до GoTo.
+                self.recheck_active_raster(&command.agent_id, position);
+            }
             if let Some(handle) = &self.fleet.controller.handle {
                 if handle
                     .go_to_slide(
@@ -1281,33 +1293,55 @@ impl App {
     }
 
     fn dispatch_recovery_open(&mut self, command: show_coordinator::OpenCommand, now: Instant) {
-        if command.display_mode == crate::material::DisplayMode::Raster {
-            jlog!(
-                "[FleetController] RASTER_RECOVERY_DEFERRED agent={} show={} operation={}",
-                command.agent_id,
-                command.show_id,
-                command.operation_id
-            );
-            return;
-        }
         if !self.show_control.recovery_action_current(&command) {
             return;
         }
         let kind = crate::material::MaterialKind::from_name(&command.file.name);
-        let capable = self.fleet.registry.get(&command.agent_id).is_some_and(|record| {
+        let cap_ok = |record: &AgentRecord| {
             record.state == AgentConnectionState::Online
                 && record.session_id == command.session_id
-                && kind.is_some_and(|kind| record.capabilities.supports_remote_show(kind))
-        });
+                && if command.display_mode == crate::material::DisplayMode::Raster {
+                    record.capabilities.supports_raster_show()
+                } else {
+                    kind.is_some_and(|kind| record.capabilities.supports_remote_show(kind))
+                }
+        };
+        let capable = self.fleet.registry.get(&command.agent_id).is_some_and(cap_ok);
         let result = if !capable {
             Err("Agent не поддерживает восстановление этого формата или сессия изменилась".to_string())
         } else if let Some(handle) = &self.fleet.controller.handle {
-            handle.open_presentation(
-                vec![(command.agent_id.clone(), command.session_id)],
-                command.operation_id,
-                command.show_id,
-                command.file.clone(),
-            )
+            if command.display_mode == crate::material::DisplayMode::Raster {
+                let slide = command.slide.unwrap_or(1).max(1);
+                // Перед OpenRaster заново проверяем именно этот PNG через
+                // существующий Transfer: Ready после вытеснения не гарантия.
+                self.recheck_active_raster(&command.agent_id, slide);
+                let total = command
+                    .total_slides
+                    .or_else(|| {
+                        self.active_material_item_id()
+                            .and_then(|id| self.session.items.iter().find(|item| item.id == id))
+                            .map(|item| u32::try_from(item.pages).unwrap_or(1).max(1))
+                    })
+                    .unwrap_or(1)
+                    .max(1);
+                handle.open_raster_presentation(
+                    vec![(command.agent_id.clone(), command.session_id)],
+                    command.operation_id,
+                    command.show_id,
+                    command.file.clone(),
+                    slide,
+                    total,
+                    crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                    crate::fleet::raster::RASTER_EXPORT_VERSION,
+                )
+            } else {
+                handle.open_presentation(
+                    vec![(command.agent_id.clone(), command.session_id)],
+                    command.operation_id,
+                    command.show_id,
+                    command.file.clone(),
+                )
+            }
         } else {
             Err("Fleet-сервер не запущен".to_string())
         };
@@ -1320,10 +1354,14 @@ impl App {
                     kind: fleet::PendingPresentationKind::Open,
                     accepted: false,
                     ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
-                    result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
+                    result_deadline: now + PRESENTATION_OPEN_TIMEOUT + if command.display_mode == crate::material::DisplayMode::Raster {
+                        Duration::from_secs(90)
+                    } else {
+                        Duration::ZERO
+                    },
                     error: None,
                 });
-                jlog!("[FleetController] RECOVERY_OPEN agent={} session={} show={} operation={} sha={}", command.agent_id, command.session_id, command.show_id, command.operation_id, command.file.sha256);
+                jlog!("[FleetController] RECOVERY_OPEN agent={} session={} show={} operation={} mode={:?} slide={:?} sha={}", command.agent_id, command.session_id, command.show_id, command.operation_id, command.display_mode, command.slide, command.file.sha256);
             }
             Err(error) => {
                 self.show_control.on_recovery_open_error(
@@ -1354,14 +1392,34 @@ impl App {
             );
             return;
         }
+        if command.display_mode == crate::material::DisplayMode::Raster
+            && !record.is_some_and(|record| record.capabilities.supports_raster_show())
+        {
+            self.show_control.fail_transition(
+                &command.agent_id,
+                "Agent не поддерживает RasterRuntime".into(),
+            );
+            return;
+        }
         let result = if command.display_mode == crate::material::DisplayMode::Raster {
+            let slide = command.slide.unwrap_or(1).max(1);
+            self.recheck_active_raster(&command.agent_id, slide);
+            let total = command
+                .total_slides
+                .or_else(|| {
+                    self.active_material_item_id()
+                        .and_then(|id| self.session.items.iter().find(|item| item.id == id))
+                        .map(|item| u32::try_from(item.pages).unwrap_or(1).max(1))
+                })
+                .unwrap_or(1)
+                .max(1);
             handle.open_raster_presentation(
                 vec![(command.agent_id.clone(), command.session_id)],
                 command.operation_id,
                 command.show_id,
                 command.file.clone(),
-                command.slide.unwrap_or(1).max(1),
-                command.total_slides.unwrap_or(1).max(1),
+                slide,
+                total,
                 crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
                 crate::fleet::raster::RASTER_EXPORT_VERSION,
             )
@@ -1474,7 +1532,14 @@ impl App {
                     ));
                     continue;
                 }
-                match snapshot.raster_slide(&material_key, &participant.agent_id, target) {
+                match snapshot.raster_slide_checked(
+                    &material_key,
+                    &active.material.sha256,
+                    crate::fleet::raster::RASTER_PROFILE_1920X1080,
+                    crate::fleet::raster::RASTER_EXPORT_VERSION,
+                    &participant.agent_id,
+                    target,
+                ) {
                     Some(crate::fleet::sync::RasterSlideTransferState::Ready) => {
                         ready.push(participant.agent_id.clone());
                     }
@@ -1494,6 +1559,12 @@ impl App {
                 let original_ready = snapshot
                     .materials
                     .get(&material_key)
+                    .filter(|material| {
+                        material.file.as_ref().is_some_and(|file| {
+                            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                                && file.size == active.material.size
+                        })
+                    })
                     .and_then(|material| material.agents.get(&participant.agent_id))
                     .is_some_and(|status| status.ready);
                 if original_ready {
@@ -1715,26 +1786,123 @@ impl App {
         if !retired_closes.is_empty() {
             self.dispatch_close_targets(retired_closes, now);
         }
+        // Текущий слайд Raster-recovery получает приоритет Current в подготовке
+        // и передаче PNG, даже если предпросмотр открыт на другом слайде.
+        if let Some((item_id, slide)) = self.recovery_raster_target() {
+            self.raster.set_recovery_target(item_id, slide);
+        } else {
+            self.raster.clear_recovery_target();
+        }
         let requests = self.show_control.recovery_requests();
         if requests.is_empty() {
             return;
         }
         let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else { return };
+        let raster_slide = self
+            .show_control
+            .active()
+            .and_then(|active| active.target_slide.index());
         for request in requests {
-            // Материал должен оставаться в списке Controller, а готовность —
-            // относиться именно к желаемым SHA-256 и размеру на этом Agent.
-            let ready = snapshot.materials.values().any(|material| {
-                material.file.as_ref().is_some_and(|file| {
-                    file.sha256.eq_ignore_ascii_case(&request.file.sha256) && file.size == request.file.size
-                }) && material.agents.get(&request.agent_id).is_some_and(|state| state.ready)
-            });
-            if !ready {
-                continue;
+            if request.display_mode == crate::material::DisplayMode::Raster {
+                let Some(item_id) = self.active_material_item_id() else { continue };
+                let Some(slide) = raster_slide.or(request.slide) else { continue };
+                let material_key = format!("i:{item_id}");
+                match snapshot.raster_slide_checked(
+                    &material_key,
+                    &request.file.sha256,
+                    crate::fleet::raster::RASTER_PROFILE_1920X1080,
+                    crate::fleet::raster::RASTER_EXPORT_VERSION,
+                    &request.agent_id,
+                    slide,
+                ) {
+                    Some(crate::fleet::sync::RasterSlideTransferState::Ready) => {}
+                    Some(crate::fleet::sync::RasterSlideTransferState::Failed(error)) => {
+                        self.show_control.recovery_note_error(
+                            &request.agent_id,
+                            format!("PNG слайда {slide} не готов: {error}"),
+                        );
+                        if let Some(asset) = self.show_control.recovery_asset_request(&request.agent_id) {
+                            if let Some(sync) = self.fleet.controller.sync.as_ref() {
+                                sync.recheck_raster_slide(
+                                    request.agent_id.clone(),
+                                    material_key,
+                                    crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                                    crate::fleet::raster::RASTER_EXPORT_VERSION,
+                                    asset.slide.unwrap_or(slide),
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
+                if let Some(asset) = self.show_control.recovery_asset_request(&request.agent_id) {
+                    // Ранее полученный Ready не считается вечной гарантией:
+                    // существующий Transfer заново проверит файл на Agent.
+                    if let Some(sync) = self.fleet.controller.sync.as_ref() {
+                        sync.recheck_raster_slide(
+                            request.agent_id.clone(),
+                            material_key,
+                            crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                            crate::fleet::raster::RASTER_EXPORT_VERSION,
+                            asset.slide.unwrap_or(slide),
+                        );
+                    }
+                    continue;
+                }
+            } else {
+                // Native/PDF/Image: готовность относится именно к желаемым
+                // SHA-256 и размеру на этом Agent.
+                let ready = snapshot.materials.values().any(|material| {
+                    material.file.as_ref().is_some_and(|file| {
+                        file.sha256.eq_ignore_ascii_case(&request.file.sha256) && file.size == request.file.size
+                    }) && material.agents.get(&request.agent_id).is_some_and(|state| state.ready)
+                });
+                if !ready {
+                    continue;
+                }
             }
             let mut next = || next_presentation_id();
             let plan = self.show_control.recover_open(&request, Instant::now(), &mut next);
             self.dispatch_navigation_plan(plan);
         }
+    }
+
+    fn recovery_raster_target(&self) -> Option<(u64, u32)> {
+        let active = self.show_control.active()?;
+        if active.kind != Some(crate::material::MaterialKind::PowerPoint) {
+            return None;
+        }
+        let recovering = active.participants.values().any(|participant| {
+            if participant.display_mode != crate::material::DisplayMode::Raster {
+                return false;
+            }
+            if participant.recovery.is_some() {
+                return true;
+            }
+            !participant.locally_closed
+                && participant.display_transition.as_ref().is_some_and(|transition| {
+                    transition.desired == crate::material::DisplayMode::Raster
+                        && transition.phase != show_coordinator::DisplayTransitionPhase::Failed
+                })
+        });
+        if !recovering {
+            return None;
+        }
+        let slide = active.target_slide.index()?;
+        Some((self.active_material_item_id()?, slide))
+    }
+
+    fn recheck_active_raster(&self, agent_id: &str, slide: u32) {
+        let Some(item_id) = self.active_material_item_id() else { return };
+        let Some(sync) = self.fleet.controller.sync.as_ref() else { return };
+        sync.recheck_raster_slide(
+            agent_id.to_string(),
+            format!("i:{item_id}"),
+            crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+            crate::fleet::raster::RASTER_EXPORT_VERSION,
+            slide,
+        );
     }
 
     fn fleet_return_tick(&mut self) {

@@ -59,7 +59,14 @@ pub struct RecoveryState {
     pub operation_id: Option<u64>,
     pub close_operations: BTreeMap<u64, u64>,
     pub retry_at: Option<Instant>,
-    pub error: Option<String>
+    pub error: Option<String>,
+    /// Потеря связи произошла во время управляемого переключения режима.
+    /// Idle с тем же show_id после такой потери означает отсутствующий runtime,
+    /// а не намеренный локальный Escape.
+    pub resume_transition: bool,
+    /// Для Raster перед первым Open выполняется одна проверка фактического PNG
+    /// на Agent через существующий Fleet Transfer.
+    pub asset_rechecked: bool
 }
 
 impl RecoveryState {
@@ -72,7 +79,9 @@ impl RecoveryState {
             operation_id: None,
             close_operations: BTreeMap::new(),
             retry_at: None,
-            error: None
+            error: None,
+            resume_transition: false,
+            asset_rechecked: false
         }
     }
 }
@@ -175,6 +184,9 @@ pub struct Participant {
     /// Подтверждённый локальный выход не отменяет желаемый показ Controller.
     pub locally_closed: bool,
     pub recovery: Option<RecoveryState>,
+    /// Ошибка из последнего подтверждённого статуса показа. Отделена от
+    /// предупреждений UI: Shown с такой ошибкой не считается синхронизированным.
+    pub last_status_error: Option<String>,
     pub error: Option<String>
 }
 
@@ -200,6 +212,7 @@ impl Participant {
             actual_material: None,
             locally_closed: false,
             recovery: None,
+            last_status_error: None,
             error: None
         }
     }
@@ -228,6 +241,9 @@ impl Participant {
                 .actual_display_mode
                 .is_some_and(|actual| actual != self.display_mode)
         {
+            return SlideSyncState::OutOfSync;
+        }
+        if self.phase == PresentationPhase::Shown && self.last_status_error.is_some() {
             return SlideSyncState::OutOfSync;
         }
         if target == ShowPosition::Single {
@@ -266,6 +282,21 @@ impl Participant {
             }
             PresentationPhase::Idle | PresentationPhase::Failed => SlideSyncState::Unknown
         }
+    }
+
+    /// Синхронизация участника с учётом идентичности активного мероприятия.
+    /// Один номер слайда и режим не доказывают, что показан именно этот материал.
+    pub fn state_in_group(&self, active: &ActiveShow) -> SlideSyncState {
+        if self.phase == PresentationPhase::Shown {
+            let material_ok = self.actual_material.as_ref().is_some_and(|file| {
+                file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                    && file.size == active.material.size
+            });
+            if self.actual_show_id != Some(self.show_id) || !material_ok {
+                return SlideSyncState::OutOfSync;
+            }
+        }
+        self.state(active.target_slide)
     }
 
     fn needs_sync(&self, target_slide: u32) -> bool {
@@ -384,23 +415,32 @@ impl ShowCoordinator {
             let intent_seq = active.intent_seq;
             if let Some(participant) = active.participants.get_mut(agent_id) {
                 if participant.session_id != session_id {
+                    let interrupted_transition = participant.display_transition.take().is_some();
+                    let previous_resume = participant
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|recovery| recovery.resume_transition);
                     participant.session_id = session_id;
                     participant.state_seq = 0;
                     participant.pending = None;
                     participant.inflight = None;
-                    if let Some(transition) = participant.display_transition.as_mut() {
-                        transition.phase = DisplayTransitionPhase::Failed;
-                        transition.error = Some(
-                            "Переключение режима прервано сменой сессии; полное восстановление Raster — 7.IMG.5".into()
-                        );
-                        transition.deadline = Instant::now();
-                    }
-                    // Желаемое состояние сохраняется, но до первого подтверждённого
-                    // статуса новой сессии никакие команды не отправляются. Намеренный
-                    // локальный выход переживает reconnect и не вызывает автоматический Open.
+                    // Режим и show_id — желаемое состояние Controller. Фактические
+                    // данные прежней сессии больше не являются доказательством.
+                    participant.actual_display_mode = None;
+                    participant.actual_show_id = None;
+                    participant.actual_material = None;
+                    participant.last_status_error = None;
+                    participant.error = None;
+                    // Незавершённый переход старой сессии не считается
+                    // подтверждённым. Его операцию Close/Open поглощает recovery,
+                    // поэтому второй автомат переключения не создаётся.
+                    // Желаемый display_mode сохраняется без подмены Native.
                     participant.online = false;
-                    participant.recovery = (!participant.locally_closed)
-                        .then(|| RecoveryState::new(session_id, intent_seq));
+                    participant.recovery = (!participant.locally_closed).then(|| {
+                        let mut recovery = RecoveryState::new(session_id, intent_seq);
+                        recovery.resume_transition = interrupted_transition || previous_resume;
+                        recovery
+                    });
                 }
             }
         }
@@ -518,28 +558,30 @@ impl ShowCoordinator {
         let mut plan = StartPlan::default();
         if let Some(old) = self.active.take() {
             for (agent_id, mut participant) in old.participants {
-                let return_open_in_flight = participant.locally_closed
-                    && participant.recovery.as_ref().is_some_and(|recovery| {
-                        recovery.phase == RecoveryPhase::Opening && recovery.operation_id.is_some()
-                    });
+                // Open восстановления уже отправлен, но Agent ещё не подтвердил
+                // Shown. При завершении/замене мероприятия его нужно закрыть,
+                // иначе поздний Open снова покажет прежний материал.
+                let recovery_open_in_flight = participant.recovery.as_ref().is_some_and(|recovery| {
+                    recovery.phase == RecoveryPhase::Opening && recovery.operation_id.is_some()
+                });
                 participant.recovery = None;
                 participant.display_transition = None;
                 participant.pending = None;
                 participant.inflight = None;
                 if participant.phase == PresentationPhase::Idle {
-                    if !return_open_in_flight {
+                    if !recovery_open_in_flight {
                         continue;
                     }
                     participant.phase = PresentationPhase::Closing;
                 }
                 let excluded = !ids.contains(&agent_id);
-                if excluded || return_open_in_flight {
+                if excluded || recovery_open_in_flight {
                     push_close(&mut plan, &participant);
                 }
                 // Если Close уже ушёл в start-плане, recovery-тик не должен
                 // дублировать его. Запись в retired_close_ops сохраняется до
                 // подтверждённого Idle или смены авторизованной сессии.
-                let close_sent = (excluded || return_open_in_flight)
+                let close_sent = (excluded || recovery_open_in_flight)
                     && participant.online
                     && participant.phase != PresentationPhase::Idle;
                 let key = (agent_id, participant.show_id);
@@ -620,6 +662,24 @@ impl ShowCoordinator {
         }
         participant.display_mode = mode;
         participant.error = None;
+        if let Some(recovery) = participant.recovery.as_mut() {
+            // Восстановлением владеет RecoveryState. Новый режим применяется
+            // следующим recovery Open, а не вторым автоматом переключения.
+            participant.display_transition = None;
+            participant.pending = None;
+            participant.inflight = None;
+            recovery.intent_seq = active.intent_seq;
+            recovery.asset_rechecked = false;
+            recovery.error = None;
+            if recovery.phase == RecoveryPhase::Failed {
+                recovery.phase = RecoveryPhase::WaitingMaterial;
+                recovery.open_attempts = 0;
+                recovery.operation_id = None;
+                recovery.retry_at = None;
+                recovery.error = None;
+            }
+            return Ok(());
+        }
         let actual = participant.actual_display_mode;
         if let Some(transition) = participant.display_transition.as_mut() {
             if transition.phase != DisplayTransitionPhase::Failed {
@@ -1010,9 +1070,8 @@ impl ShowCoordinator {
         if participant.display_transition.is_some() {
             return Err("Переключение режима ещё не завершено".into());
         }
-        if participant.display_mode == DisplayMode::Raster {
-            return Err("Возврат Raster после локального выхода появится на этапе 7.IMG.5".into());
-        }
+        // Возврат использует тот же RecoveryState и назначенный display_mode:
+        // для Raster UI отправит OpenRaster, Native остаётся Native.
         begin_return(participant, intent_seq);
         Ok(NavigationPlan::default())
     }
@@ -1102,11 +1161,83 @@ impl ShowCoordinator {
         self.change_target(number, false, false, now, next_operation)
     }
 
-    pub fn synchronize(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
-        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
-        if active.closing {
-            return Err("группа показа закрывается".into());
+    /// Ручная синхронизация может повторить восстановление или согласование
+    /// режима после явной ошибки. Автоматически этот метод не вызывается.
+    fn reconcile_manual_modes(&mut self, now: Instant) {
+        let Some(active) = self.active.as_mut() else { return };
+        for participant in active.participants.values_mut() {
+            if participant.agent_id == LOCAL_TARGET
+                || !participant.online
+                || participant.locally_closed
+            {
+                continue;
+            }
+            if let Some(recovery) = participant.recovery.as_mut() {
+                if participant.display_mode == DisplayMode::Raster
+                    && recovery.phase == RecoveryPhase::WaitingMaterial
+                {
+                    // Ручная синхронизация повторно проверяет PNG через Transfer.
+                    recovery.asset_rechecked = false;
+                    recovery.retry_at = None;
+                    recovery.error = None;
+                    participant.error = None;
+                }
+                if recovery.phase == RecoveryPhase::Failed
+                    || (recovery.phase == RecoveryPhase::Opening && recovery.error.is_some())
+                {
+                    // Явная ручная попытка: повторный Open безопасен, Agent
+                    // подтвердит уже существующий runtime как Existing.
+                    recovery.phase = RecoveryPhase::WaitingMaterial;
+                    recovery.open_attempts = 0;
+                    recovery.operation_id = None;
+                    recovery.retry_at = None;
+                    recovery.error = None;
+                    recovery.asset_rechecked = false;
+                    participant.pending = None;
+                    participant.inflight = None;
+                    participant.error = None;
+                }
+                continue;
+            }
+            if let Some(transition) = participant.display_transition.as_mut() {
+                if transition.phase == DisplayTransitionPhase::Failed {
+                    if participant.actual_display_mode == Some(participant.display_mode) {
+                        participant.display_transition = None;
+                    } else {
+                        *transition = DisplayTransition::preparing(
+                            participant.display_mode,
+                            participant.show_id,
+                            now
+                        );
+                    }
+                }
+                continue;
+            }
+            if participant.phase == PresentationPhase::Shown
+                && participant
+                    .actual_display_mode
+                    .is_some_and(|actual| actual != participant.display_mode)
+            {
+                participant.display_transition = Some(DisplayTransition::preparing(
+                    participant.display_mode,
+                    participant.show_id,
+                    now
+                ));
+            }
         }
+    }
+
+    pub fn synchronize(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
+        {
+            let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+            if active.closing {
+                return Err("группа показа закрывается".into());
+            }
+        }
+        // Явная синхронизация — разрешённая ручная повторная попытка после
+        // ошибки recovery/переключения. Самопроизвольного цикла здесь нет.
+        self.reconcile_manual_modes(now);
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         if active.kind == Some(MaterialKind::Image) {
             let intent_seq = active.intent_seq.saturating_add(1);
             let active = self.active.as_mut().expect("active checked");
@@ -1146,7 +1277,12 @@ impl ShowCoordinator {
         let material_sha = active.material.sha256.clone();
         let mut plan = NavigationPlan::default();
         for participant in active.participants.values_mut() {
-            if force && participant.online && participant.agent_id != LOCAL_TARGET && participant.locally_closed {
+            if force
+                && participant.online
+                && participant.agent_id != LOCAL_TARGET
+                && participant.locally_closed
+                && participant.display_transition.is_none()
+            {
                 begin_return(participant, intent_seq);
             }
             // Shown старого материала не делает ожидание/Open нового материала
@@ -1281,14 +1417,21 @@ impl ShowCoordinator {
                 self.retired_close_ops.retain(|(id, _), _| id != agent_id);
             }
         }
-        if let Some(plan) = self.on_display_transition_status(agent_id, status, now, trusted_session, next_operation) {
-            return plan;
-        }
         let recovering = self.active.as_ref().is_some_and(|active| {
             active.participants.get(agent_id).is_some_and(|participant| participant.recovery.is_some())
         });
         if recovering {
+            // Владелец операции восстановления однозначен. Остаточный
+            // DisplayTransition старой сессии не должен перехватывать статус.
+            if let Some(active) = self.active.as_mut() {
+                if let Some(participant) = active.participants.get_mut(agent_id) {
+                    participant.display_transition = None;
+                }
+            }
             return self.on_recovery_status(agent_id, status, now, trusted_session, next_operation);
+        }
+        if let Some(plan) = self.on_display_transition_status(agent_id, status, now, trusted_session, next_operation) {
+            return plan;
         }
 
         // Корректный Idle без FileMeta допустим там, где show_id и сессия уже
@@ -1361,7 +1504,8 @@ impl ShowCoordinator {
             (active.kind, transition, session_ok)
         };
         if !session_ok {
-            // Сессия сменилась; полный Raster-recovery относится к 7.IMG.5.
+            // Сессия сменилась: статус старого перехода не применяется.
+            // Новую сессию ведёт recovery с сохранённым display_mode.
             return Some(NavigationPlan::default());
         }
         if transition.new_show_id != 0
@@ -1374,7 +1518,9 @@ impl ShowCoordinator {
             // Запоздалый статус прежнего runtime не относится к новому показу.
             return Some(NavigationPlan::default());
         }
-        let controlled_close = matches!(transition.phase, DisplayTransitionPhase::ClosingOld)
+        let controlled_close = status.confirmed
+            && !(status.error.is_some() && status.focus != PresentationFocus::Unconfirmed)
+            && matches!(transition.phase, DisplayTransitionPhase::ClosingOld)
             && status.phase == PresentationPhase::Idle
             && status.show_id == transition.old_show_id
             && status.operation_id == transition.close_operation;
@@ -1385,7 +1531,12 @@ impl ShowCoordinator {
         if !apply_status(participant, status, kind) {
             return Some(plan);
         }
-        if status.confirmed && status.phase != PresentationPhase::Idle {
+        if !status.confirmed {
+            // Неподтверждённое состояние не завершает Close/Open и не
+            // переводит переход в Navigating.
+            return Some(plan);
+        }
+        if status.phase != PresentationPhase::Idle {
             update_total(&mut active.total_slides, kind, participant, status);
         }
         let target = active.target_slide.index();
@@ -1470,6 +1621,20 @@ impl ShowCoordinator {
             transition.phase = DisplayTransitionPhase::Failed;
             transition.error = participant.error.clone();
             transition.deadline = now;
+            return Some(plan);
+        }
+        if status.phase == PresentationPhase::Shown
+            && status.error.is_some()
+            && status.focus != PresentationFocus::Unconfirmed
+        {
+            let error = status
+                .error
+                .clone()
+                .unwrap_or_else(|| "показ нового runtime завершился ошибкой".into());
+            transition.phase = DisplayTransitionPhase::Failed;
+            transition.error = Some(error.clone());
+            transition.deadline = now;
+            participant.error = Some(error);
             return Some(plan);
         }
         if status.phase == PresentationPhase::Shown && status.show_id == transition.new_show_id {
@@ -1604,9 +1769,32 @@ impl ShowCoordinator {
             return plan;
         }
 
+        let resume_transition = participant
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.resume_transition);
+
         if desired && status.phase == PresentationPhase::Idle {
-            // Локальный Escape во время Open/навигации отменяет именно recovery.
-            // Иначе WaitingMaterial немедленно создал бы новый Open против воли пользователя.
+            if resume_transition {
+                // Связь потеряна во время Close/Open переключения режима.
+                // Idle здесь означает отсутствующий runtime, а не Escape:
+                // восстанавливаем последний желаемый режим и позицию.
+                participant.locally_closed = false;
+                participant.pending = None;
+                participant.inflight = None;
+                participant.error = None;
+                if let Some(recovery) = participant.recovery.as_mut() {
+                    recovery.phase = RecoveryPhase::WaitingMaterial;
+                    recovery.operation_id = None;
+                    recovery.retry_at = None;
+                    recovery.error = None;
+                    recovery.asset_rechecked = false;
+                }
+                jlog!("[ShowCoordinator] RECOVERY_RESUME_AFTER_IDLE agent={agent_id}");
+                return plan;
+            }
+            // Подтверждённый локальный Escape во время Open/навигации отменяет
+            // именно recovery: Agent не открывается автоматически.
             participant.locally_closed = true;
             participant.pending = None;
             participant.inflight = None;
@@ -1618,6 +1806,80 @@ impl ShowCoordinator {
         if desired && status.phase == PresentationPhase::Shown {
             participant.locally_closed = false;
             active.started_at.get_or_insert(now);
+            if status.error.is_none()
+                && participant.actual_display_mode != Some(participant.display_mode)
+            {
+                // Runtime продолжает работать в другом режиме. Передаём
+                // управление существующему DisplayTransition, а не открываем
+                // второй runtime параллельно с recovery.
+                participant.recovery = None;
+                participant.pending = None;
+                participant.inflight = None;
+                participant.error = None;
+                participant.last_status_error = None;
+                participant.display_transition = Some(DisplayTransition::preparing(
+                    participant.display_mode,
+                    participant.show_id,
+                    now
+                ));
+                jlog!(
+                    "[ShowCoordinator] RECOVERY_DISPLAY_MODE agent={agent_id} actual={:?} desired={:?}",
+                    participant.actual_display_mode,
+                    participant.display_mode
+                );
+                return plan;
+            }
+            let fatal_error = if status.focus == PresentationFocus::Unconfirmed {
+                None
+            } else {
+                status.error.clone()
+            };
+            if let Some(error) = fatal_error {
+                participant.error = Some(error.clone());
+                if let Some(recovery) = participant.recovery.as_mut() {
+                    recovery.phase = RecoveryPhase::Navigating;
+                    recovery.error = Some(error);
+                }
+                if let ShowPosition::Indexed(number) = target {
+                    if participant.current_position != Some(target)
+                        && participant.pending.is_none()
+                    {
+                        let operation_id = next_operation();
+                        let timeout = if participant.display_mode == DisplayMode::Raster {
+                            RASTER_CONFIRM_TIMEOUT
+                        } else {
+                            SLIDE_CONFIRM_TIMEOUT
+                        };
+                        participant.pending = Some(PendingSlide {
+                            operation_id,
+                            target_slide: number,
+                            sent: false,
+                            accepted: false,
+                            deadline: now + timeout,
+                            error: None,
+                            force: false
+                        });
+                    }
+                    let operation_id = participant.pending.as_ref().map(|pending| pending.operation_id);
+                    if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.operation_id = operation_id;
+                    }
+                    send_pending(participant, &mut plan);
+                }
+                if participant.current_position == Some(target)
+                    && participant.pending.is_none()
+                    && participant.inflight.is_none()
+                {
+                    if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.phase = RecoveryPhase::Failed;
+                        recovery.error = Some(
+                            "Показ подтверждён с ошибкой; требуется повторная синхронизация".into()
+                        );
+                    }
+                }
+                self.finish_active_if_closed();
+                return plan;
+            }
             match target {
                 ShowPosition::Single => {
                     if participant.current_position == Some(ShowPosition::Single) {
@@ -1645,12 +1907,17 @@ impl ShowCoordinator {
                             && (participant.current_position != Some(target) || participant.inflight.is_some())
                         {
                             let operation_id = next_operation();
+                            let timeout = if participant.display_mode == DisplayMode::Raster {
+                                RASTER_CONFIRM_TIMEOUT
+                            } else {
+                                SLIDE_CONFIRM_TIMEOUT
+                            };
                             participant.pending = Some(PendingSlide {
                                 operation_id,
                                 target_slide: number,
                                 sent: false,
                                 accepted: false,
-                                deadline: now + SLIDE_CONFIRM_TIMEOUT,
+                                deadline: now + timeout,
                                 error: None,
                                 force: false
                             });
@@ -1673,9 +1940,20 @@ impl ShowCoordinator {
             }
         } else if desired && matches!(status.phase, PresentationPhase::Preparing | PresentationPhase::Starting | PresentationPhase::Closing) {
             // Agent продолжил исходный Open через reconnect: второй Open не нужен.
+            let status_error = if status.focus == PresentationFocus::Unconfirmed {
+                None
+            } else {
+                status.error.clone()
+            };
+            if let Some(error) = &status_error {
+                participant.error = Some(error.clone());
+            }
             if let Some(recovery) = participant.recovery.as_mut() {
                 recovery.phase = RecoveryPhase::Opening;
                 recovery.operation_id = Some(status.operation_id);
+                if status_error.is_some() {
+                    recovery.error = status_error;
+                }
             }
         } else {
             let open_in_flight = participant.recovery.as_ref().is_some_and(|recovery| {
@@ -1810,6 +2088,7 @@ impl ShowCoordinator {
         if active.closing {
             return Vec::new();
         }
+        let target = active.target_slide.index().unwrap_or(1);
         active.participants.values().filter(|participant| {
             participant.online
                 && participant.recovery.as_ref().is_some_and(|recovery| recovery.phase == RecoveryPhase::WaitingMaterial)
@@ -1821,9 +2100,58 @@ impl ShowCoordinator {
             intent_seq: active.intent_seq,
             file: active.material.clone(),
             display_mode: participant.display_mode,
-            slide: None,
-            total_slides: None
+            slide: (participant.display_mode == DisplayMode::Raster).then_some(target),
+            total_slides: (participant.display_mode == DisplayMode::Raster).then_some(active.total_slides).flatten()
         }).collect()
+    }
+
+    /// Одноразовая проверка точного целевого PNG для Raster-recovery. UI
+    /// передаёт запрос существующему Fleet Transfer; сам координатор не
+    /// создаёт второй канал передачи.
+    pub fn recovery_asset_request(&mut self, agent_id: &str) -> Option<OpenCommand> {
+        let active = self.active.as_mut()?;
+        if active.closing {
+            return None;
+        }
+        let target = active.target_slide.index().unwrap_or(1);
+        let total = active.total_slides;
+        let material = active.material.clone();
+        let intent_seq = active.intent_seq;
+        let participant = active.participants.get_mut(agent_id)?;
+        if !participant.online || participant.display_mode != DisplayMode::Raster {
+            return None;
+        }
+        let recovery = participant.recovery.as_mut()?;
+        if recovery.phase != RecoveryPhase::WaitingMaterial || recovery.asset_rechecked {
+            return None;
+        }
+        recovery.asset_rechecked = true;
+        Some(OpenCommand {
+            agent_id: participant.agent_id.clone(),
+            session_id: participant.session_id,
+            show_id: participant.show_id,
+            operation_id: 0,
+            intent_seq,
+            file: material,
+            display_mode: DisplayMode::Raster,
+            slide: Some(target),
+            total_slides: total
+        })
+    }
+
+    /// Показать причину ожидания материала, не запуская второй Open.
+    pub fn recovery_note_error(&mut self, agent_id: &str, error: String) {
+        let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        else {
+            return;
+        };
+        participant.error = Some(error.clone());
+        if let Some(recovery) = participant.recovery.as_mut() {
+            recovery.error = Some(error);
+        }
     }
 
     pub fn recover_open(
@@ -1837,23 +2165,17 @@ impl ShowCoordinator {
         if active.closing || active.intent_seq != request.intent_seq || active.material.sha256 != request.file.sha256 {
             return plan;
         }
+        let target = active.target_slide.index();
+        let total = active.total_slides;
         let Some(participant) = active.participants.get_mut(&request.agent_id) else { return plan };
-        if !participant.online || participant.session_id != request.session_id || participant.show_id != request.show_id {
+        if !participant.online
+            || participant.session_id != request.session_id
+            || participant.show_id != request.show_id
+            || participant.display_mode != request.display_mode
+        {
             return plan;
         }
         let Some(recovery) = participant.recovery.as_mut() else { return plan };
-        if participant.display_mode == DisplayMode::Raster {
-            // 7.IMG.5 добавит восстановление Raster после restart/reconnect.
-            // До этого нельзя отправлять Native Open участнику Raster.
-            recovery.phase = RecoveryPhase::Failed;
-            recovery.operation_id = None;
-            recovery.retry_at = None;
-            recovery.error = Some(
-                "Восстановление Raster после перезапуска Agent появится на этапе 7.IMG.5".into(),
-            );
-            participant.error = recovery.error.clone();
-            return plan;
-        }
         if recovery.phase != RecoveryPhase::WaitingMaterial
             || recovery.intent_seq != request.intent_seq
             || recovery.retry_at.is_some_and(|deadline| now < deadline)
@@ -1865,6 +2187,16 @@ impl ShowCoordinator {
             }
             return plan;
         }
+        if request.display_mode == DisplayMode::Raster
+            && (!participant.slide_sync || target.is_none())
+        {
+            recovery.phase = RecoveryPhase::Failed;
+            recovery.operation_id = None;
+            recovery.retry_at = None;
+            recovery.error = Some("Raster недоступен без абсолютной навигации или целевой позиции".into());
+            participant.error = recovery.error.clone();
+            return plan;
+        }
         let operation_id = next_operation();
         recovery.phase = RecoveryPhase::Opening;
         recovery.operation_id = Some(operation_id);
@@ -1873,6 +2205,12 @@ impl ShowCoordinator {
         recovery.error = None;
         let mut command = request.clone();
         command.operation_id = operation_id;
+        // Цель могла измениться после создания запроса: OpenRaster должен
+        // сразу использовать последнюю позицию оператора.
+        if request.display_mode == DisplayMode::Raster {
+            command.slide = Some(target.unwrap_or(1));
+            command.total_slides = total;
+        }
         plan.open.push(command);
         plan
     }
@@ -1915,12 +2253,17 @@ impl ShowCoordinator {
     ) {
         let Some(active) = self.active.as_mut() else { return;
         };
+        let material = active.material.clone();
         let Some(local) = active.participants.get_mut(LOCAL_TARGET) else { return;
         };
         if local.show_id != show_id || active.closing {
             return;
         }
         local.phase = phase;
+        local.actual_display_mode = (phase != PresentationPhase::Idle).then_some(DisplayMode::Native);
+        local.actual_show_id = (phase != PresentationPhase::Idle).then_some(show_id);
+        local.actual_material = (phase != PresentationPhase::Idle).then_some(material);
+        local.last_status_error = None;
         local.current_position = if active.kind == Some(MaterialKind::Image) {
             (phase == PresentationPhase::Shown).then_some(ShowPosition::Single)
         } else {
@@ -2153,6 +2496,7 @@ impl ShowCoordinator {
         if let Some(recovery) = participant.recovery.as_mut() {
             recovery.operation_id = None;
             recovery.error = Some(error);
+            recovery.asset_rechecked = false;
             if recovery.open_attempts < MAX_RECOVERY_OPENS {
                 recovery.phase = RecoveryPhase::WaitingMaterial;
                 recovery.retry_at = Some(Instant::now() + RECOVERY_RETRY_DELAY);
@@ -2248,7 +2592,7 @@ impl ShowCoordinator {
             .participants
             .values()
             .filter(|participant| {
-                participant.state(active.target_slide) == SlideSyncState::Synchronized
+                participant.state_in_group(active) == SlideSyncState::Synchronized
             })
             .count();
         Some((synced, total))
@@ -2323,6 +2667,12 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
     participant.focus = status.focus;
     participant.actual_show_id = (status.show_id != 0).then_some(status.show_id);
     participant.actual_material = status.file.clone();
+    // Предупреждение о клавиатурном фокусе не является ошибкой показа.
+    participant.last_status_error = if status.focus == PresentationFocus::Unconfirmed {
+        None
+    } else {
+        status.error.clone()
+    };
     participant.error = status.error.clone();
     if status.phase == PresentationPhase::Shown && status.display_mode != participant.display_mode {
         participant.error.get_or_insert_with(|| {
@@ -2333,10 +2683,11 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
             )
         });
     }
+    let success = status.confirmed && status.error.is_none();
     if let Some(pending) = participant.pending.as_mut() {
-        if pending.operation_id == status.operation_id {
+        if pending.operation_id == status.operation_id && status.confirmed {
             pending.accepted = true;
-            if current_position == Some(ShowPosition::Indexed(pending.target_slide)) {
+            if success && current_position == Some(ShowPosition::Indexed(pending.target_slide)) {
                 participant.pending = None;
                 participant.inflight = None;
             }
@@ -2345,15 +2696,18 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
     if status.phase == PresentationPhase::Failed
         && participant.pending.as_ref().is_some_and(|pending| pending.operation_id == status.operation_id)
     {
+        // Ошибка завершает операцию, но не является успешным переходом.
         participant.pending = None;
     }
     if let Some((operation_id, target_slide)) = participant.inflight {
         if operation_id == status.operation_id
-            && (current_position == Some(ShowPosition::Indexed(target_slide))
+            && status.confirmed
+            && (success && current_position == Some(ShowPosition::Indexed(target_slide))
                 || matches!(status.phase, PresentationPhase::Idle | PresentationPhase::Failed))
         {
             // Подтверждён именно результат этой операции, а не совпадение
-            // позиции с более новой целью.
+            // позиции с более новой целью. Неподтверждённый статус не
+            // освобождает inflight.
             participant.inflight = None;
         }
     }
@@ -2884,35 +3238,31 @@ mod tests {
     }
 
     #[test]
-    fn raster_recovery_never_sends_a_native_open() {
+    fn raster_recovery_opens_latest_target_in_raster_mode() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
         c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        let mut id = 300;
+        let mut next = || { id += 1; id };
+        c.go_to(4, now, &mut next).unwrap();
         let active = c.active.as_mut().unwrap();
         let intent_seq = active.intent_seq;
         let participant = active.participants.get_mut("a").unwrap();
         let mut recovery = RecoveryState::new(1, intent_seq);
         recovery.phase = RecoveryPhase::WaitingMaterial;
         participant.recovery = Some(recovery);
-        let request = OpenCommand {
-            agent_id: "a".into(),
-            session_id: 1,
-            show_id: 10,
-            operation_id: 0,
-            intent_seq,
-            file: file(),
-            display_mode: DisplayMode::Raster,
-            slide: None,
-            total_slides: None,
-        };
-        let mut id = 300;
-        let mut next = || { id += 1; id };
-        let plan = c.recover_open(&request, now, &mut next);
-        assert!(plan.open.is_empty(), "Raster не открывается Native-командой");
-        let recovery = c.active().unwrap().participants["a"].recovery.as_ref().unwrap();
-        assert_eq!(recovery.phase, RecoveryPhase::Failed);
-        assert!(recovery.error.as_deref().unwrap_or("").contains("7.IMG.5"));
+
+        let request = c.recovery_requests().pop().expect("Raster waiting material");
+        assert_eq!(request.display_mode, DisplayMode::Raster);
+        assert_eq!(request.slide, Some(4));
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1, "Raster восстанавливается через OpenRaster");
+        let command = &open.open[0];
+        assert_eq!(command.display_mode, DisplayMode::Raster);
+        assert_eq!(command.slide, Some(4), "используется последняя цель оператора");
+        assert_eq!(command.total_slides, Some(10));
+        assert!(c.active().unwrap().participants["a"].recovery.is_some());
     }
 
     fn show_coordinator_local_seed(show_id: u64) -> ParticipantSeed {
@@ -3620,6 +3970,8 @@ mod tests {
         fn participant(phase: PresentationPhase) -> Participant {
             let mut participant = Participant::new(seed("a", 10), DisplayMode::Native);
             participant.phase = phase;
+            participant.actual_display_mode = (phase != PresentationPhase::Idle)
+                .then_some(DisplayMode::Native);
             participant.current_position = position(1);
             participant
         }
@@ -4624,5 +4976,375 @@ mod tests {
         assert_eq!(replacement.close[0].show_id, 10);
         assert!(c.recover_open(&request, now, &mut next).open.is_empty());
         assert_eq!(c.active().unwrap().material, other_file());
+    }
+
+    #[test]
+    fn stage7_img5_raster_reconnect_with_running_runtime_needs_no_open() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 3, 0, 1), now);
+        let mut id = 2000;
+        let mut next = || { id += 1; id };
+        c.go_to(3, now, &mut next).unwrap();
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut resumed = raster_status(10, 3, 0, 2);
+        resumed.session_id = 2;
+        let plan = c.on_status_reconciled("a", &resumed, now, &mut next);
+        assert!(plan.open.is_empty(), "работающий Raster не открывается повторно");
+        assert!(plan.commands.is_empty());
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+        assert_eq!(c.sync_summary(), Some((1, 1)));
+    }
+
+    #[test]
+    fn stage7_img5_raster_restart_restores_latest_target() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        let mut id = 2100;
+        let mut next = || { id += 1; id };
+        c.go_to(4, now, &mut next).unwrap();
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        c.on_status_reconciled("a", &initial, now, &mut next);
+        let request = c.recovery_requests().pop().expect("Raster waiting material");
+        assert_eq!(request.display_mode, DisplayMode::Raster);
+        assert_eq!(request.slide, Some(4));
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Raster);
+        assert_eq!(open.open[0].slide, Some(4));
+        let mut shown = raster_status(10, 4, open.open[0].operation_id, 2);
+        shown.session_id = 2;
+        c.on_status_reconciled("a", &shown, now, &mut next);
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+        assert_eq!(c.sync_summary(), Some((1, 1)));
+    }
+
+    #[test]
+    fn stage7_img5_raster_return_after_escape_uses_open_raster() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        let mut id = 2200;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        c.on_status("a", &idle_without_file(10, 500, 2), now);
+        assert!(c.active().unwrap().participants["a"].locally_closed);
+        let state = c.return_state("a").expect("return state");
+        assert_eq!(state.display_mode, DisplayMode::Raster);
+        assert_eq!(state.phase, ShowReturnPhase::Ready);
+        c.restore_agent("a").unwrap();
+        let request = c.recovery_requests().pop().expect("Raster return");
+        assert_eq!(request.display_mode, DisplayMode::Raster);
+        assert_eq!(request.slide, Some(2));
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Raster);
+        let shown = raster_status(10, 2, open.open[0].operation_id, 3);
+        c.on_status_reconciled("a", &shown, now, &mut next);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(!participant.locally_closed);
+        assert!(participant.recovery.is_none());
+    }
+
+    #[test]
+    fn stage7_img5_manual_sync_reconciles_wrong_display_mode() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        let mut id = 2300;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        assert_eq!(
+            c.active().unwrap().participants["a"].state_in_group(c.active().unwrap()),
+            SlideSyncState::OutOfSync
+        );
+        let plan = c.synchronize(now, &mut next).unwrap();
+        assert!(plan.commands.is_empty(), "перед переключением режима GoTo не отправляется");
+        let transition = c.active().unwrap().participants["a"].display_transition.clone().unwrap();
+        assert_eq!(transition.desired, DisplayMode::Raster);
+        assert_eq!(transition.phase, DisplayTransitionPhase::Preparing);
+    }
+
+    #[test]
+    fn stage7_img5_loss_during_native_to_raster_restores_desired_raster() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        let mut id = 2400;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        assert!(c.begin_transition_close("a", now, &mut next).unwrap().is_some());
+        c.authorize_session("a", 2);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.display_transition.is_none(), "старый переход инвалидирован");
+        assert_eq!(participant.display_mode, DisplayMode::Raster);
+        assert!(participant.recovery.as_ref().unwrap().resume_transition);
+        let mut idle = idle_without_file(10, 0, 1);
+        idle.session_id = 2;
+        c.on_status_reconciled("a", &idle, now, &mut next);
+        assert!(!c.active().unwrap().participants["a"].locally_closed);
+        let request = c.recovery_requests().pop().expect("Raster recovery");
+        assert_eq!(request.display_mode, DisplayMode::Raster);
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Raster);
+    }
+
+    #[test]
+    fn stage7_img5_loss_during_raster_to_native_restores_desired_native() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        let mut id = 2500;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        c.request_display_mode("a", DisplayMode::Native, now).unwrap();
+        assert!(c.begin_transition_close("a", now, &mut next).unwrap().is_some());
+        c.authorize_session("a", 2);
+        assert_eq!(c.active().unwrap().participants["a"].display_mode, DisplayMode::Native);
+        let mut idle = idle_without_file(10, 0, 1);
+        idle.session_id = 2;
+        c.on_status_reconciled("a", &idle, now, &mut next);
+        let request = c.recovery_requests().pop().expect("Native recovery");
+        assert_eq!(request.display_mode, DisplayMode::Native);
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Native);
+    }
+
+    #[test]
+    fn stage7_img5_mode_and_target_changes_during_recovery_use_latest_intent() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        let mut id = 2600;
+        let mut next = || { id += 1; id };
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        c.on_status_reconciled("a", &initial, now, &mut next);
+        c.request_display_mode("a", DisplayMode::Native, now).unwrap();
+        assert!(c.active().unwrap().participants["a"].display_transition.is_none(),
+            "recovery владеет операцией, второй переход не создан");
+        c.go_to(5, now, &mut next).unwrap();
+        let request = c.recovery_requests().pop().expect("recovery latest intent");
+        assert_eq!(request.display_mode, DisplayMode::Native);
+        assert_eq!(request.slide, None);
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Native);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(5));
+    }
+
+    #[test]
+    fn stage7_img5_controller_restore_and_sync_use_raster_and_do_not_restart_others() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10), seed("b", 20)],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Raster),
+                ("b".to_string(), DisplayMode::Raster),
+            ])
+        );
+        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("a", &idle_without_file(10, 600, 2), now);
+        assert!(c.active().unwrap().participants["a"].locally_closed);
+        let mut id = 2200;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        let plan = c.synchronize(now, &mut next).unwrap();
+        assert!(plan.commands.iter().all(|command| command.agent_id == "b"),
+            "работающий Raster B только получает GoTo");
+        let request = c.recovery_requests().pop().expect("Raster A возвращается");
+        assert_eq!(request.agent_id, "a");
+        assert_eq!(request.display_mode, DisplayMode::Raster);
+        assert_eq!(request.slide, Some(2));
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Raster);
+    }
+
+    #[test]
+    fn stage7_img5_raster_asset_recheck_is_bounded_and_reset_after_error() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        let mut id = 2700;
+        let mut next = || { id += 1; id };
+        c.go_to(3, now, &mut next).unwrap();
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        c.on_status_reconciled("a", &initial, now, &mut next);
+        let asset = c.recovery_asset_request("a").expect("asset recheck");
+        assert_eq!(asset.slide, Some(3));
+        assert!(c.recovery_asset_request("a").is_none(), "одна проверка на попытку");
+        let request = c.recovery_requests().pop().unwrap();
+        let open = c.recover_open(&request, now, &mut next);
+        c.on_recovery_open_error(
+            "a",
+            2,
+            10,
+            open.open[0].operation_id,
+            "PNG отсутствует".into(),
+        );
+        assert!(c.recovery_asset_request("a").is_some(), "следующая попытка снова проверяет PNG");
+    }
+
+    #[test]
+    fn stage7_img5_unconfirmed_and_error_statuses_do_not_complete_operations() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 2800;
+        let mut next = || { id += 1; id };
+        c.go_to(3, now, &mut next).unwrap();
+        let operation = c.active().unwrap().participants["a"].pending.as_ref().unwrap().operation_id;
+        let mut unconfirmed = status(10, 3, operation, 2);
+        unconfirmed.confirmed = false;
+        c.on_status_reconciled("a", &unconfirmed, now, &mut next);
+        assert!(c.active().unwrap().participants["a"].pending.is_some(),
+            "неподтверждённый Shown не завершает переход");
+        let mut with_error = status(10, 3, operation, 3);
+        with_error.error = Some("ошибка показа".into());
+        c.on_status_reconciled("a", &with_error, now, &mut next);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.pending.is_some(), "статус с ошибкой не успех");
+        assert_eq!(participant.state_in_group(c.active().unwrap()), SlideSyncState::OutOfSync);
+        let done = status(10, 3, operation, 4);
+        c.on_status_reconciled("a", &done, now, &mut next);
+        assert_eq!(c.sync_summary(), Some((1, 1)));
+    }
+
+    #[test]
+    fn stage7_img5_unconfirmed_recovery_shown_is_ignored() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        let mut id = 2950;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        c.on_status_reconciled("a", &initial, now, &mut next);
+        let request = c.recovery_requests().pop().unwrap();
+        let open = c.recover_open(&request, now, &mut next);
+        let mut shown = raster_status(10, 2, open.open[0].operation_id, 2);
+        shown.session_id = 2;
+        shown.confirmed = false;
+        c.on_status_reconciled("a", &shown, now, &mut next);
+        assert!(c.active().unwrap().participants["a"].recovery.is_some(),
+            "неподтверждённый Shown не завершает recovery");
+        shown.confirmed = true;
+        shown.state_seq = 3;
+        c.on_status_reconciled("a", &shown, now, &mut next);
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+    }
+
+    #[test]
+    fn stage7_img5_unconfirmed_transition_status_does_not_open_new_runtime() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        let mut id = 2900;
+        let mut next = || { id += 1; id };
+        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
+        let mut idle = idle_without_file(10, close.operation_id, 2);
+        idle.confirmed = false;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert!(plan.transition_open.is_empty());
+        assert_eq!(
+            c.active().unwrap().participants["a"].display_transition.as_ref().unwrap().phase,
+            DisplayTransitionPhase::ClosingOld
+        );
+        let mut confirmed = idle.clone();
+        confirmed.confirmed = true;
+        let plan = c.on_status_reconciled("a", &confirmed, now, &mut next);
+        assert_eq!(plan.transition_open.len(), 1);
+        assert_eq!(plan.transition_open[0].display_mode, DisplayMode::Raster);
+        let open = &plan.transition_open[0];
+        let mut shown_with_error = raster_status(open.show_id, 1, open.operation_id, 3);
+        shown_with_error.error = Some("кадр не подтверждён".into());
+        c.on_status_reconciled("a", &shown_with_error, now, &mut next);
+        let transition = c.active().unwrap().participants["a"].display_transition.as_ref().unwrap();
+        assert_eq!(transition.phase, DisplayTransitionPhase::Failed,
+            "Shown с ошибкой не завершает переключение");
+    }
+
+    #[test]
+    fn stage7_img5_material_change_cancels_sent_raster_recovery_open() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        let mut id = 3000;
+        let mut next = || { id += 1; id };
+        c.go_to(3, now, &mut next).unwrap();
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut initial = idle_without_file(0, 0, 1);
+        initial.session_id = 2;
+        c.on_status_reconciled("a", &initial, now, &mut next);
+        let request = c.recovery_requests().pop().unwrap();
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1);
+        let replacement = c.start_with_modes(
+            2,
+            other_file(),
+            vec![seed("a", 20)],
+            &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
+        );
+        assert!(replacement.close.iter().any(|command| {
+            command.agent_id == "a" && command.show_id == 10 && command.session_id == 2
+        }), "поздний Raster Open получает Close");
+        assert!(c.recover_open(&request, now, &mut next).open.is_empty());
+    }
+
+    #[test]
+    fn stage7_img5_sync_requires_actual_material_and_show_identity() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        let mut id = 3100;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        assert_eq!(c.sync_summary(), Some((1, 1)));
+        c.active.as_mut().unwrap().participants.get_mut("a").unwrap().actual_material = Some(other_file());
+        assert_eq!(
+            c.active().unwrap().participants["a"].state_in_group(c.active().unwrap()),
+            SlideSyncState::OutOfSync
+        );
+        c.active.as_mut().unwrap().participants.get_mut("a").unwrap().actual_show_id = Some(99);
+        assert_eq!(
+            c.active().unwrap().participants["a"].state_in_group(c.active().unwrap()),
+            SlideSyncState::OutOfSync
+        );
     }
 }

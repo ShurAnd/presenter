@@ -61,7 +61,7 @@ PowerPoint по командам Controller.
 | Vinteo | `src/vinteo/`, `src/ui_vinteo.rs` |
 | Профили и пути данных | `src/profile.rs`, `src/config.rs` |
 | Предпросмотр оператора (этап 5.2.1) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
-| Raster: подготовка, передача, показ и режимы (7.IMG.2–7.IMG.4) | `src/raster.rs`, `src/fleet/raster.rs`, `src/fleet/sync.rs`, `src/fleet/transfer.rs`, `src/agent_raster.rs`, `src/agent_show.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/ui_operator.rs` |
+| Raster: подготовка, передача, показ, режимы и восстановление (7.IMG.2–7.IMG.5) | `src/raster.rs`, `src/fleet/raster.rs`, `src/fleet/sync.rs`, `src/fleet/transfer.rs`, `src/agent_raster.rs`, `src/agent_show.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs` |
 | Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
@@ -331,8 +331,15 @@ PowerPoint по командам Controller.
   Native-подмены Raster. UI получил per-device переключатели и общие действия.
   TASK09 исправлен (`raster_navigation_total`). Protocol 4 и `.fleet` 2 не
   изменены. Целевые тесты PASS; реальный smoke с двумя lab Agent — PASS.
-  Полное Raster-восстановление — 7.IMG.5. Подробности —
-  `docs/design/STAGE7_IMG_PROGRESS.md`.
+- 7.IMG.5 завершает восстановление Raster и 7.RETURN: один `ShowCoordinator`
+  владеет `RecoveryState`/`DisplayTransition`; смена сессии инвалидирует старый
+  переход, сохраняет желаемый режим и при необходимости восстанавливает
+  `OpenRaster` на последней позиции. Точная готовность PNG проверяется по
+  SHA-256/профилю/версии/слайду, `recheck_raster_slide` повторно запускает
+  существующий Transfer, а `RasterPreparation` приоритизирует цель. Возврат
+  после Escape и ручная синхронизация используют тот же recovery; Native, PDF и
+  изображения не менялись. Целевые тесты PASS; визуальный smoke — ручная
+  проверка. Подробности — `docs/design/STAGE7_IMG_PROGRESS.md`.
 
 ## Правила разработки
 

@@ -485,7 +485,7 @@ impl App {
                 actual_material: participant.actual_material.as_ref().map(|file| file.name.clone()),
                 actual: participant.current_position,
                 total: participant.total_slides,
-                sync: participant.state(active.target_slide),
+                sync: participant.state_in_group(active),
                 focus: participant.focus,
                 locally_closed: participant.locally_closed,
                 recovering: participant.recovery.as_ref().is_some_and(|recovery| recovery.phase != crate::show_coordinator::RecoveryPhase::Failed),
@@ -1155,13 +1155,7 @@ impl App {
             ui.label(RichText::new(error).size(9.5).color(RED));
         }
         if participant.locally_closed && !participant.retired && group.is_some_and(|group| !group.closing) {
-            if participant.desired_mode == crate::material::DisplayMode::Raster {
-                ui.label(
-                    RichText::new("Возврат Raster появится на этапе 7.IMG.5")
-                        .size(9.5)
-                        .color(ui_muted()),
-                );
-            } else if ui
+            if ui
                 .add_enabled(!participant.recovering, cbutton("Восстановить показ", GREEN))
                 .on_hover_text("Восстановить актуальный материал только на этом Agent")
                 .clicked()
