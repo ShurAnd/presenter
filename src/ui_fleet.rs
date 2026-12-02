@@ -1064,20 +1064,25 @@ impl App {
             crate::material::MaterialKind::PowerPoint
                 | crate::material::MaterialKind::Pdf
                 | crate::material::MaterialKind::Image
+                | crate::material::MaterialKind::Video
         ) {
             return None;
         }
         let item = self.fleet_recovery_item_for(&active.material);
-        let total = active
-            .total_slides
-            .or_else(|| {
-                item.and_then(|item| u32::try_from(item.pages).ok().filter(|pages| *pages > 0))
-            })
-            .or(if kind == crate::material::MaterialKind::Image {
-                Some(1)
-            } else {
-                None
-            });
+        let total = if kind == crate::material::MaterialKind::Video {
+            None
+        } else {
+            active
+                .total_slides
+                .or_else(|| {
+                    item.and_then(|item| u32::try_from(item.pages).ok().filter(|pages| *pages > 0))
+                })
+                .or(if kind == crate::material::MaterialKind::Image {
+                    Some(1)
+                } else {
+                    None
+                })
+        };
         let position = match active.target_slide {
             crate::material::ShowPosition::Indexed(slide) => Some(slide.max(1)),
             crate::material::ShowPosition::Single
@@ -1104,7 +1109,9 @@ impl App {
                 agent_id: participant.agent_id.clone(),
                 show_id: participant.show_id,
                 display_mode: participant.display_mode,
-                locally_closed: participant.locally_closed
+                locally_closed: participant.locally_closed,
+                muted: (kind == crate::material::MaterialKind::Video)
+                    .then_some(participant.video.desired_muted)
             })
             .collect();
         if participants.is_empty() {
@@ -1120,6 +1127,7 @@ impl App {
                     crate::material::MaterialKind::PowerPoint
                         | crate::material::MaterialKind::Pdf
                         | crate::material::MaterialKind::Image
+                        | crate::material::MaterialKind::Video
                 ) {
                     return None;
                 }
@@ -1181,21 +1189,6 @@ impl App {
         }
         if let Some(snapshot) = self.fleet_recovery_snapshot(force_closing) {
             self.active_show_store.request_critical(&snapshot)
-        } else if self
-            .show_control
-            .active()
-            .and_then(|active| active.kind)
-            == Some(crate::material::MaterialKind::Video)
-        {
-            // Восстановление видео — 6.4.4. Запуск видеопоказа не должен
-            // отменяться из-за отсутствия snapshot 7.4, но сохранённое
-            // мероприятие другого формата нужно снять, чтобы старый Continue
-            // не поднял устаревшую группу.
-            if self.active_show_store.tracking() {
-                self.active_show_store.clear_completed()
-            } else {
-                Ok(())
-            }
         } else if self.show_control.active().is_none() && self.active_show_store.tracking() {
             self.active_show_store.clear_completed()
         } else {
@@ -1269,14 +1262,25 @@ impl App {
             } else {
                 participant.show_id
             };
+            let capabilities = self
+                .fleet
+                .registry
+                .get(&participant.agent_id)
+                .map(|record| record.capabilities.clone());
             seeds.push(show_coordinator::ParticipantSeed {
                 agent_id: participant.agent_id.clone(),
                 session_id: 0,
                 show_id,
-                slide_sync: true,
-                chairman_control: false,
+                slide_sync: capabilities
+                    .as_ref()
+                    .is_none_or(|capabilities| capabilities.slide_sync),
+                chairman_control: capabilities
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.supports_chairman_control()),
                 raster_show: participant.display_mode == crate::material::DisplayMode::Raster,
-                chairman_ack: false
+                chairman_ack: capabilities
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.supports_chairman_ack())
             });
             if !local {
                 modes.insert(participant.agent_id.clone(), participant.display_mode);
@@ -1301,6 +1305,12 @@ impl App {
                 show_id,
                 participant.locally_closed
             );
+            if saved.material.kind == crate::material::MaterialKind::Video {
+                self.show_control.restore_video_desired_mute(
+                    &participant.agent_id,
+                    participant.muted
+                );
+            }
         }
         for retired in &saved.retired {
             self.show_control.restore_retired_show(
@@ -1373,20 +1383,28 @@ impl App {
         if let Some((item_id, path, _)) = &item_info {
             self.recovery_material_item_id = Some(*item_id);
             self.recovery_material_source = Some(path.to_string_lossy().into_owned());
-            self.preview_group_source = Some(PreviewGroupSource {
-                sha256: saved.material.sha256.clone(),
-                name: saved.material.name.clone(),
-                path: path.clone()
-            });
-            self.preview_material_error = None;
-            self.preview_selected = None;
+            if saved.material.kind == crate::material::MaterialKind::Video {
+                self.preview_group_source = None;
+                self.preview_material_error = None;
+                self.preview_selected = None;
+            } else {
+                self.preview_group_source = Some(PreviewGroupSource {
+                    sha256: saved.material.sha256.clone(),
+                    name: saved.material.name.clone(),
+                    path: path.clone()
+                });
+                self.preview_material_error = None;
+                self.preview_selected = None;
+                self.preview_select_item(*item_id);
+            }
             self.ui.selected = Some(*item_id);
-            self.preview_select_item(*item_id);
-            if self.show_control.active().is_some_and(|active| {
-                active.participants.values().any(|participant| {
-                    participant.display_mode == crate::material::DisplayMode::Raster
+            if saved.material.kind == crate::material::MaterialKind::PowerPoint
+                && self.show_control.active().is_some_and(|active| {
+                    active.participants.values().any(|participant| {
+                        participant.display_mode == crate::material::DisplayMode::Raster
+                    })
                 })
-            }) {
+            {
                 self.raster.prepare_all(*item_id);
             }
         }
@@ -1460,7 +1478,26 @@ impl App {
             self.recovery_local_hold = false;
             return true;
         };
-        if let Some(verified) = &self.preview_verified {
+        let video_restore = self
+            .show_control
+            .active()
+            .and_then(|active| active.kind)
+            == Some(crate::material::MaterialKind::Video);
+        if video_restore {
+            let hash = crate::fleet::transfer::sha256_file_cancellable(
+                &path,
+                &std::sync::atomic::AtomicBool::new(false)
+            );
+            if !hash.is_ok_and(|hash| hash.eq_ignore_ascii_case(&pending.sha256)) {
+                self.recovery_source_error = Some(
+                    "SHA-256 видеофайла изменился; локальный показ не открывается, удалённые показы сохранены"
+                        .into()
+                );
+                self.recovery_local_pending = None;
+                self.recovery_local_hold = true;
+                return true;
+            }
+        } else if let Some(verified) = &self.preview_verified {
             if verified.source_path != path {
                 return false;
             }
@@ -3096,8 +3133,16 @@ impl App {
                     }
                 } else if local_requested && local_matches {
                     self.recovery_source_error = None;
-                    self.show_control.on_local_focus(fleet::protocol::PresentationFocus::Unknown);
-                    self.act(Cmd::RestoreFocus);
+                    let video = self
+                        .show_control
+                        .active()
+                        .is_some_and(|active| {
+                            active.kind == Some(crate::material::MaterialKind::Video)
+                        });
+                    if !video {
+                        self.show_control.on_local_focus(fleet::protocol::PresentationFocus::Unknown);
+                        self.act(Cmd::RestoreFocus);
+                    }
                 }
                 self.dispatch_navigation_plan(plan);
                 self.ui.status = "Комплексное восстановление запрошено; итоги показаны по каждому устройству".into();
@@ -3154,12 +3199,13 @@ impl App {
             sha256,
             target
         });
-        self.preview_select_item(item_id);
         if kind == Some(crate::material::MaterialKind::Video) {
             self.show_control.note_restore(
                 show_coordinator::LOCAL_TARGET,
-                "Видео будет открыто заново; прежняя временная позиция не восстанавливается".into()
+                "Локальный видеопроигрыватель будет подготовлен без запуска и без seek".into()
             );
+        } else {
+            self.preview_select_item(item_id);
         }
         Ok(())
     }
@@ -3242,6 +3288,37 @@ impl App {
                 if let ShowKind::Video(video) = &show.kind {
                     self.show_control
                         .on_local_video_status(gen, video.protocol_status(gen, sha));
+                }
+            }
+            let confirmed = self
+                .show_control
+                .video_status(show_coordinator::LOCAL_TARGET)
+                .and_then(|video| video.muted_confirmed);
+            let mute_gap = self
+                .show_control
+                .video_desired_muted(show_coordinator::LOCAL_TARGET)
+                .is_some_and(|desired| confirmed != Some(desired))
+                && self
+                    .show_control
+                    .video_status(show_coordinator::LOCAL_TARGET)
+                    .is_some()
+                && self
+                    .show_control
+                    .active()
+                    .and_then(|active| active.participants.get(show_coordinator::LOCAL_TARGET))
+                    .is_some_and(|local| local.video.muted_pending.is_none());
+            if mute_gap {
+                let desired = self
+                    .show_control
+                    .video_desired_muted(show_coordinator::LOCAL_TARGET)
+                    .unwrap_or(false);
+                let mut next_mute = || next_presentation_id();
+                if let Ok(plan) = self.show_control.video_set_muted_agent(
+                    show_coordinator::LOCAL_TARGET,
+                    desired,
+                    &mut next_mute
+                ) {
+                    self.dispatch_navigation_plan(plan);
                 }
             }
         } else if let Some(gen) = self.local_group_show_gen() {
@@ -5756,7 +5833,8 @@ mod tests {
                 agent_id: "agent-a".into(),
                 show_id: 801,
                 display_mode: crate::material::DisplayMode::Native,
-                locally_closed: false
+                locally_closed: false,
+                muted: None
             }],
             retired: Vec::new(),
             started_at_unix_ms: Some(fleet::recovery::now_unix_ms()),
@@ -5819,13 +5897,15 @@ mod tests {
                     agent_id: "agent-a".into(),
                     show_id: 701,
                     display_mode: crate::material::DisplayMode::Native,
-                    locally_closed: false
+                    locally_closed: false,
+                    muted: None
                 },
                 fleet::recovery::SavedParticipant {
                     agent_id: show_coordinator::LOCAL_TARGET.into(),
                     show_id: 702,
                     display_mode: crate::material::DisplayMode::Native,
-                    locally_closed: false
+                    locally_closed: false,
+                    muted: None
                 }
             ],
             retired: Vec::new(),
@@ -5851,6 +5931,117 @@ mod tests {
         assert!(app.fleet.controller.handle.is_none());
         assert!(app.show_control.active().is_some(), "до сервера команды не отправляются");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn video_fleet_recovery_snapshot_keeps_mute_without_slide_position() {
+        let mut app = crate::commands::flow_tests::test_app();
+        let file = fleet::protocol::FileMeta {
+            sha256: "c".repeat(64),
+            size: 4_096,
+            name: "clip.mp4".into()
+        };
+        let handles = vec![
+            show_coordinator::ParticipantSeed {
+                agent_id: "agent-a".into(),
+                session_id: 1,
+                show_id: 701,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: true
+            },
+            show_coordinator::ParticipantSeed {
+                agent_id: "agent-b".into(),
+                session_id: 1,
+                show_id: 702,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: true
+            },
+            show_coordinator::ParticipantSeed {
+                agent_id: show_coordinator::LOCAL_TARGET.into(),
+                session_id: 0,
+                show_id: 703,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false
+            }
+        ];
+        app.show_control.start(700, file, handles);
+        let mut next = || 9000;
+        app.show_control.video_set_muted_all(true, &mut next).unwrap();
+        let snapshot = app.fleet_recovery_snapshot(false).expect("video snapshot");
+        snapshot.validate().unwrap();
+        assert_eq!(snapshot.material.kind, crate::material::MaterialKind::Video);
+        assert_eq!(snapshot.position, None);
+        assert!(!snapshot.single);
+        assert_eq!(snapshot.total, None);
+        assert_eq!(snapshot.participants.len(), 3);
+        assert!(snapshot.participants.iter().all(|participant| participant.muted == Some(true)));
+        assert!(snapshot
+            .participants
+            .iter()
+            .any(|participant| participant.agent_id == show_coordinator::LOCAL_TARGET));
+        assert_eq!(snapshot.show_position(), crate::material::ShowPosition::NotApplicable);
+    }
+
+    #[test]
+    fn video_fleet_recovery_continue_restores_group_and_mute_without_start() {
+        let mut app = crate::commands::flow_tests::test_app();
+        app.recovery_prompt = Some(fleet::recovery::SavedActiveShow {
+            version: fleet::recovery::STATE_VERSION,
+            phase: fleet::recovery::SavedPhase::Active,
+            group_id: 700,
+            material: fleet::recovery::SavedMaterial {
+                sha256: "d".repeat(64),
+                size: 4096,
+                name: "clip.mp4".into(),
+                kind: crate::material::MaterialKind::Video,
+                source: None,
+                item_id: None
+            },
+            position: None,
+            single: false,
+            total: None,
+            participants: vec![fleet::recovery::SavedParticipant {
+                agent_id: "agent-a".into(),
+                show_id: 701,
+                display_mode: crate::material::DisplayMode::Native,
+                locally_closed: false,
+                muted: Some(true)
+            }],
+            retired: vec![fleet::recovery::SavedRetired {
+                agent_id: "agent-b".into(),
+                show_id: 702,
+                material: fleet::recovery::SavedMaterial {
+                    sha256: "e".repeat(64),
+                    size: 2048,
+                    name: "old.mp4".into(),
+                    kind: crate::material::MaterialKind::Video,
+                    source: None,
+                    item_id: None
+                }
+            }],
+            started_at_unix_ms: Some(fleet::recovery::now_unix_ms().saturating_sub(5_000)),
+            saved_at_unix_ms: fleet::recovery::now_unix_ms(),
+            chairman_appointment: None
+        });
+        app.fleet_recovery_continue(false);
+        let active = app.show_control.active().expect("video group restored");
+        assert_eq!(active.kind, Some(crate::material::MaterialKind::Video));
+        assert_eq!(active.target_slide, crate::material::ShowPosition::NotApplicable);
+        assert_eq!(active.total_slides, None);
+        assert_eq!(active.participants["agent-a"].show_id, 701);
+        assert!(active.participants["agent-a"].video.desired_muted);
+        assert!(app.show_control.retired().any(|retired| {
+            retired.participant.show_id == 702
+        }));
+        assert!(app.show_control.video_status("agent-a").is_none());
+        assert!(app.recovery_prompt.is_none());
+        assert!(!app.recovery_finish_pending);
     }
 
     #[test]

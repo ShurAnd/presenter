@@ -186,6 +186,42 @@ pub enum RecoveryPhase {
     Failed
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoRecoveryPhase {
+    WaitingStatus,
+    WaitingMaterial,
+    Opening,
+    Ready,
+    Failed
+}
+
+/// Восстановление только видеопроигрывателя: материал тот же, позиция времени
+/// не является целью, после Ready воспроизведение не запускается.
+#[derive(Clone, Debug)]
+pub struct VideoRecovery {
+    pub session_id: u64,
+    pub intent_seq: u64,
+    pub phase: VideoRecoveryPhase,
+    pub operation_id: Option<u64>,
+    pub attempts: u8,
+    pub retry_at: Option<Instant>,
+    pub error: Option<String>
+}
+
+impl VideoRecovery {
+    fn new(session_id: u64, intent_seq: u64, _now: Instant) -> Self {
+        Self {
+            session_id,
+            intent_seq,
+            phase: VideoRecoveryPhase::WaitingStatus,
+            operation_id: None,
+            attempts: 0,
+            retry_at: None,
+            error: None
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RecoveryState {
     pub session_id: u64,
@@ -337,6 +373,8 @@ pub struct Participant {
     /// Подтверждённый локальный выход не отменяет желаемый показ Controller.
     pub locally_closed: bool,
     pub recovery: Option<RecoveryState>,
+    /// Отдельное восстановление VideoRuntime без слайдовой навигации.
+    pub video_recovery: Option<VideoRecovery>,
     /// Типизированное состояние видео 6.4.2; для остальных форматов пусто.
     pub video: VideoParticipantState,
     /// Ошибка из последнего подтверждённого статуса показа. Отделена от
@@ -371,6 +409,7 @@ impl Participant {
             actual_material: None,
             locally_closed: false,
             recovery: None,
+            video_recovery: None,
             video: VideoParticipantState::default(),
             last_status_error: None,
             error: None
@@ -1594,8 +1633,21 @@ impl ShowCoordinator {
                     // поэтому второй автомат переключения не создаётся.
                     // Желаемый display_mode сохраняется без подмены Native.
                     participant.online = false;
-                    // Полное восстановление видео после restart/reconnect —
-                    // 6.4.4. Не подставляем Video в slide/Open recovery.
+                    participant.video.status = None;
+                    participant.video.muted_pending = None;
+                    // Видео восстанавливается отдельным VideoRecovery: без
+                    // позиции слайда и без автоматического Start.
+                    participant.video_recovery = (video_active
+                        && !participant.locally_closed)
+                        .then(|| {
+                            let mut recovery = VideoRecovery::new(
+                                session_id,
+                                intent_seq,
+                                Instant::now()
+                            );
+                            recovery.phase = VideoRecoveryPhase::WaitingStatus;
+                            recovery
+                        });
                     participant.recovery = (!video_active && !participant.locally_closed).then(|| {
                         let mut recovery = RecoveryState::new(session_id, intent_seq);
                         recovery.resume_transition = interrupted_transition || previous_resume;
@@ -2136,12 +2188,113 @@ impl ShowCoordinator {
                     participant.video.muted_pending = None;
                 }
             }
+        } else if status.phase == PresentationPhase::Idle {
+            participant.video.status = None;
+        }
+        let mut video_open = None;
+        let mut video_prepared = None;
+        if let Some(recovery) = participant.video_recovery.as_mut() {
+            recovery.session_id = status.session_id;
+            recovery.intent_seq = active.intent_seq;
+            match status.phase {
+                PresentationPhase::Idle if !participant.locally_closed && !active.closing => {
+                    let retry_due = recovery.retry_at.is_none_or(|at| now >= at);
+                    if recovery.attempts < MAX_RECOVERY_OPENS && retry_due {
+                        let operation_id = next_operation();
+                        recovery.attempts = recovery.attempts.saturating_add(1);
+                        recovery.phase = VideoRecoveryPhase::Opening;
+                        recovery.operation_id = Some(operation_id);
+                        recovery.retry_at = Some(now + RECOVERY_RETRY_DELAY);
+                        recovery.error = None;
+                        video_open = Some(operation_id);
+                        participant.phase = PresentationPhase::Preparing;
+                    } else if recovery.attempts >= MAX_RECOVERY_OPENS && retry_due {
+                        recovery.phase = VideoRecoveryPhase::Failed;
+                        recovery.error =
+                            Some("VideoRuntime не восстановлен после повторных попыток".into());
+                        participant.error = recovery.error.clone();
+                    }
+                }
+                PresentationPhase::Preparing | PresentationPhase::Starting => {
+                    recovery.phase = VideoRecoveryPhase::Opening;
+                    recovery.operation_id = Some(status.operation_id);
+                    recovery.error = None;
+                }
+                PresentationPhase::Shown => {
+                    video_prepared = status
+                        .video
+                        .as_ref()
+                        .map(|video| video.state);
+                    recovery.phase = VideoRecoveryPhase::Ready;
+                    recovery.operation_id = None;
+                    recovery.error = None;
+                }
+                PresentationPhase::Failed => {
+                    recovery.phase = VideoRecoveryPhase::Failed;
+                    recovery.error = status.error.clone();
+                }
+                PresentationPhase::Closing => {
+                    recovery.phase = VideoRecoveryPhase::Opening;
+                }
+                PresentationPhase::Idle => {}
+            }
+            if recovery.phase == VideoRecoveryPhase::Ready {
+                participant.video_recovery = None;
+            }
         }
         if status.confirmed && status.phase == PresentationPhase::Shown {
             participant.locally_closed = false;
             active.started_at.get_or_insert(now);
-        } else if status.phase == PresentationPhase::Idle {
+        } else if status.phase == PresentationPhase::Idle && participant.video_recovery.is_none() {
             participant.locally_closed = true;
+        }
+        if let Some(operation_id) = video_open {
+            plan.open.push(OpenCommand {
+                agent_id: participant.agent_id.clone(),
+                session_id: status.session_id,
+                show_id: participant.show_id,
+                operation_id,
+                intent_seq: active.intent_seq,
+                file: active.material.clone(),
+                display_mode: DisplayMode::Native,
+                slide: None,
+                total_slides: None
+            });
+        }
+        if let Some(state) = video_prepared {
+            if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+                if operation.group_id == active.group_id
+                    && operation.material_sha256.eq_ignore_ascii_case(&active.material.sha256)
+                    && operation.result.outcome == RestoreOutcome::InProgress
+                {
+                    operation.result = RestoreResult {
+                        outcome: if matches!(
+                            state,
+                            crate::fleet::protocol::VideoPhase::Playing
+                                | crate::fleet::protocol::VideoPhase::Paused
+                        ) {
+                            RestoreOutcome::AlreadyHealthy
+                        } else {
+                            RestoreOutcome::Restored
+                        },
+                        detail: match state {
+                            crate::fleet::protocol::VideoPhase::Playing => {
+                                "Видео продолжает воспроизводиться; перезапуск не выполнялся".into()
+                            }
+                            crate::fleet::protocol::VideoPhase::Paused => {
+                                "Пауза сохранена; автоматическое продолжение не выполнялось".into()
+                            }
+                            crate::fleet::protocol::VideoPhase::Stopped => {
+                                "Видео остановлено; новый запуск выполняет оператор".into()
+                            }
+                            crate::fleet::protocol::VideoPhase::Ended => {
+                                "Видео завершено; автоматический повтор не выполнялся".into()
+                            }
+                            _ => "Видео подготовлено и ожидает явного запуска".into()
+                        }
+                    };
+                }
+            }
         }
         if active.closing {
             participant.pending = None;
@@ -2228,6 +2381,7 @@ impl ShowCoordinator {
     ) {
         let Some(active) = self.active.as_mut() else { return };
         let intent_seq = active.intent_seq;
+        let video_active = active.kind == Some(MaterialKind::Video);
         let Some(participant) = active.participants.get_mut(agent_id) else { return };
         participant.show_id = show_id;
         participant.locally_closed = locally_closed;
@@ -2246,13 +2400,42 @@ impl ShowCoordinator {
         participant.last_status_error = None;
         participant.error = None;
         participant.display_transition = None;
-        participant.recovery = if participant.agent_id != LOCAL_TARGET && !locally_closed {
+        participant.recovery = if !video_active
+            && participant.agent_id != LOCAL_TARGET
+            && !locally_closed
+        {
             let mut recovery = RecoveryState::new(0, intent_seq);
             recovery.restored = true;
             Some(recovery)
         } else {
             None
         };
+        participant.video_recovery = if video_active
+            && participant.agent_id != LOCAL_TARGET
+            && !locally_closed
+        {
+            let mut recovery = VideoRecovery::new(0, intent_seq, Instant::now());
+            recovery.phase = VideoRecoveryPhase::WaitingStatus;
+            Some(recovery)
+        } else {
+            None
+        };
+    }
+
+    /// Восстановить последнее сохранённое желаемое состояние звука. Это не
+    /// подтверждение mute; после Open/Ready координатор применит его заново.
+    pub fn restore_video_desired_mute(&mut self, agent_id: &str, muted: Option<bool>) {
+        let Some(active) = self.active.as_mut() else { return };
+        if active.kind != Some(MaterialKind::Video) {
+            return;
+        }
+        let Some(participant) = active.participants.get_mut(agent_id) else { return };
+        participant.video.desired_muted = muted.unwrap_or(false);
+        participant.video.muted_pending = None;
+        if muted.is_none() {
+            participant.error =
+                Some("настройка звука видео не сохранена; проверьте её вручную".into());
+        }
     }
 
     /// Вернуть сведения о прежнем runtime, который нужно закрыть после
@@ -2864,6 +3047,9 @@ impl ShowCoordinator {
         if closing {
             return Err("группа показа закрывается".into());
         }
+        if kind == Some(MaterialKind::Video) {
+            return self.restore_video_selected(ids, now, next_operation);
+        }
         let mut started = Vec::new();
         for agent_id in ids {
             if !self.active.as_ref().is_some_and(|active| active.participants.contains_key(agent_id)) {
@@ -2976,6 +3162,201 @@ impl ShowCoordinator {
         Ok(plan)
     }
 
+    fn restore_video_selected(
+        &mut self,
+        ids: &HashSet<String>,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        let (group_id, material_sha256, closing) = self
+            .active
+            .as_ref()
+            .map(|active| (active.group_id, active.material.sha256.clone(), active.closing))
+            .ok_or("нет активной группы показа")?;
+        if closing {
+            return Err("группа показа закрывается".into());
+        }
+        let mut plan = NavigationPlan::default();
+        for agent_id in ids {
+            if !self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.participants.contains_key(agent_id))
+            {
+                continue;
+            }
+            if self.restore_operations.get(agent_id).is_some_and(|operation| {
+                operation.group_id == group_id
+                    && operation.material_sha256 == material_sha256
+                    && operation.result.outcome == RestoreOutcome::InProgress
+            }) {
+                continue;
+            }
+            self.restore_operations.insert(
+                agent_id.clone(),
+                RestoreOperation::new(group_id, material_sha256.clone(), now)
+            );
+            let local = agent_id == LOCAL_TARGET;
+            let (healthy, state, session_id, online, recovery_failed) = {
+                let active = self.active.as_ref().expect("active checked");
+                let participant = active.participants.get(agent_id).expect("participant checked");
+                (
+                    video_participant_healthy(active, participant),
+                    participant.video.status.as_ref().map(|video| video.state),
+                    participant.session_id,
+                    participant.online,
+                    participant
+                        .video_recovery
+                        .as_ref()
+                        .is_some_and(|recovery| recovery.phase == VideoRecoveryPhase::Failed)
+                )
+            };
+            if !online {
+                if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+                    operation.result = RestoreResult {
+                        outcome: RestoreOutcome::Unavailable,
+                        detail: "Устройство недоступно; команда не поставлена в очередь".into()
+                    };
+                }
+                continue;
+            }
+            if healthy {
+                let detail = video_restore_detail(state, local);
+                if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+                    operation.result = RestoreResult {
+                        outcome: RestoreOutcome::AlreadyHealthy,
+                        detail
+                    };
+                }
+                continue;
+            }
+            if recovery_failed {
+                if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+                    operation.result = RestoreResult {
+                        outcome: RestoreOutcome::Impossible,
+                        detail: "VideoRuntime не удалось восстановить; требуется повторная проверка".into()
+                    };
+                }
+                continue;
+            }
+            if local {
+                let active = self.active.as_mut().expect("active checked");
+                let participant = active.participants.get_mut(agent_id).expect("participant checked");
+                participant.phase = PresentationPhase::Preparing;
+                participant.video_recovery = Some(VideoRecovery {
+                    phase: VideoRecoveryPhase::WaitingMaterial,
+                    ..VideoRecovery::new(participant.session_id, active.intent_seq, now)
+                });
+                if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+                    operation.action_required = true;
+                    operation.result.detail =
+                        "Локальный проигрыватель будет подготовлен без запуска".into();
+                }
+                continue;
+            }
+            let operation_id = next_operation();
+            let file;
+            {
+                let active = self.active.as_mut().expect("active checked");
+                let participant = active.participants.get_mut(agent_id).expect("participant checked");
+                if participant.show_id == 0 {
+                    participant.show_id = next_operation();
+                }
+                participant.phase = PresentationPhase::Preparing;
+                participant.locally_closed = false;
+                participant.video.status = None;
+                participant.video_recovery = Some(VideoRecovery {
+                    session_id,
+                    intent_seq: active.intent_seq,
+                    phase: VideoRecoveryPhase::Opening,
+                    operation_id: Some(operation_id),
+                    attempts: 1,
+                    retry_at: Some(now + RECOVERY_RETRY_DELAY),
+                    error: None
+                });
+                file = active.material.clone();
+                let show_id = participant.show_id;
+                plan.open.push(OpenCommand {
+                    agent_id: agent_id.clone(),
+                    session_id,
+                    show_id,
+                    operation_id,
+                    intent_seq: active.intent_seq,
+                    file,
+                    display_mode: DisplayMode::Native,
+                    slide: None,
+                    total_slides: None
+                });
+            }
+            if let Some(operation) = self.restore_operations.get_mut(agent_id) {
+                operation.action_required = true;
+                operation.result.detail =
+                    "Видео будет подготовлено заново и останется в Ready без запуска".into();
+            }
+        }
+        self.restore_video_tick(now);
+        Ok(plan)
+    }
+
+    fn restore_video_tick(&mut self, now: Instant) {
+        let Some(active) = self.active.as_ref() else {
+            self.restore_operations.clear();
+            return;
+        };
+        if active.kind != Some(MaterialKind::Video) {
+            return;
+        }
+        self.restore_operations.retain(|_, operation| {
+            operation.group_id == active.group_id
+                && operation.material_sha256.eq_ignore_ascii_case(&active.material.sha256)
+        });
+        for (agent_id, operation) in &mut self.restore_operations {
+            if operation.result.outcome != RestoreOutcome::InProgress {
+                continue;
+            }
+            let Some(participant) = active.participants.get(agent_id) else { continue };
+            let update = if !participant.online {
+                Some((
+                    RestoreOutcome::Unavailable,
+                    "Устройство недоступно; команда не поставлена в очередь".into()
+                ))
+            } else if participant
+                .video_recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.phase == VideoRecoveryPhase::Failed)
+            {
+                Some((
+                    RestoreOutcome::Impossible,
+                    participant
+                        .video_recovery
+                        .as_ref()
+                        .and_then(|recovery| recovery.error.clone())
+                        .unwrap_or_else(|| "VideoRuntime не восстановлен".into())
+                ))
+            } else if video_participant_healthy(active, participant) {
+                let state = participant.video.status.as_ref().map(|video| video.state);
+                Some((
+                    if operation.action_required {
+                        RestoreOutcome::Restored
+                    } else {
+                        RestoreOutcome::AlreadyHealthy
+                    },
+                    video_restore_detail(state, *agent_id == LOCAL_TARGET)
+                ))
+            } else if now >= operation.deadline {
+                Some((
+                    RestoreOutcome::Unconfirmed,
+                    "Время восстановления видео истекло; подтверждённый Ready не получен".into()
+                ))
+            } else {
+                None
+            };
+            if let Some((outcome, detail)) = update {
+                operation.result = RestoreResult { outcome, detail };
+            }
+        }
+    }
+
     pub fn restore_result(&self, agent_id: &str) -> Option<RestoreResult> {
         let active = self.active.as_ref()?;
         let operation = self.restore_operations.get(agent_id)?;
@@ -3019,6 +3400,14 @@ impl ShowCoordinator {
     }
 
     pub fn restore_tick(&mut self, now: Instant) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.kind == Some(MaterialKind::Video))
+        {
+            self.restore_video_tick(now);
+            return;
+        }
         let active_ids: Vec<String> = self.restore_operations.iter()
             .filter(|(_, operation)| operation.result.outcome == RestoreOutcome::InProgress)
             .map(|(agent_id, _)| agent_id.clone())
@@ -4677,6 +5066,16 @@ impl ShowCoordinator {
         if video.state == VideoPhase::Playing {
             active.started_at.get_or_insert(Instant::now());
         }
+        if matches!(
+            video.state,
+            VideoPhase::Ready
+                | VideoPhase::Playing
+                | VideoPhase::Paused
+                | VideoPhase::Stopped
+                | VideoPhase::Ended
+        ) {
+            local.video_recovery = None;
+        }
         local.video.status = Some(video);
     }
 
@@ -5001,6 +5400,58 @@ impl ShowCoordinator {
             })
             .count();
         Some((synced, total))
+    }
+}
+
+fn video_participant_healthy(active: &ActiveShow, participant: &Participant) -> bool {
+    participant.online
+        && !participant.locally_closed
+        && participant.phase == PresentationPhase::Shown
+        && participant.actual_show_id == Some(participant.show_id)
+        && participant.actual_material.as_ref().is_some_and(|file| {
+            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                && file.size == active.material.size
+        })
+        && participant.video.status.as_ref().is_some_and(|video| {
+            !matches!(
+                video.state,
+                crate::fleet::protocol::VideoPhase::Preparing
+                    | crate::fleet::protocol::VideoPhase::Failed
+                    | crate::fleet::protocol::VideoPhase::Closing
+                    | crate::fleet::protocol::VideoPhase::Closed
+            ) && (video.material_sha256.is_empty()
+                || video
+                    .material_sha256
+                    .eq_ignore_ascii_case(&active.material.sha256))
+        })
+}
+
+fn video_restore_detail(
+    state: Option<crate::fleet::protocol::VideoPhase>,
+    local: bool
+) -> String {
+    use crate::fleet::protocol::VideoPhase;
+    match state {
+        Some(VideoPhase::Playing) => {
+            "Исправное видео продолжает воспроизводиться; перезапуск не выполнялся".into()
+        }
+        Some(VideoPhase::Paused) => {
+            "Пауза сохранена; автоматическое продолжение не выполнялось".into()
+        }
+        Some(VideoPhase::Stopped) => {
+            "Видео остановлено; ожидается явный запуск оператора".into()
+        }
+        Some(VideoPhase::Ended) => {
+            "Видео завершено; автоматический повтор не выполнялся".into()
+        }
+        Some(VideoPhase::Ready) | Some(VideoPhase::Preparing) | None => {
+            if local {
+                "Локальный видеопроигрыватель подготовлен и ожидает запуска".into()
+            } else {
+                "Видео подготовлено и ожидает явного запуска".into()
+            }
+        }
+        Some(other) => format!("Состояние видео: {}", other.label())
     }
 }
 
@@ -9129,6 +9580,17 @@ mod tests {
             local.actual_display_mode = Some(DisplayMode::Native);
             local.current_position = Some(ShowPosition::NotApplicable);
             local.focus = PresentationFocus::Confirmed;
+            local.video.status = Some(crate::fleet::protocol::VideoStatus {
+                generation: 30,
+                material_sha256: "v".repeat(64),
+                state: crate::fleet::protocol::VideoPhase::Ready,
+                duration: Some(10.0),
+                position: Some(0.0),
+                muted_desired: false,
+                muted_confirmed: Some(false),
+                mute_error: None,
+                playback_error: None
+            });
         }
         let mut id = 8160;
         let mut next = || { id += 1; id };
@@ -9674,6 +10136,103 @@ mod tests {
             "epoch не переносится на новый материал"
         );
         assert_eq!(second.show_id, 30);
+    }
+
+    #[test]
+    fn stage644_video_reconnect_reopens_missing_runtime_ready_without_start() {
+        use crate::fleet::protocol::{VideoControl, VideoPhase};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(5000, video_file(), vec![video_chair_seed("a", 10)]);
+        c.authorize_session("a", 1);
+        c.on_status("a", &video_chair_status(10, VideoPhase::Ready, 1, Some(false), None), now);
+        let mut id = 9900;
+        let mut next = || { id += 1; id };
+        // Оператор выключил звук; Agent временно потерял runtime/сессию.
+        c.video_set_muted_all(true, &mut next).unwrap();
+        c.authorize_session("a", 2);
+        assert!(
+            c.active().unwrap().participants["a"].video_recovery.is_some(),
+            "reconnect должен включить VideoRecovery"
+        );
+        let mut idle = PresentationStatus::idle();
+        idle.session_id = 2;
+        idle.confirmed = true;
+        let plan = c.on_status_reconciled("a", &idle, now, &mut next);
+        assert_eq!(plan.open.len(), 1, "отсутствующий VideoRuntime готовится заново");
+        assert!(
+            plan.video.iter().all(|command| {
+                !matches!(
+                    command.control,
+                    VideoControl::Start | VideoControl::Resume | VideoControl::Restart
+                )
+            }),
+            "воспроизведение после reconnect автоматически не запускается"
+        );
+        let open = plan.open[0].clone();
+        assert_eq!(open.display_mode, DisplayMode::Native);
+        assert_eq!(open.slide, None);
+        let mut preparing = video_chair_status(open.show_id, VideoPhase::Preparing, 1, None, None);
+        preparing.session_id = 2;
+        preparing.phase = PresentationPhase::Preparing;
+        c.on_status_reconciled("a", &preparing, now, &mut next);
+        let mut ready = video_chair_status(open.show_id, VideoPhase::Ready, 2, Some(false), None);
+        ready.session_id = 2;
+        let plan = c.on_status_reconciled("a", &ready, now, &mut next);
+        assert!(plan.open.is_empty(), "повторный Open не создаётся");
+        assert!(plan.video.iter().all(|command| command.control == VideoControl::SetMuted(true)));
+        assert_eq!(c.video_status("a").map(|video| video.state), Some(VideoPhase::Ready));
+        assert!(c.active().unwrap().participants["a"].video_recovery.is_none());
+    }
+
+    #[test]
+    fn stage644_restore_video_keeps_states_and_prepares_missing_without_start() {
+        use crate::fleet::protocol::VideoPhase;
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(
+            5000,
+            video_file(),
+            vec![
+                video_chair_seed("a", 10),
+                video_chair_seed("b", 20),
+                video_chair_seed("c", 30)
+            ]
+        );
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        c.authorize_session("c", 1);
+        c.on_status("a", &video_chair_status(10, VideoPhase::Playing, 1, Some(false), None), now);
+        c.on_status("b", &video_chair_status(20, VideoPhase::Paused, 1, Some(false), None), now);
+        c.on_status("c", &video_chair_status(30, VideoPhase::Ended, 1, Some(false), None), now);
+        let mut id = 10000;
+        let mut next = || { id += 1; id };
+        let plan = c.restore_all(now, &mut next).unwrap();
+        assert!(plan.open.is_empty());
+        assert!(plan.video.is_empty(), "Restore не запускает и не перезапускает видео");
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::AlreadyHealthy);
+        assert_eq!(c.restore_result("b").unwrap().outcome, RestoreOutcome::AlreadyHealthy);
+        assert_eq!(c.restore_result("c").unwrap().outcome, RestoreOutcome::AlreadyHealthy);
+        assert_eq!(c.video_status("a").map(|video| video.state), Some(VideoPhase::Playing));
+        assert_eq!(c.video_status("b").map(|video| video.state), Some(VideoPhase::Paused));
+        assert_eq!(c.video_status("c").map(|video| video.state), Some(VideoPhase::Ended));
+
+        let mut idle = PresentationStatus::idle();
+        idle.session_id = 1;
+        idle.show_id = 0;
+        idle.confirmed = true;
+        c.on_status("c", &idle, now);
+        c.validate_chairman();
+        let plan = c.restore_agent_at("c", now, &mut next).unwrap();
+        assert_eq!(plan.open.len(), 1, "потерянный runtime готовится заново");
+        let operation = plan.open[0].clone();
+        let mut ready = video_chair_status(operation.show_id, VideoPhase::Ready, 2, Some(false), None);
+        ready.session_id = 1;
+        c.on_status("c", &ready, now);
+        c.restore_tick(now);
+        assert_eq!(c.restore_result("c").unwrap().outcome, RestoreOutcome::Restored);
+        assert!(c.restore_result("c").unwrap().detail.contains("ожидает"));
+        assert!(c.active().unwrap().participants["c"].video_recovery.is_none());
     }
 
     #[test]

@@ -1756,6 +1756,31 @@ impl App {
                 );
             }
         });
+        if !closing {
+            let running = participant.restore.as_ref().is_some_and(|result| {
+                result.outcome == crate::show_coordinator::RestoreOutcome::InProgress
+            });
+            if ui
+                .add_enabled(!running, cbutton("Восстановить показ", GREEN))
+                .on_hover_text(
+                    "Проверить актуальное видео, окно и звук; при потере runtime подготовить его до Ready без запуска",
+                )
+                .clicked()
+            {
+                self.show_restore_agent(&participant.agent_id);
+            }
+        }
+        if let Some(result) = &participant.restore {
+            ui.label(
+                RichText::new(restore_label(result.outcome))
+                    .size(10.0)
+                    .strong()
+                    .color(restore_color(result.outcome))
+            );
+            ui.add(
+                egui::Label::new(RichText::new(&result.detail).size(9.5).color(ui_muted())).wrap()
+            );
+        }
         if let Some(error) = &participant.error {
             ui.label(RichText::new(error).size(9.5).color(RED));
         }
@@ -2194,21 +2219,21 @@ impl App {
                 let is_video = group.is_some_and(|group| {
                     group.kind == Some(crate::material::MaterialKind::Video)
                 });
-                if !is_video {
-                    let can_restore = group.is_some_and(|group| !group.closing)
-                        && !self.show_control.restore_running();
-                    if ui
-                        .add_enabled(
-                            can_restore,
-                            cbutton("Восстановить показ на всех устройствах", GREEN),
-                        )
-                        .on_hover_text(
-                            "Без завершения мероприятия: сначала окно и позиция, повторное открытие только при неисправном runtime",
-                        )
-                        .clicked()
-                    {
-                        self.show_restore_all();
-                    }
+                let can_restore = group.is_some_and(|group| !group.closing)
+                    && !self.show_control.restore_running();
+                if ui
+                    .add_enabled(
+                        can_restore,
+                        cbutton("Восстановить показ на всех устройствах", GREEN),
+                    )
+                    .on_hover_text(if is_video {
+                        "Проверить видео, окно, звук и при необходимости подготовить runtime до Ready без запуска"
+                    } else {
+                        "Без завершения мероприятия: сначала окно и позиция, повторное открытие только при неисправном runtime"
+                    })
+                    .clicked()
+                {
+                    self.show_restore_all();
                 }
                 if !is_video {
                     let desync = group.is_some_and(|group| {
@@ -2267,10 +2292,7 @@ impl App {
                 controls(ui);
             }
         });
-        if let Some(summary) = group
-            .filter(|group| group.kind != Some(crate::material::MaterialKind::Video))
-            .and_then(|group| restore_summary(&group.participants))
-        {
+        if let Some(summary) = group.and_then(|group| restore_summary(&group.participants)) {
             ui.add(
                 egui::Label::new(RichText::new(summary).size(10.0).color(ui_muted())).wrap()
             );
@@ -4843,22 +4865,6 @@ mod tests {
         assert!(!b_view.online);
         assert!(b_view.video_desired_muted, "offline сохраняет последнее желаемое mute");
         assert_eq!(group.video.unwrap().total, 2);
-    }
-
-    #[test]
-    fn video_launch_does_not_require_unsupported_recovery_snapshot() {
-        let mut app = app();
-        app.recovery_enabled = true;
-        let handles = start_video_group(&mut app, &["agent-a"]);
-        for (agent, show) in &handles {
-            send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
-        }
-        assert!(
-            app.fleet_recovery_save_critical(false).is_ok(),
-            "видео не имеет recovery 6.4.4 и не должно блокировать запуск"
-        );
-        assert!(app.fleet_close_presentations());
-        assert!(app.show_control.active().unwrap().closing);
     }
 
     #[test]

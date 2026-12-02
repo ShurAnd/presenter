@@ -66,7 +66,11 @@ pub struct SavedParticipant {
     pub show_id: u64,
     pub display_mode: DisplayMode,
     #[serde(default)]
-    pub locally_closed: bool
+    pub locally_closed: bool,
+    /// Желаемое состояние звука видео. `None` у старых сохранений и
+    /// не-видео материалов; не является подтверждением текущего mute.
+    #[serde(default)]
+    pub muted: Option<bool>
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,7 +158,13 @@ impl SavedActiveShow {
             return Err("нулевой идентификатор мероприятия".into());
         }
         validate_material(&self.material)?;
-        if self.material.kind == MaterialKind::Image {
+        if self.material.kind == MaterialKind::Video {
+            // Видео не имеет номера слайда. Позиция времени не является целью
+            // восстановления и в сохранении отсутствует.
+            if self.position.is_some() || self.single || self.total.is_some() {
+                return Err("видео не должно иметь слайдовой позиции".into());
+            }
+        } else if self.material.kind == MaterialKind::Image {
             if self.position.is_some() || !self.single {
                 return Err("изображение должно иметь одиночную позицию".into());
             }
@@ -202,6 +212,11 @@ impl SavedActiveShow {
                 && self.material.kind != MaterialKind::PowerPoint
             {
                 return Err("Raster допустим только для PowerPoint".into());
+            }
+            if self.material.kind == MaterialKind::Video
+                && participant.display_mode != DisplayMode::Native
+            {
+                return Err("видео не использует Native/Raster переключение".into());
             }
         }
         if local > 1 {
@@ -255,7 +270,7 @@ fn validate_material(material: &SavedMaterial) -> Result<(), String> {
     }
     if !matches!(
         material.kind,
-        MaterialKind::PowerPoint | MaterialKind::Pdf | MaterialKind::Image
+        MaterialKind::PowerPoint | MaterialKind::Pdf | MaterialKind::Image | MaterialKind::Video
     ) {
         return Err("этот формат не поддерживается удалённой группой".into());
     }
@@ -834,13 +849,15 @@ mod tests {
                     agent_id: "agent-a".into(),
                     show_id: 20,
                     display_mode: DisplayMode::Native,
-                    locally_closed: false
+                    locally_closed: false,
+                    muted: None
                 },
                 SavedParticipant {
                     agent_id: crate::show_coordinator::LOCAL_TARGET.into(),
                     show_id: 21,
                     display_mode: DisplayMode::Native,
-                    locally_closed: false
+                    locally_closed: false,
+                    muted: None
                 }
             ],
             retired: vec![SavedRetired {
@@ -1029,6 +1046,44 @@ mod tests {
         bad.material.name = "deck.pdf".into();
         bad.participants[0].display_mode = DisplayMode::Raster;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn video_recovery_has_no_slide_position_and_keeps_desired_mute() {
+        let mut video = state();
+        video.material.sha256 = "c".repeat(64);
+        video.material.name = "clip.mp4".into();
+        video.material.kind = MaterialKind::Video;
+        video.position = None;
+        video.single = false;
+        video.total = None;
+        video.participants[0].display_mode = DisplayMode::Native;
+        video.participants[0].muted = Some(true);
+        video.retired.clear();
+        video.validate().unwrap();
+        assert_eq!(video.show_position(), ShowPosition::NotApplicable);
+        let text = serde_json::to_vec(&video).unwrap();
+        let parsed: SavedActiveShow = serde_json::from_slice(&text).unwrap();
+        assert_eq!(parsed.participants[0].muted, Some(true));
+        assert_eq!(parsed.show_position(), ShowPosition::NotApplicable);
+
+        let mut fake_position = video.clone();
+        fake_position.position = Some(1);
+        assert!(fake_position.validate().is_err());
+        let mut single = video.clone();
+        single.single = true;
+        assert!(single.validate().is_err());
+        let mut total = video.clone();
+        total.total = Some(1);
+        assert!(total.validate().is_err());
+        let mut raster = video;
+        raster.participants[0].display_mode = DisplayMode::Raster;
+        assert!(raster.validate().is_err());
+        // Старые сохранения без поля muted читаются как None.
+        let legacy: SavedParticipant = serde_json::from_str(
+            r#"{"agent_id":"a","show_id":1,"display_mode":"native","locally_closed":false}"#
+        ).unwrap();
+        assert_eq!(legacy.muted, None);
     }
 
     #[test]
