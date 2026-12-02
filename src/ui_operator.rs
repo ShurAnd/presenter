@@ -5,7 +5,9 @@
 //! единственным источником целевого слайда, участников и синхронизации.
 
 use super::*;
-use crate::fleet::protocol::{PresentationFocus, PresentationPhase};
+use crate::fleet::protocol::{
+    PresentationFocus, PresentationPhase, VideoControl, VideoPhase, VideoStatus,
+};
 use crate::fleet::registry::AgentConnectionState;
 use crate::preview::PreviewState;
 use crate::show_coordinator::{SlideSyncState, LOCAL_TARGET};
@@ -495,6 +497,31 @@ struct ParticipantView {
     chairman_candidate: bool,
     error: Option<String>,
     retired: bool,
+    online: bool,
+    video: Option<VideoStatus>,
+    video_desired_muted: bool,
+    video_muted_pending: Option<bool>,
+    transfer_ready: bool,
+    transfer_error: Option<String>,
+    transfer_active: bool,
+    transfer_percent: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct VideoCounts {
+    total: usize,
+    online: usize,
+    ready: usize,
+    playing: usize,
+    paused: usize,
+    stopped: usize,
+    ended: usize,
+    preparing: usize,
+    failed: usize,
+    errors: usize,
+    desired_muted: usize,
+    confirmed_muted: usize,
+    mute_pending: usize,
 }
 
 #[derive(Clone)]
@@ -519,6 +546,218 @@ struct GroupView {
     synced: Option<(usize, usize)>,
     chairman_name: Option<String>,
     transfer: Option<ChairmanTransferView>,
+    video: Option<VideoCounts>,
+}
+
+fn video_participant_state(participant: &ParticipantView) -> Option<VideoPhase> {
+    participant
+        .video
+        .as_ref()
+        .map(|video| video.state)
+        .or_else(|| (participant.phase == PresentationPhase::Preparing).then_some(VideoPhase::Preparing))
+}
+
+fn video_phase_label(state: VideoPhase) -> &'static str {
+    match state {
+        VideoPhase::Preparing => "Подготовка",
+        VideoPhase::Ready => "Готово к запуску",
+        VideoPhase::Playing => "Воспроизведение",
+        VideoPhase::Paused => "Пауза",
+        VideoPhase::Stopped => "Остановлено",
+        VideoPhase::Ended => "Видео завершено",
+        VideoPhase::Closing => "Закрытие",
+        VideoPhase::Closed => "Закрыто",
+        VideoPhase::Failed => "Ошибка",
+    }
+}
+
+fn video_phase_color(state: Option<VideoPhase>) -> Color32 {
+    match state {
+        Some(VideoPhase::Ready) => ok_text_color(),
+        Some(VideoPhase::Playing) => GREEN,
+        Some(VideoPhase::Paused | VideoPhase::Stopped | VideoPhase::Ended) => ui_accent(),
+        Some(VideoPhase::Preparing | VideoPhase::Closing) => warn_text_color(),
+        Some(VideoPhase::Failed | VideoPhase::Closed) => RED,
+        None => ui_muted(),
+    }
+}
+
+fn video_mute_safe(participant: &ParticipantView) -> bool {
+    !participant.video_desired_muted
+        || participant
+            .video
+            .as_ref()
+            .is_some_and(|video| video.muted_confirmed == Some(true))
+}
+
+fn video_can_start(group: &GroupView) -> bool {
+    !group.closing
+        && group.participants.iter().any(|participant| {
+            participant.online
+                && matches!(
+                    video_participant_state(participant),
+                    Some(VideoPhase::Ready | VideoPhase::Stopped | VideoPhase::Ended)
+                )
+                && video_mute_safe(participant)
+        })
+}
+
+fn video_can_pause(group: &GroupView) -> bool {
+    !group.closing
+        && group
+            .participants
+            .iter()
+            .any(|participant| participant.online && video_participant_state(participant) == Some(VideoPhase::Playing))
+}
+
+fn video_can_resume(group: &GroupView) -> bool {
+    !group.closing
+        && group.participants.iter().any(|participant| {
+            participant.online
+                && video_participant_state(participant) == Some(VideoPhase::Paused)
+                && video_mute_safe(participant)
+        })
+}
+
+fn video_can_stop(group: &GroupView) -> bool {
+    !group.closing
+        && group.participants.iter().any(|participant| {
+            participant.online
+                && matches!(
+                    video_participant_state(participant),
+                    Some(
+                        VideoPhase::Ready
+                            | VideoPhase::Playing
+                            | VideoPhase::Paused
+                            | VideoPhase::Ended
+                    )
+                )
+        })
+}
+
+fn video_can_restart(group: &GroupView) -> bool {
+    !group.closing
+        && group.participants.iter().any(|participant| {
+            participant.online
+                && matches!(
+                    video_participant_state(participant),
+                    Some(
+                        VideoPhase::Ready
+                            | VideoPhase::Playing
+                            | VideoPhase::Paused
+                            | VideoPhase::Stopped
+                            | VideoPhase::Ended
+                    )
+                )
+        })
+}
+
+fn video_agent_readiness(
+    supported: bool,
+    file_error: Option<&str>,
+    file_ready: bool,
+    file_known: bool,
+    participant: Option<&ParticipantView>,
+    participating: bool,
+) -> (String, Color32) {
+    if !supported {
+        return ("Agent не поддерживает удалённое видео".into(), RED);
+    }
+    if file_error.is_some() {
+        return ("ошибка передачи видео".into(), RED);
+    }
+    if file_ready {
+        return match participant.and_then(video_participant_state) {
+            Some(VideoPhase::Ready) => ("файл передан; видео готово к запуску".into(), ok_text_color()),
+            Some(VideoPhase::Playing) => ("файл передан; видео воспроизводится".into(), GREEN),
+            Some(VideoPhase::Paused) => ("файл передан; видео на паузе".into(), ui_accent()),
+            Some(state @ (VideoPhase::Stopped | VideoPhase::Ended)) => (
+                format!("файл передан; {}", video_phase_label(state)),
+                ui_accent(),
+            ),
+            Some(VideoPhase::Preparing) => ("файл передан; подготовка проигрывателя".into(), warn_text_color()),
+            Some(VideoPhase::Failed) => ("ошибка проигрывателя видео".into(), RED),
+            Some(VideoPhase::Closing | VideoPhase::Closed) => ("видео закрывается".into(), warn_text_color()),
+            None if participating => ("файл передан; проигрыватель не подтверждён".into(), warn_text_color()),
+            None => ("файл передан; проигрыватель будет подготовлен при запуске".into(), ok_text_color()),
+        };
+    }
+    if file_known {
+        ("файл проверен; ожидание передачи".into(), warn_text_color())
+    } else {
+        ("подготовка файла видео".into(), warn_text_color())
+    }
+}
+
+fn video_counts(participants: &[ParticipantView]) -> VideoCounts {
+    let mut counts = VideoCounts::default();
+    for participant in participants.iter().filter(|participant| !participant.retired) {
+        counts.total += 1;
+        if !participant.online {
+            continue;
+        }
+        counts.online += 1;
+        match video_participant_state(participant) {
+            Some(VideoPhase::Preparing) => counts.preparing += 1,
+            Some(VideoPhase::Ready) => counts.ready += 1,
+            Some(VideoPhase::Playing) => counts.playing += 1,
+            Some(VideoPhase::Paused) => counts.paused += 1,
+            Some(VideoPhase::Stopped) => counts.stopped += 1,
+            Some(VideoPhase::Ended) => counts.ended += 1,
+            Some(VideoPhase::Failed) => counts.failed += 1,
+            Some(VideoPhase::Closing | VideoPhase::Closed) => {}
+            None => counts.preparing += 1,
+        }
+        let playback_error = participant
+            .video
+            .as_ref()
+            .is_some_and(|video| video.playback_error.is_some() || video.mute_error.is_some());
+        if participant.error.is_some() || playback_error {
+            counts.errors += 1;
+        }
+        if participant.video_desired_muted {
+            counts.desired_muted += 1;
+        }
+        if participant
+            .video
+            .as_ref()
+            .is_some_and(|video| video.muted_confirmed == Some(true))
+        {
+            counts.confirmed_muted += 1;
+        }
+        if participant.video_muted_pending.is_some() {
+            counts.mute_pending += 1;
+        }
+    }
+    counts
+}
+
+fn video_position_text(participant: &ParticipantView) -> Option<String> {
+    let video = participant.video.as_ref()?;
+    let position = video.position?;
+    let duration = video.duration?;
+    Some(format!(
+        "{} / {}",
+        fmt_seconds(position),
+        fmt_seconds(duration)
+    ))
+}
+
+fn fmt_seconds(value: f64) -> String {
+    let total = value.max(0.0).round() as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+fn fmt_file_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} МиБ", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.0} КиБ", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} Б")
+    }
 }
 
 #[derive(Clone, Default)]
@@ -573,6 +812,31 @@ impl App {
             .show_control
             .chairman_transfer()
             .map(|transfer| transfer.candidate.clone());
+        let sync_snapshot = self
+            .fleet
+            .controller
+            .sync
+            .as_ref()
+            .map(|sync| sync.snapshot());
+        let transfer_key = sync_snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .materials
+                .iter()
+                .find(|(_, material)| {
+                    material.file.as_ref().is_some_and(|file| {
+                        file.sha256
+                            .eq_ignore_ascii_case(&active.material.sha256)
+                            && file.size == active.material.size
+                    })
+                })
+                .map(|(key, _)| key.clone())
+        });
+        let transfer_material = transfer_key
+            .as_ref()
+            .and_then(|key| sync_snapshot.as_ref()?.materials.get(key));
+        let transfer_file = transfer_key
+            .as_ref()
+            .and_then(|key| sync_snapshot.as_ref()?.files.get(key));
         let mut participants = Vec::new();
         for participant in active.participants.values() {
             let name = if participant.agent_id == LOCAL_TARGET {
@@ -616,6 +880,19 @@ impl App {
                     == Some(participant.agent_id.as_str()),
                 error,
                 retired: false,
+                online: participant.online,
+                video: participant.video.status.clone(),
+                video_desired_muted: participant.video.desired_muted,
+                video_muted_pending: participant.video.muted_pending,
+                transfer_ready: participant.agent_id == LOCAL_TARGET
+                    || transfer_material
+                        .and_then(|material| material.agents.get(&participant.agent_id))
+                        .is_some_and(|status| status.ready),
+                transfer_error: transfer_material
+                    .and_then(|material| material.agents.get(&participant.agent_id))
+                    .and_then(|status| status.error.clone()),
+                transfer_active: transfer_file.is_some_and(|status| status.active),
+                transfer_percent: transfer_file.map_or(0, |status| status.percent),
             });
         }
         let retired = self
@@ -656,6 +933,19 @@ impl App {
                         .and_then(|pending| pending.error.clone())
                         .or_else(|| p.error.clone()),
                     retired: true,
+                    online: p.online,
+                    video: p.video.status.clone(),
+                    video_desired_muted: p.video.desired_muted,
+                    video_muted_pending: p.video.muted_pending,
+                    transfer_ready: p.agent_id == LOCAL_TARGET
+                        || transfer_material
+                            .and_then(|material| material.agents.get(&p.agent_id))
+                            .is_some_and(|status| status.ready),
+                    transfer_error: transfer_material
+                        .and_then(|material| material.agents.get(&p.agent_id))
+                        .and_then(|status| status.error.clone()),
+                    transfer_active: transfer_file.is_some_and(|status| status.active),
+                    transfer_percent: transfer_file.map_or(0, |status| status.percent),
                 }
             })
             .collect();
@@ -681,6 +971,8 @@ impl App {
                 error: transfer.error.clone(),
             }
         });
+        let video = (active.kind == Some(crate::material::MaterialKind::Video))
+            .then(|| video_counts(&participants));
         Some(GroupView {
             group_id: active.group_id,
             material: active.material.name.clone(),
@@ -694,6 +986,7 @@ impl App {
             synced: self.show_control.sync_summary(),
             chairman_name,
             transfer,
+            video,
         })
     }
 
@@ -876,9 +1169,9 @@ impl App {
                     false,
                 );
             });
-        let navigable = group.as_ref().is_some_and(|group| {
-            group.kind != Some(crate::material::MaterialKind::Image)
-        });
+        let navigable = group
+            .as_ref()
+            .is_some_and(|group| group.kind.is_some_and(crate::material::MaterialKind::supports_navigation));
         if navigable {
             let next_w = (size.x * 0.28).clamp(140.0, 230.0).min(size.x * 0.38);
             let next_h = (size.y * 0.22).clamp(76.0, 130.0);
@@ -893,9 +1186,12 @@ impl App {
                 .frame(egui::Frame::new().fill(ui_surface()).inner_margin(egui::Margin::symmetric(6, 3)))
                 .show_inside(ui, |ui| self.operator_thumbnails(ui, group.as_ref(), thumbs_h));
         }
+        let video_keys = group
+            .as_ref()
+            .is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Video));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(5, 3)))
-            .show_inside(ui, |ui| self.operator_current(ui, group.as_ref(), layout, false));
+            .show_inside(ui, |ui| self.operator_current(ui, group.as_ref(), layout, video_keys));
     }
 
     pub(crate) fn operator_devices_panel(&mut self, ui: &mut egui::Ui) {
@@ -907,6 +1203,12 @@ impl App {
                 (kind, matches!(&item.status, Status::Ready))
             })
         });
+        let video_ui = selected_item
+            .as_ref()
+            .is_some_and(|(kind, _)| *kind == Some(crate::material::MaterialKind::Video))
+            || group
+                .as_ref()
+                .is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Video));
         let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
         let material = self.ui.selected.and_then(|id| {
             snapshot.as_ref().and_then(|snapshot| snapshot.materials.get(&format!("i:{id}")))
@@ -961,23 +1263,25 @@ impl App {
                 self.show_control.select_all(records.iter().map(|record| record.agent_id.clone()), select_all);
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            let selected_count = self.show_control.selected_targets().len();
-            if ui
-                .add_enabled(selected_count > 0, cbutton("Все выбранные: PowerPoint", GRAY))
-                .on_hover_text("Режим следующего запуска или управляемый переход активных участников")
-                .clicked()
-            {
-                bulk_mode = Some(crate::material::DisplayMode::Native);
-            }
-            if ui
-                .add_enabled(selected_count > 0, cbutton("Все выбранные: изображения", GRAY))
-                .on_hover_text("Только для Agent с raster_show; остальные будут пропущены")
-                .clicked()
-            {
-                bulk_mode = Some(crate::material::DisplayMode::Raster);
-            }
-        });
+        if !video_ui {
+            ui.horizontal_wrapped(|ui| {
+                let selected_count = self.show_control.selected_targets().len();
+                if ui
+                    .add_enabled(selected_count > 0, cbutton("Все выбранные: PowerPoint", GRAY))
+                    .on_hover_text("Режим следующего запуска или управляемый переход активных участников")
+                    .clicked()
+                {
+                    bulk_mode = Some(crate::material::DisplayMode::Native);
+                }
+                if ui
+                    .add_enabled(selected_count > 0, cbutton("Все выбранные: изображения", GRAY))
+                    .on_hover_text("Только для Agent с raster_show; остальные будут пропущены")
+                    .clicked()
+                {
+                    bulk_mode = Some(crate::material::DisplayMode::Raster);
+                }
+            });
+        }
         if let Some(mode) = bulk_mode {
             self.apply_bulk_display_mode(mode);
         }
@@ -1010,6 +1314,11 @@ impl App {
                         });
                         let readiness = match selected_item {
                             Some((_, false)) => "материал ещё обрабатывается",
+                            Some((Some(crate::material::MaterialKind::Video), true))
+                                if local_selected =>
+                            {
+                                "локальный файл; проигрыватель подготовится при запуске"
+                            }
                             Some((_, true)) if local_selected => "готов локально",
                             Some((_, true)) => "не выбран для запуска",
                             None => "материал не выбран",
@@ -1051,6 +1360,19 @@ impl App {
                         Some((None, _)) => ("формат не распознан".to_string(), warn_text_color()),
                         Some((Some(kind), _)) if !kind.has_remote_runtime() => {
                             (format!("удалённый показ {} недоступен", kind.label()), warn_text_color())
+                        }
+                        Some((Some(crate::material::MaterialKind::Video), _)) => {
+                            let file_ready = material
+                                .and_then(|material| material.agents.get(&record.agent_id))
+                                .is_some_and(|status| status.ready);
+                            video_agent_readiness(
+                                record.capabilities.supports_video_show(),
+                                readiness_error.as_deref(),
+                                file_ready,
+                                material.is_some_and(|material| material.file.is_some()),
+                                participant,
+                                participating,
+                            )
                         }
                         Some((Some(crate::material::MaterialKind::PowerPoint), _)) if raster_selected => {
                             if !record.capabilities.supports_raster_show() {
@@ -1126,41 +1448,43 @@ impl App {
                                         *kind == Some(crate::material::MaterialKind::PowerPoint)
                                     })
                                 };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(if participating { "Сейчас:" } else { "Следующий запуск:" })
-                                        .size(9.5)
-                                        .color(ui_muted()),
-                                );
-                                if ui
-                                    .add(cbutton(
-                                        "PowerPoint",
-                                        if selected_mode == crate::material::DisplayMode::Native { BLUE } else { GRAY },
-                                    ))
-                                    .on_hover_text(if participating {
-                                        "Управляемый переход текущего показа на PowerPoint"
-                                    } else {
-                                        "Режим следующего запуска"
-                                    })
-                                    .clicked()
-                                {
-                                    mode_action = Some((record.agent_id.clone(), crate::material::DisplayMode::Native, participating));
-                                }
-                                if can_raster {
+                            if !video_ui {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(if participating { "Сейчас:" } else { "Следующий запуск:" })
+                                            .size(9.5)
+                                            .color(ui_muted()),
+                                    );
                                     if ui
                                         .add(cbutton(
-                                            "Изображения",
-                                            if selected_mode == crate::material::DisplayMode::Raster { BLUE } else { GRAY },
+                                            "PowerPoint",
+                                            if selected_mode == crate::material::DisplayMode::Native { BLUE } else { GRAY },
                                         ))
-                                        .on_hover_text("Показ заранее подготовленных PNG без PowerPoint на Agent")
+                                        .on_hover_text(if participating {
+                                            "Управляемый переход текущего показа на PowerPoint"
+                                        } else {
+                                            "Режим следующего запуска"
+                                        })
                                         .clicked()
                                     {
-                                        mode_action = Some((record.agent_id.clone(), crate::material::DisplayMode::Raster, participating));
+                                        mode_action = Some((record.agent_id.clone(), crate::material::DisplayMode::Native, participating));
                                     }
-                                } else {
-                                    ui.label(RichText::new("Raster недоступен").size(9.0).color(ui_muted()));
-                                }
-                            });
+                                    if can_raster {
+                                        if ui
+                                            .add(cbutton(
+                                                "Изображения",
+                                                if selected_mode == crate::material::DisplayMode::Raster { BLUE } else { GRAY },
+                                            ))
+                                            .on_hover_text("Показ заранее подготовленных PNG без PowerPoint на Agent")
+                                            .clicked()
+                                        {
+                                            mode_action = Some((record.agent_id.clone(), crate::material::DisplayMode::Raster, participating));
+                                        }
+                                    } else {
+                                        ui.label(RichText::new("Raster недоступен").size(9.0).color(ui_muted()));
+                                    }
+                                });
+                            }
                             let chairman_group = participating
                                 && group.as_ref().and_then(|group| group.kind)
                                     == Some(crate::material::MaterialKind::PowerPoint);
@@ -1307,7 +1631,117 @@ impl App {
         self.operator_diagnostics(ui, group.as_ref());
     }
 
+    fn operator_video_device_participant(
+        &mut self,
+        ui: &mut egui::Ui,
+        participant: &ParticipantView,
+        group: Option<&GroupView>
+    ) {
+        let closing = group.is_some_and(|group| group.closing);
+        let state = video_participant_state(participant);
+        ui.label(
+            RichText::new(if participant.online {
+                format!(
+                    "Проигрыватель: {}",
+                    state.map_or("нет подтверждения", video_phase_label)
+                )
+            } else {
+                format!(
+                    "Недоступен · последнее состояние: {}",
+                    state.map_or("неизвестно", video_phase_label)
+                )
+            })
+            .size(10.0)
+            .strong()
+            .color(video_phase_color(state)),
+        );
+        let transfer = if participant.agent_id == LOCAL_TARGET {
+            "Файл: локальный источник Controller".to_string()
+        } else if let Some(error) = &participant.transfer_error {
+            format!("Файл: ошибка — {error}")
+        } else if participant.transfer_ready {
+            "Файл: передан и проверен (не VideoReady)".to_string()
+        } else if participant.transfer_active {
+            format!("Файл: передаётся ({}%)", participant.transfer_percent)
+        } else {
+            "Файл: ожидает передачи или проверки".to_string()
+        };
+        ui.label(
+            RichText::new(transfer)
+                .size(9.5)
+                .color(if participant.transfer_error.is_some() { RED } else { ui_muted() }),
+        );
+        if let Some(position) = video_position_text(participant) {
+            ui.label(
+                RichText::new(format!("Позиция: {position} (диагностика)"))
+                    .size(9.5)
+                    .color(ui_muted()),
+            );
+        }
+        if let Some(video) = &participant.video {
+            if let Some(error) = video.playback_error.as_deref() {
+                ui.label(RichText::new(error).size(9.5).color(RED));
+            }
+            if let Some(error) = video.mute_error.as_deref() {
+                ui.label(RichText::new(format!("Звук: {error}")).size(9.5).color(RED));
+            }
+        }
+        let mute = if !participant.online {
+            format!(
+                "Звук: после подключения будет {}",
+                if participant.video_desired_muted { "выключен" } else { "включён" }
+            )
+        } else if let Some(pending) = participant.video_muted_pending {
+            format!("Звук: ожидает подтверждения ({})", if pending { "выкл." } else { "вкл." })
+        } else if let Some(confirmed) = participant
+            .video
+            .as_ref()
+            .and_then(|video| video.muted_confirmed)
+        {
+            if confirmed {
+                "Звук: выключен (подтверждено)".to_string()
+            } else {
+                "Звук: включён (подтверждено)".to_string()
+            }
+        } else {
+            format!(
+                "Звук: нет подтверждения; желаемое — {}",
+                if participant.video_desired_muted { "выключен" } else { "включён" }
+            )
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(mute)
+                    .size(9.5)
+                    .color(if participant.video_muted_pending.is_some() {
+                        warn_text_color()
+                    } else {
+                        ui_muted()
+                    }),
+            );
+            let target_muted = !participant.video_desired_muted;
+            let label = if target_muted { "Выключить звук" } else { "Включить звук" };
+            if ui
+                .add_enabled(!closing, cbutton(label, GRAY))
+                .on_hover_text("Только это устройство; при offline настройка применится после reconnect")
+                .clicked()
+            {
+                self.operator_video_control(
+                    VideoControl::SetMuted(target_muted),
+                    Some(&participant.agent_id),
+                );
+            }
+        });
+        if let Some(error) = &participant.error {
+            ui.label(RichText::new(error).size(9.5).color(RED));
+        }
+    }
+
     fn operator_device_participant(&mut self, ui: &mut egui::Ui, participant: &ParticipantView, group: Option<&GroupView>) {
+        if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Video)) {
+            self.operator_video_device_participant(ui, participant, group);
+            return;
+        }
         let word = position_word(group.and_then(|group| group.kind));
         let position = match participant.actual {
             Some(crate::material::ShowPosition::Single) => "изображение".to_string(),
@@ -1551,9 +1985,13 @@ impl App {
             .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(9, 7)))
             .show(ctx, |ui| {
                 // Следующий слайд закреплён: прокрутка материалов и участников
-                // его не скрывает.
-                self.operator_next_preview(ui, group.as_ref(), layout.next_h);
-                ui.separator();
+                // его не скрывает. Для видео следующего слайда нет.
+                if group.as_ref().is_some_and(|group| {
+                    group.kind != Some(crate::material::MaterialKind::Video)
+                }) {
+                    self.operator_next_preview(ui, group.as_ref(), layout.next_h);
+                    ui.separator();
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("operator_side_scroll")
                     .auto_shrink([false, false])
@@ -1565,7 +2003,7 @@ impl App {
             });
 
         let show_thumbs = group.as_ref().is_some_and(|group| {
-            group.kind != Some(crate::material::MaterialKind::Image)
+            group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
         });
         if show_thumbs {
             egui::TopBottomPanel::bottom("operator_thumbs")
@@ -1632,6 +2070,8 @@ impl App {
                     if let Some(group) = group {
                         if group.kind == Some(crate::material::MaterialKind::Image) {
                             ui.label(RichText::new("изображение").size(13.0).strong().color(ui_accent()));
+                        } else if group.kind == Some(crate::material::MaterialKind::Video) {
+                            ui.label(RichText::new("видео").size(13.0).strong().color(ui_accent()));
                         } else {
                             let total = self
                                 .operator_total(group)
@@ -1666,6 +2106,41 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let subtitle = match group {
                 Some(group) if group.closing => "Завершение показа",
+                Some(group) if group.kind == Some(crate::material::MaterialKind::Video) => {
+                    let counts = group.video.unwrap_or_default();
+                    if counts.playing > 0
+                        && counts.paused == 0
+                        && counts.preparing == 0
+                        && counts.ready == 0
+                        && counts.stopped == 0
+                        && counts.ended == 0
+                    {
+                        "Видео воспроизводится"
+                    } else if counts.paused > 0
+                        && counts.playing == 0
+                        && counts.preparing == 0
+                        && counts.ready == 0
+                        && counts.stopped == 0
+                        && counts.ended == 0
+                    {
+                        "Видео на паузе"
+                    } else if counts.failed > 0 {
+                        "Ошибка видео"
+                    } else if counts.ready > 0
+                        && counts.playing == 0
+                        && counts.paused == 0
+                        && counts.preparing == 0
+                    {
+                        "Видео готово к запуску"
+                    } else if counts.preparing > 0
+                        && counts.playing == 0
+                        && counts.paused == 0
+                    {
+                        "Подготовка видео"
+                    } else {
+                        "Смешанное состояние видео"
+                    }
+                }
                 Some(g) if g.participants.iter().any(|p| p.phase == PresentationPhase::Shown && !p.locally_closed) => "Показ идёт",
                 Some(g) if g.participants.iter().any(|p| p.error.is_some()) => "Ошибка показа",
                 Some(_) => "Ожидание показа",
@@ -1692,62 +2167,74 @@ impl App {
                 {
                     self.fleet_close_presentations();
                 }
-                let can_restore = group.is_some_and(|group| !group.closing)
-                    && !self.show_control.restore_running();
-                if ui
-                    .add_enabled(can_restore, cbutton("Восстановить показ на всех устройствах", GREEN))
-                    .on_hover_text("Без завершения мероприятия: сначала окно и позиция, повторное открытие только при неисправном runtime")
-                    .clicked()
-                {
-                    self.show_restore_all();
+                let is_video = group.is_some_and(|group| {
+                    group.kind == Some(crate::material::MaterialKind::Video)
+                });
+                if !is_video {
+                    let can_restore = group.is_some_and(|group| !group.closing)
+                        && !self.show_control.restore_running();
+                    if ui
+                        .add_enabled(
+                            can_restore,
+                            cbutton("Восстановить показ на всех устройствах", GREEN),
+                        )
+                        .on_hover_text(
+                            "Без завершения мероприятия: сначала окно и позиция, повторное открытие только при неисправном runtime",
+                        )
+                        .clicked()
+                    {
+                        self.show_restore_all();
+                    }
                 }
-                let desync = group.is_some_and(|group| {
-                    group
-                        .synced
-                        .is_none_or(|(synced, total)| synced != total)
-                        || group.participants.iter().any(|participant| {
-                            matches!(
-                                participant.sync,
-                                SlideSyncState::Pending | SlideSyncState::OutOfSync
-                            )
-                        })
-                });
-                let can_sync = group.is_some_and(|group| {
-                    !group.closing
-                        && (group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
-                            || group.kind == Some(crate::material::MaterialKind::Image))
-                });
-                let sync_color = if desync { INSERT } else { BLUE };
-                let image = group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Image));
-                let target_hint = if image {
-                    "активному изображению; отсутствующие показы будут восстановлены"
-                } else if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Pdf)) {
-                    "целевой странице; отсутствующие показы будут восстановлены"
-                } else {
-                    "целевому слайду; отсутствующие показы будут восстановлены"
-                };
-                if ui
-                    .add_enabled(can_sync, cbutton("Синхронизировать", sync_color))
-                    .on_hover_text(if desync {
-                        format!("Есть рассинхронизация: выровнять участников по {target_hint}")
+                if !is_video {
+                    let desync = group.is_some_and(|group| {
+                        group
+                            .synced
+                            .is_none_or(|(synced, total)| synced != total)
+                            || group.participants.iter().any(|participant| {
+                                matches!(
+                                    participant.sync,
+                                    SlideSyncState::Pending | SlideSyncState::OutOfSync
+                                )
+                            })
+                    });
+                    let can_sync = group.is_some_and(|group| {
+                        !group.closing
+                            && (group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
+                                || group.kind == Some(crate::material::MaterialKind::Image))
+                    });
+                    let sync_color = if desync { INSERT } else { BLUE };
+                    let image = group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Image));
+                    let target_hint = if image {
+                        "активному изображению; отсутствующие показы будут восстановлены"
+                    } else if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Pdf)) {
+                        "целевой странице; отсутствующие показы будут восстановлены"
                     } else {
-                        format!("Выровнять участников по {target_hint}")
-                    })
-                    .clicked()
-                {
-                    self.show_synchronize();
-                }
-                if let Some((synced, total)) = group.and_then(|group| group.synced) {
-                    ui.label(
-                        RichText::new(format!("{synced} из {total}"))
-                            .size(11.5)
-                            .color(if synced == total {
-                                ok_text_color()
-                            } else {
-                                warn_text_color()
-                            }),
-                    )
-                    .on_hover_text("Синхронизировано участников / всего в группе");
+                        "целевому слайду; отсутствующие показы будут восстановлены"
+                    };
+                    if ui
+                        .add_enabled(can_sync, cbutton("Синхронизировать", sync_color))
+                        .on_hover_text(if desync {
+                            format!("Есть рассинхронизация: выровнять участников по {target_hint}")
+                        } else {
+                            format!("Выровнять участников по {target_hint}")
+                        })
+                        .clicked()
+                    {
+                        self.show_synchronize();
+                    }
+                    if let Some((synced, total)) = group.and_then(|group| group.synced) {
+                        ui.label(
+                            RichText::new(format!("{synced} из {total}"))
+                                .size(11.5)
+                                .color(if synced == total {
+                                    ok_text_color()
+                                } else {
+                                    warn_text_color()
+                                }),
+                        )
+                        .on_hover_text("Синхронизировано участников / всего в группе");
+                    }
                 }
             };
             if detached {
@@ -1756,7 +2243,10 @@ impl App {
                 controls(ui);
             }
         });
-        if let Some(summary) = group.and_then(|group| restore_summary(&group.participants)) {
+        if let Some(summary) = group
+            .filter(|group| group.kind != Some(crate::material::MaterialKind::Video))
+            .and_then(|group| restore_summary(&group.participants))
+        {
             ui.add(
                 egui::Label::new(RichText::new(summary).size(10.0).color(ui_muted())).wrap()
             );
@@ -1987,6 +2477,365 @@ impl App {
             });
     }
 
+    fn operator_video_control(
+        &mut self,
+        control: VideoControl,
+        agent_id: Option<&str>
+    ) {
+        if let Err(error) = self.fleet_video_control(control, agent_id) {
+            self.ui.status = error;
+        }
+    }
+
+    fn operator_video_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: &GroupView,
+        handle_keys: bool
+    ) {
+        let counts = group.video.unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Групповой видеопоказ")
+                    .size(18.0)
+                    .strong()
+                    .color(ui_ink()),
+            );
+            ui.label(
+                RichText::new(&group.material)
+                    .size(11.5)
+                    .color(ui_muted()),
+            );
+        });
+        let state_text = if group.closing {
+            "Завершение показа".to_string()
+        } else if counts.online == 0 {
+            "Нет доступных устройств".to_string()
+        } else if counts.playing > 0
+            && counts.paused == 0
+            && counts.ready == 0
+            && counts.stopped == 0
+            && counts.ended == 0
+            && counts.preparing == 0
+            && counts.failed == 0
+        {
+            "Воспроизведение".to_string()
+        } else if counts.paused > 0
+            && counts.playing == 0
+            && counts.ready == 0
+            && counts.stopped == 0
+            && counts.ended == 0
+            && counts.preparing == 0
+            && counts.failed == 0
+        {
+            "Пауза".to_string()
+        } else if counts.playing > 0 || counts.paused > 0 || counts.preparing > 0 {
+            "Смешанное состояние".to_string()
+        } else if counts.failed > 0 {
+            "Есть ошибки проигрывателей".to_string()
+        } else {
+            "Готово к запуску".to_string()
+        };
+        let state_color = if counts.failed > 0 {
+            RED
+        } else if counts.playing > 0 {
+            GREEN
+        } else if counts.paused > 0 || counts.preparing > 0 {
+            warn_text_color()
+        } else {
+            ok_text_color()
+        };
+        ui.label(
+            RichText::new(state_text)
+                .size(14.0)
+                .strong()
+                .color(state_color),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Участники: {} · онлайн: {} · готово к запуску: {} · воспроизведение: {} · пауза: {} · недоступно: {} · ошибки: {}",
+                    counts.total,
+                    counts.online,
+                    counts.ready,
+                    counts.playing,
+                    counts.paused,
+                    counts.total.saturating_sub(counts.online),
+                    counts.errors
+                ))
+                .size(10.5)
+                .color(ui_muted()),
+            );
+        });
+        if counts.stopped > 0 || counts.ended > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Остановлено: {} · завершено: {} · подготовка: {}",
+                    counts.stopped, counts.ended, counts.preparing
+                ))
+                .size(10.0)
+                .color(ui_muted()),
+            );
+        }
+        ui.add_space(3.0);
+        let mut command = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add_enabled(video_can_start(group), cbutton("Запустить", GREEN))
+                .on_hover_text("Запустить подготовленные и доступные проигрыватели; неготовые не запускаются")
+                .clicked()
+            {
+                command = Some(VideoControl::Start);
+            }
+            if ui
+                .add_enabled(video_can_pause(group), cbutton("Пауза", BLUE))
+                .on_hover_text("Абсолютная пауза всех воспроизводящих участников")
+                .clicked()
+            {
+                command = Some(VideoControl::Pause);
+            }
+            if ui
+                .add_enabled(video_can_resume(group), cbutton("Продолжить", BLUE))
+                .on_hover_text("Абсолютное продолжение всех участников на паузе")
+                .clicked()
+            {
+                command = Some(VideoControl::Resume);
+            }
+            if ui
+                .add_enabled(video_can_stop(group), cbutton("Стоп", GRAY))
+                .on_hover_text("Остановить воспроизведение и вернуть фон; групповой показ не завершается")
+                .clicked()
+            {
+                command = Some(VideoControl::Stop);
+            }
+            if ui
+                .add_enabled(video_can_restart(group), cbutton("С начала", GRAY))
+                .on_hover_text("Явный запуск с начала; не является выравниванием устройств")
+                .clicked()
+            {
+                command = Some(VideoControl::Restart);
+            }
+        });
+        if let Some(control) = command {
+            self.operator_video_control(control, None);
+        }
+        ui.add_space(3.0);
+        let all_muted = counts.total > 0 && counts.desired_muted == counts.total;
+        let all_unmuted = counts.desired_muted == 0;
+        let mute_text = if all_muted {
+            "Звук группы: выключен на всех устройствах"
+        } else if all_unmuted {
+            "Звук группы: включён на всех устройствах"
+        } else {
+            "Звук группы: настроен индивидуально"
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(mute_text).size(10.5).color(ui_muted()));
+            if counts.mute_pending > 0 {
+                ui.label(
+                    RichText::new(format!("ожидает подтверждения: {}", counts.mute_pending))
+                        .size(10.0)
+                        .color(warn_text_color()),
+                );
+            }
+            if counts.confirmed_muted > 0 {
+                ui.label(
+                    RichText::new(format!("подтверждено выключено: {}", counts.confirmed_muted))
+                        .size(10.0)
+                        .color(ok_text_color()),
+                );
+            }
+        });
+        let mut mute_all = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!group.closing && counts.total > 0, cbutton("Включить звук всем", GRAY))
+                .on_hover_text("SetMuted(false) для всех участников; системная громкость Windows не меняется")
+                .clicked()
+            {
+                mute_all = Some(false);
+            }
+            if ui
+                .add_enabled(!group.closing && counts.total > 0, cbutton("Выключить звук всем", GRAY))
+                .on_hover_text("SetMuted(true) для всех участников; системная громкость Windows не меняется")
+                .clicked()
+            {
+                mute_all = Some(true);
+            }
+        });
+        if let Some(muted) = mute_all {
+            self.operator_video_control(VideoControl::SetMuted(muted), None);
+        }
+        ui.separator();
+        ui.label(
+            RichText::new("Участники")
+                .size(12.0)
+                .strong()
+                .color(ui_ink()),
+        );
+        let mut individual_mute = None;
+        egui::ScrollArea::vertical()
+            .id_salt("operator_video_participants")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for participant in group.participants.iter().filter(|participant| !participant.retired) {
+                    egui::Frame::new()
+                        .fill(if participant.online { ui_surface() } else { ui_surface_alt() })
+                        .stroke(egui::Stroke::new(1.0_f32, ui_line()))
+                        .corner_radius(7.0)
+                        .inner_margin(6.0)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&participant.name).strong().color(ui_ink()));
+                                if participant.online {
+                                    ui.label(RichText::new("онлайн").size(9.5).color(ok_text_color()));
+                                } else {
+                                    ui.label(RichText::new("недоступен").size(9.5).color(RED));
+                                }
+                                let state = video_participant_state(participant);
+                                ui.label(
+                                    RichText::new(if participant.online {
+                                        state.map_or("Нет подтверждения".to_string(), |state| video_phase_label(state).to_string())
+                                    } else {
+                                        state.map_or("Последнее состояние неизвестно".to_string(), |state| {
+                                            format!("Последнее состояние: {}", video_phase_label(state))
+                                        })
+                                    })
+                                    .size(10.5)
+                                    .strong()
+                                    .color(video_phase_color(state)),
+                                );
+                            });
+                            let transfer = if participant.agent_id == LOCAL_TARGET {
+                                "Файл: локальный источник Controller".to_string()
+                            } else if let Some(error) = &participant.transfer_error {
+                                format!("Файл: ошибка передачи — {error}")
+                            } else if participant.transfer_ready {
+                                "Файл: передан и проверен".to_string()
+                            } else if participant.transfer_active {
+                                format!("Файл: передаётся ({}%)", participant.transfer_percent)
+                            } else {
+                                "Файл: ожидает передачи или проверки".to_string()
+                            };
+                            ui.label(
+                                RichText::new(transfer)
+                                    .size(9.5)
+                                    .color(if participant.transfer_error.is_some() { RED } else { ui_muted() }),
+                            );
+                            if let Some(position) = video_position_text(participant) {
+                                ui.label(
+                                    RichText::new(format!("Позиция (диагностика): {position}"))
+                                        .size(9.5)
+                                        .color(ui_muted()),
+                                );
+                            }
+                            if let Some(video) = &participant.video {
+                                if let Some(error) = video.playback_error.as_deref() {
+                                    ui.label(RichText::new(format!("Ошибка воспроизведения: {error}")).size(9.5).color(RED));
+                                }
+                                if let Some(error) = video.mute_error.as_deref() {
+                                    ui.label(RichText::new(format!("Ошибка звука: {error}")).size(9.5).color(RED));
+                                }
+                            }
+                            let mute_state = if !participant.online {
+                                format!(
+                                    "Звук: будет применено после подключения ({})",
+                                    if participant.video_desired_muted { "выключить" } else { "включить" }
+                                )
+                            } else if let Some(pending) = participant.video_muted_pending {
+                                format!("Звук: ожидает подтверждения ({})", if pending { "выключить" } else { "включить" })
+                            } else if let Some(confirmed) = participant.video.as_ref().and_then(|video| video.muted_confirmed) {
+                                if confirmed { "Звук: выключен (подтверждено)".to_string() } else { "Звук: включён (подтверждено)".to_string() }
+                            } else {
+                                format!(
+                                    "Звук: нет подтверждения; желаемое — {}",
+                                    if participant.video_desired_muted { "выключен" } else { "включён" }
+                                )
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(mute_state)
+                                        .size(9.5)
+                                        .color(if participant.video_muted_pending.is_some() {
+                                            warn_text_color()
+                                        } else {
+                                            ui_muted()
+                                        }),
+                                );
+                                let target_muted = !participant.video_desired_muted;
+                                let label = if target_muted { "Выключить звук" } else { "Включить звук" };
+                                if ui
+                                    .add_enabled(!group.closing, cbutton(label, GRAY))
+                                    .on_hover_text("Изменить звук только этого участника; SetMuted является абсолютным")
+                                    .clicked()
+                                {
+                                    individual_mute = Some((participant.agent_id.clone(), target_muted));
+                                }
+                            });
+                            if let Some(error) = &participant.error {
+                                ui.label(RichText::new(error).size(9.5).color(RED));
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some((agent_id, muted)) = individual_mute {
+            self.operator_video_control(VideoControl::SetMuted(muted), Some(&agent_id));
+        }
+        if handle_keys {
+            self.operator_handle_video_keys(ui.ctx(), group);
+        }
+    }
+
+    fn operator_handle_video_keys(&mut self, ctx: &egui::Context, group: &GroupView) {
+        if group.closing
+            || ctx.wants_keyboard_input()
+            || !ctx.input(|i| i.viewport().focused.unwrap_or(true))
+        {
+            return;
+        }
+        let online: Vec<&ParticipantView> = group
+            .participants
+            .iter()
+            .filter(|participant| !participant.retired && participant.online)
+            .collect();
+        if online.is_empty()
+            || online
+                .iter()
+                .any(|participant| video_participant_state(participant).is_none())
+        {
+            // Неизвестное/неподтверждённое состояние делает горячую клавишу
+            // неоднозначной; оператор использует явные кнопки.
+            return;
+        }
+        let states: Vec<(VideoPhase, bool)> = online
+            .iter()
+            .filter_map(|participant| {
+                video_participant_state(participant)
+                    .map(|state| (state, video_mute_safe(participant)))
+            })
+            .collect();
+        let control = if states.iter().all(|(state, _)| *state == VideoPhase::Playing) {
+            Some(VideoControl::Pause)
+        } else if states
+            .iter()
+            .all(|(state, safe)| *state == VideoPhase::Paused && *safe)
+        {
+            Some(VideoControl::Resume)
+        } else if states.iter().all(|(state, safe)| {
+            matches!(state, VideoPhase::Ready | VideoPhase::Stopped | VideoPhase::Ended) && *safe
+        }) {
+            Some(VideoControl::Start)
+        } else {
+            None
+        };
+        let Some(control) = control else { return };
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            self.operator_video_control(control, None);
+        }
+    }
+
     fn operator_current(
         &mut self,
         ui: &mut egui::Ui,
@@ -2008,6 +2857,10 @@ impl App {
             });
             return;
         };
+        if group.kind == Some(crate::material::MaterialKind::Video) {
+            self.operator_video_panel(ui, group, handle_keys);
+            return;
+        }
         self.operator_preview_status(ui, group);
         let chairman_active = group.chairman_name.is_some();
         ui.horizontal_wrapped(|ui| {
@@ -2206,7 +3059,12 @@ impl App {
         group: Option<&GroupView>,
         max_h: f32,
     ) {
-        if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Image)) {
+        if group.is_some_and(|group| {
+            matches!(
+                group.kind,
+                Some(crate::material::MaterialKind::Image | crate::material::MaterialKind::Video)
+            )
+        }) {
             ui.label(
                 RichText::new("Следующий материал выбирается в списке материалов")
                     .size(10.5)
@@ -2347,14 +3205,17 @@ impl App {
         let response = egui::CollapsingHeader::new(RichText::new("Материалы").size(13.0))
             .open(Some(open))
             .show(ui, |ui| {
-                let items: Vec<(u64, String, usize, crate::material::MaterialKind)> = self
+                let items: Vec<(u64, String, usize, crate::material::MaterialKind, Option<u64>)> = self
                     .session
                     .items
                     .iter()
                     .filter_map(|item| {
                         let kind = crate::material::MaterialKind::from_name(&item.name)
                             .or_else(|| crate::material::MaterialKind::from_path(&item.src))?;
-                        Some((item.id, item.name.clone(), item.pages, kind))
+                        let size = (kind == crate::material::MaterialKind::Video)
+                            .then(|| std::fs::metadata(&item.src).ok().map(|meta| meta.len()))
+                            .flatten();
+                        Some((item.id, item.name.clone(), item.pages, kind, size))
                     })
                     .collect();
                 if items.is_empty() {
@@ -2366,7 +3227,7 @@ impl App {
                     .max_height(190.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (id, name, pages, kind) in items {
+                        for (id, name, pages, kind, size) in items {
                             let selected = self.ui.selected == Some(id);
                             let detail = if kind.supports_navigation() && pages > 0 {
                                 if kind == crate::material::MaterialKind::Pdf {
@@ -2374,6 +3235,8 @@ impl App {
                                 } else {
                                     format!("{pages} поз.")
                                 }
+                            } else if kind == crate::material::MaterialKind::Video {
+                                size.map_or_else(|| "Видео".into(), |size| format!("Видео · {}", fmt_file_size(size)))
                             } else {
                                 kind.label().to_string()
                             };
@@ -2394,6 +3257,14 @@ impl App {
                         }
                         Some(readiness) if readiness.total == 0 => {
                             "Устройства для следующего запуска не выбраны".to_string()
+                        }
+                        Some(readiness)
+                            if readiness.kind == Some(crate::material::MaterialKind::Video) =>
+                        {
+                            format!(
+                                "Файл передан и проверен на {} из {} выбранных устройств; готовность проигрывателей появится после запуска",
+                                readiness.ready, readiness.total
+                            )
                         }
                         Some(readiness) => format!(
                             "Готов на {} из {} выбранных устройств",
@@ -2763,6 +3634,120 @@ mod tests {
             .collect();
         let _ = app.show_control.start(7, meta(SHA), seeds);
         handles
+    }
+
+    fn video_meta() -> FileMeta {
+        FileMeta { sha256: SHA.into(), size: 2048, name: "clip.mp4".into() }
+    }
+
+    fn start_video_group(app: &mut App, agents: &[&str]) -> Vec<(String, u64)> {
+        let seeds: Vec<ParticipantSeed> = agents
+            .iter()
+            .enumerate()
+            .map(|(index, agent)| ParticipantSeed {
+                agent_id: (*agent).into(),
+                session_id: 1,
+                show_id: 200 + index as u64,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            })
+            .collect();
+        let handles = seeds
+            .iter()
+            .map(|seed| (seed.agent_id.clone(), seed.show_id))
+            .collect();
+        let _ = app.show_control.start(7, video_meta(), seeds);
+        handles
+    }
+
+    fn start_video_group_with_local(
+        app: &mut App,
+        agents: &[&str],
+        local_show: u64,
+    ) -> Vec<(String, u64)> {
+        let mut seeds: Vec<ParticipantSeed> = agents
+            .iter()
+            .enumerate()
+            .map(|(index, agent)| ParticipantSeed {
+                agent_id: (*agent).into(),
+                session_id: 1,
+                show_id: 200 + index as u64,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            })
+            .collect();
+        seeds.push(ParticipantSeed {
+            agent_id: LOCAL_TARGET.into(),
+            session_id: 0,
+            show_id: local_show,
+            slide_sync: true,
+            chairman_control: false,
+            raster_show: false,
+            chairman_ack: false,
+        });
+        let handles = seeds
+            .iter()
+            .map(|seed| (seed.agent_id.clone(), seed.show_id))
+            .collect();
+        let _ = app.show_control.start(7, video_meta(), seeds);
+        handles
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_video_status(
+        app: &mut App,
+        agent: &str,
+        show: u64,
+        seq: u64,
+        state: VideoPhase,
+        muted_confirmed: Option<bool>,
+    ) {
+        send_video_status_custom(app, agent, show, seq, state, muted_confirmed, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_video_status_custom(
+        app: &mut App,
+        agent: &str,
+        show: u64,
+        seq: u64,
+        state: VideoPhase,
+        muted_confirmed: Option<bool>,
+        mute_error: Option<&str>,
+        playback_error: Option<&str>,
+    ) {
+        let mut status = PresentationStatus::idle();
+        status.session_id = 1;
+        status.show_id = show;
+        status.phase = match state {
+            VideoPhase::Preparing => PresentationPhase::Preparing,
+            VideoPhase::Ready
+            | VideoPhase::Playing
+            | VideoPhase::Paused
+            | VideoPhase::Stopped
+            | VideoPhase::Ended => PresentationPhase::Shown,
+            VideoPhase::Closing => PresentationPhase::Closing,
+            VideoPhase::Closed => PresentationPhase::Idle,
+            VideoPhase::Failed => PresentationPhase::Failed,
+        };
+        status.file = (state != VideoPhase::Closed).then(video_meta);
+        status.state_seq = seq;
+        status.video = Some(VideoStatus {
+            generation: show,
+            material_sha256: SHA.into(),
+            state,
+            duration: Some(10.0),
+            position: Some(2.0),
+            muted_desired: muted_confirmed == Some(true),
+            muted_confirmed,
+            mute_error: mute_error.map(str::to_owned),
+            playback_error: playback_error.map(str::to_owned),
+        });
+        app.show_control.on_status(agent, &status, Instant::now());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3688,6 +4673,434 @@ mod tests {
         assert!(app.operator_current_key(&group).is_some());
         assert!(app.operator_next_key(&group).is_none());
         assert!(app.show_control.next(Instant::now(), &mut || 1).is_err());
+    }
+
+    #[test]
+    fn video_group_view_uses_video_pult_and_rejects_slide_navigation() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
+        }
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.kind, Some(crate::material::MaterialKind::Video));
+        assert_eq!(group.target, 0);
+        assert_eq!(group.total, None);
+        let counts = group.video.unwrap();
+        assert_eq!((counts.total, counts.online, counts.ready), (2, 2, 2));
+        assert!(video_can_start(&group));
+        assert!(!video_can_pause(&group));
+        assert!(!video_can_resume(&group));
+        assert!(video_can_stop(&group));
+        assert!(video_can_restart(&group));
+        assert!(!group.kind.unwrap().supports_navigation());
+        assert!(
+            app.show_control
+                .go_to(1, Instant::now(), &mut || 1)
+                .is_err(),
+            "видео не получает GoToSlide"
+        );
+    }
+
+    #[test]
+    fn video_group_does_not_change_existing_slide_operator_model() {
+        let mut app = app();
+        let video_handles = start_video_group(&mut app, &["agent-a"]);
+        for (agent, show) in &video_handles {
+            send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
+        }
+        assert!(app.operator_group_view().unwrap().video.is_some());
+        let handles = start_group(&mut app, &["agent-a"]);
+        shown(&mut app, &handles, 1, 10, Instant::now());
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.kind, Some(crate::material::MaterialKind::PowerPoint));
+        assert!(group.video.is_none());
+        assert_eq!(group.target, 1);
+        assert!(group.total.is_some());
+        assert!(group.kind.unwrap().supports_navigation());
+    }
+
+    #[test]
+    fn video_partial_readiness_and_mixed_playback_control_availability() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
+        let (a, a_show) = &handles[0];
+        let (b, b_show) = &handles[1];
+        send_video_status(&mut app, a, *a_show, 1, VideoPhase::Ready, Some(false));
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.video.unwrap().ready, 1);
+        assert_eq!(group.video.unwrap().preparing, 1);
+        assert!(video_can_start(&group), "готовый участник доступен при частичной готовности");
+        send_video_status(&mut app, b, *b_show, 1, VideoPhase::Preparing, None);
+        send_video_status(&mut app, a, *a_show, 2, VideoPhase::Playing, Some(false));
+        let group = app.operator_group_view().unwrap();
+        assert!(video_can_pause(&group));
+        assert!(!video_can_start(&group), "подготовка второго участника не маскируется");
+        send_video_status(&mut app, b, *b_show, 2, VideoPhase::Paused, Some(false));
+        let group = app.operator_group_view().unwrap();
+        assert!(video_can_pause(&group));
+        assert!(video_can_resume(&group));
+        assert!(!group.closing);
+    }
+
+    #[test]
+    fn video_mute_is_per_device_and_blocks_start_until_confirmed() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
+        }
+        let mut next = {
+            let mut id = 9000;
+            move || { id += 1; id }
+        };
+        app.show_control.video_set_muted_all(true, &mut next).unwrap();
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.video.unwrap().desired_muted, 2);
+        assert!(!video_can_start(&group), "Start ждёт подтверждения mute");
+        let (a, a_show) = &handles[0];
+        let (b, b_show) = &handles[1];
+        send_video_status(&mut app, a, *a_show, 2, VideoPhase::Ready, Some(true));
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.video.unwrap().confirmed_muted, 1);
+        assert!(
+            video_can_start(&group),
+            "подтверждённый mute ready-участника не блокирует запуск; второй ещё ждёт"
+        );
+        send_video_status(&mut app, b, *b_show, 2, VideoPhase::Ready, Some(true));
+        let group = app.operator_group_view().unwrap();
+        assert!(video_can_start(&group));
+        app.show_control.video_set_muted_agent("agent-b", false, &mut next).unwrap();
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.video.unwrap().desired_muted, 1, "индивидуальный unmute не меняет agent-a");
+        send_video_status(&mut app, b, *b_show, 3, VideoPhase::Ready, Some(false));
+        app.show_control.on_offline("agent-b", 1);
+        app.show_control.video_set_muted_agent("agent-b", true, &mut next).unwrap();
+        let group = app.operator_group_view().unwrap();
+        let b_view = group.participants.iter().find(|p| p.agent_id == "agent-b").unwrap();
+        assert!(!b_view.online);
+        assert!(b_view.video_desired_muted, "offline сохраняет последнее желаемое mute");
+        assert_eq!(group.video.unwrap().total, 2);
+    }
+
+    #[test]
+    fn video_launch_does_not_require_unsupported_recovery_snapshot() {
+        let mut app = app();
+        app.recovery_enabled = true;
+        let handles = start_video_group(&mut app, &["agent-a"]);
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
+        }
+        assert!(
+            app.fleet_recovery_save_critical(false).is_ok(),
+            "видео не имеет recovery 6.4.4 и не должно блокировать запуск"
+        );
+        assert!(app.fleet_close_presentations());
+        assert!(app.show_control.active().unwrap().closing);
+    }
+
+    #[test]
+    fn video_group_mute_and_unmute_are_absolute() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
+        }
+        let mut id = 9500;
+        let mut next = || { id += 1; id };
+        app.show_control.video_set_muted_all(true, &mut next).unwrap();
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 2, VideoPhase::Ready, Some(true));
+        }
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.video.unwrap().desired_muted, 2);
+        assert_eq!(group.video.unwrap().confirmed_muted, 2);
+        app.show_control.video_set_muted_all(false, &mut next).unwrap();
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 3, VideoPhase::Ready, Some(false));
+        }
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.video.unwrap().desired_muted, 0);
+        assert_eq!(group.video.unwrap().confirmed_muted, 0);
+        assert!(video_can_start(&group));
+    }
+
+    #[test]
+    fn video_mute_error_is_visible_and_blocks_safe_start() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a"]);
+        let (agent, show) = &handles[0];
+        send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
+        let mut id = 9600;
+        let mut next = || { id += 1; id };
+        app.show_control.video_set_muted_all(true, &mut next).unwrap();
+        send_video_status_custom(
+            &mut app,
+            agent,
+            *show,
+            2,
+            VideoPhase::Ready,
+            None,
+            Some("engine mute failed"),
+            None,
+        );
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.video.unwrap().errors, 1);
+        assert!(!video_can_start(&group));
+        let participant = &group.participants[0];
+        assert_eq!(
+            participant.video.as_ref().unwrap().mute_error.as_deref(),
+            Some("engine mute failed")
+        );
+    }
+
+    #[test]
+    fn local_video_status_is_used_without_treating_shown_as_playing() {
+        let mut app = app();
+        app.session.items.push(Item {
+            id: 1,
+            name: "clip.mp4".into(),
+            kind: "ВИДЕО".into(),
+            src: std::path::PathBuf::from("clip.mp4"),
+            pdf: None,
+            pages: 1,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        let handles = start_video_group_with_local(&mut app, &["agent-a"], 50);
+        let (a, a_show) = &handles[0];
+        send_video_status(&mut app, a, *a_show, 1, VideoPhase::Ready, Some(false));
+        let local_status = |state: VideoPhase, confirmed: Option<bool>| VideoStatus {
+            generation: 50,
+            material_sha256: SHA.into(),
+            state,
+            duration: Some(10.0),
+            position: Some(1.0),
+            muted_desired: confirmed == Some(true),
+            muted_confirmed: confirmed,
+            mute_error: None,
+            playback_error: None,
+        };
+        app.show_control
+            .on_local_video_status(50, local_status(VideoPhase::Ready, Some(false)));
+        let group = app.operator_group_view().unwrap();
+        let local = group.participants.iter().find(|p| p.agent_id == LOCAL_TARGET).unwrap();
+        assert_eq!(video_participant_state(local), Some(VideoPhase::Ready));
+        assert!(video_can_start(&group));
+        app.show_control
+            .on_local_video_status(50, local_status(VideoPhase::Playing, Some(false)));
+        let group = app.operator_group_view().unwrap();
+        assert!(video_can_pause(&group));
+        app.show_control
+            .on_local_video_status(50, local_status(VideoPhase::Stopped, Some(false)));
+        let group = app.operator_group_view().unwrap();
+        let local = group.participants.iter().find(|p| p.agent_id == LOCAL_TARGET).unwrap();
+        assert_eq!(video_participant_state(local), Some(VideoPhase::Stopped));
+        assert!(video_can_start(&group), "Stopped остаётся готовым к новому запуску");
+        app.show_control
+            .on_local_video_status(50, local_status(VideoPhase::Ended, Some(false)));
+        let group = app.operator_group_view().unwrap();
+        let local = group.participants.iter().find(|p| p.agent_id == LOCAL_TARGET).unwrap();
+        assert_eq!(video_phase_label(video_participant_state(local).unwrap()), "Видео завершено");
+    }
+
+    #[test]
+    fn video_hotkey_space_consumes_one_group_action() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
+        }
+        let group = app.operator_group_view().unwrap();
+        let last_ops = |app: &App| {
+            app.show_control
+                .active()
+                .map(|active| {
+                    active
+                        .participants
+                        .values()
+                        .map(|p| p.video.last_operation)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let before = last_ops(&app);
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(key_event(egui::Key::Space, false));
+        let mut after_first = Vec::new();
+        let _ = ctx.run(raw, |ctx| {
+            app.operator_handle_video_keys(ctx, &group);
+            after_first = last_ops(&app);
+            app.operator_handle_video_keys(ctx, &group);
+        });
+        let after_second = last_ops(&app);
+        assert_ne!(before, after_first, "пробел запускает групповую команду");
+        assert_eq!(after_first, after_second, "повторная обработка того же пробела запрещена");
+    }
+
+    #[test]
+    fn video_stop_does_not_finish_group_and_close_uses_existing_contract() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a"]);
+        let (agent, show) = &handles[0];
+        send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
+        app.fleet_video_control(VideoControl::Stop, None).unwrap();
+        assert!(app.show_control.active().is_some(), "Stop не завершает мероприятие");
+        assert!(!app.show_control.active().unwrap().closing);
+        assert!(app.fleet_close_presentations());
+        assert!(app.show_control.active().unwrap().closing);
+    }
+
+    #[test]
+    fn independent_local_video_is_not_controlled_by_group() {
+        let mut app = app();
+        let handles = start_video_group_with_local(&mut app, &["agent-a"], 50);
+        let _ = handles;
+        app.session.show_gen = 77;
+        app.session.show = Some(Show {
+            id: 1,
+            page: 0,
+            pages: 1,
+            gen: 77,
+            kind: ShowKind::Video(VideoShow {
+                player: video::mock_for_tests(),
+                state: VideoState::Armed,
+                phase: VideoPhase::Ready,
+                pos: 0.0,
+                dur: 10.0,
+                muted_desired: false,
+                muted_confirmed: Some(false),
+                mute_error: None,
+                playback_error: None,
+            }),
+            opened: Instant::now(),
+            zoom: 1.0,
+            center: (0.5, 0.5),
+        });
+        app.apply_local_video_control(VideoControl::Start);
+        assert!(app.ui.status.contains("не принадлежит активной группе"));
+    }
+
+    #[test]
+    fn local_group_video_close_waits_for_confirmed_closed() {
+        let mut app = app();
+        app.session.items.push(Item {
+            id: 1,
+            name: "clip.mp4".into(),
+            kind: "ВИДЕО".into(),
+            src: std::path::PathBuf::from("clip.mp4"),
+            pdf: None,
+            pages: 1,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        let handles = start_video_group_with_local(&mut app, &[], 50);
+        assert_eq!(handles[0].1, 50);
+        app.session.show_gen = 50;
+        app.session.show = Some(Show {
+            id: 1,
+            page: 0,
+            pages: 1,
+            gen: 50,
+            kind: ShowKind::Video(VideoShow {
+                player: video::mock_for_tests(),
+                state: VideoState::Armed,
+                phase: VideoPhase::Ready,
+                pos: 0.0,
+                dur: 10.0,
+                muted_desired: false,
+                muted_confirmed: Some(false),
+                mute_error: None,
+                playback_error: None,
+            }),
+            opened: Instant::now(),
+            zoom: 1.0,
+            center: (0.5, 0.5),
+        });
+        assert!(app.local_group_video_gen().is_some());
+        app.close_show();
+        assert_eq!(app.local_video_closing.len(), 1, "локальное видео ждёт Closed");
+        assert!(app.show_control.active().is_some(), "группа ещё не подтвердила освобождение");
+        app.local_video_closed(50);
+        assert!(app.local_video_closing.is_empty());
+        assert!(app.show_control.active().is_none(), "после Closed группа завершается");
+    }
+
+    #[test]
+    fn file_ready_is_not_displayed_as_video_ready() {
+        use crate::fleet::sync::{FileStatus, MaterialAgentStatus, MaterialStatus, Snapshot};
+        let mut app = app();
+        app.session.items.push(Item {
+            id: 77,
+            name: "clip.mp4".into(),
+            kind: "ВИДЕО".into(),
+            src: std::path::PathBuf::from("clip.mp4"),
+            pdf: None,
+            pages: 1,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        app.show_control.set_local_selected(false);
+        app.show_control.set_target_selected("agent-a", true);
+        let mut record = fleet::registry::AgentRecord::new("agent-a", "Agent A");
+        record.state = AgentConnectionState::Online;
+        record.capabilities.remote_show = true;
+        record.capabilities.video = true;
+        record.capabilities.video_show = true;
+        record.capabilities.file_transfer = true;
+        app.fleet.registry.upsert(record);
+        let mut snapshot = Snapshot::default();
+        let mut agents = HashMap::new();
+        agents.insert("agent-a".into(), MaterialAgentStatus { ready: true, error: None });
+        snapshot.materials.insert(
+            "i:77".into(),
+            MaterialStatus { file: Some(video_meta()), agents },
+        );
+        snapshot.files.insert(
+            "i:77".into(),
+            FileStatus { ready: 1, total: 1, ..FileStatus::default() },
+        );
+        let readiness = app
+            .operator_material_readiness_with_snapshot(77, Some(&snapshot))
+            .unwrap();
+        assert_eq!(readiness.kind, Some(crate::material::MaterialKind::Video));
+        assert_eq!(readiness.ready, 1);
+        let handles = start_video_group(&mut app, &["agent-a"]);
+        let _ = handles;
+        let group = app.operator_group_view().unwrap();
+        assert_eq!(group.video.unwrap().ready, 0, "FileReady не является VideoReady");
+        assert_eq!(
+            video_agent_readiness(false, None, true, true, None, false).0,
+            "Agent не поддерживает удалённое видео",
+            "несовместимый Agent отображается явно"
+        );
+        assert_eq!(
+            video_agent_readiness(true, None, true, true, None, false).0,
+            "файл передан; проигрыватель будет подготовлен при запуске"
+        );
+        assert_eq!(
+            video_phase_label(VideoPhase::Ready),
+            "Готово к запуску"
+        );
+        for (state, label) in [
+            (VideoPhase::Preparing, "Подготовка"),
+            (VideoPhase::Playing, "Воспроизведение"),
+            (VideoPhase::Paused, "Пауза"),
+            (VideoPhase::Stopped, "Остановлено"),
+            (VideoPhase::Ended, "Видео завершено"),
+            (VideoPhase::Closing, "Закрытие"),
+            (VideoPhase::Closed, "Закрыто"),
+            (VideoPhase::Failed, "Ошибка"),
+        ] {
+            assert_eq!(video_phase_label(state), label);
+        }
     }
 
     #[test]

@@ -1136,6 +1136,21 @@ impl App {
         }
         if let Some(snapshot) = self.fleet_recovery_snapshot(force_closing) {
             self.active_show_store.request_critical(&snapshot)
+        } else if self
+            .show_control
+            .active()
+            .and_then(|active| active.kind)
+            == Some(crate::material::MaterialKind::Video)
+        {
+            // Восстановление видео — 6.4.4. Запуск видеопоказа не должен
+            // отменяться из-за отсутствия snapshot 7.4, но сохранённое
+            // мероприятие другого формата нужно снять, чтобы старый Continue
+            // не поднял устаревшую группу.
+            if self.active_show_store.tracking() {
+                self.active_show_store.clear_completed()
+            } else {
+                Ok(())
+            }
         } else if self.show_control.active().is_none() && self.active_show_store.tracking() {
             self.active_show_store.clear_completed()
         } else {
@@ -1809,7 +1824,7 @@ impl App {
         let group_id = next_presentation_id();
         // Прежний локальный показ закрывается только если это действительно
         // участник прежней группы, а не независимый материал.
-        let old_local_group = self.local_group_show_gen();
+        let old_local_group = self.local_group_runtime_gen();
         let previous_control = self.show_control.clone();
         let previous_chairman_hint = self.recovery_chairman_hint.clone();
         let previous_material_source = self.recovery_material_source.clone();
@@ -1864,7 +1879,13 @@ impl App {
         // Предпросмотр получает идентичность материала из проверенного FileMeta.
         // Перед экспортом SHA-256 исходника перепроверяется; если исходник
         // изменился, удалённый показ продолжается без подмены предпросмотра.
-        if let Some(item) = self.session.items.iter().find(|item| item.id == id) {
+        if kind == crate::material::MaterialKind::Video {
+            // Видео не имеет слайдового предпросмотра; прежний источник не
+            // должен попадать в подпись или запускать COM/PDF-подготовку.
+            self.preview_group_source = None;
+            self.preview_material_error = None;
+            self.preview_selected = None;
+        } else if let Some(item) = self.session.items.iter().find(|item| item.id == id) {
             self.preview_group_source = Some(crate::PreviewGroupSource {
                 sha256: file.sha256.clone(),
                 name: file.name.clone(),
@@ -1961,6 +1982,11 @@ impl App {
         }
         self.ui.status = if skipped == 0 && close_failed == 0 {
             format!("Группа {group_id}: запуск отправлен на {sent} Agent; локальный показ: {}; прежние закрытия: {close_sent}", if local { "да" } else { "нет" })
+        } else if video_unsupported > 0 {
+            format!(
+                "Группа {group_id}: отправлено {sent} Agent; не поддерживают удалённое видео: {video_unsupported}; прочие пропуски: {}; ошибок закрытия: {close_failed}",
+                skipped.saturating_sub(video_unsupported)
+            )
         } else if raster_unsupported > 0 {
             format!(
                 "Группа {group_id}: отправлено {sent} Agent; не поддерживают Raster: {raster_unsupported}; прочие пропуски: {}; ошибок закрытия: {close_failed}",
@@ -1972,34 +1998,35 @@ impl App {
         self.operator_auto_open_after_start(sent > 0 || local);
     }
 
-    fn apply_local_video_control(&mut self, control: fleet::protocol::VideoControl) {
-        let Some(show) = self.session.show.as_mut() else {
+    pub(crate) fn apply_local_video_control(&mut self, control: fleet::protocol::VideoControl) {
+        let Some(show_gen) = self.session.show.as_ref().map(|show| show.gen) else {
             self.ui.status = "Локальный видеопоказ не открыт".into();
             return;
         };
+        // Команда относится только к локальному участнику актуальной группы.
+        // Независимое локальное видео и чужое поколение не затрагиваются.
+        if self.local_group_runtime_gen() != Some(show_gen) {
+            self.ui.status = "Локальный видеопоказ не принадлежит активной группе".into();
+            return;
+        }
+        let Some(show) = self.session.show.as_mut() else { return };
         let ShowKind::Video(video) = &mut show.kind else {
             self.ui.status = "Локальный материал не является видео".into();
             return;
         };
+        // Абсолютные команды отправляются всегда: worker выполняет их в
+        // порядке поступления, а проверка прежнего VideoState теряла бы
+        // Start/Pause/Stop/Start до подтверждения события движка.
         match control {
-            fleet::protocol::VideoControl::Start => {
-                if matches!(video.state, VideoState::Armed | VideoState::Paused) {
-                    video.player.play();
-                }
-            }
-            fleet::protocol::VideoControl::Pause => {
-                if video.state == VideoState::Playing {
-                    video.player.pause();
-                }
-            }
-            fleet::protocol::VideoControl::Resume => {
-                if matches!(video.state, VideoState::Armed | VideoState::Paused) {
-                    video.player.resume();
-                }
-            }
+            fleet::protocol::VideoControl::Start => video.player.play(),
+            fleet::protocol::VideoControl::Pause => video.player.pause(),
+            fleet::protocol::VideoControl::Resume => video.player.resume(),
             fleet::protocol::VideoControl::Stop => video.player.stop(),
             fleet::protocol::VideoControl::Restart => video.player.restart(),
-            fleet::protocol::VideoControl::SetMuted(muted) => video.player.set_muted(muted),
+            fleet::protocol::VideoControl::SetMuted(muted) => {
+                video.muted_desired = muted;
+                video.player.set_muted(muted);
+            }
         }
         self.session.dirty = true;
     }
@@ -2092,7 +2119,7 @@ impl App {
             return true;
         }
         let previous_control = self.show_control.clone();
-        let local_group = self.local_group_show_gen();
+        let local_group = self.local_group_runtime_gen();
         let plan = self.show_control.close_active();
         if let Err(error) = self.fleet_recovery_save_critical(true) {
             // Ни local Close, ни команды Agent не отправлены: старая группа
@@ -2136,14 +2163,37 @@ impl App {
         true
     }
 
-    /// Поколение локального показа, который принадлежит активной группе.
-    /// Материал сверяется по SHA-256, когда снимок синхронизации доступен;
-    /// сама generation уникальна и не переиспользуется новым показом.
-    pub(crate) fn local_group_show_gen(&self) -> Option<u64> {
-        let show = self.session.show.as_ref().filter(|show| Show::is_ppt(show))?;
+    /// Поколение локального показа, который принадлежит активной группе:
+    /// видео и PowerPoint. Материал сверяется по SHA-256, когда снимок
+    /// синхронизации доступен; generation уникальна и не переиспользуется.
+    pub(crate) fn local_group_runtime_gen(&self) -> Option<u64> {
+        let show = self.session.show.as_ref()?;
         let active = self.show_control.active()?;
         let local = active.participants.get(show_coordinator::LOCAL_TARGET)?;
         if local.show_id != show.gen {
+            return None;
+        }
+        if active.kind == Some(crate::material::MaterialKind::Video) {
+            let item_kind = self
+                .session
+                .items
+                .iter()
+                .find(|item| item.id == show.id)
+                .and_then(|item| {
+                    crate::material::MaterialKind::from_name(&item.name)
+                        .or_else(|| crate::material::MaterialKind::from_path(&item.src))
+                });
+            if item_kind != Some(crate::material::MaterialKind::Video)
+                || !matches!(show.kind, ShowKind::Video(_))
+            {
+                return None;
+            }
+            return Some(show.gen);
+        }
+        // PDF/изображения сохраняют прежнюю локальную семантику; групповой
+        // контракт 6.4.3 касается только видео (PowerPoint уже использовал
+        // COM-переходы).
+        if !show.is_ppt() {
             return None;
         }
         let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else {
@@ -2155,6 +2205,55 @@ impl App {
                 .eq_ignore_ascii_case(&active.material.sha256)
                 .then_some(show.gen),
             None => Some(show.gen),
+        }
+    }
+
+    /// Поколение локального показа, который принадлежит активной группе.
+    /// Оставлено для COM-переходов PowerPoint.
+    pub(crate) fn local_group_show_gen(&self) -> Option<u64> {
+        self.session.show.as_ref().filter(|show| Show::is_ppt(show))?;
+        self.local_group_runtime_gen()
+    }
+
+    /// Поколение локального участника группы, если это видео. Отдельная
+    /// проверка не даёт ветке PowerPoint принять видео за слайд-шоу.
+    pub(crate) fn local_group_video_gen(&self) -> Option<u64> {
+        self.session
+            .show
+            .as_ref()
+            .filter(|show| matches!(show.kind, ShowKind::Video(_)))?;
+        self.local_group_runtime_gen()
+    }
+
+    /// Освобождение локального видео подтверждено worker-потоком.
+    pub(crate) fn local_video_closed(&mut self, show_id: u64) {
+        let Some(index) = self
+            .local_video_closing
+            .iter()
+            .position(|(gen, _)| *gen == show_id)
+        else {
+            return;
+        };
+        let (_, player) = self.local_video_closing.remove(index);
+        drop(player);
+        let active_closing = self.show_control.active().is_some_and(|active| active.closing);
+        if self
+            .show_control
+            .active()
+            .is_some_and(|active| {
+                active
+                    .participants
+                    .get(show_coordinator::LOCAL_TARGET)
+                    .is_some_and(|local| local.show_id == show_id)
+            })
+        {
+            if active_closing {
+                self.show_control.confirm_local_closed(show_id);
+            } else {
+                self.show_control.local_ended(show_id);
+            }
+        } else if self.show_control.has_retired_local(show_id) {
+            self.show_control.confirm_local_closed(show_id);
         }
     }
 
@@ -2173,7 +2272,7 @@ impl App {
             return false;
         }
         match self.session.show.as_ref() {
-            Some(show) => self.local_group_show_gen() == Some(show.gen),
+            Some(show) => self.local_group_runtime_gen() == Some(show.gen),
             None => true,
         }
     }
@@ -3067,7 +3166,18 @@ impl App {
         self.dispatch_navigation_plan(transition_nav);
         self.fleet_display_transition_tick();
         let active_closing = self.show_control.active().is_some_and(|active| active.closing);
-        if let Some(gen) = self.local_group_show_gen() {
+        if let Some(gen) = self.local_group_video_gen() {
+            let material_sha = self
+                .show_control
+                .active()
+                .map(|active| active.material.sha256.clone());
+            if let (Some(sha), Some(show)) = (material_sha.as_deref(), self.session.show.as_ref()) {
+                if let ShowKind::Video(video) = &show.kind {
+                    self.show_control
+                        .on_local_video_status(gen, video.protocol_status(gen, sha));
+                }
+            }
+        } else if let Some(gen) = self.local_group_show_gen() {
             let (phase, pages) = self.session.show.as_ref().map_or(
                 (fleet::protocol::PresentationPhase::Preparing, 1),
                 |show| {

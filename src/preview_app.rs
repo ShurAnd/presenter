@@ -695,7 +695,13 @@ impl App {
                             self.preview.set_target(target);
                         }
                         self.preview_material_error = None;
-                        self.ui.status = format!("Предпросмотр группы: «{name}»");
+                        if self
+                            .show_control
+                            .active()
+                            .is_none_or(|active| active.kind != Some(crate::material::MaterialKind::Video))
+                        {
+                            self.ui.status = format!("Предпросмотр группы: «{name}»");
+                        }
                     }
                     PreviewHashPurpose::Diagnostic { item_id } => {
                         if self.show_control.active().is_some() || self.preview_selected != Some(*item_id) {

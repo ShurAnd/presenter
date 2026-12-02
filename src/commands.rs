@@ -206,7 +206,17 @@ impl App {
                             let _ = tx.send(Out::Video { gen, ev });
                             ctx.request_repaint();
                         });
-                        ShowKind::Video(VideoShow { player, state: VideoState::Loading, pos: 0.0, dur: 0.0 })
+                        ShowKind::Video(VideoShow {
+                            player,
+                            state: VideoState::Loading,
+                            phase: crate::fleet::protocol::VideoPhase::Preparing,
+                            pos: 0.0,
+                            dur: 0.0,
+                            muted_desired: false,
+                            muted_confirmed: None,
+                            mute_error: None,
+                            playback_error: None,
+                        })
                     }
                     None => {
                         // Сам PowerPoint запускает координатор PptPhase: только после
@@ -478,7 +488,7 @@ impl App {
     pub(crate) fn close_show(&mut self) {
         // Принадлежность локального показа группе проверяется до снятия
         // session.show: посторонний материал группа не закрывает и не завершает.
-        let group_local_gen = self.local_group_show_gen();
+        let group_local_gen = self.local_group_runtime_gen();
         let group_closing = self.show_control.active().is_some_and(|active| active.closing);
         if let Some(s) = self.session.show.take() {
             let was_group_local = group_local_gen == Some(s.gen);
@@ -516,6 +526,15 @@ impl App {
                     // Прежний локальный показ, заменённый новым материалом.
                     self.show_control.confirm_local_closed(s.gen);
                 }
+            } else if matches!(s.kind, ShowKind::Video(_))
+                && (was_group_local || was_retired_local)
+            {
+                // Локальный Video worker подтверждает освобождение событием
+                // Closed. До него группа остаётся в Closing, а не выдаёт
+                // успешное завершение.
+                let ShowKind::Video(v) = s.kind else { unreachable!() };
+                v.player.close();
+                self.local_video_closing.push((s.gen, v.player));
             } else if was_group_local {
                 if group_closing {
                     self.show_control.confirm_local_closed(s.gen);
@@ -1716,11 +1735,28 @@ impl App {
                 }
                 Out::Health(h) => self.net.local_health = Some(h),
                 Out::Video { gen, ev } => {
-                    let Some(s) = self.session.show.as_mut().filter(|s| s.gen == gen) else { continue };
+                    let group_local = self.local_group_runtime_gen() == Some(gen);
+                    let group_sha = group_local
+                        .then(|| {
+                            self.show_control
+                                .active()
+                                .map(|active| active.material.sha256.clone())
+                        })
+                        .flatten();
+                    let Some(s) = self.session.show.as_mut().filter(|s| s.gen == gen) else {
+                        if matches!(ev, video::VideoEvent::Closed) {
+                            // Освобождение локального участника группы: только
+                            // фактический Closed снимает ожидание закрытия.
+                            self.local_video_closed(gen);
+                        }
+                        continue;
+                    };
                     let ShowKind::Video(v) = &mut s.kind else { continue };
+                    use crate::fleet::protocol::VideoPhase;
                     match ev {
                         video::VideoEvent::Ready(dur) => {
                             v.state = VideoState::Armed;
+                            v.phase = VideoPhase::Ready;
                             v.dur = dur;
                             self.session.dirty = true;
                         }
@@ -1735,22 +1771,46 @@ impl App {
                                 self.session.dirty = true;
                             }
                             (v.pos, v.dur, v.state) = (pos, dur, state);
+                            v.phase = if playing {
+                                VideoPhase::Playing
+                            } else if matches!(v.phase, VideoPhase::Playing | VideoPhase::Paused) {
+                                VideoPhase::Paused
+                            } else {
+                                v.phase
+                            };
                         }
                         // Доиграло — на экране фон, а видео остаётся загруженным, в начале:
                         // пробел или «Старт» запускают его снова сразу. Закрыть — «Закрыть показ».
                         video::VideoEvent::Ended => {
-                            (v.state, v.pos) = (VideoState::Armed, 0.0);
+                            (v.state, v.pos, v.phase) = (VideoState::Armed, 0.0, VideoPhase::Ended);
                             self.ui.status = "Видео доиграло — снова готово к запуску (пробел или «Старт»)".into();
                             self.session.dirty = true;
                         }
-                        // Абсолютные Stop/Mute/Closed используются Agent VideoRuntime;
-                        // Classic не отправляет Stop и не показывает отдельный mute.
                         video::VideoEvent::Stopped => {
-                            (v.state, v.pos) = (VideoState::Armed, 0.0);
+                            (v.state, v.pos, v.phase) = (VideoState::Armed, 0.0, VideoPhase::Stopped);
                             self.session.dirty = true;
                         }
-                        video::VideoEvent::Mute { .. } | video::VideoEvent::Closed => {}
+                        video::VideoEvent::Mute { desired, confirmed, error } => {
+                            v.muted_desired = desired;
+                            v.muted_confirmed = confirmed;
+                            v.mute_error = error;
+                            self.session.dirty = true;
+                        }
+                        video::VideoEvent::Closed => {
+                            v.phase = VideoPhase::Closed;
+                            self.session.dirty = true;
+                        }
                         video::VideoEvent::Error(e) => {
+                            v.phase = VideoPhase::Failed;
+                            v.playback_error = Some(e.clone());
+                            if let Some(sha) = group_sha.as_deref() {
+                                // Статус ошибки отправляем до удаления show:
+                                // групповой видеопульт не должен потерять причину.
+                                self.show_control.on_local_video_status(
+                                    gen,
+                                    v.protocol_status(gen, sha),
+                                );
+                            }
                             self.close_show();
                             self.ui.status = format!("Видео: {e}");
                             self.session.dirty = true;

@@ -705,6 +705,8 @@ impl App {
             let (name, kind, target, total, closing) = group.as_ref().unwrap();
             let summary = if *kind == Some(material::MaterialKind::Image) {
                 format!("{} «{name}» · изображение", if *closing { "Закрытие группы" } else { "Группа" })
+            } else if *kind == Some(material::MaterialKind::Video) {
+                format!("{} «{name}» · видео", if *closing { "Закрытие группы" } else { "Группа" })
             } else {
                 format!(
                     "{} «{name}» · {} {target} / {}",

@@ -489,6 +489,10 @@ impl VideoPhase {
 pub struct VideoStatus {
     #[serde(default)]
     pub generation: u64,
+    /// SHA-256 материала, к которому относится runtime (6.4.3). Старые
+    /// сообщения не содержат поле и проверяются по внешнему статусу.
+    #[serde(default)]
+    pub material_sha256: String,
     #[serde(default)]
     pub state: VideoPhase,
     #[serde(default)]
@@ -1254,6 +1258,7 @@ mod raster_protocol_tests {
         status.phase = PresentationPhase::Shown;
         status.video = Some(VideoStatus {
             generation: 3,
+            material_sha256: "b".repeat(64),
             state: VideoPhase::Playing,
             duration: Some(120.0),
             position: Some(12.5),

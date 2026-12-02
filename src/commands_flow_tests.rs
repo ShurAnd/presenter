@@ -191,6 +191,7 @@ pub(crate) fn test_app() -> App {
         preview_lab_auto: false,
         preview_hash_seq: 0,
         preview_cache_error: None,
+        local_video_closing: Vec::new(),
     }
 }
 
@@ -1981,7 +1982,14 @@ fn stage8_video(app: &mut App, id: u64) {
         id, page: 0, pages: 1, gen: app.session.show_gen,
         kind: ShowKind::Video(VideoShow {
             player: video::mock_for_tests(),
-            state: VideoState::Loading, pos: 0.0, dur: 0.0,
+            state: VideoState::Loading,
+            phase: crate::fleet::protocol::VideoPhase::Preparing,
+            pos: 0.0,
+            dur: 0.0,
+            muted_desired: false,
+            muted_confirmed: None,
+            mute_error: None,
+            playback_error: None,
         }),
         opened: Instant::now(), zoom: 1.0, center: (0.5, 0.5),
     });
@@ -2173,6 +2181,157 @@ fn stage8_video_playing_and_paused_follow_position_events() {
     let v = a.local_state().video.unwrap();
     assert_eq!(v.state, VideoState::Playing);
     assert_eq!(v.pos, 26);
+}
+
+#[test]
+fn stage642_video_status_distinguishes_ready_stopped_and_ended() {
+    let mut a = test_app();
+    stage8_video(&mut a, 22);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(30.0) });
+    let phase = |a: &App| match &a.session.show.as_ref().unwrap().kind {
+        ShowKind::Video(v) => v.phase,
+        _ => panic!("Video expected"),
+    };
+    assert_eq!(phase(&a), fleet::protocol::VideoPhase::Ready);
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Stopped });
+    assert_eq!(phase(&a), fleet::protocol::VideoPhase::Stopped);
+    assert_eq!(a.session.show.as_ref().unwrap().video().unwrap().state, VideoState::Armed);
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ended });
+    assert_eq!(phase(&a), fleet::protocol::VideoPhase::Ended);
+    let v = a.session.show.as_ref().unwrap().video().unwrap();
+    assert_eq!(v.pos, 0.0);
+    assert_eq!(v.state, VideoState::Armed, "Classic по-прежнему Armed после Ended");
+}
+
+#[test]
+fn stage642_local_video_mute_event_is_kept_for_group_status() {
+    let mut a = test_app();
+    stage8_video(&mut a, 22);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Video {
+        gen,
+        ev: video::VideoEvent::Mute {
+            desired: true,
+            confirmed: Some(true),
+            error: None,
+        },
+    });
+    let v = a.session.show.as_ref().unwrap().video().unwrap();
+    assert!(v.muted_desired);
+    assert_eq!(v.muted_confirmed, Some(true));
+    assert!(a.session.dirty);
+}
+
+#[test]
+fn stage642_local_video_group_tick_feeds_actual_status_to_coordinator() {
+    let mut a = test_app();
+    a.session.items.push(Item {
+        id: 1,
+        name: "clip.mp4".into(),
+        kind: "ВИДЕО".into(),
+        src: PathBuf::from("clip.mp4"),
+        pdf: None,
+        pages: 1,
+        status: Status::Ready,
+        slides: None,
+        repeat: false,
+        linked: Vec::new(),
+    });
+    stage8_video(&mut a, 1);
+    let gen = a.session.show_gen;
+    let plan = a.show_control.start(
+        700,
+        fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "clip.mp4".into() },
+        vec![show_coordinator::ParticipantSeed {
+            agent_id: show_coordinator::LOCAL_TARGET.into(),
+            session_id: 0,
+            show_id: gen,
+            slide_sync: true,
+            chairman_control: false,
+            raster_show: false,
+            chairman_ack: false,
+        }],
+    );
+    assert!(plan.close.is_empty());
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(10.0) });
+    a.show_control_tick();
+    let video = a.show_control.video_status(show_coordinator::LOCAL_TARGET).unwrap();
+    assert_eq!(video.state, fleet::protocol::VideoPhase::Ready);
+    assert_eq!(video.material_sha256, "a".repeat(64));
+    assert_eq!(
+        a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET].phase,
+        fleet::protocol::PresentationPhase::Shown
+    );
+    stage8_out(&mut a, Out::Video {
+        gen,
+        ev: video::VideoEvent::Mute {
+            desired: true,
+            confirmed: Some(true),
+            error: None,
+        },
+    });
+    a.show_control_tick();
+    let video = a.show_control.video_status(show_coordinator::LOCAL_TARGET).unwrap();
+    assert_eq!(video.muted_confirmed, Some(true));
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Stopped });
+    a.show_control_tick();
+    let video = a.show_control.video_status(show_coordinator::LOCAL_TARGET).unwrap();
+    assert_eq!(video.state, fleet::protocol::VideoPhase::Stopped);
+    assert!(a.show_control.active().is_some(), "Stop не завершает группу");
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ended });
+    a.show_control_tick();
+    let video = a.show_control.video_status(show_coordinator::LOCAL_TARGET).unwrap();
+    assert_eq!(video.state, fleet::protocol::VideoPhase::Ended);
+    assert!(a.show_control.active().is_some(), "Ended не завершает группу");
+}
+
+#[test]
+fn stage642_local_video_group_commands_require_group_ownership() {
+    let mut a = test_app();
+    a.session.items.push(Item {
+        id: 1,
+        name: "clip.mp4".into(),
+        kind: "ВИДЕО".into(),
+        src: PathBuf::from("clip.mp4"),
+        pdf: None,
+        pages: 1,
+        status: Status::Ready,
+        slides: None,
+        repeat: false,
+        linked: Vec::new(),
+    });
+    stage8_video(&mut a, 1);
+    let gen = a.session.show_gen;
+    a.show_control.start(
+        700,
+        fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "clip.mp4".into() },
+        vec![show_coordinator::ParticipantSeed {
+            agent_id: show_coordinator::LOCAL_TARGET.into(),
+            session_id: 0,
+            show_id: gen,
+            slide_sync: true,
+            chairman_control: false,
+            raster_show: false,
+            chairman_ack: false,
+        }],
+    );
+    for control in [
+        fleet::protocol::VideoControl::Start,
+        fleet::protocol::VideoControl::Pause,
+        fleet::protocol::VideoControl::Resume,
+        fleet::protocol::VideoControl::Stop,
+        fleet::protocol::VideoControl::Restart,
+        fleet::protocol::VideoControl::SetMuted(true),
+    ] {
+        a.apply_local_video_control(control);
+        assert!(a.session.dirty);
+    }
+    // Другой локальный материал не получает групповые команды.
+    a.session.show.as_mut().unwrap().gen = gen + 1;
+    a.ui.status.clear();
+    a.apply_local_video_control(fleet::protocol::VideoControl::Pause);
+    assert!(a.ui.status.contains("не принадлежит активной группе"));
 }
 
 #[test]

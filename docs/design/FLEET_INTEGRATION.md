@@ -599,7 +599,9 @@ Open/Close, но не получает GoToSlide. Новый Agent не отпр
   использует существующий `Open` с `FileMeta` видео. `Toggle` и `GoToSlide` для
   видео не используются.
 - `PresentationStatus.video: Option<VideoStatus>` содержит поколение, состояние,
-  длительность/позицию (диагностика), desired/confirmed mute и ошибки. Поле
+  длительность/позицию (диагностика), desired/confirmed mute и ошибки. С 6.4.3
+  добавлено совместимое `material_sha256` (`serde(default)`), чтобы Controller
+  проверял принадлежность фактического runtime текущему материалу. Поле
   отсутствует у старых Agent; старый Controller игнорирует неизвестное поле.
 - Команда привязана к `session_id`, `show_id`, `operation_id` и проверяется
   текущей авторизованной сессией. Повторные/старые `VideoControl` отсекаются

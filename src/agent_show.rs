@@ -1536,6 +1536,7 @@ impl AgentShow {
         if kind == MaterialKind::Video {
             let video = self.status.video.get_or_insert_with(|| crate::fleet::protocol::VideoStatus {
                 generation: current.com_gen,
+                material_sha256: current.file.sha256.clone(),
                 state: crate::fleet::protocol::VideoPhase::Closing,
                 duration: None,
                 position: None,
@@ -2233,6 +2234,7 @@ impl AgentShow {
         use crate::fleet::protocol::VideoPhase as P;
         crate::fleet::protocol::VideoStatus {
             generation: status.generation,
+            material_sha256: status.material_sha256.clone(),
             state: match status.state {
                 S::Preparing => P::Preparing,
                 S::Ready => P::Ready,

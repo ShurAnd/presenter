@@ -398,9 +398,33 @@ enum ShowKind {
 
 struct VideoShow {
     player: video::Video,
+    /// Классическое состояние списка материалов; не заменяет групповую фазу.
     state: VideoState,
+    /// Фактическая фаза для группового видеопульта: Ready/Stopped/Ended
+    /// различаются, хотя Classic показывает Armed.
+    phase: crate::fleet::protocol::VideoPhase,
     pos: f64,
     dur: f64,
+    muted_desired: bool,
+    muted_confirmed: Option<bool>,
+    mute_error: Option<String>,
+    playback_error: Option<String>,
+}
+
+impl VideoShow {
+    fn protocol_status(&self, generation: u64, material_sha256: &str) -> crate::fleet::protocol::VideoStatus {
+        crate::fleet::protocol::VideoStatus {
+            generation,
+            material_sha256: material_sha256.to_string(),
+            state: self.phase,
+            duration: (self.dur > 0.0).then_some(self.dur),
+            position: (self.dur > 0.0 || self.pos > 0.0).then_some(self.pos),
+            muted_desired: self.muted_desired,
+            muted_confirmed: self.muted_confirmed,
+            mute_error: self.mute_error.clone(),
+            playback_error: self.playback_error.clone(),
+        }
+    }
 }
 
 /// Показ PowerPoint запускается за сценой и выходит на экран, только когда готов.
@@ -955,6 +979,10 @@ struct App {
     preview_hash_seq: u64,
     /// Ошибка открытия дискового кэша предпросмотра.
     preview_cache_error: Option<String>,
+    /// Локальные видео-проигрыватели группы, ожидающие фактического `Closed`
+    /// после Close. Пока элемент здесь, закрытие группы не считается
+    /// подтверждённым.
+    local_video_closing: Vec<(u64, video::Video)>,
 }
 
 /// Фоновое вычисление SHA-256 выбранного материала для диагностики.
@@ -1270,6 +1298,7 @@ impl App {
             preview_lab_auto: false,
             preview_hash_seq: 0,
             preview_cache_error,
+            local_video_closing: Vec::new(),
         };
         // Постоянная TLS-идентичность и реестр доверия нужны только Controller.
         if app.mode == fleet::AppMode::Controller {

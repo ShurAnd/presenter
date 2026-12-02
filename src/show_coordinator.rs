@@ -1662,29 +1662,54 @@ impl ShowCoordinator {
             if only.is_some_and(|id| id != participant.agent_id) {
                 continue;
             }
+            let video = participant.video.status.as_ref();
+            let mute_safe = !participant.video.desired_muted
+                || video.is_some_and(|status| status.muted_confirmed == Some(true));
             if participant.agent_id == LOCAL_TARGET {
                 if let crate::fleet::protocol::VideoControl::SetMuted(value) = control {
                     participant.video.desired_muted = value;
                 }
+                let play_command = matches!(
+                    control,
+                    crate::fleet::protocol::VideoControl::Start
+                        | crate::fleet::protocol::VideoControl::Resume
+                );
+                if play_command && !mute_safe {
+                    // Не запускаем звук вопреки выбранному mute: ждём
+                    // подтверждения движка, оператор увидит причину.
+                    participant.error =
+                        Some("ожидается подтверждение отключения звука".into());
+                    continue;
+                }
+                participant.error = None;
                 plan.local_video = Some(control);
                 continue;
             }
-            let video = participant.video.status.as_ref();
             let eligible = match control {
-                crate::fleet::protocol::VideoControl::Start => {
-                    video.is_some_and(|status| status.state.is_ready())
+                crate::fleet::protocol::VideoControl::Start
+                | crate::fleet::protocol::VideoControl::Resume => {
+                    !participant.video.desired_muted
+                        || video.is_some_and(|status| status.muted_confirmed == Some(true))
                 }
-                crate::fleet::protocol::VideoControl::SetMuted(_) => {
-                    video.is_some() && participant.phase != PresentationPhase::Idle
-                }
-                _ => video.is_some() && participant.phase != PresentationPhase::Idle,
-            };
+                _ => true,
+            } && video.is_some()
+                && participant.phase != PresentationPhase::Idle
+                && match control {
+                    crate::fleet::protocol::VideoControl::Start => {
+                        video.is_some_and(|status| status.state.is_ready())
+                    }
+                    _ => true,
+                };
             if !participant.online || !eligible {
                 if let crate::fleet::protocol::VideoControl::SetMuted(value) = control {
                     participant.video.desired_muted = value;
                 }
                 if !eligible && participant.online {
-                    participant.error = Some("видео ещё не готово".into());
+                    participant.error = Some(if !mute_safe {
+                        "ожидается подтверждение отключения звука".into()
+                    } else {
+                        "видео ещё не готово".into()
+                    });
                 }
                 continue;
             }
@@ -1698,7 +1723,11 @@ impl ShowCoordinator {
             plan.video.push(VideoGroupCommand {
                 agent_id: participant.agent_id.clone(),
                 session_id: participant.session_id,
-                show_id: participant.show_id.max(group_show_id),
+                show_id: if participant.show_id != 0 {
+                    participant.show_id
+                } else {
+                    group_show_id
+                },
                 operation_id,
                 control
             });
@@ -1848,6 +1877,16 @@ impl ShowCoordinator {
                 .is_some_and(|file| file.sha256 != active.material.sha256)
         {
             // Статус другого материала не должен подменять текущий видеопоказ.
+            return plan;
+        }
+        if status.phase != PresentationPhase::Idle
+            && status.video.as_ref().is_some_and(|video| {
+                !video.material_sha256.is_empty()
+                    && !video
+                        .material_sha256
+                        .eq_ignore_ascii_case(&active.material.sha256)
+            })
+        {
             return plan;
         }
         if participant.session_id != status.session_id && !status.confirmed {
@@ -4292,6 +4331,61 @@ impl ShowCoordinator {
                 local.error.get_or_insert_with(|| "локальная позиция PowerPoint не подтверждена".into());
             }
         }
+    }
+
+    /// Фактическое состояние локального видеопроигрывателя группы. Позиция
+    /// используется только для отображения; SHA-256 и generation не дают
+    /// независимому или устаревшему локальному показу подменить участника.
+    pub fn on_local_video_status(&mut self, show_id: u64, video: crate::fleet::protocol::VideoStatus) {
+        let Some(active) = self.active.as_mut() else { return };
+        if active.kind != Some(MaterialKind::Video) {
+            return;
+        }
+        let material_sha = active.material.sha256.clone();
+        let Some(local) = active.participants.get_mut(LOCAL_TARGET) else { return };
+        if local.show_id != show_id {
+            return;
+        }
+        if video.generation != 0 && video.generation != show_id {
+            return;
+        }
+        if !video.material_sha256.is_empty()
+            && !video.material_sha256.eq_ignore_ascii_case(&material_sha)
+        {
+            return;
+        }
+        use crate::fleet::protocol::VideoPhase;
+        local.phase = match video.state {
+            VideoPhase::Preparing => PresentationPhase::Preparing,
+            VideoPhase::Ready
+            | VideoPhase::Playing
+            | VideoPhase::Paused
+            | VideoPhase::Stopped
+            | VideoPhase::Ended => PresentationPhase::Shown,
+            VideoPhase::Closing => PresentationPhase::Closing,
+            VideoPhase::Closed => PresentationPhase::Idle,
+            VideoPhase::Failed => PresentationPhase::Failed,
+        };
+        local.online = true;
+        local.actual_show_id = Some(show_id);
+        local.actual_material = Some(active.material.clone());
+        local.actual_display_mode = Some(DisplayMode::Native);
+        local.current_position = None;
+        local.total_slides = None;
+        local.focus = PresentationFocus::NotApplicable;
+        local.last_status_error = video.playback_error.clone().or_else(|| video.mute_error.clone());
+        local.error = video.playback_error.clone();
+        if let Some(confirmed) = video.muted_confirmed {
+            if local.video.muted_pending == Some(confirmed)
+                || local.video.desired_muted == confirmed
+            {
+                local.video.muted_pending = None;
+            }
+        }
+        if video.state == VideoPhase::Playing {
+            active.started_at.get_or_insert(Instant::now());
+        }
+        local.video.status = Some(video);
     }
 
     pub fn on_local_focus(&mut self, focus: PresentationFocus) {
@@ -8930,6 +9024,7 @@ mod tests {
         status.state_seq = seq;
         status.video = Some(crate::fleet::protocol::VideoStatus {
             generation: 1,
+            material_sha256: video_file().sha256,
             state,
             duration: Some(10.0),
             position: Some(0.0),
@@ -8946,7 +9041,9 @@ mod tests {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start(1, video_file(), vec![seed("a", 10), seed("b", 20)]);
+        // group_id намеренно больше show_id участников: команда должна идти
+        // на фактически открытый show_id Agent, а не на групповой счётчик.
+        c.start(5000, video_file(), vec![seed("a", 10), seed("b", 20)]);
         assert_eq!(c.active().unwrap().kind, Some(MaterialKind::Video));
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::NotApplicable);
         c.on_status("a", &video_status(10, VideoPhase::Ready, 1), now);
@@ -9007,6 +9104,85 @@ mod tests {
         assert_eq!(plan.video.len(), 1);
         assert_eq!(plan.video[0].control, VideoControl::SetMuted(true));
         assert_eq!(plan.video[0].agent_id, "b");
+    }
+
+    #[test]
+    fn stage643_video_start_waits_for_confirmed_mute() {
+        use crate::fleet::protocol::{VideoControl, VideoPhase};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, video_file(), vec![seed("a", 10), seed("b", 20)]);
+        let mut ready = video_status(10, VideoPhase::Ready, 1);
+        ready.video.as_mut().unwrap().muted_confirmed = Some(false);
+        c.on_status("a", &ready, now);
+        let mut ready_b = video_status(20, VideoPhase::Ready, 1);
+        ready_b.video.as_mut().unwrap().muted_confirmed = None;
+        c.on_status("b", &ready_b, now);
+        let mut id = 9200;
+        let mut next = || { id += 1; id };
+        c.video_set_muted_all(true, &mut next).unwrap();
+        let plan = c.video_control_all(VideoControl::Start, &mut next).unwrap();
+        assert!(plan.video.is_empty(), "Start не отправляется до подтверждения mute");
+        assert!(c.active().unwrap().participants["a"].error.is_some());
+        let mut muted = video_status(10, VideoPhase::Ready, 2);
+        muted.video.as_mut().unwrap().muted_confirmed = Some(true);
+        c.on_status("a", &muted, now);
+        let plan = c.video_control_all(VideoControl::Start, &mut next).unwrap();
+        assert_eq!(plan.video.len(), 1);
+        assert_eq!(plan.video[0].agent_id, "a");
+        assert_eq!(plan.video[0].control, VideoControl::Start);
+    }
+
+    #[test]
+    fn stage643_local_video_status_rejects_other_material_and_generation() {
+        use crate::fleet::protocol::{VideoPhase, VideoStatus};
+        let mut c = ShowCoordinator::default();
+        c.start(
+            1,
+            video_file(),
+            vec![ParticipantSeed {
+                agent_id: LOCAL_TARGET.into(),
+                session_id: 0,
+                show_id: 50,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false
+            }]
+        );
+        let other = VideoStatus {
+            generation: 50,
+            material_sha256: "f".repeat(64),
+            state: VideoPhase::Playing,
+            duration: Some(10.0),
+            position: Some(1.0),
+            muted_desired: false,
+            muted_confirmed: Some(false),
+            mute_error: None,
+            playback_error: None
+        };
+        c.on_local_video_status(50, other.clone());
+        assert!(c.video_status(LOCAL_TARGET).is_none());
+        let mut wrong_gen = other.clone();
+        wrong_gen.material_sha256 = video_file().sha256.clone();
+        wrong_gen.generation = 49;
+        c.on_local_video_status(50, wrong_gen);
+        assert!(c.video_status(LOCAL_TARGET).is_none());
+        let valid = VideoStatus {
+            generation: 50,
+            material_sha256: video_file().sha256.clone(),
+            state: VideoPhase::Stopped,
+            ..other
+        };
+        c.on_local_video_status(50, valid);
+        assert_eq!(
+            c.video_status(LOCAL_TARGET).map(|status| status.state),
+            Some(VideoPhase::Stopped)
+        );
+        assert_eq!(
+            c.active().unwrap().participants[LOCAL_TARGET].phase,
+            PresentationPhase::Shown
+        );
     }
 
     #[test]
