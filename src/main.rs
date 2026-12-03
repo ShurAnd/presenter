@@ -22,6 +22,7 @@ mod network;
 mod pdf_preview;
 mod player;
 mod ppt;
+mod ppt_host;
 mod pptx_analysis;
 mod pptx_analysis_app;
 mod preview;
