@@ -593,6 +593,107 @@ fn unique_slideshow_window(pid: u32, filename: &str, windows: &[(isize, u32, Str
     if matching.next().is_some() { 0 } else { first }
 }
 
+/// Состояние конкретного окна показа после Close. Повторно использованный
+/// HWND (другой PID/класс/заголовок) не доказывает, что старое слайд-шоу живо.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlideshowCloseState {
+    Gone,
+    Reused,
+    Hidden,
+    Showing,
+}
+
+#[cfg(any(windows, test))]
+fn classify_slideshow_close(
+    alive: bool,
+    same_pid: bool,
+    same_class: bool,
+    title_matches: bool,
+    visible: bool,
+) -> SlideshowCloseState {
+    if !alive {
+        SlideshowCloseState::Gone
+    } else if !same_pid || !same_class || !title_matches {
+        SlideshowCloseState::Reused
+    } else if !visible {
+        SlideshowCloseState::Hidden
+    } else {
+        SlideshowCloseState::Showing
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlideshowIdentity {
+    hwnd: isize,
+    pid: u32,
+    class: String,
+}
+
+#[cfg(windows)]
+impl SlideshowIdentity {
+    fn capture(hwnd: isize) -> Option<Self> {
+        if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 {
+            return None;
+        }
+        let mut class = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        if n <= 0 {
+            return None;
+        }
+        Some(Self {
+            hwnd,
+            pid,
+            class: String::from_utf16_lossy(&class[..n as usize]),
+        })
+    }
+
+    fn close_state(&self, doc_name: &str) -> SlideshowCloseState {
+        let alive = unsafe { IsWindow(self.hwnd) } != 0;
+        let mut pid = 0u32;
+        if alive {
+            unsafe {
+                GetWindowThreadProcessId(self.hwnd, &mut pid);
+            }
+        }
+        let class = if alive {
+            let mut class = [0u16; 128];
+            let n = unsafe { GetClassNameW(self.hwnd, class.as_mut_ptr(), class.len() as i32) };
+            if n > 0 {
+                Some(String::from_utf16_lossy(&class[..n as usize]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let title_matches = if class.as_deref() == Some("PPTFrameClass") && !doc_name.is_empty() {
+            let mut title = [0u16; 1024];
+            let n = unsafe {
+                GetWindowTextW(self.hwnd, title.as_mut_ptr(), title.len() as i32).max(0) as usize
+            };
+            windowed_slideshow_title(&String::from_utf16_lossy(&title[..n]), doc_name)
+        } else {
+            true
+        };
+        classify_slideshow_close(
+            alive,
+            pid == self.pid,
+            class.as_deref() == Some(self.class.as_str()),
+            title_matches,
+            alive && unsafe { IsWindowVisible(self.hwnd) } != 0,
+        )
+    }
+}
+
 #[cfg(windows)]
 fn slideshow_window_for_process(pid: u32, filename: &str) -> isize {
     if pid == 0 { return 0; }
@@ -685,6 +786,36 @@ mod slideshow_handle_tests {
         ]), 0);
         assert_eq!(unique_slideshow_window(42, "deck.pptx", &[window(0, 42, "screenClass", "")]), 0);
         assert_eq!(unique_slideshow_window(42, "deck.pptx", &[]), 0);
+    }
+
+    #[test]
+    fn close_confirmation_distinguishes_gone_reused_hidden_and_showing() {
+        use super::{classify_slideshow_close, SlideshowCloseState};
+        assert_eq!(
+            classify_slideshow_close(true, true, true, true, true),
+            SlideshowCloseState::Showing
+        );
+        assert_eq!(
+            classify_slideshow_close(true, true, true, true, false),
+            SlideshowCloseState::Hidden
+        );
+        assert_eq!(
+            classify_slideshow_close(true, false, true, true, true),
+            SlideshowCloseState::Reused,
+            "тот же HWND у другого процесса не доказывает живой показ"
+        );
+        assert_eq!(
+            classify_slideshow_close(true, true, false, true, true),
+            SlideshowCloseState::Reused
+        );
+        assert_eq!(
+            classify_slideshow_close(true, true, true, false, true),
+            SlideshowCloseState::Reused
+        );
+        assert_eq!(
+            classify_slideshow_close(false, false, false, false, false),
+            SlideshowCloseState::Gone
+        );
     }
 
     #[test]
@@ -3206,6 +3337,7 @@ mod bridge {
         /// Проверяются конкретное окно показа и конкретный управляемый документ;
         /// при ошибке или неопределённом ответе ресурсы остаются учтёнными.
         fn close_show_confirmed(&mut self) -> Result<(), String> {
+            use super::{GetWindowThreadProcessId, SlideshowCloseState, SlideshowIdentity};
             let win = self.win.clone();
             let pres = self.pres.clone();
             let mut errors = Vec::new();
@@ -3219,8 +3351,34 @@ mod bridge {
             if hwnd == 0 && self.sid != 0 {
                 // COM не всегда отдаёт HWND; ищем окно своего процесса по
                 // имени управляемого документа, не затрагивая чужие окна.
-                hwnd = slideshow_window_for_process(self.ctx.pid.load(Ordering::SeqCst), &doc_name);
+                let pid = self.ctx.pid.load(Ordering::SeqCst);
+                hwnd = slideshow_window_for_process(pid, &doc_name);
+                if hwnd == 0 {
+                    // EnumWindows не видит дочернее окно внутри host. Для
+                    // подтверждения закрытия встроенного runtime используем
+                    // проверенный HWND текущего host, а не любой HWND процесса.
+                    let embedded = crate::ppt_host::embedded_hwnd();
+                    if embedded != 0 {
+                        let mut owner = 0u32;
+                        unsafe {
+                            GetWindowThreadProcessId(embedded, &mut owner);
+                        }
+                        if owner == pid {
+                            hwnd = embedded;
+                        }
+                    }
+                }
             }
+            let identity = SlideshowIdentity::capture(hwnd);
+            let mut window_state = identity
+                .as_ref()
+                .map_or(SlideshowCloseState::Gone, |identity| {
+                    identity.close_state(&doc_name)
+                });
+            crate::jlog!(
+                "PowerPoint: Close hwnd={hwnd:#x} identity={} state={window_state:?}",
+                identity.is_some()
+            );
 
             if let Some(w) = &win {
                 // Если окно уже исчезло, View.Exit не нужен и его ошибка не значима.
@@ -3261,16 +3419,39 @@ mod bridge {
                 }
             }
 
-            let deadline = Instant::now() + Duration::from_millis(800);
-            let mut window_gone = hwnd == 0 || unsafe { IsWindow(hwnd) } == 0;
+            // PowerPoint закрывает окно и документ асинхронно. Ждём ограниченно,
+            // но успехом считаем только конкретную идентичность окна: голый
+            // IsWindow(hwnd) мог бы подтвердить уже переиспользованный HWND.
+            let deadline = Instant::now() + Duration::from_millis(1500);
             let mut doc_state = Self::probe_document(pres.as_ref());
-            while Instant::now() < deadline && (!window_gone || doc_state == DocumentState::Unknown) {
-                std::thread::sleep(Duration::from_millis(20));
-                window_gone = hwnd == 0 || unsafe { IsWindow(hwnd) } == 0;
+            while Instant::now() < deadline
+                && (window_state == SlideshowCloseState::Showing
+                    || doc_state == DocumentState::Unknown)
+            {
+                std::thread::sleep(Duration::from_millis(25));
+                window_state = identity
+                    .as_ref()
+                    .map_or(SlideshowCloseState::Gone, |identity| {
+                        identity.close_state(&doc_name)
+                    });
                 doc_state = Self::probe_document(pres.as_ref());
             }
-            if !window_gone {
+            let window_gone = matches!(
+                window_state,
+                SlideshowCloseState::Gone
+                    | SlideshowCloseState::Reused
+                    | SlideshowCloseState::Hidden
+            );
+            if window_state == SlideshowCloseState::Showing {
                 errors.push("окно показа ещё существует".into());
+            } else if window_state == SlideshowCloseState::Hidden {
+                crate::jlog!(
+                    "PowerPoint: окно показа скрыто после Close (окно сохранено приложением)"
+                );
+            } else if window_state == SlideshowCloseState::Reused {
+                crate::jlog!(
+                    "PowerPoint: HWND показа переиспользован другим окном; закрытие не считается утечкой"
+                );
             }
             match doc_state {
                 DocumentState::Closed => self.pres = None,

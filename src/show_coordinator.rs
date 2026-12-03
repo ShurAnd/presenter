@@ -13669,7 +13669,8 @@ mod tests {
     }
 
     #[test]
-    fn stage810_operator_runtime_navigates_remote_group_without_participant() {        let now = Instant::now();
+    fn stage810_operator_runtime_navigates_remote_group_without_participant() {
+        let now = Instant::now();
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![seed("a", 10)]);
         enable_animation(&mut c, &["a"]);

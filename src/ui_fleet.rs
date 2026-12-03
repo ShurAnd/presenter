@@ -17,6 +17,30 @@ fn pending_matches(pending: &fleet::PendingPresentation, session_id: u64, operat
         && pending.show_id == show_id
 }
 
+/// Результат отправки Close: уникальные Agent отдельно от числа операций
+/// закрытия (активный показ + retired-показы одного Agent).
+#[derive(Default)]
+struct CloseDispatch {
+    agents: std::collections::HashSet<String>,
+    sent: usize,
+    failed: usize,
+}
+
+impl CloseDispatch {
+    fn details(&self) -> String {
+        if self.sent > self.agents.len() {
+            format!(
+                ", операций закрытия: {}, включая прежние показы",
+                self.sent
+            )
+        } else if self.sent > 0 {
+            format!(", операций закрытия: {}", self.sent)
+        } else {
+            String::new()
+        }
+    }
+}
+
 fn pending_completed(kind: fleet::PendingPresentationKind, phase: fleet::protocol::PresentationPhase) -> bool {
     match kind {
         fleet::PendingPresentationKind::Open => matches!(
@@ -2249,7 +2273,8 @@ impl App {
             self.close_show();
         }
         let now = Instant::now();
-        let (close_sent, close_failed) = self.dispatch_close_targets(plan.close, now);
+        let close_dispatch = self.dispatch_close_targets(plan.close, now);
+        let (close_sent, close_failed) = (close_dispatch.sent, close_dispatch.failed);
         let active_modes: std::collections::BTreeMap<String, crate::material::DisplayMode> = self
             .show_control
             .active()
@@ -2429,13 +2454,12 @@ impl App {
         Ok(())
     }
 
-    fn dispatch_close_targets(&mut self, targets: Vec<show_coordinator::SlideCommand>, now: Instant) -> (usize, usize) {
-        let mut sent = 0usize;
-        let mut failed = 0usize;
+    fn dispatch_close_targets(&mut self, targets: Vec<show_coordinator::SlideCommand>, now: Instant) -> CloseDispatch {
+        let mut result = CloseDispatch::default();
         for target in targets {
             let current = self.fleet.registry.get(&target.agent_id).map(|record| record.session_id);
             if current != Some(target.session_id) {
-                failed += 1;
+                result.failed += 1;
                 jlog!(
                     "[FleetController] STALE_CLOSE_DROPPED agent={} session={} current={current:?} show={}",
                     target.agent_id,
@@ -2445,7 +2469,7 @@ impl App {
                 continue;
             }
             let operation_id = if target.operation_id == 0 { next_presentation_id() } else { target.operation_id };
-            let result = self.fleet.controller.handle.as_ref().map_or_else(
+            let sent = self.fleet.controller.handle.as_ref().map_or_else(
                 || Err("Fleet-сервер не запущен".to_string()),
                 |handle| handle.close_presentation(
                     vec![(target.agent_id.clone(), target.session_id)],
@@ -2453,9 +2477,10 @@ impl App {
                     target.show_id,
                 ),
             );
-            match result {
+            match sent {
                 Ok(()) => {
-                    sent += 1;
+                    result.sent += 1;
+                    result.agents.insert(target.agent_id.clone());
                     self.fleet.controller.pending_presentations.insert((target.agent_id.clone(), operation_id), fleet::PendingPresentation {
                         session_id: target.session_id,
                         operation_id,
@@ -2468,7 +2493,7 @@ impl App {
                     });
                 }
                 Err(error) => {
-                    failed += 1;
+                    result.failed += 1;
                     // Автоматическое закрытие retired-показа допускает
                     // ограниченный повтор; ручное закрытие можно повторить
                     // отдельной командой.
@@ -2477,7 +2502,7 @@ impl App {
                 }
             }
         }
-        (sent, failed)
+        result
     }
 
     pub(crate) fn fleet_close_presentations(&mut self) -> bool {
@@ -2506,11 +2531,21 @@ impl App {
         self.recovery_local_seek = None;
         self.apply_group_local_close(plan.close_local, local_group);
         let now = Instant::now();
-        let (sent, failed) = self.dispatch_close_targets(plan.close, now);
-        self.ui.status = if failed == 0 {
-            format!("Закрытие группы отправлено: {sent} Agent; локальное закрытие: {}; неподтверждённые показы сохранены в списке", if plan.close_local { "да" } else { "нет" })
+        let dispatch = self.dispatch_close_targets(plan.close, now);
+        self.ui.status = if dispatch.failed == 0 {
+            format!(
+                "Закрытие группы отправлено: {} Agent{}; локальное закрытие: {}; неподтверждённые показы сохранены в списке",
+                dispatch.agents.len(),
+                dispatch.details(),
+                if plan.close_local { "да" } else { "нет" }
+            )
         } else {
-            format!("Закрытие группы: {sent}; ошибок очереди: {failed}; повтор доступен")
+            format!(
+                "Закрытие группы: {} Agent{}; ошибок очереди: {}; повтор доступен",
+                dispatch.agents.len(),
+                dispatch.details(),
+                dispatch.failed
+            )
         };
         true
     }
@@ -2548,12 +2583,18 @@ impl App {
         self.recovery_local_seek = None;
         self.apply_group_local_close(plan.close_local, local_group);
         let now = Instant::now();
-        let (sent, failed) = self.dispatch_close_targets(plan.close, now);
+        let dispatch = self.dispatch_close_targets(plan.close, now);
         self.ui.status = format!(
-            "Мероприятие принудительно завершено; окна закрываются: отправлено {sent}; ожидают подтверждения: {pending_runtime}; ошибок очереди: {failed}"
+            "Мероприятие принудительно завершено; окна закрываются: {} Agent{}; ожидают подтверждения: {pending_runtime}; ошибок очереди: {}",
+            dispatch.agents.len(),
+            dispatch.details(),
+            dispatch.failed
         );
         jlog!(
-            "[FleetController] FORCE_FINISH group={group_id} sent={sent} pending={pending_runtime} failed={failed}"
+            "[FleetController] FORCE_FINISH group={group_id} agents={} sent={} pending={pending_runtime} failed={}",
+            dispatch.agents.len(),
+            dispatch.sent,
+            dispatch.failed
         );
         true
     }
@@ -2876,8 +2917,8 @@ impl App {
         if let Some(notice) = &plan.notice {
             self.ui.status = notice.clone();
         }
-        let (_, close_failed) = self.dispatch_close_targets(plan.close, now);
-        failed += close_failed;
+        let close_dispatch = self.dispatch_close_targets(plan.close, now);
+        failed += close_dispatch.failed;
         for command in plan.open {
             self.dispatch_recovery_open(command, now);
         }
@@ -6359,12 +6400,25 @@ mod tests {
     use super::{
         next_presentation_id, operator_name_override, pending_completed, pending_matches,
         pending_timeout_error, preserves_shown_state, close_presentation_target,
-        reserve_presentation_id_above,
+        reserve_presentation_id_above, CloseDispatch,
     };
     use crate::fleet::{PendingPresentation, PendingPresentationKind};
     use crate::fleet::protocol::{PresentationPhase, PresentationStatus};
     use crate::{fleet, show_coordinator};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn close_dispatch_counts_unique_agents_not_retired_operations() {
+        let mut dispatch = CloseDispatch::default();
+        dispatch.agents.insert("agent-a".into());
+        dispatch.agents.insert("agent-b".into());
+        dispatch.sent = 3;
+        assert_eq!(dispatch.agents.len(), 2, "два физических Agent");
+        assert!(dispatch.details().contains("операций закрытия: 3"));
+        assert!(dispatch.details().contains("прежние показы"));
+        dispatch.sent = 2;
+        assert!(!dispatch.details().contains("прежние показы"));
+    }
 
     fn pending(kind: PendingPresentationKind, session: u64, operation: u64, now: Instant) -> PendingPresentation {
         PendingPresentation {
