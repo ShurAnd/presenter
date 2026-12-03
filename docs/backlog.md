@@ -68,10 +68,10 @@
 
 | ID | Тема | Статус/ограничение |
 |---|---|---|
-| O810-01 | Win32 host SetParent | **Реализовано:** HWND слайд-шоу, дочерний host, сохранение/rollback parent/styles/owner/rect, проверка PID/класса |
-| O810-02 | Интеграция в GUI | **Реализовано:** сохраняемый режим статическое/интерактивное превью, host в главном/отдельном окне, clipping и DPI-координаты, скрытие на модальных окнах |
-| O810-03 | Группа и председатель | **Реализовано:** существующий LocalNavigationEvent 6.7.5, ограничение ввода при председателе, без второго COM-движка; Raster/старые Agent совместимы |
-| O810-04 | Жизненный цикл/TopMost | **Реализовано:** detach при Close/force finish/material change/shutdown, точечное исключение TopMost, защита от повторного SetParent |
+| O810-01 | Win32 host SetParent | **Исправлено:** PID из `Host::powerpoint_pid`, DPI preflight до styles/SetParent, подтверждённый attach/detach, rollback parent/styles/owner/rect/visibility/enabled |
+| O810-02 | Интеграция и матрица | **Исправлено:** Fullscreen только при выбранном Controller + Fullscreen; иначе автоматическое оконное встраивание. `operator_ppt_interactive` оставлен как временный статический override |
+| O810-03 | Группа без Controller | **Реализовано:** операторский runtime не входит в participants/счётчики, связан с group_id/show_id/SHA и управляет группой через LocalNavigationEvent; интерфейсные стрелки/GoTo обновляют и его |
+| O810-04 | Жизненный цикл/TopMost | **Реализовано:** detach при Close/force finish/material change/shutdown, точечное исключение TopMost, защита от повторного SetParent и конкуренции окон |
 | O810-05 | Реальная визуальная приёмка | **SKIP:** гиперссылки, анимации, видео, мышь/клавиатура, DPI, мониторы и перемещение окна требуют opt-in проверки на рабочем столе владельца |
 
 ## Пакет №4 — офлайн-подготовка материалов 6.9

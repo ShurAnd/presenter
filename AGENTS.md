@@ -231,19 +231,23 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
-- Пакет №5 (8.10) реализует экспериментальный Win32 host настоящего окна
-  PowerPoint через `SetParent` (`src/ppt_host.rs`): сохранение/восстановление
-  parent/styles/owner/rect, дочерний host, clipping, DPI-координаты, точечное
-  исключение TopMost, detach при Close/force finish/material change/shutdown.
-  В окне оператора добавлен сохраняемый режим «Статическое превью /
-  Интерактивный PowerPoint» (по умолчанию статический); при активной группе
-  используется существующая навигация 6.7.5, при председателе ввод в дочернее
-  окно ограничивается. Реальная визуальная приёмка SetParent, гиперссылок,
-  анимаций, встроенного видео, DPI и нескольких мониторов — **SKIP** по
-  ограничениям рабочего стола; автоматические проверки не выдаются за неё.
+- Пакет №5 (8.10) + FIX: Win32 host настоящего PowerPoint через `SetParent`
+  (`src/ppt_host.rs`) использует PID из `Host::powerpoint_pid`, проверяет DPI
+  Awareness до styles/SetParent, сохраняет/восстанавливает
+  parent/styles/owner/rect/visibility/enabled и выполняет подтверждённый
+  rollback/detach. Полноэкранный локальный показ разрешён только при выбранном
+  Controller и Fullscreen; иначе локальный PowerPoint автоматически открывается
+  оконно и встраивается. Controller без участия в группе получает
+  операторский runtime, не входящий в participants/счётчики; навигация идёт
+  через существующий LocalNavigationEvent/ShowCoordinator, источник не получает
+  обратную команду. При председателе ввод ограничивается, после возврата
+  управления восстанавливается. TopMost/reveal/focus/monitor-fit точечно
+  исключают встроенный HWND; Close/force finish/material change/shutdown
+  освобождают host. Реальная визуальная приёмка SetParent, гиперссылок,
+  анимаций, видео, DPI и мониторов — **SKIP** по ограничениям рабочего стола.
   Версия 3.2.0, Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены.
-  Release 81 025 536 байт, SHA-256
-  `8249AFF0FCEAFE578869F48B7B6125714F6BCA1AA860B23A0432E9B916715DBE`.
+  Release 81 013 760 байт, SHA-256
+  `4F71DB551D48DAAFDA043B19DDD7E82FF741D3026E934AD63414C5D4261D4A4D`.
 - Пакет №4 (6.9) реализует `.presentatorpack`: ZIP с манифестом версии 1 и
   уникальными объектами по SHA-256. Controller экспортирует выбранные/все
   Native-материалы и по выбору Raster-слайды через существующую подготовку;

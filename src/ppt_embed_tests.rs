@@ -22,13 +22,27 @@ fn embed_rect_converts_dpi_clips_and_handles_negative_origin() {
 #[test]
 fn interactive_mode_is_static_by_default_and_serializable() {
     let config = crate::config::Config::default();
-    assert!(!config.operator_ppt_interactive);
+    assert!(config.operator_ppt_interactive);
     let text = serde_json::to_string(&config).unwrap();
     let restored: crate::config::Config = serde_json::from_str(&text).unwrap();
-    assert!(!restored.operator_ppt_interactive);
+    assert!(restored.operator_ppt_interactive);
     let mut enabled = config;
-    enabled.operator_ppt_interactive = true;
-    assert!(enabled.operator_ppt_interactive);
+    enabled.operator_ppt_interactive = false;
+    assert!(!enabled.operator_ppt_interactive);
+}
+
+#[test]
+fn local_ppt_matrix_embeds_unless_selected_controller_has_fullscreen() {
+    // group active, Controller selected, Fullscreen on -> fullscreen (windowed=false)
+    assert!(!crate::local_ppt_windowed_policy(true, true, false));
+    // group active, Controller selected, Fullscreen off -> embedded
+    assert!(crate::local_ppt_windowed_policy(true, true, true));
+    // group active, Controller not selected -> embedded regardless Fullscreen
+    assert!(crate::local_ppt_windowed_policy(true, false, false));
+    assert!(crate::local_ppt_windowed_policy(true, false, true));
+    // independent local показ следует настройке Fullscreen
+    assert!(crate::local_ppt_windowed_policy(false, false, true));
+    assert!(!crate::local_ppt_windowed_policy(false, false, false));
 }
 
 #[test]

@@ -81,20 +81,58 @@ PowerPoint через Win32 `SetParent`.
 
 ## Проверки
 
-- `ppt_host` — 2 PASS: DPI/клиппинг физической области и отказ некорректного
-  HWND без изменения чужого окна.
-- `ppt_embed_tests` — 3 PASS: координаты/отрицательные origin, статический
-  режим по умолчанию и сериализация настройки, отсутствие ложного embedded HWND.
+- `ppt_host` — 4 PASS: DPI/клиппинг физической области, отказ
+  некорректного HWND, PID Presentator и несовместимый/неизвестный DPI.
+- `ppt_embed_tests` — 4 PASS: координаты/отрицательные origin, матрица
+  Controller/Fullscreen, статический override и сериализация настройки,
+  отсутствие ложного embedded HWND.
 - `ui_operator` — 53 PASS, включая ограничение ввода при председателе.
-- `ppt` — 69 PASS, 14 ignored; `show_coordinator` — 213 PASS;
+- `ppt` — 69 PASS, 14 ignored; `show_coordinator` — 214 PASS;
   `agent_show` — 68 PASS, 1 ignored; `commands::flow_tests` — 281 PASS;
   `ui_fleet` — 18 PASS; `display` — 4 PASS; `stage` — целей тестов нет.
-  Итого уникальных целевых: **711 PASS, 0 FAIL, 15 ignored**.
+  Итого уникальных целевых: **716 PASS, 0 FAIL, 15 ignored**.
 - `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` и
   Release — PASS.
-- Release: **81 025 536 байт**, SHA-256
-  `8249AFF0FCEAFE578869F48B7B6125714F6BCA1AA860B23A0432E9B916715DBE`,
-  дата 2026-12-03 23:45:40.
+- Release: **81 013 760 байт**, SHA-256
+  `4F71DB551D48DAAFDA043B19DDD7E82FF741D3026E934AD63414C5D4261D4A4D`,
+  дата 2026-12-04 00:19:13.
+
+## 8.10 FIX — итоговая матрица и операторский runtime
+
+- Полноэкранный локальный PowerPoint разрешён только при явно выбранном
+  Controller и включённом Fullscreen. В остальных случаях локальный runtime
+  открывается оконно и встраивается автоматически; отдельное ручное включение
+  не требуется. `operator_ppt_interactive` по умолчанию `true` и означает
+  временное статическое превью, а не условие запуска.
+- Controller без участия в группе получает операторский PowerPoint: он
+  запускается через существующий `Cmd::Open`, не добавляется в `participants`,
+  не учитывается в готовности/передаче/счётчиках. `OperatorRuntime` в
+  `ShowCoordinator` связан с group_id/show_id/SHA и обрабатывает навигацию
+  существующим `change_target` с исключением источника.
+- Интерфейсные стрелки/GoTo обновляют и операторский PowerPoint, и цель группы;
+  COM `Pos` после этого не создаёт повторный fan-out.
+- Исправлен PID: в `PptEmbedder::attach` передаётся PID из
+  `Host::powerpoint_pid()`, а не PID Presentator. `validate_ppt_pid` отвергает
+  ноль и PID Presentator; принадлежность HWND проверяется отдельно.
+- DPI preflight выполняется до изменения styles/SetParent: сравниваются
+  `GetProcessDpiAwareness` обоих процессов, DPI окон читается до встраивания.
+  При неизвестном/несовместимом режиме host не создаётся.
+- Attach сохраняет geometry/enabled и выполняет rollback; detach проверяет
+  `SetParent`/`GetParent`/`GetLastError`, не уничтожает host при неподтверждённом
+  отсоединении, восстанавливает styles/owner/rect/visibility/enabled.
+- Host принадлежит только текущему viewport; основное окно не отбирает его у
+  отдельного. При переносе между окнами PowerPoint не переоткрывается.
+- Точечные TopMost/reveal/focus/monitor-fit исключения сохранены; при ошибке
+  встроенного режима группа продолжает управляться существующими кнопками.
+
+## 8.10 FIX — проверки
+
+- PID/DPI/geometry/attach rejection: `ppt_host` 4 PASS.
+- Автоматическая матрица и статический override: `ppt_embed_tests` 4 PASS.
+- `stage810_operator_runtime_navigates_remote_group_without_participant` —
+  PASS: источник не получает обратную команду, повтор не дублирует fan-out.
+- Полный целевой прогон — см. общий отчёт пакета FIX; реальный SetParent,
+  визуальные гиперссылки/анимации/видео/DPI/мониторы остаются SKIP.
 
 ## Ограничения и SKIP
 

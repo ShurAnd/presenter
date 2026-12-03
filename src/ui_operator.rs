@@ -3788,8 +3788,11 @@ impl App {
         }
         if !detached && self.operator.open {
             // Отдельное окно оператора уже является владельцем host; основное
-            // рабочее место не создаёт второй host того же HWND.
-            self.ppt_embed_detach();
+            // рабочее место не создаёт второй host того же HWND и не отбирает
+            // уже переданный host.
+            if !self.ppt_embed_detached {
+                self.ppt_embed_detach();
+            }
             return;
         }
         let Some((generation, hwnd, ppt_pid)) = self.local_ppt_runtime() else {
