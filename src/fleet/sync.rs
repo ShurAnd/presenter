@@ -2003,6 +2003,25 @@ mod tests {
         p
     }
 
+    #[test]
+    fn schedule_plan_reserves_raster_slot_and_alternates_at_parallel_one() {
+        // Без ожидающих Raster обычные материалы используют все слоты.
+        let mut turn = false;
+        for parallel in 1..=4usize {
+            assert_eq!(schedule_plan(false, parallel, &mut turn), (parallel, [false, true]));
+        }
+        // Raster ждёт: один слот резервируется, обычные не занимают последний.
+        for parallel in 2..=4usize {
+            let (normal_limit, order) = schedule_plan(true, parallel, &mut turn);
+            assert_eq!(normal_limit, parallel - 1);
+            assert_eq!(order, [false, true], "raster pass выполняется всегда");
+        }
+        // max_parallel=1: проходы чередуются, Raster не голодает.
+        assert_eq!(schedule_plan(true, 1, &mut turn), (1, [false, true]));
+        assert_eq!(schedule_plan(true, 1, &mut turn), (1, [true, false]));
+        assert_eq!(schedule_plan(true, 1, &mut turn), (1, [false, true]));
+    }
+
     pub(crate) fn recv_tokio<T>(
         rx: &mut tokio::sync::mpsc::Receiver<T>,
         timeout: Duration,

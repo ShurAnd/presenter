@@ -11561,6 +11561,158 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_mixed_native_raster_old_uses_individual_capabilities() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("native", 10), seed("raster", 20), seed("old", 30)],
+            &BTreeMap::from([("raster".to_string(), DisplayMode::Raster)])
+        );
+        c.update_slide_animation_capability("native", true);
+        c.update_absolute_click_capability("native", true);
+        for (id, show) in [("native", 10), ("raster", 20), ("old", 30)] {
+            c.on_status(id, &status_click(show, 12, 0, 3, 0, 1), now);
+            c.on_offline(id, 1);
+            c.authorize_session(id, 2);
+        }
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(15);
+        c.active.as_mut().unwrap().target_click = Some(3);
+        c.active.as_mut().unwrap().target_click_count = Some(3);
+        let mut next = || 777;
+        let mut native = status_click(10, 12, 0, 3, 0, 2);
+        native.session_id = 2;
+        let plan = c.on_status_reconciled("native", &native, now, &mut next);
+        assert_eq!(plan.commands[0].click_index, Some(3));
+        assert!(plan.commands[0].absolute_click);
+        let mut raster = raster_status(20, 12, 0, 2);
+        raster.session_id = 2;
+        let plan = c.on_status_reconciled("raster", &raster, now, &mut next);
+        assert_eq!(plan.commands[0].click_index, None);
+        assert!(!plan.commands[0].absolute_click);
+        let mut old = status_click(30, 12, 0, 3, 0, 2);
+        old.session_id = 2;
+        let plan = c.on_status_reconciled("old", &old, now, &mut next);
+        assert_eq!(plan.commands[0].click_index, None);
+        assert!(!plan.commands[0].absolute_click);
+    }
+
+    #[test]
+    fn reconnect_matrix_24_native_only_corrects_needed_and_repeats_safely() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let seeds: Vec<ParticipantSeed> = (0..24)
+            .map(|index| seed(&format!("agent-{index}"), 10 + index as u64))
+            .collect();
+        c.start(1, file(), seeds);
+        for index in 0..24usize {
+            let id = format!("agent-{index}");
+            c.update_slide_animation_capability(&id, true);
+            c.update_absolute_click_capability(&id, true);
+            c.on_status(&id, &status_click(10 + index as u64, 12, 0, 3, 0, 1), now);
+        }
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(15);
+        c.active.as_mut().unwrap().target_click = Some(3);
+        c.active.as_mut().unwrap().target_click_count = Some(3);
+        let mut operation = 1000u64;
+        let mut next = || { operation += 1; operation };
+        let mut commands = Vec::new();
+        for index in 0..24usize {
+            let id = format!("agent-{index}");
+            c.on_offline(&id, 1);
+            c.authorize_session(&id, 2);
+            let mut observed = status_click(10 + index as u64, 12, 0, 3, 0, 2);
+            observed.session_id = 2;
+            let plan = c.on_status_reconciled(&id, &observed, now, &mut next);
+            assert!(plan.open.is_empty(), "reconnect не переоткрывает исправный показ");
+            assert_eq!(plan.commands.len(), 1, "{id}");
+            assert_eq!(plan.commands[0].position, ShowPosition::Indexed(15));
+            assert_eq!(plan.commands[0].click_index, Some(3));
+            assert!(plan.commands[0].absolute_click);
+            commands.push((id, plan.commands[0].operation_id));
+        }
+        for (id, operation) in commands {
+            let mut confirmed = status_click(10 + id[6..].parse::<u64>().unwrap(), 15, 3, 3, operation, 3);
+            confirmed.session_id = 2;
+            let plan = c.on_status_reconciled(&id, &confirmed, now, &mut next);
+            assert!(plan.commands.is_empty());
+            assert!(c.active().unwrap().participants[&id].recovery.is_none());
+        }
+        // Повторный короткий обрыв не повторяет уже достигнутую цель.
+        c.on_offline("agent-0", 2);
+        c.authorize_session("agent-0", 3);
+        let mut observed = status_click(10, 15, 3, 3, 0, 4);
+        observed.session_id = 3;
+        let plan = c.on_status_reconciled("agent-0", &observed, now, &mut next);
+        assert!(plan.commands.is_empty(), "повторный reconnect без изменений");
+    }
+
+    #[test]
+    fn reconnect_corrects_slide_and_step_with_absolute_command_without_reopen() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.update_slide_animation_capability("a", true);
+        c.update_absolute_click_capability("a", true);
+        c.on_status("a", &status_click(10, 12, 0, 3, 0, 1), now);
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(15);
+        c.active.as_mut().unwrap().target_click = Some(3);
+        c.active.as_mut().unwrap().target_click_count = Some(3);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut next = || 500;
+        let mut observed = status_click(10, 12, 0, 3, 0, 2);
+        observed.session_id = 2;
+        let plan = c.on_status_reconciled("a", &observed, now, &mut next);
+        assert!(plan.open.is_empty(), "исправную презентацию не переоткрываем");
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(15));
+        assert_eq!(plan.commands[0].click_index, Some(3));
+        assert!(plan.commands[0].absolute_click, "reconnect использует абсолютный шаг");
+        let operation = plan.commands[0].operation_id;
+        let mut confirmed_status = status_click(10, 15, 3, 3, operation, 3);
+        confirmed_status.session_id = 2;
+        let confirmed = c.on_status_reconciled("a", &confirmed_status, now, &mut next);
+        assert!(confirmed.commands.is_empty());
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+    }
+
+    #[test]
+    fn reconnect_same_position_and_old_agent_produce_no_extra_step_command() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.on_status("a", &status_click(10, 15, 2, 3, 0, 1), now);
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(15);
+        c.active.as_mut().unwrap().target_click = Some(2);
+        c.active.as_mut().unwrap().target_click_count = Some(3);
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut next = || 501;
+        let mut observed = status_click(10, 15, 2, 3, 0, 2);
+        observed.session_id = 2;
+        let plan = c.on_status_reconciled("a", &observed, now, &mut next);
+        assert!(plan.commands.is_empty(), "совпадение не требует команды");
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+
+        // Старый Agent без шагов: сравнение только по слайду.
+        let mut old = ShowCoordinator::default();
+        old.start(1, file(), vec![seed("old", 10)]);
+        old.on_status("old", &status_click(10, 15, 2, 3, 0, 1), now);
+        old.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(15);
+        old.active.as_mut().unwrap().target_click = Some(2);
+        old.active.as_mut().unwrap().target_click_count = Some(3);
+        old.on_offline("old", 1);
+        old.authorize_session("old", 2);
+        let mut next = || 502;
+        let mut observed = status_click(10, 15, 0, 3, 0, 2);
+        observed.session_id = 2;
+        let plan = old.on_status_reconciled("old", &observed, now, &mut next);
+        assert!(plan.commands.is_empty(), "старый Agent сравнивается только по слайду");
+    }
+
+    #[test]
     fn stage674_restore_8_8_applies_saved_click_without_full_slide_reset() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();

@@ -667,3 +667,70 @@ AgentId, Controller завершился кодом 0 и закрыл тольк
   precedence, полный fleet suite — PASS. Задержка управляющих сообщений на
   реальном Wi-Fi не измерялась (SKIP); локальный loopback не выдан за
   испытание 24 планшетов.
+
+## 7.6.4.4 — восстановление показа после reconnect
+
+- `authorize_session` уже создаёт `RecoveryState`/`VideoRecovery` при смене
+  session_id. Восстановление использует тот же `ShowCoordinator`, без второго
+  координатора.
+- `on_recovery_status` теперь сравнивает не только слайд, но и целевой
+  `ClickIndex` для Native PowerPoint с `slide_animations`. Если материал и
+  позиция совпадают — Open/GoTo не отправляются; если отличается только шаг —
+  отправляется одна абсолютная коррекция.
+- Добавлена optional capability `absolute_click` (AgentCapabilities,
+  HelloAck/Registered) и optional поле `PresentationCommand::GoToClick.absolute`.
+  Новый Agent выполняет `GotoClick` напрямую через
+  `Req::GotoClickAbsolute`; старый Agent поле игнорирует и использует
+  безопасный последовательный fallback. Обычная навигация 6.7.6 продолжает
+  использовать Next/Previous.
+- `ShowCommand.absolute_click` и `PendingSlide.absolute_click` отделяют
+  коррекцию/восстановление от пользовательской последовательной навигации.
+  Sync, Restore 8.8 и reconnect используют абсолютный путь; обычный Next/Prev
+  — последовательный.
+- Позиция и material identity проверяются по SHA-256/show_id/session/generation;
+  устаревшие статусы и retired-показы обрабатываются существующими путями.
+- Проверки: 24 Native reconnect без Open, тот же слайд/шаг без команд, только
+  шаг, смешанная Native/Raster, старый Agent, повторные короткие обрывы,
+  pending/inflight, закрытие/force finish, video recovery, stale session —
+  PASS. Реальный Wi-Fi — SKIP.
+
+## 7.6.5 — стабилизация смены .fleet
+
+- Точная причина редкого аварийного закрытия не воспроизведена; она остаётся
+  **неустановленной**. Исправлен подтверждённый дефект последовательности:
+  старый worker останавливается асинхронно, а `connect` сразу после импорта
+  мог вернуться из-за непустого `closing`.
+- `AgentApp.connect_after_stop` сохраняет намерение подключения. `apply_import`
+  проверяет файл, применяет и сохраняет настройки/секреты, затем ждёт
+  подтверждённого `finished()` старого worker в `poll` и только потом вызывает
+  `connect`. GUI не блокируется; при активном worker новый не создаётся.
+- Повторный импорт заменяет намерение, отмена и ручное отключение сбрасывают
+  его. При ошибке настройки/секреты откатываются, Agent остаётся открытым,
+  статус показывает причину. AgentId, кэш и локальный показ сохраняются;
+  импорт не закрывает локальный показ.
+- Добавлены безопасные журнальные этапы без токенов/секретов:
+  IMPORT_STAGE, DISCONNECT_STAGE, IMPORT_CONNECT_READY.
+
+## 7.6.4.5 — комплексные испытания нестабильной сети
+
+- Матрица Coordinator: 24 Native reconnect (slide 12 → target 15/3), одинаковое
+  состояние без команд, только шаг, смешанная Native/Raster, старый Agent без
+  шагов, повторные короткие обрывы, stale session, закрытие/force finish,
+  video Playing/Paused/Ended, pending/inflight.
+- Матрица Transfer: обрыв на 10/50/90 %, полностью записанная часть, поддельный
+  offset, prefix-SHA, TTL, повтор после нового session_id, отмена, rate/parallel
+  live, Raster precedence.
+- Измерения: loopback-докачка 3 276 800 байт, сохранено 688 128, повторно
+  передано 2 588 672; число лишних Open/GoTo в reconnect-тестах — 0. Реальная
+  задержка Wi-Fi и 24 физических планшета не измерялись (SKIP).
+- Накопленные замечания: Cleanup резервирует show_id выше retired; планировщик
+  Raster корректно переходит к raster pass при достигнутом normal limit и
+  чередует проходы при max_parallel=1; checkpoint частичного файла вынесен в
+  cache worker, prefix-SHA перечитывается вне блокировки Cache.
+- Итоговый целевой прогон: **975 passed, 0 failed, 27 ignored** (уникальные
+  модули без двойного подсчёта; дополнительно 19 `agent_video` прошли под
+  фильтром `video::`). `cargo check --all-targets`, `git diff --check`,
+  `scan_ui_symbols.py` и Release — PASS. Release: **80 477 184 байт**, SHA-256
+  `E7F864209A4954DF859FC3E96DFDD94B24C9A3A9B0AFCBCF5A13CFC2E5E8AAA8`,
+  дата 2026-12-03 22:38:10. Реальный Wi-Fi, 24 планшета, задержки управления
+  под нагрузкой и физическая визуальная приёмка — SKIP.
