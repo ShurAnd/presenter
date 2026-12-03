@@ -923,3 +923,547 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let m = mp + if mp < 10 { 3 } else { -9 };
     (y + i64::from(m <= 2), m as u32, d as u32)
 }
+
+// --- 6.9.2: импорт в существующий Fleet Cache -----------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportPhase {
+    Reading,
+    Copying,
+    Verifying,
+    Raster,
+    Done,
+}
+
+impl ImportPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reading => "чтение",
+            Self::Copying => "копирование",
+            Self::Verifying => "проверка",
+            Self::Raster => "Raster-метаданные",
+            Self::Done => "завершено",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportProgress {
+    pub phase: ImportPhase,
+    pub done: usize,
+    pub total: usize,
+    pub bytes: u64,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub already: usize,
+    pub failed: usize,
+    pub raster_added: usize,
+    pub raster_failed: usize,
+    pub bytes: u64,
+    pub cancelled: bool,
+    pub errors: Vec<String>,
+}
+
+impl ImportSummary {
+    fn error(&mut self, text: String) {
+        if self.errors.len() < 30 {
+            self.errors.push(compact_error(&text));
+        }
+    }
+}
+
+/// Импорт одного или нескольких путей: `.presentatorpack` либо отдельные
+/// материалы Fleet. Копирование, распаковка и SHA-256 выполняются вне
+/// блокировки Cache; публикация — коротко, через существующий индекс.
+pub fn import_paths(
+    cache: &SharedCache,
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportProgress),
+) -> ImportSummary {
+    let mut summary = ImportSummary::default();
+    for path in paths {
+        if cancel.load(Ordering::SeqCst) {
+            summary.cancelled = true;
+            break;
+        }
+        let is_pack = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(PACK_EXTENSION));
+        let result = if is_pack {
+            import_pack(cache, path, cancel, progress, &mut summary)
+        } else {
+            import_standalone(cache, path, cancel, progress, &mut summary)
+        };
+        if let Err(error) = result {
+            summary.failed += 1;
+            summary.error(error);
+        }
+        if summary.cancelled {
+            break;
+        }
+    }
+    progress(ImportProgress {
+        phase: ImportPhase::Done,
+        done: summary.added + summary.already,
+        total: summary.added + summary.already + summary.failed,
+        bytes: summary.bytes,
+        message: "импорт завершён".into(),
+    });
+    summary
+}
+
+fn import_pack(
+    cache: &SharedCache,
+    path: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportProgress),
+    summary: &mut ImportSummary,
+) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("пакет недоступен: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("пакет не является обычным файлом".into());
+    }
+    if meta.len() == 0 || meta.len() > MAX_PACK_TOTAL_BYTES {
+        return Err("недопустимый размер пакета".into());
+    }
+    let file = File::open(path).map_err(|e| format!("не удалось открыть пакет: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("пакет повреждён: {e}"))?;
+    if archive.is_empty() {
+        return Err("пакет пуст".into());
+    }
+    if archive.len() > MAX_PACK_ENTRIES {
+        return Err("пакет содержит слишком много записей".into());
+    }
+    if archive.has_duplicate_names() {
+        return Err("пакет содержит дублирующиеся записи".into());
+    }
+    if archive
+        .has_overlapping_files()
+        .map_err(|e| format!("не удалось проверить структуру пакета: {e}"))?
+    {
+        return Err("пакет содержит перекрывающиеся записи".into());
+    }
+    let manifest = read_manifest(&mut archive)?;
+    let objects = manifest.object_map()?;
+    if archive.len() != objects.len() + 1 {
+        return Err("пакет содержит неожиданные записи".into());
+    }
+    // Проверяем все имена до копирования байтов: абсолютные пути, ../,
+    // symlink/reparse, шифрование и несовпадение размеров запрещены.
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| format!("не удалось прочитать запись пакета: {e}"))?;
+        if entry.encrypted() || entry.is_symlink() || entry.is_dir() {
+            return Err("недопустимый тип записи в пакете".into());
+        }
+        let Some(name) = entry.enclosed_name() else {
+            return Err("недопустимый путь записи в пакете".into());
+        };
+        let name = name.to_string_lossy().replace('\\', "/");
+        if name == PACK_MANIFEST_NAME {
+            if entry.size() > MAX_MANIFEST_BYTES {
+                return Err("манифест пакета слишком велик".into());
+            }
+            continue;
+        }
+        let Some(object) = objects.get(&name) else {
+            return Err(format!("неожиданная запись в пакете: {name}"));
+        };
+        if entry.size() != object.size {
+            return Err(format!("размер объекта не совпадает с манифестом: {name}"));
+        }
+    }
+
+    let total = objects.len();
+    let mut done = 0usize;
+    let mut stop_for_space = false;
+    for (entry_name, object) in &objects {
+        let sha = &object.sha;
+        if cancel.load(Ordering::SeqCst) {
+            summary.cancelled = true;
+            return Ok(());
+        }
+        if stop_for_space {
+            summary.failed += 1;
+            summary.error("импорт остановлен: недостаточно места в кэше".into());
+            continue;
+        }
+        done += 1;
+        progress(ImportProgress {
+            phase: ImportPhase::Reading,
+            done,
+            total,
+            bytes: summary.bytes,
+            message: format!("{} / {total}", done),
+        });
+        let existing = {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.cached_candidate(sha, object.size) {
+                cache.candidate_path(sha)
+            } else {
+                None
+            }
+        };
+        if let Some(existing) = existing {
+            match transfer::verify_object_file(&existing, sha, object.size, cancel) {
+                Ok(true) => {
+                    summary.already += 1;
+                    continue;
+                }
+                Ok(false) => {
+                    let pinned = {
+                        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.is_pinned(sha)
+                    };
+                    if pinned {
+                        summary.failed += 1;
+                        summary.error(format!(
+                            "объект {} используется показом; повреждённая копия не заменена",
+                            &sha[..12]
+                        ));
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    summary.cancelled = cancel.load(Ordering::SeqCst);
+                    if summary.cancelled {
+                        return Ok(());
+                    }
+                    summary.failed += 1;
+                    summary.error(format!("{}: {error}", &sha[..12]));
+                    continue;
+                }
+            }
+        }
+        let entry = archive
+            .by_name(entry_name)
+            .map_err(|_| format!("объект отсутствует в пакете: {}", &sha[..12]))?;
+        if entry.size() != object.size {
+            summary.failed += 1;
+            summary.error(format!("размер объекта не совпадает: {}", &sha[..12]));
+            continue;
+        }
+        let temp = {
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.reserve_import(object.size)
+        };
+        let temp = match temp {
+            Ok(temp) => temp,
+            Err(error) => {
+                summary.failed += 1;
+                summary.error(format!("{}: {error}", &sha[..12]));
+                if error.contains("кэш заполнен") || error.contains("недостаточно свободного места") {
+                    stop_for_space = true;
+                }
+                continue;
+            }
+        };
+        progress(ImportProgress {
+            phase: ImportPhase::Copying,
+            done,
+            total,
+            bytes: summary.bytes,
+            message: format!("{} / {total}", done),
+        });
+        let actual = match copy_reader_verified(entry, &temp, object.size, cancel) {
+            Ok(actual) => actual,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                if cancel.load(Ordering::SeqCst) {
+                    summary.cancelled = true;
+                    return Ok(());
+                }
+                summary.failed += 1;
+                summary.error(format!("{}: {error}", &sha[..12]));
+                continue;
+            }
+        };
+        if !actual.eq_ignore_ascii_case(sha) {
+            let _ = std::fs::remove_file(&temp);
+            summary.failed += 1;
+            summary.error(format!("SHA-256 не совпадает: {}", &sha[..12]));
+            continue;
+        }
+        progress(ImportProgress {
+            phase: ImportPhase::Verifying,
+            done,
+            total,
+            bytes: summary.bytes,
+            message: format!("{} / {total}", done),
+        });
+        let published = {
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.publish_import(
+                temp.clone(),
+                sha,
+                object.size,
+                &object.name,
+                &object.ext,
+            )
+        };
+        match published {
+            Ok(_) => {
+                summary.added += 1;
+                summary.bytes = summary.bytes.saturating_add(object.size);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                summary.failed += 1;
+                summary.error(format!("{}: {error}", &sha[..12]));
+            }
+        }
+    }
+
+    // Raster-связи регистрируются только после объектов. note_raster сам
+    // проверяет наличие PNG и сохраняет существующий RasterManifest.
+    for set in &manifest.raster {
+        for slide in &set.slides {
+            if cancel.load(Ordering::SeqCst) {
+                summary.cancelled = true;
+                return Ok(());
+            }
+            let file = FileMeta {
+                sha256: slide.metadata.image_sha256.clone(),
+                size: slide.metadata.image_size,
+                name: format!("slide-{:05}.png", slide.metadata.slide),
+            };
+            let result = {
+                let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.note_raster(&file, &slide.metadata)
+            };
+            match result {
+                Ok(()) => summary.raster_added += 1,
+                Err(error) => {
+                    summary.raster_failed += 1;
+                    summary.error(format!(
+                        "Raster слайд {}: {error}",
+                        slide.metadata.slide
+                    ));
+                }
+            }
+        }
+    }
+    progress(ImportProgress {
+        phase: ImportPhase::Raster,
+        done: total,
+        total,
+        bytes: summary.bytes,
+        message: "Raster-связи обновлены".into(),
+    });
+    Ok(())
+}
+
+fn import_standalone(
+    cache: &SharedCache,
+    path: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportProgress),
+    summary: &mut ImportSummary,
+) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "некорректное имя файла".to_string())?
+        .to_string();
+    if !safe_name(&name) {
+        return Err("некорректное имя файла".into());
+    }
+    let kind = MaterialKind::from_name(&name)
+        .filter(|kind| kind.has_remote_runtime())
+        .ok_or_else(|| format!("неподдерживаемый материал: {name}"))?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("файл недоступен: {e}"))?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+        return Err("недопустимый тип или размер файла".into());
+    }
+    let size = meta.len();
+    progress(ImportProgress {
+        phase: ImportPhase::Reading,
+        done: 0,
+        total: 1,
+        bytes: 0,
+        message: name.clone(),
+    });
+    let sha = sha256_file_cancellable(path, cancel).map_err(|e| format!("{name}: {e}"))?;
+    let existing = {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.cached_candidate(&sha, size) {
+            cache.candidate_path(&sha)
+        } else {
+            None
+        }
+    };
+    if let Some(existing) = existing {
+        match transfer::verify_object_file(&existing, &sha, size, cancel) {
+            Ok(true) => {
+                summary.already += 1;
+                return Ok(());
+            }
+            Ok(false) => {
+                let pinned = {
+                    let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.is_pinned(&sha)
+                };
+                if pinned {
+                    return Err(format!(
+                        "{name}: объект используется показом; повреждённая копия не заменена"
+                    ));
+                }
+            }
+            Err(error) => {
+                if cancel.load(Ordering::SeqCst) {
+                    summary.cancelled = true;
+                    return Ok(());
+                }
+                return Err(format!("{name}: {error}"));
+            }
+        }
+    }
+    let temp = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.reserve_import(size)
+    }
+    .map_err(|e| format!("{name}: {e}"))?;
+    let source = File::open(path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        format!("файл исчез: {name}: {e}")
+    })?;
+    progress(ImportProgress {
+        phase: ImportPhase::Copying,
+        done: 0,
+        total: 1,
+        bytes: 0,
+        message: name.clone(),
+    });
+    let actual = match copy_reader_verified(source, &temp, size, cancel) {
+        Ok(actual) => actual,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            if cancel.load(Ordering::SeqCst) {
+                summary.cancelled = true;
+                return Ok(());
+            }
+            return Err(format!("{name}: {error}"));
+        }
+    };
+    if !actual.eq_ignore_ascii_case(&sha) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("{name}: SHA-256 изменился во время импорта"));
+    }
+    let ext = safe_ext(&name);
+    let published = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.publish_import(temp.clone(), &sha, size, &name, &ext)
+    };
+    match published {
+        Ok(_) => {
+            summary.added += 1;
+            summary.bytes = summary.bytes.saturating_add(size);
+            let _ = kind;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(format!("{name}: {error}"))
+        }
+    }
+}
+
+fn copy_reader_verified(
+    mut reader: impl Read,
+    temp: &Path,
+    expected_size: u64,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(false)
+        .open(temp)
+        .map_err(|e| format!("не удалось открыть временный файл импорта: {e}"))?;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| format!("не удалось начать импорт: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    let mut copied = 0u64;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("импорт отменён".into());
+        }
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|e| format!("ошибка чтения импортируемых данных: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        copied = copied.saturating_add(read as u64);
+        if copied > expected_size {
+            return Err("распакованные данные превышают заявленный размер".into());
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|e| format!("ошибка записи в кэш: {e}"))?;
+        hasher.update(&buffer[..read]);
+    }
+    if copied != expected_size {
+        return Err(format!("получено {copied} из {expected_size} байт"));
+    }
+    file.flush()
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("не удалось сохранить импортированный файл: {e}"))?;
+    Ok(transfer::hex(&hasher.finalize()))
+}
+
+pub struct ImportJob {
+    pub rx: std::sync::mpsc::Receiver<ImportEvent>,
+    pub cancel: Arc<AtomicBool>,
+    pub done: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ImportEvent {
+    Progress(ImportProgress),
+    Finished(ImportSummary),
+}
+
+/// Фоновый импорт для GUI Agent. Не держит блокировку Cache на время
+/// копирования/распаковки и не останавливает сетевой worker или показ.
+pub fn start_import(cache: SharedCache, paths: Vec<PathBuf>) -> ImportJob {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancel.clone();
+    let done_worker = done.clone();
+    let done_fallback = done.clone();
+    let progress_tx = tx.clone();
+    let spawn = std::thread::Builder::new()
+        .name("offline-import".into())
+        .spawn(move || {
+            let mut progress = |progress: ImportProgress| {
+                let _ = progress_tx.send(ImportEvent::Progress(progress));
+            };
+            let summary = import_paths(&cache, &paths, &cancel_worker, &mut progress);
+            done_worker.store(true, Ordering::SeqCst);
+            let _ = tx.send(ImportEvent::Finished(summary));
+        });
+    if spawn.is_err() {
+        done_fallback.store(true, Ordering::SeqCst);
+    }
+    ImportJob { rx, cancel, done }
+}
+
+fn compact_error(text: &str) -> String {
+    let text = text.replace(['\r', '\n'], " ");
+    if text.chars().count() > 180 {
+        let mut result: String = text.chars().take(177).collect();
+        result.push_str("...");
+        result
+    } else {
+        text
+    }
+}

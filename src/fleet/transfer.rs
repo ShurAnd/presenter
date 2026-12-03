@@ -259,6 +259,20 @@ fn partial_paths(incoming: &Path, sha: &str, size: u64) -> (PathBuf, PathBuf) {
     )
 }
 
+/// 6.9: отдельное пространство имён временных файлов импорта. Не совпадает с
+/// `.part` сетевой передачи и не имеет sidecar, поэтому докачка не затрагивается.
+fn import_temp_path(incoming: &Path) -> PathBuf {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nonce = now_unix_ms();
+    incoming.join(format!(
+        "import-{}-{:x}-{}.tmp",
+        std::process::id(),
+        nonce,
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn read_partial_meta(path: &Path) -> Option<PartialMeta> {
     if !plain_file(path) {
         return None;
@@ -763,6 +777,63 @@ impl Cache {
         (self.index.objects.len(), self.index.objects.values().map(|o| o.size).sum())
     }
 
+    /// 6.9: зарезервировать уникальный временный файл для офлайн-импорта.
+    /// Имя не совпадает с путём возобновляемой сетевой передачи `.part`,
+    /// поэтому импорт не повреждает sidecar/докачку. Длительное копирование и
+    /// SHA-256 выполняются вызывающим worker-потоком вне блокировки Cache.
+    pub fn reserve_import(&mut self, size: u64) -> Result<PathBuf, String> {
+        if size == 0 || size > self.max_file {
+            return Err(format!(
+                "файл больше лимита {} ГиБ",
+                self.max_file / (1024 * 1024 * 1024)
+            ));
+        }
+        if !plain_dir(&self.incoming) {
+            return Err("каталог incoming кэша имеет недопустимый тип".into());
+        }
+        let (_, used) = self.stats();
+        let pending = dir_bytes(&self.incoming);
+        let total = used.saturating_add(pending);
+        if total.saturating_add(size) > self.max_bytes {
+            return Err(format!(
+                "кэш заполнен: {} из {} ГиБ",
+                total / (1024 * 1024 * 1024),
+                self.max_bytes / (1024 * 1024 * 1024)
+            ));
+        }
+        if let Some(free) = free_space(&self.incoming) {
+            if free < size.saturating_add(16 * 1024 * 1024) {
+                return Err("на диске Agent недостаточно свободного места".into());
+            }
+        }
+        let path = import_temp_path(&self.incoming);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(&path)
+            .map_err(|e| format!("не удалось создать временный файл импорта: {e}"))?;
+        if let Err(e) = file.set_len(size) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("не удалось зарезервировать место для импорта: {e}"));
+        }
+        Ok(path)
+    }
+
+    /// Проверенный объект для офлайн-импорта: временный файл уже проверен
+    /// вызывающим worker, публикация выполняется коротко под блокировкой Cache.
+    pub fn publish_import(
+        &mut self,
+        part: PathBuf,
+        sha: &str,
+        size: u64,
+        name: &str,
+        ext: &str
+    ) -> Result<PathBuf, String> {
+        VerifiedObject::from_import(part, sha, size, name, ext).publish(self)
+    }
+
     pub fn begin(&mut self, transfer_id: u64, sha: &str, size: u64, name: &str) -> Result<Incoming, String> {
         let _ = transfer_id;
         if size > self.max_file {
@@ -1126,6 +1197,24 @@ pub struct VerifiedObject {
 }
 
 impl VerifiedObject {
+    /// 6.9: временный файл офлайн-импорта уже проверен вне блокировки Cache.
+    pub(crate) fn from_import(
+        part: PathBuf,
+        sha: &str,
+        size: u64,
+        name: &str,
+        ext: &str
+    ) -> Self {
+        Self {
+            part: Some(part),
+            sidecar: PathBuf::new(),
+            sha: sha.to_ascii_lowercase(),
+            size,
+            name: meta_name(name),
+            ext: safe_ext(&format!("file.{ext}")),
+        }
+    }
+
     pub fn size(&self) -> u64 {
         self.size
     }
