@@ -45,6 +45,9 @@
 | O76-03 | Нестабильный HTTP-тест Vinteo | **Исправлено в 7.6 FIX:** принятый `TcpStream` наследовал неблокирующий режим listener и возвращал `WSAEWOULDBLOCK` (10035), а сервер скрывал ошибку. Сокет переведён в блокирующий режим, добавлены диагностика и ограниченная канальная синхронизация `/main`; 20/20 повторов и 139/139 тестов Vinteo PASS |
 | O76-04 | Длительная смешанная GUI-цепочка | Выполнены сопоставимые native серии и 60 PDF rounds; единая 30-минутная PPT→PDF→Image→Video цепочка на физических Agent остаётся ручной приёмкой |
 | O76-05 | Полный прогон после Vinteo FIX | **FAILED:** 1421 passed, 1 failed, 47 ignored. Vinteo прошёл; единственный FAIL — `render::stage8_tests::stage87_pdfium_cancel_allows_rename_and_reopen` на ожидании `Out::Page`. Журнал `target/stage76-fix-full-regression.log`; другая подсистема в объём FIX не входит |
+| O761-01 | 7.6.1 — независимый Agent и авария Controller | **Выполнено частично:** Controller/Agent запущены отдельными Release-процессами, Agent вне Job Object; после `Stop-Process -Force` Controller Agent и PowerPoint остались живы, recovery-файл сохранил Active. Это доказательство жизненного цикла, не PASS сценария |
+| O761-02 | 7.6.1 — C01–C12, C-AGENT, G15 | **SKIP (0 PASS, 0 FAIL, 14 SKIP):** сценарии не завершены. C04 нельзя оценить: внешние GUI-клики во время Continue изменили шаг и закрыли показ; остальные не выполнялись |
+| O761-03 | 7.6.1 — драйвер испытаний | **Добавлен feature-gated `stage761-test-driver`:** команды только при `--lab` и `PRESENTATOR_STAGE761_COMMANDS`; использует существующие методы `App`, в обычный Release не компилируется |
 
 Подробная матрица, ресурсы и чек-лист: `design/STAGE7_6_PROGRESS.md`.
 

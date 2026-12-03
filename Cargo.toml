@@ -3,6 +3,11 @@ name = "presentator"
 version = "3.2.0"
 edition = "2021"
 
+[features]
+# Только для воспроизводимых аварийных испытаний 7.6.1. В обычной сборке
+# модуль не компилируется; включается явно `--features stage761-test-driver`.
+stage761-test-driver = []
+
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 hayro = { version = "0.8", features = ["embed-fonts"] }

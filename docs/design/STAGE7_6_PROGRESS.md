@@ -373,3 +373,75 @@ Native серии завершались с кодом 0; лимит корре�
 - Vinteo FIX: `test: стабилизировать проверку отмены HTTP-запроса Vinteo`.
 
 Push, merge и tag не выполняются.
+
+## 7.6.1 — независимые процессы и аварийное восстановление
+
+Дата: 03.12.2026. Версия 3.2.0, Fleet Protocol 4 и `.fleet` 2 сохранены.
+
+### Стенд и доказательство независимости
+
+- Controller и Agent запускались отдельными Release-процессами: Controller PID
+  `18076`, Agent PID `19968`, PowerPoint PID `5260`; порт `127.0.0.1:17763`,
+  отдельные профили `stage761` и `stage761-lab-agent-01`. Agent запускался
+  вручную, вне Job Object Controller; принадлежность проверялась по PID,
+  времени старта и родительскому процессу.
+- Перед аварией активный показ `anim_2.pptx` (SHA-256
+  `ab63473ad8f69fdedfcded3af2e4ab77980225209d032fac7f82d12db510eeaf`,
+  show_id `1796297499257503`) был подтверждён как `Shown`.
+- Controller `18076` завершён принудительно (`Stop-Process -Force`). Agent
+  `19968` и PowerPoint `5260` остались запущенными; Agent зафиксировал разрыв
+  соединения и продолжил переподключение. Recovery-файл сохранил фазу `active`,
+  тот же материал, SHA-256, группу и show_id. Это подтверждает независимый
+  жизненный цикл процессов, но не является PASS сценария восстановления.
+- После перезапуска Controller `3260` и `Continue` Agent переподключился.
+  Во время проверки в GUI поступили внешние интерактивные клики: они изменили
+  шаг/слайд и инициировали закрытие показа, поэтому принять или отклонить
+  отсутствие повторного Open по этому прогону нельзя. C04 и вся серия C
+  остаются **SKIP**, а не PASS/FAIL.
+
+### Изолированный драйвер испытаний
+
+Добавлен `src/stage761_test_driver.rs`, включаемый только feature-флагом
+`stage761-test-driver` и работающий только при `--lab` и переменной
+`PRESENTATOR_STAGE761_COMMANDS`. Он вызывает существующие методы `App`
+(`fleet_controller_start`, `fleet_open_selected_presentation`,
+`fleet_recovery_continue`, `show_next`, `fleet_video_control`,
+`show_assign_chairman`, `show_restore_all`) и не является вторым
+координатором. В обычной сборке модуль не компилируется; финальный Release
+собран без feature.
+
+### Матрица 7.6.1
+
+| ID | Условие | Фактический результат | Статус |
+|---|---|---|---|
+| C01 | Авария до показа | Не выполнялось | SKIP |
+| C02 | Авария во время передачи | Не выполнялось | SKIP |
+| C03 | Авария во время подготовки | Не выполнялось | SKIP |
+| C04 | Авария при активном PowerPoint | Runtime пережил аварию Controller; `Continue` и проверка принятия runtime загрязнены внешними GUI-кликами | SKIP |
+| C05 | Авария на шаге анимации | Не выполнялось | SKIP |
+| C06 | Авария во время PDF | Не выполнялось; зависимость от известного PDFium-теста не проверялась | SKIP |
+| C07 | Playing видео | Не выполнялось | SKIP |
+| C08 | Paused видео | Не выполнялось | SKIP |
+| C09 | Смена материала | Не выполнялось | SKIP |
+| C10 | Авария во время Close | Не выполнялось | SKIP |
+| C11 | Авария после завершения | Не выполнялось | SKIP |
+| C12 | Авария во время записи recovery | Не выполнялось; fault injection не добавлялась | SKIP |
+| C-AGENT | Авария/перезапуск Agent | Controller пережил аварию; Agent не перезапускался | SKIP |
+| G15 | Restore при председателе | Не выполнялось | SKIP |
+
+Итог: **0 PASS, 0 FAIL, 14 SKIP**. Независимость Controller/Agent доказана
+отдельно (REAL PROCESS), но она не подменяет сценарные PASS.
+
+### Проверки
+
+- `cargo check --all-targets` — PASS.
+- `cargo check --all-targets --features stage761-test-driver` — PASS.
+- `git diff --check` — PASS; `python scripts/scan_ui_symbols.py` — PASS.
+- Финальный Release собран без feature `stage761-test-driver`:
+  `target\release\presentator.exe`, **80 266 240 байт**, 03.12.2026 14:37,
+  SHA-256 **1C684744165F6C9DD39C3AE003A894FE8B1FEB3A2FFF147E91E9A675782E8A6B**.
+- Полная регрессия не запускалась; известный PDFium FAIL
+  `stage87_pdfium_cancel_allows_rename_and_reopen` остаётся вне 7.6.1.
+- Временные профили `stage761*` удалены; тестовые процессы завершены.
+  Копии журналов и recovery-файла сохранены в
+  `target/stage761-evidence/` (не в Git).

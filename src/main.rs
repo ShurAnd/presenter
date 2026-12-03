@@ -35,6 +35,8 @@ mod render;
 mod screen;
 mod show_coordinator;
 mod stage;
+#[cfg(feature = "stage761-test-driver")]
+mod stage761_test_driver;
 mod theme;
 mod dashboard;
 mod ui;
@@ -1592,6 +1594,8 @@ impl eframe::App for App {
         self.show_control_tick();
         self.fleet_recovery_state_tick(Instant::now());
         self.operator_tick(Instant::now());
+        #[cfg(feature = "stage761-test-driver")]
+        stage761_test_driver::tick(self);
         if self.mode == fleet::AppMode::Agent {
             // На случай встроенного запуска: компактный интерфейс агента.
             self.fleet_agent_ui(ctx);
