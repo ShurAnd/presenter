@@ -2261,48 +2261,28 @@ impl App {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            let subtitle = match group {
-                Some(group) if group.closing => "Завершение показа",
-                Some(group) if group.kind == Some(crate::material::MaterialKind::Video) => {
-                    let counts = group.video.unwrap_or_default();
-                    if counts.playing > 0
-                        && counts.paused == 0
-                        && counts.preparing == 0
-                        && counts.ready == 0
-                        && counts.stopped == 0
-                        && counts.ended == 0
-                    {
-                        "Видео воспроизводится"
-                    } else if counts.paused > 0
-                        && counts.playing == 0
-                        && counts.preparing == 0
-                        && counts.ready == 0
-                        && counts.stopped == 0
-                        && counts.ended == 0
-                    {
-                        "Видео на паузе"
-                    } else if counts.failed > 0 {
-                        "Ошибка видео"
-                    } else if counts.ready > 0
-                        && counts.playing == 0
-                        && counts.paused == 0
-                        && counts.preparing == 0
-                    {
-                        "Видео готово к запуску"
-                    } else if counts.preparing > 0
-                        && counts.playing == 0
-                        && counts.paused == 0
-                    {
-                        "Подготовка видео"
-                    } else {
-                        "Смешанное состояние видео"
-                    }
-                }
-                Some(g) if g.participants.iter().any(|p| p.phase == PresentationPhase::Shown && !p.locally_closed) => "Показ идёт",
-                Some(g) if g.participants.iter().any(|p| p.error.is_some()) => "Ошибка показа",
-                Some(_) => "Ожидание показа",
-                None if self.operator.timer.frozen.is_some() => "Показ завершён",
-                None => "Показ не запущен",
+            let subtitle = if group.is_some_and(|group| group.closing) {
+                self.show_control
+                    .close_summary()
+                    .map(|summary| {
+                        format!(
+                            "Завершение: {}/{} · закрываются: {} · недоступны: {} · ошибки: {}",
+                            summary.confirmed,
+                            summary.total,
+                            summary.closing,
+                            summary.offline,
+                            summary.failed
+                        )
+                    })
+                    .unwrap_or_else(|| "Завершение показа".into())
+            } else if group.is_some() {
+                self.show_control
+                    .compact_group_status()
+                    .unwrap_or_else(|| "Показ идёт".into())
+            } else if self.operator.timer.frozen.is_some() {
+                "Показ завершён".into()
+            } else {
+                "Показ не запущен".into()
             };
             ui.label(RichText::new(subtitle).size(10.5).color(ui_muted()));
             let mut controls = |ui: &mut egui::Ui| {

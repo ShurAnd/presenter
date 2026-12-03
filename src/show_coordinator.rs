@@ -6656,6 +6656,59 @@ impl ShowCoordinator {
             .count();
         Some((synced, total))
     }
+
+    /// 8.9.9: одна компактная строка состояния группы вместо перечисления
+    /// всех Agent. Подробности остаются в таблице устройств и диагностике.
+    pub fn compact_group_status(&self) -> Option<String> {
+        let active = self.active.as_ref()?;
+        let total = active.participants.len();
+        if total == 0 {
+            return None;
+        }
+        if active.closing {
+            let confirmed = active
+                .participants
+                .values()
+                .filter(|participant| participant.phase == PresentationPhase::Idle)
+                .count();
+            return Some(format!("Завершение: {confirmed}/{total}"));
+        }
+        let mut shown = 0usize;
+        let mut preparing = 0usize;
+        let mut failed = 0usize;
+        let mut offline = 0usize;
+        let mut errors = 0usize;
+        for participant in active.participants.values() {
+            if !participant.online {
+                offline += 1;
+                continue;
+            }
+            match participant.phase {
+                PresentationPhase::Shown => shown += 1,
+                PresentationPhase::Preparing | PresentationPhase::Starting => preparing += 1,
+                PresentationPhase::Failed => failed += 1,
+                PresentationPhase::Closing | PresentationPhase::Idle => {}
+            }
+            if participant.error.is_some() || participant.last_status_error.is_some() {
+                errors += 1;
+            }
+        }
+        errors = errors.max(failed);
+        let mut text = if preparing > 0 {
+            format!("Подготовка: {shown}/{total}")
+        } else if shown == total && errors == 0 && offline == 0 {
+            format!("Показ открыт: {total}/{total}")
+        } else {
+            format!("Открыто: {shown}/{total}")
+        };
+        if errors > 0 {
+            text.push_str(&format!(" · Ошибок: {errors}"));
+        }
+        if offline > 0 {
+            text.push_str(&format!(" · Недоступно: {offline}"));
+        }
+        Some(text)
+    }
 }
 
 fn video_participant_healthy(active: &ActiveShow, participant: &Participant) -> bool {
@@ -8467,12 +8520,185 @@ mod tests {
             "обычный переход на совпадающую цель не отправляется"
         );
         let sync = c.synchronize(now, &mut next).unwrap();
-        assert_eq!(sync.local_target, Some(1));
-        let (operation, slide) = c
-            .take_local_command()
-            .expect("ручная синхронизация не пропускает локальный GoTo по совпадению позиции");
-        assert_eq!(slide, 1);
-        assert!(operation > 0);
+        assert!(sync.local_target.is_none(), "совпавший локальный показ не дублируется");
+        assert!(c.take_local_command().is_none());
+    }
+
+    #[test]
+    fn manual_sync_sends_only_the_three_of_many_that_are_out_of_sync() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let seeds: Vec<ParticipantSeed> = (0..24)
+            .map(|index| seed(&format!("agent-{index}"), 100 + index))
+            .collect();
+        c.start(1, file(), seeds);
+        for index in 0..24u64 {
+            c.on_status(&format!("agent-{index}"), &status(100 + index, 5, 0, 1), now);
+        }
+        let mut id = 10_000;
+        let mut next = || { id += 1; id };
+        c.go_to(5, now, &mut next).unwrap();
+        for index in 0..3u64 {
+            c.active
+                .as_mut()
+                .unwrap()
+                .participants
+                .get_mut(&format!("agent-{index}"))
+                .unwrap()
+                .current_position = position(4);
+        }
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 3);
+        assert!(sync.commands.iter().all(|command| command.position == ShowPosition::Indexed(5)));
+        assert!(sync.media.is_empty() && sync.open.is_empty() && sync.video.is_empty());
+        assert_eq!(c.sync_correction_count(), 0, "команды уже стоят в ожидании");
+        assert_eq!(c.sync_summary(), Some((21, 24)));
+        assert!(c.synchronize(now, &mut next).unwrap().commands.is_empty(),
+            "повторное нажатие не дублирует корректные команды");
+    }
+
+    #[test]
+    fn manual_sync_corrects_step_unknown_position_and_mixed_modes() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("native", 10), seed("raster", 20), seed("old", 30)],
+            &BTreeMap::from([("raster".to_string(), DisplayMode::Raster)])
+        );
+        c.update_slide_animation_capability("native", true);
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(2);
+        c.active.as_mut().unwrap().target_click = Some(3);
+        c.active.as_mut().unwrap().target_click_count = Some(3);
+        c.on_status("native", &status_click(10, 2, 1, 3, 0, 1), now);
+        c.on_status("raster", &raster_status(20, 1, 0, 1), now);
+        c.on_status("old", &status_click(30, 1, 0, 3, 0, 1), now);
+        let mut id = 500;
+        let mut next = || { id += 1; id };
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 3);
+        let native = sync.commands.iter().find(|command| command.agent_id == "native").unwrap();
+        assert_eq!(native.position, ShowPosition::Indexed(2));
+        assert_eq!(native.click_index, Some(3), "Native корректирует шаг");
+        let raster = sync.commands.iter().find(|command| command.agent_id == "raster").unwrap();
+        assert_eq!(raster.position, ShowPosition::Indexed(2));
+        assert_eq!(raster.click_index, None, "Raster получает только слайд");
+        let old = sync.commands.iter().find(|command| command.agent_id == "old").unwrap();
+        assert_eq!(old.position, ShowPosition::Indexed(2));
+        assert_eq!(old.click_index, None, "старый Agent без шагов сравнивается по слайду");
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+        assert_eq!(c.active().unwrap().target_click, Some(3), "целевой шаг не сброшен");
+    }
+
+    #[test]
+    fn manual_sync_uses_absolute_click_for_unknown_native_step() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.update_slide_animation_capability("a", true);
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(2);
+        c.active.as_mut().unwrap().target_click = Some(2);
+        c.active.as_mut().unwrap().target_click_count = Some(4);
+        let mut shown = status(10, 2, 0, 1);
+        shown.click_index = None;
+        shown.click_count = None;
+        c.on_status("a", &shown, now);
+        let mut id = 600;
+        let mut next = || { id += 1; id };
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 1);
+        assert_eq!(sync.commands[0].click_index, Some(2));
+        assert!(sync.media.is_empty() && sync.open.is_empty());
+    }
+
+    #[test]
+    fn manual_sync_skips_offline_and_unknown_runtime_without_fake_confirmation() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.on_offline("a", 1);
+        c.active.as_mut().unwrap().participants.get_mut("b").unwrap().current_position = None;
+        let mut id = 700;
+        let mut next = || { id += 1; id };
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.commands.len(), 1);
+        assert_eq!(sync.commands[0].agent_id, "b");
+        assert_eq!(c.sync_correction_count(), 0);
+        assert_eq!(c.sync_summary(), Some((0, 2)), "offline и unknown не выдаются за синхронизированные");
+    }
+
+    #[test]
+    fn manual_sync_does_not_restart_media_or_reopen_healthy_show() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 800;
+        let mut next = || { id += 1; id };
+        c.go_to(2, now, &mut next).unwrap();
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert!(sync.commands.is_empty(), "корректная команда уже в полёте");
+        let command = c.active().unwrap().participants["a"].pending.as_ref().unwrap();
+        assert_eq!(command.target_slide, 2);
+        c.on_status("a", &status(10, 2, command.operation_id, 2), now);
+        assert!(c.synchronize(now, &mut next).unwrap().commands.is_empty());
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+    }
+
+    #[test]
+    fn compact_group_status_is_one_line_with_counts() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        assert_eq!(c.compact_group_status().as_deref(), Some("Показ открыт: 2/2"));
+        c.on_offline("b", 1);
+        assert_eq!(
+            c.compact_group_status().as_deref(),
+            Some("Открыто: 1/2 · Недоступно: 1")
+        );
+        let mut returned = status(20, 1, 0, 2);
+        returned.session_id = 1;
+        c.on_status("b", &returned, now);
+        c.active.as_mut().unwrap().participants.get_mut("b").unwrap().error = Some("bad".into());
+        assert_eq!(
+            c.compact_group_status().as_deref(),
+            Some("Открыто: 2/2 · Ошибок: 1")
+        );
+        c.close_active();
+        c.on_status("a", &idle_without_file(10, 0, 3), now);
+        assert_eq!(c.compact_group_status().as_deref(), Some("Завершение: 1/2"));
+    }
+
+    #[test]
+    fn compact_group_status_shows_preparation_without_agent_list() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10), seed("b", 20)]);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        assert_eq!(c.compact_group_status().as_deref(), Some("Подготовка: 1/2"));
+        let text = c.compact_group_status().unwrap();
+        assert!(!text.contains("a:") && !text.contains("b:"), "нет перечисления Agent");
+    }
+
+    #[test]
+    fn manual_sync_corrects_local_participant_without_duplicate() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![local_seed(50)]);
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(2);
+        let mut id = 250;
+        let mut next = || { id += 1; id };
+        let sync = c.synchronize(now, &mut next).unwrap();
+        assert_eq!(sync.local_target, Some(2));
+        assert!(sync.commands.is_empty());
+        let (_, slide) = c.take_local_command().expect("локальная коррекция");
+        assert_eq!(slide, 2);
+        assert!(c.synchronize(now, &mut next).unwrap().local_target.is_none(),
+            "корректная локальная команда не дублируется");
     }
 
     #[test]
