@@ -4110,7 +4110,7 @@ impl ShowCoordinator {
         if self.chairman.is_some() {
             return Err("управление у председателя; перехватите управление".into());
         }
-        self.media_control_inner(slide, shape_id, control, None, next_operation)
+        self.media_control_inner(slide, shape_id, control, next_operation)
     }
 
     fn media_control_inner(
@@ -4118,7 +4118,6 @@ impl ShowCoordinator {
         slide: u32,
         shape_id: i32,
         control: MediaControl,
-        exclude_agent: Option<&str>,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
@@ -4135,9 +4134,6 @@ impl ShowCoordinator {
         let mut plan = NavigationPlan::default();
         let mut skipped = 0usize;
         for participant in active.participants.values() {
-            if exclude_agent == Some(participant.agent_id.as_str()) {
-                continue;
-            }
             if !participant.online || participant.display_mode != DisplayMode::Native {
                 skipped += 1;
                 continue;
@@ -4636,7 +4632,6 @@ impl ShowCoordinator {
             command.slide,
             command.shape_id,
             command.control,
-            Some(agent_id),
             next_operation
         )?;
         if let Some(chairman) = self.chairman.as_mut() {
@@ -10641,6 +10636,15 @@ mod tests {
             now
         );
         complete_assignment(&mut c, "a", now).unwrap();
+        let quiet = c.on_status(
+            "a",
+            &status_with_media(10, 1, vec![media_obj(5, true), media_obj(6, false)], 2),
+            now
+        );
+        assert!(
+            quiet.media.is_empty(),
+            "изменение Player.State не создаёт групповое медианамерение"
+        );
         let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
         let mut id = 4300;
         let mut next = || { id += 1; id };
@@ -10660,9 +10664,19 @@ mod tests {
         let plan = c
             .on_chairman_media_command("a", 1, &command, &mut next)
             .unwrap();
-        assert_eq!(plan.media.len(), 1, "только другой Native-участник");
-        assert_eq!(plan.media[0].agent_id, "b");
-        assert_eq!(plan.media[0].shape_id, 6);
+        assert_eq!(plan.media.len(), 2, "явная команда идёт и председателю, и Native-участнику");
+        assert!(plan.media.iter().any(|command| command.agent_id == "a"));
+        assert!(plan.media.iter().any(|command| command.agent_id == "b"));
+        assert!(plan.media.iter().all(|command| command.shape_id == 6));
+        assert!(plan
+            .media
+            .iter()
+            .all(|command| command.control == MediaControl::Restart));
+        assert_ne!(
+            plan.media[0].operation_id,
+            plan.media[1].operation_id,
+            "каждое устройство получает отдельную операцию"
+        );
         let repeat = c
             .on_chairman_media_command("a", 1, &command, &mut next)
             .unwrap();
@@ -10673,12 +10687,70 @@ mod tests {
         assert!(c
             .on_chairman_media_command("a", 1, &wrong_shape, &mut next)
             .is_err());
+        let mut wrong_slide = command.clone();
+        wrong_slide.sequence = 2;
+        wrong_slide.slide = 2;
+        assert!(c
+            .on_chairman_media_command("a", 1, &wrong_slide, &mut next)
+            .is_err());
+        let mut wrong_sha = command.clone();
+        wrong_sha.sequence = 2;
+        wrong_sha.presentation_sha256 = "b".repeat(64);
+        assert!(c
+            .on_chairman_media_command("a", 1, &wrong_sha, &mut next)
+            .is_err());
         c.capture_control().unwrap();
         let mut after_revoke = command.clone();
         after_revoke.sequence = 3;
         assert!(c
             .on_chairman_media_command("a", 1, &after_revoke, &mut next)
             .is_err());
+    }
+
+    #[test]
+    fn stage674_chairman_media_executes_on_single_native_and_skips_raster() {
+        use crate::fleet::protocol::{ChairmanMediaCommand, MediaControl};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("c".to_string(), DisplayMode::Raster),
+        ]);
+        c.start_with_modes(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), seed("c", 30)],
+            &modes
+        );
+        c.update_embedded_media_capability("a", true);
+        for id in ["a", "c"] {
+            c.authorize_session(id, 1);
+        }
+        c.on_status(
+            "a",
+            &status_with_media(10, 1, vec![media_obj(5, true)], 1),
+            now
+        );
+        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 4320;
+        let mut next = || { id += 1; id };
+        let command = ChairmanMediaCommand {
+            show_id: 10,
+            presentation_sha256: file().sha256,
+            slide: 1,
+            shape_id: 5,
+            authority_epoch: epoch,
+            sequence: 1,
+            control: MediaControl::Play
+        };
+        let plan = c
+            .on_chairman_media_command("a", 1, &command, &mut next)
+            .unwrap();
+        assert_eq!(plan.media.len(), 1, "Raster не получает MediaControl");
+        assert_eq!(plan.media[0].agent_id, "a");
+        assert_eq!(plan.media[0].control, MediaControl::Play);
     }
 
     #[test]

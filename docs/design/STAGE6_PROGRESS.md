@@ -1154,11 +1154,21 @@ SKIP:
   смене. Председателю обратная команда не отправляется.
 - Внутренние гиперссылки PowerPoint поддерживаются как смена фактического
   слайда + шага. Явный `ChairmanMediaCommand` управляет выбранным встроенным
-  медиа по slide/Shape.Id; оператор блокирован до перехвата управления.
+  медиа по slide/Shape.Id. Controller отправляет команду всем подходящим
+  Native, включая самого председателя; председатель исполняет её через свой COM
+  после получения, без предварительного локального выполнения. Raster команду
+  не получает. Каждое устройство выполняет принятую команду не более одного
+  раза; повторная sequence отклоняется. Оператор блокирован до перехвата
+  управления.
 - Штатный медиаплеер PowerPoint не превращает каждое изменение Player.State в
   групповую команду: надёжное распознавание пользовательского действия невозможно;
   поддерживаются явные команды панели председателя, а автозапуск/триггеры
   остаются авторскими.
+- FIX: `media_control_inner` больше не исключает председателя из явной
+  медиакоманды. `ChairmanNavigationEvent` по-прежнему обрабатывается без
+  обратного GoTo председателю: навигацию он выполнил сам через PowerPoint.
+  Каждое устройство получает отдельный `operation_id`, а Agent отбрасывает
+  повторную/устаревшую операцию.
 
 ### Recovery и Restore 8.8
 
@@ -1178,8 +1188,11 @@ SKIP:
 
 - `cargo check --all-targets` — PASS; `git diff --check` — PASS;
   `python scripts/scan_ui_symbols.py` — PASS.
-- Целевые тесты: show_coordinator 183, ui_operator 49, ui_fleet 16,
+- Целевые тесты: show_coordinator 184, ui_operator 49, ui_fleet 16,
   agent_show 48, protocol 25, recovery 13, commands 266, Fleet 265 — PASS.
+- FIX медиакоманды председателя: `cargo test stage674` — **7 passed**, включая
+  единственного Native-председателя, председателя с другим Native, Raster без
+  MediaControl, повторную sequence, отзыв полномочий и устаревшие slide/Shape/SHA.
 - Дополнительно два полных `cargo test` (регламентом не требовались): по
   1395 passed и одному нестабильному тесту вне изменённых подсистем — Vinteo
   `cancel_during_main_prevents_params` и PDFium
@@ -1203,7 +1216,7 @@ SKIP:
 
 Release Controller + один lab Native Agent:
 
-- `scripts/test_fleet_lab.ps1 -Agents 1 -Port 16975` — PASS: один реальный
+- `scripts/test_fleet_lab.ps1 -Agents 1 -Port 16976` — PASS: один реальный
   Agent зарегистрирован, Controller завершился кодом 0 и закрыл только своих
   процессов.
 - Полный GUI-сценарий с тремя шагами анимации, внутренней гиперссылкой и
@@ -1218,5 +1231,5 @@ Release Controller + один lab Native Agent:
 ### Release 6.7.4
 
 `scripts/build_release.ps1 -SkipTests` — PASS.
-`target\release\presentator.exe`: **80 119 296 байт**, 03.12.2026 09:00,
-SHA-256 **9060F2300040E67971DEC3DDD4369940D7E797C64508C41EF6A25D56FDE72D1D**.
+`target\release\presentator.exe`: **80 226 816 байт**, 03.12.2026 09:14,
+SHA-256 **882E0A5B8E0CF2BD9B6F6F9392094D1176AAE81EF03E5FEEBF89086405ADD1F6**.

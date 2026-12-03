@@ -576,9 +576,11 @@ powershell -ExecutionPolicy Bypass -File scripts/test_fleet_lab.ps1 -Agents 10 -
 - `ChairmanMediaCommand` (`show_id`, SHA-256, slide, Shape.Id,
   `authority_epoch`, `sequence`, `MediaControl`) — явное намерение панели
   председателя. Controller проверяет власть, фактический слайд, подтверждённый
-  `current_media` и sequence; команда уходит другим Native и локальному
-  Controller, но не председателю. Старые Agent/Controller не получают новых
-  обязательных полей; Protocol 4 не менялся.
+  `current_media` и sequence; явная команда уходит всем подходящим Native,
+  включая самого председателя, и локальному Controller. Председатель не
+  выполняет её предварительно: своё медиа он получает той же командой
+  Controller. Raster команду не получает. Старые Agent/Controller не получают
+  новых обязательных полей; Protocol 4 не менялся.
 - `SavedActiveShow` хранит optional `click_index/click_count`; старый файл
   читается как «шаг неизвестен», а не 0. После рестарта Controller сначала
   восстанавливает слайд; сохранённый шаг ждёт явного Next/Prev/«Синхронизировать»

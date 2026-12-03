@@ -919,7 +919,9 @@ LabManager. Подробная инструкция — `docs/testing/FLEET_LAB.
   `ChairmanMediaCommand { show_id, presentation_sha256, slide, shape_id,
   authority_epoch, sequence, control }`. Controller проверяет власть,
   подтверждённый текущий слайд/`Shape.Id` и sequence, затем использует
-  существующий `MediaControl` для других Native. Явные команды панели
+  существующий `MediaControl` для всех подходящих Native, включая самого
+  председателя. Каждое устройство получает одну команду; председатель не
+  выполняет её локально до Controller. Raster не получает. Явные команды панели
   председателя не создают цикл и не меняют авторские параметры звука.
 - `PresentationStatus.media` остаётся источником списка медиа; изменения
   Player.State не превращаются в групповые команды. Действия штатного медиаплеера

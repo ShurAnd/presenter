@@ -554,6 +554,8 @@ impl AgentShow {
                 .is_some_and(|media| !media.is_empty())
     }
 
+    /// Только явное действие панели. Изменения Player.State и `status.media`
+    /// не вызывают этот метод и не создают групповое намерение.
     pub(crate) fn chairman_media_command(
         &mut self,
         shape_id: i32,
