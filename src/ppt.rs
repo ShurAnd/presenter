@@ -415,6 +415,11 @@ extern "system" { fn GetCurrentThreadId() -> u32; }
 #[cfg(windows)]
 unsafe fn activate_existing_window(hwnd: isize) {
     if hwnd == 0 || IsWindow(hwnd) == 0 { return; }
+    if crate::ppt_host::is_embedded(hwnd) {
+        // Встроенный PowerPoint не поднимается как самостоятельное окно.
+        // Позицию внутри host восстанавливает геометрия host, а не TopMost.
+        return;
+    }
     let current_thread = GetCurrentThreadId();
     let foreground = GetForegroundWindow();
     let foreground_thread = if foreground != 0 { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) } else { 0 };
@@ -846,6 +851,9 @@ pub fn hide_slideshow(slideshow: isize) {
     #[cfg(windows)]
     unsafe {
         if slideshow != 0 && IsWindow(slideshow) != 0 {
+            if crate::ppt_host::is_embedded(slideshow) {
+                return;
+            }
             const HWND_BOTTOM: isize = 1;
             const SWP_NOSIZE: u32 = 0x0001;
             const SWP_NOMOVE: u32 = 0x0002;
@@ -891,6 +899,10 @@ pub fn hold_slideshow_topmost(hwnd: isize, pid: u32) -> bool {
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
         if class != "screenClass" && class != "PPTFrameClass" {
             return false;
+        }
+        if crate::ppt_host::is_embedded(hwnd) {
+            // Исключение только для конкретного встроенного HWND.
+            return true;
         }
         if GetWindowLongW(hwnd, -20) & 0x8 == 0 {
             // HWND_TOPMOST = -1; без изменения размера, позиции и активации.
@@ -2136,6 +2148,11 @@ impl Host {
     /// это делает только координатор на следующем этапе, один раз.
     /// `target` — монитор для показа: если PowerPoint открыл слайд-шоу не там, переставляем окно.
     pub fn reveal_windows(&self, slideshow: isize, target: Option<(i32, i32, i32, i32)>) -> Result<(), String> {
+        if crate::ppt_host::is_embedded(slideshow) {
+            // Встроенный runtime уже находится в host; глобальный TopMost,
+            // monitor-fit и поднятие сцены к нему не применяются.
+            return Ok(());
+        }
         #[cfg(test)]
         if self.test_reveal_ok.load(Ordering::SeqCst) {
             let _ = (slideshow, target);

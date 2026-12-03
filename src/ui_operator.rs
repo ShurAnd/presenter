@@ -3878,10 +3878,18 @@ impl App {
             return;
         }
         self.operator_preview_status(ui, group);
+        let chairman_active = group.chairman_name.is_some();
+        if self.ppt_embed.is_some() {
+            ui.label(RichText::new("Живой PowerPoint · Native").size(9.5).color(ui_accent()));
+        } else if let Some(error) = self.ppt_embed_error.as_ref() {
+            ui.label(RichText::new(error).size(9.5).color(ui_muted()));
+        }
+        if chairman_active && self.ppt_embed.is_some() {
+            ui.label(RichText::new("Ввод ограничен председателем").size(9.5).color(ui_muted()));
+        }
         if group.kind == Some(crate::material::MaterialKind::PowerPoint) {
             self.operator_media_panel(ui, group);
         }
-        let chairman_active = group.chairman_name.is_some();
         ui.horizontal_wrapped(|ui| {
             if let Some(name) = &group.chairman_name {
                 chairman_crown(ui);
@@ -3995,6 +4003,15 @@ impl App {
         );
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
+        }
+        if let Some(allow_input) = Self::ppt_embed_group_input(
+            group.kind,
+            self.show_control.local_selected(),
+            chairman_active,
+        ) {
+            self.ppt_embed_tick(ui, detached, rect, allow_input);
+        } else {
+            self.ppt_embed_detach();
         }
         let painter = ui.painter();
         painter.rect_filled(rect, 4.0, ui_surface_alt());
@@ -4505,6 +4522,36 @@ mod tests {
 
     fn app() -> App {
         crate::commands::flow_tests::test_app()
+    }
+
+    #[test]
+    fn ppt_embed_input_requires_local_group_and_operator_control() {
+        use crate::material::MaterialKind;
+        assert_eq!(
+            super::App::ppt_embed_group_input(Some(MaterialKind::PowerPoint), true, false),
+            Some(true)
+        );
+        assert_eq!(
+            super::App::ppt_embed_group_input(Some(MaterialKind::PowerPoint), true, true),
+            Some(false),
+            "председатель блокирует ввод встроенного окна"
+        );
+        assert_eq!(
+            super::App::ppt_embed_group_input(Some(MaterialKind::PowerPoint), false, false),
+            None,
+            "Controller не участник группы"
+        );
+        assert_eq!(
+            super::App::ppt_embed_group_input(Some(MaterialKind::Pdf), true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn interactive_ppt_setting_is_static_by_default() {
+        let app = app();
+        assert!(!app.cfg.operator_ppt_interactive);
+        assert!(app.ppt_embed.is_none());
     }
 
     fn meta(sha: &str) -> FileMeta {
