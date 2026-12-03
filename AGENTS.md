@@ -72,6 +72,7 @@ PowerPoint по командам Controller.
 | Режим председателя (7.CHAIR.1–7.CHAIR.2) | `src/show_coordinator.rs`, `src/agent_show.rs`, `src/fleet/protocol.rs`, `src/fleet/agent.rs`, `src/fleet/controller.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs`, `src/ui.rs` |
 | Восстановление Controller после аварии (7.4) | `src/fleet/recovery.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/main.rs` |
 | Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
+| Интерактивный PowerPoint в окне оператора (8.10) | `src/ppt_host.rs`, `src/ppt.rs`, `src/ui_operator.rs`, `src/main.rs`, `src/config.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
 
@@ -211,6 +212,9 @@ PowerPoint по командам Controller.
   принудительная ручная синхронизация PowerPoint после чёрного экрана (8.2),
   клавиатурный фокус локального/удалённого показа (8.3), освобождение ресурсов
   (8.7), комплексное восстановление активного показа (8.8), проверки и ограничения.
+- `docs/design/STAGE8_10_PROGRESS.md` — экспериментальный Win32 host PowerPoint
+  через SetParent, интеграция в окно оператора, группа/председатель, жизненный
+  цикл, TopMost/DPI и честный список SKIP.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
   передача и manifest 7.IMG.2, RasterRuntime и протокол 7.IMG.3, индивидуальные
   режимы и переходы 7.IMG.4, проверки и точки интеграции 7.IMG.5.
@@ -227,6 +231,19 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №5 (8.10) реализует экспериментальный Win32 host настоящего окна
+  PowerPoint через `SetParent` (`src/ppt_host.rs`): сохранение/восстановление
+  parent/styles/owner/rect, дочерний host, clipping, DPI-координаты, точечное
+  исключение TopMost, detach при Close/force finish/material change/shutdown.
+  В окне оператора добавлен сохраняемый режим «Статическое превью /
+  Интерактивный PowerPoint» (по умолчанию статический); при активной группе
+  используется существующая навигация 6.7.5, при председателе ввод в дочернее
+  окно ограничивается. Реальная визуальная приёмка SetParent, гиперссылок,
+  анимаций, встроенного видео, DPI и нескольких мониторов — **SKIP** по
+  ограничениям рабочего стола; автоматические проверки не выдаются за неё.
+  Версия 3.2.0, Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены.
+  Release 81 025 536 байт, SHA-256
+  `8249AFF0FCEAFE578869F48B7B6125714F6BCA1AA860B23A0432E9B916715DBE`.
 - Пакет №4 (6.9) реализует `.presentatorpack`: ZIP с манифестом версии 1 и
   уникальными объектами по SHA-256. Controller экспортирует выбранные/все
   Native-материалы и по выбору Raster-слайды через существующую подготовку;

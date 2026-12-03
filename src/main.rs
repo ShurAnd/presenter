@@ -2252,4 +2252,6 @@ fn write_main_preference(cfg: &Config) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod ppt_embed_tests;
+#[cfg(test)]
 mod regression_tests;
