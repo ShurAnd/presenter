@@ -80,6 +80,7 @@ impl App {
             (
                 active.material.sha256.clone(),
                 active.material.name.clone(),
+                active.kind,
                 active.target_slide,
                 active.closing,
             )
@@ -87,7 +88,7 @@ impl App {
 
         // Желаемый материал: активная группа имеет приоритет над диагностикой.
         let mut desired: Option<(String, String, PathBuf, Option<u32>, bool)> = None;
-        if let Some((sha, name, target, closing)) = active {
+        if let Some((sha, name, kind, target, closing)) = active {
             if self
                 .preview_group_source
                 .as_ref()
@@ -110,7 +111,15 @@ impl App {
                     sha,
                     source.name,
                     source.path,
-                    (!closing).then_some(target).and_then(crate::material::ShowPosition::index),
+                    if !closing {
+                        if kind == Some(crate::material::MaterialKind::Image) {
+                            Some(1)
+                        } else {
+                            target.index()
+                        }
+                    } else {
+                        None
+                    },
                     true,
                 ));
             }
@@ -249,10 +258,26 @@ impl App {
             && self.local_ppt_runtime_windowed()
             && self.ppt_embed.is_some()
             && self.ppt.closing.is_none();
-        self.preview.set_thumbnail_only(embedded_active);
+        // У одиночного изображения позиция всегда 1; иначе после PPTX/PDF
+        // target оставался прежним, и current_key не совпадал с декодированным.
+        let image_show = self.session.show.as_ref().is_some_and(|show| {
+            matches!(show.kind, ShowKind::Image(_))
+        }) || self
+            .show_control
+            .active()
+            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Image));
+        if image_show {
+            self.preview.set_target(1);
+        }
+        // Статический режим сохраняет host скрытым, но продолжает использовать
+        // тот же Presentation для полноразмерного текущего слайда.
+        let static_host =
+            local_ppt && self.cfg.operator_ppt_static_preview && self.ppt.closing.is_none();
+        self.preview
+            .set_thumbnail_only(embedded_active && !static_host);
         self.preview.set_com_available(preview_com_available(
             local_ppt,
-            embedded_active,
+            embedded_active || static_host,
             visual_without_com,
         ));
         let actions = self.preview.tick();

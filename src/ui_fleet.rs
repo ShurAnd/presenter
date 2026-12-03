@@ -41,6 +41,38 @@ impl CloseDispatch {
     }
 }
 
+/// Точная запись списка по сохранённому item_id; SHA-256 используется только
+/// для проверки содержимого. При двух одинаковых файлах активная запись не
+/// угадывается по SHA.
+fn active_item_from_materials(
+    candidate: Option<u64>,
+    sha256: &str,
+    size: u64,
+    materials: &std::collections::HashMap<String, fleet::sync::MaterialStatus>,
+) -> Option<u64> {
+    let matches = |file: Option<&fleet::protocol::FileMeta>| {
+        file.is_some_and(|file| {
+            file.sha256.eq_ignore_ascii_case(sha256) && file.size == size
+        })
+    };
+    if let Some(candidate) = candidate {
+        if matches(
+            materials
+                .get(&format!("i:{candidate}"))
+                .and_then(|material| material.file.as_ref()),
+        ) {
+            return Some(candidate);
+        }
+    }
+    let mut matching = materials.iter().filter_map(|(key, material)| {
+        matches(material.file.as_ref())
+            .then(|| key.strip_prefix("i:")?.parse::<u64>().ok())
+            .flatten()
+    });
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
 fn pending_completed(kind: fleet::PendingPresentationKind, phase: fleet::protocol::PresentationPhase) -> bool {
     match kind {
         fleet::PendingPresentationKind::Open => matches!(
@@ -2755,16 +2787,21 @@ impl App {
         }
     }
 
-    fn active_material_item_id(&self) -> Option<u64> {
+    pub(crate) fn active_material_item_id(&self) -> Option<u64> {
         let active = self.show_control.active()?;
+        // SHA-256 определяет содержимое, но не запись списка. Конкретный id
+        // сохраняется при запуске группы/восстановлении, и проверяется по
+        // точной записи i:<id>, а не поиском среди одинаковых SHA-256.
+        let candidate = self
+            .recovery_material_item_id
+            .or_else(|| self.session.show.as_ref().map(|show| show.id));
         let snapshot = self.fleet.controller.sync.as_ref()?.snapshot();
-        snapshot.materials.iter().find_map(|(key, material)| {
-            let file = material.file.as_ref()?;
-            (file.sha256.eq_ignore_ascii_case(&active.material.sha256)
-                && file.size == active.material.size)
-                .then(|| key.strip_prefix("i:")?.parse().ok())
-                .flatten()
-        })
+        active_item_from_materials(
+            candidate,
+            &active.material.sha256,
+            active.material.size,
+            &snapshot.materials,
+        )
     }
 
     fn set_agent_display_mode(
@@ -6439,6 +6476,39 @@ mod tests {
     use crate::fleet::protocol::{PresentationPhase, PresentationStatus};
     use crate::{fleet, show_coordinator};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn active_item_id_is_exact_when_two_materials_have_same_sha() {
+        use super::active_item_from_materials;
+        let sha = "a".repeat(64);
+        let file = crate::fleet::protocol::FileMeta {
+            sha256: sha.clone(),
+            size: 10,
+            name: "same.pptx".into(),
+        };
+        let material = crate::fleet::sync::MaterialStatus {
+            file: Some(file),
+            ..Default::default()
+        };
+        let mut materials = std::collections::HashMap::new();
+        materials.insert("i:7".into(), material.clone());
+        materials.insert("i:9".into(), material);
+        assert_eq!(
+            active_item_from_materials(Some(9), &sha, 10, &materials),
+            Some(9),
+            "сохранённый item_id важнее одинакового SHA"
+        );
+        assert_eq!(
+            active_item_from_materials(None, &sha, 10, &materials),
+            None,
+            "два одинаковых файла не дают угадывать активную запись"
+        );
+        assert_eq!(
+            active_item_from_materials(Some(42), &sha, 10, &materials),
+            None,
+            "несуществующий item_id не подменяется соседним"
+        );
+    }
 
     #[test]
     fn close_dispatch_counts_unique_agents_not_retired_operations() {

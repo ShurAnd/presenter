@@ -1096,13 +1096,7 @@ impl App {
                 active.total_slides,
             )
         });
-        let group_material_id = sync_view.as_ref().and_then(|snapshot| {
-            let (sha256, ..) = group.as_ref()?;
-            snapshot.materials.iter().find_map(|(key, material)| {
-                let matches = material.file.as_ref().is_some_and(|file| file.sha256.eq_ignore_ascii_case(sha256));
-                matches.then(|| key.strip_prefix("i:")?.parse::<u64>().ok()).flatten()
-            })
-        });
+        let group_material_id = self.active_material_item_id();
         ui.add(egui::TextEdit::singleline(&mut self.operator.material_search)
             .hint_text("Поиск по названию").desired_width(f32::INFINITY));
         let query = self.operator.material_search.trim().to_lowercase();

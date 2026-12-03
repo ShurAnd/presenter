@@ -258,6 +258,11 @@ fn position_word(kind: Option<crate::material::MaterialKind>) -> &'static str {
 /// Повторная попытка attach для того же generation/HWND/PID запрещена:
 /// иначе неустранимая DPI-ошибка повторялась бы каждый кадр. Новая
 /// generation или другое окно снова разрешают попытку.
+/// Видимость host не смешивает модальное скрытие, статическое превью и Closing.
+fn host_visible(modal: bool, static_preview: bool, closing: bool) -> bool {
+    !modal && !static_preview && !closing
+}
+
 fn embed_retry_allowed(
     failed: Option<(u64, isize, u32)>,
     generation: u64,
@@ -273,6 +278,7 @@ fn fixed_runtime_windowed(fixed: Option<(u64, bool)>, generation: u64) -> Option
     fixed.filter(|(fixed_gen, _)| *fixed_gen == generation).map(|(_, windowed)| windowed)
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PreviewUiState {
     NoGroup,
@@ -283,6 +289,7 @@ enum PreviewUiState {
     Failed,
 }
 
+#[allow(dead_code)]
 impl PreviewUiState {
     fn label(&self) -> &'static str {
         match self {
@@ -2715,7 +2722,14 @@ impl App {
                 "Показ не запущен".into()
             };
             ui.label(RichText::new(subtitle).size(10.5).color(ui_muted()));
-            self.ppt_interactive_toggle(ui);
+            let ppt_mode_available = group
+                .and_then(|group| group.kind)
+                .is_some_and(|kind| kind == crate::material::MaterialKind::PowerPoint)
+                || (group.is_none()
+                    && self.session.show.as_ref().is_some_and(Show::is_ppt));
+            if ppt_mode_available {
+                self.ppt_interactive_toggle(ui);
+            }
             let mut controls = |ui: &mut egui::Ui| {
                 if detached && ui.add(cbutton("Закрыть", GRAY)).clicked() {
                     *close_window = true;
@@ -2841,63 +2855,7 @@ impl App {
         }
     }
 
-    /// Единственный блок состояния предпросмотра и единственная кнопка повтора.
-    fn operator_preview_status(&mut self, ui: &mut egui::Ui, group: &GroupView) {
-        let state = self.operator_preview_state(Some(group));
-        let detail = match state {
-            PreviewUiState::Deferred => Some("идёт локальный показ PowerPoint".to_string()),
-            PreviewUiState::Unavailable => self
-                .preview_material_error
-                .clone()
-                .or_else(|| self.preview.unavailable_reason().map(str::to_owned)),
-            PreviewUiState::Failed => self
-                .preview
-                .last_error()
-                .map(str::to_owned)
-                .or_else(|| self.preview.close_error().map(str::to_owned)),
-            _ => None,
-        };
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Предпросмотр")
-                    .size(10.5)
-                    .strong()
-                    .color(ui_muted()),
-            )
-            .on_hover_text(
-                "Статический снимок материала по SHA-256, а не трансляция экрана Agent",
-            );
-            ui.label(
-                RichText::new(state.label())
-                    .size(10.5)
-                    .strong()
-                    .color(state.color()),
-            );
-            if let Some(detail) = &detail {
-                if state == PreviewUiState::Deferred {
-                    ui.label(RichText::new(detail).size(10.0).color(ui_muted()));
-                } else {
-                    ui.add(
-                        egui::Label::new(RichText::new(detail).size(10.0).color(RED))
-                            .truncate(),
-                    )
-                    .on_hover_text(detail);
-                }
-            }
-            if state.retryable() && ui.add(cbutton("Повторить", GRAY)).clicked() {
-                self.preview.retry_failed();
-                self.preview_retry_material();
-            }
-            if self.preview.close_error().is_some()
-                && ui
-                    .add(cbutton("Повторить закрытие", GRAY))
-                    .clicked()
-            {
-                self.preview.retry_close();
-            }
-        });
-    }
-
+    #[allow(dead_code)]
     fn operator_preview_state(&self, group: Option<&GroupView>) -> PreviewUiState {
         let Some(group) = group else {
             return PreviewUiState::NoGroup;
@@ -3453,16 +3411,6 @@ impl App {
                         .size(10.0)
                         .color(ui_muted()),
                 );
-            } else if group
-                .participants
-                .iter()
-                .any(|participant| participant.desired_mode == crate::material::DisplayMode::Native)
-            {
-                ui.label(
-                    RichText::new("Встроенные медиа текущего слайда недоступны или ещё не подтверждены")
-                        .size(10.0)
-                        .color(ui_muted()),
-                );
             }
             return;
         };
@@ -3735,7 +3683,11 @@ impl App {
     pub(crate) fn ppt_embed_modal(&mut self, modal: bool) {
         self.ppt_embed_modal_open = modal;
         if let Some(embed) = &mut self.ppt_embed {
-            embed.set_visible(!modal && self.ppt.closing.is_none());
+            embed.set_visible(host_visible(
+                modal,
+                self.cfg.operator_ppt_static_preview,
+                self.ppt.closing.is_some(),
+            ));
         }
     }
 
@@ -3752,10 +3704,6 @@ impl App {
                 embed.set_enabled(false);
                 embed.set_visible(false);
             }
-            return;
-        }
-        if self.cfg.operator_ppt_static_preview {
-            let _ = self.ppt_embed_detach();
             return;
         }
         if !detached && self.operator.open {
@@ -3862,8 +3810,12 @@ impl App {
             } else {
                 self.ppt_embed_error = None;
             }
-            embed.set_enabled(allow_input);
-            embed.set_visible(!self.ppt_embed_modal_open);
+            embed.set_enabled(allow_input && !self.cfg.operator_ppt_static_preview);
+            embed.set_visible(host_visible(
+                self.ppt_embed_modal_open,
+                self.cfg.operator_ppt_static_preview,
+                false,
+            ));
         }
     }
 
@@ -3871,8 +3823,9 @@ impl App {
         let interactive = !self.cfg.operator_ppt_static_preview;
         ui.separator();
         if ui.selectable_label(!interactive, "Статическое превью").clicked() && interactive {
+            // Только способ отображения: host и COM runtime сохраняются,
+            // окно PowerPoint не выходит на рабочий стол.
             self.cfg.operator_ppt_static_preview = true;
-            self.ppt_embed_detach();
             self.save_cfg();
         }
         if ui
@@ -3935,15 +3888,30 @@ impl App {
             });
             return;
         }
-        self.operator_preview_status(ui, group);
         let chairman_active = group.chairman_name.is_some();
-        if self.ppt_embed.is_some() {
-            ui.label(RichText::new("Живой PowerPoint · Native").size(9.5).color(ui_accent()));
-        } else if let Some(error) = self.ppt_embed_error.as_ref() {
-            ui.label(RichText::new(error).size(9.5).color(ui_muted()));
+        if let Some(error) = self
+            .ppt_embed_error
+            .as_ref()
+            .filter(|error| status_is_critical(error))
+        {
+            ui.label(RichText::new(error).size(9.5).color(RED));
         }
-        if chairman_active && self.ppt_embed.is_some() {
-            ui.label(RichText::new("Ввод ограничен председателем").size(9.5).color(ui_muted()));
+        let preview_state = self.operator_preview_state(Some(group));
+        if matches!(
+            preview_state,
+            PreviewUiState::Failed | PreviewUiState::Unavailable
+        ) {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(preview_state.label())
+                        .size(9.5)
+                        .color(preview_state.color()),
+                );
+                if ui.add(cbutton("Повторить", GRAY)).clicked() {
+                    self.preview.retry_failed();
+                    self.preview_retry_material();
+                }
+            });
         }
         if group.kind == Some(crate::material::MaterialKind::PowerPoint) {
             self.operator_media_panel(ui, group);
@@ -4000,27 +3968,17 @@ impl App {
                 );
             }
         });
-        let target = group.target;
-        let total = self.operator_total(group);
         let single = group.kind == Some(crate::material::MaterialKind::Image);
         let nav_allowed = !single
             && !group.closing
             && !chairman_active
             && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
         if single {
-            ui.label(RichText::new("Одиночное изображение").size(13.0).strong().color(ui_accent()));
+            // Позиция одиночного изображения уже показана в шапке.
         } else {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let enabled = nav_allowed;
-            ui.label(
-                RichText::new(format!(
-                    "{target} / {}",
-                    total.map_or_else(|| "?".into(), |total| total.to_string())
-                ))
-                .size(13.0)
-                .strong(),
-            );
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.operator.goto_buf)
                     .hint_text("№")
@@ -5447,6 +5405,15 @@ mod tests {
         assert_eq!(fixed_runtime_windowed(Some((7, true)), 7), Some(true));
         assert_eq!(fixed_runtime_windowed(Some((7, false)), 8), None);
         assert_eq!(fixed_runtime_windowed(None, 7), None);
+    }
+
+    #[test]
+    fn static_preview_hides_but_does_not_detach_host() {
+        assert!(host_visible(false, false, false));
+        assert!(!host_visible(false, true, false));
+        assert!(!host_visible(true, false, false));
+        assert!(!host_visible(false, false, true));
+        assert!(!host_visible(true, true, true));
     }
 
     #[test]
