@@ -198,8 +198,6 @@ struct OperatorLayout {
     compact: bool,
     header_h: f32,
     thumbs_h: f32,
-    side_w: f32,
-    next_h: f32,
 }
 
 fn operator_layout(size: egui::Vec2) -> OperatorLayout {
@@ -207,17 +205,10 @@ fn operator_layout(size: egui::Vec2) -> OperatorLayout {
     let compact = size.x < 1180.0 || size.y < 720.0;
     let header_h = if compact { 78.0 } else { 66.0 };
     let thumbs_h = (size.y * 0.15).clamp(78.0, 120.0);
-    let central_h = (size.y - header_h - thumbs_h).max(120.0);
-    let side_w = (size.x * if compact { 0.30 } else { 0.26 }).clamp(238.0, 380.0);
-    // Следующий слайд заведомо меньше текущего: не выше 30 % оставшейся
-    // площади и не шире правой панели с сохранением пропорций.
-    let next_h = (central_h * 0.30).clamp(78.0, 170.0).min(side_w * 0.62);
     OperatorLayout {
         compact,
         header_h,
         thumbs_h,
-        side_w,
-        next_h,
     }
 }
 
@@ -260,32 +251,6 @@ fn status_is_critical(status: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NextSlideKind {
-    Unknown,
-    Last,
-    Exists,
-}
-
-/// Наличие следующего слайда определяется целевой позицией и общим числом
-/// слайдов, а не наличием готовой текстуры. Отсутствие изображения — это
-/// placeholder, а не «нет следующего слайда».
-fn next_slide_kind(total: Option<u32>, target: u32) -> NextSlideKind {
-    match total {
-        None => NextSlideKind::Unknown,
-        Some(total) if target >= total => NextSlideKind::Last,
-        Some(_) => NextSlideKind::Exists,
-    }
-}
-
-/// Номер в заголовке «Следующий слайд»: именно следующего, не текущего.
-fn next_slide_label(total: Option<u32>, target: u32) -> String {
-    match total {
-        Some(total) if target < total => format!("{} / {}", target + 1, total),
-        _ => "-".to_string(),
-    }
-}
-
 fn position_word(kind: Option<crate::material::MaterialKind>) -> &'static str {
     kind.map_or("слайд", crate::material::MaterialKind::position_label)
 }
@@ -306,22 +271,6 @@ fn embed_retry_allowed(
 /// применяется только к следующему запуску и не отсоединяет работающий host.
 fn fixed_runtime_windowed(fixed: Option<(u64, bool)>, generation: u64) -> Option<bool> {
     fixed.filter(|(fixed_gen, _)| *fixed_gen == generation).map(|(_, windowed)| windowed)
-}
-
-fn next_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
-    if kind == Some(crate::material::MaterialKind::Pdf) {
-        "Следующая страница"
-    } else {
-        "Следующий слайд"
-    }
-}
-
-fn last_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
-    if kind == Some(crate::material::MaterialKind::Pdf) {
-        "Последняя страница"
-    } else {
-        "Последний слайд"
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1732,13 +1681,6 @@ impl App {
             .as_ref()
             .is_some_and(|group| group.kind.is_some_and(crate::material::MaterialKind::supports_navigation));
         if navigable {
-            let next_w = (layout.side_w * 0.65).clamp(100.0, 230.0).min(size.x * 0.26);
-            let next_h = layout.next_h.min(130.0);
-            egui::SidePanel::right("embedded_operator_next")
-                .resizable(false)
-                .exact_width(next_w)
-                .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(5, 3)))
-                .show_inside(ui, |ui| self.operator_next_preview(ui, group.as_ref(), next_h));
             egui::TopBottomPanel::bottom("embedded_operator_thumbs")
                 .show_separator_line(false)
                 .exact_height(thumbs_h)
@@ -3001,19 +2943,6 @@ impl App {
         (key.sha256.eq_ignore_ascii_case(&group.sha256) && position_matches).then_some(key)
     }
 
-    fn operator_next_key(&self, group: &GroupView) -> Option<crate::preview::PreviewKey> {
-        if group.kind == Some(crate::material::MaterialKind::Image) {
-            return None;
-        }
-        let total = self.operator_total(group)?;
-        if group.target >= total {
-            return None;
-        }
-        let key = self.preview.next_key()?;
-        (key.sha256.eq_ignore_ascii_case(&group.sha256) && key.slide == group.target + 1)
-            .then_some(key)
-    }
-
     fn operator_alert_text(&self) -> Option<&str> {
         let status = self.ui.status.trim();
         status_is_critical(status).then_some(status)
@@ -4193,153 +4122,6 @@ impl App {
                 self.presentation_next();
             }
         }
-    }
-
-    fn operator_next_preview(
-        &mut self,
-        ui: &mut egui::Ui,
-        group: Option<&GroupView>,
-        max_h: f32,
-    ) {
-        if group.is_some_and(|group| {
-            matches!(
-                group.kind,
-                Some(crate::material::MaterialKind::Image | crate::material::MaterialKind::Video)
-            )
-        }) {
-            ui.label(
-                RichText::new("Следующий материал выбирается в списке материалов")
-                    .size(10.5)
-                    .color(ui_muted()),
-            );
-            return;
-        }
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(next_position_title(group.and_then(|group| group.kind)))
-                    .size(12.0)
-                    .strong()
-                    .color(ui_muted()),
-            );
-            if let Some(group) = group {
-                if let Some(total) = self.operator_total(group) {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // В заголовке «Следующий слайд» — номер следующего
-                        // слайда, а не текущего: при 1/3 должно быть 2/3.
-                        ui.label(
-                            RichText::new(next_slide_label(Some(total), group.target))
-                                .size(10.0)
-                                .color(ui_muted()),
-                        );
-                    });
-                }
-            }
-        });
-        let Some(group) = group else {
-            ui.label(
-                RichText::new("Появится после запуска группы")
-                    .size(10.5)
-                    .color(ui_muted()),
-            );
-            return;
-        };
-        let total = self.operator_total(group);
-        match next_slide_kind(total, group.target) {
-            NextSlideKind::Last => {
-                let frame = egui::vec2(ui.available_width(), max_h.max(72.0));
-                let (rect, _) = ui.allocate_exact_size(frame, egui::Sense::hover());
-                ui.painter().rect_filled(rect, 4.0, ui_surface_alt());
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    last_position_title(group.kind),
-                    egui::FontId::proportional(12.0),
-                    ui_muted(),
-                );
-                return;
-            }
-            NextSlideKind::Unknown => {
-                ui.label(
-                    RichText::new(format!("Количество {} уточняется", if group.kind == Some(crate::material::MaterialKind::Pdf) { "страниц" } else { "слайдов" }))
-                        .size(10.5)
-                        .color(ui_muted()),
-                );
-                return;
-            }
-            NextSlideKind::Exists => {}
-        }
-        let frame = egui::vec2(ui.available_width(), max_h.max(72.0));
-        let (rect, _) = ui.allocate_exact_size(frame, egui::Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(rect, 4.0, ui_surface_alt());
-        let key = self.operator_next_key(group);
-        let mut state = None;
-        if let Some(key) = key {
-            let texture = self
-                .preview
-                .texture(&key)
-                .map(|texture| (texture.id(), texture.size_vec2()));
-            state = Some(self.preview.state(&key));
-            if let Some((id, size)) = texture {
-                let image_rect = fit_rect(rect, size);
-                painter.image(
-                    id,
-                    image_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                painter.rect_stroke(
-                    image_rect,
-                    3.0,
-                    egui::Stroke::new(1.0_f32, ui_line()),
-                    egui::StrokeKind::Outside,
-                );
-            } else {
-                let text = match state.as_ref() {
-                    Some(PreviewState::Failed(_) | PreviewState::Unavailable(_)) => {
-                        "Изображение недоступно"
-                    }
-                    Some(PreviewState::Ready) => "Загрузка из кэша…",
-                    _ => "Готовится…",
-                };
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    text,
-                    egui::FontId::proportional(11.0),
-                    ui_muted(),
-                );
-            }
-        } else {
-            // Слайд существует (target < total), но проверенной текстуры нет:
-            // это не «нет следующего слайда», а честный placeholder.
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Изображение недоступно",
-                egui::FontId::proportional(11.0),
-                ui_muted(),
-            );
-        }
-        ui.horizontal(|ui| {
-            if let Some(state) = state {
-                ui.label(
-                    RichText::new(state.label())
-                        .size(9.5)
-                        .color(if state == PreviewState::Ready {
-                            ok_text_color()
-                        } else {
-                            ui_muted()
-                        }),
-                );
-            } else {
-                ui.label(
-                    RichText::new(format!("{} существует; изображение ещё не готово", position_word(group.kind)))
-                        .size(9.5)
-                        .color(ui_muted()),
-                );
-            }
-        });
     }
 
     #[cfg(test)]
@@ -5645,7 +5427,22 @@ mod tests {
     }
 
     #[test]
-    fn compact_layout_current_slide_dominates_next() {
+    fn fullscreen_change_does_not_change_current_runtime_mode() {
+        assert_eq!(fixed_runtime_windowed(Some((7, true)), 7), Some(true));
+        assert_eq!(fixed_runtime_windowed(Some((7, false)), 8), None);
+        assert_eq!(fixed_runtime_windowed(None, 7), None);
+    }
+
+    #[test]
+    fn failed_embed_is_not_retried_every_frame_for_same_window() {
+        assert!(!embed_retry_allowed(Some((1, 0x1234, 77)), 1, 0x1234, 77));
+        assert!(embed_retry_allowed(Some((1, 0x1234, 77)), 2, 0x1234, 77));
+        assert!(embed_retry_allowed(Some((1, 0x1234, 77)), 1, 0x5678, 77));
+        assert!(embed_retry_allowed(None, 1, 0x1234, 77));
+    }
+
+    #[test]
+    fn current_slide_uses_full_central_width_without_next_preview() {
         for (w, h) in [
             (900.0_f32, 500.0_f32),
             (1177.0, 648.0),
@@ -5654,12 +5451,9 @@ mod tests {
             (1920.0, 1080.0),
         ] {
             let layout = operator_layout(egui::vec2(w, h));
-            assert!(
-                layout.next_h <= layout.thumbs_h.max(78.0) * 2.2,
-                "следующий слайд не должен резервировать основную площадь: {w}x{h}"
-            );
-            // После шапки, ленты, строки состояния и навигации.
-            let central_w = (w - layout.side_w - 20.0).max(200.0);
+            // Отдельной панели следующего слайда больше нет: центральная
+            // область получает всю ширину, кроме небольших отступов.
+            let central_w = (w - 10.0).max(200.0);
             let central_h = (h - layout.header_h - layout.thumbs_h - 20.0 - 34.0 - 16.0)
                 .max(100.0);
             for aspect in [4.0_f32 / 3.0, 16.0_f32 / 9.0] {
@@ -5670,20 +5464,9 @@ mod tests {
                     ),
                     egui::vec2(aspect, 1.0),
                 );
-                let next = fit_rect(
-                    egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2((layout.side_w - 18.0).max(120.0), layout.next_h),
-                    ),
-                    egui::vec2(aspect, 1.0),
-                );
                 assert!(
-                    current.height() > next.height() * 1.4,
-                    "текущий слайд должен быть заметно выше следующего: {w}x{h} {aspect}: {current:?} vs {next:?}"
-                );
-                assert!(
-                    current.width() > next.width() * 1.4,
-                    "текущий слайд должен быть заметно шире следующего: {w}x{h} {aspect}: {current:?} vs {next:?}"
+                    current.width() >= (w - 20.0).min(central_h * aspect) - 1.0,
+                    "текущий слайд использует доступную ширину: {w}x{h} {aspect}"
                 );
                 let ratio = current.width() / current.height();
                 assert!(
@@ -5692,33 +5475,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn next_slide_header_uses_next_number() {
-        assert_eq!(next_slide_label(Some(3), 1), "2 / 3");
-        assert_eq!(next_slide_label(Some(3), 2), "3 / 3");
-        assert_eq!(next_slide_label(Some(3), 3), "-");
-        assert_eq!(next_slide_label(None, 1), "-");
-    }
-
-    #[test]
-    fn next_slide_is_not_confused_with_missing_image() {
-        assert_eq!(next_slide_kind(Some(3), 1), NextSlideKind::Exists);
-        assert_eq!(next_slide_kind(Some(3), 2), NextSlideKind::Exists);
-        assert_eq!(next_slide_kind(Some(3), 3), NextSlideKind::Last);
-        assert_eq!(next_slide_kind(None, 1), NextSlideKind::Unknown);
-
-        let mut app = app();
-        let handles = start_group(&mut app, &["agent-a"]);
-        shown(&mut app, &handles, 1, 3, Instant::now());
-        let group = app.operator_group_view().unwrap();
-        assert_eq!(app.operator_total(&group), Some(3));
-        assert!(
-            app.operator_next_key(&group).is_none(),
-            "изображение ещё не подготовлено"
-        );
-        assert_eq!(next_slide_kind(Some(3), 1), NextSlideKind::Exists);
     }
 
     #[test]
@@ -5951,7 +5707,6 @@ mod tests {
         assert_eq!(group.kind, Some(crate::material::MaterialKind::Image));
         assert_eq!(group.target, 0);
         assert!(app.operator_current_key(&group).is_some());
-        assert!(app.operator_next_key(&group).is_none());
         assert!(app.show_control.next(Instant::now(), &mut || 1).is_err());
     }
 
