@@ -1374,6 +1374,11 @@ async fn run_server(
                             });
                         }
                         snapshot_remove(&snapshot, &agent_id);
+                        if let Some(sync) = &sync {
+                            let _ = sync.send(super::sync::Input::AgentRemoved {
+                                agent_id: agent_id.clone()
+                            });
+                        }
                         jlog!("[FleetController] AGENT_REMOVED id={agent_id}");
                         emit(&ev, &wake, FleetEvent::AgentRemoved { agent_id: agent_id.clone() });
                         let message = "Устройство удалено. Для подключения потребуется новая регистрация.".to_string();
@@ -2255,6 +2260,7 @@ async fn session_loop(
             session_id: session,
             file_transfer: hello.capabilities.file_transfer,
             raster_slides: hello.capabilities.raster_slides,
+            resume_transfer: hello.capabilities.resume_transfer,
             io: super::sync::SessionIo {
                 ctrl: out_tx,
                 data: data_tx,

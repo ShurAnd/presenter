@@ -1227,11 +1227,30 @@ impl App {
                                 col = RED;
                             }
                             Some(st) if st.active => {
-                                info = format!("{info} · передача {}%", st.percent);
+                                info = format!(
+                                    "{info} · передача {}% · получено {}/{}",
+                                    st.percent, st.known, st.total
+                                );
                                 col = ui_accent();
                             }
                             Some(st) if st.hashing => info = format!("{info} · подготовка"),
-                            Some(st) => info = format!("{info} · Fleet {}/{}", st.ready, st.total),
+                            Some(st) if st.recheck > 0 => {
+                                info = format!(
+                                    "{info} · проверка {}/{} · готово {}/{}",
+                                    st.recheck, st.total, st.ready, st.total
+                                );
+                                col = INSERT;
+                            }
+                            Some(st) => {
+                                info = if st.known != st.ready || st.online < st.total {
+                                    format!(
+                                        "{info} · Fleet получено {}/{} · готово {}/{}",
+                                        st.known, st.total, st.ready, st.total
+                                    )
+                                } else {
+                                    format!("{info} · Fleet {}/{}", st.ready, st.total)
+                                }
+                            }
                             None => {}
                         }
                         if let Some(readiness) = readiness.as_ref().filter(|readiness| readiness.total > 0) {

@@ -94,7 +94,11 @@ pub struct AgentCapabilities {
     /// отправляет типизированные Start/Pause/Resume/Stop/Restart. Отдельно от
     /// PowerPoint chairman_control.
     #[serde(default)]
-    pub chairman_video: bool
+    pub chairman_video: bool,
+    /// 7.6.4.2: Agent умеет продолжать недокачанный файл с сохранённого
+    /// непрерывного смещения. Включается только при согласии обеих сторон.
+    #[serde(default)]
+    pub resume_transfer: bool
 }
 
 impl AgentCapabilities {

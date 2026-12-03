@@ -10,7 +10,7 @@ use super::raster::RasterSlideMetadata;
 use super::transfer::{encode_chunk, sha256_file_cancellable, CHUNK_BYTES, MAX_FILE_BYTES};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -29,6 +29,72 @@ pub(crate) const CANCELLED_TTL: Duration = Duration::from_secs(120);
 pub(crate) const CANCELLED_MAX: usize = 128;
 /// Как часто менеджер просыпается для проверки тайм-аутов.
 const TICK: Duration = Duration::from_millis(100);
+#[cfg(test)]
+static TEST_SEND_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_set_send_delay(ms: u64) {
+    TEST_SEND_DELAY_MS.store(ms, Ordering::SeqCst);
+}
+
+/// Общий ограничитель скорости всех передач Controller. Резервирование слота
+/// под блок сериализуется мьютексом, поэтому несколько worker-ов получают
+/// примерно равные доли и не могут занять весь канал.
+struct BandwidthLimiter {
+    rate_bps: AtomicU64,
+    next: Mutex<Instant>,
+}
+
+impl BandwidthLimiter {
+    fn new(rate_bps: u64) -> Self {
+        Self {
+            rate_bps: AtomicU64::new(rate_bps),
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn set_rate(&self, rate_bps: u64) {
+        self.rate_bps.store(rate_bps, Ordering::SeqCst);
+        if rate_bps == 0 {
+            *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        }
+    }
+
+    fn wait(&self, bytes: usize, cancel: &AtomicBool) -> bool {
+        let rate = self.rate_bps.load(Ordering::SeqCst);
+        if rate == 0 || bytes == 0 {
+            return !cancel.load(Ordering::SeqCst);
+        }
+        let delay = {
+            let now = Instant::now();
+            let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let start = (*next).max(now);
+            let duration = Duration::from_secs_f64(bytes as f64 / rate as f64);
+            *next = start + duration;
+            start.saturating_duration_since(now)
+        };
+        let mut left = delay;
+        while !left.is_zero() {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            let step = left.min(Duration::from_millis(50));
+            std::thread::sleep(step);
+            left = left.saturating_sub(step);
+        }
+        !cancel.load(Ordering::SeqCst)
+    }
+}
+
+fn chunk_bytes_for(rate_bps: u64) -> usize {
+    if rate_bps == 0 || rate_bps >= 8_000_000 {
+        CHUNK_BYTES
+    } else if rate_bps >= 1_000_000 {
+        8 * 1024
+    } else {
+        4 * 1024
+    }
+}
 
 /// Материал, который нужно иметь на Agent. Ключ стабилен внутри Controller
 /// (`i:<id>` для презентации, `a:<id>` для аудио).
@@ -66,7 +132,16 @@ pub struct RasterSource {
 pub struct FileStatus {
     pub ready: usize,
     pub total: usize,
+    /// Сколько Agent когда-либо подтвердили наличие этого объекта (даже если
+    /// сейчас offline). Это отдельный показатель от `ready`.
+    pub known: usize,
+    /// Сколько известных получателей сейчас в сети.
+    pub online: usize,
+    /// Онлайн-участники, которым нужна повторная проверка/передача.
+    pub recheck: usize,
     pub active: bool,
+    /// 7.6.4.2: с какого смещения продолжена активная передача.
+    pub resumed_from: u64,
     /// Идёт вычисление SHA-256 исходника.
     pub hashing: bool,
     pub failed: usize,
@@ -79,7 +154,13 @@ pub struct FileStatus {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MaterialAgentStatus {
+    /// Объект был подтверждён ранее и сохраняется между сессиями.
+    pub known: bool,
+    /// Текущая сессия подтвердила готовность после проверки.
     pub ready: bool,
+    pub online: bool,
+    /// Онлайн и требует повторной проверки/передачи.
+    pub recheck: bool,
     pub error: Option<String>,
 }
 
@@ -105,6 +186,9 @@ pub enum RasterSlideTransferState {
 pub struct RasterAgentStatus {
     pub ready: usize,
     pub total: usize,
+    /// Изображение ранее было подтверждено, но требует проверки в новой сессии.
+    pub known: usize,
+    pub online: bool,
     pub active: bool,
     pub failed: usize,
     pub last_error: Option<String>,
@@ -131,6 +215,12 @@ pub struct Snapshot {
     pub errors: usize,
     pub error_agents: usize,
     pub capable_agents: usize,
+    /// Онлайн среди известных capability-совместимых Agent.
+    pub online_agents: usize,
+    /// Все известные capability-совместимые Agent, включая offline.
+    pub known_agents: usize,
+    /// Сколько файловых передач реально выполняется сейчас.
+    pub active_transfers: usize,
     pub raster_capable_agents: usize,
     pub unsupported_agents: usize,
 }
@@ -228,9 +318,12 @@ pub enum Input {
         session_id: u64,
         file_transfer: bool,
         raster_slides: bool,
+        resume_transfer: bool,
         io: SessionIo,
     },
     AgentOffline { agent_id: String, session_id: u64 },
+    /// Agent удалён оператором: исторические сведения больше не нужны.
+    AgentRemoved { agent_id: String },
     Response { agent_id: String, session_id: u64, response: TransferResponse },
     /// Локальная ошибка отправки (файл/сессия/канал).
     LocalFail { agent_id: String, session_id: u64, transfer_id: u64, reason: String },
@@ -240,6 +333,8 @@ pub enum Input {
     WorkerFinished { agent_id: String, session_id: u64, transfer_id: u64 },
     Progress { agent_id: String, transfer_id: u64, sent: u64 },
     Retry,
+    /// 7.6.4.3: живое изменение лимитов без перезапуска Controller.
+    SetNetworkLimits { max_parallel: u8, rate_mbit: u32 },
     Stop,
 }
 
@@ -271,12 +366,23 @@ struct AgentConn {
     session_id: u64,
     capable: bool,
     raster_capable: bool,
+    resume_capable: bool,
     io: SessionIo,
     files: HashMap<String, FileState>,
+    /// Подтверждённые наличия объектов, переживающие текущую сессию.
+    known: HashSet<String>,
     raster_files: HashMap<String, RasterFileState>,
     active: Option<Active>,
     /// Отмена отправлена, ждём подтверждения освобождения ресурсов Agent.
     cancelling: Option<CancelPending>,
+}
+
+/// Сведения об Agent между сессиями: capability и подтверждённые объекты.
+/// Не содержит session_id/io и не считается доказательством текущей готовности.
+struct KnownAgent {
+    capable: bool,
+    raster_capable: bool,
+    files: HashSet<String>,
 }
 
 enum Phase {
@@ -297,11 +403,14 @@ struct Active {
     deadline: Instant,
     phase: Phase,
     percent: u8,
+    /// Начальное смещение подтверждённой докачки (0 — обычная передача).
+    resume_from: u64,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 enum Decision {
     Upload,
+    Resume(u64),
     Cancel,
 }
 
@@ -320,7 +429,18 @@ pub struct Handle {
 }
 
 impl Handle {
+    #[allow(dead_code)] // сохранён для тестовых сценариев с обычными лимитами
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Handle {
+        Self::start_with_limits(wake, MAX_ACTIVE_TRANSFERS as u8, 0)
+    }
+
+    pub fn start_with_limits(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        max_parallel: u8,
+        rate_mbit: u32
+    ) -> Handle {
+        let max_parallel = usize::from(max_parallel.clamp(1, MAX_ACTIVE_TRANSFERS as u8));
+        let rate_bps = u64::from(rate_mbit).saturating_mul(1_000_000) / 8;
         let (tx, rx) = channel();
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let done = Arc::new(AtomicBool::new(false));
@@ -332,7 +452,10 @@ impl Handle {
             materials: Vec::new(),
             raster_tasks: Vec::new(),
             agents: HashMap::new(),
+            offline_known: HashMap::new(),
             next_transfer: 1,
+            max_parallel,
+            bandwidth: Arc::new(BandwidthLimiter::new(rate_bps)),
             hash_tx: None,
             hash_join: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -384,6 +507,13 @@ impl Handle {
 
     pub fn retry(&self) {
         let _ = self.tx.send(Input::Retry);
+    }
+
+    pub fn set_network_limits(&self, max_parallel: u8, rate_mbit: u32) {
+        let _ = self.tx.send(Input::SetNetworkLimits {
+            max_parallel,
+            rate_mbit,
+        });
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -446,7 +576,10 @@ struct Manager {
     materials: Vec<Material>,
     raster_tasks: Vec<RasterSource>,
     agents: HashMap<String, AgentConn>,
+    offline_known: HashMap<String, KnownAgent>,
     next_transfer: u64,
+    max_parallel: usize,
+    bandwidth: Arc<BandwidthLimiter>,
     hash_tx: Option<Sender<HashJob>>,
     hash_join: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -473,10 +606,11 @@ impl Manager {
                 Ok(Input::RecheckRaster { agent_id, material_key, profile, export_version, slide }) => {
                     self.recheck_raster(&agent_id, &material_key, &profile, export_version, slide);
                 }
-                Ok(Input::AgentOnline { agent_id, session_id, file_transfer, raster_slides, io }) => {
-                    self.agent_online(agent_id, session_id, file_transfer, raster_slides, io);
+                Ok(Input::AgentOnline { agent_id, session_id, file_transfer, raster_slides, resume_transfer, io }) => {
+                    self.agent_online(agent_id, session_id, file_transfer, raster_slides, resume_transfer, io);
                 }
                 Ok(Input::AgentOffline { agent_id, session_id }) => self.agent_offline(&agent_id, session_id),
+                Ok(Input::AgentRemoved { agent_id }) => self.agent_removed(&agent_id),
                 Ok(Input::Response { agent_id, session_id, response }) => {
                     self.response(&agent_id, session_id, response);
                 }
@@ -493,6 +627,16 @@ impl Manager {
                     self.progress(&agent_id, transfer_id, sent);
                 }
                 Ok(Input::Retry) => self.retry(),
+                Ok(Input::SetNetworkLimits { max_parallel, rate_mbit }) => {
+                    self.max_parallel = usize::from(max_parallel.clamp(1, MAX_ACTIVE_TRANSFERS as u8));
+                    self.bandwidth
+                        .set_rate(u64::from(rate_mbit).saturating_mul(1_000_000) / 8);
+                    crate::jlog!(
+                        "[FileSync] LIMITS parallel={} rate_mbit={rate_mbit}",
+                        self.max_parallel
+                    );
+                    self.publish(true);
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -563,6 +707,7 @@ impl Manager {
         let removed: Vec<String> = prior_shas.into_iter().filter(|s| !used.contains(s)).collect();
         for sha in removed {
             self.cancel_sha(&sha, "материал удалён из списка");
+            self.forget_known_sha(&sha);
             for a in self.agents.values_mut() {
                 a.files.remove(&sha);
             }
@@ -703,6 +848,7 @@ impl Manager {
             let used = self.materials.iter().any(|m| m.sha.as_deref() == Some(old.as_str()));
             if !used {
                 self.cancel_sha(&old, "содержимое файла изменилось");
+                self.forget_known_sha(&old);
                 for a in self.agents.values_mut() {
                     a.files.remove(&old);
                 }
@@ -716,23 +862,31 @@ impl Manager {
         self.publish(true);
     }
 
-    fn agent_online(&mut self, agent_id: String, session_id: u64, file_transfer: bool, raster_slides: bool, io: SessionIo) {
+    fn agent_online(&mut self, agent_id: String, session_id: u64, file_transfer: bool, raster_slides: bool, resume_transfer: bool, io: SessionIo) {
         // Перед сверкой кэша нового Agent проверяем актуальность источников:
         // старый Cached не должен относиться к уже изменённому файлу.
         self.refresh_materials();
         // Повторная регистрация того же AgentId не должна оставлять worker
-        // прошлой сессии: новый сеанс всегда сверяет кэш заново.
+        // прошлой сессии: новый сеанс всегда сверяет кэш заново. Подтверждённое
+        // ранее наличие объекта сохраняется отдельно от сессии.
+        let mut known = HashSet::new();
         if let Some(old) = self.agents.remove(&agent_id) {
+            known.extend(old.known);
             if let Some(active) = old.active {
                 halt_active(active);
             }
+        }
+        if let Some(previous) = self.offline_known.remove(&agent_id) {
+            known.extend(previous.files);
         }
         self.agents.insert(agent_id, AgentConn {
             session_id,
             capable: file_transfer,
             raster_capable: file_transfer && raster_slides,
+            resume_capable: file_transfer && resume_transfer,
             io,
             files: HashMap::new(),
+            known,
             raster_files: HashMap::new(),
             active: None,
             cancelling: None,
@@ -752,8 +906,37 @@ impl Manager {
                 let _ = t.join();
             }
         }
-        self.agents.remove(agent_id);
+        let agent = self.agents.remove(agent_id).expect("agent checked");
+        if agent.capable || agent.raster_capable {
+            let entry = self.offline_known.entry(agent_id.to_string()).or_insert_with(|| KnownAgent {
+                capable: false,
+                raster_capable: false,
+                files: HashSet::new()
+            });
+            entry.capable |= agent.capable;
+            entry.raster_capable |= agent.raster_capable;
+            entry.files.extend(agent.known);
+        }
         self.publish(true);
+    }
+
+    fn agent_removed(&mut self, agent_id: &str) {
+        self.offline_known.remove(agent_id);
+        if let Some(agent) = self.agents.remove(agent_id) {
+            if let Some(active) = agent.active {
+                halt_active(active);
+            }
+        }
+        self.publish(true);
+    }
+
+    fn forget_known_sha(&mut self, sha: &str) {
+        for agent in self.agents.values_mut() {
+            agent.known.remove(sha);
+        }
+        for agent in self.offline_known.values_mut() {
+            agent.files.remove(sha);
+        }
     }
 
     fn response(&mut self, agent_id: &str, session_id: u64, response: TransferResponse) {
@@ -796,6 +979,7 @@ impl Manager {
                 FileOfferResult::Cached => {
                     halt_active(active);
                     if source_current() {
+                        agent.known.insert(sha.clone());
                         record_active_result(agent, key, sha.clone(), raster, FileState::Ready);
                         crate::jlog!("[FileSync] CACHED agent={agent_id} sha={}", &sha[..sha.len().min(12)]);
                     } else {
@@ -803,6 +987,9 @@ impl Manager {
                     }
                 }
                 FileOfferResult::NeedUpload => {
+                    // Agent явно сообщил, что проверенного объекта нет:
+                    // историческое подтверждение больше не действительно.
+                    agent.known.remove(&sha);
                     active.phase = Phase::Uploading;
                     active.deadline = Instant::now() + TRANSFER_TIMEOUT;
                     let _ = active.decision.send(Decision::Upload);
@@ -820,6 +1007,7 @@ impl Manager {
                 if !source_current() {
                     stale = Some((key.clone(), sha.clone(), raster.clone()));
                 } else if sha256.eq_ignore_ascii_case(&sha) {
+                    agent.known.insert(sha.clone());
                     record_active_result(agent, key, sha.clone(), raster, FileState::Ready);
                     crate::jlog!("[FileSync] READY agent={agent_id} sha={}", &sha[..sha.len().min(12)]);
                 } else {
@@ -873,6 +1061,7 @@ impl Manager {
         let used = self.materials.iter().any(|m| m.sha.as_deref() == Some(old_sha));
         if !used {
             self.cancel_sha(old_sha, "исходный файл изменился");
+            self.forget_known_sha(old_sha);
             for a in self.agents.values_mut() {
                 a.files.remove(old_sha);
             }
@@ -929,6 +1118,7 @@ impl Manager {
             let still_used = self.materials.iter().any(|m| m.sha.as_deref() == Some(old_sha.as_str()));
             if !still_used {
                 self.cancel_sha(&old_sha, "содержимое файла изменилось");
+                self.forget_known_sha(&old_sha);
                 for a in self.agents.values_mut() {
                     a.files.remove(&old_sha);
                 }
@@ -992,6 +1182,7 @@ impl Manager {
             let used = self.materials.iter().any(|m| m.sha.as_deref() == Some(old.as_str()));
             if !used {
                 self.cancel_sha(&old, "исходный файл изменился");
+                self.forget_known_sha(&old);
                 for a in self.agents.values_mut() {
                     a.files.remove(&old);
                 }
@@ -1091,14 +1282,20 @@ impl Manager {
         let mut active_count = self.agents.values().filter(|a| a.active.is_some()).count();
         let mut agent_ids: Vec<String> = self.agents.keys().cloned().collect();
         agent_ids.sort();
-        // Обычные материалы назначаются отдельным первым проходом по всем Agent:
-        // поток Raster не занимает глобальные слоты бессрочно.
+        // Обычные материалы не занимают последний слот, если есть Raster-задачи:
+        // это не позволяет потоку PNG голодать. Raster использует все слоты.
+        let normal_limit = if self.raster_tasks.is_empty() {
+            self.max_parallel
+        } else {
+            self.max_parallel.saturating_sub(1).max(1)
+        };
         for raster_pass in [false, true] {
-            if active_count >= MAX_ACTIVE_TRANSFERS {
+            let limit = if raster_pass { self.max_parallel } else { normal_limit };
+            if active_count >= limit {
                 break;
             }
             for agent_id in &agent_ids {
-                if active_count >= MAX_ACTIVE_TRANSFERS {
+                if active_count >= limit {
                     break;
                 }
                 let Some(agent) = self.agents.get(agent_id) else { continue };
@@ -1163,6 +1360,7 @@ impl Manager {
                     agent_id,
                     agent,
                     candidate,
+                    self.bandwidth.clone(),
                 );
                 active_count += 1;
             }
@@ -1175,6 +1373,7 @@ impl Manager {
         agent_id: &str,
         agent: &mut AgentConn,
         candidate: TransferCandidate,
+        bandwidth: Arc<BandwidthLimiter>,
     ) {
         let transfer_id = *next_transfer;
         *next_transfer = next_transfer.saturating_add(1);
@@ -1209,6 +1408,7 @@ impl Manager {
                     decision_rx,
                     cancel2,
                     tx,
+                    bandwidth,
                 )
             })
             .ok();
@@ -1232,6 +1432,7 @@ impl Manager {
             deadline: Instant::now() + TRANSFER_TIMEOUT,
             phase: Phase::Offering,
             percent: 0,
+            resume_from: 0,
             thread,
         });
         crate::jlog!(
@@ -1242,10 +1443,29 @@ impl Manager {
     }
 
     fn publish(&mut self, force: bool) {
-        let capable: Vec<(&String, &AgentConn)> = self.agents.iter().filter(|(_, a)| a.capable).collect();
-        let total = capable.len();
-        let unsupported = self.agents.values().filter(|a| !a.capable).count();
-        let raster_capable_agents = self.agents.values().filter(|agent| agent.raster_capable).count();
+        let online_capable: Vec<(&String, &AgentConn)> = self
+            .agents
+            .iter()
+            .filter(|(_, agent)| agent.capable)
+            .collect();
+        let offline_capable: Vec<(&String, &KnownAgent)> = self
+            .offline_known
+            .iter()
+            .filter(|(_, agent)| agent.capable)
+            .collect();
+        let online_total = online_capable.len();
+        let total = online_total + offline_capable.len();
+        let unsupported = self.agents.values().filter(|agent| !agent.capable).count();
+        let raster_capable_agents = self
+            .agents
+            .values()
+            .filter(|agent| agent.raster_capable)
+            .count()
+            + self
+                .offline_known
+                .values()
+                .filter(|agent| agent.raster_capable)
+                .count();
         let mut files = HashMap::new();
         let mut materials = HashMap::new();
         let mut errors = 0usize;
@@ -1253,6 +1473,7 @@ impl Manager {
         for m in &self.materials {
             let mut st = FileStatus {
                 total,
+                online: online_total,
                 local_error: m.local_error.is_some(),
                 last_error: m.local_error.clone(),
                 hashing: m.hashing,
@@ -1263,10 +1484,18 @@ impl Manager {
                 errors += 1;
             }
             if let Some(sha) = &m.sha {
-                material.file = Some(FileMeta { sha256: sha.clone(), size: m.size, name: m.name.clone() });
-                for (agent_id, a) in &capable {
-                    let mut agent_status = MaterialAgentStatus::default();
-                    match a.files.get(sha) {
+                material.file = Some(FileMeta {
+                    sha256: sha.clone(),
+                    size: m.size,
+                    name: m.name.clone()
+                });
+                for (agent_id, agent) in &online_capable {
+                    let mut agent_status = MaterialAgentStatus {
+                        online: true,
+                        known: agent.known.contains(sha),
+                        ..MaterialAgentStatus::default()
+                    };
+                    match agent.files.get(sha) {
                         Some(FileState::Ready) => {
                             st.ready += 1;
                             agent_status.ready = true;
@@ -1282,13 +1511,40 @@ impl Manager {
                         }
                         _ => {}
                     }
-                    if let Some(active) = &a.active {
-                        if active.raster.is_none() && active.key == m.key {
-                            st.active = true;
-                            st.percent = active.percent;
-                        }
+                    if agent_status.known {
+                        st.known += 1;
+                    }
+                    let active = agent.active.as_ref().filter(|active| {
+                        active.raster.is_none() && active.key == m.key
+                    });
+                    if let Some(active) = active {
+                        st.active = true;
+                        st.percent = active.percent;
+                        st.resumed_from = active.resume_from;
+                    }
+                    if agent_status.known
+                        && !agent_status.ready
+                        && agent_status.error.is_none()
+                        && active.is_none()
+                    {
+                        st.recheck += 1;
+                        agent_status.recheck = true;
                     }
                     material.agents.insert((*agent_id).clone(), agent_status);
+                }
+                for (agent_id, agent) in &offline_capable {
+                    let known = agent.files.contains(sha);
+                    if known {
+                        st.known += 1;
+                    }
+                    material.agents.insert(
+                        (*agent_id).clone(),
+                        MaterialAgentStatus {
+                            known,
+                            online: false,
+                            ..MaterialAgentStatus::default()
+                        }
+                    );
                 }
             }
             files.insert(m.key.clone(), st.clone());
@@ -1313,9 +1569,18 @@ impl Manager {
                 agent.raster_capable
                     && task.targets.as_ref().is_none_or(|targets| targets.contains(agent_id.as_str()))
             }) {
+                let known = agent.known.contains(&task.metadata.image_sha256);
                 let agent_status = status.agents.entry(agent_id.clone()).or_insert_with(|| {
-                    RasterAgentStatus { total: status.total_slides as usize, ..Default::default() }
+                    RasterAgentStatus {
+                        total: status.total_slides as usize,
+                        online: true,
+                        ..Default::default()
+                    }
                 });
+                agent_status.online = true;
+                if known {
+                    agent_status.known = agent_status.known.max(1);
+                }
                 if agent.active.as_ref().is_some_and(|active| active.key == task.key) {
                     agent_status.active = true;
                     agent_status.active_paths.insert(task.path.clone());
@@ -1340,6 +1605,24 @@ impl Manager {
                     }
                 }
             }
+            for (agent_id, agent) in self.offline_known.iter().filter(|(agent_id, agent)| {
+                agent.raster_capable
+                    && task.targets.as_ref().is_none_or(|targets| targets.contains(agent_id.as_str()))
+            }) {
+                let known = agent.files.contains(&task.metadata.image_sha256);
+                if !known {
+                    continue;
+                }
+                let agent_status = status.agents.entry(agent_id.clone()).or_insert_with(|| {
+                    RasterAgentStatus {
+                        total: status.total_slides as usize,
+                        online: false,
+                        ..Default::default()
+                    }
+                });
+                agent_status.known = agent_status.known.max(1);
+                agent_status.slides.insert(task.metadata.slide, RasterSlideTransferState::Pending);
+            }
         }
         let next = Snapshot {
             files,
@@ -1348,6 +1631,9 @@ impl Manager {
             errors,
             error_agents: error_agents.len(),
             capable_agents: total,
+            online_agents: online_total,
+            known_agents: total,
+            active_transfers: self.agents.values().filter(|agent| agent.active.is_some()).count(),
             raster_capable_agents,
             unsupported_agents: unsupported,
         };
@@ -1493,6 +1779,7 @@ fn transfer_worker(
     decision: Receiver<Decision>,
     cancel: Arc<AtomicBool>,
     sync: Sender<Input>,
+    bandwidth: Arc<BandwidthLimiter>,
 ) {
     let offer = ControllerToAgent::FileOffer { transfer_id, file: file_meta, raster };
     if send_session(&io.ctrl, offer, &cancel).is_err() {
@@ -1550,6 +1837,9 @@ fn transfer_worker(
             send_worker_fail(&sync, &agent_id, io.session_id, transfer_id, "источник вырос во время передачи".into());
             return;
         }
+        if !bandwidth.wait(n, &cancel) {
+            return;
+        }
         let frame = encode_chunk(transfer_id, sent, &buf[..n]);
         if send_session(&io.data, SessionData::Chunk(frame), &cancel).is_err() {
             if !cancel.load(Ordering::SeqCst) {
@@ -1558,11 +1848,18 @@ fn transfer_worker(
             return;
         }
         sent += n as u64;
+        #[cfg(test)]
+        {
+            let delay = TEST_SEND_DELAY_MS.load(Ordering::SeqCst);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+        }
         let percent = sent
             .saturating_mul(100)
             .checked_div(size)
-            .unwrap_or(100)
-            .min(100);
+            .unwrap_or(99)
+            .min(99);
         if percent != last_percent {
             last_percent = percent;
             let _ = sync.send(Input::Progress { agent_id: agent_id.clone(), transfer_id, sent });
@@ -1680,8 +1977,24 @@ mod tests {
         }
     }
 
-    fn agent_online(
+    fn wait_ready_count(handle: &Handle, key: &str, ready: usize) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = handle.snapshot();
+            if snap.files.get(key).is_some_and(|status| status.ready >= ready) {
+                return snap;
+            }
+            assert!(Instant::now() < deadline, "готовность не наступила: {snap:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn agent_online_named(
         handle: &Handle,
+        agent_id: &str,
+        session_id: u64,
+        file_transfer: bool,
+        raster_slides: bool,
     ) -> (
         tokio::sync::mpsc::Receiver<ControllerToAgent>,
         tokio::sync::mpsc::Receiver<SessionData>,
@@ -1692,13 +2005,24 @@ mod tests {
         let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reset_tx, _reset_rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = handle.sender().send(Input::AgentOnline {
-            agent_id: "agent-test".into(),
-            session_id: 7,
-            file_transfer: true,
-            raster_slides: true,
-            io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: cancel_tx, reset: reset_tx, session_id: 7 },
+            agent_id: agent_id.into(),
+            session_id,
+            file_transfer,
+            raster_slides,
+            resume_transfer: true,
+            io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: cancel_tx, reset: reset_tx, session_id },
         });
         (ctrl_rx, data_rx, cancel_rx)
+    }
+
+    fn agent_online(
+        handle: &Handle,
+    ) -> (
+        tokio::sync::mpsc::Receiver<ControllerToAgent>,
+        tokio::sync::mpsc::Receiver<SessionData>,
+        tokio::sync::mpsc::UnboundedReceiver<CancelRequest>,
+    ) {
+        agent_online_named(handle, "agent-test", 7, true, true)
     }
 
     #[test]
@@ -1848,6 +2172,7 @@ mod tests {
             session_id: 9,
             file_transfer: false,
             raster_slides: false,
+            resume_transfer: false,
             io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: tokio::sync::mpsc::unbounded_channel().0, reset: tokio::sync::mpsc::unbounded_channel().0, session_id: 9 },
         });
         std::thread::sleep(Duration::from_millis(200));
@@ -2163,6 +2488,7 @@ mod tests {
             session_id,
             file_transfer: true,
             raster_slides: true,
+            resume_transfer: false,
             io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: cancel_tx, reset: reset_tx, session_id },
         });
         (ctrl_rx, data_rx, cancel_rx)
@@ -2403,6 +2729,7 @@ mod raster_tests {
             session_id,
             file_transfer: true,
             raster_slides: raster,
+            resume_transfer: false,
             io: SessionIo {
                 ctrl: ctrl_tx,
                 data: data_tx,
