@@ -481,6 +481,13 @@ enum CacheJob {
         raster: Option<RasterSlideMetadata>,
         incoming: Incoming,
     },
+    Resume {
+        session_id: u64,
+        transfer_id: u64,
+        sha: String,
+        size: u64,
+        name: String,
+    },
     Resolve {
         file: FileMeta,
         reply: std::sync::mpsc::Sender<Result<PathBuf, String>>,
@@ -509,6 +516,12 @@ enum CacheResult {
         sha: String,
         result: Result<(), String>,
         stats: (usize, u64),
+    },
+    Resume {
+        session_id: u64,
+        transfer_id: u64,
+        sha: String,
+        result: Result<Option<Incoming>, String>,
     },
 }
 
@@ -619,6 +632,18 @@ fn cache_worker(
                 }
                 let _ = results.send(CacheResult::Verify {
                     session_id, transfer_id, sha, result,
+                });
+            }
+            CacheJob::Resume { session_id, transfer_id, sha, size, name } => {
+                let result = {
+                    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    c.begin_resume(&sha, size, &name)
+                };
+                let _ = results.send(CacheResult::Resume {
+                    session_id,
+                    transfer_id,
+                    sha,
+                    result,
                 });
             }
             CacheJob::Finish { session_id, transfer_id, name, sha, raster, incoming } => {
@@ -1449,14 +1474,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video, mut controller_resume_transfer) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video)
+            (challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1600,7 +1625,7 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_slide_animations &= slide_animations;
@@ -1610,6 +1635,7 @@ async fn run_once(
             controller_chairman_ack &= chairman_ack;
             controller_video &= video_show;
             controller_chairman_video &= chairman_video;
+            controller_resume_transfer &= resume_transfer;
             (session_id, heartbeat_secs)
         }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
@@ -1930,6 +1956,37 @@ async fn run_once(
                                                 return session_outcome(Failure::Network("не удалось ответить на FileOffer".into()), true);
                                             }
                                         }
+                                    } else if controller_resume_transfer {
+                                        let Some(jobs) = &cache_jobs else {
+                                            if send_split(&mut sink, &AgentToController::FileOfferResult {
+                                                transfer_id, agent_id: settings.agent_id.clone(),
+                                                result: FileOfferResult::Rejected("worker кэша не запущен".into()),
+                                            }).await.is_err() {
+                                                return session_outcome(Failure::Network("не удалось ответить на FileOffer".into()), true);
+                                            }
+                                            continue;
+                                        };
+                                        pending_offer = Some(PendingOffer {
+                                            transfer_id,
+                                            file: file.clone(),
+                                            sha: sha.clone(),
+                                            raster: raster.clone(),
+                                        });
+                                        if jobs.send(CacheJob::Resume {
+                                            session_id,
+                                            transfer_id,
+                                            sha: sha.clone(),
+                                            size: file.size,
+                                            name: file.name.clone(),
+                                        }).is_err() {
+                                            pending_offer = None;
+                                            if send_split(&mut sink, &AgentToController::FileOfferResult {
+                                                transfer_id, agent_id: settings.agent_id.clone(),
+                                                result: FileOfferResult::Rejected("worker кэша остановлен".into()),
+                                            }).await.is_err() {
+                                                return session_outcome(Failure::Network("не удалось ответить на FileOffer".into()), true);
+                                            }
+                                        }
                                     } else {
                                         let begin = {
                                             let mut c = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -2034,7 +2091,9 @@ async fn run_once(
                                     (wake)();
                                 }
                                 if file_incoming.as_ref().is_some_and(|s| s.transfer_id == transfer_id) {
-                                    file_incoming = None;
+                                    if let Some(state) = file_incoming.take() {
+                                        state.incoming.discard();
+                                    }
                                     emit_agent_event(snapshot, ev, wake, AgentEvent::TransferCancelled);
                                     (wake)();
                                 }
@@ -2087,13 +2146,15 @@ async fn run_once(
                                         state.last_activity = Instant::now();
                                         let size = state.size;
                                         let pct = if size == 0 {
-                                            100
+                                            99
                                         } else {
-                                            state.incoming.received().saturating_mul(100).checked_div(size).unwrap_or(100).min(100)
+                                            state.incoming.received().saturating_mul(100).checked_div(size).unwrap_or(99).min(99)
                                         };
-                                        if pct == 100 || pct >= state.last_pct.saturating_add(5) {
+                                        if pct == 99 || pct >= state.last_pct.saturating_add(5) {
                                             emit_agent_event(snapshot, ev, wake, AgentEvent::Transfer {
-                                                name: state.name.clone(), sent: state.incoming.received(), total: size,
+                                                name: state.name.clone(),
+                                                sent: state.incoming.received().min(size.saturating_sub(1)),
+                                                total: size,
                                             });
                                             (wake)();
                                         }
@@ -2102,6 +2163,7 @@ async fn run_once(
                                     }
                                     Err(reason) => {
                                         jlog!("[FleetAgent] FILE_CHUNK_REJECT transfer={} reason={reason}", state.transfer_id);
+                                        state.incoming.discard();
                                         let _ = send_split(&mut sink, &AgentToController::FileFailed {
                                             transfer_id: state.transfer_id, agent_id: settings.agent_id.clone(), reason: reason.clone(),
                                         }).await;
@@ -2114,6 +2176,7 @@ async fn run_once(
                             Ok(_) => file_incoming = Some(state),
                             Err(reason) => {
                                 jlog!("[FleetAgent] FILE_CHUNK_INVALID transfer={} reason={reason}", state.transfer_id);
+                                state.incoming.discard();
                                 let _ = send_split(&mut sink, &AgentToController::FileFailed {
                                     transfer_id: state.transfer_id, agent_id: settings.agent_id.clone(), reason: reason.clone(),
                                 }).await;
@@ -2159,6 +2222,63 @@ async fn run_once(
                                     transfer_id, agent_id: settings.agent_id.clone(), result: response,
                                 }).await.is_err() {
                                     return session_outcome(Failure::Network("не удалось ответить на FileOffer".into()), true);
+                                }
+                            }
+                        }
+                    }
+                    CacheResult::Resume { session_id: sid, transfer_id, sha, result } if sid == session_id => {
+                        if pending_offer.as_ref().is_some_and(|p| p.transfer_id == transfer_id && p.sha == sha) {
+                            let pending = pending_offer.take().expect("pending offer");
+                            let prepared = match result {
+                                Ok(Some(incoming)) => Ok(incoming),
+                                Ok(None) | Err(_) => {
+                                    let begin = if let Some(shared) = cache.as_ref() {
+                                        let mut c = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                        c.begin(transfer_id, &pending.sha, pending.file.size, &pending.file.name)
+                                    } else {
+                                        Err("кэш Agent не готов".to_string())
+                                    };
+                                    begin
+                                }
+                            };
+                            match prepared {
+                                Ok(incoming) => {
+                                    let offset = incoming.received();
+                                    file_incoming = Some(IncomingState {
+                                        transfer_id,
+                                        name: pending.file.name.clone(),
+                                        sha: pending.sha.clone(),
+                                        raster: pending.raster.clone(),
+                                        incoming,
+                                        size: pending.file.size,
+                                        last_pct: offset.saturating_mul(100).checked_div(pending.file.size.max(1)).unwrap_or(0).min(100) as u64,
+                                        last_activity: Instant::now(),
+                                    });
+                                    emit_agent_event(snapshot, ev, wake, AgentEvent::Transfer {
+                                        name: pending.file.name.clone(),
+                                        sent: offset.min(pending.file.size.saturating_sub(1)),
+                                        total: pending.file.size,
+                                    });
+                                    (wake)();
+                                    let response = if offset > 0 {
+                                        FileOfferResult::Resume { offset }
+                                    } else {
+                                        FileOfferResult::NeedUpload
+                                    };
+                                    if send_split(&mut sink, &AgentToController::FileOfferResult {
+                                        transfer_id, agent_id: settings.agent_id.clone(), result: response,
+                                    }).await.is_err() {
+                                        return session_outcome(Failure::Network("не удалось ответить на FileOffer".into()), true);
+                                    }
+                                }
+                                Err(reason) => {
+                                    jlog!("[FleetAgent] FILE_OFFER_REJECT transfer={transfer_id} reason={reason}");
+                                    if send_split(&mut sink, &AgentToController::FileOfferResult {
+                                        transfer_id, agent_id: settings.agent_id.clone(),
+                                        result: FileOfferResult::Rejected(reason),
+                                    }).await.is_err() {
+                                        return session_outcome(Failure::Network("не удалось ответить на FileOffer".into()), true);
+                                    }
                                 }
                             }
                         }
@@ -2487,6 +2607,7 @@ fn capabilities() -> AgentCapabilities {
         chairman_control: true,
         chairman_ack: true,
         chairman_video: true,
+        resume_transfer: true,
         remote_show_materials: vec![
             crate::material::MaterialKind::PowerPoint,
             crate::material::MaterialKind::Pdf,

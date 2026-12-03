@@ -36,6 +36,17 @@ pub struct ControllerSettings {
     /// Диагностический стенд: не отвечать на heartbeat (проверка hung server).
     #[serde(default, skip_serializing)]
     pub suppress_heartbeat_ack: bool,
+    /// 7.6.4.3: одновременно передаваемых файлов на Agent (1–4).
+    #[serde(default = "default_parallel_transfers")]
+    pub max_parallel_transfers: u8,
+    /// 7.6.4.3: общий лимит скорости всех файловых передач Controller в
+    /// мегабитах в секунду. 0 — без дополнительного ограничения.
+    #[serde(default)]
+    pub transfer_rate_limit_mbit: u32,
+}
+
+fn default_parallel_transfers() -> u8 {
+    4
 }
 
 impl Default for ControllerSettings {
@@ -47,6 +58,8 @@ impl Default for ControllerSettings {
             manual_approval: Some(false),
             certificate_validity_years: 0,
             suppress_heartbeat_ack: false,
+            max_parallel_transfers: 4,
+            transfer_rate_limit_mbit: 0,
         }
     }
 }
@@ -183,6 +196,8 @@ impl FleetConfig {
         if !matches!(self.controller.certificate_validity_years, 0 | 1 | 5 | 10) {
             self.controller.certificate_validity_years = 0;
         }
+        self.controller.max_parallel_transfers = self.controller.max_parallel_transfers.clamp(1, 4);
+        self.controller.transfer_rate_limit_mbit = self.controller.transfer_rate_limit_mbit.min(100_000);
         self.agent.migrate_trust();
         self
     }

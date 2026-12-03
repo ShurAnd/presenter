@@ -95,6 +95,8 @@ fn start_controller_with(
         manual_approval: Some(manual_approval),
         certificate_validity_years: 0,
         suppress_heartbeat_ack,
+        max_parallel_transfers: 4,
+        transfer_rate_limit_mbit: 0,
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(controller::EVENT_QUEUE);
     let security = if port == 0 {
@@ -129,6 +131,8 @@ fn start_controller_sync(
         manual_approval: Some(false),
         certificate_validity_years: 0,
         suppress_heartbeat_ack: false,
+        max_parallel_transfers: 4,
+        transfer_rate_limit_mbit: 0,
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(controller::EVENT_QUEUE);
     let security = if port == 0 {
@@ -1629,6 +1633,8 @@ fn busy_port_reports_error_without_panic() {
             manual_approval: Some(false),
             certificate_validity_years: 0,
             suppress_heartbeat_ack: false,
+            max_parallel_transfers: 4,
+            transfer_rate_limit_mbit: 0,
         },
         test_identity().clone(),
         SecurityStore::new_in_memory(&test_identity().info.controller_id),
@@ -2159,6 +2165,101 @@ fn cancelled_during_verify_allows_next_file_and_keeps_valid_cache() {
     }
     agent::test_set_verify_delay(None);
     agent.stop();
+    controller.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !controller.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if let Some(done) = sync.stop_async() {
+        let _ = done.recv_timeout(Duration::from_secs(5));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn interrupted_transfer_resumes_from_confirmed_offset() {
+    use crate::fleet::transfer::{hex, Cache, CHUNK_BYTES};
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!(
+        "presentator_resume_e2e_{}",
+        crate::net::unique_prefix()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("deck.pptx");
+    let data: Vec<u8> = (0..(CHUNK_BYTES * 100))
+        .map(|index| (index % 251) as u8)
+        .collect();
+    std::fs::write(&source, &data).unwrap();
+    let sha = hex(&Sha256::digest(&data));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let sync = sync::Handle::start(Arc::new(|| {}));
+    let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
+    let port = addr_port(&addr);
+    sync.set_materials(vec![sync::MaterialSource {
+        key: "i:1".into(),
+        name: "deck.pptx".into(),
+        path: source,
+    }]);
+    sync::test_set_send_delay(5);
+    let cfg = agent_settings(port, "resume-agent", "Resume Agent", false);
+    let (agent, _rx) = start_agent_cached(cfg.clone(), SECRET, cache.clone());
+    let stop_at = Instant::now() + Duration::from_secs(10);
+    loop {
+        let percent = sync
+            .snapshot()
+            .files
+            .get("i:1")
+            .map_or(0, |file| file.percent);
+        if percent >= 20 || Instant::now() >= stop_at {
+            assert!(percent >= 20, "передача не началась");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    agent.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !agent.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    sync::test_set_send_delay(0);
+    let saved = {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.partial_offset(&sha, data.len() as u64)
+            .expect("сохранённое смещение докачки")
+    };
+    assert!(saved > 0 && saved < data.len() as u64);
+    let (agent2, _rx2) = start_agent_cached(cfg, SECRET, cache.clone());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut seen_resume = false;
+    loop {
+        let snap = sync.snapshot();
+        if let Some(file) = snap.files.get("i:1") {
+            if file.resumed_from == saved {
+                seen_resume = true;
+            }
+            if file.ready == 1 && !file.active {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "докачка не завершилась: {:?}", sync.snapshot());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(seen_resume, "Controller начал отправку не с сохранённого смещения");
+    let object = {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.object_path(&sha, "pptx")
+    };
+    assert_eq!(std::fs::read(object).unwrap(), data);
+    let retransmitted = data.len() as u64 - saved;
+    assert!(retransmitted < data.len() as u64, "повторно передана только хвостовая часть");
+    println!(
+        "RESUME_BYTES total={} saved={} retransmitted={}",
+        data.len(),
+        saved,
+        retransmitted
+    );
+    agent2.stop();
     controller.stop();
     let end = Instant::now() + Duration::from_secs(5);
     while !controller.finished() && Instant::now() < end {

@@ -804,6 +804,9 @@ impl PresentationCommand {
 pub enum FileOfferResult {
     Cached,
     NeedUpload,
+    /// Новый Agent просит продолжить с непрерывного смещения. Вариант
+    /// отправляется только если Controller объявил `resume_transfer`.
+    Resume { offset: u64 },
     Rejected(String)
 }
 
@@ -837,7 +840,10 @@ pub enum ControllerToAgent {
         #[serde(default)]
         video_show: bool,
         #[serde(default)]
-        chairman_video: bool
+        chairman_video: bool,
+        /// Controller умеет принимать Resume с сохранённого смещения.
+        #[serde(default)]
+        resume_transfer: bool
     },
     AuthResult {
         ok: bool,
@@ -885,7 +891,10 @@ pub enum ControllerToAgent {
         video_show: bool,
         /// Controller принимает команды председателя видео 6.4.4.
         #[serde(default)]
-        chairman_video: bool
+        chairman_video: bool,
+        /// Controller умеет принимать Resume с сохранённого смещения.
+        #[serde(default)]
+        resume_transfer: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -1130,6 +1139,43 @@ mod tests {
             powerpoint: Capability::Detected,
             ..AgentCapabilities::default()
         }.supports_chairman_ack());
+    }
+
+    #[test]
+    fn resume_capability_and_offer_result_are_optional_and_backward_compatible() {
+        let legacy_caps: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"file_transfer":true}"#
+        ).unwrap();
+        assert!(!legacy_caps.resume_transfer);
+        let caps = AgentCapabilities {
+            file_transfer: true,
+            resume_transfer: true,
+            ..legacy_caps
+        };
+        assert!(serde_json::from_str::<AgentCapabilities>(&encode(&caps).unwrap()).unwrap().resume_transfer);
+        let legacy_offer = ControllerToAgent::FileOffer {
+            transfer_id: 1,
+            file: FileMeta { sha256: "a".repeat(64), size: 100, name: "deck.pptx".into() },
+            raster: None,
+        };
+        let text = encode(&legacy_offer).unwrap();
+        assert!(!text.contains("resume"));
+        let result = AgentToController::FileOfferResult {
+            transfer_id: 1,
+            agent_id: "agent".into(),
+            result: FileOfferResult::Resume { offset: 90 },
+        };
+        assert_eq!(
+            decode_agent::<AgentToController>(&encode(&result).unwrap()).unwrap(),
+            result
+        );
+        let legacy: ControllerToAgent = decode_controller(
+            r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#
+        ).unwrap();
+        let ControllerToAgent::Registered { resume_transfer, .. } = legacy else {
+            panic!("Registered")
+        };
+        assert!(!resume_transfer);
     }
 
     #[test]

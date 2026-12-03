@@ -5560,7 +5560,7 @@ mod tests {
         app.fleet.registry.upsert(record);
         let mut snapshot = Snapshot::default();
         let mut agents = HashMap::new();
-        agents.insert("agent-a".into(), MaterialAgentStatus { ready: true, error: None });
+        agents.insert("agent-a".into(), MaterialAgentStatus { ready: true, ..Default::default() });
         snapshot.materials.insert(
             "i:77".into(),
             MaterialStatus { file: Some(video_meta()), agents },

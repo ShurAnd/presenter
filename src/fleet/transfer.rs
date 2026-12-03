@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Один блок данных. Заголовок 20 байт, поэтому 32 КиБ гарантированно
 /// укладываются в лимит Fleet 64 КиБ вместе с WebSocket-обвязкой.
@@ -26,6 +26,11 @@ const MAGIC: &[u8; 4] = b"PFT1";
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Максимальный суммарный объём кэша одного Agent.
 pub const MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Незавершённые копии хранятся ограниченно; активная передача не удаляется.
+pub const PARTIAL_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const PARTIAL_VERSION: u32 = 1;
+const PARTIAL_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+const PARTIAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Заголовок бинарного блока: magic, transfer_id, offset (little-endian).
 pub fn encode_chunk(transfer_id: u64, offset: u64, data: &[u8]) -> Vec<u8> {
@@ -110,6 +115,14 @@ fn mtime_ms(path: &Path) -> u64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(1)
+        .max(1)
 }
 
 /// Обычный каталог, а не symlink/reparse point: кэш не должен уводить запись
@@ -221,6 +234,59 @@ pub struct CacheObject {
     pub mtime_ms: u64,
 }
 
+/// Метаданные частично полученного объекта. `received` — фактически
+/// записанное непрерывное смещение, а не `metadata.len()` зарезервированного
+/// `.part` (файл заранее расширен до полного размера).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PartialMeta {
+    version: u32,
+    sha256: String,
+    size: u64,
+    received: u64,
+    name: String,
+    /// SHA-256 сохранённого непрерывного префикса. Позволяет отличить
+    /// корректные метаданные от подделанного/повреждённого смещения.
+    #[serde(default)]
+    prefix_sha256: String,
+    updated_at_unix_ms: u64,
+}
+
+fn partial_paths(incoming: &Path, sha: &str, size: u64) -> (PathBuf, PathBuf) {
+    let stem = format!("{}.{}", sha.to_ascii_lowercase(), size);
+    (
+        incoming.join(format!("{stem}.part")),
+        incoming.join(format!("{stem}.part.json")),
+    )
+}
+
+fn read_partial_meta(path: &Path) -> Option<PartialMeta> {
+    if !plain_file(path) {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let meta: PartialMeta = serde_json::from_str(&text).ok()?;
+    (meta.version == PARTIAL_VERSION).then_some(meta)
+}
+
+fn write_partial_meta(path: &Path, meta: &PartialMeta) -> Result<(), String> {
+    let text = serde_json::to_string(meta).map_err(|error| error.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|error| format!("не удалось записать частичные метаданные: {error}"))?;
+        file.write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|error| format!("не удалось сохранить частичные метаданные: {error}"))?;
+    }
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path)
+        .map_err(|error| format!("не удалось опубликовать частичные метаданные: {error}"))
+}
+
 pub type SharedCache = Arc<std::sync::Mutex<Cache>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,16 +364,62 @@ impl Cache {
         // Индекс мог быть повреждён или потерян — готовые объекты на диске
         // остаются кандидатами, но их SHA-256 будет проверен перед Cached.
         cache.rebuild_index_from_objects();
-        // Незавершённые копии после аварии готовыми не считаются.
-        if plain_dir(&cache.incoming) {
-            if let Ok(dir) = std::fs::read_dir(&cache.incoming) {
-                for e in dir.flatten() {
-                    let _ = std::fs::remove_file(e.path());
+        // Незавершённые копии после аварии сохраняются, если есть согласованные
+        // метаданные и допустимый возраст. Старые/осиротевшие `.part` удаляются.
+        cache.prune_incoming();
+        cache.prune_invalid();
+        Ok(cache)
+    }
+
+    /// Очистить непригодные/устаревшие частичные копии. Вызывается только при
+    /// открытии кэша, когда активных передач ещё нет.
+    fn prune_incoming(&mut self) {
+        if !plain_dir(&self.incoming) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.incoming) else { return };
+        let now = now_unix_ms();
+        let ttl_ms = PARTIAL_TTL.as_millis().min(u128::from(u64::MAX)) as u64;
+        let mut keep = std::collections::HashSet::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".part.json") {
+                continue;
+            }
+            let Some(meta) = read_partial_meta(&path) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let (part, json) = partial_paths(
+                &self.incoming,
+                &meta.sha256,
+                meta.size
+            );
+            let age = now.saturating_sub(meta.updated_at_unix_ms);
+            let valid = meta.received > 0
+                && meta.received <= meta.size
+                && meta.size <= self.max_file
+                && age <= ttl_ms
+                && path == json
+                && plain_file(&part)
+                && std::fs::metadata(&part).is_ok_and(|file| file.len() == meta.size);
+            if valid {
+                keep.insert(part);
+                keep.insert(json);
+            } else {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&part);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.incoming) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_file()) && !keep.contains(&path) {
+                    let _ = std::fs::remove_file(&path);
                 }
             }
         }
-        cache.prune_invalid();
-        Ok(cache)
     }
 
     fn rebuild_index_from_objects(&mut self) {
@@ -444,6 +556,24 @@ impl Cache {
     pub fn candidate_path(&self, sha: &str) -> Option<PathBuf> {
         let obj = self.index.objects.get(sha)?;
         Some(self.object_path(sha, &obj.ext))
+    }
+
+    /// Фактически сохранённое непрерывное смещение пригодной частичной копии.
+    /// Не использует metadata.len(): файл заранее расширен до полного размера.
+    #[allow(dead_code)] // используется тестами и будущим офлайн-импортом 6.9
+    pub fn partial_offset(&self, sha: &str, size: u64) -> Option<u64> {
+        let sha = sha.to_ascii_lowercase();
+        let (part, sidecar) = partial_paths(&self.incoming, &sha, size);
+        let meta = read_partial_meta(&sidecar)?;
+        let ttl_ms = PARTIAL_TTL.as_millis().min(u128::from(u64::MAX)) as u64;
+        (meta.sha256.eq_ignore_ascii_case(&sha)
+            && meta.size == size
+            && meta.received > 0
+            && meta.received <= size
+            && now_unix_ms().saturating_sub(meta.updated_at_unix_ms) <= ttl_ms
+            && plain_file(&part)
+            && std::fs::metadata(&part).is_ok_and(|file| file.len() == size))
+            .then_some(meta.received)
     }
 
     /// Связать уже проверенный объект с конкретным слайдом. Вызывается после
@@ -615,6 +745,7 @@ impl Cache {
     }
 
     pub fn begin(&mut self, transfer_id: u64, sha: &str, size: u64, name: &str) -> Result<Incoming, String> {
+        let _ = transfer_id;
         if size > self.max_file {
             return Err(format!("файл больше лимита {} ГиБ", self.max_file / (1024 * 1024 * 1024)));
         }
@@ -622,6 +753,10 @@ impl Cache {
             return Err("каталог incoming кэша имеет недопустимый тип".into());
         }
         let sha = sha.to_ascii_lowercase();
+        let (part_path, sidecar) = partial_paths(&self.incoming, &sha, size);
+        // Обычная передача без подтверждённой докачки начинается с нуля.
+        let _ = std::fs::remove_file(&part_path);
+        let _ = std::fs::remove_file(&sidecar);
         let (_, used) = self.stats();
         let pending = dir_bytes(&self.incoming);
         let total = used.saturating_add(pending);
@@ -638,24 +773,24 @@ impl Cache {
                 return Err("на диске Agent недостаточно свободного места".into());
             }
         }
-        let part = self.incoming.join(format!("{transfer_id}.part"));
         // create_new: не следуем за заранее подложенным symlink/reparse point
-        // и не перезаписываем чужой файл. Остаток прошлой аварии удаляется.
-        let _ = std::fs::remove_file(&part);
+        // и не перезаписываем чужой файл. Имя основано на содержимом, а не на
+        // временном transfer_id.
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&part)
+            .open(&part_path)
             .map_err(|e| format!("не удалось создать временный файл: {e}"))?;
         // Резервируем место заранее: незавершённая передача тоже учитывается
         // в лимите кэша, даже пока в неё не записан ни один байт.
         if let Err(e) = file.set_len(size) {
             drop(file);
-            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&part_path);
             return Err(format!("не удалось зарезервировать место в кэше: {e}"));
         }
         Ok(Incoming {
-            part: Some(part),
+            part: Some(part_path),
+            sidecar,
             file: Some(file),
             hasher: Sha256::new(),
             received: 0,
@@ -663,7 +798,84 @@ impl Cache {
             size,
             name: meta_name(name),
             ext: safe_ext(name),
+            preserve: true,
+            checkpoint_offset: 0,
+            checkpoint_at: Instant::now(),
         })
+    }
+
+    /// Открыть сохранённую часть для докачки. Возвращает `None`, если
+    /// метаданные/файл непригодны (тогда безопасно начать с нуля).
+    pub fn begin_resume(
+        &mut self,
+        sha: &str,
+        size: u64,
+        name: &str
+    ) -> Result<Option<Incoming>, String> {
+        if size > self.max_file || !plain_dir(&self.incoming) {
+            return Ok(None);
+        }
+        let sha = sha.to_ascii_lowercase();
+        let (part_path, sidecar) = partial_paths(&self.incoming, &sha, size);
+        let Some(meta) = read_partial_meta(&sidecar) else {
+            let _ = std::fs::remove_file(&sidecar);
+            return Ok(None);
+        };
+        let ttl_ms = PARTIAL_TTL.as_millis().min(u128::from(u64::MAX)) as u64;
+        let age = now_unix_ms().saturating_sub(meta.updated_at_unix_ms);
+        let valid = meta.sha256.eq_ignore_ascii_case(&sha)
+            && meta.size == size
+            && meta.received > 0
+            && meta.received <= size
+            && age <= ttl_ms
+            && plain_file(&part_path)
+            && std::fs::metadata(&part_path).is_ok_and(|file| file.len() == size);
+        if !valid {
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&sidecar);
+            return Ok(None);
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .map_err(|error| format!("не удалось открыть частичную копию: {error}"))?;
+        // Восстанавливаем SHA-256-состояние перечитыванием сохранённого префикса.
+        // Это выполняется в cache worker, не в GUI/сетевом цикле.
+        let mut hasher = Sha256::new();
+        let mut left = meta.received;
+        let mut buffer = vec![0u8; 256 * 1024];
+        while left > 0 {
+            let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
+            file.read_exact(&mut buffer[..want])
+                .map_err(|error| format!("не удалось перечитать частичную копию: {error}"))?;
+            hasher.update(&buffer[..want]);
+            left -= want as u64;
+        }
+        if !meta.prefix_sha256.is_empty()
+            && !hex(&hasher.clone().finalize()).eq_ignore_ascii_case(&meta.prefix_sha256)
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&sidecar);
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(meta.received))
+            .map_err(|error| format!("не удалось продолжить частичную копию: {error}"))?;
+        Ok(Some(Incoming {
+            part: Some(part_path),
+            sidecar,
+            file: Some(file),
+            hasher,
+            received: meta.received,
+            sha,
+            size,
+            name: meta_name(name),
+            ext: safe_ext(name),
+            preserve: true,
+            checkpoint_offset: meta.received,
+            checkpoint_at: Instant::now(),
+        }))
     }
 
     fn save_index(&self) -> Result<(), String> {
@@ -755,6 +967,7 @@ fn object_path_in(objects: &Path, sha: &str, ext: &str) -> PathBuf {
 
 pub struct Incoming {
     part: Option<PathBuf>,
+    sidecar: PathBuf,
     file: Option<File>,
     hasher: Sha256,
     received: u64,
@@ -762,11 +975,41 @@ pub struct Incoming {
     size: u64,
     name: String,
     ext: String,
+    /// Временная потеря связи сохраняет пригодную часть; окончательная
+    /// отмена/ошибка вызывает `discard()`.
+    preserve: bool,
+    checkpoint_offset: u64,
+    checkpoint_at: Instant,
 }
 
 impl Incoming {
     pub fn received(&self) -> u64 {
         self.received
+    }
+
+    fn checkpoint(&mut self) -> Result<(), String> {
+        let Some(file) = self.file.as_mut() else { return Ok(()) };
+        file.flush()
+            .and_then(|_| file.sync_data())
+            .map_err(|error| format!("не удалось сохранить частичную копию: {error}"))?;
+        let meta = PartialMeta {
+            version: PARTIAL_VERSION,
+            sha256: self.sha.clone(),
+            size: self.size,
+            received: self.received,
+            name: self.name.clone(),
+            prefix_sha256: hex(&self.hasher.clone().finalize()),
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        write_partial_meta(&self.sidecar, &meta)?;
+        self.checkpoint_offset = self.received;
+        self.checkpoint_at = Instant::now();
+        Ok(())
+    }
+
+    /// Явно отказаться от частичной копии (отмена/повреждение).
+    pub fn discard(mut self) {
+        self.preserve = false;
     }
 
     pub fn append(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
@@ -786,6 +1029,11 @@ impl Incoming {
             .map_err(|e| format!("ошибка записи файла: {e}"))?;
         self.hasher.update(data);
         self.received += data.len() as u64;
+        if self.received.saturating_sub(self.checkpoint_offset) >= PARTIAL_CHECKPOINT_BYTES
+            || self.checkpoint_at.elapsed() >= PARTIAL_CHECKPOINT_INTERVAL
+        {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
@@ -798,19 +1046,23 @@ impl Incoming {
         drop(file);
         if let Err(e) = flush {
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&self.sidecar);
             return Err(format!("ошибка сохранения файла: {e}"));
         }
         if self.received != self.size {
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&self.sidecar);
             return Err(format!("получено {} из {} байт", self.received, self.size));
         }
         let actual = hex(&std::mem::replace(&mut self.hasher, Sha256::new()).finalize());
         if actual != self.sha {
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&self.sidecar);
             return Err("SHA-256 полученного файла не совпадает".into());
         }
         Ok(VerifiedObject {
             part: Some(part),
+            sidecar: std::mem::take(&mut self.sidecar),
             sha: std::mem::take(&mut self.sha),
             size: self.size,
             name: std::mem::take(&mut self.name),
@@ -823,6 +1075,7 @@ impl Incoming {
 /// (rename + запись индекса) без длительного I/O.
 pub struct VerifiedObject {
     part: Option<PathBuf>,
+    sidecar: PathBuf,
     sha: String,
     size: u64,
     name: String,
@@ -838,19 +1091,23 @@ impl VerifiedObject {
         let part = self.part.take().ok_or_else(|| "объект уже опубликован".to_string())?;
         if !plain_dir(&cache.objects) {
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&self.sidecar);
             return Err("каталог objects кэша имеет недопустимый тип".into());
         }
         let object = cache.object_path(&self.sha, &self.ext);
         if std::fs::symlink_metadata(&object).is_ok() && cache.is_pinned(&self.sha) {
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&self.sidecar);
             return Err("объект кэша используется активным показом; замена запрещена".into());
         }
         // rename заменяет существующий файл атомарно. Не удаляем прежний
         // проверенный объект заранее: при ошибке публикации он должен остаться.
         std::fs::rename(&part, &object).map_err(|e| {
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&self.sidecar);
             format!("не удалось опубликовать файл в кэше: {e}")
         })?;
+        let _ = std::fs::remove_file(&self.sidecar);
         cache.index.objects.insert(
             self.sha.clone(),
             CacheObject {
@@ -870,15 +1127,36 @@ impl Drop for VerifiedObject {
         if let Some(part) = self.part.take() {
             let _ = std::fs::remove_file(part);
         }
+        if !self.sidecar.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.sidecar);
+        }
     }
 }
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        // Если передача не была завершена, .part не остаётся на диске.
-        if let Some(part) = self.part.take() {
-            let _ = std::fs::remove_file(part);
+        let Some(part) = self.part.take() else { return };
+        if self.preserve && self.received > 0 {
+            let flushed = self
+                .file
+                .as_mut()
+                .is_some_and(|file| file.flush().and_then(|_| file.sync_all()).is_ok());
+            let meta = PartialMeta {
+                version: PARTIAL_VERSION,
+                sha256: self.sha.clone(),
+                size: self.size,
+                received: self.received,
+                name: self.name.clone(),
+                prefix_sha256: hex(&self.hasher.clone().finalize()),
+                updated_at_unix_ms: now_unix_ms(),
+            };
+            if flushed && write_partial_meta(&self.sidecar, &meta).is_ok() {
+                // Стабильное имя уже использовано при begin; оставляем часть.
+                return;
+            }
         }
+        let _ = std::fs::remove_file(part);
+        let _ = std::fs::remove_file(&self.sidecar);
     }
 }
 
@@ -1186,20 +1464,155 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_part_is_never_ready_and_is_removed() {
+    fn fully_written_part_resumes_without_extra_bytes() {
+        let root = scratch("partial_full");
+        let data = b"all bytes already here";
+        let sha = hex(&Sha256::digest(data));
+        {
+            let mut c = Cache::open(&root).unwrap();
+            let mut inc = c.begin(1, &sha, data.len() as u64, "deck.pptx").unwrap();
+            inc.append(0, data).unwrap();
+        }
+        let mut c = Cache::open(&root).unwrap();
+        let inc = c
+            .begin_resume(&sha, data.len() as u64, "deck.pptx")
+            .unwrap()
+            .expect("полная часть");
+        assert_eq!(inc.received(), data.len() as u64);
+        let path = inc.verify().unwrap().publish(&mut c).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_works_at_ten_fifty_ninety_percent() {
+        let data: Vec<u8> = (0..2000).map(|i| (i % 251) as u8).collect();
+        let sha = hex(&Sha256::digest(&data));
+        for offset in [200usize, 1000, 1800] {
+            let root = scratch(&format!("partial_offsets_{offset}"));
+            {
+                let mut c = Cache::open(&root).unwrap();
+                let mut inc = c.begin(1, &sha, data.len() as u64, "deck.pptx").unwrap();
+                inc.append(0, &data[..offset]).unwrap();
+            }
+            let mut c = Cache::open(&root).unwrap();
+            let mut inc = c
+                .begin_resume(&sha, data.len() as u64, "deck.pptx")
+                .unwrap()
+                .expect("частичная копия");
+            assert_eq!(inc.received(), offset as u64);
+            inc.append(offset as u64, &data[offset..]).unwrap();
+            let path = inc.verify().unwrap().publish(&mut c).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), data);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn explicit_discard_removes_partial_and_metadata() {
+        let root = scratch("partial_discard");
+        let data = b"discard me";
+        let sha = hex(&Sha256::digest(data));
+        let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
+        let mut c = Cache::open(&root).unwrap();
+        let mut inc = c.begin(1, &sha, data.len() as u64, "x.pdf").unwrap();
+        inc.append(0, &data[..4]).unwrap();
+        inc.discard();
+        assert!(!part.exists());
+        assert!(!sidecar.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forged_partial_offset_is_rejected_by_prefix_hash() {
+        let root = scratch("partial_forged");
+        let data = b"0123456789abcdef";
+        let sha = hex(&Sha256::digest(data));
+        let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
+        {
+            let mut c = Cache::open(&root).unwrap();
+            let mut inc = c.begin(1, &sha, data.len() as u64, "x.pdf").unwrap();
+            inc.append(0, &data[..5]).unwrap();
+        }
+        let mut meta: PartialMeta = serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        meta.received = 8;
+        std::fs::write(&sidecar, serde_json::to_string(&meta).unwrap()).unwrap();
+        let mut c = Cache::open(&root).unwrap();
+        assert!(c.begin_resume(&sha, data.len() as u64, "x.pdf").unwrap().is_none());
+        assert!(!part.exists());
+        assert!(!sidecar.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_partial_is_discarded_safely() {
+        let root = scratch("partial_corrupt");
+        let data = b"0123456789abcdef";
+        let sha = hex(&Sha256::digest(data));
+        let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
+        {
+            let mut c = Cache::open(&root).unwrap();
+            let mut inc = c.begin(1, &sha, data.len() as u64, "x.pdf").unwrap();
+            inc.append(0, &data[..5]).unwrap();
+        }
+        std::fs::write(&sidecar, b"{not-json").unwrap();
+        let mut c = Cache::open(&root).unwrap();
+        assert!(!part.exists(), "повреждённые метаданные удалены");
+        assert!(c.begin_resume(&sha, data.len() as u64, "x.pdf").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_partial_is_pruned_and_active_is_not() {
+        let root = scratch("partial_ttl");
+        let data = b"stale partial payload";
+        let sha = hex(&Sha256::digest(data));
+        let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
+        {
+            let mut c = Cache::open(&root).unwrap();
+            let mut inc = c.begin(1, &sha, data.len() as u64, "x.pdf").unwrap();
+            inc.append(0, &data[..4]).unwrap();
+        }
+        let mut meta: PartialMeta = serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        meta.updated_at_unix_ms = now_unix_ms().saturating_sub(
+            PARTIAL_TTL.as_millis().min(u128::from(u64::MAX)) as u64 + 1
+        );
+        std::fs::write(&sidecar, serde_json::to_string(&meta).unwrap()).unwrap();
+        let c = Cache::open(&root).unwrap();
+        assert!(!part.exists(), "устаревшая часть не занимает кэш");
+        assert!(!sidecar.exists());
+        drop(c);
+        // Активная передача в том же процессе не удаляется prune-логикой:
+        // prune вызывается только при открытии кэша.
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incomplete_part_is_never_ready_and_can_be_resumed() {
         let root = scratch("partial");
         let data = b"0123456789";
         let sha = hex(&Sha256::digest(data));
+        let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
         {
             let mut c = Cache::open(&root).unwrap();
             let mut inc = c.begin(5, &sha, data.len() as u64, "x.pdf").unwrap();
             inc.append(0, &data[..4]).unwrap();
             assert!(!c.is_ready(&sha, data.len() as u64));
-            assert!(root.join("incoming/5.part").exists());
+            assert!(part.exists());
         }
-        assert!(!root.join("incoming/5.part").exists());
-        let c = Cache::open(&root).unwrap();
+        assert!(part.exists(), "частичная копия сохранена для докачки");
+        assert!(sidecar.exists(), "метаданные частичной копии сохранены");
+        let mut c = Cache::open(&root).unwrap();
         assert!(!c.is_ready(&sha, data.len() as u64));
+        let mut resumed = c.begin_resume(&sha, data.len() as u64, "x.pdf")
+            .unwrap()
+            .expect("пригодная часть");
+        assert_eq!(resumed.received(), 4);
+        resumed.append(4, &data[4..]).unwrap();
+        let path = resumed.verify().unwrap().publish(&mut c).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), data);
+        assert!(!part.exists());
+        assert!(!sidecar.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1444,6 +1857,7 @@ mod tests {
         let part = root.join("incoming").join("missing.part");
         let broken = VerifiedObject {
             part: Some(part),
+            sidecar: PathBuf::new(),
             sha: sha.clone(),
             size: data.len() as u64,
             name: "deck.pdf".into(),

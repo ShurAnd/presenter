@@ -997,6 +997,32 @@ impl Manager {
                     self.publish(true);
                     return;
                 }
+                FileOfferResult::Resume { offset } => {
+                    let valid = agent.resume_capable && offset > 0 && offset <= active.size;
+                    if !valid {
+                        halt_active(active);
+                        record_active_result(
+                            agent,
+                            key,
+                            sha,
+                            raster,
+                            FileState::Failed("некорректное смещение докачки".into())
+                        );
+                    } else {
+                        active.resume_from = offset;
+                        active.percent = offset
+                            .saturating_mul(100)
+                            .checked_div(active.size.max(1))
+                            .unwrap_or(0)
+                            .min(99) as u8;
+                        active.phase = Phase::Uploading;
+                        active.deadline = Instant::now() + TRANSFER_TIMEOUT;
+                        let _ = active.decision.send(Decision::Resume(offset));
+                        agent.active = Some(active);
+                        self.publish(true);
+                        return;
+                    }
+                }
                 FileOfferResult::Rejected(reason) => {
                     halt_active(active);
                     record_active_result(agent, key, sha, raster, FileState::Failed(reason));
@@ -1795,10 +1821,11 @@ fn transfer_worker(
             return;
         }
     };
-    match decision {
+    let start = match decision {
         Decision::Cancel => return,
-        Decision::Upload => {}
-    }
+        Decision::Upload => 0,
+        Decision::Resume(offset) => offset
+    };
     if cancel.load(Ordering::SeqCst) {
         return;
     }
@@ -1817,15 +1844,27 @@ fn transfer_worker(
             return;
         }
     };
-    let mut sent = 0u64;
-    let mut last_percent = 0u64;
+    if start > 0 {
+        use std::io::{Seek, SeekFrom};
+        if let Err(error) = file.seek(SeekFrom::Start(start)) {
+            send_worker_fail(&sync, &agent_id, io.session_id, transfer_id, format!("некорректное смещение докачки: {error}"));
+            return;
+        }
+    }
+    let mut sent = start;
+    let mut last_percent = sent
+        .saturating_mul(100)
+        .checked_div(size.max(1))
+        .unwrap_or(0)
+        .min(99);
     let mut buf = vec![0u8; CHUNK_BYTES];
     loop {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
         use std::io::Read;
-        let n = match file.read(&mut buf) {
+        let limit = chunk_bytes_for(bandwidth.rate_bps.load(Ordering::SeqCst));
+        let n = match file.read(&mut buf[..limit]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
