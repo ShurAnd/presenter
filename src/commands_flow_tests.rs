@@ -144,6 +144,7 @@ pub(crate) fn test_app() -> App {
             awake: false,
             titlebar: false,
             confirm: None,
+            force_finish_confirm: false,
             got_state: false,
             version_hidden: false,
             selected: None,

@@ -2154,6 +2154,9 @@ impl App {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.push_id(OPERATOR_VIEWPORT, |ui| self.operator_panels(ui, &view, true, close_window));
         });
+        if self.operator.open {
+            self.force_finish_window(ctx);
+        }
     }
 
     /// Компактная шапка: две строки вместо трёх. Технические идентификаторы и
@@ -2320,6 +2323,16 @@ impl App {
                     .clicked()
                 {
                     self.fleet_close_presentations();
+                }
+                if group.is_some_and(|group| group.closing)
+                    && ui
+                        .add(cbutton("Принудительно завершить", GRAY))
+                        .on_hover_text(
+                            "Освободить мероприятие, не дожидаясь зависших Agent; незакрытые окна останутся в списке для очистки",
+                        )
+                        .clicked()
+                {
+                    self.ui.force_finish_confirm = true;
                 }
                 let is_video = group.is_some_and(|group| {
                     group.kind == Some(crate::material::MaterialKind::Video)

@@ -711,6 +711,17 @@ pub struct StartPlan {
     pub close_local: bool
 }
 
+/// 7.6.3: компактная сводка завершения. `closing` — онлайн-участники,
+/// которые ещё не подтвердили Idle; `offline` и `failed` учитываются отдельно.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloseSummary {
+    pub total: usize,
+    pub confirmed: usize,
+    pub closing: usize,
+    pub offline: usize,
+    pub failed: usize
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ShowCoordinator {
     selected_targets: HashSet<String>,
@@ -3073,6 +3084,84 @@ impl ShowCoordinator {
         }
         self.finish_active_if_closed();
         plan
+    }
+
+    /// 7.6.3: принудительно освободить мероприятие, не дожидаясь зависших
+    /// Agent. Активные записи переносятся в `retired`; для них сохраняются
+    /// show_id/session_id, поэтому поздний Close старого показа не может
+    /// закрыть новую группу. Уже подтверждённые Idle не удерживаются.
+    pub fn force_finish_active(&mut self) -> StartPlan {
+        let mut plan = StartPlan::default();
+        self.restore_operations.clear();
+        self.abort_chairman_control("принудительное завершение мероприятия");
+        let Some(active) = self.active.take() else {
+            return plan;
+        };
+        let material = active.material.clone();
+        let intent_seq = active.intent_seq.saturating_add(1).max(1);
+
+        for (agent_id, mut participant) in active.participants {
+            participant.pending = None;
+            participant.inflight = None;
+            participant.display_transition = None;
+            let open_in_flight = participant.recovery.as_ref().is_some_and(|recovery| {
+                recovery.phase == RecoveryPhase::Opening && recovery.operation_id.is_some()
+            });
+            if participant.phase == PresentationPhase::Idle && !open_in_flight {
+                participant.recovery = None;
+                continue;
+            }
+            if let Some(recovery) = participant.recovery.as_mut() {
+                recovery.intent_seq = intent_seq;
+                recovery.phase = RecoveryPhase::Closing;
+                recovery.operation_id = None;
+                recovery.close_operations.clear();
+                recovery.retry_at = None;
+            }
+            if participant.phase != PresentationPhase::Idle || open_in_flight {
+                participant.phase = PresentationPhase::Closing;
+            }
+            push_close(&mut plan, &participant);
+            if participant.online && participant.phase != PresentationPhase::Idle {
+                self.retired_close_ops.insert(
+                    (agent_id.clone(), participant.show_id),
+                    RetiredCloseState {
+                        session_id: participant.session_id,
+                        operation_id: 0,
+                        sends: 1,
+                        retry_at: None
+                    }
+                );
+            }
+            self.retired.insert(
+                (agent_id, participant.show_id),
+                RetiredShow { material: material.clone(), participant }
+            );
+        }
+        plan
+    }
+
+    /// Сводка Closing: подтверждено, ещё закрывается, недоступно, ошибка.
+    pub fn close_summary(&self) -> Option<CloseSummary> {
+        let active = self.active.as_ref()?;
+        let mut summary = CloseSummary {
+            total: active.participants.len(),
+            ..CloseSummary::default()
+        };
+        for participant in active.participants.values() {
+            if participant.phase == PresentationPhase::Idle {
+                summary.confirmed += 1;
+            } else if !participant.online {
+                summary.offline += 1;
+            } else if participant.phase == PresentationPhase::Failed
+                || participant.error.is_some()
+            {
+                summary.failed += 1;
+            } else {
+                summary.closing += 1;
+            }
+        }
+        Some(summary)
     }
 
     pub fn request_return(
@@ -7881,6 +7970,94 @@ mod tests {
         assert!(c.active().unwrap().closing);
         assert!(c.active().unwrap().participants["a"].pending.is_none());
         assert!(c.go_to(5, now, &mut next).is_err());
+    }
+
+    #[test]
+    fn force_finish_releases_group_and_keeps_each_unclosed_show_for_cleanup() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.close_active();
+        c.on_offline("b", 1);
+        let plan = c.force_finish_active();
+        assert!(c.active().is_none(), "мероприятие освобождено сразу");
+        assert_eq!(plan.close.len(), 1, "Close отправлен только доступному Agent");
+        assert_eq!(plan.close[0].agent_id, "a");
+        assert_eq!(c.retired().count(), 2, "оба старых runtime сохранены");
+        assert!(c.retired().any(|r| r.participant.agent_id == "a" && r.participant.show_id == 10));
+        assert!(c.retired().any(|r| r.participant.agent_id == "b" && r.participant.show_id == 20));
+        let again = c.force_finish_active();
+        assert!(again.close.is_empty() && !again.close_local);
+        assert_eq!(c.retired().count(), 2, "повтор не теряет обязательства");
+        c.on_status("b", &idle_without_file(20, 0, 5), now);
+        assert_eq!(c.retired().count(), 1, "Idle закрывает только свой прежний show_id");
+    }
+
+    #[test]
+    fn close_summary_separates_confirmed_closing_offline_and_failed() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10), seed("b", 20), seed("c", 30)]);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.on_status("c", &status(30, 1, 0, 1), now);
+        c.close_active();
+        c.on_status("a", &idle_without_file(10, 0, 2), now);
+        c.on_offline("b", 1);
+        c.active.as_mut().unwrap().participants.get_mut("c").unwrap().error = Some("stuck".into());
+        let summary = c.close_summary().unwrap();
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.confirmed, 1);
+        assert_eq!(summary.offline, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.closing, 0);
+    }
+
+    #[test]
+    fn old_close_after_force_finish_does_not_touch_new_group() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.close_active();
+        c.force_finish_active();
+        c.start(2, other_file(), vec![seed("a", 30), seed("b", 40)]);
+        assert_eq!(c.active().unwrap().participants["a"].show_id, 30);
+        c.on_status("a", &idle_without_file(10, 0, 6), now);
+        assert!(c.active().is_some(), "старый Close не завершает новое мероприятие");
+        assert_eq!(c.active().unwrap().participants["a"].show_id, 30);
+        assert!(!c.retired().any(|r| r.participant.show_id == 10));
+    }
+
+    #[test]
+    fn force_finish_keeps_local_close_marker_and_clears_it_on_confirmation() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![local_seed(50)]);
+        c.on_local_position(50, PresentationPhase::Shown, Some(1), Some(10), now);
+        c.close_active();
+        let plan = c.force_finish_active();
+        assert!(plan.close_local);
+        assert!(c.active().is_none());
+        assert!(c.retired().any(|r| r.participant.agent_id == LOCAL_TARGET));
+        c.confirm_local_closed(50);
+        assert!(!c.retired().any(|r| r.participant.agent_id == LOCAL_TARGET));
+    }
+
+    #[test]
+    fn force_finish_revokes_chairman_and_stops_navigation() {
+        let (mut c, now) = chairman_group();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        assert!(matches!(c.control_source(), ControlSource::Chairman(_)));
+        c.close_active();
+        c.force_finish_active();
+        assert!(matches!(c.control_source(), ControlSource::Operator));
+        assert!(c.chairman_state_for_agent("a").is_none());
+        assert!(c.active().is_none());
+        let mut next = || 1;
+        assert!(c.next(now, &mut next).is_err());
     }
 
     #[test]

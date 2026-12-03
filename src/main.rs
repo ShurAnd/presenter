@@ -906,6 +906,8 @@ struct Ui {
     titlebar: bool,
     /// Ждёт подтверждения: текст вопроса, надпись на кнопке и команда (удалить, очистить).
     confirm: Option<(String, &'static str, Cmd)>,
+    /// 7.6.3: подтверждение принудительного завершения группового показа.
+    force_finish_confirm: bool,
     /// Состояние от сервера уже пришло (до этого версия сервера неизвестна); полосу о версии скрыли.
     got_state: bool,
     version_hidden: bool,
@@ -1279,6 +1281,7 @@ impl App {
                 awake: false,
                 titlebar: false,
                 confirm: None,
+                force_finish_confirm: false,
                 got_state: false,
                 version_hidden: false,
                 selected: None,
@@ -1653,6 +1656,9 @@ impl eframe::App for App {
         // Локальная панель фокуса: не зависит от старого сетевого клиента.
         self.ppt_focus_bar(ctx, &view);
         self.confirm_window(ctx);
+        if !self.operator.open {
+            self.force_finish_window(ctx);
+        }
         self.help_window(ctx);
         self.fleet_recovery_window(ctx);
         egui::TopBottomPanel::bottom("bottom").frame(margin).show(ctx, |ui| self.bottom_bar(ui, &view));

@@ -1514,6 +1514,63 @@ impl App {
         }
     }
 
+    /// 7.6.3: подтверждение принудительного завершения. Не блокирует рабочие
+    /// панели полноэкранно: компактное модальное окно поверх текущего вида.
+    pub(crate) fn force_finish_window(&mut self, ctx: &egui::Context) {
+        if !self.ui.force_finish_confirm {
+            return;
+        }
+        let summary = self.show_control.close_summary();
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::new("force-finish-show")).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.label(RichText::new("Принудительно завершить показ?").strong().size(16.0));
+            ui.add_space(6.0);
+            if let Some(summary) = summary {
+                ui.label(
+                    RichText::new(format!(
+                        "Подтвердили закрытие: {} из {} · ещё закрываются: {} · недоступны: {} · ошибки: {}",
+                        summary.confirmed,
+                        summary.total,
+                        summary.closing,
+                        summary.offline,
+                        summary.failed
+                    ))
+                    .size(12.5),
+                );
+            }
+            ui.label(
+                RichText::new(
+                    "Мероприятие будет освобождено, и можно будет подготовить следующее. \
+                     Незакрытые окна останутся в списке прежних показов для последующей очистки; \
+                     процесс PowerPoint или Presentator принудительно не завершается."
+                )
+                .size(11.5)
+                .color(ui_muted()),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if btn(ui, "Принудительно завершить", RED).clicked() {
+                    answer = Some(true);
+                }
+                if btn(ui, "Отмена", GRAY).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer.is_none() && modal.should_close() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                self.ui.force_finish_confirm = false;
+                self.fleet_force_finish_presentations();
+            }
+            Some(false) => self.ui.force_finish_confirm = false,
+            None => {}
+        }
+    }
+
     /// Жёлтая полоса у клиента: версия программы на сервере другая — часть кнопок может не работать.
     #[allow(dead_code)] // Предупреждение о версии удалённого сервера.
     pub(crate) fn version_bar(&mut self, ctx: &egui::Context) {

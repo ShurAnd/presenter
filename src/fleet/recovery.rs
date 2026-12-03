@@ -29,6 +29,10 @@ const SAVE_RETRY: Duration = Duration::from_millis(1000);
 pub enum SavedPhase {
     Active,
     Closing,
+    /// Мероприятие завершено, но остались незакрытые прежние runtime.
+    /// Восстановление не открывает показ заново: только закрывает известные
+    /// show_id после повторной авторизации Agent.
+    Cleanup,
     Completed
 }
 
@@ -151,6 +155,10 @@ impl SavedActiveShow {
         self.phase == SavedPhase::Closing
     }
 
+    pub fn is_cleanup(&self) -> bool {
+        self.phase == SavedPhase::Cleanup
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version != STATE_VERSION {
             return Err(format!(
@@ -159,6 +167,24 @@ impl SavedActiveShow {
             ));
         }
         if self.phase == SavedPhase::Completed {
+            return Ok(());
+        }
+        if self.phase == SavedPhase::Cleanup {
+            if self.group_id == 0 || !self.participants.is_empty() || self.retired.is_empty() {
+                return Err("некорректная запись завершённого мероприятия".into());
+            }
+            if self.retired.len() > 64 || self.saved_at_unix_ms == 0 {
+                return Err("некорректная запись завершённого мероприятия".into());
+            }
+            for retired in &self.retired {
+                validate_agent_id(&retired.agent_id)?;
+                if retired.agent_id == crate::show_coordinator::LOCAL_TARGET
+                    || retired.show_id == 0
+                {
+                    return Err("недопустимая запись retired-показа".into());
+                }
+                validate_material(&retired.material)?;
+            }
             return Ok(());
         }
         if self.group_id == 0 {

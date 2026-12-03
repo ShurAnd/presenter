@@ -1105,7 +1105,9 @@ impl App {
         &self,
         force_closing: bool
     ) -> Option<fleet::recovery::SavedActiveShow> {
-        let active = self.show_control.active()?;
+        let Some(active) = self.show_control.active() else {
+            return self.fleet_cleanup_snapshot();
+        };
         let kind = active
             .kind
             .or_else(|| crate::material::MaterialKind::from_name(&active.material.name))?;
@@ -1221,6 +1223,62 @@ impl App {
         })
     }
 
+    /// 7.6.3: после принудительного завершения мероприятия в памяти остаются
+    /// retired-показы. Для них сохраняется отдельная запись Cleanup: она не
+    /// восстанавливает показ, а только позволяет отправить Close известным
+    /// show_id после перезапуска Controller.
+    fn fleet_cleanup_snapshot(&self) -> Option<fleet::recovery::SavedActiveShow> {
+        let retired: Vec<fleet::recovery::SavedRetired> = self
+            .show_control
+            .retired()
+            .filter_map(|retired| {
+                let kind = crate::material::MaterialKind::from_name(&retired.material.name)?;
+                if !matches!(
+                    kind,
+                    crate::material::MaterialKind::PowerPoint
+                        | crate::material::MaterialKind::Pdf
+                        | crate::material::MaterialKind::Image
+                        | crate::material::MaterialKind::Video
+                ) || retired.participant.agent_id == show_coordinator::LOCAL_TARGET
+                {
+                    return None;
+                }
+                Some(fleet::recovery::SavedRetired {
+                    agent_id: retired.participant.agent_id.clone(),
+                    show_id: retired.participant.show_id,
+                    material: fleet::recovery::SavedMaterial {
+                        sha256: retired.material.sha256.clone(),
+                        size: retired.material.size,
+                        name: retired.material.name.clone(),
+                        kind,
+                        source: None,
+                        item_id: None
+                    }
+                })
+            })
+            .collect();
+        if retired.is_empty() {
+            return None;
+        }
+        let group_id = retired.iter().map(|retired| retired.show_id).max().unwrap_or(1);
+        Some(fleet::recovery::SavedActiveShow {
+            version: fleet::recovery::STATE_VERSION,
+            phase: fleet::recovery::SavedPhase::Cleanup,
+            group_id,
+            material: retired[0].material.clone(),
+            position: None,
+            single: false,
+            total: None,
+            click_index: None,
+            click_count: None,
+            participants: Vec::new(),
+            retired,
+            started_at_unix_ms: None,
+            saved_at_unix_ms: fleet::recovery::now_unix_ms(),
+            chairman_appointment: None
+        })
+    }
+
     /// Критическое сохранение до отправки Open/Close. `Ok(())` означает, что
     /// байты уже на диске; вызывающий код обязан отменить команды при ошибке.
     pub(crate) fn fleet_recovery_save_critical(
@@ -1282,10 +1340,47 @@ impl App {
         self.ui.status = "Сохранённое состояние мероприятия очищено".into();
     }
 
+    /// 7.6.3: восстановить только обязательства закрытия, не создавая активное
+    /// мероприятие. Повторная авторизация Agent обновит retired-сессии и
+    /// позволит отправить Close конкретным show_id.
+    fn fleet_recovery_continue_cleanup(&mut self, saved: fleet::recovery::SavedActiveShow) {
+        let pending = saved.retired.len();
+        for retired in &saved.retired {
+            self.show_control.restore_retired_show(
+                &retired.agent_id,
+                retired.show_id,
+                retired.material.file_meta()
+            );
+        }
+        self.recovery_enabled = true;
+        self.recovery_finish_pending = false;
+        self.recovery_load_error = None;
+        self.recovery_material_source = None;
+        self.recovery_material_item_id = None;
+        self.recovery_chairman_hint = None;
+        self.recovery_local_hold = false;
+        self.recovery_local_pending = None;
+        self.recovery_local_seek = None;
+        self.ui.status = format!(
+            "Мероприятие завершено; закрытие прежних показов: {pending} (ожидается подтверждение)"
+        );
+        for record in self.fleet.registry.agents().to_vec() {
+            if record.state == AgentConnectionState::Online {
+                self.show_control.authorize_session(&record.agent_id, record.session_id);
+            }
+        }
+        let _ = self.fleet_recovery_flush();
+        self.fleet_recovery_tick();
+    }
+
     /// Восстановить желаемую группу в существующем ShowCoordinator. Никакие
     /// Open/GoTo здесь не отправляются: статусы придут после авторизации Agent.
     pub(crate) fn fleet_recovery_continue(&mut self, finish: bool) {
         let Some(saved) = self.recovery_prompt.take() else { return };
+        if saved.is_cleanup() {
+            self.fleet_recovery_continue_cleanup(saved);
+            return;
+        }
         let max_id = saved
             .group_id
             .max(saved.participants.iter().map(|p| p.show_id).max().unwrap_or(0))
@@ -1677,6 +1772,10 @@ impl App {
             if let Some(snapshot) = self.fleet_recovery_snapshot(self.recovery_finish_pending) {
                 let _ = self.active_show_store.request(&snapshot);
             }
+        } else if self.show_control.retired().next().is_some() {
+            if let Some(snapshot) = self.fleet_recovery_snapshot(true) {
+                let _ = self.active_show_store.request(&snapshot);
+            }
         } else if self.show_control.retired().next().is_none()
             && self.active_show_store.tracking()
         {
@@ -1726,6 +1825,32 @@ impl App {
                     return;
                 }
                 let Some(saved) = &self.recovery_prompt else { return };
+                if saved.is_cleanup() {
+                    ui.label(
+                        RichText::new("Мероприятие завершено")
+                            .size(14.0)
+                            .strong()
+                            .color(ui_ink())
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Остались незакрытые прежние показы: {}. Восстановление показа не выполняется; \
+                             будут отправлены Close только известным show_id.",
+                            saved.retired.len()
+                        ))
+                        .size(11.5)
+                        .color(ui_muted())
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(cbutton("Закрыть прежние показы", GRAY)).clicked() {
+                            finish_action = true;
+                        }
+                        if ui.add(cbutton("Сбросить сведения", GRAY)).clicked() {
+                            discard_action = true;
+                        }
+                    });
+                    return;
+                }
                 ui.label(
                     RichText::new(format!("Материал: {}", saved.material.name))
                         .size(14.0)
@@ -2314,22 +2439,7 @@ impl App {
         self.recovery_local_pending = None;
         self.recovery_local_hold = false;
         self.recovery_local_seek = None;
-        if plan.close_local {
-            if local_group.is_some_and(|gen| self.session.show.as_ref().is_some_and(|show| show.gen == gen)) {
-                // Закрывается именно локальный участник группы; посторонний
-                // локальный показ эта команда не затрагивает.
-                self.close_show();
-            } else if let Some(gen) = self.show_control.local_close_target() {
-                if self.ppt.closed_gens.contains(&gen) || !self.ppt.opened_gens.contains(&gen) {
-                    self.show_control.confirm_local_closed(gen);
-                } else {
-                    // Повторный Close после CloseFailed: отправляем закрытие
-                    // конкретного поколения ещё раз, не считая его успешным.
-                    self.ppt.host.close_generation(gen);
-                    jlog!("[PptLaunch] gen={gen} LocalCloseRetry");
-                }
-            }
-        }
+        self.apply_group_local_close(plan.close_local, local_group);
         let now = Instant::now();
         let (sent, failed) = self.dispatch_close_targets(plan.close, now);
         self.ui.status = if failed == 0 {
@@ -2338,6 +2448,69 @@ impl App {
             format!("Закрытие группы: {sent}; ошибок очереди: {failed}; повтор доступен")
         };
         true
+    }
+
+    /// 7.6.3: освободить мероприятие, не ожидая зависших Agent. Перед
+    /// отправкой Close состояние завершается на диске; при ошибке сохранения
+    /// принудительное завершение отменяется и группа остаётся рабочей.
+    pub(crate) fn fleet_force_finish_presentations(&mut self) -> bool {
+        let Some(active) = self.show_control.active() else {
+            self.ui.status = "Нет активного мероприятия для принудительного завершения".into();
+            return true;
+        };
+        if !active.closing {
+            self.ui.status = "Принудительное завершение доступно после начала закрытия".into();
+            return false;
+        }
+        let group_id = active.group_id;
+        let previous_control = self.show_control.clone();
+        let local_group = self.local_group_runtime_gen();
+        let plan = self.show_control.force_finish_active();
+        let pending_runtime = self.show_control.retired().count();
+        if let Err(error) = self.fleet_recovery_save_critical(true) {
+            self.show_control = previous_control;
+            self.active_show_store.cancel_pending();
+            let _ = self.fleet_recovery_save_critical(true);
+            self.ui.status = format!(
+                "Принудительное завершение отменено: не удалось сохранить состояние ({error}); мероприятие продолжает закрываться"
+            );
+            jlog!("[FleetController] FORCE_FINISH_ABORTED reason=state_save {error}");
+            return false;
+        }
+        self.recovery_chairman_hint = None;
+        self.recovery_local_pending = None;
+        self.recovery_local_hold = false;
+        self.recovery_local_seek = None;
+        self.apply_group_local_close(plan.close_local, local_group);
+        let now = Instant::now();
+        let (sent, failed) = self.dispatch_close_targets(plan.close, now);
+        self.ui.status = format!(
+            "Мероприятие принудительно завершено; окна закрываются: отправлено {sent}; ожидают подтверждения: {pending_runtime}; ошибок очереди: {failed}"
+        );
+        jlog!(
+            "[FleetController] FORCE_FINISH group={group_id} sent={sent} pending={pending_runtime} failed={failed}"
+        );
+        true
+    }
+
+    /// Закрыть локальный runtime, принадлежащий именно активной группе.
+    /// Посторонний локальный показ не затрагивается.
+    fn apply_group_local_close(&mut self, close_local: bool, local_group: Option<u64>) {
+        if !close_local {
+            return;
+        }
+        if local_group.is_some_and(|gen| self.session.show.as_ref().is_some_and(|show| show.gen == gen)) {
+            self.close_show();
+        } else if let Some(gen) = self.show_control.local_close_target() {
+            if self.ppt.closed_gens.contains(&gen) || !self.ppt.opened_gens.contains(&gen) {
+                self.show_control.confirm_local_closed(gen);
+            } else {
+                // Повторный Close после CloseFailed: отправляем закрытие
+                // конкретного поколения ещё раз, не считая его успешным.
+                self.ppt.host.close_generation(gen);
+                jlog!("[PptLaunch] gen={gen} LocalCloseRetry");
+            }
+        }
     }
 
     /// Поколение локального показа, который принадлежит активной группе:
@@ -6403,6 +6576,85 @@ mod tests {
                     | fleet::protocol::VideoControl::Restart
             )
         }));
+    }
+
+    #[test]
+    fn force_finish_releases_group_and_keeps_retired_runtime() {
+        let mut app = crate::commands::flow_tests::test_app();
+        app.recovery_enabled = false;
+        app.show_control.start(
+            900,
+            fleet::protocol::FileMeta {
+                sha256: "a".repeat(64),
+                size: 1,
+                name: "deck.pptx".into()
+            },
+            vec![show_coordinator::ParticipantSeed {
+                agent_id: "agent-a".into(),
+                session_id: 1,
+                show_id: 901,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false
+            }]
+        );
+        assert!(
+            !app.fleet_force_finish_presentations(),
+            "до Closing принудительное завершение недоступно"
+        );
+        assert!(app.show_control.active().is_some());
+        app.show_control.close_active();
+        assert!(app.fleet_force_finish_presentations());
+        assert!(app.show_control.active().is_none(), "мероприятие освобождено");
+        assert_eq!(app.show_control.retired().count(), 1, "старый runtime сохранён");
+        assert!(app.fleet_force_finish_presentations(), "повтор безопасен");
+        assert!(app.show_control.active().is_none());
+    }
+
+    #[test]
+    fn force_finish_does_not_resurrect_event_after_controller_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "presentator_force_finish_{}.json",
+            crate::net::unique_prefix()
+        ));
+        let mut app = crate::commands::flow_tests::test_app();
+        app.active_show_store = fleet::recovery::ActiveShowStore::open(path.clone());
+        app.recovery_enabled = true;
+        app.show_control.start(
+            910,
+            fleet::protocol::FileMeta {
+                sha256: "a".repeat(64),
+                size: 1,
+                name: "deck.pptx".into()
+            },
+            vec![show_coordinator::ParticipantSeed {
+                agent_id: "agent-a".into(),
+                session_id: 1,
+                show_id: 911,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false
+            }]
+        );
+        app.show_control.close_active();
+        app.fleet_recovery_save_critical(true).expect("Closing saved");
+        assert!(app.fleet_force_finish_presentations());
+        assert!(app.show_control.active().is_none());
+        let saved = match fleet::recovery::load(&path) {
+            fleet::recovery::LoadOutcome::Loaded(saved) => *saved,
+            other => panic!("ожидалась запись Cleanup: {other:?}")
+        };
+        assert!(saved.is_cleanup(), "мероприятие не восстанавливается");
+        assert!(saved.participants.is_empty());
+        assert_eq!(saved.retired.len(), 1, "обязательство закрытия сохранено");
+        app.recovery_prompt = Some(saved);
+        app.recovery_enabled = false;
+        app.fleet_recovery_continue(true);
+        assert!(app.show_control.active().is_none(), "Cleanup не создаёт активную группу");
+        assert_eq!(app.show_control.retired().count(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
