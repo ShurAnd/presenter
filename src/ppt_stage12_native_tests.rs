@@ -75,7 +75,7 @@ fn stage12_native_ppt_three_slides_navigation_and_close() {
     await_event(&rx, SID, "Prev->1", |e| matches!(e, PptEvent::Pos(1, 3)));
     host.goto(3);
     await_event(&rx, SID, "Goto(3)", |e| matches!(e, PptEvent::Pos(3, 3)));
-    host.close();
+    stage87_close(&host, &rx, SID);
     assert_eq!(host.current.load(Ordering::SeqCst), 0);
     host.shutdown();
 }
