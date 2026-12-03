@@ -688,7 +688,7 @@ impl App {
                     self.ppt_fail(gen, "WaitingSlideshow", "нет HWND окна показа");
                     return;
                 }
-                let target = if self.cfg.windowed { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
+                let target = if self.local_ppt_windowed() { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
                 if let Some(rect) = target {
                     display::fit_hwnd(hwnd, rect, 0);
                 }
@@ -707,7 +707,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
             LaunchStep::Reveal => {
-                let target = if self.cfg.windowed { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
+                let target = if self.local_ppt_windowed() { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
                 // Финальный порядок окон — один раз, без активации клавиатуры.
                 if let Err(error) = self.ppt.host.reveal_windows(hwnd, target) {
                     self.ppt_fail(gen, "Reveal", &format!("окно показа не подтверждено: {error}"));
@@ -831,7 +831,7 @@ impl App {
     fn ppt_minimize_needed(&self) -> bool {
         self.stage.visible
             && !self.net.connected
-            && !self.cfg.windowed
+            && !self.local_ppt_windowed()
             && display::target(&self.cfg.monitor)
                 .is_some_and(|m| display::window_on(self.stage.main_hwnd, m.rect))
     }
@@ -945,7 +945,7 @@ impl App {
 
     /// Полноэкранный показ в состоянии, когда автоматическое восстановление уместно.
     pub(crate) fn show_auto_focus_eligible(&self) -> bool {
-        if self.cfg.windowed || !self.stage.visible || !self.stage.auto_focus_allowed() {
+        if self.local_ppt_windowed() || !self.stage.visible || !self.stage.auto_focus_allowed() {
             return false;
         }
         let Some(s) = &self.session.show else { return false };
@@ -977,7 +977,7 @@ impl App {
     fn maybe_auto_restore_with(&mut self, _now: Instant, title: &str, own_foreground: bool) {
         let gen = self.session.show.as_ref().map_or(0, |s| s.gen);
         let decision = auto_focus_decision(AutoFocusContext {
-            windowed: self.cfg.windowed,
+            windowed: self.local_ppt_windowed(),
             eligible: self.show_auto_focus_eligible(),
             com_busy: self.ppt.activation_in_flight.is_some(),
             restoring: self.ppt.focus_restore_deadline.is_some()
@@ -1026,12 +1026,13 @@ impl App {
         };
         let slides = item.and_then(|i| i.slides.clone());
         let name = item.map(|i| i.name.clone()).unwrap_or_default();
-        let monitor = if self.cfg.monitor.is_empty() || self.cfg.windowed {
+        let windowed = self.local_ppt_windowed();
+        let monitor = if self.cfg.monitor.is_empty() || windowed {
             String::new()
         } else {
             display::target(&self.cfg.monitor).map(|m| m.device).unwrap_or_default()
         };
-        match self.ppt.host.open(gen, &path, self.cfg.windowed, &monitor, slides.as_deref(), THUMB_W) {
+        match self.ppt.host.open(gen, &path, windowed, &monitor, slides.as_deref(), THUMB_W) {
             Ok(()) => {
                 self.ppt.opened_gens.insert(gen);
                 self.ui.status = format!("Открытие в PowerPoint: «{name}»…");
@@ -1203,7 +1204,7 @@ impl App {
                 PptFocus::Lost { window } => {
                     jlog!("Окно показа потеряло фокус: {window}");
                     let gen = self.session.show.as_ref().map_or(0, |s| s.gen);
-                    let mode = if self.cfg.windowed { "windowed" } else { "fullscreen" };
+                    let mode = if self.local_ppt_windowed() { "windowed" } else { "fullscreen" };
                     jlog!("[Focus] Lost gen={gen} mode={mode}");
                 }
                 PptFocus::RestoreFailed { .. } => jlog!("Не удалось восстановить фокус окна показа"),

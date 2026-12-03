@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub const LOCAL_TARGET: &str = "controller-local";
+/// 8.10 FIX: идентификатор исключения для операторского runtime, который
+/// намеренно не входит в participants.
+const OPERATOR_RUNTIME_ID: &str = "controller-operator-runtime";
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
 /// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
@@ -747,6 +750,9 @@ pub struct ActiveShow {
     pub material: FileMeta,
     pub kind: Option<MaterialKind>,
     pub participants: BTreeMap<String, Participant>,
+    /// 8.10 FIX: локальный PowerPoint оператора, не входящий в participants.
+    /// Он связан с active group/SHA/show_id, но не влияет на счётчики Agent.
+    pub operator_runtime: Option<OperatorRuntime>,
     /// Прежнее имя поля сохранено для компактной миграции; тип описывает
     /// слайд, страницу, одиночный материал или отсутствие позиции.
     pub target_slide: ShowPosition,
@@ -764,6 +770,18 @@ pub struct ActiveShow {
     pub closing: bool,
     /// Поколение последнего намерения оператора, а не фактического статуса Agent.
     pub intent_seq: u64
+}
+
+#[derive(Clone, Debug)]
+pub struct OperatorRuntime {
+    pub group_id: u64,
+    pub show_id: u64,
+    pub material: FileMeta,
+    pub phase: PresentationPhase,
+    pub current_slide: Option<u32>,
+    pub current_click: Option<i32>,
+    pub current_click_count: Option<i32>,
+    pub total_slides: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -2010,6 +2028,7 @@ impl ShowCoordinator {
                     (seed.agent_id.clone(), Participant::new(seed, mode))
                 })
                 .collect(),
+            operator_runtime: None,
             target_slide: kind.map_or(ShowPosition::NotApplicable, MaterialKind::initial_position),
             target_click: None,
             target_click_count: None,
@@ -6037,10 +6056,194 @@ impl ShowCoordinator {
     /// Текущий показ сначала обновляет фактическую позицию участника; новая
     /// цель группы создаётся только для самостоятельного изменения после
     /// установки базовой позиции, без обратного Goto локальному Controller.
-    pub fn on_local_navigation(
+    /// 8.10 FIX: операторский PowerPoint связан с активной группой, но не
+    /// является её участником. Идентичность проверяется по group_id/show_id/SHA.
+    pub fn note_operator_runtime(
+        &mut self,
+        group_id: u64,
+        show_id: u64,
+        material: FileMeta
+    ) -> bool {
+        let Some(active) = self.active.as_mut() else { return false };
+        if active.group_id != group_id
+            || active.kind != Some(MaterialKind::PowerPoint)
+            || show_id == 0
+            || !active.material.sha256.eq_ignore_ascii_case(&material.sha256)
+            || active.material.size != material.size
+        {
+            return false;
+        }
+        if active.operator_runtime.as_ref().is_some_and(|runtime| {
+            runtime.show_id == show_id
+                && runtime.material.sha256.eq_ignore_ascii_case(&material.sha256)
+                && runtime.material.size == material.size
+        }) {
+            return true;
+        }
+        active.operator_runtime = Some(OperatorRuntime {
+            group_id,
+            show_id,
+            material,
+            phase: PresentationPhase::Preparing,
+            current_slide: None,
+            current_click: None,
+            current_click_count: None,
+            total_slides: None,
+        });
+        true
+    }
+
+    pub fn on_operator_position(
+        &mut self,
+        show_id: u64,
+        phase: PresentationPhase,
+        slide: Option<u32>,
+        total_slides: Option<u32>,
+        click_index: Option<i32>,
+        click_count: Option<i32>
+    ) {
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(runtime) = active.operator_runtime.as_mut() else { return };
+        if runtime.show_id != show_id
+            || !runtime.material.sha256.eq_ignore_ascii_case(&active.material.sha256)
+            || runtime.material.size != active.material.size
+        {
+            return;
+        }
+        runtime.phase = phase;
+        runtime.current_slide = slide.filter(|slide| *slide > 0);
+        runtime.current_click = click_index;
+        runtime.current_click_count = click_count;
+        if let Some(total) = total_slides.filter(|total| *total > 0) {
+            runtime.total_slides = Some(total);
+            active.total_slides = Some(total);
+        }
+    }
+
+    /// 8.10 FIX: навигация операторского runtime без участия Controller.
+    /// Источник не получает обратную команду; удалённые участники получают
+    /// только необходимое изменение цели.
+    pub fn on_operator_navigation(
         &mut self,
         event: &LocalNavigationEvent,
         total_slides: Option<u32>,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> NavigationPlan {
+        let Some(active) = self.active.as_ref() else {
+            return NavigationPlan::default();
+        };
+        if active.kind != Some(MaterialKind::PowerPoint)
+            || active.participants.contains_key(LOCAL_TARGET)
+            || active.closing
+            || self.chairman.is_some()
+            || event.show_id == 0
+            || event.slide == 0
+            || event.authority_epoch != self.authority_epoch
+            || !event
+                .presentation_sha256
+                .eq_ignore_ascii_case(&active.material.sha256)
+            || event.click_index.is_some_and(|click| click < 0)
+            || event.click_count.is_some_and(|count| count < 0)
+            || event
+                .click_index
+                .zip(event.click_count)
+                .is_some_and(|(click, count)| click > count)
+        {
+            return NavigationPlan::default();
+        }
+        let Some(runtime) = active.operator_runtime.as_ref() else {
+            return NavigationPlan::default();
+        };
+        if runtime.show_id != event.show_id
+            || runtime.group_id != active.group_id
+            || !runtime
+                .material
+                .sha256
+                .eq_ignore_ascii_case(&active.material.sha256)
+            || runtime.material.size != active.material.size
+            || runtime.phase != PresentationPhase::Shown
+            || runtime.current_slide.is_none()
+            || runtime
+                .total_slides
+                .is_some_and(|total| event.slide > total)
+            || total_slides.is_some_and(|total| event.slide > total)
+        {
+            return NavigationPlan::default();
+        }
+        let observed = ShowPosition::Indexed(event.slide);
+        if active.target_slide == observed
+            && match event.click_index {
+                None => true,
+                Some(click) if active.target_click == Some(click) => true,
+                Some(0)
+                    if active.target_click.is_none()
+                        && (runtime.current_slide != Some(event.slide)
+                            || runtime.current_click.is_none()) =>
+                {
+                    true
+                }
+                _ => false,
+            }
+        {
+            return NavigationPlan::default();
+        }
+        if runtime.current_slide == Some(event.slide)
+            && runtime.current_click == event.click_index
+            && active.target_slide == ShowPosition::Indexed(event.slide)
+            && active.target_click == event.click_index
+        {
+            return NavigationPlan::default();
+        }
+        {
+            let Some(active) = self.active.as_mut() else {
+                return NavigationPlan::default();
+            };
+            if let Some(runtime) = active.operator_runtime.as_mut() {
+                runtime.current_slide = Some(event.slide);
+                runtime.current_click = event.click_index;
+                runtime.current_click_count = event.click_count;
+                if let Some(total) = total_slides.filter(|total| *total > 0) {
+                    runtime.total_slides = Some(total);
+                    active.total_slides = Some(total);
+                }
+            }
+        }
+        jlog!(
+            "[ShowCoordinator] OPERATOR_NAV show={} slide={} click={:?} count={:?} epoch={}",
+            event.show_id,
+            event.slide,
+            event.click_index,
+            event.click_count,
+            event.authority_epoch
+        );
+        let result = if let Some(click) = event.click_index {
+            self.change_target_click(
+                event.slide,
+                click,
+                event.click_count,
+                false,
+                false,
+                now,
+                next_operation,
+                Some(OPERATOR_RUNTIME_ID)
+            )
+        } else {
+            self.change_target(
+                event.slide,
+                false,
+                false,
+                now,
+                next_operation,
+                Some(OPERATOR_RUNTIME_ID)
+            )
+        };
+        result.unwrap_or_default()
+    }
+
+    pub fn on_local_navigation(
+        &mut self,
+        event: &LocalNavigationEvent,        total_slides: Option<u32>,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> NavigationPlan {
@@ -13172,6 +13375,42 @@ mod tests {
             click_count: count,
             authority_epoch: c.authority_epoch()
         }
+    }
+
+    #[test]
+    fn stage810_operator_runtime_navigates_remote_group_without_participant() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        enable_animation(&mut c, &["a"]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        assert_eq!(c.active().unwrap().participants.len(), 1, "operator runtime не participant");
+        c.on_operator_position(77, PresentationPhase::Shown, Some(1), Some(3), Some(0), Some(0));
+        let event = LocalNavigationEvent {
+            show_id: 77,
+            presentation_sha256: c.active().unwrap().material.sha256.clone(),
+            slide: 2,
+            click_index: Some(1),
+            click_count: Some(3),
+            authority_epoch: c.authority_epoch(),
+        };
+        let mut id = 81000;
+        let mut next = || { id += 1; id };
+        let plan = c.on_operator_navigation(&event, Some(3), now, &mut next);
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].agent_id, "a");
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(2));
+        assert_eq!(plan.commands[0].click_index, Some(1));
+        assert!(
+            plan.commands.iter().all(|command| command.show_id != 77),
+            "источнику не отправляется обратная команда"
+        );
+        let repeated = c.on_operator_navigation(&event, Some(3), now, &mut next);
+        assert!(repeated.commands.is_empty(), "повтор не дублирует fan-out");
+        let mut stale = event.clone();
+        stale.show_id = 78;
+        assert!(c.on_operator_navigation(&stale, Some(3), now, &mut next).commands.is_empty());
     }
 
     #[test]

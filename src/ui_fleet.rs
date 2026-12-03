@@ -2117,6 +2117,13 @@ impl App {
             self.ui.status = "Fleet-сервер не запущен".into();
             return;
         }
+        // 8.10 FIX: операторский runtime прежнего мероприятия не должен
+        // пережить смену материала/новый запуск.
+        if self.operator_group_runtime_gen().is_some() {
+            self.close_show();
+        }
+        self.operator_ppt_group = None;
+        self.operator_ppt_item = None;
         let group_id = next_presentation_id();
         // Прежний локальный показ закрывается только если это действительно
         // участник прежней группы, а не независимый материал.
@@ -2173,6 +2180,11 @@ impl App {
             jlog!("[FleetController] LAUNCH_ABORTED reason=state_save {error}");
             return;
         }
+        let operator_local = kind == crate::material::MaterialKind::PowerPoint
+            && !local
+            && remote_count > 0;
+        self.operator_ppt_group = operator_local.then_some(group_id);
+        self.operator_ppt_item = operator_local.then_some(id);
         if kind == crate::material::MaterialKind::PowerPoint
             && self.show_control.active().is_some_and(|active| {
                 active
@@ -2298,9 +2310,22 @@ impl App {
                     now,
                 );
             }
+        } else if operator_local {
+            // Операторский PowerPoint — не участник группы. Он открывается
+            // локально и после Shown становится источником навигации.
+            self.act(Cmd::Open { id });
         }
         self.ui.status = if skipped == 0 && close_failed == 0 {
-            format!("Группа {group_id}: запуск отправлен на {sent} Agent; локальный показ: {}; прежние закрытия: {close_sent}", if local { "да" } else { "нет" })
+            format!(
+                "Группа {group_id}: запуск отправлен на {sent} Agent; локальный показ: {}; прежние закрытия: {close_sent}",
+                if local {
+                    "участник"
+                } else if operator_local {
+                    "операторский"
+                } else {
+                    "нет"
+                }
+            )
         } else if video_unsupported > 0 {
             format!(
                 "Группа {group_id}: отправлено {sent} Agent; не поддерживают удалённое видео: {video_unsupported}; прочие пропуски: {}; ошибок закрытия: {close_failed}",
@@ -2319,7 +2344,7 @@ impl App {
         } else {
             format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
         };
-        self.operator_auto_open_after_start(sent > 0 || local);
+        self.operator_auto_open_after_start(sent > 0 || local || operator_local);
     }
 
     pub(crate) fn apply_local_video_control(&mut self, control: fleet::protocol::VideoControl) {
@@ -3360,9 +3385,32 @@ impl App {
 
     /// Единая маршрутизация шага назад для кнопок и клавиатуры.
     /// Активная группа имеет приоритет над независимым локальным показом.
+    /// 8.10 FIX: операторский PowerPoint не participant, но интерфейсные
+    /// стрелки должны обновлять и его. Локальный участник обрабатывается
+    /// существующим dispatch, поэтому команда отправляется только для
+    /// отдельного operator runtime.
+    fn operator_runtime_next(&mut self) {
+        if self.operator_group_runtime_gen().is_some() {
+            self.ppt.host.next();
+        }
+    }
+
+    fn operator_runtime_prev(&mut self) {
+        if self.operator_group_runtime_gen().is_some() {
+            self.ppt.host.prev();
+        }
+    }
+
+    fn operator_runtime_goto(&mut self, number: u32) {
+        if self.operator_group_runtime_gen().is_some() {
+            self.ppt.host.goto(number as usize);
+        }
+    }
+
     pub(crate) fn presentation_prev(&mut self) {
         if self.show_control.active().is_some() {
             self.show_prev();
+            self.operator_runtime_prev();
         } else if self.session.show.is_some() {
             self.act(Cmd::Prev);
         }
@@ -3372,6 +3420,7 @@ impl App {
     pub(crate) fn presentation_next(&mut self) {
         if self.show_control.active().is_some() {
             self.show_next();
+            self.operator_runtime_next();
         } else if self.session.show.is_some() {
             self.act(Cmd::Next);
         }
@@ -3419,6 +3468,7 @@ impl App {
             Ok(plan) => {
                 self.ui.status.clear();
                 self.dispatch_navigation_plan(plan);
+                self.operator_runtime_goto(number);
             }
             Err(error) => self.ui.status = error,
         }
@@ -3451,6 +3501,13 @@ impl App {
                 let count = plan.commands.len() + usize::from(plan.local_target.is_some());
                 let notice = plan.notice.clone();
                 self.dispatch_navigation_plan(plan);
+                if let Some(target) = self
+                    .show_control
+                    .active()
+                    .and_then(|active| active.target_slide.index())
+                {
+                    self.operator_runtime_goto(target);
+                }
                 if notice.is_none() {
                     self.ui.status = if count == 0 {
                         "Синхронизация: все доступные участники уже на целевой позиции".into()
@@ -3882,6 +3939,83 @@ impl App {
                 });
             if let Some(slide) = current {
                 self.show_control.on_local_media(gen, slide, media);
+            }
+        } else if let Some(gen) = self.operator_group_runtime_gen() {
+            let Some((group_id, material)) = self.show_control.active().map(|active| {
+                (active.group_id, active.material.clone())
+            }) else {
+                return;
+            };
+            if !self
+                .show_control
+                .note_operator_runtime(group_id, gen, material.clone())
+            {
+                return;
+            }
+            let (phase, pages) = self.session.show.as_ref().map_or(
+                (fleet::protocol::PresentationPhase::Preparing, 1),
+                |show| {
+                    let phase = match &show.kind {
+                        ShowKind::Ppt(ppt) if ppt.phase == PptPhase::Shown => {
+                            fleet::protocol::PresentationPhase::Shown
+                        }
+                        _ => fleet::protocol::PresentationPhase::Preparing,
+                    };
+                    (phase, show.pages.max(1))
+                },
+            );
+            let current = if phase == fleet::protocol::PresentationPhase::Shown {
+                self.ppt.pos.and_then(|(pos_gen, current, _)| {
+                    (pos_gen == gen && current > 0).then_some(current)
+                })
+            } else {
+                None
+            };
+            let total = self
+                .ppt
+                .pos
+                .filter(|(pos_gen, _, total)| *pos_gen == gen && *total > 0)
+                .map(|(_, _, total)| total)
+                .or_else(|| u32::try_from(pages).ok());
+            let (click_index, click_count) = self
+                .ppt
+                .click
+                .filter(|click| click.gen == gen && Some(click.slide) == current)
+                .map(|click| (click.index, click.count))
+                .unwrap_or((None, None));
+            self.show_control.on_operator_position(
+                gen,
+                phase,
+                current,
+                total,
+                click_index,
+                click_count,
+            );
+            if phase == fleet::protocol::PresentationPhase::Shown {
+                if let Some(slide) = current {
+                    let event = show_coordinator::LocalNavigationEvent {
+                        show_id: gen,
+                        presentation_sha256: material.sha256.clone(),
+                        slide,
+                        click_index,
+                        click_count,
+                        authority_epoch: self.show_control.authority_epoch(),
+                    };
+                    let navigation = {
+                        let mut next = || next_presentation_id();
+                        self.show_control.on_operator_navigation(
+                            &event,
+                            total,
+                            now,
+                            &mut next,
+                        )
+                    };
+                    self.dispatch_navigation_plan(navigation);
+                }
+            }
+            if self.ppt.media_polled.elapsed() >= std::time::Duration::from_millis(500) {
+                self.ppt.media_polled = now;
+                self.ppt.host.media_poll();
             }
         } else if self.session.show.is_some() {
             // Независимый материал заменил локального участника группы:

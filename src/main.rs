@@ -925,6 +925,16 @@ struct Ui {
     /// Поле «перейти к слайду» в главном окне.
     goto_field: String,
 }
+/// 8.10 FIX: матрица локального режима. Полноэкранный PowerPoint разрешён
+/// только для Controller-участника при включённом Fullscreen.
+fn local_ppt_windowed_policy(group_active: bool, local_selected: bool, fullscreen: bool) -> bool {
+    if group_active && !local_selected {
+        true
+    } else {
+        fullscreen
+    }
+}
+
 struct App {
     cfg: Config,
     ctx: egui::Context,
@@ -980,9 +990,13 @@ struct App {
     ppt_embed_detached: bool,
     ppt_embed_error: Option<String>,
     ppt_embed_modal_open: bool,
+    /// 8.10 FIX: активный операторский PowerPoint, запущенный для группы без
+    /// Controller. Он не входит в participants и не учитывается в счётчиках.
+    operator_ppt_group: Option<u64>,
+    operator_ppt_item: Option<u64>,
     /// Ошибка/недоступность конкретного поколения/HWND: не повторять SetParent
     /// бесконечно; новый runtime/gen сбрасывает запрет.
-    ppt_embed_failed: Option<(u64, isize)>,
+    ppt_embed_failed: Option<(u64, isize, u32)>,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
     /// Последний опубликованный набор материалов Fleet (этап 3).
@@ -1330,6 +1344,8 @@ impl App {
             ppt_embed_error: None,
             ppt_embed_modal_open: false,
             ppt_embed_failed: None,
+            operator_ppt_group: None,
+            operator_ppt_item: None,
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
             preview,
@@ -1446,6 +1462,17 @@ impl App {
             .show
             .as_ref()
             .is_some_and(|s| matches!(s.kind, ShowKind::Ppt(_) | ShowKind::Video(_)))
+    }
+
+    /// 8.10 FIX: полноэкранный локальный показ разрешён только когда Controller
+    /// выбран как устройство демонстрации и Fullscreen включён. Во всех
+    /// остальных случаях локальный PowerPoint открывается оконно для host.
+    pub(crate) fn local_ppt_windowed(&self) -> bool {
+        local_ppt_windowed_policy(
+            self.show_control.active().is_some(),
+            self.show_control.local_selected(),
+            self.cfg.windowed,
+        )
     }
 
     /// Начать неблокирующее завершение Controller: быстрые действия — сразу,

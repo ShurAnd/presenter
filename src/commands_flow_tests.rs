@@ -181,6 +181,8 @@ pub(crate) fn test_app() -> App {
         ppt_embed_error: None,
         ppt_embed_modal_open: false,
         ppt_embed_failed: None,
+        operator_ppt_group: None,
+        operator_ppt_item: None,
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),
         preview,

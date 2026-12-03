@@ -68,7 +68,7 @@ impl Default for Config {
             background: String::new(),
             dark: false,
             operator_auto_open: false,
-            operator_ppt_interactive: false,
+            operator_ppt_interactive: true,
             app_mode: "controller".into(),
         }
     }
