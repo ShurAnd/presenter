@@ -648,7 +648,7 @@ fn initial_fullscreen_focus_requires_stable_foreground() {
 }
 
 #[test]
-fn new_pptx_waits_for_real_stage_before_starting_powerpoint() {
+fn new_local_pptx_starts_embedded_without_waiting_for_stage() {
     let mut a = test_app();
     a.session.items.push(Item {
         id: 960,
@@ -663,12 +663,13 @@ fn new_pptx_waits_for_real_stage_before_starting_powerpoint() {
         linked: Vec::new(),
     });
     a.apply(Cmd::Open { id: 960 });
+    assert!(!a.stage.visible, "встроенному PowerPoint фоновая сцена не нужна");
     assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingBackground));
     let ctx = a.ctx.clone();
     a.tick_ppt(&ctx);
     assert!(
-        matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingBackground),
-        "без реального HWND сцены PowerPoint не запускается"
+        !matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingBackground),
+        "без фоновой сцены координатор переходит к запуску PowerPoint"
     );
 }
 

@@ -248,12 +248,28 @@ impl App {
                     jlog!("{warn}");
                 }
                 let linked_warn = (!it.linked.is_empty()).then(|| format!("Внимание: в «{}» {} — их не будет на экране", it.name, linked_text(&it.linked)));
-                // Прежний показ закрываем: на экране остаётся сцена с фоном,
-                // новый показ появится на ней, только когда будет готов.
+                // Режим локального PowerPoint определяется до создания сцены:
+                // встроенному показу полноэкранный фон не нужен.
+                let embedded_ppt = pdf.is_none()
+                    && !is_image
+                    && !is_video
+                    && self.local_ppt_windowed();
+                // Прежний показ закрываем: для обычного показа на экране
+                // остаётся сцена с фоном, новый показ появится на ней.
                 self.close_show();
                 self.stage.esc_at = None;
-                self.stage.visible = true;
-                self.stage.screen = Screen::Background;
+                if embedded_ppt {
+                    self.stage.visible = false;
+                    self.stage.sent = None;
+                    self.stage.bg_shown = false;
+                    self.ctx.send_viewport_cmd_to(
+                        egui::ViewportId::from_hash_of("stage"),
+                        egui::ViewportCommand::Visible(false),
+                    );
+                } else {
+                    self.stage.visible = true;
+                    self.stage.screen = Screen::Background;
+                }
                 self.session.show_gen += 1;
                 let gen = self.session.show_gen;
                 let kind = match pdf {
@@ -653,7 +669,7 @@ impl App {
             main_minimized: ppt::main_window_minimized(self.stage.main_hwnd),
             slideshow_ready: ppt::slideshow_window_valid(hwnd),
             focus_ok: matches!(ppt::probe_focus(hwnd, false), ppt::FocusProbe::Focused),
-            background_hold_ok: opened.elapsed() >= SWITCH_BG,
+            background_hold_ok: self.local_ppt_windowed() || opened.elapsed() >= SWITCH_BG,
         };
         match launch_step(phase, input) {
             LaunchStep::Wait(ms) => ctx.request_repaint_after(Duration::from_millis(ms)),
@@ -819,8 +835,12 @@ impl App {
     }
 
     /// Фон действительно готов: окно сцены существует, видимо, кадр отрисован
-    /// и (если задан фон) картинка фона уже на экране.
+    /// и (если задан фон) картинка фона уже на экране. Встроенному PowerPoint
+    /// фоновая сцена не нужна и не должна блокировать запуск.
     fn ppt_background_ready(&self, opened: Instant) -> bool {
+        if !crate::local_ppt_background_required(self.local_ppt_windowed()) {
+            return true;
+        }
         if !self.stage.visible || self.stage.sent.is_none() || !ppt::stage_window_ready() {
             return false;
         }
@@ -1019,7 +1039,7 @@ impl App {
         // закрывается до Open, чтобы не мешать слайд-шоу.
         self.preview_pause_for_local_show(ctx);
         // Сворачивание главного окна не должно спрятать и фон.
-        if !self.ppt_background_ready(opened) {
+        if !self.local_ppt_windowed() && !self.ppt_background_ready(opened) {
             self.ppt_fail(gen, "WaitingMainWindow", "фоновая сцена пропала");
             return;
         }

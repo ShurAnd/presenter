@@ -939,6 +939,12 @@ fn local_ppt_windowed_policy(group_active: bool, local_selected: bool, fullscree
     }
 }
 
+/// Полноэкранная фоновая сцена нужна только обычному показу PowerPoint.
+/// Встроенному режиму она не требуется и не должна блокировать запуск.
+fn local_ppt_background_required(windowed: bool) -> bool {
+    !windowed
+}
+
 struct App {
     cfg: Config,
     ctx: egui::Context,
