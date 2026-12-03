@@ -3593,15 +3593,58 @@ impl App {
                 .filter(|click| click.gen == gen && Some(click.slide) == current)
                 .map(|click| (click.index, click.count))
                 .unwrap_or((None, None));
-            self.show_control.on_local_position_clicked(
-                gen,
-                phase,
-                current,
-                total,
-                click_index,
-                click_count,
-                now
-            );
+            if phase == fleet::protocol::PresentationPhase::Shown {
+                if let Some(slide) = current {
+                    let (presentation_sha256, authority_epoch) = self
+                        .show_control
+                        .active()
+                        .map(|active| {
+                            (
+                                active.material.sha256.clone(),
+                                self.show_control.authority_epoch()
+                            )
+                        })
+                        .expect("local group has an active show");
+                    let event = show_coordinator::LocalNavigationEvent {
+                        show_id: gen,
+                        presentation_sha256,
+                        slide,
+                        click_index,
+                        click_count,
+                        authority_epoch
+                    };
+                    let navigation = {
+                        let mut next = || next_presentation_id();
+                        self.show_control.on_local_navigation(
+                            &event,
+                            total,
+                            now,
+                            &mut next
+                        )
+                    };
+                    self.dispatch_navigation_plan(navigation);
+                } else {
+                    self.show_control.on_local_position_clicked(
+                        gen,
+                        phase,
+                        None,
+                        total,
+                        None,
+                        None,
+                        now
+                    );
+                }
+            } else {
+                self.show_control.on_local_position_clicked(
+                    gen,
+                    phase,
+                    current,
+                    total,
+                    click_index,
+                    click_count,
+                    now
+                );
+            }
             if self.ppt.media_polled.elapsed() >= std::time::Duration::from_millis(500) {
                 self.ppt.media_polled = now;
                 self.ppt.host.media_poll();

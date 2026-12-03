@@ -664,6 +664,16 @@ pub struct NavigationPlan {
     pub notice: Option<String>
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalNavigationEvent {
+    pub show_id: u64,
+    pub presentation_sha256: String,
+    pub slide: u32,
+    pub click_index: Option<i32>,
+    pub click_count: Option<i32>,
+    pub authority_epoch: u64
+}
+
 #[derive(Clone, Debug)]
 pub struct ActiveShow {
     pub group_id: u64,
@@ -751,6 +761,10 @@ impl ShowCoordinator {
             Some(chairman) => ControlSource::Chairman(chairman.agent_id.clone()),
             None => ControlSource::Operator
         }
+    }
+
+    pub fn authority_epoch(&self) -> u64 {
+        self.authority_epoch
     }
 
     /// Текущая автоматическая подготовка выбранного кандидата.
@@ -5764,6 +5778,151 @@ impl ShowCoordinator {
                     }
             })
         })
+    }
+
+    /// Наблюдение интерактивной навигации локального Native PowerPoint.
+    /// Текущий показ сначала обновляет фактическую позицию участника; новая
+    /// цель группы создаётся только для самостоятельного изменения после
+    /// установки базовой позиции, без обратного Goto локальному Controller.
+    pub fn on_local_navigation(
+        &mut self,
+        event: &LocalNavigationEvent,
+        total_slides: Option<u32>,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> NavigationPlan {
+        let Some(active) = self.active.as_ref() else {
+            return NavigationPlan::default();
+        };
+        if active.kind != Some(MaterialKind::PowerPoint)
+            || event.show_id == 0
+            || event.slide == 0
+            || active.total_slides.is_some_and(|total| event.slide > total)
+            || total_slides.is_some_and(|total| event.slide > total)
+            || event.click_index.is_some_and(|click| click < 0)
+            || event.click_count.is_some_and(|count| count < 0)
+            || event
+                .click_index
+                .zip(event.click_count)
+                .is_some_and(|(click, count)| click > count)
+            || event.authority_epoch != self.authority_epoch
+            || !event
+                .presentation_sha256
+                .eq_ignore_ascii_case(&active.material.sha256)
+            || active
+                .participants
+                .get(LOCAL_TARGET)
+                .is_none_or(|local| local.show_id != event.show_id)
+        {
+            return NavigationPlan::default();
+        }
+
+        let observed = Some(ShowPosition::Indexed(event.slide));
+        let accept = {
+            let active = self.active.as_ref().expect("active checked");
+            let local = active
+                .participants
+                .get(LOCAL_TARGET)
+                .expect("local checked");
+            let material_ok = local.actual_material.as_ref().is_some_and(|file| {
+                file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                    && file.size == active.material.size
+            });
+            let restore_running = self
+                .restore_operations
+                .get(LOCAL_TARGET)
+                .is_some_and(|operation| {
+                    operation.group_id == active.group_id
+                        && operation
+                            .material_sha256
+                            .eq_ignore_ascii_case(&active.material.sha256)
+                        && operation.result.outcome == RestoreOutcome::InProgress
+                });
+            let target_matches = active.target_slide == observed.expect("observed")
+                && match event.click_index {
+                    // Pos нового слайда может прийти до Click. Неизвестный шаг
+                    // не должен сбрасывать уже заданный target_click.
+                    None => true,
+                    Some(click) if active.target_click == Some(click) => true,
+                    // Первый достоверный нулевой Click после slide-only GoTo —
+                    // подтверждение начального состояния, а не новая команда.
+                    Some(0)
+                        if active.target_click.is_none()
+                            && (local.current_position != observed
+                                || local.current_click.is_none()) =>
+                    {
+                        true
+                    }
+                    _ => false
+                };
+            self.chairman.is_none()
+                && !active.closing
+                && active.restore_click.is_none()
+                && !restore_running
+                && local.online
+                && !local.locally_closed
+                && local.phase == PresentationPhase::Shown
+                && local.display_mode == DisplayMode::Native
+                && local.actual_display_mode == Some(DisplayMode::Native)
+                && local.actual_show_id == Some(event.show_id)
+                && material_ok
+                && local.recovery.is_none()
+                && local.display_transition.is_none()
+                && local.pending.is_none()
+                && local.inflight.is_none()
+                && local.current_position.is_some()
+                && (local.current_position != observed
+                    || local.current_click != event.click_index)
+                && !target_matches
+        };
+
+        self.on_local_position_clicked(
+            event.show_id,
+            PresentationPhase::Shown,
+            Some(event.slide),
+            total_slides,
+            event.click_index,
+            event.click_count,
+            now
+        );
+        if !accept {
+            return NavigationPlan::default();
+        }
+
+        jlog!(
+            "[ShowCoordinator] LOCAL_NAV show={} slide={} click={:?} count={:?} epoch={}",
+            event.show_id,
+            event.slide,
+            event.click_index,
+            event.click_count,
+            event.authority_epoch
+        );
+        let result = if let Some(click) = event.click_index {
+            self.change_target_click(
+                event.slide,
+                click,
+                event.click_count,
+                false,
+                false,
+                now,
+                next_operation,
+                Some(LOCAL_TARGET)
+            )
+        } else {
+            self.change_target(
+                event.slide,
+                false,
+                false,
+                now,
+                next_operation,
+                Some(LOCAL_TARGET)
+            )
+        };
+        let Ok(mut plan) = result else {
+            return NavigationPlan::default();
+        };
+        self.append_animation_limit(&mut plan);
+        plan
     }
 
     pub fn on_local_position(
@@ -12245,5 +12404,400 @@ mod tests {
         idle.operation_id = close.close[0].operation_id;
         c.on_status("a", &idle, now);
         assert!(c.active().is_none(), "видео закрывается только после Idle");
+    }
+
+    fn stage675_group() -> ShowCoordinator {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10), local_seed(30)]);
+        enable_animation(&mut c, &["a"]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        c.on_local_position_clicked(
+            30,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(0),
+            Some(3),
+            now
+        );
+        c
+    }
+
+    fn stage675_event(
+        c: &ShowCoordinator,
+        slide: u32,
+        click: Option<i32>,
+        count: Option<i32>
+    ) -> LocalNavigationEvent {
+        LocalNavigationEvent {
+            show_id: 30,
+            presentation_sha256: c.active().expect("active").material.sha256.clone(),
+            slide,
+            click_index: click,
+            click_count: count,
+            authority_epoch: c.authority_epoch()
+        }
+    }
+
+    #[test]
+    fn stage675_local_hyperlinks_and_arbitrary_slides_update_group_without_reverse_goto() {
+        let mut c = stage675_group();
+        let now = Instant::now();
+        let mut id = 67500;
+        let mut next = || { id += 1; id };
+
+        let forward = c.on_local_navigation(
+            &stage675_event(&c, 7, Some(0), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(forward.commands.len(), 1);
+        assert_eq!(forward.commands[0].agent_id, "a");
+        assert_eq!(forward.commands[0].position, ShowPosition::Indexed(7));
+        assert_eq!(forward.commands[0].click_index, Some(0));
+        assert!(forward.local_target.is_none(), "Controller уже показал слайд");
+        assert!(c.take_local_command_clicked().is_none());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(7));
+        c.on_status(
+            "a",
+            &status_click(10, 7, 0, 3, forward.commands[0].operation_id, 2),
+            now
+        );
+
+        let back = c.on_local_navigation(
+            &stage675_event(&c, 3, Some(0), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(back.commands.len(), 1);
+        assert_eq!(back.commands[0].position, ShowPosition::Indexed(3));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+        assert!(back.local_target.is_none());
+    }
+
+    #[test]
+    fn stage675_local_animation_steps_and_previous_step_do_not_repeat() {
+        let mut c = stage675_group();
+        let now = Instant::now();
+        let mut id = 67510;
+        let mut next = || { id += 1; id };
+
+        let step = c.on_local_navigation(
+            &stage675_event(&c, 1, Some(1), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(step.commands.len(), 1);
+        assert_eq!(step.commands[0].click_index, Some(1));
+        assert_eq!(c.active().unwrap().target_click, Some(1));
+        let repeated = c.on_local_navigation(
+            &stage675_event(&c, 1, Some(1), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert!(repeated.commands.is_empty());
+        assert_eq!(c.active().unwrap().intent_seq, 2);
+        c.on_status(
+            "a",
+            &status_click(10, 1, 1, 3, step.commands[0].operation_id, 2),
+            now
+        );
+
+        let previous = c.on_local_navigation(
+            &stage675_event(&c, 1, Some(0), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(previous.commands.len(), 1);
+        assert_eq!(previous.commands[0].click_index, Some(0));
+        assert!(previous.local_target.is_none());
+        assert!(previous.local_media.is_none(), "навигация не повторяет медиакоманду");
+    }
+
+    #[test]
+    fn stage675_mixed_raster_and_legacy_agents_follow_only_supported_position() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("b".to_string(), DisplayMode::Raster),
+            ("c".to_string(), DisplayMode::Native)
+        ]);
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10), seed("b", 20), seed("c", 40), local_seed(30)],
+            &modes
+        );
+        enable_animation(&mut c, &["a"]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("c", &status(40, 1, 0, 1), now);
+        c.on_local_position_clicked(
+            30,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(0),
+            Some(3),
+            now
+        );
+        let mut id = 67520;
+        let mut next = || { id += 1; id };
+
+        let slide = c.on_local_navigation(
+            &stage675_event(&c, 2, Some(0), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(slide.commands.len(), 3);
+        assert!(slide.commands.iter().any(|command| {
+            command.agent_id == "a" && command.click_index == Some(0)
+        }));
+        assert!(slide.commands.iter().any(|command| {
+            command.agent_id == "b" && command.click_index.is_none()
+        }));
+        assert!(slide.commands.iter().any(|command| {
+            command.agent_id == "c" && command.click_index.is_none()
+        }));
+        for command in &slide.commands {
+            let mut confirmed = if command.agent_id == "b" {
+                raster_status(command.show_id, 2, command.operation_id, 2)
+            } else if command.agent_id == "a" {
+                status_click(command.show_id, 2, 0, 3, command.operation_id, 2)
+            } else {
+                status(command.show_id, 2, command.operation_id, 2)
+            };
+            confirmed.session_id = 1;
+            c.on_status(&command.agent_id, &confirmed, now);
+        }
+
+        let click = c.on_local_navigation(
+            &stage675_event(&c, 2, Some(1), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(click.commands.len(), 1, "Raster и старый Agent не получают шаг");
+        assert_eq!(click.commands[0].agent_id, "a");
+        assert_eq!(click.commands[0].click_index, Some(1));
+        assert!(click.notice.as_deref().is_some_and(|notice| notice.contains("c")));
+    }
+
+    #[test]
+    fn stage675_presentator_next_confirmation_is_not_a_second_navigation() {
+        let mut c = stage675_group();
+        let now = Instant::now();
+        let mut id = 67530;
+        let mut next = || { id += 1; id };
+
+        let requested = c.next(now, &mut next).unwrap();
+        assert_eq!(requested.local_click, Some(1));
+        assert_eq!(requested.commands.len(), 1);
+        let (operation, slide, click) = c.take_local_command_clicked().unwrap();
+        assert_eq!((slide, click), (1, Some(1)));
+        let during = c.on_local_navigation(
+            &stage675_event(&c, 1, Some(1), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert!(during.commands.is_empty());
+        assert!(during.local_target.is_none());
+        c.on_local_goto_result(30, operation, Ok(()));
+        let after = c.on_local_navigation(
+            &stage675_event(&c, 1, Some(1), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert!(after.commands.is_empty(), "подтверждение не создаёт второй GoToClick");
+        assert_eq!(c.active().unwrap().intent_seq, 2);
+
+        let independent = c.on_local_navigation(
+            &stage675_event(&c, 1, Some(2), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(independent.commands.len(), 1);
+        assert_eq!(independent.commands[0].click_index, Some(2));
+        assert!(independent.local_target.is_none());
+    }
+
+    #[test]
+    fn stage675_stale_identity_independent_show_and_material_change_are_ignored() {
+        let mut c = stage675_group();
+        let now = Instant::now();
+        let mut id = 67540;
+        let mut next = || { id += 1; id };
+
+        let mut wrong_show = stage675_event(&c, 2, Some(0), Some(3));
+        wrong_show.show_id = 29;
+        assert!(c.on_local_navigation(&wrong_show, Some(10), now, &mut next).commands.is_empty());
+        let mut wrong_sha = stage675_event(&c, 2, Some(0), Some(3));
+        wrong_sha.presentation_sha256 = "b".repeat(64);
+        assert!(c.on_local_navigation(&wrong_sha, Some(10), now, &mut next).commands.is_empty());
+        let mut wrong_epoch = stage675_event(&c, 2, Some(0), Some(3));
+        wrong_epoch.authority_epoch += 1;
+        assert!(c.on_local_navigation(&wrong_epoch, Some(10), now, &mut next).commands.is_empty());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        assert_eq!(
+            c.active().unwrap().participants[LOCAL_TARGET].current_position,
+            position(1)
+        );
+
+        c.local_replaced();
+        let independent = stage675_event(&c, 2, Some(0), Some(3));
+        assert!(c.on_local_navigation(&independent, Some(10), now, &mut next).commands.is_empty());
+
+        c.start(2, other_file(), vec![seed("a", 50), local_seed(60)]);
+        let stale = LocalNavigationEvent {
+            show_id: 30,
+            presentation_sha256: file().sha256,
+            slide: 4,
+            click_index: Some(0),
+            click_count: Some(0),
+            authority_epoch: c.authority_epoch()
+        };
+        assert!(c.on_local_navigation(&stale, Some(10), now, &mut next).commands.is_empty());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+    }
+
+    #[test]
+    fn stage675_first_shown_recovery_and_restore_do_not_become_user_navigation() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10), local_seed(30)]);
+        enable_animation(&mut c, &["a"]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        let mut id = 67550;
+        let mut next = || { id += 1; id };
+
+        let recovered = stage675_event(&c, 4, Some(2), Some(3));
+        let initial = c.on_local_navigation(&recovered, Some(10), now, &mut next);
+        assert!(initial.commands.is_empty());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        assert_eq!(
+            c.active().unwrap().participants[LOCAL_TARGET].current_position,
+            position(4)
+        );
+
+        c.restore_operations.insert(
+            LOCAL_TARGET.to_string(),
+            RestoreOperation::new(1, file().sha256, now)
+        );
+        let restore_event = stage675_event(&c, 5, Some(0), Some(3));
+        assert!(c.on_local_navigation(&restore_event, Some(10), now, &mut next).commands.is_empty());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        c.restore_operations.remove(LOCAL_TARGET);
+
+        let after_restore = c.on_local_navigation(
+            &stage675_event(&c, 6, Some(0), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(after_restore.commands.len(), 1, "после Restore новая ручная навигация разрешена");
+        assert_eq!(after_restore.commands[0].position, ShowPosition::Indexed(6));
+    }
+
+    #[test]
+    fn stage675_unknown_intermediate_click_does_not_reset_target() {
+        let mut c = stage675_group();
+        let now = Instant::now();
+        let mut id = 67560;
+        let mut next = || { id += 1; id };
+        c.on_local_navigation(
+            &stage675_event(&c, 1, Some(2), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+
+        let transient = c.on_local_navigation(
+            &stage675_event(&c, 1, None, None),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert!(transient.commands.is_empty());
+        assert_eq!(c.active().unwrap().target_click, Some(2));
+        let confirmed = c.on_local_navigation(
+            &stage675_event(&c, 1, Some(2), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert!(confirmed.commands.is_empty());
+        assert_eq!(c.active().unwrap().target_click, Some(2));
+    }
+
+    #[test]
+    fn stage675_chairman_epoch_owns_navigation_until_capture() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), seed("b", 20), local_seed(30)]
+        );
+        enable_animation(&mut c, &["a", "b"]);
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        c.on_status("b", &status_click(20, 1, 0, 3, 0, 1), now);
+        c.on_local_position_clicked(
+            30,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(0),
+            Some(3),
+            now
+        );
+        complete_assignment(&mut c, "a", now).unwrap();
+        let chairman_epoch = c.authority_epoch();
+        let mut id = 67570;
+        let mut next = || { id += 1; id };
+
+        let during = c.on_local_navigation(
+            &stage675_event(&c, 2, Some(0), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert!(during.commands.is_empty());
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        c.capture_control().unwrap();
+        assert!(c.authority_epoch() > chairman_epoch);
+
+        let mut stale = stage675_event(&c, 3, Some(0), Some(3));
+        stale.authority_epoch = chairman_epoch;
+        assert!(c.on_local_navigation(&stale, Some(10), now, &mut next).commands.is_empty());
+        let repeated = c.on_local_navigation(
+            &stage675_event(&c, 2, Some(0), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert!(repeated.commands.is_empty(), "событие до отзыва не исполняется после него");
+        let new_action = c.on_local_navigation(
+            &stage675_event(&c, 3, Some(0), Some(3)),
+            Some(10),
+            now,
+            &mut next
+        );
+        assert_eq!(new_action.commands.len(), 2);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+        assert_eq!(c.control_source(), ControlSource::Operator);
     }
 }
