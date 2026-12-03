@@ -81,8 +81,9 @@ impl PptEmbedder {
     pub(crate) fn is_alive(&self) -> bool {
         false
     }
-    pub(crate) fn detach(&mut self) {}
-    pub(crate) fn parent(&self) -> isize {
+    pub(crate) fn detach(&mut self) -> Result<(), String> {
+        Ok(())
+    }    pub(crate) fn parent(&self) -> isize {
         0
     }
     pub(crate) fn hwnd(&self) -> isize {
@@ -202,12 +203,14 @@ mod win {
         fn EnumWindows(callback: unsafe extern "system" fn(HWND, isize) -> i32, data: isize) -> i32;
         fn GetDpiForWindow(hwnd: HWND) -> u32;
         fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
+        fn IsWindowEnabled(hwnd: HWND) -> i32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
         fn GetLastError() -> u32;
+        fn SetLastError(error: u32);
     }
 
     #[link(name = "shcore")]
@@ -315,6 +318,30 @@ mod win {
         }
     }
 
+    pub(super) fn validate_ppt_pid(pid: u32) -> Result<(), String> {
+        if pid == 0 {
+            Err("PID PowerPoint неизвестен".into())
+        } else if pid == std::process::id() {
+            Err("передан PID Presentator вместо PID PowerPoint".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn dpi_compatible(own: Option<i32>, ppt: Option<i32>) -> Result<(), String> {
+        match (own, ppt) {
+            (Some(0), Some(0))
+            | (Some(1), Some(1))
+            | (Some(2), Some(2)) => Ok(()),
+            (Some(own), Some(ppt)) => Err(format!(
+                "несовместимый DPI Awareness: Presentator={own}, PowerPoint={ppt}"
+            )),
+            (None, _) | (_, None) => Err(
+                "не удалось определить DPI Awareness Presentator/PowerPoint".into(),
+            ),
+        }
+    }
+
     fn find_window(pid: u32, title: &str) -> HWND {
         struct Search<'a> {
             pid: u32,
@@ -356,6 +383,7 @@ mod win {
         original_exstyle: i32,
         original_rect: Rect,
         original_visible: bool,
+        original_enabled: bool,
         last_rect: Option<ClientRect>,
         enabled: bool,
         visible: bool,
@@ -372,6 +400,7 @@ mod win {
             if hwnd == 0 || pid == 0 || parent == 0 {
                 return Err("некорректный HWND/pid/родитель для встраивания".into());
             }
+            validate_ppt_pid(pid)?;
             if pid_of(parent) != std::process::id() {
                 return Err("родитель host не принадлежит Presentator".into());
             }
@@ -388,6 +417,22 @@ mod win {
             if unsafe { IsWindowVisible(hwnd) } == 0 {
                 return Err("окно PowerPoint ещё не видимо".into());
             }
+            let own_awareness = dpi_awareness(std::process::id());
+            let ppt_awareness = dpi_awareness(pid);
+            dpi_compatible(own_awareness, ppt_awareness)?;
+            let own_dpi = unsafe { GetDpiForWindow(parent) };
+            let ppt_dpi = unsafe { GetDpiForWindow(hwnd) };
+            if own_dpi == 0 || ppt_dpi == 0 {
+                return Err("не удалось определить DPI окон Presentator/PowerPoint".into());
+            }
+            let original_parent = unsafe { GetParent(hwnd) };
+            let original_owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+            let original_style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+            let original_exstyle = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+            let original_rect = window_rect(hwnd)
+                .ok_or_else(|| "не удалось получить геометрию PowerPoint".to_string())?;
+            let original_visible = unsafe { IsWindowVisible(hwnd) } != 0;
+            let original_enabled = unsafe { IsWindowEnabled(hwnd) } != 0;
             register_class()?;
             let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
             let class_name_wide = wide(HOST_CLASS);
@@ -411,13 +456,6 @@ mod win {
             if host == 0 {
                 return Err("не удалось создать host-окно PowerPoint".into());
             }
-            let original_parent = unsafe { GetParent(hwnd) };
-            let original_owner = unsafe { GetWindow(hwnd, GW_OWNER) };
-            let original_style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
-            let original_exstyle = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
-            let original_rect = window_rect(hwnd)
-                .ok_or_else(|| "не удалось получить геометрию PowerPoint".to_string())?;
-            let original_visible = unsafe { IsWindowVisible(hwnd) } != 0;
             let style = (original_style as u32
                 & !(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX))
                 | WS_CHILD
@@ -429,15 +467,20 @@ mod win {
                 SetWindowLongW(hwnd, GWL_STYLE, style as i32);
                 SetWindowLongW(hwnd, GWL_EXSTYLE, exstyle as i32);
             }
-            let previous_parent = unsafe { SetParent(hwnd, host) };
-            if previous_parent == 0 {
+            let style_ok = unsafe {
+                GetWindowLongW(hwnd, GWL_STYLE) as u32 == style
+                    && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 == exstyle
+            };
+            if !style_ok {
                 unsafe {
                     SetWindowLongW(hwnd, GWL_STYLE, original_style);
                     SetWindowLongW(hwnd, GWL_EXSTYLE, original_exstyle);
                     DestroyWindow(host);
                 }
-                return Err("SetParent не принял окно PowerPoint".into());
+                return Err("не удалось изменить window styles PowerPoint".into());
             }
+            let previous_parent = unsafe { SetParent(hwnd, host) };
+            let set_parent_error = unsafe { GetLastError() };
             let actual_parent = unsafe { GetParent(hwnd) };
             if actual_parent != host {
                 unsafe {
@@ -446,7 +489,9 @@ mod win {
                     SetWindowLongW(hwnd, GWL_EXSTYLE, original_exstyle);
                     DestroyWindow(host);
                 }
-                return Err("Windows не подтвердила родителя PowerPoint".into());
+                return Err(format!(
+                    "SetParent не подтвердил родителя PowerPoint (previous={previous_parent:#x}, error={set_parent_error})"
+                ));
             }
             unsafe {
                 let _ = SetWindowPos(
@@ -469,12 +514,8 @@ mod win {
                 );
             }
             EMBEDDED_HWND.store(hwnd, Ordering::SeqCst);
-            let own_dpi = unsafe { GetDpiForWindow(parent) };
-            let ppt_dpi = unsafe { GetDpiForWindow(hwnd) };
             crate::jlog!(
-                "[PptHost] ATTACH hwnd={hwnd:#x} pid={pid} gen={generation} class={class} parent={parent:#x} own_dpi={own_dpi} ppt_dpi={ppt_dpi} own_awareness={:?} ppt_awareness={:?}",
-                dpi_awareness(std::process::id()),
-                dpi_awareness(pid)
+                "[PptHost] ATTACH hwnd={hwnd:#x} pid={pid} gen={generation} class={class} parent={parent:#x} own_dpi={own_dpi} ppt_dpi={ppt_dpi} own_awareness={own_awareness:?} ppt_awareness={ppt_awareness:?}"
             );
             Ok(Self {
                 hwnd,
@@ -488,8 +529,9 @@ mod win {
                 original_exstyle,
                 original_rect,
                 original_visible,
+                original_enabled,
                 last_rect: Some(rect),
-                enabled: true,
+                enabled: original_enabled,
                 visible: true,
             })
         }
@@ -588,41 +630,91 @@ mod win {
             }
         }
 
-        pub(crate) fn detach(&mut self) {
+        pub(crate) fn detach(&mut self) -> Result<(), String> {
             if self.hwnd == 0 {
-                return;
+                return Ok(());
             }
             let alive = unsafe { IsWindow(self.hwnd) != 0 };
-            let same_pid = alive && pid_of(self.hwnd) == self.pid;
-            if same_pid {
-                let restore_parent = if self.original_parent != 0
-                    && unsafe { IsWindow(self.original_parent) } != 0
-                {
-                    self.original_parent
-                } else {
-                    0
-                };
-                unsafe {
-                    let _ = SetParent(self.hwnd, restore_parent);
-                    SetWindowLongW(self.hwnd, GWL_STYLE, self.original_style);
-                    SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.original_exstyle);
-                    if self.original_parent == 0 {
-                        let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, self.original_owner);
+            if !alive {
+                if self.host != 0 {
+                    unsafe {
+                        let _ = DestroyWindow(self.host);
                     }
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        0,
-                        self.original_rect.left,
-                        self.original_rect.top,
-                        (self.original_rect.right - self.original_rect.left).max(1),
-                        (self.original_rect.bottom - self.original_rect.top).max(1),
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                    let _ = ShowWindow(
-                        self.hwnd,
-                        if self.original_visible { SW_SHOW } else { SW_HIDE },
+                    self.host = 0;
+                }
+                if EMBEDDED_HWND.load(Ordering::SeqCst) == self.hwnd {
+                    EMBEDDED_HWND.store(0, Ordering::SeqCst);
+                }
+                self.hwnd = 0;
+                return Ok(());
+            }
+            let same_pid = pid_of(self.hwnd) == self.pid;
+            if !same_pid {
+                let parent = unsafe { GetParent(self.hwnd) };
+                if parent == self.host {
+                    return Err(
+                        "detach не выполнен: HWND переиспользован, host сохранён".into(),
                     );
                 }
+                if self.host != 0 {
+                    unsafe {
+                        let _ = DestroyWindow(self.host);
+                    }
+                    self.host = 0;
+                }
+                if EMBEDDED_HWND.load(Ordering::SeqCst) == self.hwnd {
+                    EMBEDDED_HWND.store(0, Ordering::SeqCst);
+                }
+                self.hwnd = 0;
+                return Err("detach отклонён: HWND принадлежит другому процессу".into());
+            }
+            let restore_parent = if self.original_parent != 0
+                && unsafe { IsWindow(self.original_parent) } != 0
+            {
+                self.original_parent
+            } else {
+                0
+            };
+            unsafe {
+                SetLastError(0);
+            }
+            let previous = unsafe { SetParent(self.hwnd, restore_parent) };
+            let error = unsafe { GetLastError() };
+            let actual = unsafe { GetParent(self.hwnd) };
+            if actual != restore_parent {
+                return Err(format!(
+                    "detach не подтверждён: parent={actual:#x}, previous={previous:#x}, error={error}"
+                ));
+            }
+            let mut first_error = None;
+            unsafe {
+                SetWindowLongW(self.hwnd, GWL_STYLE, self.original_style);
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.original_exstyle);
+                if GetWindowLongW(self.hwnd, GWL_STYLE) != self.original_style
+                    || GetWindowLongW(self.hwnd, GWL_EXSTYLE) != self.original_exstyle
+                {
+                    first_error = Some("не удалось восстановить window styles");
+                }
+                if self.original_parent == 0 {
+                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, self.original_owner);
+                }
+                if SetWindowPos(
+                    self.hwnd,
+                    0,
+                    self.original_rect.left,
+                    self.original_rect.top,
+                    (self.original_rect.right - self.original_rect.left).max(1),
+                    (self.original_rect.bottom - self.original_rect.top).max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                ) == 0
+                {
+                    first_error.get_or_insert("не удалось восстановить геометрию PowerPoint");
+                }
+                ShowWindow(
+                    self.hwnd,
+                    if self.original_visible { SW_SHOW } else { SW_HIDE },
+                );
+                let _ = EnableWindow(self.hwnd, i32::from(self.original_enabled));
             }
             if self.host != 0 {
                 unsafe {
@@ -640,6 +732,11 @@ mod win {
                 self.original_parent
             );
             self.hwnd = 0;
+            if let Some(error) = first_error {
+                Err(error.into())
+            } else {
+                Ok(())
+            }
         }
 
         pub(crate) fn parent(&self) -> HWND {
@@ -657,7 +754,9 @@ mod win {
 
     impl Drop for PptEmbedder {
         fn drop(&mut self) {
-            self.detach();
+            if let Err(error) = self.detach() {
+                crate::jlog!("[PptHost] DETACH_FAIL reason={error}");
+            }
         }
     }
 
@@ -700,5 +799,26 @@ mod tests {
         assert!(super::PptEmbedder::attach(0x7fff_ffff, 0xffff_ffff, 1, 0, rect).is_err());
         assert!(!super::is_embedded(0));
         assert!(!super::is_embedded(0x7fff_ffff));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpi_preflight_rejects_mismatch_and_unknown_awareness() {
+        assert!(super::win::dpi_compatible(Some(1), Some(1)).is_ok());
+        assert!(super::win::dpi_compatible(Some(2), Some(2)).is_ok());
+        assert!(super::win::dpi_compatible(Some(1), Some(0)).is_err());
+        assert!(super::win::dpi_compatible(None, Some(1)).is_err());
+        assert!(super::win::dpi_compatible(Some(2), None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pid_regression_rejects_presentator_pid_as_powerpoint_runtime() {
+        assert!(super::win::validate_ppt_pid(0).is_err());
+        assert!(
+            super::win::validate_ppt_pid(std::process::id()).is_err(),
+            "PID Presentator не должен приниматься за PowerPoint"
+        );
+        assert!(super::win::validate_ppt_pid(std::process::id().saturating_add(1)).is_ok());
     }
 }
