@@ -72,7 +72,11 @@ fn stage15_wait_video(
         let event = rx.recv_timeout(left).unwrap_or_else(|e| panic!("video {label}: {e}"));
         match &event {
             VideoEvent::Error(e) => panic!("video {label}: {e}"),
-            VideoEvent::Pos { pos, dur, .. } => assert!(pos.is_finite() && dur.is_finite() && *dur > 0.0),
+            VideoEvent::Ready(duration) => eprintln!("STAGE87 video Ready duration={duration}"),
+            VideoEvent::Pos { pos, dur, playing } => {
+                eprintln!("STAGE87 video Pos pos={pos} dur={dur} playing={playing}");
+                assert!(pos.is_finite() && dur.is_finite() && *dur > 0.0);
+            }
             _ => {}
         }
         if accept(&event) { return; }

@@ -359,6 +359,7 @@ mod win {
     struct MfEngine {
         player: IMFPMediaPlayer,
         ready: bool,
+        duration: Option<f64>,
         /// Когда нажали «старт».
         started: Option<std::time::Instant>,
         /// Видео действительно пошло (MFPlay был в состоянии «играет»).
@@ -369,6 +370,13 @@ mod win {
         p.ok().and_then(|v| i64::try_from(&v).ok()).map_or(0.0, |t| t as f64 / 1e7)
     }
 
+    fn stable_duration(last: &mut Option<f64>, sample: f64) -> f64 {
+        if sample.is_finite() && sample > 0.0 {
+            *last = Some(sample);
+        }
+        last.unwrap_or(sample)
+    }
+
     impl MfEngine {
         unsafe fn new(hwnd: HWND, src: &Path) -> windows::core::Result<MfEngine> {
             let mut player: Option<IMFPMediaPlayer> = None;
@@ -377,7 +385,7 @@ mod win {
             let mut item: Option<IMFPMediaItem> = None;
             player.CreateMediaItemFromURL(&HSTRING::from(src.as_os_str()), BOOL::from(true), 0, Some(&mut item))?;
             player.SetMediaItem(&item.ok_or_else(windows::core::Error::empty)?)?;
-            Ok(MfEngine { player, ready: false, started: None, played: false })
+            Ok(MfEngine { player, ready: false, duration: None, started: None, played: false })
         }
     }
 
@@ -394,7 +402,8 @@ mod win {
             let mut t = Tick::default();
             unsafe {
                 let state = self.player.GetState().unwrap_or(MFP_MEDIAPLAYER_STATE_EMPTY);
-                let dur = secs(self.player.GetDuration(&MFP_POSITIONTYPE_100NS));
+                let dur = stable_duration(&mut self.duration, secs(self.player.GetDuration(&MFP_POSITIONTYPE_100NS)));
+                t.dur = dur;
                 if !self.ready {
                     if state == MFP_MEDIAPLAYER_STATE_STOPPED {
                         // Файл открыт. Пауза выводит первый кадр и готовит воспроизведение.
@@ -521,6 +530,15 @@ mod win {
     #[cfg(test)]
     mod layer_tests {
         use super::*;
+
+        #[test]
+        fn mfplay_duration_does_not_regress_to_unknown() {
+            let mut known = None;
+            assert_eq!(stable_duration(&mut known, 2.417), 2.417);
+            assert_eq!(stable_duration(&mut known, 0.0), 2.417);
+            assert_eq!(stable_duration(&mut known, f64::NAN), 2.417);
+            assert_eq!(stable_duration(&mut known, 2.5), 2.5);
+        }
 
         struct TestWindow(HWND);
         impl Drop for TestWindow {
