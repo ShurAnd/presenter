@@ -148,6 +148,24 @@ struct GotoFlight {
     deadline: Instant,
 }
 
+/// 6.7.6 FIX: `ClickCount` текущего слайда нельзя применять к команде,
+/// адресованной другому слайду. Для нового слайда диапазон проверяется в COM
+/// worker после фактического `GotoSlide` по его собственному `ClickCount`.
+fn click_target_allowed(
+    current_slide: Option<u32>,
+    click_count: Option<i32>,
+    target_slide: u32,
+    click_index: i32
+) -> bool {
+    if click_index < -2 {
+        return false;
+    }
+    if click_index < 0 || current_slide != Some(target_slide) {
+        return true;
+    }
+    click_count.map_or(true, |count| click_index <= count)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenDecision {
     /// Повторная команда: физическое состояние уже соответствует.
@@ -1139,13 +1157,12 @@ impl AgentShow {
             );
             return;
         }
-        if click_index < -2
-            || (click_index >= 0
-                && self
-                    .status
-                    .click_count
-                    .is_some_and(|count| click_index > count))
-        {
+        if !click_target_allowed(
+            self.status.current_slide,
+            self.status.click_count,
+            slide_number,
+            click_index
+        ) {
             agent.reject_presentation(
                 session_id,
                 operation_id,
@@ -5045,6 +5062,27 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod click_target_tests {
+    use super::click_target_allowed;
+
+    #[test]
+    fn click_count_of_previous_slide_does_not_reject_cross_slide_target() {
+        // Слайд без анимаций -> слайд с анимациями.
+        assert!(click_target_allowed(Some(1), Some(0), 5, 3));
+        // Старый ClickCount больше, чем у нового слайда.
+        assert!(click_target_allowed(Some(2), Some(9), 3, 3));
+        // На том же слайде фактический диапазон по-прежнему соблюдается.
+        assert!(click_target_allowed(Some(2), Some(2), 2, 2));
+        assert!(!click_target_allowed(Some(2), Some(2), 2, 3));
+        // Неизвестный ClickCount не отклоняет команду до GotoSlide: новый
+        // слайд проверяется по своему фактическому количеству в COM worker.
+        assert!(click_target_allowed(Some(2), None, 2, 3));
+        assert!(click_target_allowed(None, Some(0), 2, 4));
+        assert!(!click_target_allowed(Some(2), Some(2), 2, -3));
+    }
+}
 
 #[cfg(test)]
 mod pdf_lifecycle_tests {

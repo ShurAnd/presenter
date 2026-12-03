@@ -88,7 +88,6 @@ enum StepPlan {
     Next(u32),
     Previous(u32),
     GotoSlide { slide: usize },
-    GotoSlideNext { slide: usize, steps: u32 },
     GotoSlideClick { slide: usize, click: i32 },
     GotoClick(i32)
 }
@@ -110,9 +109,12 @@ fn step_plan(
         if target_click == 0 {
             return StepPlan::GotoSlide { slide: target_slide };
         }
-        return StepPlan::GotoSlideNext {
+        // Переход на другой слайд с ненулевым шагом — абсолютное
+        // восстановление позиции, а не проигрывание всех промежуточных
+        // эффектов/медиа. Диапазон нового ClickCount проверяет COM worker.
+        return StepPlan::GotoSlideClick {
             slide: target_slide,
-            steps: target_click as u32
+            click: target_click
         };
     }
     if target_click < 0 {
@@ -145,9 +147,80 @@ fn step_plan(
     }
 }
 
+/// 6.7.6 FIX: исход проверки перед очередным последовательным COM-вызовом.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SequentialGuard {
+    Proceed,
+    /// Целевой шаг уже достигнут (например, автоэффектом PowerPoint).
+    Reached
+}
+
+/// Проверяет фактический слайд, шаг и диапазон. `Next` на последнем шаге
+/// слайда запрещён, `Previous` на нулевом — тоже: иначе PowerPoint закроет
+/// показ или уйдёт на соседний слайд.
+fn sequential_step_guard(
+    target_slide: usize,
+    target_click: i32,
+    actual_slide: usize,
+    click: Option<i32>,
+    count: Option<i32>,
+    forward: bool
+) -> Result<SequentialGuard, &'static str> {
+    if actual_slide != target_slide {
+        return Err("PowerPoint неожиданно сменил слайд");
+    }
+    let Some(click) = click.filter(|click| *click >= 0) else {
+        return Err("ClickIndex неизвестен; последовательная навигация запрещена");
+    };
+    if click == target_click {
+        return Ok(SequentialGuard::Reached);
+    }
+    if forward {
+        if click > target_click {
+            return Err("фактический шаг ушёл дальше целевого");
+        }
+        let Some(count) = count else {
+            return Err("ClickCount неизвестен; последовательный Next запрещён");
+        };
+        if click >= count {
+            return Err("достигнут последний шаг слайда; следующий Next запрещён");
+        }
+    } else {
+        if click < target_click {
+            return Err("фактический шаг ушёл раньше целевого");
+        }
+        if click <= 0 {
+            return Err("достигнут первый шаг слайда; Previous запрещён");
+        }
+    }
+    Ok(SequentialGuard::Proceed)
+}
+
+/// 6.7.6 FIX: диапазон абсолютного шага на новом слайде.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickRange {
+    Ok,
+    Unknown,
+    OutOfRange
+}
+
+fn absolute_click_range(click: i32, count: Option<i32>) -> ClickRange {
+    if click < 0 {
+        return ClickRange::Ok;
+    }
+    match count {
+        None => ClickRange::Unknown,
+        Some(count) if click > count => ClickRange::OutOfRange,
+        Some(_) => ClickRange::Ok
+    }
+}
+
 #[cfg(test)]
 mod step_plan_tests {
-    use super::{step_plan, StepPlan};
+    use super::{
+        absolute_click_range, sequential_step_guard, step_plan, ClickRange, SequentialGuard,
+        StepPlan
+    };
 
     #[test]
     fn adjacent_steps_use_next_and_previous_not_gotoclick() {
@@ -159,19 +232,85 @@ mod step_plan_tests {
     }
 
     #[test]
+    fn several_sequential_steps_are_planned_one_by_one() {
+        assert_eq!(step_plan(1, Some(0), Some(4), 1, 4), StepPlan::Next(4));
+        assert_eq!(step_plan(1, Some(4), Some(4), 1, 1), StepPlan::Previous(3));
+        assert_eq!(step_plan(1, Some(4), Some(4), 1, 0), StepPlan::GotoClick(0));
+        assert_eq!(step_plan(1, Some(2), Some(4), 1, 2), StepPlan::Noop);
+    }
+
+    #[test]
     fn absolute_and_slide_steps_keep_existing_semantics() {
         assert_eq!(step_plan(2, Some(1), Some(3), 2, 0), StepPlan::GotoClick(0));
         assert_eq!(step_plan(2, None, Some(3), 2, 2), StepPlan::GotoClick(2));
         assert_eq!(step_plan(1, Some(0), Some(0), 2, 0), StepPlan::GotoSlide { slide: 2 });
         assert_eq!(
             step_plan(1, Some(0), Some(2), 2, 2),
-            StepPlan::GotoSlideNext { slide: 2, steps: 2 }
+            StepPlan::GotoSlideClick { slide: 2, click: 2 }
         );
         assert_eq!(
             step_plan(3, Some(0), Some(0), 2, -2),
             StepPlan::GotoSlideClick { slide: 2, click: -2 }
         );
         assert_eq!(step_plan(2, Some(1), Some(3), 2, 5), StepPlan::GotoClick(5));
+    }
+
+    #[test]
+    fn cross_slide_step_uses_the_new_slide_count_not_the_old_one() {
+        // Слайд без анимаций -> слайд с анимациями.
+        assert_eq!(
+            step_plan(1, Some(0), Some(0), 5, 3),
+            StepPlan::GotoSlideClick { slide: 5, click: 3 }
+        );
+        assert_eq!(absolute_click_range(3, Some(4)), ClickRange::Ok);
+        // Старый ClickCount 9 не должен отклонять шаг 1 нового слайда с count 2.
+        assert_eq!(
+            step_plan(2, Some(5), Some(9), 3, 1),
+            StepPlan::GotoSlideClick { slide: 3, click: 1 }
+        );
+        assert_eq!(absolute_click_range(1, Some(2)), ClickRange::Ok);
+        // А фактический диапазон нового слайда соблюдается.
+        assert_eq!(absolute_click_range(3, Some(1)), ClickRange::OutOfRange);
+        assert_eq!(absolute_click_range(2, None), ClickRange::Unknown);
+        assert_eq!(absolute_click_range(-2, None), ClickRange::Ok);
+        // Неизвестное количество не мешает выбрать слайд, но абсолютный шаг
+        // на нём будет запрещён до подтверждения фактического ClickCount.
+        assert_eq!(
+            step_plan(2, Some(5), None, 3, 1),
+            StepPlan::GotoSlideClick { slide: 3, click: 1 }
+        );
+        assert_eq!(absolute_click_range(1, None), ClickRange::Unknown);
+    }
+
+    #[test]
+    fn sequential_guard_stops_at_slide_edges_and_unknown_state() {
+        // Обычный шаг вперёд и повтор уже достигнутой цели.
+        assert_eq!(
+            sequential_step_guard(2, 2, 2, Some(1), Some(2), true),
+            Ok(SequentialGuard::Proceed)
+        );
+        assert_eq!(
+            sequential_step_guard(2, 2, 2, Some(2), Some(2), true),
+            Ok(SequentialGuard::Reached)
+        );
+        // Последний шаг: Next закрыл бы показ или ушёл дальше.
+        assert!(sequential_step_guard(2, 3, 2, Some(2), Some(2), true).is_err());
+        // Первый шаг: повтор цели не вызывает Previous; уход на предыдущий
+        // слайд исключён.
+        assert_eq!(
+            sequential_step_guard(2, 0, 2, Some(0), Some(2), false),
+            Ok(SequentialGuard::Reached)
+        );
+        assert_eq!(
+            sequential_step_guard(2, 0, 2, Some(1), Some(2), false),
+            Ok(SequentialGuard::Proceed)
+        );
+        // Неожиданная смена слайда и неизвестные позиция/количество.
+        assert!(sequential_step_guard(2, 2, 3, Some(1), Some(2), true).is_err());
+        assert!(sequential_step_guard(2, 2, 2, None, Some(2), true).is_err());
+        assert!(sequential_step_guard(2, 2, 2, Some(1), None, true).is_err());
+        // Шаг уже перескочил цель — не продолжать вслепую.
+        assert!(sequential_step_guard(2, 1, 2, Some(2), Some(4), true).is_err());
     }
 }
 
@@ -188,7 +327,7 @@ enum Req {
     /// допускается только как служебное значение -2 (после всех анимаций).
     GotoClickChecked { gen: u64, request_id: u64, slide: usize, click: i32 },
     /// Внутренняя абсолютная операция перехода к слайду/шагу.
-    GotoClick { slide: usize, click: i32 },
+    GotoClick { gen: u64, slide: usize, click: i32 },
     /// 6.7.3: подтверждаемое управление встроенным медиа.
     MediaChecked {
         gen: u64,
@@ -2715,7 +2854,7 @@ mod bridge {
             } else if click < -2 {
                 Err("недопустимый шаг анимации".into())
             } else if let Some(win) = self.win.clone() {
-                self.command_inner(&win, Some(Req::GotoClick { slide, click }))
+                self.command_inner(&win, Some(Req::GotoClick { gen, slide, click }))
                     .map_err(|error| error.message())
             } else {
                 Err("окно показа не открыто".into())
@@ -3168,37 +3307,113 @@ mod bridge {
             (index, count)
         }
 
-        fn run_step_plan(&self, view: &Disp, plan: super::StepPlan) -> R<()> {
-            use super::StepPlan;
+        fn ensure_generation(&self, gen: u64) -> R<()> {
+            if self.ctx.current.load(Ordering::SeqCst) != gen {
+                return Err(com::io(std::io::Error::other(
+                    "поколение PowerPoint сменилось во время шага"
+                )));
+            }
+            Ok(())
+        }
+
+        fn view_state(view: &Disp) -> R<(usize, Option<i32>, Option<i32>)> {
+            let slide = view
+                .obj("Slide")?
+                .int("SlideIndex")?
+                .max(0) as usize;
+            if slide == 0 {
+                return Err(com::io(std::io::Error::other(
+                    "фактический слайд PowerPoint неизвестен"
+                )));
+            }
+            let (click, count) = Self::click_state(view);
+            Ok((slide, click, count))
+        }
+
+        fn run_step_plan(
+            &self,
+            gen: u64,
+            view: &Disp,
+            target_slide: usize,
+            target_click: i32,
+            plan: super::StepPlan
+        ) -> R<()> {
+            use super::{ClickRange, SequentialGuard, StepPlan};
             match plan {
                 StepPlan::Noop => {}
                 StepPlan::Next(steps) => {
                     for _ in 0..steps {
-                        view.call("Next", &[])?;
+                        self.ensure_generation(gen)?;
+                        let (slide, click, count) = Self::view_state(view)?;
+                        match super::sequential_step_guard(
+                            target_slide,
+                            target_click,
+                            slide,
+                            click,
+                            count,
+                            true
+                        )
+                        .map_err(|error| com::io(std::io::Error::other(error)))?
+                        {
+                            SequentialGuard::Proceed => {
+                                view.call("Next", &[])?;
+                            }
+                            SequentialGuard::Reached => break
+                        }
                     }
                 }
                 StepPlan::Previous(steps) => {
                     for _ in 0..steps {
-                        view.call("Previous", &[])?;
+                        self.ensure_generation(gen)?;
+                        let (slide, click, count) = Self::view_state(view)?;
+                        match super::sequential_step_guard(
+                            target_slide,
+                            target_click,
+                            slide,
+                            click,
+                            count,
+                            false
+                        )
+                        .map_err(|error| com::io(std::io::Error::other(error)))?
+                        {
+                            SequentialGuard::Proceed => {
+                                view.call("Previous", &[])?;
+                            }
+                            SequentialGuard::Reached => break
+                        }
                     }
                 }
-                StepPlan::GotoSlide { slide } => self.goto_normalized(view, slide)?,
-                StepPlan::GotoSlideNext { slide, steps } => {
+                StepPlan::GotoSlide { slide } => {
+                    self.ensure_generation(gen)?;
                     self.goto_normalized(view, slide)?;
-                    // GotoSlide мог сам применить авторские автоэффекты.
-                    let (current, _) = Self::click_state(view);
-                    let remaining = current
-                        .filter(|current| *current >= 0)
-                        .map_or(steps, |current| steps.saturating_sub(current as u32));
-                    for _ in 0..remaining {
-                        view.call("Next", &[])?;
-                    }
                 }
                 StepPlan::GotoSlideClick { slide, click } => {
+                    self.ensure_generation(gen)?;
                     self.goto_normalized(view, slide)?;
+                    let (actual, _, count) = Self::view_state(view)?;
+                    if actual != slide {
+                        return Err(com::io(std::io::Error::other(format!(
+                            "GotoSlide привёл на слайд {actual} вместо {slide}"
+                        ))));
+                    }
+                    match super::absolute_click_range(click, count) {
+                        ClickRange::Ok => {}
+                        ClickRange::Unknown => {
+                            return Err(com::io(std::io::Error::other(
+                                "ClickCount нового слайда неизвестен; абсолютный шаг запрещён"
+                            )));
+                        }
+                        ClickRange::OutOfRange => {
+                            return Err(com::io(std::io::Error::other(format!(
+                                "шаг {click} вне диапазона нового слайда"
+                            ))));
+                        }
+                    }
+                    self.ensure_generation(gen)?;
                     view.call("GotoClick", &[i(click)])?;
                 }
                 StepPlan::GotoClick(click) => {
+                    self.ensure_generation(gen)?;
                     view.call("GotoClick", &[i(click)])?;
                 }
             }
@@ -3253,11 +3468,14 @@ mod bridge {
                 Some(Req::Goto(n)) => {
                     self.goto_normalized(&view, *n)?;
                 }
-                Some(Req::GotoClick { slide, click }) => {
+                Some(Req::GotoClick { gen, slide, click }) => {
                     let current = view.obj("Slide")?.int("SlideIndex")?.max(0) as usize;
                     let (current_click, current_count) = Self::click_state(&view);
                     self.run_step_plan(
+                        *gen,
                         &view,
+                        *slide,
+                        *click,
                         super::step_plan(
                             current,
                             current_click,
