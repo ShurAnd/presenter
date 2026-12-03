@@ -16,7 +16,11 @@ const OPERATOR_VIEWPORT: &str = "operator-window";
 
 pub(crate) struct OperatorState {
     pub(crate) open: bool,
-    materials_open: bool,
+    pub(crate) material_search: String,
+    pub(crate) material_details: Option<u64>,
+    agent_search: String,
+    problems_only: bool,
+    device_details: Option<String>,
     compact_page: usize,
     workspace_left_open: bool,
     workspace_right_open: bool,
@@ -29,13 +33,18 @@ pub(crate) struct OperatorState {
     /// Позиция задаётся один раз при открытии, чтобы окно не уезжало за
     /// нижний край экрана; затем пользователь может двигать его сам.
     positioned: bool,
+    titlebar_dark: Option<bool>,
 }
 
 impl Default for OperatorState {
     fn default() -> Self {
         Self {
             open: false,
-            materials_open: true,
+            material_search: String::new(),
+            material_details: None,
+            agent_search: String::new(),
+            problems_only: false,
+            device_details: None,
             compact_page: 1,
             workspace_left_open: true,
             workspace_right_open: true,
@@ -46,6 +55,7 @@ impl Default for OperatorState {
             scroll_target: None,
             last_target: None,
             positioned: false,
+            titlebar_dark: None,
         }
     }
 }
@@ -263,14 +273,6 @@ fn position_word(kind: Option<crate::material::MaterialKind>) -> &'static str {
     kind.map_or("слайд", crate::material::MaterialKind::position_label)
 }
 
-fn first_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
-    if kind == Some(crate::material::MaterialKind::Pdf) { "Первая страница" } else { "Первый слайд" }
-}
-
-fn previous_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
-    if kind == Some(crate::material::MaterialKind::Pdf) { "Предыдущая страница" } else { "Предыдущий слайд" }
-}
-
 fn next_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
     if kind == Some(crate::material::MaterialKind::Pdf) {
         "Следующая страница"
@@ -334,6 +336,62 @@ fn phase_label(phase: PresentationPhase) -> &'static str {
     }
 }
 
+fn toggle_details(details: &mut Option<String>, id: &str) {
+    *details = if details.as_deref() == Some(id) { None } else { Some(id.to_owned()) };
+}
+
+fn participant_problem(p: &ParticipantView) -> bool {
+    p.video.as_ref().is_some_and(|v| v.state == VideoPhase::Failed || v.mute_error.is_some())
+        || p.error.is_some() || p.transition_error.is_some() || p.transfer_error.is_some()
+        || !p.online || p.locally_closed || p.phase == PresentationPhase::Failed
+        || p.focus == PresentationFocus::Unconfirmed
+        || matches!(p.sync, SlideSyncState::OutOfSync | SlideSyncState::RecoveryFailed | SlideSyncState::Offline)
+        || p.restore.as_ref().is_some_and(|r| matches!(r.outcome,
+            show_coordinator::RestoreOutcome::Impossible | show_coordinator::RestoreOutcome::Unconfirmed | show_coordinator::RestoreOutcome::Unavailable))
+}
+
+fn participant_lamps(p: &ParticipantView, group: Option<&GroupView>) -> Vec<(dashboard::Lamp, Color32, String)> {
+    use dashboard::Lamp;
+    let live = p.online && !p.locally_closed && p.phase == PresentationPhase::Shown;
+    let phase_color = match p.phase {
+        PresentationPhase::Shown if live => ok_text_color(),
+        PresentationPhase::Failed => RED,
+        PresentationPhase::Preparing | PresentationPhase::Starting | PresentationPhase::Closing if p.online => ui_accent(),
+        _ => ui_muted(),
+    };
+    let mut lamps = vec![(Lamp::Show, phase_color, phase_label(p.phase).into())];
+    if p.chairman { lamps.insert(0, (Lamp::Chair, ui_accent(), "Председатель".into())); }
+    if p.transfer_active { lamps.push((Lamp::Transfer, ui_accent(), format!("Передача {}%",p.transfer_percent))); }
+    let focus_label = match p.focus {
+        PresentationFocus::Confirmed => "подтверждён", PresentationFocus::Unconfirmed => "не подтверждён",
+        PresentationFocus::Unknown => "неизвестен", PresentationFocus::NotApplicable => "неприменим",
+    };
+    let focus_color = match p.focus {
+        PresentationFocus::Confirmed if live => ok_text_color(),
+        PresentationFocus::Unconfirmed => warn_text_color(),
+        _ => ui_muted(),
+    };
+    lamps.push((Lamp::Focus, focus_color, format!("Фокус: {focus_label}")));
+    if group.is_some_and(|g| g.kind.is_some_and(material::MaterialKind::supports_navigation)) {
+        lamps.push((Lamp::Sync, if live { sync_color(p.sync) } else { ui_muted() },sync_label(p.sync).into()));
+    }
+    if let Some(target) = group.and_then(|g| g.target_click).filter(|_| p.animation_sync && p.actual_mode == Some(material::DisplayMode::Native)) {
+        let color = match p.click_index {
+            Some(click) if live && click == target && p.sync == SlideSyncState::Synchronized => ok_text_color(),
+            Some(_) if live => warn_text_color(),
+            _ => ui_muted(),
+        };
+        lamps.push((Lamp::Steps,color,format!("Шаг: {}, цель {target}",p.click_index.map_or_else(|| "?".into(), |n| n.to_string()))));
+    }
+    if let Some(video) = &p.video {
+        let color = if video.mute_error.is_some() { RED } else if p.video_muted_pending.is_some() { ui_accent() } else if live && video.muted_confirmed.is_some() { ok_text_color() } else { ui_muted() };
+        let label = match video.muted_confirmed { Some(true) => "Звук выключен", Some(false) => "Звук включён", None => "Звук не подтверждён" };
+        lamps.push((Lamp::Sound,color,label.into()));
+    }
+    if let Some(restore) = &p.restore { lamps.push((Lamp::Restore,restore_color(restore.outcome),restore.detail.clone())); }
+    lamps
+}
+
 fn display_mode_label(mode: crate::material::DisplayMode) -> &'static str {
     match mode {
         crate::material::DisplayMode::Native => "PPTX",
@@ -343,21 +401,19 @@ fn display_mode_label(mode: crate::material::DisplayMode) -> &'static str {
 
 /// Зелёный текст статуса: в тёмной теме светлее, чтобы читаться на фоне панели.
 fn ok_text_color() -> Color32 {
-    Color32::from_rgb(0x6f, 0xd9, 0x8a)
+    theme::tone(Color32::from_rgb(21, 109, 67), Color32::from_rgb(111, 217, 138))
 }
 
 /// Жёлтый/оранжевый текст предупреждения: в тёмной теме светлее.
 pub(crate) fn warn_text_color() -> Color32 {
-    Color32::from_rgb(0xff, 0xc4, 0x5c)
+    theme::tone(Color32::from_rgb(131, 83, 8), Color32::from_rgb(255, 196, 92))
 }
 
 fn sync_color(state: SlideSyncState) -> Color32 {
     match state {
         SlideSyncState::Synchronized => ok_text_color(),
-        SlideSyncState::Pending
-        | SlideSyncState::OutOfSync
-        | SlideSyncState::Recovering
-        | SlideSyncState::WaitingMaterial => warn_text_color(),
+        SlideSyncState::Pending | SlideSyncState::Recovering => ui_accent(),
+        SlideSyncState::OutOfSync | SlideSyncState::WaitingMaterial => warn_text_color(),
         SlideSyncState::RecoveryFailed => RED,
         // Offline и неподтверждённое состояние — серые, цвет всегда дополнен
         // текстовой подписью.
@@ -587,7 +643,7 @@ fn video_phase_color(state: Option<VideoPhase>) -> Color32 {
         Some(VideoPhase::Ready) => ok_text_color(),
         Some(VideoPhase::Playing) => GREEN,
         Some(VideoPhase::Paused | VideoPhase::Stopped | VideoPhase::Ended) => ui_accent(),
-        Some(VideoPhase::Preparing | VideoPhase::Closing) => warn_text_color(),
+        Some(VideoPhase::Preparing | VideoPhase::Closing) => ui_accent(),
         Some(VideoPhase::Failed | VideoPhase::Closed) => RED,
         None => ui_muted(),
     }
@@ -760,20 +816,10 @@ fn fmt_seconds(value: f64) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
-fn fmt_file_size(bytes: u64) -> String {
-    const MIB: f64 = 1024.0 * 1024.0;
-    const KIB: f64 = 1024.0;
-    if bytes as f64 >= MIB {
-        format!("{:.1} МиБ", bytes as f64 / MIB)
-    } else if bytes as f64 >= KIB {
-        format!("{:.0} КиБ", bytes as f64 / KIB)
-    } else {
-        format!("{bytes} Б")
-    }
-}
-
 #[derive(Clone, Default)]
 pub(crate) struct MaterialReadiness {
+    /// Используется тестами и диагностикой выбора материала.
+    #[allow(dead_code)]
     pub(crate) kind: Option<crate::material::MaterialKind>,
     pub(crate) ready: usize,
     pub(crate) total: usize,
@@ -1029,12 +1075,17 @@ impl App {
     }
 
     pub(crate) fn operator_workspace(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
-        if ui.available_width() < 810.0 {
+        let mut close = false;
+        self.operator_panels(ui, view, false, &mut close);
+    }
+
+    fn operator_panels(&mut self, ui: &mut egui::Ui, view: &StateMsg, detached: bool, close: &mut bool) {
+        if ui.available_width() < 960.0 {
             crate::ui_settings::section_tabs(ui, &mut self.operator.compact_page, &["Материалы", "Показ", "Устройства"]);
             match self.operator.compact_page {
                 0 => self.operator_materials_panel(ui, view),
                 2 => self.operator_devices_panel(ui),
-                _ => self.operator_embedded(ui),
+                _ => self.operator_embedded(ui, detached, close),
             }
             return;
         }
@@ -1056,15 +1107,16 @@ impl App {
             }
         });
         ui.add_space(4.0);
+        let workspace_width = ui.available_width();
         let panel_frame = egui::Frame::new()
             .fill(ui_surface())
             .inner_margin(egui::Margin::symmetric(6, 4));
         if self.operator.workspace_left_open {
-            let width = (ui.available_width() * 0.25).clamp(175.0, 250.0);
+            let width = (ui.available_width() * 0.25).clamp(200.0, 370.0);
             egui::SidePanel::left("controller_workspace_materials")
                 .resizable(true)
                 .default_width(width)
-                .width_range(165.0..=340.0)
+                .width_range(185.0..=(workspace_width * 0.35).min(480.0))
                 .frame(panel_frame)
                 .show_inside(ui, |ui| self.operator_materials_panel(ui, view));
         } else {
@@ -1081,11 +1133,11 @@ impl App {
                 });
         }
         if self.operator.workspace_right_open {
-            let width = (ui.available_width() * 0.27).clamp(190.0, 285.0);
+            let width = (ui.available_width() * 0.35).clamp(225.0, 395.0);
             egui::SidePanel::right("controller_workspace_devices")
                 .resizable(true)
                 .default_width(width)
-                .width_range(180.0..=360.0)
+                .width_range(210.0..=(ui.available_width() - 335.0).clamp(210.0,480.0))
                 .frame(panel_frame)
                 .show_inside(ui, |ui| self.operator_devices_panel(ui));
         } else {
@@ -1103,7 +1155,7 @@ impl App {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(4, 0)))
-            .show_inside(ui, |ui| self.operator_embedded(ui));
+            .show_inside(ui, |ui| self.operator_embedded(ui, detached, close));
     }
 
     fn operator_materials_panel(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
@@ -1112,7 +1164,7 @@ impl App {
             ui.label(RichText::new(format!("{}", view.items.len())).size(11.0).color(ui_muted()));
         });
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
             if ui.add(cbutton("Добавить", BLUE)).clicked() {
                 let ctx = ui.ctx().clone();
                 self.add_dialog(&ctx);
@@ -1132,7 +1184,7 @@ impl App {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
             let selected = self.ui.selected.filter(|id| view.items.iter().any(|item| item.id == *id));
             let raster = selected.is_some_and(|id| {
                 view.items.iter().find(|item| item.id == id).is_some_and(|item| {
@@ -1173,13 +1225,13 @@ impl App {
             }
         });
         ui.add_space(3.0);
-        if let Some(id) = self.ui.selected {
-            self.pptx_analysis_details(ui, id);
+        if let Some(elapsed) = self.operator.timer.frozen {
+            ui.label(RichText::new(format!("Завершённый показ: {} · {}", self.operator.timer.material, fmt_duration(elapsed))).small());
         }
         self.list(ui, view);
     }
 
-    fn operator_embedded(&mut self, ui: &mut egui::Ui) {
+    fn operator_embedded(&mut self, ui: &mut egui::Ui, detached: bool, close_window: &mut bool) {
         let group = self.operator_group_view();
         let now = Instant::now();
         let timer = self.operator.timer.elapsed(now).map(fmt_duration).unwrap_or_else(|| "00:00:00".into());
@@ -1191,9 +1243,9 @@ impl App {
         let alert = self.operator_alert_text().map(str::to_owned);
         let size = ui.available_size();
         let layout = operator_layout(size);
-        let short = size.y < 430.0;
+        let short = size.y - layout.header_h < 350.0;
         let thumbs_h = if short { 70.0 } else { layout.thumbs_h.min(104.0) };
-        let mut close_window = false;
+
         egui::TopBottomPanel::top("embedded_operator_header")
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(ui_surface()).inner_margin(egui::Margin::symmetric(8, 4)))
@@ -1201,21 +1253,21 @@ impl App {
                 self.operator_header(
                     ui,
                     group.as_ref(),
-                    &mut close_window,
+                    close_window,
                     &timer,
                     timer_running,
                     &material_name,
                     alert.as_deref(),
                     layout.compact,
-                    false,
+                    detached,
                 );
             });
         let navigable = group
             .as_ref()
             .is_some_and(|group| group.kind.is_some_and(crate::material::MaterialKind::supports_navigation));
         if navigable {
-            let next_w = (size.x * 0.28).clamp(140.0, 230.0).min(size.x * 0.38);
-            let next_h = (size.y * 0.22).clamp(76.0, 130.0);
+            let next_w = (layout.side_w * 0.65).clamp(100.0, 230.0).min(size.x * 0.26);
+            let next_h = layout.next_h.min(130.0);
             egui::SidePanel::right("embedded_operator_next")
                 .resizable(false)
                 .exact_width(next_w)
@@ -1232,7 +1284,7 @@ impl App {
             .is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Video));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(5, 3)))
-            .show_inside(ui, |ui| self.operator_current(ui, group.as_ref(), layout, video_keys));
+            .show_inside(ui, |ui| self.operator_current(ui, group.as_ref(), layout, detached || video_keys));
     }
 
     pub(crate) fn operator_devices_panel(&mut self, ui: &mut egui::Ui) {
@@ -1327,7 +1379,10 @@ impl App {
             self.apply_bulk_display_mode(mode);
         }
         ui.separator();
-        let devices_h = (ui.available_height() - 45.0).clamp(40.0, 360.0);
+        ui.add(egui::TextEdit::singleline(&mut self.operator.agent_search).hint_text("Поиск устройства").desired_width(f32::INFINITY));
+        ui.checkbox(&mut self.operator.problems_only, "Только проблемные");
+        let query = self.operator.agent_search.trim().to_lowercase();
+        let devices_h = (ui.available_height() - 32.0).max(40.0);
         egui::ScrollArea::vertical()
             .id_salt("controller_operator_devices")
             .max_height(devices_h)
@@ -1337,22 +1392,16 @@ impl App {
                     group.participants.iter().find(|participant| participant.agent_id == LOCAL_TARGET)
                 });
                 let local_selected = self.show_control.local_selected();
-                egui::Frame::new()
-                    .fill(if local_participant.is_some() { ui_live() } else { ui_surface() })
-                    .stroke(egui::Stroke::new(1.0_f32, ui_line()))
-                    .corner_radius(8.0)
-                    .inner_margin(7.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let mut selected = local_selected;
-                            if ui.checkbox(&mut selected, "").changed() {
-                                self.show_control.set_local_selected(selected);
-                            }
-                            ui.label(RichText::new("Этот компьютер").strong().color(ui_ink()));
-                            if local_participant.is_some() {
-                                ui.label(RichText::new("в показе").size(9.5).color(ok_text_color()));
-                            }
-                        });
+                if dashboard::matches_name("Этот компьютер", &query)
+                    && (!self.operator.problems_only || local_participant.is_some_and(participant_problem)) {
+                    ui.horizontal(|ui| {
+                        let mut selected = local_selected;
+                        if ui.checkbox(&mut selected, "").changed() { self.show_control.set_local_selected(selected); }
+                        if ui.selectable_label(self.operator.device_details.as_deref() == Some(LOCAL_TARGET), "Этот компьютер").clicked() {
+                            toggle_details(&mut self.operator.device_details, LOCAL_TARGET);
+                        }
+                    });
+                    if self.operator.device_details.as_deref() == Some(LOCAL_TARGET) {
                         let readiness = match selected_item {
                             Some((_, false)) => "материал ещё обрабатывается",
                             Some((Some(crate::material::MaterialKind::Video), true))
@@ -1371,8 +1420,8 @@ impl App {
                         if let Some(error) = local_participant.and_then(|participant| participant.error.as_deref()) {
                             ui.label(RichText::new(error).size(9.5).color(RED));
                         }
-                    });
-                ui.add_space(5.0);
+                    }
+                }
                 if records.is_empty() {
                     ui.label(
                         RichText::new("Нет зарегистрированных Agent. Регистрация — на вкладке «Агенты».")
@@ -1397,7 +1446,7 @@ impl App {
                         .and_then(|status| status.error.clone());
                     let (readiness, readiness_color) = match selected_item {
                         None => ("материал не выбран".to_string(), ui_muted()),
-                        Some((_, false)) => ("материал обрабатывается".to_string(), warn_text_color()),
+                        Some((_, false)) => ("материал обрабатывается".to_string(), ui_accent()),
                         Some((None, _)) => ("формат не распознан".to_string(), warn_text_color()),
                         Some((Some(kind), _)) if !kind.has_remote_runtime() => {
                             (format!("удалённый показ {} недоступен", kind.label()), warn_text_color())
@@ -1448,29 +1497,69 @@ impl App {
                             ("материал готов".into(), ok_text_color())
                         }
                         Some(_) if material.is_some_and(|material| material.file.is_none()) => {
-                            ("подготовка материала".into(), warn_text_color())
+                            ("подготовка материала".into(), ui_accent())
                         }
-                        Some(_) => ("ожидание или передача".into(), warn_text_color()),
+                        Some(_) => ("готовность файла не подтверждена".into(), ui_muted()),
                     };
-                    egui::Frame::new()
-                        .fill(if participating { ui_live() } else { ui_surface() })
-                        .stroke(egui::Stroke::new(1.0_f32, ui_line()))
-                        .corner_radius(8.0)
-                        .inner_margin(7.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let mut selected = self.show_control.selected_targets().contains(&record.agent_id);
-                                if ui.checkbox(&mut selected, "").changed() {
-                                    self.show_control.set_target_selected(&record.agent_id, selected);
+                    let online = record.state == AgentConnectionState::Online;
+                    let problem = (selected_item.is_some() && readiness_color == warn_text_color()) || !online || !record.last_error.is_empty() || readiness_error.is_some()
+                        || readiness_color == RED || participant.is_some_and(participant_problem);
+                    if !dashboard::matches_name(&record.name, &query) || (self.operator.problems_only && !problem) {
+                        continue;
+                    }
+                    let opened = self.operator.device_details.as_deref() == Some(record.agent_id.as_str());
+                    let width = ui.available_width();
+                    let show_mode = !video_ui && (if participating { group.as_ref().and_then(|g| g.kind) } else { selected_item.and_then(|s| s.0) }) == Some(material::MaterialKind::PowerPoint);
+                    let mut lamps = vec![(dashboard::Lamp::Cache, if online { readiness_color } else { ui_muted() }, readiness.clone())];
+                    if let Some(p) = participant {
+                        lamps.extend(participant_lamps(p, group.as_ref()));
+                    }
+                    let has_error = !record.last_error.is_empty() || readiness_error.is_some() || readiness_color == RED
+                        || participant.is_some_and(|p| p.error.is_some() || p.transition_error.is_some() || p.transfer_error.is_some());
+                    if problem { lamps.push((dashboard::Lamp::Error, if has_error { RED } else { warn_text_color() }, "Есть замечания · открыть подробности".into())); }
+                    ui.push_id(&record.agent_id, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut selected = self.show_control.selected_targets().contains(&record.agent_id);
+                            if ui.checkbox(&mut selected, "").changed() {
+                                self.show_control.set_target_selected(&record.agent_id, selected);
+                            }
+                            let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                            let p = ui.painter();
+                            p.rect_filled(row, 3.0, if opened { ui_selected() } else { ui_surface() });
+                            let y = row.center().y;
+                            dashboard::Lamp::Link.paint(p, egui::pos2(row.left()+8.0,y), if online { ok_text_color() } else { ui_muted() });
+                            let mode_w = if show_mode { 37.0 } else { 0.0 };
+                            let count = ((width - 118.0 - mode_w) / 17.0).clamp(1.0, 7.0) as usize;
+                            let icons_x = row.right() - 16.0 - count as f32 * 17.0;
+                            let name_rect = egui::Rect::from_min_max(row.left_top()+egui::vec2(19.0,0.0),egui::pos2(icons_x-mode_w,row.bottom()));
+                            row_label(p, name_rect, &record.name, 12.0, ui_ink(), false);
+                            let columns = [dashboard::Lamp::Cache, dashboard::Lamp::Show, dashboard::Lamp::Focus,
+                                dashboard::Lamp::Sync, dashboard::Lamp::Chair, dashboard::Lamp::Sound, dashboard::Lamp::Steps];
+                            for (i,column) in columns.iter().take(count).enumerate() {
+                                let color = lamps.iter().find(|(lamp,_,_)| lamp == column).map_or(ui_line(), |entry| entry.1);
+                                column.paint(p, egui::pos2(icons_x+8.0+i as f32*17.0,y), color);
+                            }
+                            let (action, color) = if has_error { (dashboard::Lamp::Error, RED) }
+                                else if let Some((lamp,color,_)) = lamps.iter().find(|(lamp,_,_)| matches!(lamp,dashboard::Lamp::Restore | dashboard::Lamp::Transfer)) { (*lamp,*color) }
+                                else { (dashboard::Lamp::Menu,ui_muted()) };
+                            action.paint(p, egui::pos2(row.right()-8.0,y), color);
+                            if show_mode {
+                                let area = egui::Rect::from_center_size(egui::pos2(icons_x-18.0,y),egui::vec2(35.0,24.0));
+                                let label = if selected_mode == material::DisplayMode::Native { "PPTX" } else { "IMG" };
+                                row_label(p,area,label,10.5,ui_accent(),false);
+                                let can_switch = !participant.is_some_and(|p| p.chairman) && (selected_mode == material::DisplayMode::Raster || record.capabilities.supports_raster_show());
+                                if ui.interact(area,ui.id().with("mode"),egui::Sense::click()).on_hover_text("Режим PPTX / IMG").clicked() && can_switch {
+                                    let next = if selected_mode == material::DisplayMode::Native { material::DisplayMode::Raster } else { material::DisplayMode::Native };
+                                    mode_action = Some((record.agent_id.clone(),next,participating));
                                 }
-                                ui.add(
-                                    egui::Label::new(RichText::new(&record.name).strong().color(ui_ink())).truncate(),
-                                )
-                                .on_hover_text(&record.name);
-                                if participating {
-                                    ui.label(RichText::new("в показе").size(9.5).color(ok_text_color()));
-                                }
-                            });
+                            }
+                            let mut tip = format!("{} · {}", record.name, record.state.label());
+                            for (_,_,label) in &lamps { tip.push('\n'); tip.push_str(label); }
+                            if response.on_hover_text(tip).clicked() { toggle_details(&mut self.operator.device_details,&record.agent_id); }
+                        });
+                        if self.operator.device_details.as_deref() != Some(record.agent_id.as_str()) { return; }
+                        ui.label(RichText::new(&record.name).strong());
+                        for (_, color, label) in &lamps { ui.colored_label(*color, label.as_str()); }
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(record.state.label())
@@ -1702,7 +1791,6 @@ impl App {
                                 }
                             });
                         });
-                    ui.add_space(5.0);
                 }
                 if group.as_ref().is_some_and(|group| !group.retired.is_empty()) {
                     ui.collapsing("Прежние показы, ожидающие закрытия", |ui| {
@@ -1992,6 +2080,7 @@ impl App {
             self.operator.open = false;
         }
         if !self.operator.open {
+            self.operator.titlebar_dark = None;
             crate::ppt::set_operator_focus(false);
             return;
         }
@@ -2001,8 +2090,8 @@ impl App {
             .input(|i| i.viewport().monitor_size)
             .unwrap_or(egui::vec2(1600.0, 900.0));
         let size = egui::vec2(
-            (monitor.x * 0.92).clamp(900.0, 1800.0),
-            (monitor.y * 0.90).clamp(500.0, 1000.0),
+            (monitor.x * 0.92).clamp(640.0, 1800.0),
+            (monitor.y * 0.90).clamp(430.0, 1000.0),
         );
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Presentator — режим оператора")
@@ -2041,6 +2130,10 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
+                if self.operator.titlebar_dark != Some(self.cfg.dark)
+                    && theme::apply_operator_titlebar(self.cfg.dark) {
+                    self.operator.titlebar_dark = Some(self.cfg.dark);
+                }
                 self.operator_ui(ctx, &mut close);
                 ctx.request_repaint_after(Duration::from_millis(250));
             },
@@ -2048,6 +2141,7 @@ impl App {
         self.operator.positioned = true;
         if close {
             self.operator.open = false;
+            self.operator.titlebar_dark = None;
             crate::ppt::set_operator_focus(false);
             ctx.send_viewport_cmd_to(
                 egui::ViewportId::from_hash_of(OPERATOR_VIEWPORT),
@@ -2057,115 +2151,10 @@ impl App {
     }
 
     fn operator_ui(&mut self, ctx: &egui::Context, close_window: &mut bool) {
-        let group = self.operator_group_view();
-        let now = Instant::now();
-        let timer = self
-            .operator
-            .timer
-            .elapsed(now)
-            .map(fmt_duration)
-            .unwrap_or_else(|| "00:00:00".into());
-        let timer_running = self.operator.timer.running();
-        let material_name = group
-            .as_ref()
-            .map(|group| group.material.clone())
-            .unwrap_or_else(|| self.operator.timer.material.clone());
-        let alert = self.operator_alert_text().map(str::to_owned);
-        // `screen_rect()` в immediate viewport может ещё отражать корневое окно;
-        // компоновка обязана считаться по фактическому внутреннему размеру
-        // окна оператора в логических точках.
-        let viewport_size = ctx.input(|i| {
-            i.viewport()
-                .inner_rect
-                .map_or_else(|| i.screen_rect.size(), |rect| rect.size())
+        let view = self.view();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.push_id(OPERATOR_VIEWPORT, |ui| self.operator_panels(ui, &view, true, close_window));
         });
-        {
-            use std::sync::atomic::AtomicBool as LogOnce;
-            static LOGGED: LogOnce = LogOnce::new(false);
-            if !LOGGED.swap(true, Ordering::Relaxed) {
-                crate::jlog!(
-                    "[Operator] viewport={:?} screen={:?} monitor={:?}",
-                    viewport_size,
-                    ctx.screen_rect().size(),
-                    ctx.input(|i| i.viewport().monitor_size)
-                );
-            }
-        }
-        let layout = operator_layout(viewport_size);
-        let header_h = layout.header_h + if alert.is_some() { 18.0 } else { 0.0 };
-        // Закрашиваем всю область окна до панелей: это исключает чёрную
-        // полосу/непрокрашенный стык между верхней панелью и содержимым.
-        ctx.layer_painter(egui::LayerId::background())
-            .rect_filled(ctx.screen_rect(), 0.0, ui_bg());
-
-        egui::TopBottomPanel::top("operator_header")
-            .show_separator_line(false)
-            .exact_height(header_h)
-            .frame(
-                egui::Frame::new()
-                    .fill(ui_surface())
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
-            )
-            .show(ctx, |ui| {
-                self.operator_header(
-                    ui,
-                    group.as_ref(),
-                    close_window,
-                    &timer,
-                    timer_running,
-                    &material_name,
-                    alert.as_deref(),
-                    layout.compact,
-                    true,
-                );
-            });
-
-        egui::SidePanel::right("operator_side")
-            .show_separator_line(false)
-            .resizable(true)
-            .default_width(layout.side_w)
-            .width_range(230.0..=460.0)
-            .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(9, 7)))
-            .show(ctx, |ui| {
-                // Следующий слайд закреплён: прокрутка материалов и участников
-                // его не скрывает. Для видео следующего слайда нет.
-                if group.as_ref().is_some_and(|group| {
-                    group.kind != Some(crate::material::MaterialKind::Video)
-                }) {
-                    self.operator_next_preview(ui, group.as_ref(), layout.next_h);
-                    ui.separator();
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("operator_side_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.operator_devices_panel(ui);
-                        ui.separator();
-                        self.operator_materials(ui);
-                    });
-            });
-
-        let show_thumbs = group.as_ref().is_some_and(|group| {
-            group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
-        });
-        if show_thumbs {
-            egui::TopBottomPanel::bottom("operator_thumbs")
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(ui_surface())
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
-                )
-                .exact_height(layout.thumbs_h)
-                .show(ctx, |ui| self.operator_thumbnails(ui, group.as_ref(), layout.thumbs_h));
-        }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(ui_bg())
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
-            )
-            .show(ctx, |ui| self.operator_current(ui, group.as_ref(), layout, true));
     }
 
     /// Компактная шапка: две строки вместо трёх. Технические идентификаторы и
@@ -2393,7 +2382,7 @@ impl App {
                         ui.label(
                             RichText::new(format!("{synced} из {total}"))
                                 .size(11.5)
-                                .color(if synced == total {
+                                .color(if total == 0 { ui_muted() } else if synced == total {
                                     ok_text_color()
                                 } else {
                                     warn_text_color()
@@ -2403,11 +2392,7 @@ impl App {
                     }
                 }
             };
-            if detached {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| controls(ui));
-            } else {
-                controls(ui);
-            }
+            controls(ui);
         });
         if let Some(summary) = group.and_then(|group| restore_summary(&group.participants)) {
             ui.add(
@@ -2416,7 +2401,7 @@ impl App {
         }
         if let Some(alert) = alert {
             ui.add(
-                egui::Label::new(RichText::new(alert).size(10.0).color(RED)).truncate(),
+                egui::Label::new(RichText::new(alert).size(11.0).color(RED)).wrap(),
             )
             .on_hover_text(alert);
         }
@@ -2876,10 +2861,7 @@ impl App {
                 .color(ui_ink()),
         );
         let mut individual_mute = None;
-        egui::ScrollArea::vertical()
-            .id_salt("operator_video_participants")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        ui.push_id("operator_video_participants", |ui| {
                 for participant in group.participants.iter().filter(|participant| !participant.retired) {
                     egui::Frame::new()
                         .fill(if participant.online { ui_surface() } else { ui_surface_alt() })
@@ -3193,7 +3175,9 @@ impl App {
             return;
         };
         if group.kind == Some(crate::material::MaterialKind::Video) {
-            self.operator_video_panel(ui, group, handle_keys);
+            egui::ScrollArea::vertical().id_salt("operator_video_controls_scroll").show(ui, |ui| {
+                self.operator_video_panel(ui, group, handle_keys);
+            });
             return;
         }
         self.operator_preview_status(ui, group);
@@ -3255,50 +3239,17 @@ impl App {
         });
         let target = group.target;
         let total = self.operator_total(group);
-        let mut nav = None;
         let single = group.kind == Some(crate::material::MaterialKind::Image);
+        let nav_allowed = !single
+            && !group.closing
+            && !chairman_active
+            && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
         if single {
             ui.label(RichText::new("Одиночное изображение").size(13.0).strong().color(ui_accent()));
         } else {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let enabled = !group.closing
-                && !chairman_active
-                && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
-            if ui
-                .add_enabled(enabled && target > 1, cbutton("«", GRAY))
-                .on_hover_text(format!("{} (Home)", first_position_title(group.kind)))
-                .clicked()
-            {
-                nav = Some(1);
-            }
-            if ui
-                .add_enabled(enabled && target > 1, cbutton("Назад", BLUE))
-                .on_hover_text(format!("{} (Left, PageUp)", previous_position_title(group.kind)))
-                .clicked()
-            {
-                nav = Some(target.saturating_sub(1).max(1));
-            }
-            if ui
-                .add_enabled(
-                    enabled && total.is_none_or(|total| target < total),
-                    cbutton("Вперёд", BLUE),
-                )
-                .on_hover_text(format!("{} (Right, PageDown, Space)", next_position_title(group.kind)))
-                .clicked()
-            {
-                nav = Some(target.saturating_add(1));
-            }
-            if ui
-                .add_enabled(
-                    enabled && total.is_some_and(|total| target < total),
-                    cbutton("»", GRAY),
-                )
-                .on_hover_text(format!("{} (End)", last_position_title(group.kind)))
-                .clicked()
-            {
-                nav = total;
-            }
+            let enabled = nav_allowed;
             ui.label(
                 RichText::new(format!(
                     "{target} / {}",
@@ -3332,16 +3283,19 @@ impl App {
             }
         });
         }
-        if let Some(number) = nav {
-            self.operator.goto_error = None;
-            self.show_go_to(number);
-        }
         if handle_keys && !chairman_active {
             self.operator_handle_keys_idle(ui.ctx(), group);
         }
         ui.add_space(2.0);
         let frame = ui.available_rect_before_wrap();
-        let (rect, _) = ui.allocate_exact_size(frame.size(), egui::Sense::hover());
+        let show_nav = !single
+            && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
+        let nav_h = if show_nav { 30.0 } else { 0.0 };
+        let preview_h = (frame.height() - nav_h).max(1.0);
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(frame.width(), preview_h),
+            egui::Sense::hover()
+        );
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
         }
@@ -3388,6 +3342,42 @@ impl App {
                 egui::FontId::proportional(14.0),
                 ui_muted(),
             );
+        }
+        if show_nav {
+            let pdf = group.kind == Some(crate::material::MaterialKind::Pdf);
+            let prev_enabled = nav_allowed && (!pdf || target > 1);
+            let next_enabled = nav_allowed
+                && (!pdf || total.is_none_or(|total| target < total));
+            let (mut prev, mut next) = (false, false);
+            ui.allocate_ui_with_layout(
+                egui::vec2(frame.width(), nav_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let button_w = ((frame.width() - gap) / 2.0).clamp(1.0, 36.0);
+                    ui.add_space(((frame.width() - 2.0 * button_w - gap) / 2.0).max(0.0));
+                    if ui
+                        .add_enabled(prev_enabled, cbutton("◀", GRAY))
+                        .on_hover_text("Предыдущий слайд или шаг (Left)")
+                        .clicked()
+                    {
+                        prev = true;
+                    }
+                    if ui
+                        .add_enabled(next_enabled, cbutton("▶", GRAY))
+                        .on_hover_text("Следующий слайд или шаг (Right)")
+                        .clicked()
+                    {
+                        next = true;
+                    }
+                },
+            );
+            if prev {
+                self.presentation_prev();
+            }
+            if next {
+                self.presentation_next();
+            }
         }
     }
 
@@ -3538,125 +3528,7 @@ impl App {
         });
     }
 
-    fn operator_materials(&mut self, ui: &mut egui::Ui) {
-        let open = self.operator.materials_open;
-        let response = egui::CollapsingHeader::new(RichText::new("Материалы").size(13.0))
-            .open(Some(open))
-            .show(ui, |ui| {
-                let items: Vec<(u64, String, usize, crate::material::MaterialKind, Option<u64>, Option<String>)> = self
-                    .session
-                    .items
-                    .iter()
-                    .filter_map(|item| {
-                        let kind = crate::material::MaterialKind::from_name(&item.name)
-                            .or_else(|| crate::material::MaterialKind::from_path(&item.src))?;
-                        let size = (kind == crate::material::MaterialKind::Video)
-                            .then(|| std::fs::metadata(&item.src).ok().map(|meta| meta.len()))
-                            .flatten();
-                        let analysis = self.pptx_analysis_indicator(item.id).map(|(short, _, _)| short);
-                        Some((item.id, item.name.clone(), item.pages, kind, size, analysis))
-                    })
-                    .collect();
-                if items.is_empty() {
-                    ui.label(RichText::new("Нет распознанных материалов").size(11.0).color(ui_muted()));
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("operator_materials_scroll")
-                    .max_height(190.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (id, name, pages, kind, size, analysis) in items {
-                            let selected = self.ui.selected == Some(id);
-                            let detail = if kind.supports_navigation() && pages > 0 {
-                                if kind == crate::material::MaterialKind::Pdf {
-                                    format!("{pages} стр.")
-                                } else {
-                                    format!("{pages} поз.")
-                                }
-                            } else if kind == crate::material::MaterialKind::Video {
-                                size.map_or_else(|| "Видео".into(), |size| format!("Видео · {}", fmt_file_size(size)))
-                            } else {
-                                kind.label().to_string()
-                            };
-                            let analysis = analysis.map(|analysis| format!(" · {analysis}")).unwrap_or_default();
-                            if ui.selectable_label(selected, format!("{name} · {detail}{analysis}")).clicked() {
-                                self.ui.selected = Some(id);
-                            }
-                        }
-                    });
-                let selected = self.ui.selected;
-                if let Some(id) = selected {
-                    let readiness = self.operator_material_readiness(id);
-                    let text = match &readiness {
-                        Some(readiness) if !readiness.kind.is_some_and(crate::material::MaterialKind::has_remote_runtime) => {
-                            format!(
-                                "Удалённый показ формата «{}» пока не реализован",
-                                readiness.kind.map_or("неизвестный", crate::material::MaterialKind::label)
-                            )
-                        }
-                        Some(readiness) if readiness.total == 0 => {
-                            "Устройства для следующего запуска не выбраны".to_string()
-                        }
-                        Some(readiness)
-                            if readiness.kind == Some(crate::material::MaterialKind::Video) =>
-                        {
-                            format!(
-                                "Файл передан и проверен на {} из {} выбранных устройств; готовность проигрывателей появится после запуска",
-                                readiness.ready, readiness.total
-                            )
-                        }
-                        Some(readiness) => format!(
-                            "Готов на {} из {} выбранных устройств",
-                            readiness.ready, readiness.total
-                        ),
-                        None => "Готовность не определена (Fleet-сервер не запущен)".into(),
-                    };
-                    ui.label(RichText::new(text).size(10.0).color(ui_muted()));
-                    if let Some(readiness) = &readiness {
-                        for reason in readiness.reasons.iter().take(4) {
-                            ui.label(RichText::new(reason).size(9.5).color(warn_text_color()));
-                        }
-                        if readiness.reasons.len() > 4 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "…ещё {} причин пропуска",
-                                    readiness.reasons.len() - 4
-                                ))
-                                .size(9.5)
-                                .color(ui_muted()),
-                            );
-                        }
-                    }
-                    let can_start = readiness.as_ref().is_some_and(|readiness| {
-                        readiness.kind.is_some_and(crate::material::MaterialKind::has_remote_runtime)
-                    });
-                    if ui
-                        .add_enabled(can_start, cbutton("Запустить выбранный материал", GREEN))
-                        .on_disabled_hover_text("Этот формат ещё не имеет удалённого runtime")
-                        .clicked()
-                    {
-                        self.fleet_start_presentation(id);
-                    }
-                    self.pptx_analysis_details(ui, id);
-                    // Подробный служебный текст запуска (включая group_id)
-                    // доступен в «Диагностике», а не в рабочей области.
-                } else {
-                    ui.label(RichText::new("Выберите материал, затем запустите его явно").size(10.0).color(ui_muted()));
-                }
-                if let Some((name, elapsed)) = self
-                    .operator
-                    .timer
-                    .frozen
-                    .map(|elapsed| (self.operator.timer.material.clone(), elapsed))
-                {
-                    ui.separator();
-                    ui.label(RichText::new(format!("Завершённый показ: {name} · {}", fmt_duration(elapsed))).size(10.0).color(ui_muted()));
-                }
-            });
-        self.operator.materials_open = !response.fully_closed();
-    }
-
+    #[cfg(test)]
     fn operator_material_readiness(&self, id: u64) -> Option<MaterialReadiness> {
         let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
         self.operator_material_readiness_with_snapshot(id, snapshot.as_ref())
@@ -3900,6 +3772,11 @@ impl App {
             || ctx.wants_keyboard_input()
             || !ctx.input(|i| i.viewport().focused.unwrap_or(true))
         {
+            return;
+        }
+        // Left/Right идут через общую маршрутизацию кнопок; остальные
+        // существующие горячие клавиши обрабатываются ниже.
+        if self.handle_presentation_arrows(ctx) {
             return;
         }
         let action = ctx.input(|i| {
@@ -4590,6 +4467,9 @@ mod tests {
         assert_eq!(participant.sync, SlideSyncState::Synchronized);
         assert_eq!(participant.focus, PresentationFocus::Unconfirmed);
         assert_eq!(view.synced, Some((1, 1)));
+        let lamps = participant_lamps(participant, Some(&view));
+        assert!(lamps.iter().any(|(lamp, color, _)| *lamp == dashboard::Lamp::Focus && *color == warn_text_color()));
+        assert!(lamps.iter().any(|(lamp, color, _)| *lamp == dashboard::Lamp::Sync && *color == ok_text_color()));
     }
 
     #[test]
@@ -4793,8 +4673,12 @@ mod tests {
             screen_rect: Some(rect),
             ..Default::default()
         };
-        let _ = ctx.run(first, |ctx| app.operator_ui(ctx, &mut close));
-        let pos = egui::pos2(356.0, 680.0);
+        let output = ctx.run(first, |ctx| app.operator_ui(ctx, &mut close));
+        let pos = output.shapes.iter().find_map(|shape| {
+            let egui::epaint::Shape::Text(text) = &shape.shape else { return None };
+            let center = text.pos + text.galley.size() * 0.5;
+            (text.galley.job.text == "3" && shape.clip_rect.contains(center)).then_some(center)
+        }).expect("видимая подпись третьей миниатюры");
         let press = egui::RawInput {
             screen_rect: Some(rect),
             events: vec![
@@ -4997,7 +4881,7 @@ mod tests {
     }
 
     #[test]
-    fn timer_and_status_contrast_with_dark_surfaces() {
+    fn timer_and_status_contrast_with_both_palettes() {
         fn channel(value: u8) -> f32 {
             let value = value as f32 / 255.0;
             if value <= 0.039_28 {
@@ -5015,12 +4899,15 @@ mod tests {
             let (a, b) = (luminance(a), luminance(b));
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         }
-        for running in [false, true] {
-            assert!(contrast(timer_color(running), ui_surface()) >= 4.5);
-        }
-        for color in [ok_text_color(), warn_text_color()] {
-            for surface in [ui_surface(), ui_bg()] {
-                assert!(contrast(color, surface) >= 4.5);
+        for dark in [false, true] {
+            theme::configure(&egui::Context::default(), dark);
+            for running in [false, true] {
+                assert!(contrast(timer_color(running), ui_surface()) >= 4.5);
+            }
+            for color in [ok_text_color(), warn_text_color()] {
+                for surface in [ui_surface(), ui_bg()] {
+                    assert!(contrast(color, surface) >= 4.5);
+                }
             }
         }
     }

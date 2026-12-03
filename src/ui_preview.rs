@@ -18,6 +18,10 @@ pub(crate) fn thumb_near(page: usize, cur: usize) -> bool {
 /// Ширина панели увеличения справа от превью и размер клетки крестовины.
 pub(crate) const ZOOM_PANEL_W: f32 = 160.0;
 pub(crate) const ZOOM_CELL: f32 = 28.0;
+/// Общий шаг сетки крестовины и промежуток между «+» и «−».
+const ZOOM_GAP: f32 = 3.0;
+/// Высота трёх рядов крестовины: по ней выравнивается блок «+»/«−».
+const ZOOM_STACK_H: f32 = ZOOM_CELL * 3.0 + ZOOM_GAP * 2.0;
 
 /// Кнопка панели увеличения: синий квадрат, значок рисуем сами строго по центру
 /// (символы шрифта в кнопке стоят неровно, а стрелок в шрифте egui нет вовсе).
@@ -72,9 +76,9 @@ impl App {
         let slot = |ui: &mut egui::Ui, title: String, tex: Option<&egui::TextureHandle>, empty: &str, current: bool| -> egui::Rect {
             ui.vertical(|ui| {
                 let color = if current { ui_ink() } else { ui_muted() };
-                ui.label(RichText::new(title).size(11.0).color(color).strong());
                 // Слайды не 16:9 вписываются в ту же рамку.
                 let frame = egui::vec2(h * 16.0 / 9.0, h);
+                ui.add_sized([frame.x, 14.0], egui::Label::new(RichText::new(title).size(11.0).color(color).strong()).truncate());
                 let (rect, _) = ui.allocate_exact_size(frame, egui::Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(rect, 3.0, ui_bg());
@@ -103,7 +107,7 @@ impl App {
             })
             .inner
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             let page = view.page;
             if kind == KIND_IMAGE {
                 slot(ui, "Изображение".into(), self.render.previews.get(&(id, page)), "готовится…", true);
@@ -113,8 +117,29 @@ impl App {
                     None => slot(ui, "Предыдущий".into(), None, "начало презентации", false),
                 };
                 ui.add_space(GAP);
-                let cur = slot(ui, format!("Сейчас — слайд {}", page + 1), self.render.previews.get(&(id, page)), "готовится…", true);
-                self.media_marks(ui, cur, &view.media);
+                ui.vertical(|ui| {
+                    let frame_w = h * 16.0 / 9.0;
+                    ui.set_width(frame_w);
+                    let cur = slot(ui, format!("Сейчас — слайд {}", page + 1), self.render.previews.get(&(id, page)), "готовится…", true);
+                    self.media_marks(ui, cur, &view.media);
+                    ui.add_space(2.0);
+                    // Навигация локального показа строго под текущей миниатюрой.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(frame_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let gap = ui.spacing().item_spacing.x;
+                            let button_w = ((frame_w - gap) / 2.0).clamp(1.0, 36.0);
+                            ui.add_space(((frame_w - 2.0 * button_w - gap) / 2.0).max(0.0));
+                            if ui.add_sized([button_w, 24.0], cbutton("◀", GRAY)).on_hover_text("Назад (Left)").clicked() {
+                                self.presentation_prev();
+                            }
+                            if ui.add_sized([button_w, 24.0], cbutton("▶", GRAY)).on_hover_text("Вперёд (Right)").clicked() {
+                                self.presentation_next();
+                            }
+                        },
+                    );
+                });
                 ui.add_space(GAP);
                 if page + 1 < view.pages {
                     slot(ui, format!("Далее — слайд {}", page + 2), self.render.previews.get(&(id, page + 1)), "готовится…", false);
@@ -123,7 +148,7 @@ impl App {
                 }
             }
             if zoomable {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| self.zoom_panel(ui, view));
+                self.zoom_panel(ui, view);
             }
         });
     }
@@ -245,14 +270,14 @@ impl App {
         ui.vertical(|ui| {
             ui.set_width(ZOOM_PANEL_W);
             let title = if zoomed { format!("Увеличение — {:.0} %", zoom * 100.0) } else { "Увеличение".into() };
-            ui.label(RichText::new(title).size(12.0).color(if zoomed { ZOOM_FRAME } else { Color32::from_gray(0x77) }).strong());
-            ui.horizontal(|ui| {
+            ui.add_sized([ZOOM_PANEL_W, 14.0], egui::Label::new(RichText::new(title).size(12.0).color(if zoomed { ZOOM_FRAME } else { Color32::from_gray(0x77) }).strong()).truncate());
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                // «+» и «−» столбиком.
+                // «+» и «−» столбиком, по общей высоте с крестовиной.
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
                     // Две кнопки на высоту крестовины (3 клетки и 2 промежутка).
-                    let size = egui::vec2(40.0, (ZOOM_CELL * 3.0 + 3.0) / 2.0);
+                    let size = egui::vec2(40.0, (ZOOM_STACK_H - ZOOM_GAP) / 2.0);
                     if icon_button(ui, size, can_in, |p, c, fg| {
                         let s = egui::Stroke::new(3.0_f32, fg);
                         p.line_segment([c - egui::vec2(8.0, 0.0), c + egui::vec2(8.0, 0.0)], s);
@@ -274,40 +299,56 @@ impl App {
                 });
                 ui.add_space(6.0);
                 // Крестовина: стрелки — сдвиг увеличенного слайда, в центре — снова весь слайд.
-                egui::Grid::new("zoom_pad").spacing([3.0, 3.0]).show(ui, |ui| {
-                    ui.label("");
-                    if arrow_button(ui, 0, up).on_hover_text("Выше (Ctrl+стрелка вверх)").clicked() {
-                        cmd = Some(Cmd::Pan { dx: 0, dy: -1 });
-                    }
-                    ui.label("");
-                    ui.end_row();
-                    if arrow_button(ui, 3, left).on_hover_text("Левее (Ctrl+стрелка влево)").clicked() {
-                        cmd = Some(Cmd::Pan { dx: -1, dy: 0 });
-                    }
-                    // Центр — «весь слайд»: рамка экрана.
-                    if icon_button(ui, egui::vec2(ZOOM_CELL, ZOOM_CELL), zoomed, |p, c, fg| {
-                        p.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(14.0, 10.0)), 1.0, egui::Stroke::new(2.0_f32, fg), egui::StrokeKind::Middle);
-                    })
-                    .on_hover_text("Весь слайд")
-                    .clicked()
-                    {
-                        cmd = Some(Cmd::Zoom { step: 0 });
-                    }
-                    if arrow_button(ui, 1, right).on_hover_text("Правее (Ctrl+стрелка вправо)").clicked() {
-                        cmd = Some(Cmd::Pan { dx: 1, dy: 0 });
-                    }
-                    ui.end_row();
-                    ui.label("");
-                    if arrow_button(ui, 2, down).on_hover_text("Ниже (Ctrl+стрелка вниз)").clicked() {
-                        cmd = Some(Cmd::Pan { dx: 0, dy: 1 });
-                    }
-                    ui.label("");
-                    ui.end_row();
-                });
+                egui::Grid::new("zoom_pad")
+                    .min_col_width(ZOOM_CELL)
+                    .min_row_height(ZOOM_CELL)
+                    .spacing([ZOOM_GAP, ZOOM_GAP])
+                    .show(ui, |ui| {
+                        ui.allocate_exact_size(egui::vec2(ZOOM_CELL, ZOOM_CELL), egui::Sense::hover());
+                        if arrow_button(ui, 0, up).on_hover_text("Выше (Ctrl+стрелка вверх)").clicked() {
+                            cmd = Some(Cmd::Pan { dx: 0, dy: -1 });
+                        }
+                        ui.allocate_exact_size(egui::vec2(ZOOM_CELL, ZOOM_CELL), egui::Sense::hover());
+                        ui.end_row();
+                        if arrow_button(ui, 3, left).on_hover_text("Левее (Ctrl+стрелка влево)").clicked() {
+                            cmd = Some(Cmd::Pan { dx: -1, dy: 0 });
+                        }
+                        // Центр — «весь слайд»: рамка экрана.
+                        if icon_button(ui, egui::vec2(ZOOM_CELL, ZOOM_CELL), zoomed, |p, c, fg| {
+                            p.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(14.0, 10.0)), 1.0, egui::Stroke::new(2.0_f32, fg), egui::StrokeKind::Middle);
+                        })
+                        .on_hover_text("Весь слайд")
+                        .clicked()
+                        {
+                            cmd = Some(Cmd::Zoom { step: 0 });
+                        }
+                        if arrow_button(ui, 1, right).on_hover_text("Правее (Ctrl+стрелка вправо)").clicked() {
+                            cmd = Some(Cmd::Pan { dx: 1, dy: 0 });
+                        }
+                        ui.end_row();
+                        ui.allocate_exact_size(egui::vec2(ZOOM_CELL, ZOOM_CELL), egui::Sense::hover());
+                        if arrow_button(ui, 2, down).on_hover_text("Ниже (Ctrl+стрелка вниз)").clicked() {
+                            cmd = Some(Cmd::Pan { dx: 0, dy: 1 });
+                        }
+                        ui.allocate_exact_size(egui::vec2(ZOOM_CELL, ZOOM_CELL), egui::Sense::hover());
+                        ui.end_row();
+                    });
             });
         });
         if let Some(c) = cmd {
             self.act(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ZOOM_GAP, ZOOM_STACK_H};
+
+    #[test]
+    fn zoom_buttons_and_cross_pad_have_equal_height() {
+        let button_h = (ZOOM_STACK_H - ZOOM_GAP) / 2.0;
+        let buttons = 2.0 * button_h + ZOOM_GAP;
+        assert!((buttons - ZOOM_STACK_H).abs() < 0.01);
     }
 }

@@ -1988,6 +1988,12 @@ fn legacy_classic_config_migrates_to_controller_without_losing_settings() {
     // Отсутствующая настройка и пустое значение означают Controller.
     let missing: crate::Config = serde_json::from_str("{}").unwrap();
     assert_eq!(missing.app_mode, "controller");
+    assert!(!missing.dark);
+    for dark in [false, true] {
+        let config = crate::Config { dark, ..Default::default() };
+        let saved = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<crate::Config>(&saved).unwrap().dark, dark);
+    }
     assert_eq!(AppMode::parse("").unwrap(), AppMode::Controller);
     assert_eq!(AppMode::parse("classic").unwrap(), AppMode::Controller);
     assert_eq!(AppMode::parse("controller").unwrap(), AppMode::Controller);

@@ -12,6 +12,11 @@ impl App {
             egui::ScrollArea::vertical().id_salt(("settings_scroll", self.ui.settings_page)).auto_shrink([false, false]).show(ui, |ui| {
                 match self.ui.settings_page {
                     0 => {
+                        if ui.checkbox(&mut self.cfg.dark, "Тёмная тема").changed() {
+                            theme::configure(ui.ctx(), self.cfg.dark);
+                            apply_titlebar(self.stage.main_hwnd, self.cfg.dark);
+                            self.save_cfg();
+                        }
                         section(ui, "Режим приложения");
                         let current = fleet::AppMode::parse(&self.cfg.app_mode).unwrap_or(fleet::AppMode::Controller);
                         let mut choice = current;

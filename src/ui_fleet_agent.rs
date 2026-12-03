@@ -8,6 +8,8 @@ use fleet::{AgentEvent, AgentLinkState, FleetState};
 pub(crate) struct AgentApp {
     fleet: FleetState,
     settings_open: bool,
+    dark: bool,
+    main_hwnd: isize,
     /// `--auto-connect`: подключиться один раз после старта лабораторного стенда.
     auto_connect_pending: bool,
     /// Кнопки имитации сбоев только при явном `--lab`.
@@ -54,8 +56,9 @@ impl AgentApp {
     /// Создать Agent внутри работающего процесса. При смене режима
     /// `auto_connect` выключен: стартовые CLI-действия не повторяются.
     pub(crate) fn new_with_ctx(ctx: &egui::Context, auto_connect: bool, main_hwnd: isize) -> Self {
-        apply_titlebar(main_hwnd, true);
-        theme::configure(ctx);
+        let dark = load_main_config().dark;
+        apply_titlebar(main_hwnd, dark);
+        theme::configure(ctx, dark);
         let path = fleet::config::settings_path();
         let mut cfg = fleet::config::load_for_profile(&path, false);
         if cfg.ensure_agent_id() {
@@ -75,6 +78,8 @@ impl AgentApp {
         Self {
             fleet: FleetState::new(cfg, Some(path)),
             settings_open: false,
+            dark,
+            main_hwnd,
             auto_connect_pending: auto_connect,
             lab_mode: crate::profile::is_lab(),
             lab_disconnect_at: if crate::profile::is_lab() {
@@ -907,6 +912,15 @@ impl eframe::App for AgentApp {
                 ui.small(env!("CARGO_PKG_VERSION"));
                 if ui.button(if self.settings_open { "К мероприятию" } else { "Настройки" }).clicked() {
                     self.settings_open = !self.settings_open;
+                }
+                if self.settings_open && ui.checkbox(&mut self.dark, "Тёмная тема").changed() {
+                    theme::configure(ctx, self.dark);
+                    apply_titlebar(self.main_hwnd, self.dark);
+                    let mut cfg = load_main_config();
+                    cfg.dark = self.dark;
+                    if let Err(error) = write_main_preference(&cfg) {
+                        self.fleet.agent.status = format!("Не удалось сохранить тему: {error}");
+                    }
                 }
                 if self.settings_open && !self.lab_mode && btn(ui, "Перейти в Controller", GRAY).clicked() {
                     self.request_mode_switch(fleet::AppMode::Controller);

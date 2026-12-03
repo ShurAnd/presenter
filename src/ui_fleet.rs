@@ -3161,6 +3161,37 @@ impl App {
         }
     }
 
+    /// Единая маршрутизация шага назад для кнопок и клавиатуры.
+    /// Активная группа имеет приоритет над независимым локальным показом.
+    pub(crate) fn presentation_prev(&mut self) {
+        if self.show_control.active().is_some() {
+            self.show_prev();
+        } else if self.session.show.is_some() {
+            self.act(Cmd::Prev);
+        }
+    }
+
+    /// Единая маршрутизация шага вперёд для кнопок и клавиатуры.
+    pub(crate) fn presentation_next(&mut self) {
+        if self.show_control.active().is_some() {
+            self.show_next();
+        } else if self.session.show.is_some() {
+            self.act(Cmd::Next);
+        }
+    }
+
+    /// Двойной клик по материалу: выбранные удалённые устройства запускают
+    /// группу, иначе используется обычный локальный показ. Ошибка группы не
+    /// откатывается скрытно в локальный запуск.
+    pub(crate) fn launch_material_from_list(&mut self, id: u64) {
+        self.ui.selected = Some(id);
+        if self.show_control.selected_targets().is_empty() {
+            self.act(Cmd::Open { id });
+        } else {
+            self.fleet_open_selected_presentation();
+        }
+    }
+
     pub(crate) fn show_media(
         &mut self,
         shape_id: i32,

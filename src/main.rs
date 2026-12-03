@@ -36,6 +36,7 @@ mod screen;
 mod show_coordinator;
 mod stage;
 mod theme;
+mod dashboard;
 mod ui;
 #[allow(dead_code)] // Старый транспорт временно сохранён для будущего переноса прикладной логики.
 mod ui_net;
@@ -1068,8 +1069,7 @@ impl App {
         // Если в %APPDATA% настроек ещё нет — берём прежний файл рядом с exe (старые версии хранили их там).
         // Для профиля этот запасной путь отключён: рабочие настройки не копируются.
         let mut cfg: Config = load_main_config();
-        cfg.dark = true;
-        theme::configure(ctx);
+        theme::configure(ctx, cfg.dark);
         // Идемпотентная миграция: classic и отсутствующий режим уже означают
         // Controller; сохраняем каноническое значение в памяти.
         if cfg.app_mode != mode.as_str() {
@@ -2167,17 +2167,18 @@ fn persist_app_mode(mode: fleet::AppMode) {
         return;
     }
     cfg.app_mode = mode.as_str().into();
-    let Ok(text) = serde_json::to_string_pretty(&cfg) else { return };
+    if let Err(error) = write_main_preference(&cfg) {
+        jlog!("Не удалось сохранить режим: {error}");
+    }
+}
+
+fn write_main_preference(cfg: &Config) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
     let path = config_path();
     if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            jlog!("Не удалось сохранить режим: {e}");
-            return;
-        }
+        std::fs::create_dir_all(dir)?;
     }
-    if let Err(e) = config::write_atomic(&path, &text) {
-        jlog!("Не удалось сохранить режим: {e}");
-    }
+    config::write_atomic(&path, &text)
 }
 
 #[cfg(test)]

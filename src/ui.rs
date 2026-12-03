@@ -167,7 +167,7 @@ fn keyboard_button(ui: &mut egui::Ui, on: bool, tip: &str) -> egui::Response {
 /// Единый стиль интерфейса (оставлено для тестов и совместимости).
 #[cfg(test)]
 pub(crate) fn configure_operator_style(ctx: &egui::Context) {
-    crate::theme::configure(ctx);
+    crate::theme::configure(ctx, false);
 }
 
 /// Справка: разделы и строки «что — как».
@@ -265,10 +265,10 @@ pub(crate) fn nav_keys(ctx: &egui::Context, view: &StateMsg, group_active: bool)
                     }
                 }
             } else {
-                if [Key::ArrowRight, Key::ArrowDown, Key::PageDown].iter().any(|k| i.key_pressed(*k)) {
+                if [Key::ArrowDown, Key::PageDown].iter().any(|k| i.key_pressed(*k)) {
                     out.push(Cmd::Next);
                 }
-                if [Key::ArrowLeft, Key::ArrowUp, Key::PageUp, Key::Backspace].iter().any(|k| i.key_pressed(*k)) {
+                if [Key::ArrowUp, Key::PageUp, Key::Backspace].iter().any(|k| i.key_pressed(*k)) {
                     out.push(Cmd::Prev);
                 }
             }
@@ -389,13 +389,13 @@ pub(crate) fn cbutton(text: &str, color: Color32) -> egui::Button<'static> {
         (ui_surface_alt(), ui_ink())
     } else if color == RED {
         (
-            Color32::from_rgb(0x3a, 0x1f, 0x22),
-            Color32::from_rgb(0xff, 0x9a, 0x94),
+            theme::tone(Color32::from_rgb(250, 231, 231),Color32::from_rgb(0x3a, 0x1f, 0x22)),
+            theme::tone(Color32::from_rgb(155, 44, 44),Color32::from_rgb(0xff, 0x9a, 0x94)),
         )
     } else if color == INSERT {
         (
-            Color32::from_rgb(0x3a, 0x2a, 0x12),
-            Color32::from_rgb(0xff, 0xc4, 0x6b),
+            theme::tone(Color32::from_rgb(252, 240, 216),Color32::from_rgb(0x3a, 0x2a, 0x12)),
+            theme::tone(Color32::from_rgb(130, 78, 4),Color32::from_rgb(0xff, 0xc4, 0x6b)),
         )
     } else if color == BLUE {
         (ui_accent(), Color32::WHITE)
@@ -615,10 +615,10 @@ impl App {
         if matches!(view.ppt_focus, PptFocus::Unknown) { return; }
         let (notice, window, can_restore, color) = {
             match &view.ppt_focus {
-                PptFocus::Lost { window } => ("Фокус сменился", Some(window.as_str()), true, Color32::from_rgb(0x3a, 0x1f, 0x22)),
-                PptFocus::Restoring { window } => ("Возвращаем фокус…", Some(window.as_str()), false, Color32::from_rgb(0x3a, 0x2e, 0x14)),
-                PptFocus::RestoreFailed { window } => ("Фокус не восстановлен", Some(window.as_str()), true, Color32::from_rgb(0x3a, 0x1f, 0x22)),
-                PptFocus::Ok => ("С фокусом всё в порядке", None, false, Color32::from_rgb(0x17, 0x30, 0x1c)),
+                PptFocus::Lost { window } => ("Фокус сменился", Some(window.as_str()), true, theme::tone(Color32::from_rgb(250, 231, 231),Color32::from_rgb(0x3a, 0x1f, 0x22))),
+                PptFocus::Restoring { window } => ("Возвращаем фокус…", Some(window.as_str()), false, theme::tone(Color32::from_rgb(252, 240, 216),Color32::from_rgb(0x3a, 0x2e, 0x14))),
+                PptFocus::RestoreFailed { window } => ("Фокус не восстановлен", Some(window.as_str()), true, theme::tone(Color32::from_rgb(250, 231, 231),Color32::from_rgb(0x3a, 0x1f, 0x22))),
+                PptFocus::Ok => ("С фокусом всё в порядке", None, false, theme::tone(Color32::from_rgb(225, 242, 231),Color32::from_rgb(0x17, 0x30, 0x1c))),
                 PptFocus::Unknown => ("Фокус пока не определён", None, false, ui_surface_alt()),
             }
         };
@@ -720,12 +720,6 @@ impl App {
                 if local_independent {
                     ui.separator();
                     ui.label(RichText::new("Независимый локальный показ").size(11.0).color(ui_muted()));
-                    if !local_image && ui.add(cbutton("◀", GRAY)).on_hover_text("Назад в локальном показе").clicked() {
-                        self.act(Cmd::Prev);
-                    }
-                    if !local_image && ui.add(cbutton("▶", GRAY)).on_hover_text("Вперёд в локальном показе").clicked() {
-                        self.act(Cmd::Next);
-                    }
                     if ui.add(cbutton("Закрыть локальный", RED)).clicked() {
                         self.act(Cmd::Close);
                     }
@@ -750,12 +744,6 @@ impl App {
                     self.act(Cmd::Open { id: selected.unwrap().id });
                 }
                 if active {
-                    if !local_image && ui.add(cbutton("◀", GRAY)).on_hover_text("Назад в локальном показе").clicked() {
-                        self.act(Cmd::Prev);
-                    }
-                    if !local_image && ui.add(cbutton("▶", GRAY)).on_hover_text("Вперёд в локальном показе").clicked() {
-                        self.act(Cmd::Next);
-                    }
                     if ui.add(cbutton("Закрыть локальный", RED)).clicked() {
                         self.act(Cmd::Close);
                     }
@@ -1064,6 +1052,9 @@ impl App {
                 matches.then(|| key.strip_prefix("i:")?.parse::<u64>().ok()).flatten()
             })
         });
+        ui.add(egui::TextEdit::singleline(&mut self.operator.material_search)
+            .hint_text("Поиск по названию").desired_width(f32::INFINITY));
+        let query = self.operator.material_search.trim().to_lowercase();
         egui::Frame::new()
             .fill(ui_surface())
             .stroke(egui::Stroke::new(1.0_f32, ui_line()))
@@ -1076,13 +1067,16 @@ impl App {
                     return;
                 }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for it in &view.items {
+                    if !view.items.iter().any(|it| dashboard::matches_name(&it.name, &query)) {
+                        ui.label("Совпадений нет");
+                    }
+                    for it in view.items.iter().filter(|it| dashboard::matches_name(&it.name, &query)) {
                         let is_local_active = view.active == Some(it.id);
                         let is_group_active = group_material_id == Some(it.id);
                         let is_active = is_local_active || is_group_active;
                         let is_sel = self.ui.selected == Some(it.id);
                         let readiness = self.operator_material_readiness_with_snapshot(it.id, sync_view.as_ref());
-                        let (slot, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.0), egui::Sense::click());
+                        let (slot, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
                         let rect = slot.shrink2(egui::vec2(2.0, 2.0));
                         let bg = if is_active {
                             ui_live()
@@ -1091,10 +1085,10 @@ impl App {
                         } else if resp.hovered() {
                             ui_surface_alt()
                         } else {
-                            ui_bg()
+                            ui_surface()
                         };
                         let p = ui.painter();
-                        p.rect_filled(rect, 9.0, bg);
+                        p.rect_filled(rect, 3.0, bg);
                         if is_active || is_sel {
                             p.rect_filled(
                                 egui::Rect::from_min_size(
@@ -1105,35 +1099,44 @@ impl App {
                                 if is_active { GREEN } else { ui_accent() },
                             );
                         }
-                        let badge = egui::Rect::from_min_size(rect.left_top() + egui::vec2(12.0, 15.0), egui::vec2(26.0, 26.0));
-                        p.rect_filled(
-                            badge,
-                            7.0,
-                            if is_active { GREEN } else if is_sel { ui_accent() } else { ui_surface_alt() },
-                        );
-                        p.text(
-                            badge.center(),
-                            egui::Align2::CENTER_CENTER,
-                            match it.kind.as_str() {
-                                KIND_IMAGE => "IMG",
-                                "ВИДЕО" => "VID",
-                                "PDF" => "PDF",
-                                "PPTX" => "PPT",
-                                _ => "FILE",
-                            },
-                            egui::FontId::proportional(10.0),
-                            if is_active || is_sel { Color32::WHITE } else { ui_muted() },
-                        );
                         let is_video = it.kind == "ВИДЕО";
-                        let right = if is_video { 52.0 } else { 12.0 };
-                        let title_rect = egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + 46.0, rect.top() + 6.0),
-                            egui::pos2(rect.right() - right, rect.top() + 25.0),
-                        );
-                        let status_rect = egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + 46.0, rect.top() + 27.0),
-                            egui::pos2(rect.right() - right, rect.bottom() - 5.0),
-                        );
+                        let y = rect.center().y;
+                        let kind = match it.kind.as_str() {
+                            "ВИДЕО" => "VID", KIND_IMAGE => "IMG", "PPTX" => "PPT", "PDF" => "PDF", _ => "FILE",
+                        };
+                        let kind_rect = egui::Rect::from_center_size(egui::pos2(rect.left()+19.0,y),egui::vec2(29.0,20.0));
+                        p.rect_filled(kind_rect, 3.0, ui_surface_alt());
+                        p.text(kind_rect.center(), egui::Align2::CENTER_CENTER, kind, egui::FontId::proportional(10.0), ui_ink());
+                        let menu_rect = egui::Rect::from_center_size(rect.right_center()-egui::vec2(11.0,0.0),egui::vec2(22.0,24.0));
+                        dashboard::Lamp::Menu.paint(p, menu_rect.center(), ui_muted());
+                        let menu = ui.interact(menu_rect,ui.id().with(("details",it.id)),egui::Sense::click()).on_hover_text("Сведения и действия");
+                        if menu.clicked() {
+                            self.operator.material_details = if self.operator.material_details == Some(it.id) { None } else { Some(it.id) };
+                        }
+                        let mut right = menu_rect.left() - if is_video { 25.0 } else { 0.0 };
+                        let count = if it.pages > 0 && !is_video && it.kind != KIND_IMAGE {
+                            it.pages.to_string()
+                        } else if let Some(video) = view.video.as_ref().filter(|video| is_video && is_local_active && video.dur > 0) {
+                            format!("{}:{:02}",video.dur/60,video.dur%60)
+                        } else { String::new() };
+                        if !count.is_empty() {
+                            let text = p.text(egui::pos2(right-2.0,y),egui::Align2::RIGHT_CENTER,count,egui::FontId::proportional(11.0),ui_muted());
+                            right = text.left()-3.0;
+                        }
+                        if let Some(pptx_analysis_app::AnalysisStatus::Ready(analysis)) = self.pptx_analysis.status(it.id) {
+                            use pptx_analysis::MediaKind;
+                            for (lamp,present) in [
+                                (dashboard::Lamp::External,!analysis.external_dependencies.is_empty()),
+                                (dashboard::Lamp::Video,analysis.media_objects.iter().any(|o| o.embedded && o.kind == MediaKind::Video)),
+                                (dashboard::Lamp::Sound,analysis.media_objects.iter().any(|o| o.embedded && o.kind == MediaKind::Audio)),
+                                (dashboard::Lamp::Steps,!analysis.animation_slides.is_empty()),
+                            ] {
+                                if present && right - rect.left() > 116.0 {
+                                    right -= 15.0;
+                                    lamp.paint(p,egui::pos2(right+7.0,y),ui_accent());
+                                }
+                            }
+                        }
                         let (mut info, mut col) = if !it.status.is_empty() {
                             (it.status.clone(), if it.ready || it.status.starts_with("обработка") { ui_muted() } else { RED })
                         } else if let Some(v) = view.video.as_ref().filter(|_| is_local_active) {
@@ -1204,10 +1207,27 @@ impl App {
                         } else {
                             ""
                         };
-                        row_label(p, title_rect, &it.name, 13.5, ui_ink(), false);
-                        row_label(p, status_rect, &format!("{state_label}{info}"), 11.0, col, false);
+                        let lamp = if col == RED { Some(dashboard::Lamp::Error) }
+                            else if sync_view.as_ref().and_then(|s| s.files.get(&format!("i:{}",it.id))).is_some_and(|s| s.active || s.hashing) { Some(dashboard::Lamp::Transfer) }
+                            else if is_active { Some(dashboard::Lamp::Show) }
+                            else { None };
+                        if let Some(lamp) = lamp {
+                            right -= 16.0;
+                            lamp.paint(p,egui::pos2(right+8.0,y),col);
+                        }
+                        if rect.width() >= 500.0 {
+                            let status_rect = egui::Rect::from_min_max(egui::pos2(right-175.0,rect.top()), egui::pos2(right,rect.bottom()));
+                            row_label(p,status_rect,&format!("{state_label}{info}"),11.0,col,false);
+                            right = status_rect.left()-4.0;
+                        }
+                        let type_w = if rect.width() >= 320.0 {
+                            dashboard::Lamp::File.paint(p,egui::pos2(rect.left()+43.0,y),ui_muted());
+                            54.0
+                        } else { 37.0 };
+                        let title_rect = egui::Rect::from_min_max(rect.left_top()+egui::vec2(type_w,0.0),egui::pos2(right,rect.bottom()));
+                        row_label(p,title_rect,&it.name,12.5,ui_ink(),false);
                         if is_video {
-                            let r = egui::Rect::from_center_size(rect.right_center() - egui::vec2(22.0, 0.0), egui::vec2(26.0, 22.0));
+                            let r = egui::Rect::from_center_size(menu_rect.left_center() - egui::vec2(12.0, 0.0), egui::vec2(24.0, 22.0));
                             let icon = ui.interact(r, ui.id().with(("repeat", it.id)), egui::Sense::click());
                             repeat_icon(ui.painter(), r, it.repeat, icon.hovered());
                             let tip = if it.repeat {
@@ -1219,7 +1239,7 @@ impl App {
                                 self.act(Cmd::VideoRepeat { id: it.id, on: !it.repeat });
                             }
                         }
-                        let mut tooltip = it.name.clone();
+                        let mut tooltip = format!("{}\n{state_label}{info}",it.name);
                         if !it.status.is_empty() {
                             tooltip = format!("{tooltip}\n{}", it.status);
                         }
@@ -1239,13 +1259,33 @@ impl App {
                         if let Some((_, _, analysis)) = self.pptx_analysis_indicator(it.id) {
                             tooltip = format!("{tooltip}\nАнализ PowerPoint:\n{analysis}");
                         }
+                        if self.operator.material_details == Some(it.id) {
+                            ui.push_id(("material-actions",it.id), |ui| {
+                                ui.label(tooltip.as_str());
+                                if is_video {
+                                    if let Some(size) = sync_view.as_ref()
+                                        .and_then(|s| s.materials.get(&format!("i:{}", it.id)))
+                                        .and_then(|m| m.file.as_ref()).map(|file| file.size) {
+                                        ui.label(format!("Размер видео: {:.1} МиБ", size as f64 / 1_048_576.0));
+                                    }
+                                }
+                                self.pptx_analysis_details(ui,it.id);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.add_enabled(it.ready,cbutton("Открыть",BLUE)).clicked() { self.act(Cmd::Open { id: it.id }); }
+                                    if ui.button("Вверх").clicked() { self.act(Cmd::Move { id:it.id, up:true }); }
+                                    if ui.button("Вниз").clicked() { self.act(Cmd::Move { id:it.id, up:false }); }
+                                    if ui.button("Удалить").clicked() {
+                                        self.ui.confirm = Some((format!("Удалить «{}» из списка?",it.name),"Удалить",Cmd::Remove { id:it.id }));
+                                    }
+                                });
+                            });
+                        }
                         let resp = resp.on_hover_text(tooltip);
                         if resp.clicked() {
                             self.ui.selected = Some(it.id);
                         }
                         if resp.double_clicked() && it.ready {
-                            self.ui.selected = Some(it.id);
-                            self.act(Cmd::Open { id: it.id });
+                            self.launch_material_from_list(it.id);
                         }
                     }
                 });
@@ -1290,6 +1330,50 @@ impl App {
         });
     }
 
+    /// Общая обработка Left/Right для всех окон: одна клавиша — одна команда.
+    /// Текстовый ввод, модификаторы и автоповтор не перехватываются.
+    pub(crate) fn handle_presentation_arrows(&mut self, ctx: &egui::Context) -> bool {
+        if ctx.wants_keyboard_input() || !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            return false;
+        }
+        if self.show_control.active().is_none() && self.session.show.is_none() {
+            return false;
+        }
+        let direction = ctx.input(|i| {
+            if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.shift {
+                return None;
+            }
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key: egui::Key::ArrowLeft,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if *modifiers == egui::Modifiers::NONE => Some(-1),
+                egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if *modifiers == egui::Modifiers::NONE => Some(1),
+                _ => None
+            })
+        });
+        let Some(direction) = direction else { return false };
+        ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+        });
+        if direction < 0 {
+            self.presentation_prev();
+        } else {
+            self.presentation_next();
+        }
+        true
+    }
+
     pub(crate) fn keys(&mut self, ctx: &egui::Context, view: &StateMsg) {
         if self.ui.confirm.is_some() {
             return;
@@ -1318,6 +1402,7 @@ impl App {
                 && self.show_control.active().is_none_or(|active| {
                     active.kind.is_some_and(material::MaterialKind::supports_navigation)
                 });
+            self.handle_presentation_arrows(ctx);
             for cmd in nav_keys(ctx, view, group_active) {
                 self.act(cmd);
             }
@@ -1436,7 +1521,7 @@ impl App {
             ),
             _ => format!("На сервере версия {theirs}, у вас {ours} — обновите программу на этом компьютере."),
         };
-        let frame = egui::Frame::new().fill(Color32::from_rgb(64, 46, 22)).inner_margin(egui::Margin::symmetric(10, 6));
+        let frame = egui::Frame::new().fill(theme::tone(Color32::from_rgb(251, 240, 218),Color32::from_rgb(64, 46, 22))).inner_margin(egui::Margin::symmetric(10, 6));
         egui::TopBottomPanel::top("version").frame(frame).show(ctx, |ui| {
             // Кнопка справа, текст — в оставшееся место с переносом строк.
             ui.horizontal(|ui| {

@@ -1,54 +1,56 @@
 //! Общая палитра и метрики интерфейсов Controller и Agent.
 use eframe::egui::{self, Color32};
 
-pub(crate) const fn ui_bg() -> Color32 {
-    Color32::from_rgb(15, 23, 42)
+// Both native modes and their immediate viewports paint on the UI thread.
+thread_local! { static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+pub(crate) fn tone(light: Color32, dark: Color32) -> Color32 {
+    if DARK.with(|value| value.get()) { dark } else { light }
 }
 
-pub(crate) const fn ui_nav() -> Color32 {
-    Color32::from_rgb(17, 28, 45)
+pub(crate) fn ui_bg() -> Color32 {
+    tone(Color32::from_rgb(237, 241, 245), Color32::from_rgb(15, 23, 42))
 }
 
-pub(crate) const fn ui_surface() -> Color32 {
-    Color32::from_rgb(22, 34, 51)
+pub(crate) fn ui_nav() -> Color32 {
+    tone(Color32::from_rgb(248, 250, 252), Color32::from_rgb(17, 28, 45))
 }
 
-pub(crate) const fn ui_surface_alt() -> Color32 {
-    Color32::from_rgb(32, 45, 64)
+pub(crate) fn ui_surface() -> Color32 {
+    tone(Color32::from_rgb(255, 255, 255), Color32::from_rgb(22, 34, 51))
 }
 
-pub(crate) const fn ui_ink() -> Color32 {
-    Color32::from_rgb(241, 245, 249)
+pub(crate) fn ui_surface_alt() -> Color32 {
+    tone(Color32::from_rgb(245, 247, 250), Color32::from_rgb(32, 45, 64))
 }
 
-pub(crate) const fn ui_muted() -> Color32 {
-    Color32::from_rgb(148, 163, 184)
+pub(crate) fn ui_ink() -> Color32 {
+    tone(Color32::from_rgb(36, 50, 68), Color32::from_rgb(241, 245, 249))
 }
 
-pub(crate) const fn ui_line() -> Color32 {
-    Color32::from_rgb(51, 65, 85)
+pub(crate) fn ui_muted() -> Color32 {
+    tone(Color32::from_rgb(83, 100, 119), Color32::from_rgb(148, 163, 184))
 }
 
-pub(crate) const fn ui_accent() -> Color32 {
-    Color32::from_rgb(37, 99, 235)
+pub(crate) fn ui_line() -> Color32 {
+    tone(Color32::from_rgb(220, 227, 235), Color32::from_rgb(51, 65, 85))
 }
 
-pub(crate) const fn ui_selected() -> Color32 {
-    Color32::from_rgb(37, 62, 102)
+pub(crate) fn ui_accent() -> Color32 {
+    tone(Color32::from_rgb(39, 99, 182), Color32::from_rgb(37, 99, 235))
 }
 
-pub(crate) const fn ui_live() -> Color32 {
-    Color32::from_rgb(23, 58, 50)
+pub(crate) fn ui_selected() -> Color32 {
+    tone(Color32::from_rgb(231, 240, 255), Color32::from_rgb(37, 62, 102))
+}
+
+pub(crate) fn ui_live() -> Color32 {
+    tone(Color32::from_rgb(228, 243, 234), Color32::from_rgb(23, 58, 50))
 }
 
 /// Тень карточек и всплывающих окон.
 pub(crate) fn ui_shadow() -> egui::epaint::Shadow {
-    egui::epaint::Shadow {
-        offset: [0, 2],
-        blur: 8,
-        spread: 0,
-        color: Color32::from_black_alpha(60),
-    }
+    egui::epaint::Shadow::default()
 }
 
 /// Тёмный заголовок окна Windows. Без него тёмная тема выглядит светлой рамкой.
@@ -80,18 +82,48 @@ pub(crate) fn apply_titlebar(hwnd: isize, dark: bool) {
 #[cfg(not(windows))]
 pub(crate) fn apply_titlebar(_hwnd: isize, _dark: bool) {}
 
+// The secondary viewport has no CreationContext. Resolve only the window
+// owned by this UI thread, including when several lab profiles are running.
+#[cfg(windows)]
+pub(crate) fn apply_operator_titlebar(dark: bool) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumThreadWindows(thread: u32, callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, text: *mut u16, capacity: i32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" { fn GetCurrentThreadId() -> u32; }
+    unsafe extern "system" fn locate(hwnd: isize, data: isize) -> i32 {
+        let mut title = [0_u16; 96];
+        let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+        if title[..len.max(0) as usize].iter().copied().eq("Presentator — режим оператора".encode_utf16()) {
+            unsafe { *(data as *mut isize) = hwnd; }
+            return 0;
+        }
+        1
+    }
+    let mut found = 0_isize;
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), locate, (&mut found as *mut isize) as isize); }
+    if found != 0 { apply_titlebar(found, dark); }
+    found != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_operator_titlebar(_dark: bool) -> bool { true }
+
 /// Единый стиль интерфейса. Вызывается при запуске и при смене темы.
-pub(crate) fn configure(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
+pub(crate) fn configure(ctx: &egui::Context, dark: bool) {
+    DARK.with(|value| value.set(dark));
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.style_mut(|s| {
-        s.spacing.button_padding = egui::vec2(10.0, 6.0);
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.interact_size = egui::vec2(36.0, 30.0);
+        s.spacing.button_padding = egui::vec2(6.0, 3.0);
+        s.spacing.item_spacing = egui::vec2(4.0, 2.0);
+        s.spacing.interact_size = egui::vec2(26.0, 24.0);
         for (kind, size) in [
-            (egui::TextStyle::Body, 14.5),
-            (egui::TextStyle::Button, 14.0),
+            (egui::TextStyle::Body, 13.0),
+            (egui::TextStyle::Button, 13.0),
             (egui::TextStyle::Small, 12.0),
-            (egui::TextStyle::Heading, 21.0),
+            (egui::TextStyle::Heading, 17.0),
         ] {
             s.text_styles.insert(kind, egui::FontId::proportional(size));
         }

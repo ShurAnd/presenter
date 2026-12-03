@@ -1695,7 +1695,7 @@ fn stage7_key_commands(view: &StateMsg, keys: &[egui::Key], modifiers: egui::Mod
 fn ui_keyboard_navigation_next_prev_zoom_and_home_end() {
     let state = stage7_remote_pdf(3, 10);
     let keys = [
-        egui::Key::ArrowRight, egui::Key::ArrowLeft,
+        egui::Key::ArrowDown, egui::Key::ArrowUp,
         egui::Key::Plus, egui::Key::Minus,
         egui::Key::Home, egui::Key::End, egui::Key::Space,
     ];
@@ -1715,7 +1715,7 @@ fn ui_keyboard_navigation_works_for_remote_group_without_local_show() {
     state.active = None;
     let ctx = egui::Context::default();
     let mut raw = egui::RawInput::default();
-    raw.events = [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Home].iter().map(|&key| {
+    raw.events = [egui::Key::ArrowDown, egui::Key::ArrowUp, egui::Key::Home].iter().map(|&key| {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
     }).collect();
     let mut cmds = Vec::new();
@@ -1775,6 +1775,116 @@ fn ui_keyboard_without_active_show_ignores_slide_arrows_and_esc() {
         egui::Key::Escape, egui::Key::Space,
     ], egui::Modifiers::NONE);
     assert!(cmds.is_empty());
+}
+
+fn press_presentation_arrow(app: &mut App, key: egui::Key) -> bool {
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events = vec![egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE
+    }];
+    let mut handled = false;
+    let _ = ctx.run(raw, |ctx| handled = app.handle_presentation_arrows(ctx));
+    handled
+}
+
+#[test]
+fn presentation_arrows_route_group_first_and_one_press_one_step() {
+    let mut group = test_app();
+    group
+        .show_control
+        .start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    assert!(press_presentation_arrow(&mut group, egui::Key::ArrowRight));
+    assert_eq!(
+        group.show_control.active().unwrap().target_slide,
+        crate::material::ShowPosition::Indexed(2),
+        "одно нажатие — один шаг группы"
+    );
+    assert!(press_presentation_arrow(&mut group, egui::Key::ArrowLeft));
+    assert_eq!(
+        group.show_control.active().unwrap().target_slide,
+        crate::material::ShowPosition::Indexed(1)
+    );
+
+    let mut local = test_app();
+    open_pdf(&mut local, 31, 5);
+    assert!(press_presentation_arrow(&mut local, egui::Key::ArrowRight));
+    assert_eq!(local.session.show.as_ref().unwrap().page, 1);
+    assert!(press_presentation_arrow(&mut local, egui::Key::ArrowLeft));
+    assert_eq!(local.session.show.as_ref().unwrap().page, 0);
+}
+
+#[test]
+fn presentation_group_nav_takes_priority_over_independent_local_show() {
+    let mut app = test_app();
+    app.show_control
+        .start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    open_pdf(&mut app, 32, 5);
+    let local_page = app.session.show.as_ref().unwrap().page;
+    app.presentation_next();
+    assert_eq!(
+        app.show_control.active().unwrap().target_slide,
+        crate::material::ShowPosition::Indexed(2)
+    );
+    assert_eq!(app.session.show.as_ref().unwrap().page, local_page);
+}
+
+#[test]
+fn presentation_arrows_do_not_change_slides_while_typing() {
+    let mut app = test_app();
+    open_pdf(&mut app, 33, 5);
+    let ctx = egui::Context::default();
+    let mut text = String::new();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+        });
+    });
+    let mut raw = egui::RawInput::default();
+    raw.events = vec![egui::Event::Key {
+        key: egui::Key::ArrowRight,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE
+    }];
+    let mut handled = false;
+    let _ = ctx.run(raw, |ctx| handled = app.handle_presentation_arrows(ctx));
+    assert!(!handled, "стрелка в поле ввода не является навигацией показа");
+    assert_eq!(app.session.show.as_ref().unwrap().page, 0);
+}
+
+#[test]
+fn list_double_click_uses_local_show_without_selected_remote_targets() {
+    let mut app = test_app();
+    let mut agent = fleet::registry::AgentRecord::new("agent-a", "Agent A");
+    agent.state = fleet::registry::AgentConnectionState::Online;
+    app.fleet.registry.upsert(agent);
+    app.session.items.push(pdf_item(41, 5));
+    app.launch_material_from_list(41);
+    assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(41));
+    assert!(app.show_control.active().is_none());
+}
+
+#[test]
+fn list_double_click_group_error_does_not_fall_back_to_local_show() {
+    let mut app = test_app();
+    app.session.items.push(pdf_item(42, 5));
+    app.show_control.set_target_selected("agent-a", true);
+    app.launch_material_from_list(42);
+    assert!(
+        app.session.show.is_none(),
+        "ошибка группового запуска не должна запускать локальный показ"
+    );
+    assert!(
+        app.ui.status.contains("Fleet-сервер"),
+        "оператор должен видеть причину: {}",
+        app.ui.status
+    );
 }
 
 #[test]
@@ -3380,6 +3490,33 @@ fn redesign_list_distinguishes_selection_from_current_show() {
     assert!(!live.intersects(*next));
     assert_eq!(app.ui.selected, Some(11));
     assert_eq!(view.active, Some(10));
+}
+
+#[test]
+fn gui89_material_rows_fit_at_supported_dpi() {
+    for (width, height) in [(1280.0, 720.0), (1366.0, 768.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
+        for scale in [1.0, 1.25, 1.5] {
+            let mut app = test_app();
+            let mut view = stage7_remote_pdf(0, 3);
+            let first = view.items[0].clone();
+            for id in 11..41 {
+                view.items.push(ItemInfo { id, name: format!("Материал {id}.pdf"), ..first.clone() });
+            }
+            let ctx = app.ctx.clone();
+            configure_operator_style(&ctx);
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width / scale, height / scale));
+            let out = ctx.run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.list(ui, &view));
+            });
+            let mut labels = Vec::new();
+            for shape in &out.shapes { stage20_text_rects(&shape.shape, &mut labels); }
+            let row = |name: &str| labels.iter().find(|(text, _)| text == name).expect("видимая строка").1;
+            let a = row("Материал 11.pdf");
+            let b = row("Материал 12.pdf");
+            assert!((27.0..=30.5).contains(&(b.top() - a.top())));
+            assert!(!a.intersects(b) && rect.contains(a.min) && rect.contains(b.max));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- PptLaunch
