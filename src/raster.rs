@@ -90,6 +90,11 @@ impl RasterPreparation {
         self.prepare_all == Some(item_id)
     }
 
+    /// 6.9: текущий материал, для которого готовятся Raster-слайды.
+    pub fn current_item(&self) -> Option<u64> {
+        self.current_item
+    }
+
     pub fn reset_transport(&mut self) {
         self.published.clear();
     }
@@ -355,6 +360,45 @@ impl RasterPreparation {
             agents,
             last_error: self.last_error.clone(),
         }
+    }
+
+    /// 6.9: готовые проверенные PNG текущей презентации для офлайн-пакета.
+    /// Возвращает только полный набор слайдов; пути принадлежат preview-cache
+    /// и проверяются ещё раз worker-потоком экспорта.
+    pub fn prepared_slides(
+        &self,
+        item_id: u64,
+        preview: &PreviewEngine,
+    ) -> Option<Vec<(RasterSlideMetadata, PathBuf)>> {
+        if self.current_item != Some(item_id) {
+            return None;
+        }
+        if crate::material::MaterialKind::from_name(&preview.material()?.name)
+            != Some(crate::material::MaterialKind::PowerPoint)
+        {
+            return None;
+        }
+        let total = preview.total_slides()?;
+        let mut slides = Vec::with_capacity(total as usize);
+        for slide in 1..=total {
+            let key = preview.raster_key(slide, RASTER_1920X1080_PNG)?;
+            let image = preview.raster_image(&key)?;
+            slides.push((
+                RasterSlideMetadata {
+                    presentation_sha256: image.sha256.clone(),
+                    slide: image.slide,
+                    total_slides: image.total_slides,
+                    profile: key.profile.to_string(),
+                    export_version: key.version,
+                    width: image.width,
+                    height: image.height,
+                    image_sha256: image.image_sha256.clone(),
+                    image_size: image.file_size,
+                },
+                image.path.clone(),
+            ));
+        }
+        Some(slides)
     }
 
     #[allow(dead_code)] // внутренний API готовности для 7.IMG.3

@@ -40,6 +40,12 @@ pub(crate) struct AgentApp {
     cache_clear_reconnect: bool,
     cache_clear_rx: Option<std::sync::mpsc::Receiver<CacheClearOutcome>>,
     cache_clear_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 6.9: фоновый импорт офлайн-пакета/отдельных материалов.
+    cache_import: Option<fleet::offline::ImportJob>,
+    cache_import_progress: Option<fleet::offline::ImportProgress>,
+    cache_import_summary: Option<fleet::offline::ImportSummary>,
+    cache_import_error: String,
+    cache_import_details: bool,
     show: agent_show::AgentShow,
     show_done: Option<std::sync::mpsc::Receiver<()>>,
     show_return: Option<fleet::protocol::ShowReturnState>,
@@ -106,6 +112,11 @@ impl AgentApp {
             cache_clear_reconnect: false,
             cache_clear_rx: None,
             cache_clear_done: None,
+            cache_import: None,
+            cache_import_progress: None,
+            cache_import_summary: None,
+            cache_import_error: String::new(),
+            cache_import_details: false,
             show: agent_show::AgentShow::new(main_hwnd, cache.clone()),
             show_done: None,
             show_return: None,
@@ -128,6 +139,9 @@ impl AgentApp {
         self.disconnect();
         self.auto_connect_pending = false;
         self.lab_disconnect_at = None;
+        if let Some(job) = &self.cache_import {
+            job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if self.show_done.is_none() {
             self.show_done = self.show.stop_async();
         }
@@ -140,6 +154,11 @@ impl AgentApp {
         if let Some(done) = &self.cache_clear_done {
             if !done.load(std::sync::atomic::Ordering::SeqCst) {
                 flags.push(done.clone());
+            }
+        }
+        if let Some(job) = &self.cache_import {
+            if !job.done.load(std::sync::atomic::Ordering::SeqCst) {
+                flags.push(job.done.clone());
             }
         }
         AgentShutdown { flags, show_done: self.show_done.take() }
@@ -265,6 +284,7 @@ impl AgentApp {
             }
         }
         self.poll_cache_clear(ctx);
+        self.poll_cache_import(ctx);
         let chairman_update = if self.fleet.agent.state == AgentLinkState::Connected {
             self.fleet.agent
                 .handle
@@ -334,6 +354,121 @@ impl AgentApp {
 
     /// Очистка кэша выполняется только после остановки Agent (файловые
     /// дескрипторы закрыты) и в отдельном worker-потоке, без mutex в GUI.
+    fn import_cache_files(&mut self) {
+        if self.cache_import.is_some() {
+            return;
+        }
+        let mut exts: Vec<&str> = vec![fleet::offline::PACK_EXTENSION];
+        exts.extend(crate::material::POWERPOINT_EXTS);
+        exts.extend(crate::material::IMAGE_EXTS);
+        exts.extend(crate::material::VIDEO_EXTS);
+        exts.push("pdf");
+        let Some(files) = rfd::FileDialog::new()
+            .add_filter("Пакеты и материалы Presentator", &exts)
+            .pick_files()
+        else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let Some(cache) = self.cache.clone() else {
+            self.cache_import_error = "локальный кэш недоступен".into();
+            return;
+        };
+        self.cache_import_progress = None;
+        self.cache_import_summary = None;
+        self.cache_import_error.clear();
+        self.cache_import_details = false;
+        self.cache_import = Some(fleet::offline::start_import(cache, files));
+        jlog!("[FleetAgent] OFFLINE_IMPORT_STARTED");
+    }
+
+    fn agent_quick_import(&mut self, ui: &mut egui::Ui) {
+        let can = self.cache.is_some() && self.cache_import.is_none();
+        let progress_text = self.cache_import_progress.as_ref().map(|progress| {
+            format!(
+                "Импорт: {} · {} / {} · {}",
+                progress.phase.label(),
+                progress.done,
+                progress.total,
+                size_text(progress.bytes)
+            )
+        });
+        let summary_text = self.cache_import_summary.as_ref().map(|summary| {
+            format!(
+                "Импорт: добавлено {}, уже было {}, не импортировано {}",
+                summary.added, summary.already, summary.failed
+            )
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can, cbutton("Добавить в кэш", BLUE))
+                .on_hover_text("Импорт .presentatorpack или материалов без остановки показа")
+                .clicked()
+            {
+                self.import_cache_files();
+            }
+            if let Some(text) = progress_text {
+                ui.label(RichText::new(text).size(10.5).color(ui_muted()));
+            } else if let Some(text) = summary_text {
+                ui.label(RichText::new(text).size(10.5).color(ui_muted()));
+            }
+        });
+    }
+
+    fn poll_cache_import(&mut self, ctx: &egui::Context) {
+        let mut progress = None;
+        let mut finished = None;
+        if let Some(job) = &self.cache_import {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(fleet::offline::ImportEvent::Progress(update)) => progress = Some(update),
+                    Ok(fleet::offline::ImportEvent::Finished(summary)) => {
+                        finished = Some(summary);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if job.done.load(std::sync::atomic::Ordering::SeqCst) {
+                            self.cache_import_error =
+                                "импорт завершился без результата".into();
+                        }
+                        finished = Some(fleet::offline::ImportSummary::default());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(update) = progress {
+            self.cache_import_progress = Some(update);
+        }
+        if let Some(summary) = finished {
+            self.cache_import = None;
+            self.cache_import_progress = None;
+            if let Some(cache) = &self.cache {
+                let (count, bytes) = cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stats();
+                self.cache_count = count;
+                self.cache_bytes = bytes;
+            }
+            jlog!(
+                "[FleetAgent] OFFLINE_IMPORT_FINISHED added={} already={} failed={} raster={} cancelled={}",
+                summary.added,
+                summary.already,
+                summary.failed,
+                summary.raster_added,
+                summary.cancelled
+            );
+            self.cache_import_summary = Some(summary);
+        }
+        if self.cache_import.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
     fn poll_cache_clear(&mut self, ctx: &egui::Context) {
         if let Some(rx) = self.cache_clear_rx.take() {
             match rx.try_recv() {
@@ -1273,12 +1408,32 @@ impl eframe::App for AgentApp {
                     self.chairman_video_panel(ui);
                     self.chairman_media_panel(ui);
                     self.show_return_panel(ui);
+                    self.agent_quick_import(ui);
                 } else {
                     ui.add_space(8.0);
                     ui_card().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Локальный кэш материалов").size(14.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let can_import = self.cache.is_some()
+                                    && self.cache_import.is_none()
+                                    && !self.cache_clear_requested
+                                    && self.cache_clear_rx.is_none();
+                                if ui
+                                    .add_enabled(can_import, cbutton("Добавить в кэш", BLUE))
+                                    .on_disabled_hover_text(if self.cache_import.is_some() {
+                                        "идёт импорт материалов"
+                                    } else if self.cache.is_none() {
+                                        "локальный кэш недоступен"
+                                    } else if self.cache_clear_requested || self.cache_clear_rx.is_some() {
+                                        "идёт очистка кэша"
+                                    } else {
+                                        "импортировать .presentatorpack или отдельные материалы с флешки"
+                                    })
+                                    .clicked()
+                                {
+                                    self.import_cache_files();
+                                }
                                 let can_clear = self.cache.is_some()
                                     && !self.show.is_active()
                                     && !self.cache_clear_requested
@@ -1303,13 +1458,93 @@ impl eframe::App for AgentApp {
                         });
                         ui.label(
                             RichText::new(if self.cache.is_some() {
-                                format!("Файлов: {} · занято {}", self.cache_count, size_text(self.cache_bytes))
+                                format!(
+                                    "Файлов: {} · занято {} · лимит {}",
+                                    self.cache_count,
+                                    size_text(self.cache_bytes),
+                                    size_text(lab_cache_limit())
+                                )
                             } else {
                                 "Локальный кэш недоступен; приём материалов отключён".to_string()
                             })
                             .size(12.0)
                             .color(ui_muted()),
                         );
+                        if let Some(progress) = &self.cache_import_progress {
+                            ui.add_space(4.0);
+                            let total = progress.total.max(1);
+                            let frac = (progress.done as f32 / total as f32).clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(f32::INFINITY)
+                                    .text(format!(
+                                        "Импорт: {} · {} / {} · {}",
+                                        progress.phase.label(),
+                                        progress.done,
+                                        progress.total,
+                                        size_text(progress.bytes)
+                                    )),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&progress.message)
+                                        .size(10.5)
+                                        .color(ui_muted()),
+                                );
+                                if ui.add(cbutton("Отменить импорт", GRAY)).clicked() {
+                                    if let Some(job) = &self.cache_import {
+                                        job.cancel.store(
+                                            true,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(summary) = &self.cache_import_summary {
+                            let text = format!(
+                                "Импорт: добавлено {}, уже было {}, не импортировано {}{}{}",
+                                summary.added,
+                                summary.already,
+                                summary.failed,
+                                if summary.raster_added > 0 {
+                                    format!(", Raster-слайдов {}", summary.raster_added)
+                                } else {
+                                    String::new()
+                                },
+                                if summary.cancelled { ", отменено" } else { "" }
+                            );
+                            ui.label(RichText::new(text).size(11.5).color(ui_ink()));
+                            if !summary.errors.is_empty() {
+                                if ui
+                                    .add(cbutton(
+                                        if self.cache_import_details {
+                                            "Скрыть подробности"
+                                        } else {
+                                            "Подробности"
+                                        },
+                                        GRAY,
+                                    ))
+                                    .clicked()
+                                {
+                                    self.cache_import_details = !self.cache_import_details;
+                                }
+                                if self.cache_import_details {
+                                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                                        for error in &summary.errors {
+                                            ui.label(
+                                                RichText::new(error)
+                                                    .size(10.0)
+                                                    .color(RED),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        if !self.cache_import_error.is_empty() {
+                            ui.label(RichText::new(&self.cache_import_error).size(11.0).color(RED));
+                        }
                         if let Some((name, sent, total)) = &self.transfer {
                             let frac = if *total == 0 { 0.0 } else { (*sent as f32 / *total as f32).clamp(0.0, 1.0) };
                             ui.add_space(4.0);

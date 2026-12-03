@@ -180,6 +180,7 @@ pub(crate) fn test_app() -> App {
         fleet_last_materials: Vec::new(),
         preview,
         raster,
+        offline: fleet::offline::ExportUi::default(),
         pdf_preview: pdf_preview::PdfPreview::new("hayro"),
         image_preview_generations: HashSet::new(),
         preview_worker,

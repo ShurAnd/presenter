@@ -5,6 +5,7 @@
 //! единственным источником целевого слайда, участников и синхронизации.
 
 use super::*;
+use crate::fleet::offline;
 use crate::fleet::protocol::{
     PresentationFocus, PresentationPhase, VideoControl, VideoPhase, VideoStatus,
 };
@@ -13,6 +14,22 @@ use crate::preview::PreviewState;
 use crate::show_coordinator::{SlideSyncState, LOCAL_TARGET};
 
 const OPERATOR_VIEWPORT: &str = "operator-window";
+
+fn offline_size_text(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} ГиБ", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} МиБ", value / MIB)
+    } else if value >= KIB {
+        format!("{:.0} КиБ", value / KIB)
+    } else {
+        format!("{bytes} Б")
+    }
+}
 
 pub(crate) struct OperatorState {
     pub(crate) open: bool,
@@ -185,7 +202,7 @@ struct OperatorLayout {
 }
 
 fn operator_layout(size: egui::Vec2) -> OperatorLayout {
-    // 900×500 — минимальное окно; компактным считается и 1366×768 при 150 %.
+    // 900x500 — минимальное окно; компактным считается и 1366x768 при 150 %.
     let compact = size.x < 1180.0 || size.y < 720.0;
     let header_h = if compact { 78.0 } else { 66.0 };
     let thumbs_h = (size.y * 0.15).clamp(78.0, 120.0);
@@ -1157,6 +1174,359 @@ impl App {
             .show_inside(ui, |ui| self.operator_embedded(ui, detached, close));
     }
 
+    pub(crate) fn offline_export_open(&mut self, _view: &StateMsg) {
+        let ids: Vec<u64> = self.session.items.iter().map(|item| item.id).collect();
+        self.offline.open(ids.into_iter());
+    }
+
+    fn offline_export_start(&mut self, destination: PathBuf) {
+        if self.offline.job.is_some() || self.offline.pending.is_some() {
+            self.offline.error = Some("экспорт уже выполняется".into());
+            return;
+        }
+        let destination = if destination
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(offline::PACK_EXTENSION))
+        {
+            destination
+        } else {
+            destination.with_extension(offline::PACK_EXTENSION)
+        };
+        self.offline.error = None;
+        self.offline.summary = None;
+        self.offline.progress = None;
+        self.offline.status.clear();
+        let selected = self.offline.selected.clone();
+        let include_original = self.offline.include_original;
+        let include_raster = self.offline.include_raster;
+        if include_raster && !include_original {
+            self.offline.error = Some("Raster-слайды экспортируются вместе с оригиналами".into());
+            return;
+        }
+        let mut materials = Vec::new();
+        let mut raster_ids = Vec::new();
+        let mut warnings = Vec::new();
+        for item in &self.session.items {
+            if !selected.contains(&item.id) {
+                continue;
+            }
+            let kind = crate::material::MaterialKind::from_name(&item.name);
+            if include_original {
+                if kind.is_some_and(|kind| kind.has_remote_runtime()) {
+                    materials.push(offline::ExportMaterial {
+                        name: item.name.clone(),
+                        path: item.src.clone(),
+                    });
+                }
+            }
+            if include_raster && kind == Some(crate::material::MaterialKind::PowerPoint) {
+                raster_ids.push(item.id);
+            }
+            if kind == Some(crate::material::MaterialKind::PowerPoint) {
+                let mut external = item.linked.len();
+                let mut analysis_pending = false;
+                match self.pptx_analysis.status(item.id) {
+                    Some(pptx_analysis_app::AnalysisStatus::Ready(analysis)) => {
+                        external = external.saturating_add(analysis.external_dependencies.len());
+                    }
+                    Some(pptx_analysis_app::AnalysisStatus::Pending)
+                    | Some(pptx_analysis_app::AnalysisStatus::Running)
+                    | None => analysis_pending = true,
+                    _ => {}
+                }
+                if external > 0 {
+                    warnings.push(format!(
+                        "{}: внешних зависимостей — {external}; перенос ссылки на другой компьютер не гарантируется",
+                        item.name
+                    ));
+                }
+                if analysis_pending {
+                    warnings.push(format!(
+                        "{}: анализ PPTX ещё не завершён, внешние зависимости могут быть не учтены",
+                        item.name
+                    ));
+                }
+            }
+        }
+        if materials.is_empty() && raster_ids.is_empty() {
+            self.offline.error = Some("не выбраны поддерживаемые материалы".into());
+            return;
+        }
+        self.offline.dialog = false;
+        if raster_ids.is_empty() {
+            self.offline.job = Some(offline::start_export(
+                destination,
+                offline::ExportRequest { materials, raster: Vec::new(), warnings },
+            ));
+            self.offline.status = "экспорт запущен".into();
+        } else {
+            self.offline.pending = Some(offline::PendingExport {
+                destination,
+                materials,
+                warnings,
+                raster_ids,
+                current_raster: None,
+                raster_sets: Vec::new(),
+            });
+            self.offline.status = "подготовка растровых слайдов".into();
+        }
+    }
+
+    pub(crate) fn offline_export_window(&mut self, ctx: &egui::Context) {
+        if !self.offline.dialog {
+            return;
+        }
+        let items: Vec<(u64, String, bool)> = self
+            .session
+            .items
+            .iter()
+            .map(|item| {
+                let external = match self.pptx_analysis.status(item.id) {
+                    Some(pptx_analysis_app::AnalysisStatus::Ready(analysis)) => {
+                        !analysis.external_dependencies.is_empty()
+                    }
+                    _ => false,
+                } || !item.linked.is_empty();
+                (item.id, item.name.clone(), external)
+            })
+            .collect();
+        let mut close = false;
+        let mut start = false;
+        let mut select_all = false;
+        let mut select_current = false;
+        let mut clear = false;
+        egui::Window::new("Экспорт пакета материалов")
+            .collapsible(false)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Пакет .presentatorpack содержит только материалы и Raster-метаданные. \
+                         Токены, сертификаты и настройки не включаются.",
+                    )
+                    .size(11.0)
+                    .color(ui_muted()),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Все").clicked() {
+                        select_all = true;
+                    }
+                    if ui.button("Выбранный в списке").clicked() {
+                        select_current = true;
+                    }
+                    if ui.button("Снять").clicked() {
+                        clear = true;
+                    }
+                });
+                ui.checkbox(&mut self.offline.include_original, "Оригинальные материалы (Native)");
+                ui.add_enabled(
+                    self.offline.include_original,
+                    egui::Checkbox::new(
+                        &mut self.offline.include_raster,
+                        "Растровые слайды для режима «Картинки»",
+                    ),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (id, name, external) in &items {
+                        let mut checked = self.offline.selected.contains(id);
+                        let label = if *external {
+                            format!("{name}  ⚠ внешние ссылки")
+                        } else {
+                            name.clone()
+                        };
+                        if ui.checkbox(&mut checked, label).changed() {
+                            if checked {
+                                self.offline.selected.insert(*id);
+                            } else {
+                                self.offline.selected.remove(id);
+                            }
+                        }
+                    }
+                });
+                let external_selected = items
+                    .iter()
+                    .filter(|(id, _, external)| *external && self.offline.selected.contains(id))
+                    .count();
+                if external_selected > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Внешние зависимости: {external_selected}. Перенос ссылки на другой компьютер не гарантируется."
+                        ))
+                        .size(10.5)
+                        .color(INSERT),
+                    );
+                }
+                if !self.offline.selected.is_empty() && self.offline.include_raster {
+                    let pptx = self
+                        .session
+                        .items
+                        .iter()
+                        .filter(|item| self.offline.selected.contains(&item.id))
+                        .filter(|item| {
+                            crate::material::MaterialKind::from_name(&item.name)
+                                == Some(crate::material::MaterialKind::PowerPoint)
+                        })
+                        .count();
+                    ui.label(
+                        RichText::new(format!(
+                            "Будет подготовлено Raster: {pptx} презентаций (все слайды)."
+                        ))
+                        .size(10.5)
+                        .color(ui_muted()),
+                    );
+                }
+                if let Some(error) = &self.offline.error {
+                    ui.label(RichText::new(error).size(11.0).color(RED));
+                }
+                ui.horizontal(|ui| {
+                    let can = !self.offline.selected.is_empty()
+                        && (self.offline.include_original || self.offline.include_raster)
+                        && (self.offline.include_original || !self.offline.include_raster)
+                        && self.offline.job.is_none()
+                        && self.offline.pending.is_none();
+                    if ui.add_enabled(can, cbutton("Экспортировать", BLUE)).clicked() {
+                        start = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if select_all {
+            self.offline.selected = items.iter().map(|(id, _, _)| *id).collect();
+        }
+        if select_current {
+            if let Some(id) = self.ui.selected {
+                self.offline.selected.insert(id);
+            }
+        }
+        if clear {
+            self.offline.selected.clear();
+        }
+        if close {
+            self.offline.dialog = false;
+        }
+        if start {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Пакет материалов Presentator", &[offline::PACK_EXTENSION])
+                .set_file_name(format!("materials.{}", offline::PACK_EXTENSION))
+                .save_file()
+            {
+                self.offline_export_start(path);
+            }
+        }
+    }
+
+    pub(crate) fn offline_export_tick(&mut self, ctx: &egui::Context) {
+        let mut finished = None;
+        let mut progress = None;
+        if let Some(job) = &self.offline.job {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(offline::ExportEvent::Progress(update)) => progress = Some(update),
+                    Ok(offline::ExportEvent::Finished(result)) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if job.done.load(std::sync::atomic::Ordering::SeqCst) {
+                            finished = Some(Err("экспорт завершился без результата".into()));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(update) = progress {
+            self.offline.progress = Some(update);
+        }
+        if let Some(result) = finished {
+            self.offline.job = None;
+            self.offline.progress = None;
+            match result {
+                Ok(summary) => {
+                    let mut text = format!(
+                        "Пакет готов: {} · {} материалов, {} объектов, {} Raster-слайдов · {}",
+                        summary.path.display(),
+                        summary.materials,
+                        summary.objects,
+                        summary.raster_slides,
+                        offline_size_text(summary.bytes)
+                    );
+                    if !summary.warnings.is_empty() {
+                        text.push_str(&format!(" · предупреждений: {}", summary.warnings.len()));
+                    }
+                    self.offline.status = text;
+                    self.offline.summary = Some(summary);
+                    self.offline.error = None;
+                }
+                Err(error) => {
+                    self.offline.status.clear();
+                    self.offline.error = Some(error);
+                }
+            }
+        }
+
+        let mut pending = match self.offline.pending.take() {
+            Some(pending) => pending,
+            None => {
+                if self.offline.job.is_some() || self.offline.pending.is_some() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                return;
+            }
+        };
+        if let Some(id) = pending.current_raster {
+            if self.raster.current_item() != Some(id) {
+                // Экспорт имеет приоритет: возвращаем подготовку к выбранной
+                // презентации, если оператор переключил предпросмотр.
+                self.raster_prepare_item(id);
+            }
+            if let Some(slides) = self.raster.prepared_slides(id, &self.preview) {
+                if let Some((first, _)) = slides.first() {
+                    pending.raster_sets.push(offline::ExportRasterSet {
+                        profile: first.profile.clone(),
+                        export_version: first.export_version,
+                        total_slides: first.total_slides,
+                        slides,
+                    });
+                }
+                pending.current_raster = None;
+            }
+        }
+        if pending.current_raster.is_none() {
+            if let Some(id) = pending.raster_ids.pop() {
+                pending.current_raster = Some(id);
+                self.raster_prepare_item(id);
+            }
+        }
+        if pending.current_raster.is_none() && pending.raster_ids.is_empty() {
+            self.offline.job = Some(offline::start_export(
+                pending.destination.clone(),
+                offline::ExportRequest {
+                    materials: pending.materials,
+                    raster: pending.raster_sets,
+                    warnings: pending.warnings,
+                },
+            ));
+            self.offline.status = "упаковка пакета".into();
+        } else {
+            self.offline.progress = Some(offline::ExportProgress {
+                phase: offline::ExportPhase::Raster,
+                done: pending.raster_sets.len(),
+                total: pending.raster_sets.len() + pending.raster_ids.len() + 1,
+                bytes: 0,
+                message: "подготовка растровых слайдов".into(),
+            });
+            self.offline.pending = Some(pending);
+        }
+        if self.offline.job.is_some() || self.offline.pending.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
     fn operator_materials_panel(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Материалы").size(15.0).strong().color(ui_ink()));
@@ -1167,6 +1537,13 @@ impl App {
             if ui.add(cbutton("Добавить", BLUE)).clicked() {
                 let ctx = ui.ctx().clone();
                 self.add_dialog(&ctx);
+            }
+            if ui
+                .add_enabled(!view.items.is_empty(), cbutton("Экспорт пакета", GRAY))
+                .on_hover_text("Офлайн-пакет материалов для импорта на Agent")
+                .clicked()
+            {
+                self.offline_export_open(view);
             }
             let selected = self.ui.selected.and_then(|id| view.items.iter().find(|item| item.id == id));
             let remote = selected.is_some_and(|item| {
@@ -1223,6 +1600,37 @@ impl App {
                 );
             }
         });
+        if self.offline.pending.is_some() || self.offline.job.is_some() {
+            let hint = self
+                .offline
+                .progress
+                .as_ref()
+                .map(|progress| progress.message.clone())
+                .unwrap_or_default();
+            let text = if let Some(progress) = &self.offline.progress {
+                format!(
+                    "Экспорт: {} · {} / {} · {}",
+                    progress.phase.label(),
+                    progress.done,
+                    progress.total,
+                    offline_size_text(progress.bytes)
+                )
+            } else {
+                "Экспорт: подготовка…".to_string()
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(text).size(10.5).color(ui_muted()))
+                    .on_hover_text(hint);
+                if ui.add(cbutton("Отменить экспорт", GRAY)).clicked() {
+                    self.offline.cancel();
+                }
+            });
+        }
+        if let Some(error) = &self.offline.error {
+            ui.label(RichText::new(error).size(10.5).color(RED));
+        } else if !self.offline.status.is_empty() && self.offline.job.is_none() {
+            ui.label(RichText::new(&self.offline.status).size(10.5).color(ui_muted()));
+        }
         ui.add_space(3.0);
         if let Some(elapsed) = self.operator.timer.frozen {
             ui.label(RichText::new(format!("Завершённый показ: {} · {}", self.operator.timer.material, fmt_duration(elapsed))).small());
@@ -2083,7 +2491,7 @@ impl App {
             crate::ppt::set_operator_focus(false);
             return;
         }
-        // Окно подстраивается под монитор в точках: при 1280×720 и масштабе
+        // Окно подстраивается под монитор в точках: при 1280x720 и масштабе
         // Windows 125–150 % минимальный размер ещё помещается на экран.
         let monitor = ctx
             .input(|i| i.viewport().monitor_size)

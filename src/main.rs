@@ -982,6 +982,8 @@ struct App {
     preview: preview::PreviewEngine,
     /// Подготовка и публикация производных PNG для Fleet (7.IMG.2).
     raster: raster::RasterPreparation,
+    /// 6.9: офлайн-пакеты материалов.
+    offline: fleet::offline::ExportUi,
     pdf_preview: pdf_preview::PdfPreview,
     /// Поколения, открытые веткой статического изображения (6.3), без COM/PDF.
     image_preview_generations: HashSet<u64>,
@@ -1318,6 +1320,7 @@ impl App {
             fleet_last_materials: Vec::new(),
             preview,
             raster,
+            offline: fleet::offline::ExportUi::default(),
             pdf_preview,
             image_preview_generations: HashSet::new(),
             preview_worker,
@@ -1457,6 +1460,11 @@ impl App {
         if let Some(done) = self.pdf_preview.stop_async() {
             barrier.add_done("PreviewPdfRenderer", done);
         }
+        self.offline.pending = None;
+        if let Some(job) = &self.offline.job {
+            job.cancel.store(true, Ordering::SeqCst);
+            barrier.add_flag("OfflineExport", job.done.clone());
+        }
 
         let t = Instant::now();
         self.fleet_recovery_flush();
@@ -1543,6 +1551,10 @@ impl App {
         let preview_ctx = self.ctx.clone();
         self.preview_dispatch(&preview_ctx, preview_actions);
         self.preview_worker.stop();
+        if let Some(job) = &self.offline.job {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        self.offline.pending = None;
         self.fleet_recovery_flush();
         self.close_show();
         self.act(Cmd::AudioStop);
@@ -1605,6 +1617,7 @@ impl eframe::App for App {
         self.show_control_tick();
         self.fleet_recovery_state_tick(Instant::now());
         self.operator_tick(Instant::now());
+        self.offline_export_tick(ctx);
         #[cfg(feature = "stage761-test-driver")]
         stage761_test_driver::tick(self);
         if self.mode == fleet::AppMode::Agent {
@@ -1661,6 +1674,7 @@ impl eframe::App for App {
         }
         self.help_window(ctx);
         self.fleet_recovery_window(ctx);
+        self.offline_export_window(ctx);
         egui::TopBottomPanel::bottom("bottom").frame(margin).show(ctx, |ui| self.bottom_bar(ui, &view));
         // Во время группового показа основной предпросмотр находится в центре
         // рабочего места; старая панель остаётся для независимого локального показа.
