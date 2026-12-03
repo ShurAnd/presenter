@@ -222,6 +222,15 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- 7.6 завершил комплексные аварийные испытания: A–I — 98 PASS, 0 FAIL, 14 SKIP
+  (112 сценариев, включая C-AGENT); C01–C12, C-AGENT и G15 остаются на
+  физическую приёмку. Исправлены проверка относительного
+  z-order O75-01, ожидание `Closed` в native PPT-тесте и нулевая длительность
+  MFPlay в такте Ready. Выполнены 24 PPT + 24 libmpv + 12 MFPlay Open/Close и
+  60 PDF rounds. Полный `cargo test` остаётся FAILED (1421 passed, 1 failed,
+  47 ignored) из-за известного нестабильного Vinteo `cancel_during_main_prevents_params`;
+  2/2 isolated повтора PASS не отменяют исходный FAIL. Protocol 4, `.fleet` 2 и
+  3.2.0 сохранены. Подробности — `docs/design/STAGE7_6_PROGRESS.md`.
 - 8.9.8 учитывает шаги анимаций в доступности ◀/▶: общая
   `material::navigation_availability`, локальный `PptClickState` с привязкой к
   поколению и слайду, групповое состояние из `ShowCoordinator`. На первом и
