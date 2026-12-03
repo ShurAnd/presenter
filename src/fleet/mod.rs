@@ -10,6 +10,7 @@ pub mod config;
 pub mod controller;
 pub mod enrollment;
 pub mod lab;
+pub mod offline;
 pub mod protocol;
 pub mod recovery;
 pub mod raster;
