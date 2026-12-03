@@ -79,6 +79,102 @@ pub struct Media {
     pub rect: [f32; 4],
 }
 
+/// 6.7.6: видимая навигация. `Next`/`Previous` воспроизводят авторские
+/// эффекты; абсолютный GotoClick оставлен для неизвестной позиции, сброса и
+/// служебного «после всех анимаций».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepPlan {
+    Noop,
+    Next(u32),
+    Previous(u32),
+    GotoSlide { slide: usize },
+    GotoSlideNext { slide: usize, steps: u32 },
+    GotoSlideClick { slide: usize, click: i32 },
+    GotoClick(i32)
+}
+
+fn step_plan(
+    current_slide: usize,
+    current_click: Option<i32>,
+    current_count: Option<i32>,
+    target_slide: usize,
+    target_click: i32
+) -> StepPlan {
+    if target_slide != current_slide {
+        if target_click < 0 {
+            return StepPlan::GotoSlideClick {
+                slide: target_slide,
+                click: target_click
+            };
+        }
+        if target_click == 0 {
+            return StepPlan::GotoSlide { slide: target_slide };
+        }
+        return StepPlan::GotoSlideNext {
+            slide: target_slide,
+            steps: target_click as u32
+        };
+    }
+    if target_click < 0 {
+        return StepPlan::GotoClick(target_click);
+    }
+    if target_click == 0 {
+        return match current_click {
+            Some(0) => StepPlan::Noop,
+            _ => StepPlan::GotoClick(0)
+        };
+    }
+    let Some(current) = current_click else {
+        return StepPlan::GotoClick(target_click);
+    };
+    if current == target_click {
+        return StepPlan::Noop;
+    }
+    if current_count.is_some_and(|count| target_click > count) {
+        return StepPlan::GotoClick(target_click);
+    }
+    if current_count.is_none() && target_click > current {
+        // Без подтверждённого ClickCount нельзя отличить шаги от перехода на
+        // следующий слайд; используем абсолютный механизм.
+        return StepPlan::GotoClick(target_click);
+    }
+    if target_click > current {
+        StepPlan::Next((target_click - current) as u32)
+    } else {
+        StepPlan::Previous((current - target_click) as u32)
+    }
+}
+
+#[cfg(test)]
+mod step_plan_tests {
+    use super::{step_plan, StepPlan};
+
+    #[test]
+    fn adjacent_steps_use_next_and_previous_not_gotoclick() {
+        assert_eq!(step_plan(2, Some(1), Some(3), 2, 2), StepPlan::Next(1));
+        assert_eq!(step_plan(2, Some(2), Some(3), 2, 1), StepPlan::Previous(1));
+        assert_eq!(step_plan(2, Some(1), Some(3), 2, 3), StepPlan::Next(2));
+        assert_eq!(step_plan(2, Some(3), Some(3), 2, 1), StepPlan::Previous(2));
+        assert_eq!(step_plan(2, Some(1), Some(3), 2, 1), StepPlan::Noop);
+    }
+
+    #[test]
+    fn absolute_and_slide_steps_keep_existing_semantics() {
+        assert_eq!(step_plan(2, Some(1), Some(3), 2, 0), StepPlan::GotoClick(0));
+        assert_eq!(step_plan(2, None, Some(3), 2, 2), StepPlan::GotoClick(2));
+        assert_eq!(step_plan(1, Some(0), Some(0), 2, 0), StepPlan::GotoSlide { slide: 2 });
+        assert_eq!(
+            step_plan(1, Some(0), Some(2), 2, 2),
+            StepPlan::GotoSlideNext { slide: 2, steps: 2 }
+        );
+        assert_eq!(
+            step_plan(3, Some(0), Some(0), 2, -2),
+            StepPlan::GotoSlideClick { slide: 2, click: -2 }
+        );
+        assert_eq!(step_plan(2, Some(1), Some(3), 2, 5), StepPlan::GotoClick(5));
+    }
+}
+
 /// Запросы к потоку моста.
 enum Req {
     Open { sid: u64, path: PathBuf, windowed: bool, monitor: String, slides: Option<PathBuf>, width: u32 },
@@ -2896,6 +2992,11 @@ mod bridge {
             let ss = pres.obj("SlideShowSettings")?;
             // 1 — докладчиком (на весь экран), 2 — в окне.
             ss.put("ShowType", i(if windowed { 2 } else { 1 }))?;
+            // 6.7.6: не отключать авторские анимации при запуске показа.
+            Self::soft(
+                "PowerPoint не подтвердил ShowWithAnimation; анимации остаются на усмотрение PowerPoint",
+                ss.put("ShowWithAnimation", i(-1))
+            );
             Self::soft("не удалось выключить режим докладчика — на экране показа может появиться панель докладчика", ss.put("ShowPresenterView", i(0)));
             let win = ss.obj("Run")?;
             // Run создаёт окно slideshow сразу; скрываем его до готовности сцены,
@@ -3067,6 +3168,43 @@ mod bridge {
             (index, count)
         }
 
+        fn run_step_plan(&self, view: &Disp, plan: super::StepPlan) -> R<()> {
+            use super::StepPlan;
+            match plan {
+                StepPlan::Noop => {}
+                StepPlan::Next(steps) => {
+                    for _ in 0..steps {
+                        view.call("Next", &[])?;
+                    }
+                }
+                StepPlan::Previous(steps) => {
+                    for _ in 0..steps {
+                        view.call("Previous", &[])?;
+                    }
+                }
+                StepPlan::GotoSlide { slide } => self.goto_normalized(view, slide)?,
+                StepPlan::GotoSlideNext { slide, steps } => {
+                    self.goto_normalized(view, slide)?;
+                    // GotoSlide мог сам применить авторские автоэффекты.
+                    let (current, _) = Self::click_state(view);
+                    let remaining = current
+                        .filter(|current| *current >= 0)
+                        .map_or(steps, |current| steps.saturating_sub(current as u32));
+                    for _ in 0..remaining {
+                        view.call("Next", &[])?;
+                    }
+                }
+                StepPlan::GotoSlideClick { slide, click } => {
+                    self.goto_normalized(view, slide)?;
+                    view.call("GotoClick", &[i(click)])?;
+                }
+                StepPlan::GotoClick(click) => {
+                    view.call("GotoClick", &[i(click)])?;
+                }
+            }
+            Ok(())
+        }
+
         fn goto_normalized(&self, view: &Disp, number: usize) -> R<()> {
             let state = view.int("State").unwrap_or(1);
             if matches!(state, 3 | 4 | 5) {
@@ -3117,22 +3255,17 @@ mod bridge {
                 }
                 Some(Req::GotoClick { slide, click }) => {
                     let current = view.obj("Slide")?.int("SlideIndex")?.max(0) as usize;
-                    if current != *slide {
-                        // GotoSlide проверяет State и фактический SlideIndex и
-                        // сбрасывает обычные анимации в начальное состояние.
-                        self.goto_normalized(&view, *slide)?;
-                    }
-                    if *click >= 0 {
-                        // На том же слайде GotoSlide не нужен; GotoClick(0)
-                        // возвращает к началу, GotoClick(n) — к шагу n.
-                        if *click > 0 || current == *slide {
-                            view.call("GotoClick", &[i(*click)])?;
-                        }
-                    } else if *click == -2 {
-                        // MsoClickState: после всех анимаций. Нужен для
-                        // Previous с начала следующего слайда.
-                        view.call("GotoClick", &[i(-2)])?;
-                    }
+                    let (current_click, current_count) = Self::click_state(&view);
+                    self.run_step_plan(
+                        &view,
+                        super::step_plan(
+                            current,
+                            current_click,
+                            current_count,
+                            *slide,
+                            *click
+                        )
+                    )?;
                 }
                 Some(Req::Media(action, id)) => {
                     // Видео на слайде — без мыши: через проигрыватель слайд-шоу.

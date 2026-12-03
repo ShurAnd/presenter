@@ -1139,7 +1139,13 @@ impl AgentShow {
             );
             return;
         }
-        if click_index < -2 {
+        if click_index < -2
+            || (click_index >= 0
+                && self
+                    .status
+                    .click_count
+                    .is_some_and(|count| click_index > count))
+        {
             agent.reject_presentation(
                 session_id,
                 operation_id,
