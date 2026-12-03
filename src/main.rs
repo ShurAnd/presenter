@@ -975,6 +975,14 @@ struct App {
     recovery_snapshot_at: Instant,
     /// Окно оператора (один immediate viewport общего App).
     operator: ui_operator::OperatorState,
+    /// 8.10: настоящее встроенное окно PowerPoint.
+    ppt_embed: Option<ppt_host::PptEmbedder>,
+    ppt_embed_detached: bool,
+    ppt_embed_error: Option<String>,
+    ppt_embed_modal_open: bool,
+    /// Ошибка/недоступность конкретного поколения/HWND: не повторять SetParent
+    /// бесконечно; новый runtime/gen сбрасывает запрет.
+    ppt_embed_failed: Option<(u64, isize)>,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
     /// Последний опубликованный набор материалов Fleet (этап 3).
@@ -1317,6 +1325,11 @@ impl App {
             recovery_material_item_id: None,
             recovery_snapshot_at: Instant::now(),
             operator: ui_operator::OperatorState::default(),
+            ppt_embed: None,
+            ppt_embed_detached: false,
+            ppt_embed_error: None,
+            ppt_embed_modal_open: false,
+            ppt_embed_failed: None,
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
             preview,
@@ -1645,6 +1658,15 @@ impl eframe::App for App {
 
         self.tick_ppt_focus(ctx);
         let view = self.view();
+        let modal = self.ui.confirm.is_some()
+            || self.ui.force_finish_confirm
+            || self.ui.help_open
+            || self.recovery_prompt.is_some()
+            || self.offline.dialog;
+        self.ppt_embed_modal(modal);
+        if self.ui.tab != Tab::List && !self.ppt_embed_detached {
+            self.ppt_embed_detach();
+        }
         let main_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if main_focused {
             self.keys(ctx, &view);

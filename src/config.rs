@@ -34,6 +34,9 @@ pub(crate) struct Config {
     pub(crate) dark: bool,
     /// Автоматически открывать отдельное окно оператора после запуска группы.
     pub(crate) operator_auto_open: bool,
+    /// 8.10: встраивать настоящее окно локального PowerPoint в центральную область.
+    /// По умолчанию статическое превью.
+    pub(crate) operator_ppt_interactive: bool,
     /// Режим приложения: controller / agent (применяется после перезапуска).
     /// Устаревшее значение classic читается как controller.
     pub(crate) app_mode: String,
@@ -65,6 +68,7 @@ impl Default for Config {
             background: String::new(),
             dark: false,
             operator_auto_open: false,
+            operator_ppt_interactive: false,
             app_mode: "controller".into(),
         }
     }

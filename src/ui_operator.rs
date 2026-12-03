@@ -14,6 +14,7 @@ use crate::preview::PreviewState;
 use crate::show_coordinator::{SlideSyncState, LOCAL_TARGET};
 
 const OPERATOR_VIEWPORT: &str = "operator-window";
+pub(crate) const OPERATOR_WINDOW_TITLE: &str = "Presentator — режим оператора";
 
 fn offline_size_text(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -1098,6 +1099,9 @@ impl App {
     fn operator_panels(&mut self, ui: &mut egui::Ui, view: &StateMsg, detached: bool, close: &mut bool) {
         if ui.available_width() < 960.0 {
             crate::ui_settings::section_tabs(ui, &mut self.operator.compact_page, &["Материалы", "Показ", "Устройства"]);
+            if self.operator.compact_page != 1 {
+                self.ppt_embed_detach();
+            }
             match self.operator.compact_page {
                 0 => self.operator_materials_panel(ui, view),
                 2 => self.operator_devices_panel(ui),
@@ -1691,7 +1695,7 @@ impl App {
             .is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Video));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(ui_bg()).inner_margin(egui::Margin::symmetric(5, 3)))
-            .show_inside(ui, |ui| self.operator_current(ui, group.as_ref(), layout, detached || video_keys));
+            .show_inside(ui, |ui| self.operator_current(ui, group.as_ref(), layout, detached || video_keys, detached));
     }
 
     pub(crate) fn operator_devices_panel(&mut self, ui: &mut egui::Ui) {
@@ -2501,7 +2505,7 @@ impl App {
             (monitor.y * 0.90).clamp(430.0, 1000.0),
         );
         let mut builder = egui::ViewportBuilder::default()
-            .with_title("Presentator — режим оператора")
+            .with_title(OPERATOR_WINDOW_TITLE)
             .with_icon(app_icon())
             .with_min_inner_size(egui::vec2(640.0, 430.0))
             .with_resizable(true)
@@ -2693,6 +2697,7 @@ impl App {
                 "Показ не запущен".into()
             };
             ui.label(RichText::new(subtitle).size(10.5).color(ui_muted()));
+            self.ppt_interactive_toggle(ui);
             let mut controls = |ui: &mut egui::Ui| {
                 if detached && ui.add(cbutton("Закрыть", GRAY)).clicked() {
                     *close_window = true;
@@ -3566,7 +3571,7 @@ impl App {
 
     /// Локальный показ без группы: тот же кадр и та же пара ◀/▶, что в
     /// групповом режиме. Отдельное окно оператора переиспользует этот путь.
-    fn operator_local_current(&mut self, ui: &mut egui::Ui, handle_keys: bool) -> bool {
+    fn operator_local_current(&mut self, ui: &mut egui::Ui, handle_keys: bool, detached: bool) -> bool {
         let view = self.local_state();
         let Some(id) = view.active else { return false };
         if view.video.is_some() {
@@ -3592,6 +3597,11 @@ impl App {
                 );
             }
         });
+        if self.ppt_embed.is_some() {
+            ui.label(RichText::new("Живой PowerPoint · Native").size(9.5).color(ui_accent()));
+        } else if let Some(error) = self.ppt_embed_error.as_ref() {
+            ui.label(RichText::new(error).size(9.5).color(ui_muted()));
+        }
         let frame = ui.available_rect_before_wrap();
         let show_nav = !single && pages > 0;
         let nav_h = if show_nav { 24.0 } else { 0.0 };
@@ -3603,6 +3613,7 @@ impl App {
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return true;
         }
+        self.ppt_embed_tick(ui, detached, rect, true);
         let texture = self
             .render
             .previews
@@ -3658,17 +3669,195 @@ impl App {
         true
     }
 
+    fn local_ppt_runtime(&self) -> Option<(u64, isize)> {
+        let show = self.session.show.as_ref()?;
+        match &show.kind {
+            ShowKind::Ppt(ppt)
+                if ppt.phase == PptPhase::Shown
+                    && ppt.hwnd != 0
+                    && crate::ppt::slideshow_window_valid(ppt.hwnd) =>
+            {
+                Some((show.gen, ppt.hwnd))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ppt_embed_detach(&mut self) {
+        if let Some(mut embed) = self.ppt_embed.take() {
+            embed.detach();
+        }
+        self.ppt_embed_detached = false;
+        self.ppt_embed_error = None;
+    }
+
+    pub(crate) fn ppt_embed_detach_window(&mut self) {
+        if self.ppt_embed_detached {
+            self.ppt_embed_detach();
+        }
+    }
+
+    pub(crate) fn ppt_embed_modal(&mut self, modal: bool) {
+        self.ppt_embed_modal_open = modal;
+        if let Some(embed) = &mut self.ppt_embed {
+            embed.set_visible(!modal);
+        }
+    }
+
+    fn ppt_embed_tick(
+        &mut self,
+        ui: &egui::Ui,
+        detached: bool,
+        rect: egui::Rect,
+        allow_input: bool,
+    ) {
+        if !self.cfg.operator_ppt_interactive {
+            self.ppt_embed_detach();
+            return;
+        }
+        if !detached && self.operator.open {
+            // Отдельное окно оператора уже является владельцем host; основное
+            // рабочее место не создаёт второй host того же HWND.
+            self.ppt_embed_detach();
+            return;
+        }
+        if !self.cfg.windowed {
+            self.ppt_embed_detach();
+            self.ppt_embed_error = Some(
+                "Полноэкранный показ не встраивается. Выберите оконный режим PowerPoint."
+                    .into(),
+            );
+            return;
+        }
+        let Some((generation, hwnd)) = self.local_ppt_runtime() else {
+            self.ppt_embed_detach();
+            self.ppt_embed_error = Some(
+                "Нет активного локального PowerPoint. Запустите его в оконном режиме."
+                    .into(),
+            );
+            return;
+        };
+        if self.ppt_embed_failed != Some((generation, hwnd)) {
+            self.ppt_embed_failed = None;
+        } else {
+            self.ppt_embed_detach();
+            self.ppt_embed_error = Some(
+                "Встраивание этого окна ранее завершилось ошибкой; показано статическое превью."
+                    .into(),
+            );
+            return;
+        }
+        let parent = if detached {
+            crate::ppt_host::find_operator_window(
+                std::process::id(),
+                OPERATOR_WINDOW_TITLE,
+            )
+        } else {
+            self.stage.main_hwnd
+        };
+        if parent == 0 {
+            self.ppt_embed_error = Some("Ожидание нативного окна оператора…".into());
+            return;
+        }
+        let Some((client_w, client_h)) = crate::ppt_host::client_size_of(parent) else {
+            return;
+        };
+        if client_w < 2 || client_h < 2 || rect.width() < 2.0 || rect.height() < 2.0 {
+            return;
+        }
+        let physical = crate::ppt_host::physical_rect(
+            (rect.min.x, rect.min.y),
+            (rect.width(), rect.height()),
+            ui.ctx().pixels_per_point(),
+            (client_w, client_h),
+        );
+        if physical.w < 2 || physical.h < 2 {
+            return;
+        }
+        if let Some(embed) = &self.ppt_embed {
+            if embed.generation() != generation || embed.hwnd() != hwnd || embed.parent() != parent {
+                self.ppt_embed_detach();
+            }
+        }
+        if self.ppt_embed.is_none() {
+            match crate::ppt_host::PptEmbedder::attach(hwnd, std::process::id(), generation, parent, physical)
+            {
+                Ok(mut embed) => {
+                    self.ppt_embed_detached = detached;
+                    self.ppt_embed_error = None;
+                    embed.set_enabled(allow_input);
+                    self.ppt_embed = Some(embed);
+                }
+                Err(error) => {
+                    self.ppt_embed_failed = Some((generation, hwnd));
+                    self.ppt_embed_error = Some(format!("Встраивание PowerPoint: {error}"));
+                    self.ppt_embed_detach();
+                }
+            }
+        }
+        if let Some(embed) = &mut self.ppt_embed {
+            if !embed.is_alive() {
+                self.ppt_embed_failed = Some((generation, hwnd));
+                self.ppt_embed_error = Some("Окно PowerPoint закрылось; показано статическое превью.".into());
+                self.ppt_embed_detach();
+                return;
+            }
+            if let Err(error) = embed.update_rect(physical) {
+                self.ppt_embed_error = Some(format!("Геометрия встроенного PowerPoint: {error}"));
+            } else {
+                self.ppt_embed_error = None;
+            }
+            embed.set_enabled(allow_input);
+            embed.set_visible(!self.ppt_embed_modal_open);
+        }
+    }
+
+    fn ppt_interactive_toggle(&mut self, ui: &mut egui::Ui) {
+        let interactive = self.cfg.operator_ppt_interactive;
+        ui.separator();
+        if ui.selectable_label(!interactive, "Статическое превью").clicked() && interactive {
+            self.cfg.operator_ppt_interactive = false;
+            self.ppt_embed_detach();
+            self.save_cfg();
+        }
+        if ui
+            .selectable_label(interactive, "Интерактивный PowerPoint")
+            .clicked()
+            && !interactive
+        {
+            self.cfg.operator_ppt_interactive = true;
+            self.ppt_embed_failed = None;
+            self.save_cfg();
+        }
+    }
+
+    /// 8.10.3: встроенный PowerPoint получает ввод только когда Controller —
+    /// участник активной Native-группы и управление принадлежит оператору.
+    fn ppt_embed_group_input(
+        kind: Option<crate::material::MaterialKind>,
+        local_selected: bool,
+        chairman_active: bool,
+    ) -> Option<bool> {
+        if kind != Some(crate::material::MaterialKind::PowerPoint) || !local_selected {
+            None
+        } else {
+            Some(!chairman_active)
+        }
+    }
+
     fn operator_current(
         &mut self,
         ui: &mut egui::Ui,
         group: Option<&GroupView>,
         _layout: OperatorLayout,
         handle_keys: bool,
+        detached: bool,
     ) {
         let Some(group) = group else {
-            if self.operator_local_current(ui, handle_keys) {
+            if self.operator_local_current(ui, handle_keys, detached) {
                 return;
             }
+            self.ppt_embed_detach();
             ui.centered_and_justified(|ui| {
                 ui.set_max_width(ui.available_width());
                 ui.add(
@@ -4766,7 +4955,7 @@ mod tests {
         let mut rendered = false;
         let _ = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                rendered = app.operator_local_current(ui, true);
+                rendered = app.operator_local_current(ui, true, false);
             });
         });
         assert!(rendered, "локальный слайд должен отображаться без группы");
