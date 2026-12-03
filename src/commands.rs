@@ -275,6 +275,7 @@ impl App {
                         });
                         ShowKind::Video(VideoShow {
                             player,
+                            hwnd: None,
                             state: VideoState::Loading,
                             phase: crate::fleet::protocol::VideoPhase::Preparing,
                             pos: 0.0,
@@ -595,15 +596,17 @@ impl App {
                     // Прежний локальный показ, заменённый новым материалом.
                     self.show_control.confirm_local_closed(s.gen);
                 }
-            } else if matches!(s.kind, ShowKind::Video(_))
-                && (was_group_local || was_retired_local)
-            {
-                // Локальный Video worker подтверждает освобождение событием
-                // Closed. До него группа остаётся в Closing, а не выдаёт
-                // успешное завершение.
+            } else if matches!(s.kind, ShowKind::Video(_)) {
+                // Даже независимое локальное видео удерживаем до Closed: пока HWND
+                // жив, сцена остаётся под ним. Для группы тот же элемент подтверждает
+                // завершение участника через существующий local_video_closed.
                 let ShowKind::Video(v) = s.kind else { unreachable!() };
+                let already_closed = v.phase == crate::fleet::protocol::VideoPhase::Closed;
                 v.player.close();
-                self.local_video_closing.push((s.gen, v.player));
+                self.local_video_closing.push((s.gen, v.hwnd, v.player));
+                if already_closed {
+                    self.local_video_closed(s.gen);
+                }
             } else if was_group_local {
                 if group_closing {
                     self.show_control.confirm_local_closed(s.gen);
@@ -1877,6 +1880,9 @@ impl App {
                     let ShowKind::Video(v) = &mut s.kind else { continue };
                     use crate::fleet::protocol::VideoPhase;
                     match ev {
+                        video::VideoEvent::Window(hwnd) => {
+                            v.hwnd = (hwnd != 0).then_some(hwnd);
+                        }
                         video::VideoEvent::Ready(dur) => {
                             v.state = VideoState::Armed;
                             v.phase = VideoPhase::Ready;
@@ -1902,8 +1908,8 @@ impl App {
                                 v.phase
                             };
                         }
-                        // Доиграло — на экране фон, а видео остаётся загруженным, в начале:
-                        // пробел или «Старт» запускают его снова сразу. Закрыть — «Закрыть показ».
+                        // После Ended окно остаётся над фоном и готово к немедленному
+                        // повторному запуску, пока оператор явно не закроет показ.
                         video::VideoEvent::Ended => {
                             (v.state, v.pos, v.phase) = (VideoState::Armed, 0.0, VideoPhase::Ended);
                             self.ui.status = "Видео доиграло — снова готово к запуску (пробел или «Старт»)".into();
@@ -1920,6 +1926,7 @@ impl App {
                             self.session.dirty = true;
                         }
                         video::VideoEvent::Closed => {
+                            v.hwnd = None;
                             v.phase = VideoPhase::Closed;
                             self.session.dirty = true;
                         }

@@ -179,6 +179,9 @@ impl VideoRuntime {
         }
         for event in pending {
             match event {
+                VideoEvent::Window(hwnd) => {
+                    self.status.hwnd = (hwnd != 0).then_some(hwnd);
+                }
                 VideoEvent::Ready(duration) => {
                     self.status.duration = Some(duration);
                     self.status.position = Some(0.0);
@@ -305,6 +308,7 @@ impl VideoRuntime {
                 }
                 VideoEvent::Closed => {
                     self.closed = true;
+                    self.status.hwnd = None;
                     if self.status.state != VideoRuntimeState::Failed {
                         self.set_state(VideoRuntimeState::Closed, &mut events);
                     }
@@ -582,6 +586,58 @@ mod tests {
         runtime.events.send(VideoEvent::Ready(10.0)).unwrap();
         let events = runtime.runtime.poll();
         assert!(events.contains(&VideoRuntimeEvent::State(VideoRuntimeState::Ready)));
+    }
+
+    #[test]
+    fn stage84_window_priority_survives_ready_pause_stop_restart_and_ended() {
+        let mut t = runtime(false);
+        t.events.send(VideoEvent::Window(100)).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().hwnd, Some(100));
+        ready(&mut t);
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Ready);
+
+        t.runtime.start().unwrap();
+        t.events.send(VideoEvent::Pos { pos: 1.0, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Playing);
+        t.runtime.pause().unwrap();
+        t.events.send(VideoEvent::Pos { pos: 1.0, dur: 10.0, playing: false }).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Paused);
+        t.runtime.stop().unwrap();
+        t.events.send(VideoEvent::Stopped).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Stopped);
+        t.runtime.restart(84).unwrap();
+        t.events.send(VideoEvent::Pos { pos: 0.1, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Playing);
+        t.events.send(VideoEvent::Ended).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Ended);
+        assert_eq!(t.runtime.status().hwnd, Some(100), "все состояния сохраняют владение фоном");
+
+        t.events.send(VideoEvent::Window(200)).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().hwnd, Some(200), "loop spare становится активным HWND");
+        t.events.send(VideoEvent::Closed).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().hwnd, None);
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Closed);
+    }
+
+    #[test]
+    fn stage84_error_releases_window_only_after_actual_closed() {
+        let mut t = runtime(false);
+        t.events.send(VideoEvent::Window(300)).unwrap();
+        t.events.send(VideoEvent::Error("decoder failed".into())).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Failed);
+        assert_eq!(t.runtime.status().hwnd, Some(300));
+        t.events.send(VideoEvent::Closed).unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().hwnd, None, "Closed освобождает приоритет фона");
     }
 
     #[test]

@@ -2407,11 +2407,11 @@ impl App {
         let Some(index) = self
             .local_video_closing
             .iter()
-            .position(|(gen, _)| *gen == show_id)
+            .position(|(gen, _, _)| *gen == show_id)
         else {
             return;
         };
-        let (_, player) = self.local_video_closing.remove(index);
+        let (_, _, player) = self.local_video_closing.remove(index);
         drop(player);
         let active_closing = self.show_control.active().is_some_and(|active| active.closing);
         if self

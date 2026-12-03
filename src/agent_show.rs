@@ -2726,6 +2726,11 @@ impl AgentShow {
         let Some(mut runtime) = self.video.take() else { return };
         let events = runtime.poll();
         let runtime_status = runtime.status().clone();
+        if let Some(current) = self.current.as_mut().filter(|current| {
+            current.kind == MaterialKind::Video && current.com_gen == gen
+        }) {
+            current.hwnd = runtime_status.hwnd.unwrap_or(0);
+        }
         self.status.video = Some(Self::video_protocol_status(&runtime_status));
         self.video = Some(runtime);
         for event in events {
@@ -3528,6 +3533,19 @@ impl AgentShow {
         }
     }
 
+    /// HWND текущего либо ещё освобождающегося видео этого AgentShow. Проверка
+    /// процесса/класса не даёт устаревшему значению удерживать сцену.
+    fn live_video_hwnd(&self) -> Option<isize> {
+        video::first_valid_window(
+            self.current
+                .iter()
+                .chain(self.finishing.iter())
+                .filter(|presentation| presentation.kind == MaterialKind::Video)
+                .map(|presentation| presentation.hwnd),
+            video::own_window_valid
+        )
+    }
+
     /// Удержать показ поверх обычных окон и убрать с экрана основное окно
     /// Agent. Проверки редкие (500 мс): при нормальном порядке ничего не
     /// отправляется, при нарушении — один SetWindowPos/ Minimize.
@@ -3570,6 +3588,11 @@ impl AgentShow {
             );
             self.main_minimized = true;
         }
+        // Видеопоток единолично владеет парой video/stage, пока HWND жив.
+        // 500-мс guard не должен конкурировать с ним даже при смене материала.
+        if self.live_video_hwnd().is_some() {
+            return;
+        }
         match current.kind {
             MaterialKind::Pdf | MaterialKind::Image if !current.is_raster() => {
                 // Сцена уже AlwaysOnTop; повторная дешёвая проверка закрывает
@@ -3605,11 +3628,14 @@ impl AgentShow {
                 let _ = tx.send(background::load_default(max_side));
             });
         }
-        let top = self.current.as_ref().is_none_or(|current| {
+        let normal_top = self.current.as_ref().is_none_or(|current| {
             matches!(current.kind, MaterialKind::Pdf | MaterialKind::Image)
                 || current.is_raster()
                 || !current.phase.slideshow_on_screen()
         });
+        let video_hwnd = self.live_video_hwnd();
+        let video_active = video_hwnd.is_some();
+        let top = video::stage_on_top(normal_top, video_hwnd);
         let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
         let builder = egui::ViewportBuilder::default()
             .with_title(ppt::STAGE_TITLE)
@@ -3656,7 +3682,7 @@ impl AgentShow {
         let video_phase = self.status.video.as_ref().map(|video| video.state);
         let mut video_action = None;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("agent-stage"), builder, |ctx, _| {
-            if !sent || previous_top != Some(top) {
+            if (!sent || previous_top != Some(top)) && !video_active {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if top {
                     egui::WindowLevel::AlwaysOnTop
                 } else {
@@ -3765,7 +3791,9 @@ impl AgentShow {
             self.chairman_video_action = video_action;
         }
         self.bg_shown |= bg_drawn;
-        ppt::stage_topmost(top);
+        if !video_active {
+            ppt::stage_topmost(top);
+        }
         if let Some(monitor) = display::target("") {
             display::fit_hwnd(ppt::own_stage_window(), monitor.rect, 1);
         }
@@ -5185,6 +5213,40 @@ mod pdf_lifecycle_tests {
         assert_eq!(show.status.phase, PresentationPhase::Failed);
         assert!(show.current.is_some());
         assert!(show.status.error.as_deref().unwrap_or("").contains("видео"));
+    }
+
+    #[test]
+    fn stage84_agent_show_tracks_video_hwnd_until_release() {
+        let mut show = AgentShow::new(0, None);
+        let file = FileMeta { sha256: "8".repeat(64), size: 1, name: "clip.mp4".into() };
+        let mut current = video_presentation(file.clone());
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        let (runtime, events, _commands) = agent_video::test_runtime(10, &file.sha256, false);
+        show.video = Some(runtime);
+
+        events.send(video::VideoEvent::Window(401)).unwrap();
+        events.send(video::VideoEvent::Ready(10.0)).unwrap();
+        show.poll_video();
+        assert_eq!(show.current.as_ref().unwrap().hwnd, 401);
+        events.send(video::VideoEvent::Stopped).unwrap();
+        events.send(video::VideoEvent::Ended).unwrap();
+        show.poll_video();
+        assert_eq!(show.current.as_ref().unwrap().hwnd, 401);
+        events.send(video::VideoEvent::Window(402)).unwrap();
+        show.poll_video();
+        assert_eq!(show.current.as_ref().unwrap().hwnd, 402, "loop spare обновляет только текущий runtime");
+
+        show.close(2, 10);
+        events.send(video::VideoEvent::Closed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while show.current.is_some() && Instant::now() < deadline {
+            show.poll_video_release();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(show.current.is_none(), "фон освобождается после подтверждённого Closed");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-﻿//! Stage 4: tests of the real App command dispatcher, with no PowerPoint or real files.
+//! Stage 4: tests of the real App command dispatcher, with no PowerPoint or real files.
 //! PDF entries are synthetic; no GUI window, external server or PowerPoint is used.
 //! Production command logging may still append to the usual application log.
 use super::*;
@@ -2293,6 +2293,7 @@ fn stage8_video(app: &mut App, id: u64) {
         id, page: 0, pages: 1, gen: app.session.show_gen,
         kind: ShowKind::Video(VideoShow {
             player: video::mock_for_tests(),
+            hwnd: None,
             state: VideoState::Loading,
             phase: crate::fleet::protocol::VideoPhase::Preparing,
             pos: 0.0,
@@ -2316,6 +2317,67 @@ fn stage8_out(app: &mut App, msg: Out) {
     app.bus.tx.send(msg).unwrap();
     let ctx = app.ctx.clone();
     app.poll(&ctx);
+}
+
+#[test]
+fn stage84_local_video_window_owns_stage_until_confirmed_close() {
+    let mut a = test_app();
+    stage8_video(&mut a, 8401);
+    let gen = a.session.show_gen;
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Window(101) });
+    for state in [VideoState::Loading, VideoState::Armed, VideoState::Playing, VideoState::Paused] {
+        if let ShowKind::Video(video) = &mut a.session.show.as_mut().unwrap().kind {
+            video.state = state;
+        }
+        assert!(
+            !a.session.show.as_ref().unwrap().stage_on_top_with(|_| true),
+            "видео выше фона в состоянии {state:?}"
+        );
+    }
+    assert!(
+        a.session.show.as_ref().unwrap().stage_on_top_with(|_| false),
+        "недействительный HWND не блокирует возврат фона"
+    );
+    stage8_out(&mut a, Out::Video { gen: gen + 1, ev: video::VideoEvent::Window(999) });
+    assert_eq!(a.session.show.as_ref().unwrap().video().unwrap().hwnd, Some(101));
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ended });
+    assert_eq!(a.session.show.as_ref().unwrap().video().unwrap().hwnd, Some(101));
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Stopped });
+    assert_eq!(a.session.show.as_ref().unwrap().video().unwrap().hwnd, Some(101));
+
+    a.close_show();
+    assert!(a.session.show.is_none());
+    assert_eq!(a.local_video_closing.len(), 1);
+    assert_eq!(a.local_video_closing[0].0, gen);
+    assert_eq!(a.local_video_closing[0].1, Some(101));
+    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Closed });
+    assert!(a.local_video_closing.is_empty(), "Closed возвращает фон");
+}
+
+#[test]
+fn stage84_fast_reopen_stale_runtime_and_error_release_only_their_generation() {
+    let mut a = test_app();
+    stage8_video(&mut a, 8402);
+    let first = a.session.show_gen;
+    stage8_out(&mut a, Out::Video { gen: first, ev: video::VideoEvent::Window(201) });
+    a.close_show();
+
+    stage8_video(&mut a, 8403);
+    let second = a.session.show_gen;
+    assert_ne!(first, second);
+    stage8_out(&mut a, Out::Video { gen: second, ev: video::VideoEvent::Window(202) });
+    stage8_out(&mut a, Out::Video { gen: first, ev: video::VideoEvent::Window(999) });
+    assert_eq!(a.session.show.as_ref().unwrap().video().unwrap().hwnd, Some(202));
+    stage8_out(&mut a, Out::Video { gen: first, ev: video::VideoEvent::Closed });
+    assert!(a.local_video_closing.is_empty());
+    assert_eq!(a.session.show.as_ref().unwrap().video().unwrap().hwnd, Some(202));
+
+    stage8_out(&mut a, Out::Video { gen: second, ev: video::VideoEvent::Error("decoder failed".into()) });
+    assert!(a.session.show.is_none());
+    assert_eq!(a.local_video_closing.len(), 1);
+    assert_eq!(a.local_video_closing[0].0, second);
+    stage8_out(&mut a, Out::Video { gen: second, ev: video::VideoEvent::Closed });
+    assert!(a.local_video_closing.is_empty(), "ошибка завершается фактическим Closed");
 }
 
 fn stage8_client(app: &mut App, ev: CliEvent) {

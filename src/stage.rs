@@ -3,6 +3,26 @@
 use super::*;
 
 impl App {
+    /// Актуальный HWND локального видео либо ещё не подтвердившего Closed
+    /// проигрывателя. Порядок: текущий показ, затем closing от нового к старому.
+    fn live_local_video_hwnd(&self) -> Option<isize> {
+        video::first_valid_window(
+            self.session
+                .show
+                .as_ref()
+                .and_then(Show::video)
+                .and_then(|video| video.hwnd)
+                .into_iter()
+                .chain(
+                    self.local_video_closing
+                        .iter()
+                        .rev()
+                        .filter_map(|(_, hwnd, _)| *hwnd)
+                ),
+            video::own_window_valid
+        )
+    }
+
     /// Сцена: полноэкранное окно сервера. Показывает фон, а поверх — PDF;
     /// PowerPoint выводит своё слайд-шоу поверх неё. Скрывается двойным Esc, когда на ней только фон.
     pub(crate) fn stage_window(&mut self, ctx: &egui::Context) {
@@ -54,8 +74,12 @@ impl App {
         let view = self.local_state();
         let group_active = self.show_control.active().is_some();
         let windowed = self.cfg.windowed;
-        // Во время показа отдельное окно PPTX или видео располагается над сценой.
-        let top = self.session.show.as_ref().is_none_or(Show::stage_on_top);
+        // Живое окно видео текущего или ещё закрывающегося показа всегда выше
+        // сцены, независимо от Ready/Playing/Paused/Stopped/Ended.
+        let normal_top = self.session.show.as_ref().is_none_or(Show::stage_on_top);
+        let video_hwnd = self.live_local_video_hwnd();
+        let video_active = video_hwnd.is_some();
+        let top = video::stage_on_top(normal_top, video_hwnd);
         let level = |top: bool| if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
         // «Полный экран» делаем сами: окно без рамки ровно по монитору. Режим fullscreen
         // у дочернего окна eframe на Windows оставляет окно прежнего размера.
@@ -114,7 +138,11 @@ impl App {
                 }
             }
             if sent.is_none_or(|(t, _)| t != top) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level(top)));
+                // Пока видео живо, уровень сцены меняет только видеопоток через
+                // keep_stage_below_video; egui-команда могла бы снова поднять фон.
+                if !video_active {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level(top)));
+                }
                 // Сцена появилась или снова поднялась после PowerPoint — забирает клавиатуру.
                 // Новое окно сцены (в том числе после запроса фокуса с клиента) тоже должно получить фокус.
                 if top || sent.is_none() {
@@ -275,11 +303,10 @@ impl App {
         // Уровень окна сцены дублируем напрямую через Windows: при смене, а пока PowerPoint
         // готовит показ за сценой — каждый кадр (его окно не должно вылезти поверх фона).
         let ppt_loading = self.session.show.as_ref().is_some_and(|s| matches!(&s.kind, ShowKind::Ppt(p) if p.phase.launching()));
-        // Проверяем на каждой перерисовке: после показа PowerPoint сцена теряла «поверх всех»
-        // и не получала его обратно — тогда подготовленное видео оказывалось над фоном.
-        // Порядок пары «активное видео — сцена» держит поток видео: поднимать или
-        // опускать сцену отсюда — гонка с воспроизведением и сменой проигрывателей на стыке повтора.
-        if !self.session.show.as_ref().is_some_and(Show::video_on_screen) {
+        // Порядок пары «активное видео — сцена» держит только поток видео.
+        // GUI не поднимает и не опускает сцену, пока жив HWND текущего или closing
+        // проигрывателя; после его исчезновения обычный TopMost восстанавливается здесь.
+        if !video_active {
             ppt::stage_topmost(top);
         }
         if ppt_loading {

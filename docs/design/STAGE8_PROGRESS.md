@@ -1,4 +1,4 @@
-# STAGE8_PROGRESS — этапы 8.1–8.3, 8.7–8.8, 8.9.7
+# STAGE8_PROGRESS — этапы 8.1–8.4, 8.7–8.8, 8.9.7–8.9.8
 
 Дата: 01.12.2026. Версия приложения 3.2.0, Fleet Protocol 4, `.fleet` 2.
 
@@ -817,3 +817,84 @@ Open/GoTo. Смена материала, новая группа, заверш�
   смешанная Native/Raster-группа на реальных устройствах и DPI 125/150 % —
   **SKIP**: интерактивная автоматизация окон не выполнялась; остаётся ручной
   приёмкой.
+
+## HOTFIX 8.4 — конфликт TopMost видео и фонового окна
+
+### Подтверждённая причина
+
+Мерцание создавали два независимых владельца одной пары HWND:
+
+- видеопоток через `raise_video_window` и периодический `keep_stage_below_video`
+  (такт `TICK_MS=25`) поднимал активное видео через `SetWindowPos(HWND_TOP)` и
+  вставлял stage непосредственно после него, снимая у stage WS_EX_TOPMOST;
+- `AgentShow::stage_window` вычислял для Video `top=true`, потому что фаза
+  `AgentPresentation` оставалась `PreparingBackground`, и на каждом GUI-кадре
+  вызывал `ppt::stage_topmost(true)`. Дополнительные независимые вызовы находились
+  в `AgentShow::hold_show_windows` (500 мс) и локальном `stage_window`.
+- Worker сам вызывал `stage_topmost(true)` и `SetWindowPos(video, HWND_BOTTOM)`
+  на Stop/Ended. Это противоречило требуемому владению показом: состояние
+  воспроизведения ошибочно заменяло факт существования окна.
+
+Поэтому фон и видео по очереди перекрывали друг друга. Дополнительное принудительное
+поднятие видео лишь усилило бы борьбу и не устраняло причину.
+
+### Исправление
+
+- `VideoEvent::Window(HWND)` сообщает актуальное окно основного проигрывателя.
+  Событие обновляется и при смене main/spare на стыке повтора; запасной player не
+  подменяет активный HWND. libmpv и MFPlay используют этот общий Player/event loop.
+- `VideoShow` и `VideoRuntimeStatus` хранят HWND текущего поколения. AgentShow
+  копирует его только из runtime с совпадающим `com_gen`; локальный dispatcher
+  принимает события только текущего `gen`.
+- Общая `video::stage_on_top` разрешает обычный уровень stage только при
+  отсутствии живого HWND. `own_window_valid` проверяет `IsWindow`, PID и класс
+  `PresentatorVideo`, поэтому устаревший/переиспользованный HWND и окно другого
+  Agent/монитора не удерживают фон.
+- Пока HWND жив, видео выше stage во всех состояниях Ready/Armed, Playing, Paused,
+  Stopped, Restart и Ended. Stop/Ended больше не опускают окно и не поднимают фон.
+  `VCmd::Raise` и проверка пары действуют для любого `main.ready`, а не только Playing.
+- GUI не отправляет `ViewportCommand::WindowLevel` и `stage_topmost` при живом
+  видео. 500-мс guard Agent также возвращается без изменения z-order, в том числе
+  при current/finishing разных материалов. Парой владеет только видеопоток.
+- `keep_stage_below_video` проверяет относительный z-order и возвращает `true`
+  только после фактического `SetWindowPos`; повтор правильного порядка ничего не
+  переставляет. Требование O75-01 сохранено: системные HWND между video/stage
+  допустимы, обязательного соседства нет.
+- Локальные closing-плееры удерживаются до `Closed` и вне Fleet-группы. При быстрых
+  A→B старый `Closed` снимает только свою запись; ошибка сохраняет приоритет до
+  фактического уничтожения окна, затем фон автоматически снова становится TopMost.
+  Restore 8.8 использует тот же путь и не запускает воспроизведение.
+- Глобальный TopMost фона не отключался, фон не закрывался, задержек и нового
+  оконного менеджера нет. Fleet Protocol 4, `.fleet` 2, версия 3.2.0 и
+  ShowCoordinator не изменялись.
+
+### Целевые проверки
+
+- Новые `stage84`: **7 passed** — политика всех состояний, stale HWND, Ready/Pause/
+  Stop/Restart/Ended, ошибка→Closed, loop spare, AgentShow, быстрые A→B и Classic.
+- `video::win::layer_tests`: **3 passed, 1 ignored**; `agent_video`: **16 passed,
+  3 ignored**; `agent_show`: **67 passed, 1 ignored**; `commands::flow_tests`:
+  **281 passed**; `ui_operator`: **51 passed**; `ui_fleet`: **16 passed**;
+  Restore 8.8 `show_coordinator::tests::stage88`: **20 passed**.
+- Всего: **454 passed, 0 failed, 5 ignored**. Игнорированные сценарии требуют
+  реального media engine/интерактивного Windows-сеанса и не запускались по
+  ограничениям владельца. Полная регрессия не выполнялась.
+- `stage18_native_video_stays_above_stage_and_loop_spare` сохранён и дополнен
+  проверкой отсутствия повторных перестановок, но его интерактивный запуск — SKIP.
+- `cargo check --all-targets`, `git diff --check`,
+  `python scripts/scan_ui_symbols.py` — PASS. `scripts/build_release.ps1
+  -SkipTests` — PASS.
+
+### FAIL / SKIP и физическая приёмка
+
+Автоматических FAIL нет. Реальное отсутствие мерцания на физических Agent,
+libmpv/MFPlay, Classic, локальном Controller, Controller-участнике, Agent-
+председателе и нескольких мониторах — **SKIP/ручная приёмка владельцем**: мышь,
+клавиатура, фокус и полноэкранные тестовые окна автоматически не использовались.
+Во время приёмки проверить Ready→Playing→Paused→Stop→Restart→Ended, быстрые
+Open/Close и возврат фона только после исчезновения видео.
+
+### Release HOTFIX 8.4
+
+`target\release\presentator.exe`: **80 247 296 байт**, SHA-256
+**25A003E305D11A294AA10F0A49CBE4C5C0916E8C7F5200DF296AE5B88B7A26E5**.

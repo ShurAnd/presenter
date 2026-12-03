@@ -223,6 +223,14 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- HOTFIX 8.4 устраняет борьбу TopMost видео и фона: актуальный HWND основного
+  проигрывателя (включая loop spare) проверяется по поколению, IsWindow, PID и
+  классу. Видео выше stage во всех состояниях до фактического Closed; GUI и
+  периодический guard пару не меняют, повтор корректного z-order не вызывает
+  SetWindowPos. Общий путь libmpv/MFPlay, Classic/Controller/Agent и Restore 8.8
+  сохранён; ShowCoordinator, Protocol 4, `.fleet` 2 и 3.2.0 не менялись. Целевые
+  тесты и Release PASS; физическая приёмка мерцания — SKIP. Подробности —
+  `docs/design/STAGE8_PROGRESS.md`.
 - 6.7.5 принимает интерактивную навигацию локального Native PowerPoint Controller
   как цель активной группы через существующий `ShowCoordinator`: слайды и шаги
   проверяются по SHA-256/show_id/authority_epoch, подтверждения собственных

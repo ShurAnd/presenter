@@ -2,9 +2,9 @@
 //! любые форматы, вшит в exe, см. `mpv.rs`); если он недоступен — Windows Media Foundation (MFPlay),
 //! который есть в самой Windows. Ничего докладывать не нужно.
 //!
-//! Видео играет в собственном окне на весь экран. При открытии окно лежит под сценой с фоном,
-//! а видео загружено и стоит на паузе — поэтому по команде «старт» оно начинается сразу.
-//! Доиграло — окно снова под сценой, видео в начале на паузе: повторный «старт» тоже сразу.
+//! Видео играет в собственном окне на весь экран. Пока окно текущего проигрывателя
+//! существует, оно находится над сценой во всех состояниях: подготовлено, играет,
+//! на паузе, остановлено или завершено. Фон возвращается только после закрытия окна.
 //! При старте и повторе поток проигрывателя поднимает окно текущего видео.
 //! Окно видео не забирает фокус: клавиатура по-прежнему управляет сценой.
 
@@ -22,14 +22,16 @@ pub fn set_cursor(on: bool) {
 }
 
 pub enum VideoEvent {
+    /// Актуальное окно основного проигрывателя. Меняется также на стыке loop spare.
+    Window(isize),
     /// Видео загружено и готово к запуску; длительность в секундах.
     Ready(f64),
     /// Позиция и длительность в секундах; идёт ли воспроизведение.
     Pos { pos: f64, dur: f64, playing: bool },
-    /// Видео доиграло до конца. Окно уже ушло под сцену, видео перемотано в начало и стоит на паузе —
-    /// снова готово к запуску (без повторной загрузки).
+    /// Видео доиграло до конца. Окно остаётся над сценой, видео перемотано в начало
+    /// и стоит на паузе — снова готово к запуску без повторной загрузки.
     Ended,
-    /// Явная остановка: окно ушло под сцену, позиция сброшена, звук остановлен.
+    /// Явная остановка: окно остаётся над сценой, позиция сброшена, звук остановлен.
     Stopped,
     /// Подтверждение фактического состояния звука после SetMuted.
     Mute { desired: bool, confirmed: Option<bool>, error: Option<String> },
@@ -63,7 +65,8 @@ pub struct Video {
 
 impl Video {
     /// `rect` — монитор для показа (физические пиксели); None — основной монитор.
-    /// `repeat` — по окончании начинать заново (иначе — под сцену и в начало, ждать «старт»).
+    /// `repeat` — по окончании начинать заново; иначе оставить окно над сценой
+    /// и подготовить начало для повторного «старт».
     pub fn start(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, repeat: bool, on_event: impl Fn(VideoEvent) + Send + 'static) -> Video {
         Self::start_inner(src, windowed, rect, repeat, false, on_event)
     }
@@ -152,7 +155,7 @@ impl Video {
         self.send(VCmd::Resume);
     }
 
-    /// Остановить воспроизведение, вернуть фон и подготовить начало.
+    /// Остановить воспроизведение и подготовить начало; окно остаётся над фоном.
     #[allow(dead_code)]
     pub fn stop(&self) {
         self.send(VCmd::Stop);
@@ -180,6 +183,45 @@ impl Drop for Video {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
         self.send(VCmd::Quit);
+    }
+}
+
+/// HWND должен по-прежнему принадлежать окну видео этого процесса. Сохранённое
+/// значение прежнего runtime не удерживает сцену после уничтожения окна.
+pub(crate) fn own_window_valid(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        unsafe { win::own_window_valid(hwnd) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+pub(crate) fn first_valid_window(
+    candidates: impl IntoIterator<Item = isize>,
+    mut is_valid: impl FnMut(isize) -> bool
+) -> Option<isize> {
+    candidates.into_iter().find(|hwnd| *hwnd != 0 && is_valid(*hwnd))
+}
+
+/// Единая политика слоя сцены: живое окно активного/завершающегося видео выше,
+/// после его исчезновения восстанавливается обычный уровень текущего материала.
+pub(crate) fn stage_on_top(normal_top: bool, video_hwnd: Option<isize>) -> bool {
+    stage_on_top_with(normal_top, video_hwnd, own_window_valid)
+}
+
+pub(crate) fn stage_on_top_with(
+    normal_top: bool,
+    video_hwnd: Option<isize>,
+    is_valid: impl FnOnce(isize) -> bool
+) -> bool {
+    if video_hwnd.is_some_and(is_valid) {
+        false
+    } else {
+        normal_top
     }
 }
 
@@ -495,36 +537,50 @@ mod win {
     // ------------------------------------------------------------ окно и цикл
 
     /// Видео живёт в обычном слое окон: «поверх всех» со встроенным движком ненадёжен.
-    unsafe fn raise_playing_window(hwnd: HWND) {
+    unsafe fn raise_video_window(hwnd: HWND) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
         if let Err(error) = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags) {
             eprintln!("VIDEO Z-ORDER: cannot raise active video: {error}");
         }
-        keep_stage_below_video(HWND(crate::ppt::own_stage_window() as *mut _), hwnd);
+        let _ = keep_stage_below_video(HWND(crate::ppt::own_stage_window() as *mut _), hwnd);
     }
 
-/// Чиним только перевёрнутую пару, сами сцену выше видео не поднимаем.
-/// Вставка «поверх всех»-сцены после обычного окна видео ещё и снимает у сцены признак TOPMOST.
-    unsafe fn keep_stage_below_video(stage: HWND, video: HWND) {
-        if stage.is_invalid() || !IsWindow(stage).as_bool() {
-            return;
+    /// Чиним только перевёрнутую пару, сами сцену выше видео не поднимаем.
+    /// Возвращает true только если SetWindowPos действительно изменил порядок.
+    unsafe fn keep_stage_below_video(stage: HWND, video: HWND) -> bool {
+        if stage.is_invalid()
+            || video.is_invalid()
+            || !IsWindow(stage).as_bool()
+            || !IsWindow(video).as_bool()
+        {
+            return false;
         }
         let mut above = GetWindow(video, GW_HWNDPREV).unwrap_or_default();
         // Обход ограничен: другой процесс может менять порядок окон одновременно с нами.
         for _ in 0..4096 {
             if above.is_invalid() {
-                return;
+                return false;
             }
             if above == stage {
-                let result = SetWindowPos(stage, video, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                if let Err(error) = result {
-                    eprintln!("VIDEO Z-ORDER: cannot place stage below video: {error}");
-                }
-                return;
+                return match SetWindowPos(
+                    stage,
+                    video,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("VIDEO Z-ORDER: cannot place stage below video: {error}");
+                        false
+                    }
+                };
             }
             above = GetWindow(above, GW_HWNDPREV).unwrap_or_default();
         }
+        false
     }
 
     #[cfg(test)]
@@ -538,6 +594,41 @@ mod win {
             assert_eq!(stable_duration(&mut known, 0.0), 2.417);
             assert_eq!(stable_duration(&mut known, f64::NAN), 2.417);
             assert_eq!(stable_duration(&mut known, 2.5), 2.5);
+        }
+
+        #[test]
+        fn stage84_stage_policy_uses_live_window_in_every_video_state() {
+            use crate::fleet::protocol::VideoPhase;
+            for state in [
+                VideoPhase::Preparing,
+                VideoPhase::Ready,
+                VideoPhase::Playing,
+                VideoPhase::Paused,
+                VideoPhase::Stopped,
+                VideoPhase::Ended,
+                VideoPhase::Closing
+            ] {
+                assert!(
+                    !super::super::stage_on_top_with(true, Some(77), |_| true),
+                    "живое окно выше фона в состоянии {state:?}"
+                );
+            }
+            assert!(super::super::stage_on_top_with(true, None, |_| true));
+            assert!(
+                super::super::stage_on_top_with(true, Some(77), |_| false),
+                "устаревший HWND не удерживает фон"
+            );
+            assert!(!super::super::stage_on_top_with(false, None, |_| true));
+        }
+
+        #[test]
+        fn stage84_stale_window_cannot_mask_current_or_closing_window() {
+            assert_eq!(
+                super::super::first_valid_window([71, 72, 73], |hwnd| hwnd != 71),
+                Some(72)
+            );
+            assert_eq!(super::super::first_valid_window([71, 72], |_| false), None);
+            assert_eq!(super::super::first_valid_window([0, 73], |_| true), Some(73));
         }
 
         struct TestWindow(HWND);
@@ -594,25 +685,27 @@ mod win {
                 let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
                 SetWindowPos(first.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
                 SetWindowPos(stage.0, HWND_TOPMOST, 0, 0, 0, 0, flags).unwrap();
-                keep_stage_below_video(stage.0, first.0);
+                assert!(keep_stage_below_video(stage.0, first.0));
                 assert_above(first.0, stage.0);
                 assert_eq!(GetWindowLongW(stage.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
 
                 // Delayed GUI activation covers the video again.
                 SetWindowPos(stage.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
-                keep_stage_below_video(stage.0, first.0);
+                assert!(keep_stage_below_video(stage.0, first.0));
                 assert_above(first.0, stage.0);
 
                 // Loop switches to the prepared player; the old window goes down.
                 SetWindowPos(spare.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
                 SetWindowPos(first.0, HWND_BOTTOM, 0, 0, 0, 0, flags).unwrap();
-                for _ in 0..20 {
-                    keep_stage_below_video(stage.0, spare.0);
+                SetWindowPos(stage.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
+                for index in 0..20 {
+                    let repaired = keep_stage_below_video(stage.0, spare.0);
                     assert_above(spare.0, stage.0);
+                    assert_eq!(repaired, index == 0, "правильный порядок не требует SetWindowPos");
                 }
-                // End: the background can take the front again.
-                SetWindowPos(stage.0, HWND_TOPMOST, 0, 0, 0, 0, flags).unwrap();
+                // Close: после исчезновения окна фон снова может стать TopMost.
                 SetWindowPos(spare.0, HWND_BOTTOM, 0, 0, 0, 0, flags).unwrap();
+                SetWindowPos(stage.0, HWND_TOPMOST, 0, 0, 0, 0, flags).unwrap();
                 assert_ne!(GetWindowLongW(stage.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
             }
         }
@@ -640,6 +733,24 @@ mod win {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             _ => DefWindowProcW(hwnd, msg, w, l),
         }
+    }
+
+    pub(super) unsafe fn own_window_valid(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        if owner != std::process::id() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class);
+        len > 0 && String::from_utf16_lossy(&class[..len as usize]) == "PresentatorVideo"
     }
 
     unsafe fn create_window(windowed: bool, rect: Option<(i32, i32, i32, i32)>) -> windows::core::Result<HWND> {
@@ -747,6 +858,7 @@ mod win {
             };
             match opened {
                 Ok(main) if !cancel.load(Ordering::SeqCst) => {
+                    on_event(VideoEvent::Window(main.hwnd.0 as isize));
                     event_loop(main, &|| open_player(src, windowed, rect, &cancel), &rx, &on_event)
                 }
                 Ok(_) => {}
@@ -792,7 +904,7 @@ mod win {
                         }
                         VCmd::Start if main.ready && !started => {
                             started = true;
-                            raise_playing_window(main.hwnd);
+                            raise_video_window(main.hwnd);
                             main.engine.play();
                         }
                         VCmd::Pause if main.ready && started => {
@@ -802,7 +914,7 @@ mod win {
                         }
                         VCmd::Resume if main.ready => {
                             started = true;
-                            raise_playing_window(main.hwnd);
+                            raise_video_window(main.hwnd);
                             main.engine.play();
                         }
                         VCmd::Stop => {
@@ -810,8 +922,6 @@ mod win {
                             if main.ready {
                                 started = false;
                                 stop_pending = false;
-                                crate::ppt::stage_topmost(true);
-                                let _ = SetWindowPos(main.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
                                 main.engine.rearm(0.0);
                                 last_pos = None;
                                 on_event(VideoEvent::Stopped);
@@ -825,7 +935,7 @@ mod win {
                                 restart_pending = false;
                                 started = true;
                                 main.engine.rearm(0.0);
-                                raise_playing_window(main.hwnd);
+                                raise_video_window(main.hwnd);
                                 main.engine.play();
                                 last_pos = None;
                             } else {
@@ -851,7 +961,7 @@ mod win {
                                 error,
                             });
                         }
-                        VCmd::Raise if started => raise_playing_window(main.hwnd),
+                        VCmd::Raise if main.ready => raise_video_window(main.hwnd),
                         VCmd::Toggle if started => main.engine.toggle(),
                         VCmd::Seek(d) if main.ready => main.engine.seek(d, true),
                         VCmd::SeekTo(d) if main.ready => main.engine.seek(d, false),
@@ -862,14 +972,13 @@ mod win {
             }
             if msg.hwnd.is_invalid() && msg.message == WM_TIMER && msg.wParam.0 == timer {
                 ticks += 1;
-                if started {
+                if main.ready {
                     if stage_hwnd.is_invalid() || !IsWindow(stage_hwnd).as_bool() {
                         stage_hwnd = HWND(crate::ppt::own_stage_window() as *mut _);
                     }
-                    // Изменения фокуса и уровня окна от GUI могут прийти после «Старт»:
-                    // чиним порядок по активному проигрывателю, в том числе по запасному
-                    // после смены на стыке повтора.
-                    keep_stage_below_video(stage_hwnd, main.hwnd);
+                    // Готовый, playing, paused, stopped и ended проигрыватель
+                    // владеет одной и той же парой окон до уничтожения HWND.
+                    let _ = keep_stage_below_video(stage_hwnd, main.hwnd);
                 }
                 let c = SHOW_CURSOR.load(Ordering::SeqCst);
                 if c != cursor {
@@ -904,12 +1013,11 @@ mod win {
                 if let Some(dur) = t.ready {
                     if !main.ready {
                         main.ready = true;
+                        raise_video_window(main.hwnd);
                         on_event(VideoEvent::Ready(dur));
                         if stop_pending {
                             stop_pending = false;
                             started = false;
-                            crate::ppt::stage_topmost(true);
-                            let _ = SetWindowPos(main.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
                             main.engine.rearm(0.0);
                             last_pos = None;
                             on_event(VideoEvent::Stopped);
@@ -917,7 +1025,7 @@ mod win {
                             restart_pending = false;
                             started = true;
                             main.engine.rearm(0.0);
-                            raise_playing_window(main.hwnd);
+                            raise_video_window(main.hwnd);
                             main.engine.play();
                             last_pos = None;
                         }
@@ -945,12 +1053,13 @@ mod win {
                     match spare.take().filter(|sp| sp.ready) {
                         // Второй — наверх и играть; первый — вниз, в начало, на паузу: он следующий.
                         Some(mut next) => {
-                            raise_playing_window(next.hwnd);
+                            raise_video_window(next.hwnd);
                             next.engine.play();
                             let _ = SetWindowPos(main.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
                             main.engine.rearm(LOOP_START);
                             std::mem::swap(&mut main, &mut next);
                             spare = Some(next);
+                            on_event(VideoEvent::Window(main.hwnd.0 as isize));
                         }
                         // Второй ещё не готов — перемотка в том же окне.
                         None => {
@@ -960,11 +1069,8 @@ mod win {
                     }
                     last_pos = None;
                 } else {
-                    // Доиграло: окно — под сцену (зритель видит фон), видео — в начало на паузу.
-                    // Следующий «старт» запускает его сразу, без повторной загрузки.
+                    // Подготовленный первый кадр остаётся над сценой до запуска или закрытия.
                     started = false;
-                    crate::ppt::stage_topmost(true);
-                    let _ = SetWindowPos(main.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
                     main.engine.rearm(0.0);
                     last_pos = None;
                     on_event(VideoEvent::Ended);

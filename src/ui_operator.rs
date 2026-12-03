@@ -5463,6 +5463,7 @@ mod tests {
             gen: 77,
             kind: ShowKind::Video(VideoShow {
                 player: video::mock_for_tests(),
+                hwnd: None,
                 state: VideoState::Armed,
                 phase: VideoPhase::Ready,
                 pos: 0.0,
@@ -5505,6 +5506,7 @@ mod tests {
             gen: 50,
             kind: ShowKind::Video(VideoShow {
                 player: video::mock_for_tests(),
+                hwnd: None,
                 state: VideoState::Armed,
                 phase: VideoPhase::Ready,
                 pos: 0.0,

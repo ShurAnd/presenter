@@ -403,6 +403,8 @@ enum ShowKind {
 
 struct VideoShow {
     player: video::Video,
+    /// Актуальное окно основного проигрывателя этого поколения.
+    hwnd: Option<isize>,
     /// Классическое состояние списка материалов; не заменяет групповую фазу.
     state: VideoState,
     /// Фактическая фаза для группового видеопульта: Ready/Stopped/Ended
@@ -655,12 +657,16 @@ impl Show {
         }
     }
 
-    /// Сцена должна быть поверх всех окон всегда, кроме времени, когда на экране PowerPoint.
+    /// Сцена должна быть поверх всех окон всегда, кроме времени, когда на экране
+    /// PowerPoint или существует окно видео текущего показа.
     fn stage_on_top(&self) -> bool {
+        self.stage_on_top_with(video::own_window_valid)
+    }
+
+    fn stage_on_top_with(&self, is_valid: impl FnOnce(isize) -> bool) -> bool {
         match &self.kind {
             ShowKind::Ppt(p) => (!p.phase.slideshow_on_screen() && !matches!(p.phase, PptPhase::RestoreReveal(_))) || self.ppt_zoom_on(),
-            // Идущее видео — наверху, сцена прямо под ним (через «поверх всех» видео не поднять).
-            ShowKind::Video(v) => !matches!(v.state, VideoState::Playing | VideoState::Paused),
+            ShowKind::Video(v) => v.hwnd.is_none_or(|hwnd| !is_valid(hwnd)),
             ShowKind::Pdf(_) | ShowKind::Image(_) => true,
         }
     }
@@ -674,7 +680,9 @@ impl Show {
     }
 
     fn video_on_screen(&self) -> bool {
-        self.video().is_some_and(|v| matches!(v.state, VideoState::Playing | VideoState::Paused))
+        self.video()
+            .and_then(|video| video.hwnd)
+            .is_some_and(video::own_window_valid)
     }
 }
 
@@ -1001,10 +1009,10 @@ struct App {
     preview_hash_seq: u64,
     /// Ошибка открытия дискового кэша предпросмотра.
     preview_cache_error: Option<String>,
-    /// Локальные видео-проигрыватели группы, ожидающие фактического `Closed`
-    /// после Close. Пока элемент здесь, закрытие группы не считается
-    /// подтверждённым.
-    local_video_closing: Vec<(u64, video::Video)>,
+    /// Локальные видео-проигрыватели, ожидающие фактического `Closed` после Close.
+    /// HWND сохраняется, чтобы сцена не перекрыла ещё живое окно; для группового
+    /// участника элемент также удерживает подтверждение завершения группы.
+    local_video_closing: Vec<(u64, Option<isize>, video::Video)>,
 }
 
 /// Фоновое вычисление SHA-256 выбранного материала для диагностики.
