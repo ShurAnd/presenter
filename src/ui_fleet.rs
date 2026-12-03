@@ -2547,6 +2547,9 @@ impl App {
                 dispatch.failed
             )
         };
+        if self.ppt.closing.is_some() {
+            self.ui.status.push_str("; PowerPoint оператора закрывается");
+        }
         true
     }
 
@@ -3496,6 +3499,10 @@ impl App {
     }
 
     pub(crate) fn show_next(&mut self) {
+        if self.ppt.closing.is_some() {
+            self.ui.status = "PowerPoint оператора закрывается".into();
+            return;
+        }
         let now = Instant::now();
         let mut next = || next_presentation_id();
         match self.show_control.next(now, &mut next) {
@@ -3508,6 +3515,10 @@ impl App {
     }
 
     pub(crate) fn show_prev(&mut self) {
+        if self.ppt.closing.is_some() {
+            self.ui.status = "PowerPoint оператора закрывается".into();
+            return;
+        }
         let now = Instant::now();
         let mut next = || next_presentation_id();
         match self.show_control.prev(now, &mut next) {
@@ -3578,6 +3589,10 @@ impl App {
     }
 
     pub(crate) fn show_go_to(&mut self, number: u32) {
+        if self.ppt.closing.is_some() {
+            self.ui.status = "PowerPoint оператора закрывается".into();
+            return;
+        }
         let now = Instant::now();
         let mut next = || next_presentation_id();
         match self.show_control.go_to(number, now, &mut next) {
@@ -3592,6 +3607,10 @@ impl App {
     /// End: последний слайд известного размера группы. При неизвестном
     /// количестве слайдов переход не выдумывается.
     pub(crate) fn show_go_to_last(&mut self) {
+        if self.ppt.closing.is_some() {
+            self.ui.status = "PowerPoint оператора закрывается".into();
+            return;
+        }
         let Some(active) = self.show_control.active() else {
             self.ui.status = "Нет активной группы показа".into();
             return;
@@ -3686,10 +3705,18 @@ impl App {
     }
 
     pub(crate) fn show_restore_all(&mut self) {
+        if self.ppt.closing.is_some() {
+            self.ui.status = "PowerPoint оператора закрывается".into();
+            return;
+        }
         self.show_restore_targets(None);
     }
 
     pub(crate) fn show_restore_agent(&mut self, agent_id: &str) {
+        if self.ppt.closing.is_some() {
+            self.ui.status = "PowerPoint оператора закрывается".into();
+            return;
+        }
         self.show_restore_targets(Some(agent_id));
     }
 

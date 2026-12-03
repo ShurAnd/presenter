@@ -77,6 +77,7 @@ impl PptEmbedder {
         Err("встраивание PowerPoint поддерживается только в Windows".into())
     }
     pub(crate) fn set_enabled(&mut self, _enabled: bool) {}
+    pub(crate) fn prepare_close(&mut self) {}
     pub(crate) fn set_visible(&mut self, _visible: bool) {}
     pub(crate) fn is_alive(&self) -> bool {
         false
@@ -135,6 +136,7 @@ mod win {
     const GWL_EXSTYLE: i32 = -20;
     const GWLP_HWNDPARENT: i32 = -8;
     const GW_OWNER: u32 = 4;
+    const GA_PARENT: u32 = 1;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
@@ -192,6 +194,8 @@ mod win {
         fn LoadCursorW(instance: isize, name: *const u16) -> isize;
         fn SetParent(hwnd: HWND, parent: HWND) -> HWND;
         fn GetParent(hwnd: HWND) -> HWND;
+        fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
+        fn GetDesktopWindow() -> HWND;
         fn GetWindow(hwnd: HWND, command: u32) -> HWND;
         fn GetWindowLongW(hwnd: HWND, index: i32) -> i32;
         fn SetWindowLongW(hwnd: HWND, index: i32, value: i32) -> i32;
@@ -286,6 +290,25 @@ mod win {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
         pid
+    }
+
+    /// Фактический parent без owner-семантики `GetParent`.
+    fn ancestor_parent(hwnd: HWND) -> HWND {
+        unsafe { GetAncestor(hwnd, GA_PARENT) }
+    }
+
+    fn owner_of(hwnd: HWND) -> HWND {
+        unsafe { GetWindow(hwnd, GW_OWNER) }
+    }
+
+    /// `SetParent(hwnd, NULL)` уходит на рабочий стол, и `GetAncestor`
+    /// возвращает HWND рабочего стола, а не NULL. Оба варианта корректны.
+    pub(super) fn parent_restored(requested: HWND, actual: HWND, desktop: HWND) -> bool {
+        if requested == 0 {
+            actual == 0 || actual == desktop
+        } else {
+            actual == requested
+        }
     }
 
     fn window_rect(hwnd: HWND) -> Option<Rect> {
@@ -569,6 +592,9 @@ mod win {
         visible: bool,
         dpi_mode: DpiAttachMode,
         ppt_context: Option<isize>,
+        /// При штатном закрытии не показывать самостоятельное окно даже на
+        /// мгновение между detach и COM Close.
+        restore_visible_on_detach: bool,
     }
 
     fn restore_window_state(
@@ -625,7 +651,7 @@ mod win {
             SetLastError(0);
         }
         let _ = unsafe { SetParent(hwnd, original_parent) };
-        let parent_now = unsafe { GetParent(hwnd) };
+        let parent_now = ancestor_parent(hwnd);
         if parent_now == host && unsafe { IsWindow(hwnd) } != 0 {
             crate::jlog!(
                 "[PptHost] ROLLBACK_FAILED hwnd={hwnd:#x} host={host:#x} parent_now={parent_now:#x} reason={reason}"
@@ -725,10 +751,16 @@ mod win {
                 facts.own_window,
                 facts.ppt_window
             );
-            let original_parent = unsafe { GetParent(hwnd) };
-            let original_owner = unsafe { GetWindow(hwnd, GW_OWNER) };
             let original_style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
             let original_exstyle = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+            // Owner и parent — разные сущности. Для top-level окон SetParent
+            // восстанавливает рабочий стол, а owner возвращается отдельно.
+            let original_parent = if original_style as u32 & WS_CHILD != 0 {
+                ancestor_parent(hwnd)
+            } else {
+                0
+            };
+            let original_owner = owner_of(hwnd);
             let original_rect = window_rect(hwnd)
                 .ok_or_else(|| "не удалось получить геометрию PowerPoint".to_string())?;
             let original_visible = unsafe { IsWindowVisible(hwnd) } != 0;
@@ -830,7 +862,7 @@ mod win {
             }
             let previous_parent = unsafe { SetParent(hwnd, host) };
             let set_parent_error = last_error();
-            let actual_parent = unsafe { GetParent(hwnd) };
+            let actual_parent = ancestor_parent(hwnd);
             if actual_parent != host {
                 let reason = format!(
                     "SetParent не подтвердил родителя PowerPoint (previous={previous_parent:#x}, error={set_parent_error})"
@@ -874,7 +906,7 @@ mod win {
             }
             // Проверка результата после SetParent: parent, стили, TopMost,
             // DPI-контексты, принадлежность процесса, видимость и геометрия.
-            let parent_now = unsafe { GetParent(hwnd) };
+            let parent_now = ancestor_parent(hwnd);
             let style_now = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
             let ex_now = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
             let visible_now = unsafe { IsWindowVisible(hwnd) } != 0;
@@ -972,6 +1004,7 @@ mod win {
                 visible: true,
                 dpi_mode: mode,
                 ppt_context,
+                restore_visible_on_detach: true,
             })
         }
 
@@ -1047,6 +1080,11 @@ mod win {
             self.enabled = enabled;
         }
 
+        pub(crate) fn prepare_close(&mut self) {
+            self.restore_visible_on_detach = false;
+            self.set_visible(false);
+        }
+
         pub(crate) fn set_visible(&mut self, visible: bool) {
             if self.visible == visible || self.host == 0 {
                 return;
@@ -1064,7 +1102,7 @@ mod win {
             unsafe {
                 IsWindow(self.hwnd) != 0
                     && IsWindow(self.host) != 0
-                    && GetParent(self.hwnd) == self.host
+                    && ancestor_parent(self.hwnd) == self.host
                     && pid_of(self.hwnd) == self.pid
             }
         }
@@ -1088,12 +1126,20 @@ mod win {
                 return Ok(());
             }
             let same_pid = pid_of(self.hwnd) == self.pid;
+            let parent_before = ancestor_parent(self.hwnd);
+            let owner_before = owner_of(self.hwnd);
             if !same_pid {
-                let parent = unsafe { GetParent(self.hwnd) };
-                if parent == self.host {
-                    return Err(
-                        "detach не выполнен: HWND переиспользован, host сохранён".into(),
+                if parent_before == self.host {
+                    // Чужой переиспользованный HWND всё ещё внутри нашего host:
+                    // не трогаем его и не уничтожаем host.
+                    let reason = "detach не выполнен: HWND переиспользован внутри host, host сохранён";
+                    crate::jlog!(
+                        "[PptHost] DETACH_FAILED hwnd={:#x} host={:#x} gen={} parent={parent_before:#x} reason={reason}",
+                        self.hwnd,
+                        self.host,
+                        self.generation
                     );
+                    return Err(reason.into());
                 }
                 if self.host != 0 {
                     unsafe {
@@ -1104,31 +1150,44 @@ mod win {
                 if EMBEDDED_HWND.load(Ordering::SeqCst) == self.hwnd {
                     EMBEDDED_HWND.store(0, Ordering::SeqCst);
                 }
+                crate::jlog!(
+                    "[PptHost] DETACH hwnd={:#x} gen={} result=reused parent={parent_before:#x}",
+                    self.hwnd,
+                    self.generation
+                );
                 self.hwnd = 0;
-                return Err("detach отклонён: HWND принадлежит другому процессу".into());
+                return Ok(());
             }
-            let restore_parent = if self.original_parent != 0
-                && unsafe { IsWindow(self.original_parent) } != 0
-            {
-                self.original_parent
-            } else {
-                0
-            };
-            unsafe {
-                SetLastError(0);
+            // GetParent смешивает parent и owner. Для решения «окно ещё внутри
+            // host?» используется только GetAncestor(GA_PARENT).
+            let hosted = parent_before == self.host;
+            let restore_parent = self.original_parent;
+            let mut previous = parent_before;
+            let mut set_parent_error = 0;
+            if hosted && same_pid {
+                unsafe {
+                    SetLastError(0);
+                }
+                previous = unsafe { SetParent(self.hwnd, restore_parent) };
+                set_parent_error = last_error();
             }
-            let previous = unsafe { SetParent(self.hwnd, restore_parent) };
-            let error = last_error();
-            let actual = unsafe { GetParent(self.hwnd) };
-            if actual != restore_parent {
+            let actual = ancestor_parent(self.hwnd);
+            let actual_owner = owner_of(self.hwnd);
+            let getparent = unsafe { GetParent(self.hwnd) };
+            let desktop = unsafe { GetDesktopWindow() };
+            if actual == self.host {
                 let reason = format!(
-                    "detach не подтверждён: parent={actual:#x}, previous={previous:#x}, error={error}; host сохранён"
+                    "detach не подтверждён: окно осталось дочерним host; requested={restore_parent:#x}, previous={previous:#x}, error={set_parent_error}, GetParent={:#x}, owner={:#x}",
+                    unsafe { GetParent(self.hwnd) },
+                    owner_of(self.hwnd)
                 );
                 crate::jlog!(
-                    "[PptHost] DETACH_FAILED hwnd={:#x} host={:#x} gen={} reason={reason}",
+                    "[PptHost] DETACH_FAILED hwnd={:#x} host={:#x} gen={} original_parent={:#x} original_owner={:#x} parent={parent_before:#x} previous={previous:#x} error={set_parent_error} reason={reason}",
                     self.hwnd,
                     self.host,
-                    self.generation
+                    self.generation,
+                    restore_parent,
+                    self.original_owner
                 );
                 return Err(reason);
             }
@@ -1137,7 +1196,7 @@ mod win {
                 self.original_style,
                 self.original_exstyle,
                 self.original_rect,
-                self.original_visible,
+                self.original_visible && self.restore_visible_on_detach,
                 self.original_enabled,
             );
             unsafe {
@@ -1147,15 +1206,9 @@ mod win {
             }
             let context_now = window_context(self.hwnd);
             let awareness_now = dpi_awareness(self.pid);
-            let dpi_problem = if let Some(before) = self.ppt_context {
-                (context_now != Some(before)).then(|| {
-                    format!(
-                        "DPI context PowerPoint после detach: {before:#x} -> {context_now:?}"
-                    )
-                })
-            } else {
-                None
-            };
+            let expected_parent = parent_restored(restore_parent, actual, unsafe {
+                GetDesktopWindow()
+            });
             if self.host != 0 {
                 unsafe {
                     let _ = DestroyWindow(self.host);
@@ -1166,26 +1219,39 @@ mod win {
                 EMBEDDED_HWND.store(0, Ordering::SeqCst);
             }
             crate::jlog!(
-                "[PptHost] DETACH hwnd={:#x} gen={} restored_parent={:#x} mode={:?} ppt_awareness={awareness_now:?} restore={restore:?}",
+                "[PptHost] DETACH hwnd={:#x} gen={} hwnd_parent={parent_before:#x} requested={restore_parent:#x} actual={actual:#x} getparent={getparent:#x} actual_owner={actual_owner:#x} owner_before={owner_before:#x} original_owner={:#x} desktop={desktop:#x} parent_ok={expected_parent} restore={restore:?} mode={:?} ppt_awareness={awareness_now:?}",
                 self.hwnd,
                 self.generation,
-                self.original_parent,
+                self.original_owner,
                 self.dpi_mode
             );
-            if let Some(problem) = dpi_problem.as_deref() {
+            if !expected_parent {
                 crate::jlog!(
-                    "[PptHost] DETACH_FAILED hwnd={:#x} gen={} reason={problem}",
+                    "[PptHost] DETACH_UNEXPECTED_PARENT hwnd={:#x} gen={} requested={restore_parent:#x} actual={actual:#x}",
                     self.hwnd,
                     self.generation
                 );
             }
-            self.hwnd = 0;
-            match (restore, dpi_problem) {
-                (Ok(()), None) => Ok(()),
-                (Err(error), None) => Err(error),
-                (Ok(()), Some(problem)) => Err(problem),
-                (Err(error), Some(problem)) => Err(format!("{error}; {problem}")),
+            if let Err(error) = &restore {
+                crate::jlog!(
+                    "[PptHost] DETACH_PARTIAL hwnd={:#x} gen={} parent_ok={expected_parent} reason={error}",
+                    self.hwnd,
+                    self.generation
+                );
             }
+            if let Some(before) = self.ppt_context {
+                if context_now != Some(before) {
+                    crate::jlog!(
+                        "[PptHost] DETACH_PARTIAL hwnd={:#x} gen={} reason=DPI context PowerPoint изменился: {before:#x} -> {context_now:?}",
+                        self.hwnd,
+                        self.generation
+                    );
+                }
+            }
+            self.hwnd = 0;
+            // Ошибка восстановления косметических параметров не доказывает,
+            // что окно осталось внутри host. Host уже физически свободен.
+            Ok(())
         }
 
         pub(crate) fn parent(&self) -> HWND {
@@ -1340,6 +1406,17 @@ mod tests {
             };
             assert_eq!(dpi_plan(facts).unwrap(), DpiAttachMode::Mixed);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detach_accepts_desktop_as_restored_parent_for_top_level_window() {
+        let desktop = 0x10010isize;
+        assert!(super::win::parent_restored(0, desktop, desktop));
+        assert!(super::win::parent_restored(0, 0, desktop));
+        assert!(!super::win::parent_restored(0, 0x50764, desktop));
+        assert!(super::win::parent_restored(0x1234, 0x1234, desktop));
+        assert!(!super::win::parent_restored(0x1234, 0, desktop));
     }
 
     #[cfg(windows)]

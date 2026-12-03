@@ -84,6 +84,8 @@ pub(crate) fn test_app() -> App {
             lost_since: None,
             focus_ok_since: None,
             auto_defer: None,
+            closing: None,
+            pending_open: None,
             #[cfg(test)]
             auto_foreground_override: None,
         },
@@ -3892,6 +3894,93 @@ fn ppt_launch_pipeline_is_strictly_ordered() {
 }
 
 #[test]
+fn fix4_closing_blocks_new_open_and_keeps_runtime_identity() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let gen = a.session.show_gen;
+    a.ppt.closing = Some(PptClosing {
+        gen,
+        group_id: None,
+        started: Instant::now(),
+        attempts: 1,
+        retry_at: Some(Instant::now() + Duration::from_millis(750)),
+        detach_attempts: 0,
+    });
+    a.session.items.push(Item {
+        id: 970,
+        name: "next.pptx".into(),
+        kind: "PPTX".into(),
+        src: std::env::temp_dir().join("fix4_next.pptx"),
+        pdf: None,
+        pages: 3,
+        status: Status::Ready,
+        slides: None,
+        repeat: false,
+        linked: Vec::new(),
+    });
+    a.apply(Cmd::Open { id: 970 });
+    assert_eq!(a.session.show.as_ref().map(|show| show.gen), Some(gen));
+    assert_eq!(a.ppt.pending_open, Some(970));
+    assert!(a.ppt.closing.is_some(), "Closing сохраняет идентичность runtime");
+}
+
+#[test]
+fn fix4_closing_is_idempotent_and_blocks_navigation_and_focus() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let gen = a.session.show_gen;
+    a.ppt.closing = Some(PptClosing {
+        gen,
+        group_id: None,
+        started: Instant::now(),
+        attempts: 1,
+        retry_at: None,
+        detach_attempts: 0,
+    });
+    assert!(!a.close_show());
+    assert!(!a.close_show());
+    assert_eq!(a.session.show.as_ref().map(|show| show.gen), Some(gen));
+    a.show_next();
+    assert!(a.ui.status.contains("закрывается"));
+    let before = a.ppt.activate_seq;
+    a.apply(Cmd::RestorePptFocus);
+    assert_eq!(a.ppt.activate_seq, before, "фокус не восстанавливается при Closing");
+    assert!(!matches!(a.ppt.focus, PptFocus::Restoring { .. }));
+}
+
+#[test]
+fn fix4_finish_closing_releases_show_and_runs_pending_open() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 7);
+    let gen = a.session.show_gen;
+    a.ppt.closing = Some(PptClosing {
+        gen,
+        group_id: None,
+        started: Instant::now(),
+        attempts: 1,
+        retry_at: None,
+        detach_attempts: 0,
+    });
+    a.ppt.pending_open = Some(971);
+    a.session.items.push(Item {
+        id: 971,
+        name: "after.pptx".into(),
+        kind: "PPTX".into(),
+        src: std::env::temp_dir().join("fix4_after.pptx"),
+        pdf: None,
+        pages: 3,
+        status: Status::Ready,
+        slides: None,
+        repeat: false,
+        linked: Vec::new(),
+    });
+    assert!(a.finish_embedded_ppt_close(gen));
+    assert!(a.ppt.closing.is_none());
+    assert!(a.ppt.closed_gens.contains(&gen));
+    assert_eq!(a.session.show.as_ref().map(|show| show.id), Some(971));
+}
+
+#[test]
 fn ppt_launch_phase_change_is_bound_to_generation() {
     let mut a = test_app();
     stage8_ppt(&mut a, 7);
@@ -3906,6 +3995,7 @@ fn ppt_launch_phase_change_is_bound_to_generation() {
 fn ppt_launch_background_timeout_returns_to_background() {
     let mut a = test_app();
     stage8_ppt(&mut a, 7);
+    mark_controller_selected_for_fullscreen(&mut a);
     a.stage.visible = false;
     a.session.show.as_mut().unwrap().opened = Instant::now() - STAGE_READY_TIMEOUT - Duration::from_secs(1);
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
@@ -3921,6 +4011,7 @@ fn ppt_launch_background_timeout_returns_to_background() {
 fn ppt_launch_focus_failure_keeps_visible_show_for_manual_restore() {
     let mut a = test_app();
     stage8_ppt(&mut a, 7);
+    mark_controller_selected_for_fullscreen(&mut a);
     let now = Instant::now();
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
         p.phase = PptPhase::ActivatingFocus { since: now - FOCUS_TIMEOUT - Duration::from_millis(1), next: now };
@@ -4052,6 +4143,7 @@ fn late_com_completion_after_timeout_is_ignored_but_releases_busy() {
 fn manual_focus_restore_after_timeout_does_not_queue_com_commands() {
     let mut a = test_app();
     stage8_ppt(&mut a, 7);
+    mark_controller_selected_for_fullscreen(&mut a);
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
         p.hwnd = 123;
         p.phase = PptPhase::Shown;
@@ -4069,6 +4161,7 @@ fn manual_focus_restore_after_timeout_does_not_queue_com_commands() {
 fn manual_restore_is_available_after_late_completion() {
     let mut a = test_app();
     stage8_ppt(&mut a, 7);
+    mark_controller_selected_for_fullscreen(&mut a);
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
         p.hwnd = 123;
         p.phase = PptPhase::Shown;
@@ -4165,6 +4258,7 @@ fn closing_during_com_wait_invalidates_activation() {
 fn manual_focus_restore_does_not_accumulate_com_requests() {
     let mut a = test_app();
     stage8_ppt(&mut a, 7);
+    mark_controller_selected_for_fullscreen(&mut a);
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
         p.hwnd = 123;
         p.phase = PptPhase::Shown;

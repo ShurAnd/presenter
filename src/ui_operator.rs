@@ -831,6 +831,11 @@ impl App {
     /// 8.10 FIX: операторский runtime не является participant, но должен
     /// закрываться вместе со своим мероприятием.
     pub(crate) fn operator_runtime_tick(&mut self) {
+        // Closing уже владеет runtime: не очищаем идентичность и не позволяем
+        // операторскому пути снова начать attach/Restore.
+        if self.ppt.closing.is_some() {
+            return;
+        }
         let Some(group_id) = self.operator_ppt_group else { return };
         let group_active = self
             .show_control
@@ -846,15 +851,18 @@ impl App {
             .as_ref()
             .is_some_and(|show| Some(show.id) == item_id);
         if owns_show {
-            self.close_show();
+            if !self.close_show() || self.ppt.closing.is_some() {
+                return;
+            }
         }
         self.operator_ppt_group = None;
         self.operator_ppt_item = None;
-        self.ppt_embed_detach();
+        let _ = self.ppt_embed_detach();
     }
 
     pub(crate) fn operator_tick(&mut self, now: Instant) {
         self.operator.timer.tick(&self.show_control, now);
+        self.ppt_close_tick(now);
         self.operator_runtime_tick();
         if let Some(embed) = &self.ppt_embed {
             if !embed.is_alive() {
@@ -3727,7 +3735,7 @@ impl App {
     pub(crate) fn ppt_embed_modal(&mut self, modal: bool) {
         self.ppt_embed_modal_open = modal;
         if let Some(embed) = &mut self.ppt_embed {
-            embed.set_visible(!modal);
+            embed.set_visible(!modal && self.ppt.closing.is_none());
         }
     }
 
@@ -3738,6 +3746,14 @@ impl App {
         rect: egui::Rect,
         allow_input: bool,
     ) {
+        if self.ppt.closing.is_some() {
+            // Закрываемое поколение не переподключается и не меняет геометрию.
+            if let Some(embed) = &mut self.ppt_embed {
+                embed.set_enabled(false);
+                embed.set_visible(false);
+            }
+            return;
+        }
         if self.cfg.operator_ppt_static_preview {
             let _ = self.ppt_embed_detach();
             return;

@@ -778,6 +778,18 @@ struct PptClickState {
     count: Option<i32>
 }
 
+/// Явное состояние завершения встроенного PowerPoint. Пока оно активно,
+/// повторный attach, Restore, автофокус и геометрия запрещены.
+#[derive(Clone, Debug)]
+pub(crate) struct PptClosing {
+    pub gen: u64,
+    pub group_id: Option<u64>,
+    pub started: Instant,
+    pub attempts: u8,
+    pub retry_at: Option<Instant>,
+    pub detach_attempts: u8,
+}
+
 /// Постоянный мост к PowerPoint и контроль фокуса на машине показа.
 struct PptState {
     /// Один мост на всё время работы программы.
@@ -816,6 +828,10 @@ struct PptState {
     focus_ok_since: Option<Instant>,
     /// Последняя причина, по которой авто-восстановление отложено (лог без спама).
     auto_defer: Option<&'static str>,
+    /// 8.10 FIX №4: поколение встроенного runtime, принятое в Closing.
+    closing: Option<PptClosing>,
+    /// Материал, открытие которого ждёт подтверждённого освобождения.
+    pending_open: Option<u64>,
     /// В тестах: детерминированно задать «передний план — наш процесс».
     #[cfg(test)]
     auto_foreground_override: Option<bool>,
@@ -943,6 +959,12 @@ fn local_ppt_windowed_policy(group_active: bool, local_selected: bool, fullscree
 /// Встроенному режиму она не требуется и не должна блокировать запуск.
 fn local_ppt_background_required(windowed: bool) -> bool {
     !windowed
+}
+
+/// Встроенный PowerPoint закрывается существующим COM-путём внутри host,
+/// без предварительного возврата окна на рабочий стол.
+fn local_ppt_embedded_close(show_is_ppt: bool, has_embed: bool, windowed: bool) -> bool {
+    show_is_ppt && has_embed && windowed
 }
 
 struct App {
@@ -1259,6 +1281,8 @@ impl App {
                 lost_since: None,
                 focus_ok_since: None,
                 auto_defer: None,
+                closing: None,
+                pending_open: None,
                 #[cfg(test)]
                 auto_foreground_override: None,
             },
@@ -1487,6 +1511,25 @@ impl App {
             self.show_control.local_selected(),
             self.cfg.windowed,
         )
+    }
+
+    /// Текущий локальный показ — именно встроенный PowerPoint, а не PDF/видео
+    /// и не обычный полноэкранный показ.
+    pub(crate) fn local_ppt_runtime_windowed(&self) -> bool {
+        self.session
+            .show
+            .as_ref()
+            .and_then(|show| {
+                self.operator_ppt_runtime_windowed
+                    .filter(|(gen, _)| *gen == show.gen)
+                    .map(|(_, windowed)| windowed)
+            })
+            .unwrap_or_else(|| self.local_ppt_windowed())
+    }
+
+    pub(crate) fn local_ppt_embedded_active(&self) -> bool {
+        self.session.show.as_ref().is_some_and(Show::is_ppt)
+            && self.local_ppt_runtime_windowed()
     }
 
     /// Начать неблокирующее завершение Controller: быстрые действия — сразу,
