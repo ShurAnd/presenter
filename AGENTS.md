@@ -61,6 +61,7 @@ PowerPoint по командам Controller.
 | PDF-предпросмотр Controller (6.2) | `src/pdf_preview.rs`, `src/preview_app.rs` |
 | Изображения Agent (6.3) | `src/agent_image.rs`, `src/background.rs`, `src/render.rs` |
 | Синхронизация материалов и отмена передач | `src/fleet/sync.rs` |
+| Офлайн-пакеты материалов (6.9) | `src/fleet/offline.rs`, `src/fleet/transfer.rs`, `src/ui_operator.rs`, `src/ui_fleet_agent.rs` |
 | Кэш, SHA-256, бинарные блоки, лимиты | `src/fleet/transfer.rs` |
 | Доверие, сертификаты, приглашения | `src/fleet/trust.rs`, `src/fleet/tls.rs`, `src/fleet/enrollment.rs` |
 | UI Fleet Controller/Agent | `src/ui_fleet.rs`, `src/ui_fleet_agent.rs` |
@@ -213,6 +214,9 @@ PowerPoint по командам Controller.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
   передача и manifest 7.IMG.2, RasterRuntime и протокол 7.IMG.3, индивидуальные
   режимы и переходы 7.IMG.4, проверки и точки интеграции 7.IMG.5.
+- `docs/design/STAGE6_9_OFFLINE_PACK.md` — формат `.presentatorpack`, экспорт
+  Native/Raster, безопасный импорт в Fleet Cache, совместимость с передачей и
+  ограничения внешних зависимостей.
 - `docs/design/STAGE7_CHAIR_PROGRESS.md` — режим председателя 7.CHAIR.1–2:
   автоматическая подготовка Native/Raster, смена A→B, authority_epoch и
   chairman_intent_seq, подтверждение `chairman_ack`, сохранение между PPTX,
@@ -223,6 +227,18 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №4 (6.9) реализует `.presentatorpack`: ZIP с манифестом версии 1 и
+  уникальными объектами по SHA-256. Controller экспортирует выбранные/все
+  Native-материалы и по выбору Raster-слайды через существующую подготовку;
+  экспорт фоновый, потоковый, с прогрессом, отменой и публикацией только после
+  проверки. Agent импортирует пакет или отдельные материалы в существующий
+  SharedCache без сети: проверяет ZIP/манифест/пути/размеры/SHA-256, не трогает
+  `.part` сетевой докачки, не заменяет pinned-объекты и обновляет индекс.
+  После подключения штатные FileOffer/Cached повторно используют импортированные
+  объекты; содержимое не передаётся. Protocol 4, `.fleet` 2 и версия 3.2.0
+  сохранены. Целевые тесты и Release PASS; Release 81 012 224 байт, SHA-256
+  `D7B97211963404B8646A77ABF957EDA1C0BD48B3DA9E585AB40B6B18EA6F0143`.
+  Реальная флешка, 24 физических Agent и длительная нагрузка — SKIP.
 - Пакет №3 завершён: 7.6.4.4 восстанавливает slide+ClickIndex после reconnect
   через существующий ShowCoordinator, использует optional `absolute_click` и
   не переоткрывает исправный Native; старые Agent сохраняют fallback. 7.6.5

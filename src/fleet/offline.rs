@@ -1467,3 +1467,451 @@ fn compact_error(text: &str) -> String {
         text
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "presentator_offline_{tag}_{}",
+            crate::net::unique_prefix()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn material(root: &Path, name: &str, data: &[u8]) -> ExportMaterial {
+        let path = root.join(name);
+        std::fs::write(&path, data).unwrap();
+        ExportMaterial { name: name.into(), path }
+    }
+
+    #[test]
+    fn export_deduplicates_identical_objects_and_keeps_names() {
+        let root = scratch("dedup");
+        let a = material(&root, "one.pptx", b"same");
+        let b = material(&root, "two.pptx", b"same");
+        let dest = root.join("materials.presentatorpack");
+        let cancel = AtomicBool::new(false);
+        let summary = export_pack(
+            &dest,
+            &ExportRequest { materials: vec![a, b], raster: Vec::new(), warnings: Vec::new() },
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(summary.materials, 2);
+        assert_eq!(summary.objects, 1);
+        let file = File::open(&dest).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let manifest = read_manifest(&mut archive).unwrap();
+        assert_eq!(manifest.materials.len(), 2);
+        assert_eq!(manifest.materials[0].object, manifest.materials[1].object);
+    }
+
+    #[test]
+    fn export_refuses_changed_source_and_leaves_no_published_pack() {
+        let root = scratch("changed");
+        let path = root.join("deck.pptx");
+        std::fs::write(&path, b"first").unwrap();
+        let dest = root.join("materials.presentatorpack");
+        let cancel = AtomicBool::new(false);
+        // Подменяем источник между хешированием и упаковкой через callback.
+        let result = export_pack(
+            &dest,
+            &ExportRequest {
+                materials: vec![ExportMaterial { name: "deck.pptx".into(), path: path.clone() }],
+                raster: Vec::new(),
+                warnings: Vec::new(),
+            },
+            &cancel,
+            &mut |progress| {
+                if progress.phase == ExportPhase::Hashing {
+                    std::fs::write(&path, b"second").unwrap();
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert!(!dest.exists());
+        let leftovers = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_rejects_traversal_duplicate_and_unknown_version() {
+        let sha = "a".repeat(64);
+        let base = PackManifest {
+            format: PACK_FORMAT.into(),
+            version: PACK_FORMAT_VERSION,
+            package_id: "pack-1".into(),
+            created_at: utc_now(),
+            materials: vec![PackMaterial {
+                name: "deck.pptx".into(),
+                kind: MaterialKind::PowerPoint,
+                size: 4,
+                sha256: sha.clone(),
+                object: format!("objects/{sha}.pptx"),
+            }],
+            raster: Vec::new(),
+        };
+        assert!(base.validate().is_ok());
+        let mut bad = base.clone();
+        bad.materials[0].object = format!("../{sha}.pptx");
+        assert!(bad.validate().is_err());
+        let mut bad = base.clone();
+        bad.version = PACK_FORMAT_VERSION + 1;
+        assert!(bad.validate().is_err());
+        let mut bad = base.clone();
+        bad.materials.push(PackMaterial {
+            name: "copy.pptx".into(),
+            kind: MaterialKind::PowerPoint,
+            size: 4,
+            sha256: sha.clone(),
+            object: format!("objects/{sha}.pptx"),
+        });
+        assert!(bad.validate().is_ok(), "одинаковый SHA допустим, объект один");
+    }
+
+    fn sha_bytes(data: &[u8]) -> String {
+        transfer::hex(&Sha256::digest(data))
+    }
+
+    fn raw_pack(path: &Path, manifest: &PackManifest, objects: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        for (name, data) in objects {
+            zip.start_file(
+                *name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.start_file(
+            PACK_MANIFEST_NAME,
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+        zip.write_all(&serde_json::to_vec_pretty(manifest).unwrap()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn manifest_for(name: &str, data: &[u8]) -> PackManifest {
+        let sha = sha_bytes(data);
+        PackManifest {
+            format: PACK_FORMAT.into(),
+            version: PACK_FORMAT_VERSION,
+            package_id: "test-pack".into(),
+            created_at: utc_now(),
+            materials: vec![PackMaterial {
+                name: name.into(),
+                kind: MaterialKind::from_name(name).unwrap(),
+                size: data.len() as u64,
+                sha256: sha.clone(),
+                object: format!("objects/{sha}.{}", safe_ext(name)),
+            }],
+            raster: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn export_import_roundtrip_reuses_objects_without_content_copy() {
+        let root = scratch("roundtrip");
+        let deck = b"presentation payload";
+        let a = material(&root, "one.pptx", deck);
+        let b = material(&root, "copy.pptx", deck);
+        let dest = root.join("all.presentatorpack");
+        let cancel = AtomicBool::new(false);
+        let export = export_pack(
+            &dest,
+            &ExportRequest { materials: vec![a, b], raster: Vec::new(), warnings: Vec::new() },
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(export.objects, 1);
+        let cache_root = scratch("roundtrip-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let first = import_paths(&cache, &[dest.clone()], &cancel, &mut |_| {});
+        assert_eq!(first.added, 1, "errors: {:?}", first.errors);
+        assert_eq!(first.failed, 0);
+        assert_eq!(first.already, 0);
+        let sha = sha_bytes(deck);
+        assert!(cache.lock().unwrap().is_ready(&sha, deck.len() as u64));
+        assert_eq!(cache.lock().unwrap().stats(), (1, deck.len() as u64));
+        let object = cache.lock().unwrap().object_path(&sha, "pptx");
+        let before = std::fs::metadata(&object).unwrap().modified().unwrap();
+        let second = import_paths(&cache, &[dest], &cancel, &mut |_| {});
+        assert_eq!(second.added, 0);
+        assert_eq!(second.already, 1);
+        assert_eq!(second.bytes, 0);
+        let after = std::fs::metadata(&object).unwrap().modified().unwrap();
+        assert_eq!(before, after, "повторный импорт не перезаписывает объект");
+        let incoming = std::fs::read_dir(cache_root.join("incoming"))
+            .unwrap()
+            .flatten()
+            .count();
+        assert_eq!(incoming, 0, "временные файлы импорта удалены");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn raster_pack_import_registers_complete_manifest() {
+        let root = scratch("raster");
+        let deck = b"pptx for raster";
+        let png = b"fake png bytes";
+        let material = material(&root, "deck.pptx", deck);
+        let png_path = root.join("slide-1.png");
+        std::fs::write(&png_path, png).unwrap();
+        let metadata = RasterSlideMetadata {
+            presentation_sha256: sha_bytes(deck),
+            slide: 1,
+            total_slides: 1,
+            profile: crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+            export_version: crate::fleet::raster::RASTER_EXPORT_VERSION,
+            width: 1920,
+            height: 1080,
+            image_sha256: sha_bytes(png),
+            image_size: png.len() as u64,
+        };
+        let dest = root.join("raster.presentatorpack");
+        let cancel = AtomicBool::new(false);
+        export_pack(
+            &dest,
+            &ExportRequest {
+                materials: vec![material],
+                raster: vec![ExportRasterSet {
+                    profile: metadata.profile.clone(),
+                    export_version: metadata.export_version,
+                    total_slides: 1,
+                    slides: vec![(metadata.clone(), png_path)],
+                }],
+                warnings: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let cache_root = scratch("raster-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let summary = import_paths(&cache, &[dest], &cancel, &mut |_| {});
+        assert_eq!(summary.added, 2, "errors: {:?}", summary.errors);
+        assert_eq!(summary.raster_added, 1);
+        let cache = cache.lock().unwrap();
+        let manifest = cache
+            .raster_manifest(
+                &metadata.presentation_sha256,
+                &metadata.profile,
+                metadata.export_version,
+            )
+            .expect("RasterManifest");
+        assert!(manifest.is_complete());
+        assert_eq!(manifest.slides.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn import_rejects_bad_sha_and_unsupported_version() {
+        let root = scratch("bad");
+        let dest = root.join("bad.presentatorpack");
+        let data = b"data";
+        let mut manifest = manifest_for("deck.pptx", data);
+        manifest.materials[0].sha256 = "a".repeat(64);
+        manifest.materials[0].object = format!("objects/{}.pptx", "a".repeat(64));
+        raw_pack(
+            &dest,
+            &manifest,
+            &[(&manifest.materials[0].object, data)],
+        );
+        let cache_root = scratch("bad-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cancel = AtomicBool::new(false);
+        let summary = import_paths(&cache, &[dest], &cancel, &mut |_| {});
+        assert_eq!(summary.added, 0);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(cache.lock().unwrap().stats().0, 0);
+        assert!(!summary.errors.is_empty());
+
+        let dest2 = root.join("version.presentatorpack");
+        let mut manifest = manifest_for("deck.pptx", data);
+        manifest.version = PACK_FORMAT_VERSION + 1;
+        raw_pack(&dest2, &manifest, &[(&manifest.materials[0].object, data)]);
+        let summary = import_paths(&cache, &[dest2], &cancel, &mut |_| {});
+        assert_eq!(summary.failed, 1);
+        assert!(summary.errors.iter().any(|error| error.contains("версия")));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn import_does_not_replace_pinned_corrupted_object() {
+        let root = scratch("pinned");
+        let data = b"pinned deck";
+        let sha = sha_bytes(data);
+        let manifest = manifest_for("deck.pptx", data);
+        let pack = root.join("pinned.presentatorpack");
+        raw_pack(
+            &pack,
+            &manifest,
+            &[(&manifest.materials[0].object, data)],
+        );
+        let cache_root = scratch("pinned-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let object = {
+            let mut c = cache.lock().unwrap();
+            let mut incoming = c.begin(1, &sha, data.len() as u64, "deck.pptx").unwrap();
+            incoming.append(0, data).unwrap();
+            let verified = incoming.verify().unwrap();
+            let path = verified.publish(&mut c).unwrap();
+            c.pin(&sha);
+            path
+        };
+        std::fs::write(&object, b"corrupt!").unwrap();
+        let cancel = AtomicBool::new(false);
+        let summary = import_paths(&cache, &[pack], &cancel, &mut |_| {});
+        assert_eq!(summary.added, 0);
+        assert_eq!(summary.failed, 1);
+        assert!(summary.errors.iter().any(|error| error.contains("показом") || error.contains("используется")), "{:?}", summary.errors);
+        assert_eq!(std::fs::read(&object).unwrap(), b"corrupt!");
+        let mut c = cache.lock().unwrap();
+        c.unpin(&sha);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn standalone_files_import_without_network_and_reuse_cache() {
+        let root = scratch("standalone");
+        let deck = root.join("standalone.pptx");
+        let data = b"standalone deck";
+        std::fs::write(&deck, data).unwrap();
+        let cache_root = scratch("standalone-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cancel = AtomicBool::new(false);
+        let first = import_paths(&cache, &[deck.clone()], &cancel, &mut |_| {});
+        assert_eq!(first.added, 1, "errors: {:?}", first.errors);
+        let second = import_paths(&cache, &[deck], &cancel, &mut |_| {});
+        assert_eq!(second.added, 0);
+        assert_eq!(second.already, 1);
+        let unsupported = root.join("notes.txt");
+        std::fs::write(&unsupported, b"text").unwrap();
+        let failed = import_paths(&cache, &[unsupported], &cancel, &mut |_| {});
+        assert_eq!(failed.added, 0);
+        assert_eq!(failed.failed, 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn partial_import_keeps_good_object_and_reports_bad() {
+        let root = scratch("partial");
+        let good = b"good material";
+        let bad = b"bad!";
+        let good_sha = sha_bytes(good);
+        let bad_sha = "a".repeat(64);
+        let manifest = PackManifest {
+            format: PACK_FORMAT.into(),
+            version: PACK_FORMAT_VERSION,
+            package_id: "partial".into(),
+            created_at: utc_now(),
+            materials: vec![
+                PackMaterial {
+                    name: "good.pptx".into(),
+                    kind: MaterialKind::PowerPoint,
+                    size: good.len() as u64,
+                    sha256: good_sha.clone(),
+                    object: format!("objects/{good_sha}.pptx"),
+                },
+                PackMaterial {
+                    name: "bad.pdf".into(),
+                    kind: MaterialKind::Pdf,
+                    size: bad.len() as u64,
+                    sha256: bad_sha.clone(),
+                    object: format!("objects/{bad_sha}.pdf"),
+                },
+            ],
+            raster: Vec::new(),
+        };
+        let pack = root.join("partial.presentatorpack");
+        raw_pack(
+            &pack,
+            &manifest,
+            &[
+                (&format!("objects/{good_sha}.pptx"), good),
+                (&format!("objects/{bad_sha}.pdf"), bad),
+            ],
+        );
+        let cache_root = scratch("partial-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cancel = AtomicBool::new(false);
+        let summary = import_paths(&cache, &[pack], &cancel, &mut |_| {});
+        assert_eq!(summary.added, 1, "errors: {:?}", summary.errors);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(cache.lock().unwrap().stats().0, 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn import_does_not_damage_partial_network_transfer() {
+        let root = scratch("partial-network");
+        let data = b"partial network bytes";
+        let sha = sha_bytes(data);
+        let manifest = manifest_for("deck.pptx", data);
+        let pack = root.join("network.presentatorpack");
+        raw_pack(&pack, &manifest, &[(&manifest.materials[0].object, data)]);
+        let cache_root = scratch("partial-network-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let mut incoming = {
+            let mut c = cache.lock().unwrap();
+            c.begin(7, &sha, data.len() as u64, "deck.pptx").unwrap()
+        };
+        incoming.append(0, &data[..8]).unwrap();
+        let part = cache_root.join("incoming").join(format!("{sha}.{}.part", data.len()));
+        assert!(part.exists());
+        let cancel = AtomicBool::new(false);
+        let summary = import_paths(&cache, &[pack], &cancel, &mut |_| {});
+        assert_eq!(summary.added, 1, "errors: {:?}", summary.errors);
+        assert!(part.exists(), "импорт не удалил активную .part");
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), data.len() as u64);
+        drop(incoming);
+        assert!(part.exists(), "сетевая часть сохранена после импорта");
+        assert_eq!(
+            cache.lock().unwrap().partial_offset(&sha, data.len() as u64),
+            Some(8)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn cancelled_import_publishes_nothing_and_removes_temp_file() {
+        let root = scratch("cancel");
+        let data = b"never copied";
+        let manifest = manifest_for("deck.pptx", data);
+        let pack = root.join("cancel.presentatorpack");
+        raw_pack(&pack, &manifest, &[(&manifest.materials[0].object, data)]);
+        let cache_root = scratch("cancel-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cancel = AtomicBool::new(true);
+        let summary = import_paths(&cache, &[pack], &cancel, &mut |_| {});
+        assert!(summary.cancelled);
+        assert_eq!(summary.added, 0);
+        assert_eq!(cache.lock().unwrap().stats().0, 0);
+        assert_eq!(
+            std::fs::read_dir(cache_root.join("incoming")).unwrap().flatten().count(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache_root);
+    }
+}

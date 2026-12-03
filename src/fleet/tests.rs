@@ -2177,6 +2177,97 @@ fn cancelled_during_verify_allows_next_file_and_keeps_valid_cache() {
 }
 
 #[test]
+fn offline_pack_import_is_reused_by_network_without_content_transfer() {
+    use crate::fleet::offline;
+    use crate::fleet::transfer::Cache;
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!(
+        "presentator_offline_e2e_{}",
+        crate::net::unique_prefix()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let deck = root.join("deck.pptx");
+    let pdf = root.join("handout.pdf");
+    let deck_data = b"offline deck payload";
+    let pdf_data = b"offline pdf payload";
+    std::fs::write(&deck, deck_data).unwrap();
+    std::fs::write(&pdf, pdf_data).unwrap();
+    let pack = root.join("event.presentatorpack");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    offline::export_pack(
+        &pack,
+        &offline::ExportRequest {
+            materials: vec![
+                offline::ExportMaterial { name: "deck.pptx".into(), path: deck.clone() },
+                offline::ExportMaterial { name: "handout.pdf".into(), path: pdf.clone() },
+            ],
+            raster: Vec::new(),
+            warnings: Vec::new(),
+        },
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("export pack");
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let imported = offline::import_paths(&cache, &[pack], &cancel, &mut |_| {});
+    assert_eq!(imported.added, 2, "errors: {:?}", imported.errors);
+    assert_eq!(imported.failed, 0);
+    let deck_sha = crate::fleet::transfer::hex(&Sha256::digest(deck_data));
+    let pdf_sha = crate::fleet::transfer::hex(&Sha256::digest(pdf_data));
+    let (deck_before, pdf_before) = {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::fs::metadata(cache.object_path(&deck_sha, "pptx")).unwrap().modified().unwrap(),
+            std::fs::metadata(cache.object_path(&pdf_sha, "pdf")).unwrap().modified().unwrap(),
+        )
+    };
+
+    let sync = sync::Handle::start(Arc::new(|| {}));
+    let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
+    let port = addr_port(&addr);
+    sync.set_materials(vec![
+        sync::MaterialSource { key: "i:1".into(), name: "deck.pptx".into(), path: deck },
+        sync::MaterialSource { key: "i:2".into(), name: "handout.pdf".into(), path: pdf },
+    ]);
+    let cfg = agent_settings(port, "offline-e2e-agent", "Offline E2E Agent", false);
+    let (agent, _rx) = start_agent_cached(cfg, SECRET, cache.clone());
+    let snap = wait_sync(&sync, 15.0, |s| {
+        ["i:1", "i:2"].iter().all(|key| {
+            s.files
+                .get(*key)
+                .is_some_and(|file| file.ready == 1 && !file.active)
+        }) && s.active_transfers == 0
+    })
+    .expect("Controller не подтвердил Cached после офлайн-импорта");
+    assert_eq!(snap.errors, 0);
+    {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.stats(), (2, (deck_data.len() + pdf_data.len()) as u64));
+        let deck_after = std::fs::metadata(cache.object_path(&deck_sha, "pptx")).unwrap().modified().unwrap();
+        let pdf_after = std::fs::metadata(cache.object_path(&pdf_sha, "pdf")).unwrap().modified().unwrap();
+        assert_eq!(deck_before, deck_after, "PPTX не передавался повторно");
+        assert_eq!(pdf_before, pdf_after, "PDF не передавался повторно");
+    }
+    let incoming = std::fs::read_dir(root.join("cache").join("incoming"))
+        .unwrap()
+        .flatten()
+        .count();
+    assert_eq!(incoming, 0, "после Cached не осталось незавершённых передач");
+
+    agent.stop();
+    controller.stop();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !controller.finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if let Some(done) = sync.stop_async() {
+        let _ = done.recv_timeout(Duration::from_secs(5));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn interrupted_transfer_resumes_from_confirmed_offset() {
     use crate::fleet::transfer::{hex, Cache, CHUNK_BYTES};
     use sha2::{Digest, Sha256};

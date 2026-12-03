@@ -63,6 +63,9 @@
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
   и управляемые переходы (7.IMG.4), восстановление Raster и возврат (7.IMG.5).
+- [`design/STAGE6_9_OFFLINE_PACK.md`](design/STAGE6_9_OFFLINE_PACK.md) — формат
+  `.presentatorpack`, экспорт Native/Raster и безопасный импорт в Fleet Cache
+  без сети, повторное использование объектов через FileOffer/Cached.
 - [`design/STAGE7_CHAIR_PROGRESS.md`](design/STAGE7_CHAIR_PROGRESS.md) — режим
   председателя 7.CHAIR.1–2: автоматическая подготовка Native/Raster, смена A→B,
   authority_epoch, подтверждение `chairman_ack`, сохранение между PPTX, отзыв
