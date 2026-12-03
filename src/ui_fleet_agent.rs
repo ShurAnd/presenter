@@ -586,6 +586,108 @@ impl AgentApp {
         }
     }
 
+    fn send_chairman_media(
+        &mut self,
+        shape_id: i32,
+        control: fleet::protocol::MediaControl
+    ) {
+        let Some(agent) = self.fleet.agent.handle.as_ref() else {
+            self.fleet.agent.status = "Нет связи с Controller".into();
+            return;
+        };
+        match self.show.chairman_media_command(shape_id, control) {
+            Ok(command) => {
+                if let Err(error) = agent.send_chairman_media_command(command) {
+                    self.fleet.agent.status = error;
+                }
+            }
+            Err(error) => self.fleet.agent.status = error
+        }
+    }
+
+    fn chairman_media_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show.chairman_media_ready() {
+            return;
+        }
+        let media = self.show.status().media.clone().unwrap_or_default();
+        if media.is_empty() {
+            return;
+        }
+        let selected_id = egui::Id::new("chairman-media-selected");
+        let mut selected = ui
+            .data_mut(|data| data.get_temp::<i32>(selected_id))
+            .unwrap_or(media[0].shape_id);
+        if !media.iter().any(|item| item.shape_id == selected) {
+            selected = media[0].shape_id;
+        }
+        let mut action = None;
+        ui_card().show(ui, |ui| {
+            ui.label(
+                RichText::new("Председатель · встроенное медиа")
+                    .size(14.0)
+                    .strong()
+                    .color(ui_accent()),
+            );
+            ui.label(
+                RichText::new(
+                    "Управляется только выбранный объект текущего слайда. Звук и параметры автора не изменяются."
+                )
+                .size(10.5)
+                .color(ui_muted()),
+            );
+            egui::ComboBox::from_id_salt("chairman-media-object")
+                .selected_text(
+                    media
+                        .iter()
+                        .find(|item| item.shape_id == selected)
+                        .map(|item| format!("{} · Shape {}", item.name, item.shape_id))
+                        .unwrap_or_else(|| "Медиаобъект".into())
+                )
+                .show_ui(ui, |ui| {
+                    for item in &media {
+                        ui.selectable_value(
+                            &mut selected,
+                            item.shape_id,
+                            format!(
+                                "{} · {} · Shape {}",
+                                item.name,
+                                if item.video { "видео" } else { "аудио" },
+                                item.shape_id
+                            )
+                        );
+                    }
+                });
+            ui.data_mut(|data| data.insert_temp(selected_id, selected));
+            if media.len() > 1 {
+                ui.label(
+                    RichText::new(format!("Объектов на слайде: {}", media.len()))
+                        .size(9.5)
+                        .color(ui_muted()),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(cbutton("Запустить", GREEN)).clicked() {
+                    action = Some(fleet::protocol::MediaControl::Play);
+                }
+                if ui.add(cbutton("Пауза", BLUE)).clicked() {
+                    action = Some(fleet::protocol::MediaControl::Pause);
+                }
+                if ui.add(cbutton("Продолжить", BLUE)).clicked() {
+                    action = Some(fleet::protocol::MediaControl::Resume);
+                }
+                if ui.add(cbutton("Остановить", GRAY)).clicked() {
+                    action = Some(fleet::protocol::MediaControl::Stop);
+                }
+                if ui.add(cbutton("С начала", GRAY)).clicked() {
+                    action = Some(fleet::protocol::MediaControl::Restart);
+                }
+            });
+        });
+        if let Some(control) = action {
+            self.send_chairman_media(selected, control);
+        }
+    }
+
     fn chairman_video_panel(&mut self, ui: &mut egui::Ui) {
         if !self.show.chairman_video_ready() {
             return;
@@ -1114,6 +1216,7 @@ impl eframe::App for AgentApp {
                         }
                     });
                     self.chairman_video_panel(ui);
+                    self.chairman_media_panel(ui);
                     self.show_return_panel(ui);
                 } else {
                     ui.add_space(8.0);

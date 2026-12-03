@@ -93,6 +93,11 @@ pub struct SavedActiveShow {
     pub single: bool,
     #[serde(default)]
     pub total: Option<u32>,
+    /// 6.7.4: сохранённый целевой шаг анимации. Отсутствие поля не означает 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_count: Option<i32>,
     pub participants: Vec<SavedParticipant>,
     #[serde(default)]
     pub retired: Vec<SavedRetired>,
@@ -122,6 +127,8 @@ impl SavedActiveShow {
             position: None,
             single: false,
             total: None,
+            click_index: None,
+            click_count: None,
             participants: Vec::new(),
             retired: Vec::new(),
             started_at_unix_ms: None,
@@ -188,6 +195,18 @@ impl SavedActiveShow {
             if self.total == Some(0) {
                 return Err("нулевое количество слайдов недопустимо".into());
             }
+        }
+        if self.click_index.is_some() && self.material.kind != MaterialKind::PowerPoint {
+            return Err("шаг анимации допустим только для PowerPoint".into());
+        }
+        if self.click_index.is_some_and(|click| click < -2)
+            || self.click_count.is_some_and(|count| count < 0)
+            || self
+                .click_index
+                .zip(self.click_count)
+                .is_some_and(|(click, count)| click > count)
+        {
+            return Err("недопустимый шаг анимации".into());
         }
         if self.participants.is_empty() || self.participants.len() > 64 {
             return Err("недопустимое количество участников".into());
@@ -844,6 +863,8 @@ mod tests {
             position: Some(3),
             single: false,
             total: Some(10),
+            click_index: None,
+            click_count: None,
             participants: vec![
                 SavedParticipant {
                     agent_id: "agent-a".into(),
@@ -960,6 +981,28 @@ mod tests {
         assert!(!matches!(load(&path), LoadOutcome::Loaded(_)));
         assert!(ActiveShowStore::inert().clear_completed().is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animation_step_roundtrip_and_old_state_defaults_to_absent() {
+        let mut value = state();
+        value.click_index = Some(2);
+        value.click_count = Some(3);
+        let text = serde_json::to_vec(&value).unwrap();
+        let parsed: SavedActiveShow = serde_json::from_slice(&text).unwrap();
+        assert_eq!(parsed.click_index, Some(2));
+        assert_eq!(parsed.click_count, Some(3));
+        let mut legacy = serde_json::to_value(&value).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        object.remove("click_index");
+        object.remove("click_count");
+        let parsed: SavedActiveShow = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.click_index, None, "старый файл не выдаёт шаг за 0");
+        assert_eq!(parsed.click_count, None);
+        let mut bad = value.clone();
+        bad.material.kind = MaterialKind::Pdf;
+        bad.material.name = "deck.pdf".into();
+        assert!(bad.validate().is_err());
     }
 
     #[test]

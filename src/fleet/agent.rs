@@ -11,6 +11,7 @@ use super::config::AgentSettings;
 use super::protocol::{
     decode_controller, encode, AgentCapabilities, AgentHello, AgentToController, AuthRejectCode,
     Capability, ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent,
+    ChairmanMediaCommand,
     CommandOutcome, ControllerToAgent, FileMeta, FileOfferResult, FleetCommand,
     PresentationCommand, PresentationPhase, PresentationStatus, FLEET_PROTOCOL_VERSION,
     INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
@@ -314,6 +315,19 @@ impl AgentHandle {
         self.rejections
             .send(AgentToController::ChairmanVideoCommand { session_id, command })
             .map_err(|_| "очередь Agent остановлена".to_string())
+    }
+
+    pub fn send_chairman_media_command(
+        &self,
+        command: ChairmanMediaCommand
+    ) -> Result<(), String> {
+        let session_id = self.current_session();
+        if session_id == 0 {
+            return Err("нет связи с Controller".into());
+        }
+        self.rejections
+            .send(AgentToController::ChairmanMediaCommand { session_id, command })
+            .map_err(|_| "канал Agent остановлен".to_string())
     }
 
     pub fn send_chairman_navigation(&self, event: ChairmanNavigationEvent) -> Result<(), String> {

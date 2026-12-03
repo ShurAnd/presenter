@@ -336,8 +336,8 @@ fn phase_label(phase: PresentationPhase) -> &'static str {
 
 fn display_mode_label(mode: crate::material::DisplayMode) -> &'static str {
     match mode {
-        crate::material::DisplayMode::Native => "PowerPoint",
-        crate::material::DisplayMode::Raster => "Изображения",
+        crate::material::DisplayMode::Native => "PPTX",
+        crate::material::DisplayMode::Raster => "Картинки",
     }
 }
 
@@ -490,6 +490,8 @@ struct ParticipantView {
     total: Option<u32>,
     click_index: Option<i32>,
     click_count: Option<i32>,
+    animation_sync: bool,
+    embedded_media: bool,
     media: Option<Vec<crate::fleet::protocol::MediaObjectStatus>>,
     sync: SlideSyncState,
     focus: PresentationFocus,
@@ -546,6 +548,7 @@ struct GroupView {
     total: Option<u32>,
     target_click: Option<i32>,
     click_count: Option<i32>,
+    restore_click: Option<i32>,
     /// Медиа текущего слайда: None — список недоступен.
     media: Option<Vec<crate::fleet::protocol::MediaObjectStatus>>,
     closing: bool,
@@ -881,6 +884,8 @@ impl App {
                 total: participant.total_slides,
                 click_index: participant.current_click,
                 click_count: participant.current_click_count,
+                animation_sync: participant.animation_sync,
+                embedded_media: participant.embedded_media,
                 media: participant.current_media.clone(),
                 sync: participant.state_in_group(active),
                 focus: participant.focus,
@@ -935,6 +940,8 @@ impl App {
                     total: p.total_slides,
                     click_index: p.current_click,
                     click_count: p.current_click_count,
+                    animation_sync: p.animation_sync,
+                    embedded_media: p.embedded_media,
                     media: p.current_media.clone(),
                     sync: p.state(active.target_slide),
                     focus: p.focus,
@@ -998,6 +1005,7 @@ impl App {
             target: active.target_slide.index().unwrap_or(0),
             total: active.total_slides,
             target_click: active.target_click,
+            restore_click: active.restore_click,
             click_count: active.target_click_count.or_else(|| {
                 let target = active.target_slide;
                 participants
@@ -1300,14 +1308,14 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let selected_count = self.show_control.selected_targets().len();
                 if ui
-                    .add_enabled(selected_count > 0, cbutton("Все выбранные: PowerPoint", GRAY))
+                    .add_enabled(selected_count > 0, cbutton("Все выбранные: PPTX", GRAY))
                     .on_hover_text("Режим следующего запуска или управляемый переход активных участников")
                     .clicked()
                 {
                     bulk_mode = Some(crate::material::DisplayMode::Native);
                 }
                 if ui
-                    .add_enabled(selected_count > 0, cbutton("Все выбранные: изображения", GRAY))
+                    .add_enabled(selected_count > 0, cbutton("Все выбранные: Картинки", GRAY))
                     .on_hover_text("Только для Agent с raster_show; остальные будут пропущены")
                     .clicked()
                 {
@@ -1481,6 +1489,7 @@ impl App {
                                         *kind == Some(crate::material::MaterialKind::PowerPoint)
                                     })
                                 };
+                            let chairman_locked = participant.is_some_and(|p| p.chairman);
                             if !video_ui {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
@@ -1490,13 +1499,13 @@ impl App {
                                     );
                                     if ui
                                         .add(cbutton(
-                                            "PowerPoint",
+                                            "PPTX",
                                             if selected_mode == crate::material::DisplayMode::Native { BLUE } else { GRAY },
                                         ))
                                         .on_hover_text(if participating {
-                                            "Управляемый переход текущего показа на PowerPoint"
+                                            "Управляемый переход текущего показа на настоящий PowerPoint"
                                         } else {
-                                            "Режим следующего запуска"
+                                            "Режим следующего запуска: настоящий PowerPoint"
                                         })
                                         .clicked()
                                     {
@@ -1504,17 +1513,24 @@ impl App {
                                     }
                                     if can_raster {
                                         if ui
-                                            .add(cbutton(
-                                                "Изображения",
-                                                if selected_mode == crate::material::DisplayMode::Raster { BLUE } else { GRAY },
-                                            ))
-                                            .on_hover_text("Показ заранее подготовленных PNG без PowerPoint на Agent")
+                                            .add_enabled(
+                                                !chairman_locked,
+                                                cbutton(
+                                                    "Картинки",
+                                                    if selected_mode == crate::material::DisplayMode::Raster { BLUE } else { GRAY },
+                                                )
+                                            )
+                                            .on_hover_text(if chairman_locked {
+                                                "Председатель всегда работает в Native; сначала отзовите полномочия"
+                                            } else {
+                                                "Показ заранее подготовленных PNG без PowerPoint: без анимаций и встроенного медиа"
+                                            })
                                             .clicked()
                                         {
                                             mode_action = Some((record.agent_id.clone(), crate::material::DisplayMode::Raster, participating));
                                         }
                                     } else {
-                                        ui.label(RichText::new("Raster недоступен").size(9.0).color(ui_muted()));
+                                        ui.label(RichText::new("Картинки недоступны").size(9.0).color(ui_muted()));
                                     }
                                 });
                             }
@@ -1590,7 +1606,7 @@ impl App {
                                         let tip = if group_kind == Some(crate::material::MaterialKind::Video) {
                                             "Назначить председателя видео; остальные участники не переключаются в Raster"
                                         } else {
-                                            "Автоматически подготовить Native PowerPoint и Raster остальных"
+                                            "Подготовить Native PowerPoint председателя; режимы остальных устройств не изменяются"
                                         };
                                         if ui
                                             .add(cbutton(label, GRAY))
@@ -1610,6 +1626,45 @@ impl App {
                                 || !record.last_error.is_empty();
                             if has_error {
                                 ui.label(RichText::new("Есть ошибка · подробности ниже").size(9.5).color(RED));
+                            }
+                            if let Some(participant) = participant {
+                                if group_kind == Some(crate::material::MaterialKind::PowerPoint) {
+                                    if let Some(click) = participant.click_index {
+                                        let count = participant
+                                            .click_count
+                                            .map_or_else(|| "?".into(), |count| count.to_string());
+                                        ui.label(
+                                            RichText::new(format!("Шаг анимации {click} / {count}"))
+                                                .size(9.5)
+                                                .color(ui_accent()),
+                                        );
+                                    }
+                                    if participant.desired_mode == crate::material::DisplayMode::Native {
+                                        if !participant.animation_sync {
+                                            ui.label(
+                                                RichText::new("Только слайды: шаги анимации недоступны")
+                                                    .size(9.5)
+                                                    .color(warn_text_color()),
+                                            );
+                                        }
+                                        if !participant.embedded_media {
+                                            ui.label(
+                                                RichText::new("Встроенное медиа недоступно")
+                                                    .size(9.5)
+                                                    .color(ui_muted()),
+                                            );
+                                        }
+                                        if participant.error.is_some() {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Native недоступен; при необходимости переключите устройство в «Картинки» вручную",
+                                                )
+                                                .size(9.5)
+                                                .color(warn_text_color()),
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             ui.collapsing("Диагностика", |ui| {
                                 ui.label(RichText::new(format!("AgentId: {}", record.agent_id)).size(9.0).color(ui_muted()));
@@ -2181,6 +2236,11 @@ impl App {
                                         text.push_str(" · шаг: после всех");
                                     }
                                 }
+                            }
+                            if let Some(click) = group.restore_click {
+                                text.push_str(&format!(
+                                    " · сохранён шаг {click} (не применён автоматически)"
+                                ));
                             }
                             ui.label(
                                 RichText::new(text)

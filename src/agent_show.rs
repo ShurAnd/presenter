@@ -3,6 +3,7 @@ use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
 use fleet::protocol::{
     ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, ChairmanVideoCommand,
+    ChairmanMediaCommand,
     ChairmanVideoControl, FileMeta, MediaControl, MediaObjectStatus, MediaPlaybackState,
     PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
 };
@@ -305,6 +306,7 @@ pub(crate) struct AgentShow {
     /// Право председателя действует только для точного show/SHA/epoch.
     chairman_authority: Option<ChairmanAuthorityState>,
     chairman_baseline: Option<u32>,
+    chairman_baseline_click: Option<i32>,
     chairman_sequence: u64,
     /// Позиция, полученная выполнением GoToSlide Controller, не является
     /// самостоятельной навигацией председателя.
@@ -324,6 +326,8 @@ pub(crate) struct AgentShow {
     media: Option<Vec<ppt::Media>>,
     media_slide: Option<u32>,
     media_error: Option<String>,
+    /// Последняя подтверждённая операция встроенного медиа (для статуса).
+    chairman_media_sequence: u64,
     media_last_operation: u64,
     media_polled: Instant,
 }
@@ -356,6 +360,7 @@ impl AgentShow {
             } else {
                 self.chairman_authority = None;
                 self.chairman_baseline = None;
+                self.chairman_baseline_click = None;
                 self.chairman_ack = Some(ChairmanAuthorityAck {
                     state: Some(state),
                     applied: false,
@@ -368,11 +373,13 @@ impl AgentShow {
         }
         self.chairman_authority = None;
         self.chairman_baseline = None;
+        self.chairman_baseline_click = None;
         self.chairman_sequence = 0;
         self.chairman_suppress_slide = None;
         self.chairman_last_goto = 0;
         self.chairman_pending = None;
         self.chairman_video_sequence = 0;
+        self.chairman_media_sequence = 0;
         match authority {
             None => {
                 self.chairman_ack = Some(ChairmanAuthorityAck {
@@ -390,6 +397,7 @@ impl AgentShow {
                     });
                     let slide = (!is_video).then_some(self.status.current_slide).flatten();
                     self.chairman_baseline = slide;
+                    self.chairman_baseline_click = self.status.click_index;
                     self.chairman_authority = Some(state.clone());
                     self.chairman_ack = Some(ChairmanAuthorityAck {
                         state: Some(state),
@@ -417,6 +425,7 @@ impl AgentShow {
     pub(crate) fn clear_chairman_authority(&mut self) {
         self.chairman_authority = None;
         self.chairman_baseline = None;
+        self.chairman_baseline_click = None;
         self.chairman_sequence = 0;
         self.chairman_suppress_slide = None;
         self.chairman_last_goto = 0;
@@ -424,6 +433,7 @@ impl AgentShow {
         self.chairman_ack = None;
         self.chairman_receipt = 0;
         self.chairman_video_sequence = 0;
+        self.chairman_media_sequence = 0;
     }
 
     pub(crate) fn take_chairman_ack(&mut self) -> Option<ChairmanAuthorityAck> {
@@ -526,6 +536,61 @@ impl AgentShow {
         })
     }
 
+    /// 6.7.4: председатель может управлять встроенным медиа текущего слайда,
+    /// если Native runtime и список медиа подтверждены.
+    pub(crate) fn chairman_media_ready(&self) -> bool {
+        self.current.as_ref().is_some_and(|current| {
+            current.kind == MaterialKind::PowerPoint
+                && current.display_mode == DisplayMode::Native
+                && !current.closing
+        }) && self
+            .chairman_authority
+            .as_ref()
+            .is_some_and(|authority| self.chairman_runtime_matches(authority))
+            && self
+                .status
+                .media
+                .as_ref()
+                .is_some_and(|media| !media.is_empty())
+    }
+
+    pub(crate) fn chairman_media_command(
+        &mut self,
+        shape_id: i32,
+        control: MediaControl
+    ) -> Result<ChairmanMediaCommand, String> {
+        if !self.chairman_media_ready() {
+            return Err("нет действующих полномочий или подтверждённого медиа".into());
+        }
+        let authority = self
+            .chairman_authority
+            .as_ref()
+            .expect("checked")
+            .clone();
+        let slide = self
+            .status
+            .current_slide
+            .ok_or("текущий слайд не подтверждён")?;
+        let known = self
+            .status
+            .media
+            .as_ref()
+            .is_some_and(|media| media.iter().any(|item| item.shape_id == shape_id));
+        if !known {
+            return Err("выбранный медиаобъект отсутствует на текущем слайде".into());
+        }
+        self.chairman_media_sequence = self.chairman_media_sequence.saturating_add(1).max(1);
+        Ok(ChairmanMediaCommand {
+            show_id: authority.show_id,
+            presentation_sha256: authority.presentation_sha256,
+            slide,
+            shape_id,
+            authority_epoch: authority.authority_epoch,
+            sequence: self.chairman_media_sequence,
+            control
+        })
+    }
+
     fn observe_chairman_position(&mut self, current: Option<u32>) {
         if self
             .current
@@ -533,28 +598,34 @@ impl AgentShow {
             .is_some_and(|current| current.kind == MaterialKind::Video)
         {
             self.chairman_baseline = None;
+            self.chairman_baseline_click = None;
             return;
         }
         let Some(authority) = self.chairman_authority.clone() else {
             self.chairman_baseline = None;
+            self.chairman_baseline_click = None;
             return;
         };
         if !self.chairman_runtime_matches(&authority) {
             self.chairman_baseline = None;
+            self.chairman_baseline_click = None;
             return;
         }
         let Some(current) = current else {
             self.chairman_baseline = None;
+            self.chairman_baseline_click = None;
             return;
         };
         if self.desired_goto.is_some() || self.goto_in_flight.is_some() {
             // Результат команды Controller не является самостоятельным выбором.
             self.chairman_baseline = Some(current);
+            self.chairman_baseline_click = self.status.click_index;
             return;
         }
         if self.chairman_suppress_slide == Some(current) {
             self.chairman_suppress_slide = None;
             self.chairman_baseline = Some(current);
+            self.chairman_baseline_click = self.status.click_index;
             return;
         }
         if self
@@ -563,16 +634,25 @@ impl AgentShow {
         {
             self.chairman_suppress_slide = None;
         }
+        let click = self.status.click_index;
         match self.chairman_baseline {
-            None => self.chairman_baseline = Some(current),
-            Some(previous) if previous != current => {
+            None => {
+                self.chairman_baseline = Some(current);
+                self.chairman_baseline_click = click;
+            }
+            Some(previous)
+                if previous != current || self.chairman_baseline_click != click =>
+            {
                 self.chairman_sequence = self.chairman_sequence.saturating_add(1).max(1);
                 self.chairman_baseline = Some(current);
+                self.chairman_baseline_click = click;
                 // Последняя позиция заменяет ещё не отправленную.
                 self.chairman_pending = Some(ChairmanNavigationEvent {
                     show_id: authority.show_id,
                     presentation_sha256: authority.presentation_sha256,
                     slide: current,
+                    click_index: click.filter(|click| *click >= 0),
+                    click_count: self.status.click_count.filter(|count| *count >= 0),
                     authority_epoch: authority.authority_epoch,
                     sequence: self.chairman_sequence,
                     goto_operation_id: self.chairman_last_goto,
@@ -646,6 +726,7 @@ impl AgentShow {
             esc_at: None,
             chairman_authority: None,
             chairman_baseline: None,
+            chairman_baseline_click: None,
             chairman_sequence: 0,
             chairman_suppress_slide: None,
             chairman_last_goto: 0,
@@ -653,6 +734,7 @@ impl AgentShow {
             chairman_receipt: 0,
             chairman_ack: None,
             chairman_video_sequence: 0,
+            chairman_media_sequence: 0,
             chairman_video_action: None,
             media: None,
             media_slide: None,
@@ -3327,6 +3409,7 @@ impl AgentShow {
             }
             self.chairman_suppress_slide = Some(pending.slide);
             self.chairman_baseline = Some(pending.slide);
+            self.chairman_baseline_click = self.status.click_index;
         }
         if self.desired_goto == Some(pending) && self.goto_matches_status(&pending) {
             self.desired_goto = None;
@@ -4486,6 +4569,80 @@ mod tests {
         assert!(show.take_chairman_ack().is_some_and(|ack| ack.applied && ack.state.is_none()));
         show.update_position(10, 8, 10);
         assert!(show.chairman_navigation().is_none(), "после отзыва событий нет");
+    }
+
+    #[test]
+    fn chairman_click_step_emits_event_without_slide_change() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(3);
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256,
+            authority_epoch: 5,
+        }));
+        assert!(show.chairman_navigation().is_none(), "исходный шаг не событие");
+        show.update_click(10, 1, Some(1), Some(3));
+        let event = show.chairman_navigation().expect("шаг без смены слайда");
+        assert_eq!(event.slide, 1);
+        assert_eq!(event.click_index, Some(1));
+        assert_eq!(event.click_count, Some(3));
+        let sequence = event.sequence;
+        show.confirm_chairman_navigation(sequence);
+        show.update_click(10, 1, Some(1), Some(3));
+        assert!(
+            show.chairman_navigation().is_none(),
+            "повтор того же шага не создаёт событие"
+        );
+    }
+
+    #[test]
+    fn chairman_media_command_requires_current_slide_shape_and_authority() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.status.media = Some(vec![MediaObjectStatus {
+            shape_id: 5,
+            name: "video".into(),
+            video: true,
+            state: Some(MediaPlaybackState::Playing),
+            position: Some(1),
+            duration: Some(10),
+            rect: [0.0; 4]
+        }]);
+        assert!(show.chairman_media_command(5, MediaControl::Pause).is_err());
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256,
+            authority_epoch: 5,
+        }));
+        let command = show
+            .chairman_media_command(5, MediaControl::Pause)
+            .expect("authority + shape");
+        assert_eq!(command.show_id, 10);
+        assert_eq!(command.slide, 1);
+        assert_eq!(command.shape_id, 5);
+        assert_eq!(command.control, MediaControl::Pause);
+        assert_eq!(command.sequence, 1);
+        assert_eq!(
+            show.chairman_media_command(5, MediaControl::Stop)
+                .unwrap()
+                .sequence,
+            2
+        );
+        assert!(show.chairman_media_command(6, MediaControl::Play).is_err());
+        show.clear_chairman_authority();
+        assert!(show.chairman_media_command(5, MediaControl::Play).is_err());
     }
 
     #[test]

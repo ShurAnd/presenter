@@ -289,6 +289,8 @@ fn chairman_authority_roundtrips_real_agent_session() {
         show_id: 44,
         presentation_sha256: "a".repeat(64),
         slide: 3,
+        click_index: None,
+        click_count: None,
         authority_epoch: 9,
         sequence: 1,
         goto_operation_id: 0,

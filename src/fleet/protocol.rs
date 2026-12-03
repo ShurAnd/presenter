@@ -205,12 +205,31 @@ pub struct ChairmanNavigationEvent {
     pub show_id: u64,
     pub presentation_sha256: String,
     pub slide: u32,
+    /// 6.7.4: фактический шаг обычных анимаций, если COM его подтвердил.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_index: Option<i32>,
+    /// 6.7.4: количество шагов на слайде, если доступно.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click_count: Option<i32>,
     pub authority_epoch: u64,
     pub sequence: u64,
     /// Последний успешно завершённый GoTo Controller на Agent. Позволяет
     /// отличить ручной переход после команды от запоздавшего события до неё.
     #[serde(default)]
     pub goto_operation_id: u64
+}
+
+/// 6.7.4: явное намерение председателя по встроенному медиа текущего слайда.
+/// Controller проверяет show/SHA/slide/Shape.Id/epoch/sequence.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChairmanMediaCommand {
+    pub show_id: u64,
+    pub presentation_sha256: String,
+    pub slide: u32,
+    pub shape_id: i32,
+    pub authority_epoch: u64,
+    pub sequence: u64,
+    pub control: MediaControl
 }
 
 /// Подтверждение фактического применения полномочий Agent. `state = None`
@@ -344,6 +363,11 @@ pub enum AgentToController {
     ChairmanVideoCommand {
         session_id: u64,
         command: ChairmanVideoCommand
+    },
+    /// 6.7.4: явное управление встроенным медиа председателем PowerPoint.
+    ChairmanMediaCommand {
+        session_id: u64,
+        command: ChairmanMediaCommand
     },
     /// Команда отклонена без изменения фактического показа.
     PresentationRejected {
@@ -1047,6 +1071,8 @@ mod tests {
             show_id: 21,
             presentation_sha256: "a".repeat(64),
             slide: 10,
+            click_index: None,
+            click_count: None,
             authority_epoch: 7,
             sequence: 3,
             goto_operation_id: 0
@@ -1504,6 +1530,34 @@ mod raster_protocol_tests {
             ..old
         };
         assert!(new.supports_embedded_media());
+    }
+
+    #[test]
+    fn legacy_chairman_navigation_has_no_fake_animation_step() {
+        let legacy: ChairmanNavigationEvent = serde_json::from_str(
+            r#"{"show_id":21,"presentation_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","slide":10,"authority_epoch":7,"sequence":3,"goto_operation_id":0}"#
+        )
+        .unwrap();
+        assert_eq!(legacy.click_index, None);
+        assert_eq!(legacy.click_count, None);
+    }
+
+    #[test]
+    fn chairman_media_command_roundtrip() {
+        let command = ChairmanMediaCommand {
+            show_id: 22,
+            presentation_sha256: "a".repeat(64),
+            slide: 3,
+            shape_id: 7,
+            authority_epoch: 9,
+            sequence: 4,
+            control: MediaControl::Pause
+        };
+        let message = AgentToController::ChairmanMediaCommand { session_id: 5, command };
+        assert_eq!(
+            decode_agent::<AgentToController>(&encode(&message).unwrap()).unwrap(),
+            message
+        );
     }
 
     #[test]

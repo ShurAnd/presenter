@@ -419,6 +419,48 @@ impl App {
                         );
                     }
                 }
+                FleetEvent::ChairmanMediaCommand { agent_id, session_id, command } => {
+                    let current = self
+                        .fleet
+                        .registry
+                        .agents()
+                        .iter()
+                        .find(|agent| agent.agent_id == agent_id)
+                        .map(|agent| agent.session_id);
+                    if current == Some(session_id) {
+                        let mut next = || next_presentation_id();
+                        match self.show_control.on_chairman_media_command(
+                            &agent_id,
+                            session_id,
+                            &command,
+                            &mut next
+                        ) {
+                            Ok(plan) => {
+                                let sent = plan.media.len() + usize::from(plan.local_media.is_some());
+                                self.dispatch_navigation_plan(plan);
+                                self.ui.status = format!(
+                                    "Председатель: медиа {:?}; команд отправлено: {sent}",
+                                    command.control
+                                );
+                            }
+                            Err(error) => {
+                                jlog!(
+                                    "[FleetController] CHAIRMAN_MEDIA_REJECTED agent={agent_id} session={session_id} show={} slide={} shape={} seq={} reason={error}",
+                                    command.show_id,
+                                    command.slide,
+                                    command.shape_id,
+                                    command.sequence
+                                );
+                                self.ui.status =
+                                    format!("Команда медиа председателя отклонена: {error}");
+                            }
+                        }
+                    } else {
+                        jlog!(
+                            "[FleetController] STALE_CHAIRMAN_MEDIA agent={agent_id} session={session_id} current={current:?}"
+                        );
+                    }
+                }
                 FleetEvent::ChairmanAuthorityDelivery { agent_id, session_id, state, result } => {
                     let current = self
                         .fleet
@@ -1165,6 +1207,8 @@ impl App {
             position,
             single: kind == crate::material::MaterialKind::Image,
             total,
+            click_index: active.target_click.or(active.restore_click),
+            click_count: active.target_click_count,
             participants,
             retired,
             started_at_unix_ms: saved_started,
@@ -1337,12 +1381,14 @@ impl App {
                     .min(u64::MAX)
             )
         });
-        self.show_control.restore_active_state_elapsed(
+        self.show_control.restore_active_state_elapsed_click(
             saved.show_position(),
             total,
             elapsed.map(|_| Instant::now()),
             elapsed,
-            closing
+            closing,
+            saved.click_index,
+            saved.click_count
         );
         self.recovery_chairman_hint = saved.chairman_appointment.clone();
         self.recovery_material_source = saved.material.source.clone();
@@ -1842,6 +1888,7 @@ impl App {
         let mut skipped = 0usize;
         let mut raster_unsupported = 0usize;
         let mut video_unsupported = 0usize;
+        let mut native_unsupported = 0usize;
         for agent in self.fleet.registry.agents() {
             if !selected.contains(&agent.agent_id) {
                 continue;
@@ -1865,6 +1912,10 @@ impl App {
                     raster_unsupported += 1;
                 } else if kind == crate::material::MaterialKind::Video {
                     video_unsupported += 1;
+                } else if kind == crate::material::MaterialKind::PowerPoint
+                    && agent.capabilities.supports_raster_show()
+                {
+                    native_unsupported += 1;
                 }
                 skipped += 1;
                 continue;
@@ -2112,6 +2163,11 @@ impl App {
             format!(
                 "Группа {group_id}: отправлено {sent} Agent; не поддерживают Raster: {raster_unsupported}; прочие пропуски: {}; ошибок закрытия: {close_failed}",
                 skipped.saturating_sub(raster_unsupported)
+            )
+        } else if native_unsupported > 0 {
+            format!(
+                "Группа {group_id}: отправлено {sent} Agent; Native PowerPoint недоступен: {native_unsupported}; переключите эти устройства в «Картинки» вручную; прочие пропуски: {}; ошибок закрытия: {close_failed}",
+                skipped.saturating_sub(native_unsupported)
             )
         } else {
             format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
@@ -2483,6 +2539,9 @@ impl App {
                 } else {
                     format!("Режим следующего запуска: {}", mode.label())
                 };
+                // Явный выбор оператора сохраняется и для следующей
+                // презентации; автоматические переходы сюда не попадают.
+                self.show_control.set_next_display_mode(agent_id, mode);
                 jlog!(
                     "[FleetController] DISPLAY_MODE agent={agent_id} mode={mode:?} active={active}"
                 );
@@ -2563,7 +2622,7 @@ impl App {
                 }
             }
         }
-        if let Some((operation_id, shape_id, control)) = plan.local_media {
+        if let Some((operation_id, slide, shape_id, control)) = plan.local_media {
             let name = match control {
                 crate::fleet::protocol::MediaControl::Play => "play",
                 crate::fleet::protocol::MediaControl::Pause => "pause",
@@ -2571,10 +2630,34 @@ impl App {
                 crate::fleet::protocol::MediaControl::Stop => "stop",
                 crate::fleet::protocol::MediaControl::Restart => "restart"
             };
-            jlog!(
-                "[FleetController] LOCAL_MEDIA operation={operation_id} shape={shape_id} action={name}"
-            );
-            self.ppt.host.media(name, shape_id);
+            let gen = self.local_group_show_gen();
+            if let Some(gen) = gen {
+                match self
+                    .ppt
+                    .host
+                    .media_checked(gen, operation_id, slide as usize, shape_id, control)
+                {
+                    Ok(()) => {
+                        jlog!(
+                            "[FleetController] LOCAL_MEDIA operation={operation_id} gen={gen} slide={slide} shape={shape_id} action={name}"
+                        );
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        jlog!(
+                            "[FleetController] LOCAL_MEDIA_DROPPED operation={operation_id} gen={gen} slide={slide} shape={shape_id} action={name} reason={error}"
+                        );
+                        self.ui.status = format!("Локальная команда медиа не применена: {error}");
+                    }
+                }
+            } else {
+                failed += 1;
+                jlog!(
+                    "[FleetController] LOCAL_MEDIA_DROPPED operation={operation_id} shape={shape_id} reason=not_active_group"
+                );
+                self.ui.status =
+                    "Локальная команда медиа не применена: показ уже заменён или не является групповым".into();
+            }
         }
         for command in plan.video {
             let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
@@ -5997,6 +6080,8 @@ mod tests {
             position: Some(2),
             single: false,
             total: Some(10),
+            click_index: None,
+            click_count: None,
             participants: vec![fleet::recovery::SavedParticipant {
                 agent_id: "agent-a".into(),
                 show_id: 801,
@@ -6060,6 +6145,8 @@ mod tests {
             position: Some(4),
             single: false,
             total: Some(10),
+            click_index: Some(4),
+            click_count: Some(5),
             participants: vec![
                 fleet::recovery::SavedParticipant {
                     agent_id: "agent-a".into(),
@@ -6085,6 +6172,8 @@ mod tests {
         let active = app.show_control.active().expect("группа восстановлена");
         assert_eq!(active.group_id, 700);
         assert_eq!(active.target_slide, crate::material::ShowPosition::Indexed(4));
+        assert_eq!(active.target_click, None, "шаг не применяется автоматически");
+        assert_eq!(active.restore_click, Some(4), "сохранённый шаг ждёт оператора");
         assert_eq!(active.total_slides, Some(10));
         assert_eq!(active.participants.len(), 2);
         assert_eq!(
@@ -6174,6 +6263,8 @@ mod tests {
             position: None,
             single: false,
             total: None,
+            click_index: None,
+            click_count: None,
             participants: vec![fleet::recovery::SavedParticipant {
                 agent_id: "agent-a".into(),
                 show_id: 701,

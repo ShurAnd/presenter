@@ -113,8 +113,8 @@ pub enum DisplayMode {
 impl DisplayMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Native => "PowerPoint",
-            Self::Raster => "изображения слайдов"
+            Self::Native => "PPTX",
+            Self::Raster => "Картинки"
         }
     }
 
