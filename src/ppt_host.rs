@@ -100,6 +100,11 @@ pub(crate) fn find_operator_window(_pid: u32, _title: &str) -> isize {
 }
 
 #[cfg(not(windows))]
+pub(crate) fn embedded_hwnd() -> isize {
+    0
+}
+
+#[cfg(not(windows))]
 pub(crate) fn client_size_of(_hwnd: isize) -> Option<(i32, i32)> {
     None
 }
@@ -209,6 +214,7 @@ mod win {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+        fn GetProcAddress(module: HINSTANCE, name: *const u8) -> Option<unsafe extern "system" fn() -> isize>;
         fn GetLastError() -> u32;
         fn SetLastError(error: u32);
     }
@@ -328,18 +334,192 @@ mod win {
         }
     }
 
-    pub(super) fn dpi_compatible(own: Option<i32>, ppt: Option<i32>) -> Result<(), String> {
-        match (own, ppt) {
-            (Some(0), Some(0))
-            | (Some(1), Some(1))
-            | (Some(2), Some(2)) => Ok(()),
-            (Some(own), Some(ppt)) => Err(format!(
-                "несовместимый DPI Awareness: Presentator={own}, PowerPoint={ppt}"
-            )),
-            (None, _) | (_, None) => Err(
+    const DPI_HOSTING_BEHAVIOR_INVALID: i32 = -1;
+    const DPI_HOSTING_BEHAVIOR_MIXED: i32 = 1;
+
+    type SetHostingFn = unsafe extern "system" fn(i32) -> i32;
+    type GetHostingFn = unsafe extern "system" fn(HWND) -> i32;
+    type GetWindowContextFn = unsafe extern "system" fn(HWND) -> isize;
+    type GetAwarenessFn = unsafe extern "system" fn(isize) -> i32;
+    type ContextsEqualFn = unsafe extern "system" fn(isize, isize) -> i32;
+    type GetThreadContextFn = unsafe extern "system" fn() -> isize;
+
+    /// DPI API загружается динамически: mixed hosting появился только в
+    /// Windows 10 1803, а приложение должно запускаться и на более старых
+    /// сборках Windows 10 без изменения глобального DPI Awareness.
+    #[derive(Clone, Copy)]
+    struct DpiApi {
+        set_thread_hosting: Option<SetHostingFn>,
+        get_window_hosting: Option<GetHostingFn>,
+        get_window_context: Option<GetWindowContextFn>,
+        get_awareness: Option<GetAwarenessFn>,
+        contexts_equal: Option<ContextsEqualFn>,
+        get_thread_context: Option<GetThreadContextFn>,
+    }
+
+    impl DpiApi {
+        fn load() -> Self {
+            unsafe fn load_fn<T: Copy>(module: HINSTANCE, name: &[u8]) -> Option<T> {
+                let address = unsafe { GetProcAddress(module, name.as_ptr())? };
+                let function = address as usize;
+                // Все загружаемые функции — обычные Win32-указатели того же
+                // размера, что и GetProcAddress-результат.
+                Some(unsafe { std::mem::transmute_copy::<usize, T>(&function) })
+            }
+            unsafe {
+                let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+                if user32 == 0 {
+                    return Self {
+                        set_thread_hosting: None,
+                        get_window_hosting: None,
+                        get_window_context: None,
+                        get_awareness: None,
+                        contexts_equal: None,
+                        get_thread_context: None,
+                    };
+                }
+                Self {
+                    set_thread_hosting: load_fn(user32, b"SetThreadDpiHostingBehavior\0"),
+                    get_window_hosting: load_fn(user32, b"GetWindowDpiHostingBehavior\0"),
+                    get_window_context: load_fn(user32, b"GetWindowDpiAwarenessContext\0"),
+                    get_awareness: load_fn(user32, b"GetAwarenessFromDpiAwarenessContext\0"),
+                    contexts_equal: load_fn(user32, b"AreDpiAwarenessContextsEqual\0"),
+                    get_thread_context: load_fn(user32, b"GetThreadDpiAwarenessContext\0"),
+                }
+            }
+        }
+
+        fn mixed_available(self) -> bool {
+            self.set_thread_hosting.is_some() && self.get_window_hosting.is_some()
+        }
+    }
+
+    fn dpi_api() -> &'static DpiApi {
+        static API: OnceLock<DpiApi> = OnceLock::new();
+        API.get_or_init(DpiApi::load)
+    }
+
+    fn last_error() -> u32 {
+        unsafe { GetLastError() }
+    }
+
+    /// Временное включение mixed hosting на потоке создания host. Guard
+    /// восстанавливает ровно прежнее значение и при ошибке, и при panic.
+    struct HostingGuard {
+        api: &'static DpiApi,
+        previous: i32,
+        active: bool,
+    }
+
+    impl HostingGuard {
+        fn mixed() -> Result<Self, String> {
+            let api = dpi_api();
+            let set = api.set_thread_hosting.ok_or_else(|| {
+                "mixed DPI hosting недоступен: SetThreadDpiHostingBehavior отсутствует (нужна Windows 10 1803+)"
+                    .to_string()
+            })?;
+            unsafe {
+                SetLastError(0);
+            }
+            let previous = unsafe { set(DPI_HOSTING_BEHAVIOR_MIXED) };
+            if previous == DPI_HOSTING_BEHAVIOR_INVALID {
+                return Err(format!(
+                    "SetThreadDpiHostingBehavior(MIXED) отклонён; error={}",
+                    last_error()
+                ));
+            }
+            Ok(Self {
+                api,
+                previous,
+                active: true,
+            })
+        }
+
+        fn restore(&mut self) {
+            if !self.active {
+                return;
+            }
+            if let Some(set) = self.api.set_thread_hosting {
+                unsafe {
+                    let _ = set(self.previous);
+                }
+            }
+            self.active = false;
+        }
+    }
+
+    impl Drop for HostingGuard {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum DpiAttachMode {
+        Direct,
+        Mixed,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct DpiFacts {
+        pub own_process: Option<i32>,
+        pub ppt_process: Option<i32>,
+        pub own_window: Option<i32>,
+        pub ppt_window: Option<i32>,
+        pub contexts_equal: Option<bool>,
+        pub mixed_available: bool,
+    }
+
+    /// Проверка фактической совместимости HWND, а не только равенства
+    /// PROCESS_DPI_AWARENESS. Presentator = Per-Monitor, PowerPoint = System
+    /// допускается только через mixed hosting промежуточного host-окна.
+    pub(super) fn dpi_plan(facts: DpiFacts) -> Result<DpiAttachMode, String> {
+        let host = facts.own_window.or(facts.own_process);
+        let child = facts.ppt_window.or(facts.ppt_process);
+        if facts.contexts_equal == Some(true) {
+            return Ok(DpiAttachMode::Direct);
+        }
+        match (host, child) {
+            (Some(host), Some(child)) if host == child && facts.contexts_equal != Some(false) => {
+                Ok(DpiAttachMode::Direct)
+            }
+            (Some(host), Some(child)) => {
+                if !facts.mixed_available {
+                    return Err(format!(
+                        "несовместимый DPI Awareness: Presentator={host}, PowerPoint={child}; mixed DPI hosting недоступен"
+                    ));
+                }
+                // Документация mixed hosting: per-monitor host может содержать
+                // system/unaware дочернее окно; обратное направление запрещено.
+                if host < 2 && child == 2 {
+                    return Err(format!(
+                        "mixed DPI hosting не поддерживает per-monitor дочернее окно под system/unaware host: Presentator={host}, PowerPoint={child}"
+                    ));
+                }
+                Ok(DpiAttachMode::Mixed)
+            }
+            _ => Err(
                 "не удалось определить DPI Awareness Presentator/PowerPoint".into(),
             ),
         }
+    }
+
+    fn window_context(hwnd: HWND) -> Option<isize> {
+        let api = dpi_api();
+        let context = unsafe { (api.get_window_context?)(hwnd) };
+        (context != 0).then_some(context)
+    }
+
+    fn context_awareness(context: Option<isize>) -> Option<i32> {
+        let context = context?;
+        let api = dpi_api();
+        let awareness = unsafe { (api.get_awareness?)(context) };
+        (awareness >= 0).then_some(awareness)
+    }
+
+    fn host_behavior(hwnd: HWND) -> Option<i32> {
+        let api = dpi_api();
+        Some(unsafe { (api.get_window_hosting?)(hwnd) })
     }
 
     fn find_window(pid: u32, title: &str) -> HWND {
@@ -387,6 +567,92 @@ mod win {
         last_rect: Option<ClientRect>,
         enabled: bool,
         visible: bool,
+        dpi_mode: DpiAttachMode,
+        ppt_context: Option<isize>,
+    }
+
+    fn restore_window_state(
+        hwnd: HWND,
+        original_style: i32,
+        original_exstyle: i32,
+        original_rect: Rect,
+        original_visible: bool,
+        original_enabled: bool,
+    ) -> Result<(), String> {
+        let mut first_error = None;
+        unsafe {
+            SetWindowLongW(hwnd, GWL_STYLE, original_style);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, original_exstyle);
+            if GetWindowLongW(hwnd, GWL_STYLE) != original_style
+                || GetWindowLongW(hwnd, GWL_EXSTYLE) != original_exstyle
+            {
+                first_error = Some("не удалось восстановить window styles".to_string());
+            }
+            if SetWindowPos(
+                hwnd,
+                0,
+                original_rect.left,
+                original_rect.top,
+                (original_rect.right - original_rect.left).max(1),
+                (original_rect.bottom - original_rect.top).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ) == 0
+            {
+                first_error.get_or_insert_with(|| "не удалось восстановить геометрию".to_string());
+            }
+            ShowWindow(hwnd, if original_visible { SW_SHOW } else { SW_HIDE });
+            let _ = EnableWindow(hwnd, i32::from(original_enabled));
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Безопасный откат после неудачного attach. Host уничтожается только
+    /// после подтверждённого возврата живого PowerPoint к исходному parent.
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_embedded(
+        hwnd: HWND,
+        host: HWND,
+        original_parent: HWND,
+        original_owner: HWND,
+        original_style: i32,
+        original_exstyle: i32,
+        original_rect: Rect,
+        original_visible: bool,
+        original_enabled: bool,
+        reason: String,
+    ) -> String {
+        unsafe {
+            SetLastError(0);
+        }
+        let _ = unsafe { SetParent(hwnd, original_parent) };
+        let parent_now = unsafe { GetParent(hwnd) };
+        if parent_now == host && unsafe { IsWindow(hwnd) } != 0 {
+            crate::jlog!(
+                "[PptHost] ROLLBACK_FAILED hwnd={hwnd:#x} host={host:#x} parent_now={parent_now:#x} reason={reason}"
+            );
+            return format!("{reason}; безопасный rollback не подтверждён, host сохранён");
+        }
+        let restore = restore_window_state(
+            hwnd,
+            original_style,
+            original_exstyle,
+            original_rect,
+            original_visible,
+            original_enabled,
+        );
+        unsafe {
+            if original_parent == 0 {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, original_owner);
+            }
+            let _ = DestroyWindow(host);
+        }
+        crate::jlog!(
+            "[PptHost] ROLLBACK hwnd={hwnd:#x} host={host:#x} parent={original_parent:#x} reason={reason} restore={restore:?}"
+        );
+        match restore {
+            Ok(()) => reason,
+            Err(error) => format!("{reason}; {error}"),
+        }
     }
 
     impl PptEmbedder {
@@ -414,17 +680,51 @@ mod win {
             if class != "PPTFrameClass" {
                 return Err(format!("окно PowerPoint не является оконным показом: {class}"));
             }
-            if unsafe { IsWindowVisible(hwnd) } == 0 {
-                return Err("окно PowerPoint ещё не видимо".into());
-            }
             let own_awareness = dpi_awareness(std::process::id());
             let ppt_awareness = dpi_awareness(pid);
-            dpi_compatible(own_awareness, ppt_awareness)?;
+            let own_context = window_context(parent);
+            let ppt_context = window_context(hwnd);
+            let api = dpi_api();
+            let contexts_equal = match (own_context, ppt_context) {
+                (Some(own), Some(ppt)) => {
+                    api.contexts_equal.map(|equal| unsafe { equal(own, ppt) != 0 })
+                }
+                _ => None
+            };
+            let facts = DpiFacts {
+                own_process: own_awareness,
+                ppt_process: ppt_awareness,
+                own_window: context_awareness(own_context),
+                ppt_window: context_awareness(ppt_context),
+                contexts_equal,
+                mixed_available: api.mixed_available(),
+            };
+            let mode = match dpi_plan(facts) {
+                Ok(mode) => mode,
+                Err(reason) => {
+                    crate::jlog!(
+                        "[PptHost] ATTACH_REJECTED hwnd={hwnd:#x} pid={pid} gen={generation} class={class} parent={parent:#x} own_process={own_awareness:?} ppt_process={ppt_awareness:?} own_window={:?} ppt_window={:?} contexts_equal={contexts_equal:?} mixed={} reason={reason}",
+                        facts.own_window,
+                        facts.ppt_window,
+                        facts.mixed_available
+                    );
+                    return Err(reason);
+                }
+            };
             let own_dpi = unsafe { GetDpiForWindow(parent) };
             let ppt_dpi = unsafe { GetDpiForWindow(hwnd) };
             if own_dpi == 0 || ppt_dpi == 0 {
                 return Err("не удалось определить DPI окон Presentator/PowerPoint".into());
             }
+            let thread_context = api
+                .get_thread_context
+                .map(|get| unsafe { get() })
+                .unwrap_or(0);
+            crate::jlog!(
+                "[PptHost] PREFLIGHT hwnd={hwnd:#x} pid={pid} gen={generation} class={class} parent={parent:#x} own_process={own_awareness:?} ppt_process={ppt_awareness:?} own_window={:?} ppt_window={:?} contexts_equal={contexts_equal:?} thread_context={thread_context:#x} own_dpi={own_dpi} ppt_dpi={ppt_dpi} mode={mode:?}",
+                facts.own_window,
+                facts.ppt_window
+            );
             let original_parent = unsafe { GetParent(hwnd) };
             let original_owner = unsafe { GetWindow(hwnd, GW_OWNER) };
             let original_style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
@@ -437,24 +737,58 @@ mod win {
             let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
             let class_name_wide = wide(HOST_CLASS);
             let empty = wide("");
-            let host = unsafe {
-                CreateWindowExW(
-                    0,
-                    class_name_wide.as_ptr(),
-                    empty.as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                    rect.x,
-                    rect.y,
-                    rect.w.max(1),
-                    rect.h.max(1),
-                    parent,
-                    0,
-                    instance,
-                    0,
-                )
+            // Host создаётся при mixed hosting, чтобы его hosting behavior
+            // сохранился на всё время жизни окна. После CreateWindow поведение
+            // потока немедленно восстанавливается guard-объектом.
+            let host = {
+                let _guard = if mode == DpiAttachMode::Mixed {
+                    Some(HostingGuard::mixed()?)
+                } else {
+                    None
+                };
+                unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name_wide.as_ptr(),
+                        empty.as_ptr(),
+                        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                        rect.x,
+                        rect.y,
+                        rect.w.max(1),
+                        rect.h.max(1),
+                        parent,
+                        0,
+                        instance,
+                        0,
+                    )
+                }
             };
             if host == 0 {
-                return Err("не удалось создать host-окно PowerPoint".into());
+                let error = last_error();
+                crate::jlog!(
+                    "[PptHost] HOST_CREATED hwnd=0 parent={parent:#x} gen={generation} mode={mode:?} error={error}"
+                );
+                return Err(format!(
+                    "не удалось создать host-окно PowerPoint; error={error}"
+                ));
+            }
+            let hosting = host_behavior(host);
+            if mode == DpiAttachMode::Mixed && hosting != Some(DPI_HOSTING_BEHAVIOR_MIXED) {
+                unsafe {
+                    let _ = DestroyWindow(host);
+                }
+                return Err(format!(
+                    "host создан без mixed DPI hosting behavior: {hosting:?}"
+                ));
+            }
+            crate::jlog!(
+                "[PptHost] HOST_CREATED hwnd={host:#x} parent={parent:#x} gen={generation} mode={mode:?} hosting={hosting:?}"
+            );
+            // Не показываем самостоятельное окно в момент встраивания.
+            if original_visible {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
             let style = (original_style as u32
                 & !(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX))
@@ -472,26 +806,51 @@ mod win {
                     && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 == exstyle
             };
             if !style_ok {
+                let restore = restore_window_state(
+                    hwnd,
+                    original_style,
+                    original_exstyle,
+                    original_rect,
+                    original_visible,
+                    original_enabled,
+                );
                 unsafe {
-                    SetWindowLongW(hwnd, GWL_STYLE, original_style);
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, original_exstyle);
-                    DestroyWindow(host);
+                    let _ = DestroyWindow(host);
                 }
-                return Err("не удалось изменить window styles PowerPoint".into());
+                return Err(match restore {
+                    Ok(()) => "не удалось изменить window styles PowerPoint".into(),
+                    Err(error) => format!("не удалось изменить window styles PowerPoint; {error}"),
+                });
+            }
+            crate::jlog!(
+                "[PptHost] ATTACH_BEGIN hwnd={hwnd:#x} host={host:#x} pid={pid} gen={generation} mode={mode:?}"
+            );
+            unsafe {
+                SetLastError(0);
             }
             let previous_parent = unsafe { SetParent(hwnd, host) };
-            let set_parent_error = unsafe { GetLastError() };
+            let set_parent_error = last_error();
             let actual_parent = unsafe { GetParent(hwnd) };
             if actual_parent != host {
-                unsafe {
-                    let _ = SetParent(hwnd, original_parent);
-                    SetWindowLongW(hwnd, GWL_STYLE, original_style);
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, original_exstyle);
-                    DestroyWindow(host);
-                }
-                return Err(format!(
+                let reason = format!(
                     "SetParent не подтвердил родителя PowerPoint (previous={previous_parent:#x}, error={set_parent_error})"
-                ));
+                );
+                let reason = rollback_embedded(
+                    hwnd,
+                    host,
+                    original_parent,
+                    original_owner,
+                    original_style,
+                    original_exstyle,
+                    original_rect,
+                    original_visible,
+                    original_enabled,
+                    reason,
+                );
+                crate::jlog!(
+                    "[PptHost] ATTACH_REJECTED hwnd={hwnd:#x} gen={generation} reason={reason}"
+                );
+                return Err(reason);
             }
             unsafe {
                 let _ = SetWindowPos(
@@ -513,9 +872,87 @@ mod win {
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
             }
+            // Проверка результата после SetParent: parent, стили, TopMost,
+            // DPI-контексты, принадлежность процесса, видимость и геометрия.
+            let parent_now = unsafe { GetParent(hwnd) };
+            let style_now = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            let ex_now = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            let visible_now = unsafe { IsWindowVisible(hwnd) } != 0;
+            let pid_now = pid_of(hwnd);
+            let ppt_context_now = window_context(hwnd);
+            let ppt_awareness_now = dpi_awareness(pid);
+            let hosting_now = host_behavior(host);
+            let geometry_ok = match (window_rect(host), window_rect(hwnd)) {
+                (Some(outer), Some(inner)) => {
+                    inner.right > inner.left
+                        && inner.bottom > inner.top
+                        && inner.left < outer.right
+                        && inner.right > outer.left
+                        && inner.top < outer.bottom
+                        && inner.bottom > outer.top
+                }
+                _ => false
+            };
+            let mut problems = Vec::new();
+            if parent_now != host {
+                problems.push(format!("фактический parent={parent_now:#x}"));
+            }
+            if style_now & WS_CHILD == 0 || style_now & WS_POPUP != 0 {
+                problems.push(format!("window styles не стали дочерними: {style_now:#x}"));
+            }
+            if ex_now & WS_EX_TOPMOST != 0 {
+                problems.push("у встроенного окна остался WS_EX_TOPMOST".into());
+            }
+            if pid_now != pid {
+                problems.push(format!("PID окна изменился: {pid_now}"));
+            }
+            if mode == DpiAttachMode::Mixed && hosting_now != Some(DPI_HOSTING_BEHAVIOR_MIXED) {
+                problems.push(format!("hosting behavior host={hosting_now:?}"));
+            }
+            if let Some(before) = ppt_context {
+                if ppt_context_now != Some(before) {
+                    problems.push(format!(
+                        "DPI context PowerPoint изменился: {before:#x} -> {ppt_context_now:?}"
+                    ));
+                }
+            }
+            if let (Some(before), Some(after)) = (ppt_awareness, ppt_awareness_now) {
+                if before != after {
+                    problems.push(format!(
+                        "DPI Awareness процесса PowerPoint изменился: {before} -> {after}"
+                    ));
+                }
+            }
+            if !visible_now {
+                problems.push("встроенное окно не видимо".into());
+            }
+            if !geometry_ok {
+                problems.push("геометрия PowerPoint вне host".into());
+            }
+            if !problems.is_empty() {
+                let reason = format!("проверка после SetParent не пройдена: {}", problems.join("; "));
+                let reason = rollback_embedded(
+                    hwnd,
+                    host,
+                    original_parent,
+                    original_owner,
+                    original_style,
+                    original_exstyle,
+                    original_rect,
+                    original_visible,
+                    original_enabled,
+                    reason,
+                );
+                crate::jlog!(
+                    "[PptHost] ATTACH_REJECTED hwnd={hwnd:#x} gen={generation} reason={reason}"
+                );
+                return Err(reason);
+            }
             EMBEDDED_HWND.store(hwnd, Ordering::SeqCst);
             crate::jlog!(
-                "[PptHost] ATTACH hwnd={hwnd:#x} pid={pid} gen={generation} class={class} parent={parent:#x} own_dpi={own_dpi} ppt_dpi={ppt_dpi} own_awareness={own_awareness:?} ppt_awareness={ppt_awareness:?}"
+                "[PptHost] ATTACH_SUCCESS hwnd={hwnd:#x} host={host:#x} pid={pid} gen={generation} class={class} parent={parent:#x} own_dpi={own_dpi} ppt_dpi={ppt_dpi} own_process={own_awareness:?} ppt_process={ppt_awareness_now:?} own_window={:?} ppt_window={:?} mode={mode:?} hosting={hosting_now:?}",
+                facts.own_window,
+                context_awareness(ppt_context_now)
             );
             Ok(Self {
                 hwnd,
@@ -533,6 +970,8 @@ mod win {
                 last_rect: Some(rect),
                 enabled: original_enabled,
                 visible: true,
+                dpi_mode: mode,
+                ppt_context,
             })
         }
 
@@ -679,43 +1118,44 @@ mod win {
                 SetLastError(0);
             }
             let previous = unsafe { SetParent(self.hwnd, restore_parent) };
-            let error = unsafe { GetLastError() };
+            let error = last_error();
             let actual = unsafe { GetParent(self.hwnd) };
             if actual != restore_parent {
-                return Err(format!(
-                    "detach не подтверждён: parent={actual:#x}, previous={previous:#x}, error={error}"
-                ));
+                let reason = format!(
+                    "detach не подтверждён: parent={actual:#x}, previous={previous:#x}, error={error}; host сохранён"
+                );
+                crate::jlog!(
+                    "[PptHost] DETACH_FAILED hwnd={:#x} host={:#x} gen={} reason={reason}",
+                    self.hwnd,
+                    self.host,
+                    self.generation
+                );
+                return Err(reason);
             }
-            let mut first_error = None;
+            let restore = restore_window_state(
+                self.hwnd,
+                self.original_style,
+                self.original_exstyle,
+                self.original_rect,
+                self.original_visible,
+                self.original_enabled,
+            );
             unsafe {
-                SetWindowLongW(self.hwnd, GWL_STYLE, self.original_style);
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.original_exstyle);
-                if GetWindowLongW(self.hwnd, GWL_STYLE) != self.original_style
-                    || GetWindowLongW(self.hwnd, GWL_EXSTYLE) != self.original_exstyle
-                {
-                    first_error = Some("не удалось восстановить window styles");
-                }
                 if self.original_parent == 0 {
                     let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, self.original_owner);
                 }
-                if SetWindowPos(
-                    self.hwnd,
-                    0,
-                    self.original_rect.left,
-                    self.original_rect.top,
-                    (self.original_rect.right - self.original_rect.left).max(1),
-                    (self.original_rect.bottom - self.original_rect.top).max(1),
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                ) == 0
-                {
-                    first_error.get_or_insert("не удалось восстановить геометрию PowerPoint");
-                }
-                ShowWindow(
-                    self.hwnd,
-                    if self.original_visible { SW_SHOW } else { SW_HIDE },
-                );
-                let _ = EnableWindow(self.hwnd, i32::from(self.original_enabled));
             }
+            let context_now = window_context(self.hwnd);
+            let awareness_now = dpi_awareness(self.pid);
+            let dpi_problem = if let Some(before) = self.ppt_context {
+                (context_now != Some(before)).then(|| {
+                    format!(
+                        "DPI context PowerPoint после detach: {before:#x} -> {context_now:?}"
+                    )
+                })
+            } else {
+                None
+            };
             if self.host != 0 {
                 unsafe {
                     let _ = DestroyWindow(self.host);
@@ -726,16 +1166,25 @@ mod win {
                 EMBEDDED_HWND.store(0, Ordering::SeqCst);
             }
             crate::jlog!(
-                "[PptHost] DETACH hwnd={:#x} gen={} restored_parent={:#x}",
+                "[PptHost] DETACH hwnd={:#x} gen={} restored_parent={:#x} mode={:?} ppt_awareness={awareness_now:?} restore={restore:?}",
                 self.hwnd,
                 self.generation,
-                self.original_parent
+                self.original_parent,
+                self.dpi_mode
             );
+            if let Some(problem) = dpi_problem.as_deref() {
+                crate::jlog!(
+                    "[PptHost] DETACH_FAILED hwnd={:#x} gen={} reason={problem}",
+                    self.hwnd,
+                    self.generation
+                );
+            }
             self.hwnd = 0;
-            if let Some(error) = first_error {
-                Err(error.into())
-            } else {
-                Ok(())
+            match (restore, dpi_problem) {
+                (Ok(()), None) => Ok(()),
+                (Err(error), None) => Err(error),
+                (Ok(()), Some(problem)) => Err(problem),
+                (Err(error), Some(problem)) => Err(format!("{error}; {problem}")),
             }
         }
 
@@ -755,9 +1204,16 @@ mod win {
     impl Drop for PptEmbedder {
         fn drop(&mut self) {
             if let Err(error) = self.detach() {
-                crate::jlog!("[PptHost] DETACH_FAIL reason={error}");
+                crate::jlog!("[PptHost] DETACH_FAILED reason={error}");
             }
         }
+    }
+
+    /// Встроенный HWND текущего операторского runtime. Нужен закрытию
+    /// PowerPoint: `EnumWindows` видит только top-level окна и не находит
+    /// дочерний host.
+    pub(crate) fn embedded_hwnd() -> HWND {
+        EMBEDDED_HWND.load(Ordering::SeqCst)
     }
 
     pub(crate) fn find_operator_window(pid: u32, title: &str) -> HWND {
@@ -771,7 +1227,7 @@ mod win {
 
 #[cfg(windows)]
 pub(crate) use win::{
-    client_size_of, find_operator_window, PptEmbedder,
+    client_size_of, embedded_hwnd, find_operator_window, PptEmbedder,
 };
 
 #[cfg(test)]
@@ -803,12 +1259,87 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn dpi_preflight_rejects_mismatch_and_unknown_awareness() {
-        assert!(super::win::dpi_compatible(Some(1), Some(1)).is_ok());
-        assert!(super::win::dpi_compatible(Some(2), Some(2)).is_ok());
-        assert!(super::win::dpi_compatible(Some(1), Some(0)).is_err());
-        assert!(super::win::dpi_compatible(None, Some(1)).is_err());
-        assert!(super::win::dpi_compatible(Some(2), None).is_err());
+    fn dpi_preflight_accepts_equal_and_mixed_presentator_powerpoint() {
+        use super::win::{dpi_plan, DpiAttachMode, DpiFacts};
+        let direct = DpiFacts {
+            own_process: Some(2),
+            ppt_process: Some(2),
+            own_window: Some(2),
+            ppt_window: Some(2),
+            contexts_equal: Some(true),
+            mixed_available: false,
+        };
+        assert_eq!(dpi_plan(direct).unwrap(), DpiAttachMode::Direct);
+        let mixed = DpiFacts {
+            own_process: Some(2),
+            ppt_process: Some(1),
+            own_window: Some(2),
+            ppt_window: Some(1),
+            contexts_equal: Some(false),
+            mixed_available: true,
+        };
+        assert_eq!(dpi_plan(mixed).unwrap(), DpiAttachMode::Mixed);
+        let no_api = DpiFacts {
+            mixed_available: false,
+            ..mixed
+        };
+        assert!(dpi_plan(no_api).is_err(), "без mixed API встраивание запрещено");
+        let reverse = DpiFacts {
+            own_process: Some(1),
+            ppt_process: Some(2),
+            own_window: Some(1),
+            ppt_window: Some(2),
+            contexts_equal: Some(false),
+            mixed_available: true,
+        };
+        assert!(
+            dpi_plan(reverse).is_err(),
+            "system host не может содержать per-monitor ребёнка"
+        );
+        let unknown = DpiFacts {
+            own_process: None,
+            ppt_process: None,
+            own_window: None,
+            ppt_window: None,
+            contexts_equal: None,
+            mixed_available: true,
+        };
+        assert!(dpi_plan(unknown).is_err());
+        let process_equal = DpiFacts {
+            own_process: Some(2),
+            ppt_process: Some(2),
+            own_window: None,
+            ppt_window: None,
+            contexts_equal: None,
+            mixed_available: false,
+        };
+        assert_eq!(dpi_plan(process_equal).unwrap(), DpiAttachMode::Direct);
+        let context_differs = DpiFacts {
+            own_process: Some(2),
+            ppt_process: Some(1),
+            own_window: Some(2),
+            ppt_window: Some(1),
+            contexts_equal: Some(false),
+            mixed_available: false,
+        };
+        assert!(dpi_plan(context_differs).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpi_preflight_allows_system_and_unaware_child_under_per_monitor_host() {
+        use super::win::{dpi_plan, DpiAttachMode, DpiFacts};
+        for child in [0, 1] {
+            let facts = DpiFacts {
+                own_process: Some(2),
+                ppt_process: Some(child),
+                own_window: Some(2),
+                ppt_window: Some(child),
+                contexts_equal: Some(false),
+                mixed_available: true,
+            };
+            assert_eq!(dpi_plan(facts).unwrap(), DpiAttachMode::Mixed);
+        }
     }
 
     #[cfg(windows)]

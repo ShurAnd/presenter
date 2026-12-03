@@ -290,6 +290,24 @@ fn position_word(kind: Option<crate::material::MaterialKind>) -> &'static str {
     kind.map_or("слайд", crate::material::MaterialKind::position_label)
 }
 
+/// Повторная попытка attach для того же generation/HWND/PID запрещена:
+/// иначе неустранимая DPI-ошибка повторялась бы каждый кадр. Новая
+/// generation или другое окно снова разрешают попытку.
+fn embed_retry_allowed(
+    failed: Option<(u64, isize, u32)>,
+    generation: u64,
+    hwnd: isize,
+    pid: u32,
+) -> bool {
+    failed != Some((generation, hwnd, pid))
+}
+
+/// Режим текущего runtime фиксируется при запуске. Изменение Fullscreen
+/// применяется только к следующему запуску и не отсоединяет работающий host.
+fn fixed_runtime_windowed(fixed: Option<(u64, bool)>, generation: u64) -> Option<bool> {
+    fixed.filter(|(fixed_gen, _)| *fixed_gen == generation).map(|(_, windowed)| windowed)
+}
+
 fn next_position_title(kind: Option<crate::material::MaterialKind>) -> &'static str {
     if kind == Some(crate::material::MaterialKind::Pdf) {
         "Следующая страница"
@@ -3726,10 +3744,11 @@ impl App {
             return None;
         }
         match &show.kind {
+            // Встроенный runtime можно присоединять сразу после появления
+            // HWND, не дожидаясь Reveal/фокуса: так самостоятельное окно
+            // PowerPoint не успевает появиться на экране.
             ShowKind::Ppt(ppt)
-                if ppt.phase == PptPhase::Shown
-                    && ppt.hwnd != 0
-                    && crate::ppt::slideshow_window_valid(ppt.hwnd) =>
+                if ppt.hwnd != 0 && crate::ppt::slideshow_window_valid(ppt.hwnd) =>
             {
                 Some((show.gen, ppt.hwnd, pid))
             }
@@ -3791,7 +3810,7 @@ impl App {
         allow_input: bool,
     ) {
         if self.cfg.operator_ppt_static_preview {
-            self.ppt_embed_detach();
+            let _ = self.ppt_embed_detach();
             return;
         }
         if !detached && self.operator.open {
@@ -3813,24 +3832,27 @@ impl App {
             }
             return;
         };
-        let windowed = self
-            .operator_ppt_runtime_windowed
-            .filter(|(gen, _)| *gen == generation)
-            .map(|(_, windowed)| windowed)
+        let windowed = fixed_runtime_windowed(self.operator_ppt_runtime_windowed, generation)
             .unwrap_or_else(|| self.local_ppt_windowed());
         if !windowed {
-            self.ppt_embed_detach();
+            if !self.ppt_embed_detach() {
+                return;
+            }
             self.ppt_embed_error = None;
             return;
         }
-        if self.ppt_embed_failed != Some((generation, hwnd, ppt_pid)) {
+        if embed_retry_allowed(self.ppt_embed_failed, generation, hwnd, ppt_pid) {
             self.ppt_embed_failed = None;
         } else {
             self.ppt_embed_detach();
-            self.ppt_embed_error = Some(
-                "Встраивание этого окна ранее завершилось ошибкой; показано статическое превью."
-                    .into(),
-            );
+            // Сохраняем исходную причину (DPI/PID/Win32), а не подменяем её
+            // общим сообщением о прежнем отказе.
+            if self.ppt_embed_error.is_none() {
+                self.ppt_embed_error = Some(
+                    "Встраивание этого окна ранее завершилось ошибкой; показано статическое превью."
+                        .into(),
+                );
+            }
             return;
         }
         let parent = if detached {
@@ -3860,10 +3882,11 @@ impl App {
         if physical.w < 2 || physical.h < 2 {
             return;
         }
-        if let Some(embed) = &self.ppt_embed {
-            if embed.generation() != generation || embed.hwnd() != hwnd || embed.parent() != parent {
-                self.ppt_embed_detach();
-            }
+        let stale_embed = self.ppt_embed.as_ref().is_some_and(|embed| {
+            embed.generation() != generation || embed.hwnd() != hwnd || embed.parent() != parent
+        });
+        if stale_embed && !self.ppt_embed_detach() {
+            return;
         }
         if self.ppt_embed.is_none() {
             match crate::ppt_host::PptEmbedder::attach(hwnd, ppt_pid, generation, parent, physical)
