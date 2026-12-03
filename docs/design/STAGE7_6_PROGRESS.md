@@ -256,9 +256,9 @@ Native серии завершались с кодом 0; лимит корре�
 | ID | Результат | Статус |
 |---|---|---|
 | O75-01 | Исходный FAIL сохранён. Фактическая цепочка: `stage ← IME ← video`, TopMost у stage снят. Относительный порядок правильный, соседство не гарантировано. После исправления 3/3 isolated PASS. Production z-order не ослаблен | FIXED |
-| Vinteo/PDFium | PDFium прошёл полный прогон. `vinteo::http_tests::cancel_during_main_prevents_params` один раз упал на «этап не начался»; 2/2 изолированных повтора PASS по 0,53 с. Это не делает полный прогон успешным. Вероятна нестабильность loopback под нагрузкой; точная первопричина не подтверждена | FLAKY / FULL FAIL |
+| Vinteo/PDFium | Исходный Vinteo FAIL сохранён. В 7.6 FIX подтверждён `WSAEWOULDBLOCK` (10035) на принятом неблокирующем сокете; сервер и синхронизация исправлены, 20/20 повторов и 139/139 Vinteo PASS. Новый полный прогон прошёл для Vinteo, но упал на `stage87_pdfium_cancel_allows_rename_and_reopen` | VINTEO FIXED / FULL FAIL PDFium |
 
-## Полная регрессия
+## Полная регрессия исходного 7.6
 
 - `cargo check --all-targets` — **PASS**.
 - Единственный полный `cargo test` — **FAILED: 1421 passed, 1 failed, 47 ignored**,
@@ -274,6 +274,46 @@ Native серии завершались с кодом 0; лимит корре�
 - `scripts/build_release.ps1 -SkipTests` — **PASS**; Release собран из итогового
   исходного кода после всех исправлений.
 
+## 7.6 FIX — стабилизация HTTP-теста Vinteo
+
+Фактическая причина подтверждена диагностическим прогоном `cargo test vinteo::`:
+`cancel_during_params_or_state_stops_next_poll` завершился с тем же «этап не
+начался», а сохранённые ошибки сервера показали два `os error 10035`
+(`WSAEWOULDBLOCK`). Неблокирующий listener передавал этот режим принятому
+`TcpStream` на Windows, тогда как `read_request` ожидал блокирующее чтение с
+тайм-аутом. Чтение завершалось ошибкой до нужного этапа; `let _ = handle_conn`
+её отбрасывал, а `wait_flag` скрывал преждевременное завершение HTTP-worker за
+пятисекундным ожиданием. Конфликт портов или production-дефект отмены не
+подтверждён. Диагностический FAIL: **138 passed, 1 failed**, журнал —
+`target/stage76-fix-vinteo-tests.log`.
+
+Изменения ограничены `src/vinteo/http_tests.rs`:
+
+- принятый сокет явно переведён в блокирующий режим перед установкой read timeout;
+- ошибки `accept`/соединения сохраняются и включаются в диагностику `wait_flag`;
+- вместо задержки `/main` на 500 мс используются ограниченные каналы подтверждения
+  входа на этап и разрешения ответа;
+- тест выполняет `authenticate` → `call_params`, проверяет один фактический
+  `/main`, `Cancelled` и отсутствие `/terminal/params` после отмены;
+- преждевременный результат потока и фактические счётчики запросов выводятся при
+  ошибке. Автоматических повторов, `ignore` и увеличения тайм-аута нет.
+
+Проверки окончательного кода:
+
+- 20 последовательных повторов `cancel_during_main_prevents_params` — **20/20 PASS**;
+- `cargo test vinteo::` — **139 passed, 0 failed**, 20,90 с; журнал —
+  `target/stage76-fix-vinteo-tests-after-socket-fix.log`;
+- один полный `cargo test` со стандартным параллелизмом — **FAILED: 1421 passed,
+  1 failed, 47 ignored**, 165,34 с. Оба проверенных HTTP-теста отмены прошли;
+  единственный FAIL — не связанный с правкой
+  `render::stage8_tests::stage87_pdfium_cancel_allows_rename_and_reopen` на
+  ожидании `Out::Page` (`src/render.rs:1601`). Полный журнал —
+  `target/stage76-fix-full-regression.log`; полный прогон не объявляется успешным;
+- `cargo check --all-targets`, `git diff --check`,
+  `python scripts/scan_ui_symbols.py` и `scripts/build_release.ps1 -SkipTests` —
+  **PASS**. Production-код Vinteo и физический протокол ГТ2-1080 не изменялись.
+  Версия 3.2.0, Fleet Protocol 4 и `.fleet` 2 сохранены.
+
 ## Release и финальный Fleet Lab smoke
 
 - EXE: `target\release\presentator.exe`.
@@ -287,8 +327,9 @@ Native серии завершались с кодом 0; лимит корре�
 
 ## Оставшиеся проблемы и риски
 
-- Полный `cargo test` не зелёный из-за одного нестабильного Vinteo HTTP-теста;
-  целевые исправления 7.6 проверены, но общий FAILED не скрывается.
+- Полный `cargo test` после Vinteo FIX не зелёный из-за PDFium-теста
+  `stage87_pdfium_cancel_allows_rename_and_reopen`; Vinteo 20/20 и 139/139 PASS,
+  но общий FAILED не скрывается. PDFium в другие подсистемы этого FIX не входит.
 
 - Нет доказательства REAL PROCESS crash Controller с независимым Agent для C01–C12.
 - Нет отдельного G15 Restore при действующем председателе.
@@ -329,5 +370,6 @@ Native серии завершались с кодом 0; лимит корре�
 - `eff3759` — `test: ожидать подтверждение закрытия PowerPoint 7.6`.
 - `77f02fc` — `fix: сохранять длительность видео MFPlay при готовности 7.6`.
 - Итоговый коммит документации и регрессии: `test: провести комплексные аварийные испытания Presentator 7.6`.
+- Vinteo FIX: `test: стабилизировать проверку отмены HTTP-запроса Vinteo`.
 
 Push, merge и tag не выполняются.

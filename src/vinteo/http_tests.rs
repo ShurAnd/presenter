@@ -82,6 +82,9 @@ struct State {
     delay_state: u64,
     /// Отдать 302 на /main и сразу взвести отмену (проверка redirect).
     cancel_on_redirect: Option<Arc<AtomicBool>>,
+    main_started: Option<std::sync::mpsc::Sender<()>>,
+    main_release: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
+    connection_errors: Vec<String>,
     /// Ответ кодека на вызов (ok/ошибка).
     call_code: String,
     /// Тело ответа вызова повреждено после фактического принятия команды.
@@ -117,6 +120,9 @@ impl Default for State {
             delay_params: 0,
             delay_state: 0,
             cancel_on_redirect: None,
+            main_started: None,
+            main_release: None,
+            connection_errors: Vec::new(),
             call_origin: String::new(),
             call_referer: String::new(),
             disconnect_origin: String::new(),
@@ -161,11 +167,16 @@ impl Server {
                         let st = st.clone();
                         let fl = fl.clone();
                         std::thread::spawn(move || {
-                            let _ = handle_conn(stream, st, fl);
+                            if let Err(e) = handle_conn(stream, st.clone(), fl) {
+                                st.lock().unwrap().connection_errors.push(format!("соединение: {e}"));
+                            }
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
-                    Err(_) => break,
+                    Err(e) => {
+                        st.lock().unwrap().connection_errors.push(format!("accept: {e}"));
+                        break;
+                    }
                 }
             }
         });
@@ -195,6 +206,14 @@ impl Server {
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         f(&mut self.state.lock().unwrap())
     }
+
+    fn diagnostics(&self) -> String {
+        let st = self.state.lock().unwrap();
+        format!(
+            "запросы: GET login={}, POST login={}, /main={}, /params={}; ошибки: {:?}",
+            st.stats.login_pages, st.stats.login_posts, st.stats.mains, st.stats.params, st.connection_errors
+        )
+    }
 }
 
 impl Drop for Server {
@@ -207,6 +226,7 @@ impl Drop for Server {
 }
 
 fn handle_conn(mut s: TcpStream, state: Arc<Mutex<State>>, flags: Flags) -> std::io::Result<()> {
+    s.set_nonblocking(false)?;
     s.set_read_timeout(Some(Duration::from_secs(3)))?;
     let (method, path, headers, body) = read_request(&mut s)?;
     // Задержка и флаг «этап начался» для проверки отмены между запросами.
@@ -223,6 +243,20 @@ fn handle_conn(mut s: TcpStream, state: Arc<Mutex<State>>, flags: Flags) -> std:
     };
     if let Some(f) = flag {
         f.store(true, Ordering::SeqCst);
+    }
+    if (method.as_str(), path.as_str()) == ("GET", "/main") {
+        let (started, release) = {
+            let st = state.lock().unwrap();
+            (st.main_started.clone(), st.main_release.clone())
+        };
+        if let Some(started) = started {
+            started.send(()).map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("получатель /main: {e}")))?;
+        }
+        if let Some(release) = release {
+            release.lock().unwrap().recv_timeout(Duration::from_secs(5)).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, format!("освобождение ответа /main: {e}"))
+            })?;
+        }
     }
     if delay > 0 {
         std::thread::sleep(Duration::from_millis(delay));
@@ -719,7 +753,7 @@ fn multi_participant_state_has_no_sole_participant() {
 
 // ---------------------------------------------------------------- отмена HTTP между запросами
 
-fn wait_flag(flag: &AtomicBool) {
+fn wait_flag(srv: &Server, flag: &AtomicBool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         if flag.load(Ordering::SeqCst) {
@@ -727,7 +761,7 @@ fn wait_flag(flag: &AtomicBool) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("этап не начался");
+    panic!("этап не начался; {}", srv.diagnostics());
 }
 
 fn is_cancelled(e: &super::protocol::VinteoError) -> bool {
@@ -742,7 +776,7 @@ fn cancel_during_login_get_prevents_post() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut api = srv.api_cancel(cancel.clone());
     let t = std::thread::spawn(move || api.authenticate("op", "pw"));
-    wait_flag(&srv.flags.login_get);
+    wait_flag(&srv, &srv.flags.login_get);
     cancel.store(true, Ordering::SeqCst);
     let e = t.join().unwrap().unwrap_err();
     assert!(is_cancelled(&e), "{e:?}");
@@ -757,7 +791,7 @@ fn cancel_during_login_post_prevents_main() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut api = srv.api_cancel(cancel.clone());
     let t = std::thread::spawn(move || api.authenticate("op", "pw"));
-    wait_flag(&srv.flags.login_post);
+    wait_flag(&srv, &srv.flags.login_post);
     cancel.store(true, Ordering::SeqCst);
     let e = t.join().unwrap().unwrap_err();
     assert!(is_cancelled(&e));
@@ -768,15 +802,38 @@ fn cancel_during_login_post_prevents_main() {
 fn cancel_during_main_prevents_params() {
     let _guard = serial();
     let srv = Server::start();
-    srv.with(|s| s.delay_main = 500);
+    let (main_started_tx, main_started_rx) = std::sync::mpsc::channel();
+    let (main_release_tx, main_release_rx) = std::sync::mpsc::channel();
+    srv.with(|s| {
+        s.main_started = Some(main_started_tx);
+        s.main_release = Some(Arc::new(Mutex::new(main_release_rx)));
+    });
     let cancel = Arc::new(AtomicBool::new(false));
     let mut api = srv.api_cancel(cancel.clone());
-    let t = std::thread::spawn(move || api.authenticate("op", "pw"));
-    wait_flag(&srv.flags.main);
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let result = api.authenticate("op", "pw").and_then(|_| api.call_params().map(|_| ()));
+        let _ = result_tx.send(result);
+    });
+    if let Err(wait_error) = main_started_rx.recv_timeout(Duration::from_secs(5)) {
+        let outcome = match result_rx.try_recv() {
+            Ok(Ok(())) => "операция завершилась успешно без подтверждения /main".to_string(),
+            Ok(Err(e)) => format!("операция завершилась до /main: {}", e.describe()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => "операция ещё выполняется".to_string(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => "результат операции потерян".to_string(),
+        };
+        panic!("/main не подтверждён: {wait_error}; {outcome}; {}", srv.diagnostics());
+    }
     cancel.store(true, Ordering::SeqCst);
-    let e = t.join().unwrap().unwrap_err();
-    assert!(is_cancelled(&e));
-    assert_eq!(srv.state.lock().unwrap().stats.params, 0);
+    let _ = main_release_tx.send(());
+    let result = result_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|e| {
+        panic!("операция не завершилась после отмены /main: {e}; {}", srv.diagnostics());
+    });
+    t.join().unwrap();
+    let e = result.unwrap_err();
+    assert!(is_cancelled(&e), "неожиданный результат: {e:?}; {}", srv.diagnostics());
+    assert_eq!(srv.state.lock().unwrap().stats.mains, 1, "контрольный /main выполнен");
+    assert_eq!(srv.state.lock().unwrap().stats.params, 0, "/terminal/params после отмены не отправлен");
 }
 
 #[test]
@@ -792,7 +849,7 @@ fn cancel_during_params_or_state_stops_next_poll() {
     srv.with(|s| s.delay_params = 500);
     let a2 = api.clone();
     let t = std::thread::spawn(move || a2.lock().unwrap().call_params());
-    wait_flag(&srv.flags.params);
+    wait_flag(&srv, &srv.flags.params);
     cancel.store(true, Ordering::SeqCst);
     assert!(is_cancelled(&t.join().unwrap().unwrap_err()));
     assert!(is_cancelled(&api.lock().unwrap().call_state().unwrap_err()));
@@ -812,7 +869,7 @@ fn cancel_during_state_and_before_dial_prevents_post() {
     srv.with(|s| s.delay_state = 500);
     let a2 = api.clone();
     let t = std::thread::spawn(move || a2.lock().unwrap().call_state());
-    wait_flag(&srv.flags.state);
+    wait_flag(&srv, &srv.flags.state);
     cancel.store(true, Ordering::SeqCst);
     assert!(is_cancelled(&t.join().unwrap().unwrap_err()));
     assert!(is_cancelled(&api.lock().unwrap().dial(PEER, CallProtocol::Auto).unwrap_err()));
@@ -850,7 +907,7 @@ fn worker_cancel_during_login_prevents_post_and_stops() {
     let h = std::thread::spawn(move || {
         super::worker::run(1, cfg, Some("pw".into()), Box::new(api), req_rx, ev_tx, wake, c, false, None);
     });
-    wait_flag(&srv.flags.login_get);
+    wait_flag(&srv, &srv.flags.login_get);
     cancel.store(true, Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut stopped = false;
@@ -878,7 +935,7 @@ fn after_cancel_new_session_can_connect() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut api = srv.api_cancel(cancel.clone());
     let t = std::thread::spawn(move || api.authenticate("op", "pw"));
-    wait_flag(&srv.flags.login_get);
+    wait_flag(&srv, &srv.flags.login_get);
     cancel.store(true, Ordering::SeqCst);
     let _ = t.join().unwrap();
     srv.with(|s| s.delay_login_get = 0);

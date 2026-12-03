@@ -42,8 +42,9 @@
 | TEST-76-01 | Старый native PPT-тест требовал немедленный `current=0` | **Исправлено (`eff3759`):** тест ждёт подтверждённый `Closed` через существующий ограниченный retry; навигация и освобождение PASS |
 | O76-01 | REAL PROCESS crash Controller C01–C12 | **SKIP:** unit recovery выполнен, но независимый Agent вне Lab Job Object и надёжная GUI-автоматизация Continue отсутствуют; физическая приёмка обязательна |
 | O76-02 | G15 Restore при активном председателе | **SKIP:** отдельный комбинированный сценарий не выполнен; остальные Restore/председатель покрыты целевыми тестами |
-| O76-03 | Полный прогон Vinteo | `cancel_during_main_prevents_params` упал один раз под нагрузкой на «этап не начался»; 2/2 isolated PASS. Полный `cargo test` остаётся FAILED (1421 passed, 1 failed, 47 ignored), причина нестабильности не доказана |
+| O76-03 | Нестабильный HTTP-тест Vinteo | **Исправлено в 7.6 FIX:** принятый `TcpStream` наследовал неблокирующий режим listener и возвращал `WSAEWOULDBLOCK` (10035), а сервер скрывал ошибку. Сокет переведён в блокирующий режим, добавлены диагностика и ограниченная канальная синхронизация `/main`; 20/20 повторов и 139/139 тестов Vinteo PASS |
 | O76-04 | Длительная смешанная GUI-цепочка | Выполнены сопоставимые native серии и 60 PDF rounds; единая 30-минутная PPT→PDF→Image→Video цепочка на физических Agent остаётся ручной приёмкой |
+| O76-05 | Полный прогон после Vinteo FIX | **FAILED:** 1421 passed, 1 failed, 47 ignored. Vinteo прошёл; единственный FAIL — `render::stage8_tests::stage87_pdfium_cancel_allows_rename_and_reopen` на ожидании `Out::Page`. Журнал `target/stage76-fix-full-regression.log`; другая подсистема в объём FIX не входит |
 
 Подробная матрица, ресурсы и чек-лист: `design/STAGE7_6_PROGRESS.md`.
 

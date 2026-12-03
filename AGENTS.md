@@ -227,10 +227,13 @@ PowerPoint по командам Controller.
   физическую приёмку. Исправлены проверка относительного
   z-order O75-01, ожидание `Closed` в native PPT-тесте и нулевая длительность
   MFPlay в такте Ready. Выполнены 24 PPT + 24 libmpv + 12 MFPlay Open/Close и
-  60 PDF rounds. Полный `cargo test` остаётся FAILED (1421 passed, 1 failed,
-  47 ignored) из-за известного нестабильного Vinteo `cancel_during_main_prevents_params`;
-  2/2 isolated повтора PASS не отменяют исходный FAIL. Protocol 4, `.fleet` 2 и
-  3.2.0 сохранены. Подробности — `docs/design/STAGE7_6_PROGRESS.md`.
+  60 PDF rounds. 7.6 FIX подтвердил и устранил неблокирующий режим принятого
+  сокета в HTTP-тестах Vinteo (`WSAEWOULDBLOCK` 10035), добавил канальную
+  синхронизацию `/main`: 20/20 повторов и 139/139 Vinteo PASS. Полный `cargo test`
+  остаётся FAILED (1421 passed, 1 failed, 47 ignored), теперь только из-за
+  `stage87_pdfium_cancel_allows_rename_and_reopen`; общий FAIL не скрывается.
+  Protocol 4, `.fleet` 2 и 3.2.0 сохранены. Подробности —
+  `docs/design/STAGE7_6_PROGRESS.md`.
 - 8.9.8 учитывает шаги анимаций в доступности ◀/▶: общая
   `material::navigation_availability`, локальный `PptClickState` с привязкой к
   поколению и слайду, групповое состояние из `ShowCoordinator`. На первом и
