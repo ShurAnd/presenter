@@ -225,6 +225,10 @@ impl App {
                         &rec.agent_id,
                         rec.capabilities.supports_slide_animations(),
                     );
+                    self.show_control.update_absolute_click_capability(
+                        &rec.agent_id,
+                        rec.capabilities.absolute_click,
+                    );
                     self.show_control.update_embedded_media_capability(
                         &rec.agent_id,
                         rec.capabilities.supports_embedded_media(),
@@ -1584,6 +1588,10 @@ impl App {
                     &record.agent_id,
                     record.capabilities.supports_slide_animations(),
                 );
+                self.show_control.update_absolute_click_capability(
+                    &record.agent_id,
+                    record.capabilities.absolute_click,
+                );
                 self.show_control.update_embedded_media_capability(
                     &record.agent_id,
                     record.capabilities.supports_embedded_media(),
@@ -2125,6 +2133,10 @@ impl App {
                 self.show_control.update_slide_animation_capability(
                     &seed.agent_id,
                     record.capabilities.supports_slide_animations(),
+                );
+                self.show_control.update_absolute_click_capability(
+                    &seed.agent_id,
+                    record.capabilities.absolute_click,
                 );
                 self.show_control.update_embedded_media_capability(
                     &seed.agent_id,
@@ -2927,7 +2939,8 @@ impl App {
                         command.operation_id,
                         command.show_id,
                         position,
-                        click
+                        click,
+                        command.absolute_click
                     ),
                     None => handle.go_to_slide(
                         vec![(command.agent_id.clone(), command.session_id)],
@@ -3298,13 +3311,14 @@ impl App {
         if restore_activation {
             return;
         }
-        let Some((operation_id, slide, click)) = self.show_control.take_local_command_clicked() else { return };
+        let Some((operation_id, slide, click, absolute)) = self.show_control.take_local_command_clicked() else { return };
         let result = match click {
             Some(click) => self.ppt.host.goto_click_checked(
                 show_id,
                 operation_id,
                 slide as usize,
-                click
+                click,
+                absolute
             ),
             None => self.ppt.host.goto_checked(show_id, operation_id, slide as usize)
         };

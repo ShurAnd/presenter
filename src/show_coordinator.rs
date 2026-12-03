@@ -334,6 +334,8 @@ pub struct PendingSlide {
     pub target_slide: u32,
     /// 6.7.2: целевой шаг анимации; None — только номер слайда.
     pub target_click: Option<i32>,
+    /// 7.6.4.4: абсолютная коррекция шага, не последовательные Next.
+    pub absolute_click: bool,
     pub sent: bool,
     pub accepted: bool,
     pub deadline: Instant,
@@ -372,6 +374,9 @@ pub struct Participant {
     pub current_click_count: Option<i32>,
     /// Agent поддерживает GoToClick/ClickIndex. Raster и старые Agent — false.
     pub animation_sync: bool,
+    /// 7.6.4.4: Agent понимает абсолютный `GoToClick` без последовательных
+    /// Next/Previous. Старые Agent получают безопасный последовательный fallback.
+    pub absolute_click: bool,
     /// 6.7.3: поддерживает управление встроенным медиа Native PowerPoint.
     pub embedded_media: bool,
     /// Подтверждённый список медиа текущего слайда; None — недоступен.
@@ -423,6 +428,7 @@ impl Participant {
             current_click: None,
             current_click_count: None,
             animation_sync: local,
+            absolute_click: local,
             embedded_media: local,
             current_media: None,
             total_slides: None,
@@ -634,7 +640,10 @@ pub struct ShowCommand {
     pub position: ShowPosition,
     /// 6.7.2: абсолютный шаг анимации Native PowerPoint. `None` — обычный
     /// GoToSlide (Raster, старый Agent, PDF или шаг неизвестен).
-    pub click_index: Option<i32>
+    pub click_index: Option<i32>,
+    /// 7.6.4.4: абсолютное восстановление шага без последовательных Next.
+    /// Отправляется только Agent с подтверждённой capability.
+    pub absolute_click: bool
 }
 
 pub type SlideCommand = ShowCommand;
@@ -714,6 +723,8 @@ pub struct NavigationPlan {
     pub local_target: Option<u32>,
     /// Шаг анимации для локального Controller, если задан.
     pub local_click: Option<i32>,
+    /// 7.6.4.4: локальная коррекция шага выполняется абсолютно.
+    pub local_absolute_click: bool,
     /// 6.7.3: команда медиа локальному Controller: operation, слайд, Shape.Id, действие.
     pub local_media: Option<(u64, u32, i32, MediaControl)>,
     /// Явное ограничение навигации, которое оператор должен увидеть.
@@ -2658,6 +2669,18 @@ impl ShowCoordinator {
         }
     }
 
+    /// 7.6.4.4: абсолютный GoToClick для коррекции/reconnect. Отдельно от
+    /// slide_animations: старый Agent 6.7.2 продолжает работать через fallback.
+    pub fn update_absolute_click_capability(&mut self, agent_id: &str, supported: bool) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            participant.absolute_click = supported;
+        }
+    }
+
     pub fn update_embedded_media_capability(&mut self, agent_id: &str, supported: bool) {
         if let Some(participant) = self
             .active
@@ -2880,7 +2903,8 @@ impl ShowCoordinator {
             show_id,
             operation_id,
             position: ShowPosition::NotApplicable,
-            click_index: None
+            click_index: None,
+            absolute_click: false
         }))
     }
 
@@ -3066,6 +3090,7 @@ impl ShowCoordinator {
                 operation_id,
                 target_slide: target,
                 target_click: None,
+                absolute_click: false,
                 sent: false,
                 accepted: false,
                 deadline: now + timeout,
@@ -4514,6 +4539,7 @@ impl ShowCoordinator {
                 operation_id,
                 target_slide: number,
                 target_click: click,
+                absolute_click: click.is_some() && participant.absolute_click,
                 sent: false,
                 accepted: false,
                 deadline: now + timeout,
@@ -4523,6 +4549,7 @@ impl ShowCoordinator {
             if participant.agent_id == LOCAL_TARGET {
                 plan.local_target = Some(number);
                 plan.local_click = click;
+                plan.local_absolute_click = click.is_some() && participant.absolute_click;
             } else {
                 mark_inflight(participant);
                 plan.commands.push(SlideCommand {
@@ -4531,7 +4558,8 @@ impl ShowCoordinator {
                     show_id: participant.show_id,
                     operation_id,
                     position: ShowPosition::Indexed(number),
-                    click_index: click
+                    click_index: click,
+                    absolute_click: click.is_some() && participant.absolute_click
                 });
             }
             corrected = true;
@@ -4725,6 +4753,7 @@ impl ShowCoordinator {
                 operation_id,
                 target_slide: number,
                 target_click: participant_click,
+                absolute_click: force && participant_click.is_some() && participant.absolute_click,
                 sent: false,
                 accepted: false,
                 deadline: now + timeout,
@@ -4737,6 +4766,9 @@ impl ShowCoordinator {
                     // занятости COM; операция ещё не считается отправленной.
                     plan.local_target = Some(number);
                     plan.local_click = participant_click;
+                    plan.local_absolute_click = force
+                        && participant_click.is_some()
+                        && participant.absolute_click;
                 } else if force {
                     mark_inflight(participant);
                     plan.commands.push(SlideCommand {
@@ -4746,6 +4778,9 @@ impl ShowCoordinator {
                         operation_id,
                         position: ShowPosition::Indexed(number),
                         click_index: participant_click,
+                        absolute_click: force
+                            && participant_click.is_some()
+                            && participant.absolute_click,
                     });
                 } else {
                     send_pending(participant, &mut plan);
@@ -4754,6 +4789,9 @@ impl ShowCoordinator {
             if local && plan.local_target.is_none() {
                 plan.local_target = Some(number);
                 plan.local_click = participant_click;
+                plan.local_absolute_click = force
+                    && participant_click.is_some()
+                    && participant.absolute_click;
             }
         }
         Ok(plan)
@@ -5364,6 +5402,18 @@ impl ShowCoordinator {
                     .is_none_or(|file| same_material(&retired.material, Some(file)))
             });
         self.apply_retired_status(agent_id, status, trusted_session);
+        let recovery_click = self.active.as_ref().and_then(|active| {
+            active
+                .participants
+                .get(agent_id)
+                .filter(|_| active.kind == Some(MaterialKind::PowerPoint))
+                .and_then(|participant| {
+                    active.target_click.filter(|_| {
+                        participant.animation_sync
+                            && participant.display_mode == DisplayMode::Native
+                    })
+                })
+        });
         let Some(active) = self.active.as_mut() else { return plan };
         let Some(participant) = active.participants.get_mut(agent_id) else { return plan };
         if !session_matches(participant, status, trusted_session) {
@@ -5476,7 +5526,8 @@ impl ShowCoordinator {
                         show_id,
                         operation_id,
                         position: ShowPosition::NotApplicable,
-                        click_index: None
+                        click_index: None,
+                        absolute_click: false
                     });
                 }
             }
@@ -5568,7 +5619,9 @@ impl ShowCoordinator {
                         participant.pending = Some(PendingSlide {
                             operation_id,
                             target_slide: number,
-                            target_click: None,
+                            target_click: recovery_click,
+                            absolute_click: recovery_click.is_some()
+                                && participant.absolute_click,
                             sent: false,
                             accepted: false,
                             deadline: now + timeout,
@@ -5581,16 +5634,16 @@ impl ShowCoordinator {
                         recovery.operation_id = operation_id;
                     }
                     send_pending(participant, &mut plan);
-                }
-                if participant.current_position == Some(target)
-                    && participant.pending.is_none()
-                    && participant.inflight.is_none()
-                {
-                    if let Some(recovery) = participant.recovery.as_mut() {
-                        recovery.phase = RecoveryPhase::Failed;
-                        recovery.error = Some(
-                            "Показ подтверждён с ошибкой; требуется повторная синхронизация".into()
-                        );
+                    if participant.position_matches(number, recovery_click)
+                        && participant.pending.is_none()
+                        && participant.inflight.is_none()
+                    {
+                        if let Some(recovery) = participant.recovery.as_mut() {
+                            recovery.phase = RecoveryPhase::Failed;
+                            recovery.error = Some(
+                                "Показ подтверждён с ошибкой; требуется повторная синхронизация".into()
+                            );
+                        }
                     }
                 }
                 self.finish_active_if_closed();
@@ -5613,14 +5666,15 @@ impl ShowCoordinator {
                             recovery.phase = RecoveryPhase::Failed;
                             recovery.error = participant.error.clone();
                         }
-                    } else if participant.current_position == Some(target)
+                    } else if participant.position_matches(number, recovery_click)
                         && participant.inflight.is_none()
                         && participant.pending.is_none()
                     {
                         participant.recovery = None;
                     } else {
                         if participant.pending.is_none()
-                            && (participant.current_position != Some(target) || participant.inflight.is_some())
+                            && (!participant.position_matches(number, recovery_click)
+                                || participant.inflight.is_some())
                         {
                             let operation_id = next_operation();
                             let timeout = if participant.display_mode == DisplayMode::Raster {
@@ -5631,7 +5685,9 @@ impl ShowCoordinator {
                             participant.pending = Some(PendingSlide {
                                 operation_id,
                                 target_slide: number,
-                                target_click: None,
+                                target_click: recovery_click,
+                                absolute_click: recovery_click.is_some()
+                                    && participant.absolute_click,
                                 sent: false,
                                 accepted: false,
                                 deadline: now + timeout,
@@ -5645,7 +5701,7 @@ impl ShowCoordinator {
                             recovery.operation_id = operation_id;
                         }
                         send_pending(participant, &mut plan);
-                        if participant.current_position == Some(target)
+                        if participant.position_matches(number, recovery_click)
                             && participant.pending.is_none()
                             && participant.inflight.is_none()
                         {
@@ -5769,7 +5825,8 @@ impl ShowCoordinator {
                 show_id,
                 operation_id,
                 position: ShowPosition::NotApplicable,
-                click_index: None
+                click_index: None,
+                absolute_click: false
             });
         }
         commands
@@ -6321,12 +6378,11 @@ impl ShowCoordinator {
     #[allow(dead_code)] // совместимый API тестов; UI использует clicked-вариант
     pub fn take_local_command(&mut self) -> Option<(u64, u32)> {
         self.take_local_command_clicked()
-            .map(|(operation_id, slide, _)| (operation_id, slide))
+            .map(|(operation_id, slide, _, _)| (operation_id, slide))
     }
 
-    /// 6.7.2: тот же локальный переход с шагом анимации. `None` в третьем
-    /// элементе — обычный GotoSlide.
-    pub fn take_local_command_clicked(&mut self) -> Option<(u64, u32, Option<i32>)> {
+    /// 6.7.2/7.6.4.4: тот же локальный переход с шагом и абсолютным флагом.
+    pub fn take_local_command_clicked(&mut self) -> Option<(u64, u32, Option<i32>, bool)> {
         let active = self.active.as_mut()?;
         let local = active.participants.get_mut(LOCAL_TARGET)?;
         if !local.online || local.phase != PresentationPhase::Shown {
@@ -6344,10 +6400,10 @@ impl ShowCoordinator {
             local.pending = None;
             return None;
         }
-        let (operation_id, target, click) =
-            (pending.operation_id, pending.target_slide, pending.target_click);
+        let (operation_id, target, click, absolute) =
+            (pending.operation_id, pending.target_slide, pending.target_click, pending.absolute_click);
         mark_inflight(local);
-        Some((operation_id, target, click))
+        Some((operation_id, target, click, absolute))
     }
 
     /// Результат GotoChecked для локального участника. Позиция и результат
@@ -6953,7 +7009,8 @@ fn push_close(plan: &mut StartPlan, participant: &Participant) {
             show_id: participant.show_id,
             operation_id: 0,
             position: ShowPosition::NotApplicable,
-            click_index: None
+            click_index: None,
+            absolute_click: false
         });
     }
 }
@@ -6987,7 +7044,8 @@ fn send_pending(participant: &mut Participant, plan: &mut NavigationPlan) {
         show_id: participant.show_id,
         operation_id: pending.operation_id,
         position: ShowPosition::Indexed(pending.target_slide),
-        click_index: pending.target_click
+        click_index: pending.target_click,
+        absolute_click: pending.absolute_click
     };
     mark_inflight(participant);
     plan.commands.push(command);
@@ -7535,7 +7593,7 @@ mod tests {
         };
         let step = c.next(now, &mut next).unwrap();
         assert_eq!(step.local_click, Some(1));
-        let (operation, slide, click) = c.take_local_command_clicked().unwrap();
+        let (operation, slide, click, _absolute) = c.take_local_command_clicked().unwrap();
         assert_eq!((slide, click), (2, Some(1)));
         let again = c.next(now, &mut next).unwrap();
         assert_eq!(again.local_click, Some(2), "быстрый Next ведёт к следующему шагу");
@@ -7546,7 +7604,7 @@ mod tests {
         );
         c.on_local_position_clicked(30, PresentationPhase::Shown, Some(2), Some(10), Some(1), Some(3), now);
         c.on_local_goto_result(30, operation, Ok(()));
-        let (operation2, slide2, click2) = c.take_local_command_clicked().unwrap();
+        let (operation2, slide2, click2, _absolute2) = c.take_local_command_clicked().unwrap();
         assert_eq!((slide2, click2), (2, Some(2)));
         assert_ne!(operation, operation2, "новая команда не подменяет старую операцию");
         c.on_local_position_clicked(30, PresentationPhase::Shown, Some(2), Some(10), Some(2), Some(3), now);
@@ -8568,6 +8626,7 @@ mod tests {
             &BTreeMap::from([("raster".to_string(), DisplayMode::Raster)])
         );
         c.update_slide_animation_capability("native", true);
+        c.update_absolute_click_capability("native", true);
         c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(2);
         c.active.as_mut().unwrap().target_click = Some(3);
         c.active.as_mut().unwrap().target_click_count = Some(3);
@@ -8581,12 +8640,15 @@ mod tests {
         let native = sync.commands.iter().find(|command| command.agent_id == "native").unwrap();
         assert_eq!(native.position, ShowPosition::Indexed(2));
         assert_eq!(native.click_index, Some(3), "Native корректирует шаг");
+        assert!(native.absolute_click, "коррекция шага абсолютная");
         let raster = sync.commands.iter().find(|command| command.agent_id == "raster").unwrap();
         assert_eq!(raster.position, ShowPosition::Indexed(2));
         assert_eq!(raster.click_index, None, "Raster получает только слайд");
+        assert!(!raster.absolute_click);
         let old = sync.commands.iter().find(|command| command.agent_id == "old").unwrap();
         assert_eq!(old.position, ShowPosition::Indexed(2));
         assert_eq!(old.click_index, None, "старый Agent без шагов сравнивается по слайду");
+        assert!(!old.absolute_click);
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
         assert_eq!(c.active().unwrap().target_click, Some(3), "целевой шаг не сброшен");
     }
@@ -9008,6 +9070,7 @@ mod tests {
             operation_id: 1,
             target_slide: 2,
             target_click: None,
+            absolute_click: false,
             sent: true,
             accepted: false,
             deadline: Instant::now(),
@@ -9020,6 +9083,7 @@ mod tests {
             operation_id: 1,
             target_slide: 1,
             target_click: None,
+            absolute_click: false,
             sent: true,
             accepted: true,
             deadline: Instant::now(),
@@ -10907,6 +10971,7 @@ mod tests {
                 operation_id: 777,
                 target_slide: 5,
                 target_click: None,
+                absolute_click: false,
                 sent: true,
                 accepted: false,
                 deadline: now + SLIDE_CONFIRM_TIMEOUT,
@@ -13118,7 +13183,7 @@ mod tests {
         let requested = c.next(now, &mut next).unwrap();
         assert_eq!(requested.local_click, Some(1));
         assert_eq!(requested.commands.len(), 1);
-        let (operation, slide, click) = c.take_local_command_clicked().unwrap();
+        let (operation, slide, click, _absolute) = c.take_local_command_clicked().unwrap();
         assert_eq!((slide, click), (1, Some(1)));
         let during = c.on_local_navigation(
             &stage675_event(&c, 1, Some(1), Some(3)),

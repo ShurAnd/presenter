@@ -98,7 +98,10 @@ pub struct AgentCapabilities {
     /// 7.6.4.2: Agent умеет продолжать недокачанный файл с сохранённого
     /// непрерывного смещения. Включается только при согласии обеих сторон.
     #[serde(default)]
-    pub resume_transfer: bool
+    pub resume_transfer: bool,
+    /// 7.6.4.4: Agent понимает абсолютный GoToClick без серии Next.
+    #[serde(default)]
+    pub absolute_click: bool
 }
 
 impl AgentCapabilities {
@@ -733,7 +736,11 @@ pub enum PresentationCommand {
         operation_id: u64,
         show_id: u64,
         slide_number: u32,
-        click_index: i32
+        click_index: i32,
+        /// 7.6.4.4: абсолютная коррекция шага. Optional; старый Agent
+        /// игнорирует поле и использует безопасный последовательный fallback.
+        #[serde(default)]
+        absolute: bool
     },
     /// 6.7.3: абсолютное управление встроенным медиа по Shape.Id текущего
     /// слайда Native PowerPoint. SHA-256 и слайд проверяются Agent.
@@ -843,7 +850,10 @@ pub enum ControllerToAgent {
         chairman_video: bool,
         /// Controller умеет принимать Resume с сохранённого смещения.
         #[serde(default)]
-        resume_transfer: bool
+        resume_transfer: bool,
+        /// Controller умеет отправлять абсолютный GoToClick.
+        #[serde(default)]
+        absolute_click: bool
     },
     AuthResult {
         ok: bool,
@@ -894,7 +904,10 @@ pub enum ControllerToAgent {
         chairman_video: bool,
         /// Controller умеет принимать Resume с сохранённого смещения.
         #[serde(default)]
-        resume_transfer: bool
+        resume_transfer: bool,
+        /// Controller умеет отправлять абсолютный GoToClick.
+        #[serde(default)]
+        absolute_click: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -1147,6 +1160,7 @@ mod tests {
             r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"file_transfer":true}"#
         ).unwrap();
         assert!(!legacy_caps.resume_transfer);
+        assert!(!legacy_caps.absolute_click);
         let caps = AgentCapabilities {
             file_transfer: true,
             resume_transfer: true,
@@ -1616,7 +1630,8 @@ mod raster_protocol_tests {
             operation_id: 7,
             show_id: 11,
             slide_number: 2,
-            click_index: 3
+            click_index: 3,
+            absolute: false
         };
         let message = ControllerToAgent::PresentationCommand {
             session_id: 1,

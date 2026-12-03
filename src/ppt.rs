@@ -325,9 +325,11 @@ enum Req {
     GotoChecked { gen: u64, request_id: u64, slide: usize },
     /// 6.7.2: абсолютный переход к слайду и шагу анимации. `click < 0`
     /// допускается только как служебное значение -2 (после всех анимаций).
-    GotoClickChecked { gen: u64, request_id: u64, slide: usize, click: i32 },
+    GotoClickChecked { gen: u64, request_id: u64, slide: usize, click: i32, absolute: bool },
     /// Внутренняя абсолютная операция перехода к слайду/шагу.
     GotoClick { gen: u64, slide: usize, click: i32 },
+    /// 7.6.4.4: абсолютное восстановление шага без серии Next.
+    GotoClickAbsolute { gen: u64, slide: usize, click: i32 },
     /// 6.7.3: подтверждаемое управление встроенным медиа.
     MediaChecked {
         gen: u64,
@@ -1923,7 +1925,8 @@ impl Host {
         gen: u64,
         request_id: u64,
         n: usize,
-        click: i32
+        click: i32,
+        absolute: bool
     ) -> Result<(), String> {
         if self.current.load(Ordering::SeqCst) != gen {
             return Err("показ уже заменён или закрыт".into());
@@ -1935,7 +1938,8 @@ impl Host {
             gen,
             request_id,
             slide: n,
-            click
+            click,
+            absolute
         })
     }
 
@@ -2847,14 +2851,19 @@ mod bridge {
             self.emit_for(gen, PptEvent::MediaCompleted { request_id, result });
         }
 
-        fn goto_click_checked(&mut self, gen: u64, request_id: u64, slide: usize, click: i32) {
+        fn goto_click_checked(&mut self, gen: u64, request_id: u64, slide: usize, click: i32, absolute: bool) {
             let host_current = self.ctx.current.load(Ordering::SeqCst);
+            let request = if absolute {
+                Req::GotoClickAbsolute { gen, slide, click }
+            } else {
+                Req::GotoClick { gen, slide, click }
+            };
             let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
                 Err("устаревший запрос анимации".into())
             } else if click < -2 {
                 Err("недопустимый шаг анимации".into())
             } else if let Some(win) = self.win.clone() {
-                self.command_inner(&win, Some(Req::GotoClick { gen, slide, click }))
+                self.command_inner(&win, Some(request))
                     .map_err(|error| error.message())
             } else {
                 Err("окно показа не открыто".into())
@@ -3001,8 +3010,8 @@ mod bridge {
                 }
                 Req::Activate { gen, request_id } => self.activate(gen, request_id),
                 Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
-                Req::GotoClickChecked { gen, request_id, slide, click } => {
-                    self.goto_click_checked(gen, request_id, slide, click)
+                Req::GotoClickChecked { gen, request_id, slide, click, absolute } => {
+                    self.goto_click_checked(gen, request_id, slide, click, absolute)
                 }
                 Req::MediaChecked {
                     gen,
@@ -3484,6 +3493,34 @@ mod bridge {
                             *click
                         )
                     )?;
+                }
+                Some(Req::GotoClickAbsolute { gen, slide, click }) => {
+                    self.ensure_generation(*gen)?;
+                    let current = view.obj("Slide")?.int("SlideIndex")?.max(0) as usize;
+                    if current != *slide {
+                        self.goto_normalized(&view, *slide)?;
+                    }
+                    let (actual, _, count) = Self::view_state(&view)?;
+                    if actual != *slide {
+                        return Err(com::io(std::io::Error::other(format!(
+                            "GotoSlide привёл на слайд {actual} вместо {slide}"
+                        ))));
+                    }
+                    match super::absolute_click_range(*click, count) {
+                        super::ClickRange::Ok => {}
+                        super::ClickRange::Unknown => {
+                            return Err(com::io(std::io::Error::other(
+                                "ClickCount нового слайда неизвестен; абсолютный шаг запрещён"
+                            )));
+                        }
+                        super::ClickRange::OutOfRange => {
+                            return Err(com::io(std::io::Error::other(
+                                "абсолютный шаг вне диапазона слайда"
+                            )));
+                        }
+                    }
+                    self.ensure_generation(*gen)?;
+                    view.call("GotoClick", &[i(*click)])?;
                 }
                 Some(Req::Media(action, id)) => {
                     // Видео на слайде — без мыши: через проигрыватель слайд-шоу.

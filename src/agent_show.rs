@@ -139,6 +139,8 @@ struct GotoRequest {
     slide: u32,
     /// 6.7.2: абсолютный шаг анимации; None — обычный GoToSlide.
     click: Option<i32>,
+    /// 7.6.4.4: абсолютная коррекция, без последовательных Next.
+    absolute: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -879,13 +881,15 @@ impl AgentShow {
                 operation_id,
                 show_id,
                 slide_number,
-                click_index
+                click_index,
+                absolute
             } => self.go_to_click(
                 session_id,
                 operation_id,
                 show_id,
                 slide_number,
                 click_index,
+                absolute,
                 agent
             ),
             PresentationCommand::MediaControl {
@@ -1098,7 +1102,7 @@ impl AgentShow {
             agent.reject_presentation(session_id, operation_id, show_id, format!("номер {} вне допустимого диапазона", if kind == MaterialKind::Pdf { "страницы" } else { "слайда" }));
             return;
         }
-        let request = GotoRequest { operation_id, show_id, slide: slide_number, click: None };
+        let request = GotoRequest { operation_id, show_id, slide: slide_number, click: None, absolute: false };
         if self.desired_goto == Some(request) || self.goto_in_flight.is_some_and(|flight| flight.request == request) {
             return;
         }
@@ -1117,6 +1121,7 @@ impl AgentShow {
         show_id: u64,
         slide_number: u32,
         click_index: i32,
+        absolute: bool,
         agent: &AgentHandle
     ) {
         let Some(current) = self
@@ -1175,7 +1180,8 @@ impl AgentShow {
             operation_id,
             show_id,
             slide: slide_number,
-            click: Some(click_index)
+            click: Some(click_index),
+            absolute
         };
         if self.desired_goto == Some(request)
             || self
@@ -1223,7 +1229,7 @@ impl AgentShow {
         }
         if self.current.as_ref().is_none_or(|current| current.show_id != show_id || current.closing) {
             // Open ещё в очереди: цель будет применена после создания runtime.
-            self.desired_goto = Some(GotoRequest { operation_id, show_id, slide: slide_number, click: None });
+            self.desired_goto = Some(GotoRequest { operation_id, show_id, slide: slide_number, click: None, absolute: false });
             self.status.operation_id = operation_id;
             self.status.show_id = show_id;
             self.status.error = Some(format!("Raster: ожидается открытие показа для слайда {slide_number}"));
@@ -3501,7 +3507,8 @@ impl AgentShow {
                 current.com_gen,
                 request.operation_id,
                 request.slide as usize,
-                click
+                click,
+                request.absolute
             ),
             None => self.host.goto_checked(
                 current.com_gen,
@@ -4410,7 +4417,7 @@ mod tests {
     fn goto_confirmation_requires_actual_target_and_explicit_com_completion() {
         let mut show = empty_show();
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
-        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None };
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None, absolute: false };
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
@@ -4477,18 +4484,15 @@ mod tests {
             operation_id: 7,
             show_id: 10,
             slide: 2,
-            click: Some(1)
-        };
+            click: Some(1), absolute: false };
         assert!(show.goto_matches_status(&request));
         let wrong = GotoRequest {
             click: Some(2),
-            ..request
-        };
+            ..request };
         assert!(!show.goto_matches_status(&wrong));
         let after_all = GotoRequest {
             click: Some(-2),
-            ..request
-        };
+            ..request };
         assert!(!show.goto_matches_status(&after_all));
         show.update_click(10, 2, Some(3), Some(3));
         assert!(show.goto_matches_status(&after_all));
@@ -4497,8 +4501,7 @@ mod tests {
         assert_eq!(show.status.click_index, None);
         assert!(!show.goto_matches_status(&GotoRequest {
             click: Some(0),
-            ..request
-        }));
+            ..request }));
     }
 
     #[test]
@@ -4806,7 +4809,7 @@ mod tests {
             presentation_sha256: file.sha256.clone(),
             authority_epoch: 3,
         }));
-        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None };
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None, absolute: false };
         show.desired_goto = Some(request);
         show.update_position(10, 5, 10);
         assert!(show.chairman_navigation().is_none(), "команда Controller не событие");
@@ -4845,7 +4848,7 @@ mod tests {
     fn transition_while_starting_is_deferred_and_close_clears_it() {
         let mut show = empty_show();
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
-        show.desired_goto = Some(GotoRequest { operation_id: 7, show_id: 10, slide: 4, click: None });
+        show.desired_goto = Some(GotoRequest { operation_id: 7, show_id: 10, slide: 4, click: None, absolute: false });
         show.poll_goto();
         assert!(show.desired_goto.is_some(), "Preparing не вызывает COM");
         show.close(2, 10);
@@ -4867,6 +4870,7 @@ mod tests {
             show_id: 10,
             slide: 1,
             click: None,
+            absolute: false,
         });
         show.poll_goto();
         assert!(
@@ -4883,7 +4887,7 @@ mod tests {
     fn goto_timeout_marks_unconfirmed_without_releasing_com_flight() {
         let mut show = empty_show();
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
-        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None };
+        let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None, absolute: false };
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
@@ -4892,7 +4896,7 @@ mod tests {
         show.poll_goto();
         assert!(show.goto_in_flight.is_some());
         assert!(show.status.error.as_deref().is_some_and(|error| error.contains("COM-вызов")));
-        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 10, slide: 6, click: None });
+        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 10, slide: 6, click: None, absolute: false });
         show.poll_goto();
         assert_eq!(show.goto_in_flight.unwrap().request, request, "новый COM не запускается параллельно");
         show.goto_completed(10, 44, Ok(()));
@@ -4906,7 +4910,7 @@ mod tests {
         show.current = Some(current(2, 20, file("b.pptx", 'b')));
         show.status.operation_id = 200;
         show.goto_in_flight = Some(GotoFlight {
-            request: GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None },
+            request: GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None, absolute: false },
             com_gen: 10,
             deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
         });
@@ -4920,7 +4924,7 @@ mod tests {
     fn close_of_other_show_does_not_cancel_new_navigation() {
         let mut show = empty_show();
         show.current = Some(current(2, 20, file("b.pptx", 'b')));
-        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 20, slide: 6, click: None });
+        show.desired_goto = Some(GotoRequest { operation_id: 45, show_id: 20, slide: 6, click: None, absolute: false });
         show.close(9, 10);
         assert_eq!(show.desired_goto.unwrap().show_id, 20);
         assert_eq!(show.current.as_ref().unwrap().show_id, 20);
