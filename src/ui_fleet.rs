@@ -2915,6 +2915,12 @@ impl App {
     }
 
     fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
+        if self.ppt.closing.is_some() {
+            if let Some(notice) = plan.notice {
+                self.ui.status = notice;
+            }
+            return;
+        }
         let mut failed = 0usize;
         let now = Instant::now();
         if let Some(notice) = &plan.notice {

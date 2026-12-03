@@ -788,6 +788,9 @@ pub struct PreviewEngine {
     /// Физический документ: сохраняется до подтверждённого закрытия своего поколения.
     document: Option<PreviewDocument>,
     com_available: bool,
+    /// Встроенный PowerPoint уже показывает текущий слайд: полноразмерные
+    /// статические запросы не нужны, готовим только миниатюры ленты.
+    thumbnail_only: bool,
     request_seq: u64,
     export_inflight: Option<InflightExport>,
     decode_inflight: Option<InflightDecode>,
@@ -824,6 +827,7 @@ impl PreviewEngine {
             open: OpenState::Idle,
             document: None,
             com_available: true,
+            thumbnail_only: false,
             request_seq: 0,
             export_inflight: None,
             decode_inflight: None,
@@ -1193,6 +1197,22 @@ impl PreviewEngine {
 
     /// Локальный показ имеет приоритет. Предпросмотр закрывает свой документ
     /// и ждёт подтверждения освобождения.
+    pub fn set_thumbnail_only(&mut self, thumbnail_only: bool) {
+        if self.thumbnail_only == thumbnail_only {
+            return;
+        }
+        self.thumbnail_only = thumbnail_only;
+        // Снимаем ещё не начатые полноразмерные запросы, сохраняя миниатюры.
+        if thumbnail_only {
+            self.requests
+                .retain(|key, _| key.size != LARGE_SIZE || key.is_raster());
+            self.states.retain(|key, state| {
+                *state != PreviewState::Queued || self.requests.contains_key(key)
+            });
+        }
+        self.refresh_requests();
+    }
+
     pub fn set_com_available(&mut self, available: bool) {
         if self.com_available == available {
             return;
@@ -1738,9 +1758,11 @@ impl PreviewEngine {
         self.states.retain(|key, state| {
             *state != PreviewState::Queued || self.requests.contains_key(key)
         });
-        self.queue_request(target, LARGE_SIZE, PreviewPriority::Current);
-        if let Some(next) = next {
-            self.queue_request(next, LARGE_SIZE, PreviewPriority::Next);
+        if !self.thumbnail_only {
+            self.queue_request(target, LARGE_SIZE, PreviewPriority::Current);
+            if let Some(next) = next {
+                self.queue_request(next, LARGE_SIZE, PreviewPriority::Next);
+            }
         }
         let raster_keys: Vec<PreviewKey> = self.raster_requests.iter().cloned().collect();
         for key in raster_keys {
@@ -3581,6 +3603,27 @@ mod tests {
             engine.tick().into_iter().next(),
             Some(PreviewAction::Open { .. })
         ));
+    }
+
+    #[test]
+    fn thumbnail_only_mode_skips_large_current_and_next_exports() {
+        let mut engine = test_engine("thumb-only");
+        engine.set_thumbnail_only(true);
+        let _ = open(&mut engine, &sha('a'), 10);
+        let (_, _, key, _) = next_export(&mut engine);
+        assert_eq!(key.size, THUMB_SIZE, "во встроенном режиме экспортируется миниатюра");
+        assert!(
+            engine
+                .requests
+                .keys()
+                .all(|key| key.size == THUMB_SIZE || key.is_raster()),
+            "полноразмерные Current/Next не ставятся в очередь"
+        );
+        engine.set_thumbnail_only(false);
+        assert!(
+            engine.requests.keys().any(|key| key.size == LARGE_SIZE),
+            "после выхода из встроенного режима полноразмерный запрос возвращается"
+        );
     }
 
     #[test]

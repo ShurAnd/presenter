@@ -56,6 +56,44 @@ fn invalid_hwnd_never_marks_window_as_embedded() {
 }
 
 #[test]
+fn fix4_embedded_powerpoint_never_requires_background_stage() {
+    for (group, selected, fullscreen) in [
+        (true, false, true),
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let windowed = crate::local_ppt_windowed_policy(group, selected, fullscreen);
+        assert!(windowed, "эти комбинации должны быть встроенными");
+        assert!(
+            !crate::local_ppt_background_required(windowed),
+            "встроенному PowerPoint фоновая сцена не нужна"
+        );
+    }
+    // Только выбранный Controller + Fullscreen оставляет обычный показ с фоном.
+    assert!(crate::local_ppt_background_required(
+        crate::local_ppt_windowed_policy(true, true, false)
+    ));
+}
+
+#[test]
+fn fix4_embedded_close_uses_com_path_only_for_windowed_ppt_with_host() {
+    assert!(crate::local_ppt_embedded_close(true, true, true));
+    assert!(!crate::local_ppt_embedded_close(true, false, true));
+    assert!(!crate::local_ppt_embedded_close(false, true, true));
+    assert!(!crate::local_ppt_embedded_close(true, true, false));
+}
+
+#[test]
+fn fix4_thumbnails_use_active_show_only_while_it_is_open() {
+    assert!(crate::preview_app::preview_com_available(true, true, false));
+    assert!(!crate::preview_app::preview_com_available(true, false, false));
+    assert!(crate::preview_app::preview_com_available(false, false, false));
+    assert!(crate::preview_app::preview_com_available(true, false, true));
+}
+
+#[test]
 fn fix3_operator_runtime_is_not_counted_as_agent_participant() {
     use crate::fleet::protocol::FileMeta;
     use crate::show_coordinator::{

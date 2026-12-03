@@ -2751,6 +2751,9 @@ mod bridge {
         preview_size: (f64, f64),
         /// Документ открыт этой программой; чужой документ только читается.
         preview_owned: bool,
+        /// Предпросмотр одолжил Presentation активного встроенного показа.
+        /// Экспорт разрешён без второй копии и без закрытия показа.
+        preview_active_show: bool,
     }
 
     pub fn run(rx: Receiver<Req>, ctx: Ctx) {
@@ -2779,6 +2782,7 @@ mod bridge {
                 preview_total: 0,
                 preview_size: (4.0, 3.0),
                 preview_owned: false,
+                preview_active_show: false,
             };
             // PowerPoint запускаем сразу (скрыто) — к первому показу он уже готов.
             b.busy(|b| {
@@ -3453,6 +3457,18 @@ mod bridge {
                     "PowerPoint: HWND показа переиспользован другим окном; закрытие не считается утечкой"
                 );
             }
+            if doc_state == DocumentState::Closed && self.preview_active_show {
+                // Предпросмотр одалживал этот Presentation; после закрытия
+                // показа ссылку на него не сохраняем.
+                self.preview = None;
+                self.preview_generation = 0;
+                self.preview_total = 0;
+                self.preview_size = (4.0, 3.0);
+                self.preview_owned = false;
+                self.preview_active_show = false;
+                self.set_preview_released(true);
+                self.set_local_preview_released(true);
+            }
             match doc_state {
                 DocumentState::Closed => self.pres = None,
                 DocumentState::Alive => errors.push("управляемый документ PowerPoint ещё открыт".into()),
@@ -3901,9 +3917,68 @@ mod bridge {
                 request_id,
                 result: Err(error),
             };
-            // Пока идёт локальный показ, второй документ не открываем: это
-            // может помешать слайд-шоу и создать лишние окна.
-            if self.win.is_some() || self.pres.is_some() {
+            // Пока идёт локальный показ, второй документ не открываем. Вместо
+            // этого предпросмотр одалживает активный Presentation того же
+            // COM-моста: экспорт конкретного Slide не меняет показ.
+            if self.win.is_some() {
+                if self.preview_generation == generation && self.preview_active_show {
+                    if let Some(pres) = &self.preview {
+                        if Self::probe_document(Some(pres)) == DocumentState::Alive {
+                            self.emit_for(
+                                generation,
+                                PptEvent::PreviewOpened {
+                                    request_id,
+                                    result: Ok((
+                                        self.preview_total,
+                                        self.preview_size.0,
+                                        self.preview_size.1,
+                                    )),
+                                },
+                            );
+                            return;
+                        }
+                    }
+                }
+                if self.preview.is_some() {
+                    if let Err(error) = self.close_preview_confirmed() {
+                        self.emit_for(
+                            generation,
+                            failed(format!("прежний документ предпросмотра не освобождён: {error}")),
+                        );
+                        return;
+                    }
+                }
+                let Some(active) = self.pres.clone() else {
+                    self.emit_for(generation, failed("локальный показ PowerPoint активен".into()));
+                    return;
+                };
+                if self.total == 0 {
+                    self.emit_for(generation, failed("количество слайдов показа неизвестно".into()));
+                    return;
+                }
+                self.preview = Some(active);
+                self.preview_generation = generation;
+                self.preview_total = self.total;
+                self.preview_size = self.size;
+                self.preview_owned = false;
+                self.preview_active_show = true;
+                self.set_preview_released(false);
+                self.set_local_preview_released(false);
+                crate::jlog!(
+                    "[Preview] borrow active show gen={generation} slides={} elapsed={}ms",
+                    self.total,
+                    started.elapsed().as_millis()
+                );
+                self.emit_for(
+                    generation,
+                    PptEvent::PreviewOpened {
+                        request_id,
+                        result: Ok((self.total, self.size.0, self.size.1)),
+                    },
+                );
+                return;
+            }
+            if self.pres.is_some() {
                 self.emit_for(generation, failed("локальный показ PowerPoint активен".into()));
                 return;
             }
@@ -3951,6 +4026,7 @@ mod bridge {
                         self.preview_total = total;
                         self.preview_size = (width, height);
                         self.preview_owned = false;
+                        self.preview_active_show = false;
                         self.set_preview_released(false);
                         self.set_local_preview_released(false);
                         crate::jlog!(
@@ -3979,6 +4055,7 @@ mod bridge {
                     .obj_at("Open", &[s(&path.to_string_lossy()), i(-1), i(0), i(0)])?;
                 self.preview = Some(pres.clone());
                 self.preview_owned = true;
+                self.preview_active_show = false;
                 self.preview_generation = generation;
                 self.preview_total = pres.obj("Slides")?.int("Count")?.max(0) as usize;
                 let ps = pres.obj("PageSetup")?;
@@ -4034,10 +4111,15 @@ mod bridge {
             path: &Path,
         ) {
             let started = Instant::now();
+            let source = if self.preview_active_show {
+                "active-show"
+            } else {
+                "preview-doc"
+            };
             let result = self.preview_export_inner(generation, slide, width, height, format, path);
             match &result {
                 Ok(()) => crate::jlog!(
-                    "[Preview] export slide={slide} {width}x{height} {} elapsed={}ms",
+                    "[Preview] export slide={slide} {width}x{height} {} source={source} elapsed={}ms",
                     format.extension(),
                     started.elapsed().as_millis()
                 ),
@@ -4069,7 +4151,7 @@ mod bridge {
             if generation != self.preview_generation || self.preview.is_none() {
                 return Err(com::io(std::io::Error::other("документ предпросмотра не открыт или устарел")));
             }
-            if self.win.is_some() {
+            if self.win.is_some() && !self.preview_active_show {
                 return Err(com::io(std::io::Error::other("локальный показ PowerPoint активен")));
             }
             if slide == 0 || slide > self.preview_total {
@@ -4123,6 +4205,7 @@ mod bridge {
                 self.preview_generation = 0;
                 self.preview_total = 0;
                 self.preview_owned = false;
+                self.preview_active_show = false;
                 self.set_preview_released(true);
                 self.set_local_preview_released(true);
                 return Ok(());
@@ -4135,6 +4218,7 @@ mod bridge {
                 self.preview_total = 0;
                 self.preview_size = (4.0, 3.0);
                 self.preview_owned = false;
+                self.preview_active_show = false;
                 self.set_preview_released(true);
                 self.set_local_preview_released(true);
                 return Ok(());
@@ -4170,6 +4254,7 @@ mod bridge {
                     self.preview_total = 0;
                     self.preview_size = (4.0, 3.0);
                     self.preview_owned = false;
+                    self.preview_active_show = false;
                     self.set_preview_released(true);
                     self.set_local_preview_released(true);
                     Ok(())
