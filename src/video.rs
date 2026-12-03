@@ -529,6 +529,40 @@ mod win {
             }
         }
 
+        unsafe fn dump_chain(label: &str, start: HWND) {
+            let mut current = start;
+            for index in 0..16 {
+                if current.is_invalid() {
+                    break;
+                }
+                let mut class = [0u16; 64];
+                let len = GetClassNameW(current, &mut class);
+                let topmost = GetWindowLongW(current, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+                eprintln!(
+                    "O75 {label}[{index}]={current:?} class={} topmost={topmost}",
+                    String::from_utf16_lossy(&class[..len as usize]),
+                );
+                current = GetWindow(current, GW_HWNDPREV).unwrap_or_default();
+            }
+        }
+
+        // IME and tooltip windows may legally appear between the video and the stage.
+        unsafe fn assert_above(above: HWND, below: HWND) {
+            let mut current = GetWindow(below, GW_HWNDPREV).unwrap_or_default();
+            for _ in 0..4096 {
+                if current.is_invalid() {
+                    dump_chain("video and above", above);
+                    dump_chain("stage and above", below);
+                    panic!("expected {above:?} above {below:?}");
+                }
+                if current == above {
+                    return;
+                }
+                current = GetWindow(current, GW_HWNDPREV).unwrap_or_default();
+            }
+            panic!("window chain is too long while checking {above:?} above {below:?}");
+        }
+
         #[test]
         #[ignore = "requires Windows interactive session and PRESENTATOR_STAGE12_NATIVE=I_UNDERSTAND"]
         fn stage18_native_video_stays_above_stage_and_loop_spare() {
@@ -543,20 +577,20 @@ mod win {
                 SetWindowPos(first.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
                 SetWindowPos(stage.0, HWND_TOPMOST, 0, 0, 0, 0, flags).unwrap();
                 keep_stage_below_video(stage.0, first.0);
-                assert_eq!(GetWindow(stage.0, GW_HWNDPREV).unwrap(), first.0);
+                assert_above(first.0, stage.0);
                 assert_eq!(GetWindowLongW(stage.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
 
                 // Delayed GUI activation covers the video again.
                 SetWindowPos(stage.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
                 keep_stage_below_video(stage.0, first.0);
-                assert_eq!(GetWindow(stage.0, GW_HWNDPREV).unwrap(), first.0);
+                assert_above(first.0, stage.0);
 
                 // Loop switches to the prepared player; the old window goes down.
                 SetWindowPos(spare.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
                 SetWindowPos(first.0, HWND_BOTTOM, 0, 0, 0, 0, flags).unwrap();
                 for _ in 0..20 {
                     keep_stage_below_video(stage.0, spare.0);
-                    assert_eq!(GetWindow(stage.0, GW_HWNDPREV).unwrap(), spare.0);
+                    assert_above(spare.0, stage.0);
                 }
                 // End: the background can take the front again.
                 SetWindowPos(stage.0, HWND_TOPMOST, 0, 0, 0, 0, flags).unwrap();
