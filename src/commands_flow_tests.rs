@@ -183,6 +183,7 @@ pub(crate) fn test_app() -> App {
         ppt_embed_failed: None,
         operator_ppt_group: None,
         operator_ppt_item: None,
+        operator_ppt_runtime_windowed: None,
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),
         preview,
@@ -4232,13 +4233,35 @@ fn auto_focus_policy_matrix() {
     );
 }
 
+fn mark_controller_selected_for_fullscreen(app: &mut App) {
+    app.cfg.windowed = false;
+    app.show_control.set_local_selected(true);
+    app.show_control.start(
+        9000,
+        fleet::protocol::FileMeta {
+            sha256: "e".repeat(64),
+            size: 1,
+            name: "focus-test.pptx".into(),
+        },
+        vec![show_coordinator::ParticipantSeed {
+            agent_id: show_coordinator::LOCAL_TARGET.into(),
+            session_id: 0,
+            show_id: 9001,
+            slide_sync: true,
+            chairman_control: false,
+            raster_show: false,
+            chairman_ack: false,
+        }],
+    );
+}
+
 #[test]
 fn armed_fullscreen_video_is_eligible_for_focus_restore() {
     let mut a = test_app();
     stage8_video(&mut a, 1000);
     let gen = a.session.show_gen;
     a.stage.visible = true;
-    a.cfg.windowed = false;
+    mark_controller_selected_for_fullscreen(&mut a);
     assert!(!a.show_auto_focus_eligible(), "загрузка ещё не готова принимать Play");
     stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(30.0) });
     assert_eq!(a.local_state().video.unwrap().state, VideoState::Armed);
@@ -4249,7 +4272,7 @@ fn armed_fullscreen_video_is_eligible_for_focus_restore() {
 fn fullscreen_lost_after_confirmation_starts_auto_restore() {
     let mut a = test_app();
     open_pdf(&mut a, 1001, 3);
-    a.cfg.windowed = false;
+    mark_controller_selected_for_fullscreen(&mut a);
     a.ppt.auto_foreground_override = Some(false);
     let t0 = Instant::now();
     a.handle_focus_probe(ppt::FocusProbe::Focused, t0, 0, true);
@@ -4329,7 +4352,7 @@ fn com_busy_blocks_auto_restore_and_keeps_operation_id() {
         p.hwnd = 123;
         p.phase = PptPhase::Shown;
     }
-    a.cfg.windowed = false;
+    mark_controller_selected_for_fullscreen(&mut a);
     a.ppt.focus = PptFocus::Lost { window: "Office".into() };
     a.ppt.activation_in_flight = Some(55);
     let seq = a.ppt.activate_seq;
@@ -4364,7 +4387,7 @@ fn auto_restore_does_not_bypass_com_busy_on_restore_reveal() {
 fn auto_restore_attempts_are_bounded() {
     let mut a = test_app();
     open_pdf(&mut a, 1005, 3);
-    a.cfg.windowed = false;
+    mark_controller_selected_for_fullscreen(&mut a);
     a.ppt.focus = PptFocus::Lost { window: "Office".into() };
     a.ppt.auto_attempts = AUTO_RESTORE_MAX;
     a.maybe_auto_restore_with(Instant::now(), "Office", false);
@@ -4377,7 +4400,7 @@ fn auto_restore_attempts_are_bounded() {
 fn repeated_probe_during_auto_restore_does_not_duplicate_requests() {
     let mut a = test_app();
     open_pdf(&mut a, 1006, 3);
-    a.cfg.windowed = false;
+    mark_controller_selected_for_fullscreen(&mut a);
     a.ppt.focus = PptFocus::Lost { window: "Office".into() };
     let now = Instant::now();
     a.maybe_auto_restore_with(now, "Office", false);
@@ -4418,7 +4441,7 @@ fn closing_show_resets_auto_focus_state() {
 fn paused_or_zoomed_show_does_not_auto_restore() {
     let mut a = test_app();
     open_pdf(&mut a, 1009, 3);
-    a.cfg.windowed = false;
+    mark_controller_selected_for_fullscreen(&mut a);
     a.ppt.focus = PptFocus::Lost { window: "Office".into() };
     a.stage.auto_focus_paused = true;
     a.maybe_auto_restore_with(Instant::now(), "Office", false);

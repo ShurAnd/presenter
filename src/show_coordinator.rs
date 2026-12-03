@@ -730,6 +730,10 @@ pub struct NavigationPlan {
     pub local_absolute_click: bool,
     /// 6.7.3: команда медиа локальному Controller: operation, слайд, Shape.Id, действие.
     pub local_media: Option<(u64, u32, i32, MediaControl)>,
+    /// 8.10 FIX: команда медиа операторскому runtime без участия Controller.
+    pub operator_media: Option<(u64, u32, i32, MediaControl)>,
+    /// 8.10 FIX: единая команда операторскому runtime (не participant).
+    pub operator: Option<OperatorCommand>,
     /// Явное ограничение навигации, которое оператор должен увидеть.
     pub notice: Option<String>
 }
@@ -772,6 +776,15 @@ pub struct ActiveShow {
     pub intent_seq: u64
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorCommand {
+    pub operation_id: u64,
+    pub slide: u32,
+    pub click: Option<i32>,
+    /// Коррекция (Sync/Restore/Recovery) выполняется абсолютно.
+    pub absolute: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct OperatorRuntime {
     pub group_id: u64,
@@ -782,6 +795,10 @@ pub struct OperatorRuntime {
     pub current_click: Option<i32>,
     pub current_click_count: Option<i32>,
     pub total_slides: Option<u32>,
+    /// Последняя запланированная команда, ещё не отправленная/не подтверждённая.
+    pub pending: Option<OperatorCommand>,
+    /// Команда отправлена; запоздавшее старое наблюдение не является навигацией.
+    pub expected: Option<OperatorCommand>,
 }
 
 #[derive(Clone, Debug)]
@@ -3477,7 +3494,7 @@ impl ShowCoordinator {
                 }
             }
         }
-        let plan = if navigation.is_empty() {
+        let mut plan = if navigation.is_empty() {
             NavigationPlan::default()
         } else {
             let (target, click, click_count) = self
@@ -3498,6 +3515,32 @@ impl ShowCoordinator {
                 Some(&navigation)
             )?
         };
+        if plan.operator.is_none() {
+            let mut queued = None;
+            if let Some(active) = self.active.as_mut() {
+                if let Some(runtime) = active.operator_runtime.as_mut() {
+                    if let Some(number) = active.target_slide.index() {
+                        let target_click = active.target_click;
+                        let matches = runtime.current_slide == Some(number)
+                            && match target_click {
+                                Some(click) => runtime.current_click == Some(click),
+                                None => true,
+                            };
+                        if !matches {
+                            let command = OperatorCommand {
+                                operation_id: next_operation(),
+                                slide: number,
+                                click: target_click,
+                                absolute: true,
+                            };
+                            runtime.pending = Some(command.clone());
+                            queued = Some(command);
+                        }
+                    }
+                }
+            }
+            plan.operator = queued;
+        }
         self.restore_tick(now);
         Ok(plan)
     }
@@ -4423,7 +4466,21 @@ impl ShowCoordinator {
                 control
             });
         }
-        if plan.media.is_empty() && plan.local_media.is_none() {
+        if let Some(runtime) = active.operator_runtime.as_ref() {
+            if runtime.phase == PresentationPhase::Shown
+                && runtime.current_slide == Some(slide)
+                && runtime
+                    .material
+                    .sha256
+                    .eq_ignore_ascii_case(&active.material.sha256)
+                && runtime.material.size == active.material.size
+            {
+                plan.operator_media = Some((next_operation(), slide, shape_id, control));
+            } else {
+                skipped += 1;
+            }
+        }
+        if plan.media.is_empty() && plan.local_media.is_none() && plan.operator_media.is_none() {
             return Err(if skipped > 0 {
                 "нет Native-участников с подтверждённым медиаобъектом".into()
             } else {
@@ -4543,6 +4600,23 @@ impl ShowCoordinator {
         let target_click = active.target_click;
         let material = active.material.clone();
         active.intent_seq = active.intent_seq.saturating_add(1);
+        if let Some(runtime) = active.operator_runtime.as_mut() {
+            let matches = runtime.current_slide == Some(number)
+                && match target_click {
+                    Some(click) => runtime.current_click == Some(click),
+                    None => true,
+                };
+            if !matches {
+                let command = OperatorCommand {
+                    operation_id: next_operation(),
+                    slide: number,
+                    click: target_click,
+                    absolute: true,
+                };
+                runtime.pending = Some(command.clone());
+                plan.operator = Some(command);
+            }
+        }
         let mut corrected = false;
         for participant in active.participants.values_mut() {
             let Some(click) = participant.sync_correction(target, &material, target_click) else {
@@ -4683,6 +4757,18 @@ impl ShowCoordinator {
         let intent_seq = active.intent_seq;
         let material_sha = active.material.sha256.clone();
         let mut plan = NavigationPlan::default();
+        if exclude_agent != Some(OPERATOR_RUNTIME_ID) {
+            if let Some(runtime) = active.operator_runtime.as_mut() {
+                let command = OperatorCommand {
+                    operation_id: next_operation(),
+                    slide: number,
+                    click,
+                    absolute: force,
+                };
+                runtime.pending = Some(command.clone());
+                plan.operator = Some(command);
+            }
+        }
         for participant in active.participants.values_mut() {
             if include_agents.is_some_and(|ids| !ids.contains(&participant.agent_id)) {
                 continue;
@@ -6089,6 +6175,8 @@ impl ShowCoordinator {
             current_click: None,
             current_click_count: None,
             total_slides: None,
+            pending: None,
+            expected: None,
         });
         true
     }
@@ -6101,23 +6189,133 @@ impl ShowCoordinator {
         total_slides: Option<u32>,
         click_index: Option<i32>,
         click_count: Option<i32>
-    ) {
-        let Some(active) = self.active.as_mut() else { return };
-        let Some(runtime) = active.operator_runtime.as_mut() else { return };
+    ) -> bool {
+        let Some(active) = self.active.as_mut() else { return false };
+        let Some(runtime) = active.operator_runtime.as_mut() else { return false };
         if runtime.show_id != show_id
             || !runtime.material.sha256.eq_ignore_ascii_case(&active.material.sha256)
             || runtime.material.size != active.material.size
         {
-            return;
+            return false;
         }
+        let previous = (runtime.current_slide, runtime.current_click);
+        let observed = (slide.filter(|slide| *slide > 0), click_index);
         runtime.phase = phase;
-        runtime.current_slide = slide.filter(|slide| *slide > 0);
-        runtime.current_click = click_index;
+        runtime.current_slide = observed.0;
+        runtime.current_click = observed.1;
         runtime.current_click_count = click_count;
         if let Some(total) = total_slides.filter(|total| *total > 0) {
             runtime.total_slides = Some(total);
             active.total_slides = Some(total);
         }
+        if let Some(expected) = runtime.expected.clone() {
+            let matches = observed.0 == Some(expected.slide)
+                && match expected.click {
+                    Some(click) => observed.1 == Some(click),
+                    None => true,
+                };
+            if matches {
+                // Это подтверждение уже отправленной команды, не новый ввод.
+                runtime.expected = None;
+                return false;
+            }
+            if previous.0.is_none() {
+                // Первое наблюдение после отправки команды ещё не доказывает
+                // нативное действие.
+                return false;
+            }
+            if observed.0 == Some(expected.slide) || observed.0 == previous.0 {
+                // Промежуточный шаг анимации или запоздавшее старое наблюдение.
+                // Цель группы не откатывается и обратная команда не создаётся.
+                return false;
+            }
+            // Позиция ушла на другой слайд — это новое действие пользователя
+            // во время ожидания; ожидание снимается.
+            runtime.expected = None;
+            return true;
+        }
+        match previous {
+            (None, _) => false,
+            _ => previous != observed,
+        }
+    }
+
+    /// Забрать отложенную команду операторскому runtime после поздней
+    /// готовности. Уже отправленная команда ожидает подтверждения в expected.
+    pub fn take_operator_command(&mut self, show_id: u64) -> Option<OperatorCommand> {
+        let active = self.active.as_mut()?;
+        let runtime = active.operator_runtime.as_mut()?;
+        if runtime.show_id != show_id || runtime.phase != PresentationPhase::Shown {
+            return None;
+        }
+        runtime.pending.take()
+    }
+
+    /// Подтвердить факт постановки команды в COM; expected отделяет её от
+    /// запоздавших сообщений о старой позиции.
+    pub fn operator_command_sent(&mut self, show_id: u64, command: &OperatorCommand) {
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(runtime) = active.operator_runtime.as_mut() else { return };
+        if runtime.show_id != show_id {
+            return;
+        }
+        if runtime
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.operation_id == command.operation_id)
+        {
+            runtime.pending = None;
+        }
+        runtime.expected = Some(command.clone());
+    }
+
+    pub fn operator_command_failed(&mut self, show_id: u64, operation_id: u64) {
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(runtime) = active.operator_runtime.as_mut() else { return };
+        if runtime.show_id != show_id {
+            return;
+        }
+        if runtime
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.operation_id == operation_id)
+        {
+            runtime.pending = None;
+        }
+    }
+
+    /// Догнать актуальную цель группы после поздней готовности/Recovery.
+    /// Не создаёт команду, если уже есть pending/expected или позиция совпала.
+    pub fn ensure_operator_target(&mut self, show_id: u64) -> Option<OperatorCommand> {
+        let active = self.active.as_mut()?;
+        if active.closing || self.chairman.is_some() {
+            return None;
+        }
+        let target = active.target_slide.index()?;
+        let target_click = active.target_click;
+        let runtime = active.operator_runtime.as_mut()?;
+        if runtime.show_id != show_id || runtime.phase != PresentationPhase::Shown {
+            return None;
+        }
+        if runtime.pending.is_some() || runtime.expected.is_some() {
+            return None;
+        }
+        let matches = runtime.current_slide == Some(target)
+            && match target_click {
+                Some(click) => runtime.current_click == Some(click),
+                None => true,
+            };
+        if matches {
+            return None;
+        }
+        let command = OperatorCommand {
+            operation_id: 0,
+            slide: target,
+            click: target_click,
+            absolute: true,
+        };
+        runtime.pending = Some(command.clone());
+        Some(command)
     }
 
     /// 8.10 FIX: навигация операторского runtime без участия Controller.
@@ -6203,6 +6401,8 @@ impl ShowCoordinator {
                 runtime.current_slide = Some(event.slide);
                 runtime.current_click = event.click_index;
                 runtime.current_click_count = event.click_count;
+                runtime.pending = None;
+                runtime.expected = None;
                 if let Some(total) = total_slides.filter(|total| *total > 0) {
                     runtime.total_slides = Some(total);
                     active.total_slides = Some(total);
@@ -13378,8 +13578,98 @@ mod tests {
     }
 
     #[test]
-    fn stage810_operator_runtime_navigates_remote_group_without_participant() {
+    fn stage810_operator_delayed_position_does_not_reverse_group_target() {
         let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        enable_animation(&mut c, &["a"]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        assert!(!c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(3),
+            Some(0),
+            Some(0)
+        ));
+        let mut id = 81100;
+        let mut next = || { id += 1; id };
+        let plan = c.go_to(2, now, &mut next).expect("Next/GoTo plan");
+        let command = plan.operator.expect("operator command в NavigationPlan");
+        assert_eq!(command.slide, 2);
+        c.operator_command_sent(77, &command);
+        // Запоздавшее старое наблюдение не является навигацией.
+        assert!(!c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(3),
+            Some(0),
+            Some(0)
+        ));
+        // Подтверждение целевой позиции также не создаёт новый fan-out.
+        assert!(!c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(2),
+            Some(3),
+            Some(0),
+            Some(0)
+        ));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+    }
+
+    #[test]
+    fn stage810_operator_first_late_position_after_command_is_not_navigation() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        let mut id = 81150;
+        let mut next = || { id += 1; id };
+        assert!(c.note_operator_runtime(1, 78, file()));
+        let plan = c.go_to(3, now, &mut next).expect("command before first Pos");
+        let command = plan.operator.expect("operator command");
+        c.operator_command_sent(78, &command);
+        assert!(!c.on_operator_position(
+            78,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(3),
+            Some(0),
+            Some(0)
+        ));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+    }
+
+    #[test]
+    fn stage810_operator_command_plan_survives_late_runtime_ready() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        let mut id = 81200;
+        let mut next = || { id += 1; id };
+        let plan = c.go_to(3, now, &mut next).expect("GoTo plan");
+        assert!(plan.operator.is_some(), "команда запланирована до готовности");
+        assert!(c.take_operator_command(77).is_none(), "runtime ещё Preparing");
+        c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(3),
+            Some(0),
+            Some(0)
+        );
+        let command = c.take_operator_command(77).expect("команда после готовности");
+        assert_eq!(command.slide, 3);
+        c.operator_command_sent(77, &command);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+    }
+
+    #[test]
+    fn stage810_operator_runtime_navigates_remote_group_without_participant() {        let now = Instant::now();
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![seed("a", 10)]);
         enable_animation(&mut c, &["a"]);

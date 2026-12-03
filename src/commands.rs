@@ -556,7 +556,11 @@ impl App {
 
     /// Закрывает показ; сцена (если она есть) остаётся и показывает фон.
     pub(crate) fn close_show(&mut self) {
-        self.ppt_embed_detach();
+        if !self.ppt_embed_detach() {
+            self.ui.status =
+                "Показ не закрыт: не подтверждено отсоединение встроенного PowerPoint".into();
+            return;
+        }
         // Принадлежность локального показа группе проверяется до снятия
         // session.show: посторонний материал группа не закрывает и не завершает.
         let group_local_gen = self.local_group_runtime_gen();
@@ -1027,6 +1031,7 @@ impl App {
         let slides = item.and_then(|i| i.slides.clone());
         let name = item.map(|i| i.name.clone()).unwrap_or_default();
         let windowed = self.local_ppt_windowed();
+        self.operator_ppt_runtime_windowed = Some((gen, windowed));
         let monitor = if self.cfg.monitor.is_empty() || windowed {
             String::new()
         } else {

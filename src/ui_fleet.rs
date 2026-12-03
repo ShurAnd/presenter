@@ -1605,6 +1605,21 @@ impl App {
             }
         }
         let save_error = self.fleet_recovery_save_critical(closing).err();
+        if save_error.is_none()
+            && !closing
+            && local_saved.is_none()
+            && !saved.participants.is_empty()
+            && saved.material.kind == crate::material::MaterialKind::PowerPoint
+        {
+            if let Some((item_id, _, _)) = &item_info {
+                // 8.10 FIX: Controller не был participant, но операторский
+                // runtime является частью восстановленного мероприятия.
+                self.operator_ppt_group = Some(saved.group_id);
+                self.operator_ppt_item = Some(*item_id);
+                self.operator_ppt_runtime_windowed = None;
+                self.act(Cmd::Open { id: *item_id });
+            }
+        }
         let suffix = save_error
             .as_ref()
             .map(|error| format!("; ошибка сохранения: {error}"))
@@ -2185,6 +2200,9 @@ impl App {
             && remote_count > 0;
         self.operator_ppt_group = operator_local.then_some(group_id);
         self.operator_ppt_item = operator_local.then_some(id);
+        if operator_local {
+            self.operator_ppt_runtime_windowed = None;
+        }
         if kind == crate::material::MaterialKind::PowerPoint
             && self.show_control.active().is_some_and(|active| {
                 active
@@ -2807,6 +2825,51 @@ impl App {
         };
     }
 
+    fn send_operator_runtime_command(
+        &mut self,
+        gen: u64,
+        command: &show_coordinator::OperatorCommand,
+    ) -> bool {
+        let result = match command.click {
+            Some(click) => self.ppt.host.goto_click_checked(
+                gen,
+                command.operation_id,
+                command.slide as usize,
+                click,
+                command.absolute,
+            ),
+            None => self.ppt.host.goto_checked(
+                gen,
+                command.operation_id,
+                command.slide as usize,
+            ),
+        };
+        match result {
+            Ok(()) => {
+                self.show_control.operator_command_sent(gen, command);
+                jlog!(
+                    "[FleetController] OPERATOR_NAV operation={} gen={} slide={} click={:?} absolute={}",
+                    command.operation_id,
+                    gen,
+                    command.slide,
+                    command.click,
+                    command.absolute
+                );
+                true
+            }
+            Err(error) => {
+                self.show_control.operator_command_failed(gen, command.operation_id);
+                self.ui.status = format!("Локальный PowerPoint: {error}");
+                jlog!(
+                    "[FleetController] OPERATOR_NAV_FAILED operation={} gen={} reason={error}",
+                    command.operation_id,
+                    gen
+                );
+                false
+            }
+        }
+    }
+
     fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
         let mut failed = 0usize;
         let now = Instant::now();
@@ -2916,6 +2979,25 @@ impl App {
         if let Some(control) = plan.local_video {
             self.apply_local_video_control(control);
         }
+        if let Some((operation_id, slide, shape_id, control)) = plan.operator_media {
+            let media_present = self.session.show.as_ref().is_some_and(|show| {
+                matches!(&show.kind, ShowKind::Ppt(ppt) if ppt.media.0 == slide as usize && ppt.media.1.iter().any(|item| item.id == shape_id))
+            });
+            let gen = self.operator_group_runtime_gen();
+            if media_present && gen.is_some() {
+                if let Some(gen) = gen {
+                    match self.ppt.host.media_checked(gen, operation_id, slide as usize, shape_id, control) {
+                        Ok(()) => jlog!(
+                            "[FleetController] OPERATOR_MEDIA operation={operation_id} gen={gen} slide={slide} shape={shape_id} action={control:?}"
+                        ),
+                        Err(error) => {
+                            failed += 1;
+                            self.ui.status = format!("Локальный PowerPoint: {error}");
+                        }
+                    }
+                }
+            }
+        }
         for command in plan.commands {
             let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
             if current != Some(command.session_id) {
@@ -2982,6 +3064,19 @@ impl App {
                 };
                 if result.is_err() {
                     failed += 1;
+                }
+            }
+        }
+        if let Some(command) = plan.operator {
+            let ready = self.operator_group_runtime_gen().is_some_and(|gen| {
+                self.session.show.as_ref().is_some_and(|show| {
+                    show.gen == gen
+                        && matches!(&show.kind, ShowKind::Ppt(ppt) if ppt.phase == PptPhase::Shown)
+                })
+            });
+            if ready {
+                if let Some(gen) = self.operator_group_runtime_gen() {
+                    self.send_operator_runtime_command(gen, &command);
                 }
             }
         }
@@ -3389,28 +3484,9 @@ impl App {
     /// стрелки должны обновлять и его. Локальный участник обрабатывается
     /// существующим dispatch, поэтому команда отправляется только для
     /// отдельного operator runtime.
-    fn operator_runtime_next(&mut self) {
-        if self.operator_group_runtime_gen().is_some() {
-            self.ppt.host.next();
-        }
-    }
-
-    fn operator_runtime_prev(&mut self) {
-        if self.operator_group_runtime_gen().is_some() {
-            self.ppt.host.prev();
-        }
-    }
-
-    fn operator_runtime_goto(&mut self, number: u32) {
-        if self.operator_group_runtime_gen().is_some() {
-            self.ppt.host.goto(number as usize);
-        }
-    }
-
     pub(crate) fn presentation_prev(&mut self) {
         if self.show_control.active().is_some() {
             self.show_prev();
-            self.operator_runtime_prev();
         } else if self.session.show.is_some() {
             self.act(Cmd::Prev);
         }
@@ -3420,7 +3496,6 @@ impl App {
     pub(crate) fn presentation_next(&mut self) {
         if self.show_control.active().is_some() {
             self.show_next();
-            self.operator_runtime_next();
         } else if self.session.show.is_some() {
             self.act(Cmd::Next);
         }
@@ -3468,7 +3543,6 @@ impl App {
             Ok(plan) => {
                 self.ui.status.clear();
                 self.dispatch_navigation_plan(plan);
-                self.operator_runtime_goto(number);
             }
             Err(error) => self.ui.status = error,
         }
@@ -3501,13 +3575,6 @@ impl App {
                 let count = plan.commands.len() + usize::from(plan.local_target.is_some());
                 let notice = plan.notice.clone();
                 self.dispatch_navigation_plan(plan);
-                if let Some(target) = self
-                    .show_control
-                    .active()
-                    .and_then(|active| active.target_slide.index())
-                {
-                    self.operator_runtime_goto(target);
-                }
                 if notice.is_none() {
                     self.ui.status = if count == 0 {
                         "Синхронизация: все доступные участники уже на целевой позиции".into()
@@ -3983,15 +4050,17 @@ impl App {
                 .filter(|click| click.gen == gen && Some(click.slide) == current)
                 .map(|click| (click.index, click.count))
                 .unwrap_or((None, None));
-            self.show_control.on_operator_position(
-                gen,
-                phase,
-                current,
-                total,
-                click_index,
-                click_count,
-            );
-            if phase == fleet::protocol::PresentationPhase::Shown {
+            let position_changed = self
+                .show_control
+                .on_operator_position(
+                    gen,
+                    phase,
+                    current,
+                    total,
+                    click_index,
+                    click_count,
+                );
+            if phase == fleet::protocol::PresentationPhase::Shown && position_changed {
                 if let Some(slide) = current {
                     let event = show_coordinator::LocalNavigationEvent {
                         show_id: gen,
@@ -4011,6 +4080,12 @@ impl App {
                         )
                     };
                     self.dispatch_navigation_plan(navigation);
+                }
+            }
+            if phase == fleet::protocol::PresentationPhase::Shown {
+                let _ = self.show_control.ensure_operator_target(gen);
+                if let Some(command) = self.show_control.take_operator_command(gen) {
+                    self.send_operator_runtime_command(gen, &command);
                 }
             }
             if self.ppt.media_polled.elapsed() >= std::time::Duration::from_millis(500) {

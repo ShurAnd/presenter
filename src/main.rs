@@ -928,7 +928,11 @@ struct Ui {
 /// 8.10 FIX: матрица локального режима. Полноэкранный PowerPoint разрешён
 /// только для Controller-участника при включённом Fullscreen.
 fn local_ppt_windowed_policy(group_active: bool, local_selected: bool, fullscreen: bool) -> bool {
-    if group_active && !local_selected {
+    if !group_active {
+        // Независимый локальный показ без выбранного Controller всегда
+        // использует встроенный режим.
+        true
+    } else if !local_selected {
         true
     } else {
         fullscreen
@@ -994,6 +998,9 @@ struct App {
     /// Controller. Он не входит в participants и не учитывается в счётчиках.
     operator_ppt_group: Option<u64>,
     operator_ppt_item: Option<u64>,
+    /// Фактический режим текущего локального runtime фиксируется при запуске:
+    /// изменение Fullscreen не переоткрывает и не отсоединяет его.
+    operator_ppt_runtime_windowed: Option<(u64, bool)>,
     /// Ошибка/недоступность конкретного поколения/HWND: не повторять SetParent
     /// бесконечно; новый runtime/gen сбрасывает запрет.
     ppt_embed_failed: Option<(u64, isize, u32)>,
@@ -1346,6 +1353,7 @@ impl App {
             ppt_embed_failed: None,
             operator_ppt_group: None,
             operator_ppt_item: None,
+            operator_ppt_runtime_windowed: None,
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
             preview,

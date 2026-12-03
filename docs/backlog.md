@@ -69,10 +69,11 @@
 | ID | Тема | Статус/ограничение |
 |---|---|---|
 | O810-01 | Win32 host SetParent | **Исправлено:** PID из `Host::powerpoint_pid`, DPI preflight до styles/SetParent, подтверждённый attach/detach, rollback parent/styles/owner/rect/visibility/enabled |
-| O810-02 | Интеграция и матрица | **Исправлено:** Fullscreen только при выбранном Controller + Fullscreen; иначе автоматическое оконное встраивание. `operator_ppt_interactive` оставлен как временный статический override |
-| O810-03 | Группа без Controller | **Реализовано:** операторский runtime не входит в participants/счётчики, связан с group_id/show_id/SHA и управляет группой через LocalNavigationEvent; интерфейсные стрелки/GoTo обновляют и его |
-| O810-04 | Жизненный цикл/TopMost | **Реализовано:** detach при Close/force finish/material change/shutdown, точечное исключение TopMost, защита от повторного SetParent и конкуренции окон |
+| O810-02 | Интеграция и матрица | **Исправлено:** Fullscreen только при выбранном Controller + Fullscreen; иначе автоматическое оконное встраивание. Независимый локальный показ всегда встроенный; старый `operator_ppt_interactive` не блокирует, статическое превью вынесено отдельно |
+| O810-03 | Группа без Controller | **Исправлено:** операторский runtime не входит в participants/счётчики, связан с group_id/show_id/SHA; навигация идёт через `NavigationPlan.operator`, pending/expected защищает от запоздавшей позиции и обратного перехода |
+| O810-04 | Жизненный цикл/TopMost | **Исправлено:** detach при Close/force finish/material change/shutdown, точечное исключение TopMost, защита от повторного SetParent, конкуренции окон и закрытия viewport при неудачном detach |
 | O810-05 | Реальная визуальная приёмка | **SKIP:** гиперссылки, анимации, видео, мышь/клавиатура, DPI, мониторы и перемещение окна требуют opt-in проверки на рабочем столе владельца |
+| O810-06 | Единый цикл управления | **Исправлено:** отказ Next/Previous не двигает локальный PowerPoint; Sync/Restore/Recovery и поздняя готовность приводят runtime к цели, источник не получает обратную команду |
 
 ## Пакет №4 — офлайн-подготовка материалов 6.9
 

@@ -243,11 +243,14 @@ PowerPoint по командам Controller.
   обратную команду. При председателе ввод ограничивается, после возврата
   управления восстанавливается. TopMost/reveal/focus/monitor-fit точечно
   исключают встроенный HWND; Close/force finish/material change/shutdown
-  освобождают host. Реальная визуальная приёмка SetParent, гиперссылок,
+  освобождают host. FIX №2 добавляет единый NavigationPlan.operator, pending/
+  expected для операторского runtime, защиту от запоздавшей локальной позиции,
+  отмену закрытия viewport при неудачном detach и фиксацию режима текущего
+  runtime при запуске. Реальная визуальная приёмка SetParent, гиперссылок,
   анимаций, видео, DPI и мониторов — **SKIP** по ограничениям рабочего стола.
   Версия 3.2.0, Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены.
-  Release 81 013 760 байт, SHA-256
-  `4F71DB551D48DAAFDA043B19DDD7E82FF741D3026E934AD63414C5D4261D4A4D`.
+  Release 81 018 880 байт, SHA-256
+  `6175C9B6C8B7C51AB250A4BDAD278341689C0C1B49ED6ED1956D5AF9CE4DF028`.
 - Пакет №4 (6.9) реализует `.presentatorpack`: ZIP с манифестом версии 1 и
   уникальными объектами по SHA-256. Controller экспортирует выбранные/все
   Native-материалы и по выбору Raster-слайды через существующую подготовку;

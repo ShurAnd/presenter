@@ -87,15 +87,15 @@ PowerPoint через Win32 `SetParent`.
   Controller/Fullscreen, статический override и сериализация настройки,
   отсутствие ложного embedded HWND.
 - `ui_operator` — 53 PASS, включая ограничение ввода при председателе.
-- `ppt` — 69 PASS, 14 ignored; `show_coordinator` — 214 PASS;
+- `ppt` — 69 PASS, 14 ignored; `show_coordinator` — 217 PASS;
   `agent_show` — 68 PASS, 1 ignored; `commands::flow_tests` — 281 PASS;
   `ui_fleet` — 18 PASS; `display` — 4 PASS; `stage` — целей тестов нет.
-  Итого уникальных целевых: **716 PASS, 0 FAIL, 15 ignored**.
+  Итого уникальных целевых: **718 PASS, 0 FAIL, 15 ignored**.
 - `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` и
   Release — PASS.
-- Release: **81 013 760 байт**, SHA-256
-  `4F71DB551D48DAAFDA043B19DDD7E82FF741D3026E934AD63414C5D4261D4A4D`,
-  дата 2026-12-04 00:19:13.
+- Release: **81 018 880 байт**, SHA-256
+  `6175C9B6C8B7C51AB250A4BDAD278341689C0C1B49ED6ED1956D5AF9CE4DF028`,
+  дата 2026-12-04 00:41:49.
 
 ## 8.10 FIX — итоговая матрица и операторский runtime
 
@@ -125,8 +125,41 @@ PowerPoint через Win32 `SetParent`.
 - Точечные TopMost/reveal/focus/monitor-fit исключения сохранены; при ошибке
   встроенного режима группа продолжает управляться существующими кнопками.
 
-## 8.10 FIX — проверки
+## 8.10 FIX №2 — единый NavigationPlan для операторского runtime
 
+- `NavigationPlan.operator: Option<OperatorCommand>` — единая команда
+  операторскому PowerPoint. Она создаётся в `change_target_inner` для Next,
+  Previous, GoTo, шагов анимации, председателя и Restore; для
+  Sync/Recovery добавляется абсолютная коррекция. `Host::next/prev/goto` больше
+  не вызываются обходным путём из GUI.
+- `OperatorRuntime.pending` хранит последнюю неотправленную цель, `expected` —
+  отправленную команду до подтверждения. Поздняя готовность забирает pending и
+  применяет актуальную цель группы, не меняя цель на стартовую позицию.
+- `on_operator_position` возвращает «разрешена ли новая навигация»: первое
+  наблюдение, повтор неизменившейся позиции, промежуточный шаг анимации и
+  запоздавшее старое состояние не становятся обратным переходом. Только
+  изменение на другую позицию при отсутствии ожидания считается нативным
+  действием.
+- `on_operator_navigation` очищает pending/expected источника, не отправляет
+  ему обратную команду и обновляет группу один раз.
+- `presentation_next/prev` и GoTo больше не вызывают локальные Host-команды
+  параллельно: при отказе координатора ни группа, ни операторский PowerPoint не
+  меняются. Работают Chairman/Closing/края/неизвестная позиция.
+- Явные групповые медиа-команды остаются в существующем `media_control`; они не
+  превращают нативное нажатие в подтверждение удалённого медиа.
+- При закрытии отдельного viewport detach проверяется; при неудаче закрытие
+  отменяется через `ViewportCommand::CancelClose`, host сохраняется, причина
+  показывается. Аналогично защищены shutdown/Close/смена материала.
+- Режим окна текущего runtime фиксируется в `operator_ppt_runtime_windowed` при
+  запуске; изменение Fullscreen не отсоединяет работающий host. Независимый
+  локальный показ всегда оконный/встроенный.
+- Миграция: старый `operator_ppt_interactive=false` больше не блокирует
+  автоматическое встраивание; временное статическое превью вынесено в
+  `operator_ppt_static_preview`.
+- Recovery с сохранённым PPTX без Controller создаёт операторский runtime после
+  успешной критической записи; при ошибке записи прежний runtime не закрывается.
+
+## 8.10 FIX — проверки
 - PID/DPI/geometry/attach rejection: `ppt_host` 4 PASS.
 - Автоматическая матрица и статический override: `ppt_embed_tests` 4 PASS.
 - `stage810_operator_runtime_navigates_remote_group_without_participant` —

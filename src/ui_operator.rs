@@ -2528,8 +2528,12 @@ impl App {
             self.operator.open = false;
         }
         if !self.operator.open {
+            if !self.ppt_embed_detach_window() {
+                self.operator.open = true;
+                self.ui.status = "Окно оператора не закрыто: не подтверждено отсоединение PowerPoint".into();
+                return;
+            }
             self.operator.titlebar_dark = None;
-            self.ppt_embed_detach_window();
             crate::ppt::set_operator_focus(false);
             return;
         }
@@ -2576,7 +2580,6 @@ impl App {
                 }
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
                 if self.operator.titlebar_dark != Some(self.cfg.dark)
@@ -2589,9 +2592,17 @@ impl App {
         );
         self.operator.positioned = true;
         if close {
+            if !self.ppt_embed_detach_window() {
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::from_hash_of(OPERATOR_VIEWPORT),
+                    egui::ViewportCommand::CancelClose,
+                );
+                self.ui.status =
+                    "Окно оператора не закрыто: не подтверждено отсоединение PowerPoint".into();
+                return;
+            }
             self.operator.open = false;
             self.operator.titlebar_dark = None;
-            self.ppt_embed_detach_window();
             crate::ppt::set_operator_focus(false);
             ctx.send_viewport_cmd_to(
                 egui::ViewportId::from_hash_of(OPERATOR_VIEWPORT),
@@ -3757,9 +3768,11 @@ impl App {
         true
     }
 
-    pub(crate) fn ppt_embed_detach_window(&mut self) {
+    pub(crate) fn ppt_embed_detach_window(&mut self) -> bool {
         if self.ppt_embed_detached {
-            self.ppt_embed_detach();
+            self.ppt_embed_detach()
+        } else {
+            true
         }
     }
 
@@ -3777,13 +3790,8 @@ impl App {
         rect: egui::Rect,
         allow_input: bool,
     ) {
-        if !self.cfg.operator_ppt_interactive {
+        if self.cfg.operator_ppt_static_preview {
             self.ppt_embed_detach();
-            return;
-        }
-        if !self.local_ppt_windowed() {
-            self.ppt_embed_detach();
-            self.ppt_embed_error = None;
             return;
         }
         if !detached && self.operator.open {
@@ -3805,6 +3813,16 @@ impl App {
             }
             return;
         };
+        let windowed = self
+            .operator_ppt_runtime_windowed
+            .filter(|(gen, _)| *gen == generation)
+            .map(|(_, windowed)| windowed)
+            .unwrap_or_else(|| self.local_ppt_windowed());
+        if !windowed {
+            self.ppt_embed_detach();
+            self.ppt_embed_error = None;
+            return;
+        }
         if self.ppt_embed_failed != Some((generation, hwnd, ppt_pid)) {
             self.ppt_embed_failed = None;
         } else {
@@ -3882,10 +3900,10 @@ impl App {
     }
 
     fn ppt_interactive_toggle(&mut self, ui: &mut egui::Ui) {
-        let interactive = self.cfg.operator_ppt_interactive;
+        let interactive = !self.cfg.operator_ppt_static_preview;
         ui.separator();
         if ui.selectable_label(!interactive, "Статическое превью").clicked() && interactive {
-            self.cfg.operator_ppt_interactive = false;
+            self.cfg.operator_ppt_static_preview = true;
             self.ppt_embed_detach();
             self.save_cfg();
         }
@@ -3894,7 +3912,7 @@ impl App {
             .clicked()
             && !interactive
         {
-            self.cfg.operator_ppt_interactive = true;
+            self.cfg.operator_ppt_static_preview = false;
             self.ppt_embed_failed = None;
             self.save_cfg();
         }
@@ -4628,7 +4646,8 @@ mod tests {
     #[test]
     fn interactive_ppt_setting_is_automatic_by_default() {
         let app = app();
-        assert!(app.cfg.operator_ppt_interactive);
+        assert!(!app.cfg.operator_ppt_static_preview);
+        assert!(app.cfg.operator_ppt_interactive, "legacy default");
         assert!(app.ppt_embed.is_none());
     }
 
