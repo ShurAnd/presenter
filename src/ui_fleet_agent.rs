@@ -12,6 +12,9 @@ pub(crate) struct AgentApp {
     main_hwnd: isize,
     /// `--auto-connect`: подключиться один раз после старта лабораторного стенда.
     auto_connect_pending: bool,
+    /// 7.6.5: импорт .fleet запросил подключение; ждём подтверждённого
+    /// завершения прежнего worker, не блокируя GUI.
+    connect_after_stop: bool,
     /// Кнопки имитации сбоев только при явном `--lab`.
     lab_mode: bool,
     /// Лабораторная авто-остановка сети: проверка статуса Offline в Controller.
@@ -81,6 +84,7 @@ impl AgentApp {
             dark,
             main_hwnd,
             auto_connect_pending: auto_connect,
+            connect_after_stop: false,
             lab_mode: crate::profile::is_lab(),
             lab_disconnect_at: if crate::profile::is_lab() {
                 crate::profile::cli().lab_disconnect_after.map(|s| Instant::now() + Duration::from_secs(s))
@@ -143,6 +147,15 @@ impl AgentApp {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.fleet.agent.closing.retain(|h| !h.finished());
+        if import_connect_ready(
+            self.connect_after_stop,
+            self.fleet.agent.handle.is_some(),
+            self.fleet.agent.closing.is_empty()
+        ) {
+            self.connect_after_stop = false;
+            jlog!("[FleetAgent] IMPORT_CONNECT_READY previous worker finished");
+            self.connect(ctx);
+        }
         let commands = self.fleet.agent.handle.as_ref().map(|h| {
             let current = h.current_session();
             fleet::agent::current_presentation_commands(h.drain_presentation_commands(), current)
@@ -550,25 +563,39 @@ impl AgentApp {
 
     fn apply_import(&mut self) -> bool {
         let Some(file) = self.import_candidate.clone() else { return false };
+        self.connect_after_stop = false;
+        jlog!("[FleetAgent] IMPORT_STAGE validate controller={} address={}", file.controller.id, file.controller.address);
         if self.fleet.agent.handle.is_some() {
-            self.disconnect();
+            self.disconnect_connection(true);
         }
         let previous = self.fleet.agent.cfg.clone();
         if let Err(e) = fleet::enrollment::apply_to_agent_settings(&mut self.fleet.agent.cfg, &file) {
             self.fleet.agent.status = format!("настройки не применены: {e}");
             return false;
         }
+        jlog!("[FleetAgent] IMPORT_STAGE settings applied");
         if let Err(e) = self.fleet.save_agent_with_secrets() {
             self.fleet.agent.cfg = previous;
             self.fleet.agent.status = format!("настройки не сохранены: {e}");
             return false;
         }
+        jlog!("[FleetAgent] IMPORT_STAGE settings saved");
         self.import_candidate = None;
         self.import_warning.clear();
-        self.fleet.agent.status = format!(
-            "Импортировано: {} ({}). Политика подтверждения определяется Controller.",
-            file.controller.name, file.controller.address
-        );
+        self.connect_after_stop = true;
+        let previous_worker = self.fleet.agent.handle.is_some() || !self.fleet.agent.closing.is_empty();
+        self.fleet.agent.status = if previous_worker {
+            format!(
+                "Импортировано: {} ({}). Ожидание завершения прежнего подключения…",
+                file.controller.name, file.controller.address
+            )
+        } else {
+            format!(
+                "Импортировано: {} ({}). Политика подтверждения определяется Controller.",
+                file.controller.name, file.controller.address
+            )
+        };
+        jlog!("[FleetAgent] IMPORT_STAGE connect requested pending=true");
         jlog!("[FleetAgent] Конфигурация Controller импортирована (токен не записан в журнал)");
         true
     }
@@ -846,10 +873,19 @@ impl AgentApp {
     }
 
     fn disconnect(&mut self) {
-        self.show.close_local();
+        self.connect_after_stop = false;
+        self.disconnect_connection(false);
+    }
+
+    fn disconnect_connection(&mut self, keep_show: bool) {
+        jlog!("[FleetAgent] DISCONNECT_STAGE requested keep_show={keep_show}");
+        if !keep_show {
+            self.show.close_local();
+        }
         if let Some(h) = self.fleet.agent.handle.take() {
             h.stop();
             self.fleet.agent.closing.push(h);
+            jlog!("[FleetAgent] DISCONNECT_STAGE worker stop requested");
         }
         self.fleet.agent.rx = None;
         self.fleet.agent.state = AgentLinkState::Disconnected;
@@ -876,6 +912,10 @@ fn lab_cache_limit() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(fleet::transfer::MAX_CACHE_BYTES)
+}
+
+fn import_connect_ready(pending: bool, handle_present: bool, closing_empty: bool) -> bool {
+    pending && !handle_present && closing_empty
 }
 
 fn size_text(bytes: u64) -> String {
@@ -997,12 +1037,13 @@ impl eframe::App for AgentApp {
                         }
                         ui.horizontal(|ui| {
                             if ui.add(cbutton("Импортировать", BLUE)).clicked() && self.apply_import() {
-                                let ctx = ui.ctx().clone();
-                                self.connect(&ctx);
+                                // Подключение выполнится из poll после подтверждённого
+                                // завершения прежнего worker.
                             }
                             if btn(ui, "Отмена", GRAY).clicked() {
                                 self.import_candidate = None;
                                 self.import_warning.clear();
+                                self.connect_after_stop = false;
                             }
                         });
                         ui.separator();
@@ -1345,5 +1386,18 @@ impl eframe::App for AgentApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown_agent();
         jlog!("Выход из Presentator Agent");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::import_connect_ready;
+
+    #[test]
+    fn import_connect_gate_waits_for_old_worker_and_does_not_duplicate() {
+        assert!(!import_connect_ready(false, false, true));
+        assert!(!import_connect_ready(true, true, true));
+        assert!(!import_connect_ready(true, false, false), "старый worker ещё closing");
+        assert!(import_connect_ready(true, false, true));
     }
 }
