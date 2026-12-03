@@ -556,6 +556,7 @@ impl App {
 
     /// Закрывает показ; сцена (если она есть) остаётся и показывает фон.
     pub(crate) fn close_show(&mut self) {
+        self.ppt_embed_detach();
         // Принадлежность локального показа группе проверяется до снятия
         // session.show: посторонний материал группа не закрывает и не завершает.
         let group_local_gen = self.local_group_runtime_gen();

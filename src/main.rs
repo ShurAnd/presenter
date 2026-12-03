@@ -1460,6 +1460,7 @@ impl App {
         self.stage.auto_focus_paused = true;
         keep_awake(false);
         ppt::grab_esc(false);
+        self.ppt_embed_detach();
 
         // Предпросмотр: отменить подготовку снимка, закрыть собственный
         // COM-документ и подтверждаемо остановить фоновый worker.
@@ -1559,6 +1560,7 @@ impl App {
         self.shutdown_begun = true;
         keep_awake(false);
         ppt::grab_esc(false);
+        self.ppt_embed_detach();
         self.preview_cancel_pending();
         self.preview.shutdown();
         let preview_actions = self.preview.tick();

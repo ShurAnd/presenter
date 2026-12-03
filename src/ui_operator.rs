@@ -863,6 +863,16 @@ impl App {
     /// Обновлять таймер независимо от того, открыто ли окно.
     pub(crate) fn operator_tick(&mut self, now: Instant) {
         self.operator.timer.tick(&self.show_control, now);
+        if let Some(embed) = &self.ppt_embed {
+            if !embed.is_alive() {
+                let generation = embed.generation();
+                let hwnd = embed.hwnd();
+                self.ppt_embed_failed = Some((generation, hwnd));
+                self.ppt_embed_error =
+                    Some("Окно PowerPoint закрылось; показано статическое превью.".into());
+                self.ppt_embed_detach();
+            }
+        }
         let target = self.show_control.active().and_then(|active| active.target_slide.index());
         if target != self.operator.last_target {
             self.operator.last_target = target;
@@ -2492,6 +2502,7 @@ impl App {
         }
         if !self.operator.open {
             self.operator.titlebar_dark = None;
+            self.ppt_embed_detach_window();
             crate::ppt::set_operator_focus(false);
             return;
         }
@@ -2553,6 +2564,7 @@ impl App {
         if close {
             self.operator.open = false;
             self.operator.titlebar_dark = None;
+            self.ppt_embed_detach_window();
             crate::ppt::set_operator_focus(false);
             ctx.send_viewport_cmd_to(
                 egui::ViewportId::from_hash_of(OPERATOR_VIEWPORT),
