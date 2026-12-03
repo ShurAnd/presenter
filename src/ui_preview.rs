@@ -94,6 +94,8 @@ impl App {
     /// Превью у оператора: миниатюры предыдущего, текущего и следующего слайда.
     pub(crate) fn preview_bar(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
         let Some(id) = view.active else { return };
+        // Общая доступность: шаги Native-анимаций важнее номера слайда.
+        let nav = self.preview_navigation_availability(view);
         const GAP: f32 = 8.0;
         // Увеличение — у PDF и картинок (их рисуем сами); панель справа от миниатюр.
         let kind = view.items.iter().find(|i| i.id == id).map(|i| i.kind.as_str()).unwrap_or("");
@@ -163,8 +165,8 @@ impl App {
                     let (prev, next) = preview_nav_pair(
                         ui,
                         frame_w,
-                        page > 0,
-                        page + 1 < view.pages
+                        nav.prev,
+                        nav.next
                     );
                     if prev {
                         self.presentation_prev();

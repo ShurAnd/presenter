@@ -153,6 +153,63 @@ impl std::fmt::Display for ShowPosition {
     }
 }
 
+/// Достоверность шага обычных анимаций Native PowerPoint для доступности
+/// кнопок навигации. `Unknown` не равно нулевому шагу: при отсутствии
+/// подтверждённых данных потенциально допустимый переход не блокируется.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavStep {
+    /// Шаг текущего слайда известен: ClickIndex/ClickCount.
+    At { index: i32, count: Option<i32> },
+    /// Native PowerPoint есть, но шаг ещё не подтверждён или устарел.
+    Unknown,
+    /// Native-анимации недоступны: PDF, Raster или участник без GoToClick.
+    Unsupported
+}
+
+/// Доступность кнопок «назад/вперёд» для текущего материала.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NavigationAvailability {
+    pub prev: bool,
+    pub next: bool
+}
+
+/// Общая доступность шага навигации для локального и группового показа.
+/// `slide` — номер с единицы, `total` — всего слайдов/страниц, если известно.
+/// Для Native PowerPoint учитывается фактический шаг анимаций. `Unknown`
+/// не считается нулевым и не блокирует потенциально допустимый шаг только
+/// по номеру слайда; защиту от завершения показа после последней анимации
+/// по-прежнему выполняет COM.
+pub fn navigation_availability(
+    kind: Option<MaterialKind>,
+    slide: u32,
+    total: Option<u32>,
+    step: NavStep
+) -> NavigationAvailability {
+    let page_prev = slide > 1;
+    let page_next = total.is_none_or(|total| slide < total);
+    match kind {
+        Some(MaterialKind::PowerPoint) => match step {
+            NavStep::Unsupported => NavigationAvailability { prev: page_prev, next: page_next },
+            NavStep::Unknown => NavigationAvailability { prev: true, next: true },
+            NavStep::At { index, count } if index >= 0 => NavigationAvailability {
+                prev: page_prev || index > 0,
+                // Неизвестное количество шагов не превращаем в ноль:
+                // потенциальный следующий шаг остаётся доступным.
+                next: page_next || count.is_none_or(|count| index < count)
+            },
+            NavStep::At { index: -2, count } => NavigationAvailability {
+                // -2 — служебное состояние «после всех анимаций».
+                prev: page_prev || count.is_none_or(|count| count > 0),
+                next: page_next
+            },
+            // Прочие служебные/повреждённые значения не считаем нулевым шагом.
+            NavStep::At { .. } => NavigationAvailability { prev: true, next: true }
+        },
+        Some(MaterialKind::Pdf) => NavigationAvailability { prev: page_prev, next: page_next },
+        _ => NavigationAvailability::default()
+    }
+}
+
 impl From<u32> for ShowPosition {
     fn from(index: u32) -> Self {
         Self::Indexed(index)
@@ -204,6 +261,90 @@ mod tests {
         let legacy: DisplayMode = serde_json::from_str(r#""native""#).unwrap();
         assert_eq!(legacy, DisplayMode::Native);
         assert_eq!(serde_json::to_string(&DisplayMode::Raster).unwrap(), r#""raster""#);
+    }
+
+    #[test]
+    fn native_powerpoint_navigation_uses_animation_steps_at_slide_boundaries() {
+        let nav = |slide, total, index, count| {
+            navigation_availability(
+                Some(MaterialKind::PowerPoint),
+                slide,
+                total,
+                NavStep::At { index, count }
+            )
+        };
+        // Первый слайд до анимаций: назад нельзя, вперёд можно.
+        assert_eq!(nav(1, Some(3), 0, Some(3)), NavigationAvailability { prev: false, next: true });
+        // Первый слайд после нескольких шагов: назад уже можно.
+        assert_eq!(nav(1, Some(3), 2, Some(3)), NavigationAvailability { prev: true, next: true });
+        // Последний слайд с оставшимися анимациями: вперёд ещё можно.
+        assert_eq!(nav(3, Some(3), 1, Some(3)), NavigationAvailability { prev: true, next: true });
+        // Последний слайд после всех анимаций: вперёд нельзя.
+        assert_eq!(nav(3, Some(3), 3, Some(3)), NavigationAvailability { prev: true, next: false });
+        // Единственный слайд с анимациями.
+        assert_eq!(nav(1, Some(1), 0, Some(2)), NavigationAvailability { prev: false, next: true });
+        assert_eq!(nav(1, Some(1), 2, Some(2)), NavigationAvailability { prev: true, next: false });
+        // Единственный слайд без анимаций.
+        assert_eq!(nav(1, Some(1), 0, Some(0)), NavigationAvailability { prev: false, next: false });
+        // -2 — после всех анимаций: назад к последнему шагу можно.
+        assert_eq!(nav(1, Some(1), -2, Some(2)), NavigationAvailability { prev: true, next: false });
+    }
+
+    #[test]
+    fn unknown_powerpoint_step_is_not_treated_as_zero_or_a_slide_bound() {
+        let unknown = navigation_availability(
+            Some(MaterialKind::PowerPoint),
+            1,
+            Some(1),
+            NavStep::Unknown
+        );
+        assert_eq!(unknown, NavigationAvailability { prev: true, next: true });
+        let unknown_last = navigation_availability(
+            Some(MaterialKind::PowerPoint),
+            10,
+            Some(10),
+            NavStep::Unknown
+        );
+        assert_eq!(unknown_last, NavigationAvailability { prev: true, next: true });
+        let unknown_count = navigation_availability(
+            Some(MaterialKind::PowerPoint),
+            1,
+            Some(1),
+            NavStep::At { index: 0, count: None }
+        );
+        assert_eq!(unknown_count, NavigationAvailability { prev: false, next: true });
+    }
+
+    #[test]
+    fn pdf_raster_and_single_materials_keep_their_usual_bounds() {
+        let pdf_first = navigation_availability(Some(MaterialKind::Pdf), 1, Some(3), NavStep::Unsupported);
+        assert_eq!(pdf_first, NavigationAvailability { prev: false, next: true });
+        let pdf_last = navigation_availability(Some(MaterialKind::Pdf), 3, Some(3), NavStep::Unsupported);
+        assert_eq!(pdf_last, NavigationAvailability { prev: true, next: false });
+        // Raster PowerPoint не имеет Native-анимаций: обычные границы слайдов.
+        let raster_first = navigation_availability(
+            Some(MaterialKind::PowerPoint),
+            1,
+            Some(3),
+            NavStep::Unsupported
+        );
+        assert_eq!(raster_first, NavigationAvailability { prev: false, next: true });
+        let raster_last = navigation_availability(
+            Some(MaterialKind::PowerPoint),
+            3,
+            Some(3),
+            NavStep::Unsupported
+        );
+        assert_eq!(raster_last, NavigationAvailability { prev: true, next: false });
+        // Изображению и отдельному видео стрелки не нужны.
+        assert_eq!(
+            navigation_availability(Some(MaterialKind::Image), 1, Some(1), NavStep::Unsupported),
+            NavigationAvailability::default()
+        );
+        assert_eq!(
+            navigation_availability(Some(MaterialKind::Video), 1, Some(1), NavStep::Unsupported),
+            NavigationAvailability::default()
+        );
     }
 
     #[test]

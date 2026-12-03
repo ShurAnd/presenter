@@ -756,6 +756,17 @@ impl StageState {
     }
 }
 
+/// Фактический шаг обычных анимаций Native PowerPoint. Поколение и слайд
+/// обязательны: запоздавшее событие предыдущего слайда или материала не
+/// должно менять доступность кнопок текущего показа.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PptClickState {
+    gen: u64,
+    slide: u32,
+    index: Option<i32>,
+    count: Option<i32>
+}
+
 /// Постоянный мост к PowerPoint и контроль фокуса на машине показа.
 struct PptState {
     /// Один мост на всё время работы программы.
@@ -782,8 +793,8 @@ struct PptState {
     closed_gens: HashSet<u64>,
     /// Последняя фактическая позиция COM: (поколение, слайд, всего).
     pos: Option<(u64, u32, u32)>,
-    /// 6.7.2: фактический шаг анимации: (поколение, ClickIndex, ClickCount).
-    click: Option<(u64, Option<i32>, Option<i32>)>,
+    /// 6.7.2/8.9.8: фактический шаг анимации, привязанный к поколению и слайду.
+    click: Option<PptClickState>,
     /// 6.7.3: ограничение частоты опроса встроенного медиа.
     media_polled: Instant,
     /// Проверяемый локальный переход, ожидающий `GotoCompleted`.

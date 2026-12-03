@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Тип материала по нейтральному описанию `StateMsg`, включая удалённый
+/// сервер. Основной источник — вид элемента, имя с расширением — запасной.
+fn item_material_kind(item: &ItemInfo) -> Option<material::MaterialKind> {
+    match item.kind.as_str() {
+        "PPTX" => Some(material::MaterialKind::PowerPoint),
+        "PDF" => Some(material::MaterialKind::Pdf),
+        KIND_IMAGE => Some(material::MaterialKind::Image),
+        "видео" => Some(material::MaterialKind::Video),
+        _ => material::MaterialKind::from_name(&item.name)
+    }
+}
+
 impl App {
     pub(crate) fn local_state(&self) -> StateMsg {
         StateMsg {
@@ -43,6 +55,61 @@ impl App {
             version: env!("CARGO_PKG_VERSION").into(),
             cursor: self.stage.show_cursor,
         }
+    }
+
+    /// Доступность ◀/▶ для локального превью (главное окно и отдельное окно
+    /// оператора). Native PowerPoint учитывает только достоверный шаг
+    /// текущего слайда и поколения; устаревшие или неизвестные ClickIndex/
+    /// ClickCount не считаются нулевыми. PDF и Raster сохраняют обычные
+    /// границы страниц, изображению и видео стрелки не нужны.
+    pub(crate) fn preview_navigation_availability(
+        &self,
+        view: &StateMsg
+    ) -> material::NavigationAvailability {
+        let Some(id) = view.active else {
+            return material::NavigationAvailability::default();
+        };
+        let Some(item) = view.items.iter().find(|item| item.id == id) else {
+            return material::NavigationAvailability::default();
+        };
+        let kind = item_material_kind(item);
+        let slide = u32::try_from(view.page.saturating_add(1)).unwrap_or(u32::MAX);
+        let total = u32::try_from(view.pages).ok().filter(|pages| *pages > 0);
+        let step = match kind {
+            Some(material::MaterialKind::PowerPoint) => {
+                match self
+                    .session
+                    .show
+                    .as_ref()
+                    .filter(|_| !self.net.connected)
+                    .filter(|show| show.id == id)
+                {
+                    Some(show) if matches!(show.kind, ShowKind::Ppt(_)) => {
+                        match self.ppt.click {
+                            Some(click)
+                                if click.gen == show.gen
+                                    && usize::try_from(click.slide).ok()
+                                        == Some(view.page.saturating_add(1)) =>
+                            {
+                                match click.index {
+                                    Some(index) => material::NavStep::At {
+                                        index,
+                                        count: click.count
+                                    },
+                                    None => material::NavStep::Unknown
+                                }
+                            }
+                            _ => material::NavStep::Unknown
+                        }
+                    }
+                    // Состояние удалённого сервера: локальный COM к нему
+                    // не относится, шаг неизвестен.
+                    _ => material::NavStep::Unknown
+                }
+            }
+            _ => material::NavStep::Unsupported
+        };
+        material::navigation_availability(kind, slide, total, step)
     }
 
     fn change_pdf_engine(&mut self, engine: &str) {
@@ -1570,13 +1637,43 @@ impl App {
                                     }
                                     (s.page, s.pages) = (page, pages);
                                 }
+                                // Между Pos нового слайда и его Click нельзя
+                                // показывать шаг предыдущего слайда.
+                                let current = self
+                                    .session
+                                    .show
+                                    .as_ref()
+                                    .map(|show| show.page.saturating_add(1));
+                                if self.ppt.click.is_some_and(|click| {
+                                    click.gen != gen
+                                        || usize::try_from(click.slide).ok() != current
+                                }) {
+                                    self.ppt.click = None;
+                                }
                             }
                             ppt::PptEvent::Click {
-                                slide: _,
+                                slide,
                                 click_index,
                                 click_count
                             } => {
-                                self.ppt.click = Some((gen, click_index, click_count));
+                                // Шаг относится только к актуальному слайду
+                                // текущего поколения. Запоздавшее событие
+                                // предыдущего слайда не должно менять кнопки.
+                                let current = self
+                                    .session
+                                    .show
+                                    .as_ref()
+                                    .map(|show| show.page.saturating_add(1));
+                                if let Ok(slide) = u32::try_from(slide) {
+                                    if current == Some(slide as usize) {
+                                        self.ppt.click = Some(PptClickState {
+                                            gen,
+                                            slide,
+                                            index: click_index,
+                                            count: click_count
+                                        });
+                                    }
+                                }
                             }
                             // Мост сохранил слайд картинкой — превью может его прочитать.
                             ppt::PptEvent::Slide(n) => {

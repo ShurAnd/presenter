@@ -4,7 +4,10 @@ use crate::fleet::protocol::{
     MediaControl, MediaObjectStatus, PresentationFocus, PresentationPhase, PresentationStatus,
     ShowReturnPhase, ShowReturnState
 };
-use crate::material::{DisplayMode, MaterialKind, ShowPosition};
+use crate::material::{
+    DisplayMode, MaterialKind, NavStep, NavigationAvailability, ShowPosition,
+    navigation_availability
+};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -3878,6 +3881,44 @@ impl ShowCoordinator {
         }
     }
 
+    /// Доступность ◀/▶ для активной группы по тому же состоянию, которое
+    /// используют `next`/`prev`. Native PowerPoint учитывает шаг анимации;
+    /// Raster и PDF сохраняют обычные границы слайдов. Целевой шаг важнее
+    /// временного отставания подтверждений, поэтому быстрые нажатия не
+    /// пропускают анимации. Председатель и закрытие блокируют кнопки.
+    pub fn navigation_availability(&self) -> NavigationAvailability {
+        let Some(active) = self.active.as_ref() else {
+            return NavigationAvailability::default();
+        };
+        if active.closing || self.chairman.is_some() {
+            return NavigationAvailability::default();
+        }
+        let Some(target) = active.target_slide.index() else {
+            return NavigationAvailability::default();
+        };
+        // Сохранённый шаг восстановления применится первым явным действием,
+        // поэтому обе кнопки должны оставаться доступными.
+        if active.kind == Some(MaterialKind::PowerPoint) && active.restore_click.is_some() {
+            return NavigationAvailability { prev: true, next: true };
+        }
+        let (slide, step) = match active.kind {
+            Some(MaterialKind::PowerPoint) => match self.animation_step_state() {
+                // `next`/`prev` используют фактический слайд подтверждения,
+                // если все участники временно на нём: доступность повторяет
+                // это поведение и не пропускает шаги.
+                AnimationStepState::Step { slide, click, count } => {
+                    (slide, NavStep::At { index: click, count })
+                }
+                // Шаг ещё не подтверждён: не считаем его нулевым и не
+                // блокируем потенциально допустимый переход по номеру слайда.
+                AnimationStepState::Waiting => (target, NavStep::Unknown),
+                AnimationStepState::Unsupported => (target, NavStep::Unsupported)
+            },
+            _ => (target, NavStep::Unsupported)
+        };
+        navigation_availability(active.kind, slide, active.total_slides, step)
+    }
+
     pub fn next(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
         if self.chairman.is_some() {
             return Err("управление у председателя; перехватите управление".into());
@@ -6750,6 +6791,204 @@ mod tests {
         let active = c.active().unwrap();
         // Raster не считается рассинхронизированным из-за отсутствия шагов.
         assert_ne!(active.participants["b"].state_in_group(active), SlideSyncState::OutOfSync);
+    }
+
+    #[test]
+    fn stage898_group_native_buttons_follow_animation_steps_on_boundaries() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        enable_animation(&mut c, &["a"]);
+        let status = |slide, click, count, seq| {
+            let mut status = status_click(10, slide, click, count, 0, seq);
+            status.total_slides = Some(3);
+            status
+        };
+        c.on_status("a", &status(1, 0, 3, 1), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true },
+            "первый слайд до анимаций: вперёд есть шаг"
+        );
+        c.on_status("a", &status(1, 2, 3, 2), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: true },
+            "после нескольких шагов назад уже можно"
+        );
+        c.on_status("a", &status(3, 1, 3, 3), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: true },
+            "последний слайд с оставшимися анимациями"
+        );
+        c.on_status("a", &status(3, 3, 3, 4), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false },
+            "после последней анимации последнего слайда вперёд нельзя"
+        );
+    }
+
+    #[test]
+    fn stage898_group_single_slide_and_unknown_step_are_not_zero() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        enable_animation(&mut c, &["a"]);
+        let status = |click: Option<i32>, count: Option<i32>, seq| {
+            let mut status = status_click(10, 1, click.unwrap_or(0), count.unwrap_or(0), 0, seq);
+            status.click_index = click;
+            status.click_count = count;
+            status.total_slides = Some(1);
+            status
+        };
+        // Единственный слайд без достоверного шага: не считаем его нулевым.
+        c.on_status("a", &status(None, None, 1), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: true },
+            "неизвестный шаг не блокирует потенциальный переход"
+        );
+        // Единственный слайд с анимациями: фактический шаг управляет кнопками.
+        c.on_status("a", &status(Some(0), Some(2), 2), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true }
+        );
+        c.on_status("a", &status(Some(2), Some(2), 3), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false }
+        );
+        // Единственный слайд без анимаций: обе кнопки недоступны.
+        c.on_status("a", &status(Some(0), Some(0), 4), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: false }
+        );
+    }
+
+    #[test]
+    fn stage898_group_pending_target_prevents_skipping_animations() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        enable_animation(&mut c, &["a"]);
+        let mut status = status_click(10, 1, 0, 1, 0, 1);
+        status.total_slides = Some(1);
+        c.on_status("a", &status, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true }
+        );
+        let mut id = 6900;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        c.next(now, &mut next).unwrap();
+        assert_eq!(c.active().unwrap().target_click, Some(1));
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false },
+            "незавершённая команда учитывается по целевому шагу"
+        );
+        // Запоздавшее подтверждение старого шага не возвращает Next.
+        let mut stale = status_click(10, 1, 0, 1, 0, 2);
+        stale.total_slides = Some(1);
+        c.on_status("a", &stale, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false },
+            "целевой шаг важнее временного отставания подтверждений"
+        );
+    }
+
+    #[test]
+    fn stage898_group_raster_pdf_and_chairman_keep_expected_availability() {
+        // Смешанная группа: Native-анимации ведут кнопки, Raster не мешает.
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("b".to_string(), DisplayMode::Raster)
+        ]);
+        c.start_with_modes(1, file(), vec![seed("a", 10), seed("b", 20)], &modes);
+        enable_animation(&mut c, &["a"]);
+        let mut native = status_click(10, 1, 0, 2, 0, 1);
+        native.total_slides = Some(1);
+        c.on_status("a", &native, now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true }
+        );
+        let mut done = status_click(10, 1, 2, 2, 0, 2);
+        done.total_slides = Some(1);
+        c.on_status("a", &done, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false }
+        );
+
+        // Raster без Native: обычные границы слайдов.
+        let mut c = ShowCoordinator::default();
+        let raster_modes = BTreeMap::from([("a".to_string(), DisplayMode::Raster)]);
+        c.start_with_modes(1, file(), vec![seed("a", 10)], &raster_modes);
+        let mut first = raster_status(10, 1, 0, 1);
+        first.total_slides = Some(3);
+        c.on_status("a", &first, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true }
+        );
+        let mut id = 6900;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        c.go_to(3, now, &mut next).unwrap();
+        let mut last = raster_status(10, 3, 0, 2);
+        last.total_slides = Some(3);
+        c.on_status("a", &last, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false }
+        );
+
+        // PDF: обычные границы страниц.
+        let mut c = ShowCoordinator::default();
+        let pdf = FileMeta { name: "deck.pdf".into(), ..file() };
+        c.start(1, pdf, vec![seed("a", 10)]);
+        let mut first = status(10, 1, 0, 1);
+        first.total_slides = Some(3);
+        c.on_status("a", &first, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true }
+        );
+        let mut id = 6950;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        c.go_to(3, now, &mut next).unwrap();
+        let mut last = status(10, 3, 0, 2);
+        last.total_slides = Some(3);
+        c.on_status("a", &last, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false }
+        );
+
+        // Действующий председатель блокирует кнопки оператора.
+        let (mut chairman, now) = chairman_group();
+        complete_assignment(&mut chairman, "a", now).unwrap();
+        assert_eq!(
+            chairman.navigation_availability(),
+            NavigationAvailability::default()
+        );
     }
 
     #[test]

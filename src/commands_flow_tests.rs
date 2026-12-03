@@ -1892,6 +1892,170 @@ fn presentation_arrows_do_not_change_slides_while_typing() {
 }
 
 #[test]
+fn local_powerpoint_buttons_follow_animation_steps_at_slide_boundaries() {
+    let mut app = test_app();
+    stage8_ppt(&mut app, 7);
+    let gen = app.session.show_gen;
+    stage8_out(&mut app, Out::Ppt { gen, ev: ppt::PptEvent::Pos(1, 3) });
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 1, click_index: Some(0), click_count: Some(3) }
+    });
+    let first = app.preview_navigation_availability(&app.local_state());
+    assert!(!first.prev, "на первом слайде до анимаций назад нельзя");
+    assert!(first.next, "на первом слайде есть следующий шаг анимации");
+
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 1, click_index: Some(2), click_count: Some(3) }
+    });
+    let stepped = app.preview_navigation_availability(&app.local_state());
+    assert!(stepped.prev, "после нескольких шагов можно вернуться назад");
+    assert!(stepped.next, "остался ещё один шаг анимации");
+
+    stage8_out(&mut app, Out::Ppt { gen, ev: ppt::PptEvent::Pos(3, 3) });
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 3, click_index: Some(1), click_count: Some(3) }
+    });
+    let last_remaining = app.preview_navigation_availability(&app.local_state());
+    assert!(last_remaining.prev);
+    assert!(last_remaining.next, "на последнем слайде остались анимации");
+
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 3, click_index: Some(3), click_count: Some(3) }
+    });
+    let last_done = app.preview_navigation_availability(&app.local_state());
+    assert!(last_done.prev);
+    assert!(!last_done.next, "после последней анимации последнего слайда вперёд нельзя");
+}
+
+#[test]
+fn local_single_slide_powerpoint_buttons_use_actual_animation_step() {
+    let mut app = test_app();
+    stage8_ppt(&mut app, 7);
+    let gen = app.session.show_gen;
+    stage8_out(&mut app, Out::Ppt { gen, ev: ppt::PptEvent::Pos(1, 1) });
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 1, click_index: Some(0), click_count: Some(2) }
+    });
+    let first = app.preview_navigation_availability(&app.local_state());
+    assert_eq!((first.prev, first.next), (false, true));
+
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 1, click_index: Some(2), click_count: Some(2) }
+    });
+    let done = app.preview_navigation_availability(&app.local_state());
+    assert_eq!((done.prev, done.next), (true, false));
+
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 1, click_index: Some(0), click_count: Some(0) }
+    });
+    let none = app.preview_navigation_availability(&app.local_state());
+    assert_eq!(
+        (none.prev, none.next),
+        (false, false),
+        "единственный слайд без анимаций не должен листаться"
+    );
+}
+
+#[test]
+fn local_powerpoint_ignores_stale_click_from_previous_slide_and_generation() {
+    let mut app = test_app();
+    stage8_ppt(&mut app, 7);
+    let gen = app.session.show_gen;
+    stage8_out(&mut app, Out::Ppt { gen, ev: ppt::PptEvent::Pos(1, 2) });
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 1, click_index: Some(0), click_count: Some(0) }
+    });
+    let first = app.preview_navigation_availability(&app.local_state());
+    assert_eq!((first.prev, first.next), (false, true));
+
+    // Переход на последний слайд: старый шаг 0/0 не должен отключать Next.
+    stage8_out(&mut app, Out::Ppt { gen, ev: ppt::PptEvent::Pos(2, 2) });
+    assert!(app.ppt.click.is_none(), "шаг предыдущего слайда сброшен");
+    let unknown = app.preview_navigation_availability(&app.local_state());
+    assert_eq!(
+        (unknown.prev, unknown.next),
+        (true, true),
+        "неизвестный шаг не считается нулевым и не блокирует переход"
+    );
+
+    // Запоздавшее событие предыдущего слайда не принимается.
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 1, click_index: Some(0), click_count: Some(0) }
+    });
+    assert!(app.ppt.click.is_none(), "событие чужого слайда проигнорировано");
+
+    stage8_out(&mut app, Out::Ppt {
+        gen,
+        ev: ppt::PptEvent::Click { slide: 2, click_index: Some(0), click_count: Some(0) }
+    });
+    assert!(!app.preview_navigation_availability(&app.local_state()).next);
+
+    // Новый материал и поколение: прежний шаг не применяется.
+    stage8_ppt(&mut app, 8);
+    let next_gen = app.session.show_gen;
+    assert_ne!(gen, next_gen);
+    app.session.show.as_mut().unwrap().pages = 1;
+    let new_material = app.preview_navigation_availability(&app.local_state());
+    assert_eq!(
+        (new_material.prev, new_material.next),
+        (true, true),
+        "шаг старого поколения не блокирует новый материал"
+    );
+}
+
+#[test]
+fn local_pdf_buttons_keep_page_boundaries() {
+    let mut app = test_app();
+    open_pdf(&mut app, 34, 3);
+    let first = app.preview_navigation_availability(&app.local_state());
+    assert_eq!((first.prev, first.next), (false, true));
+    app.session.show.as_mut().unwrap().page = 2;
+    let last = app.preview_navigation_availability(&app.local_state());
+    assert_eq!((last.prev, last.next), (true, false));
+}
+
+#[test]
+fn local_image_and_standalone_video_do_not_offer_arrows() {
+    let mut app = test_app();
+    stage8_video(&mut app, 36);
+    app.session.items.push(Item { kind: "видео".into(), ..pdf_item(36, 1) });
+    let video = app.preview_navigation_availability(&app.local_state());
+    assert_eq!(
+        (video.prev, video.next),
+        (false, false),
+        "отдельное видео использует видеопульт, а не стрелки"
+    );
+
+    app.session.items.push(Item { kind: KIND_IMAGE.into(), ..pdf_item(37, 1) });
+    app.session.show_gen += 1;
+    app.session.show = Some(Show {
+        id: 37,
+        page: 0,
+        pages: 1,
+        gen: app.session.show_gen,
+        kind: ShowKind::Image(None),
+        opened: Instant::now(),
+        zoom: 1.0,
+        center: (0.5, 0.5)
+    });
+    let image = app.preview_navigation_availability(&app.local_state());
+    assert_eq!(
+        (image.prev, image.next),
+        (false, false),
+        "изображению стрелки не нужны"
+    );
+}
+
+#[test]
 fn list_double_click_uses_local_show_without_selected_remote_targets() {
     let mut app = test_app();
     let mut agent = fleet::registry::AgentRecord::new("agent-a", "Agent A");
@@ -4357,6 +4521,36 @@ fn stage51_local_position_requires_com_and_does_not_trust_show_page_zero() {
     let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
     assert_eq!(local.current_position.and_then(crate::material::ShowPosition::index), Some(1));
     assert_eq!(local.phase, fleet::protocol::PresentationPhase::Shown);
+}
+
+#[test]
+fn stage898_local_coordinator_receives_click_only_for_current_slide() {
+    let mut a = test_app();
+    stage8_ppt(&mut a, 35);
+    let gen = a.session.show_gen;
+    if let Some(ShowKind::Ppt(ppt)) = a.session.show.as_mut().map(|show| &mut show.kind) {
+        ppt.phase = PptPhase::Shown;
+    }
+    a.show_control.start(1, stage51_group_file(), vec![stage51_local_seed(gen)]);
+    a.ppt.pos = Some((gen, 1, 2));
+    a.ppt.click = Some(PptClickState {
+        gen,
+        slide: 1,
+        index: Some(0),
+        count: Some(0)
+    });
+    a.show_control_tick();
+    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
+    assert_eq!(local.current_click, Some(0));
+    assert_eq!(local.current_click_count, Some(0));
+
+    // Слайд сменился, а событие Click нового слайда ещё не пришло: старый
+    // шаг не должен попасть в координатор как шаг слайда 2.
+    a.ppt.pos = Some((gen, 2, 2));
+    a.show_control_tick();
+    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
+    assert_eq!(local.current_click, None);
+    assert_eq!(local.current_click_count, None);
 }
 
 #[test]

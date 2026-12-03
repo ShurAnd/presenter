@@ -3163,6 +3163,7 @@ impl App {
         let Some(item) = view.items.iter().find(|item| item.id == id) else { return false };
         let (name, single) = (item.name.clone(), item.kind == KIND_IMAGE);
         let (page, pages) = (view.page, view.pages);
+        let nav = self.preview_navigation_availability(&view);
         if handle_keys {
             self.handle_presentation_arrows(ui.ctx());
         }
@@ -3232,8 +3233,8 @@ impl App {
             let (prev, next) = crate::ui_preview::preview_nav_pair(
                 ui,
                 frame.width(),
-                page > 0,
-                page + 1 < pages
+                nav.prev,
+                nav.next
             );
             if prev {
                 self.presentation_prev();
@@ -3439,10 +3440,11 @@ impl App {
             );
         }
         if show_nav {
-            let pdf = group.kind == Some(crate::material::MaterialKind::Pdf);
-            let prev_enabled = nav_allowed && (!pdf || target > 1);
-            let next_enabled = nav_allowed
-                && (!pdf || total.is_none_or(|total| target < total));
+            // Общая доступность учитывает целевой шаг анимаций группы,
+            // временное отставание подтверждений и обычные границы PDF/Raster.
+            let availability = self.show_control.navigation_availability();
+            let prev_enabled = nav_allowed && availability.prev;
+            let next_enabled = nav_allowed && availability.next;
             let (mut prev, mut next) = (false, false);
             let (p, n) = crate::ui_preview::preview_nav_pair(
                 ui,

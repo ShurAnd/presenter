@@ -3584,11 +3584,14 @@ impl App {
                 .filter(|(pos_gen, _, total)| *pos_gen == gen && *total > 0)
                 .map(|(_, _, total)| total)
                 .or_else(|| u32::try_from(pages).ok());
+            // Шаг анимации относится только к текущему подтверждённому
+            // слайду этого поколения; иначе координатор получил бы шаг
+            // предыдущего слайда после перехода.
             let (click_index, click_count) = self
                 .ppt
                 .click
-                .filter(|(click_gen, _, _)| *click_gen == gen)
-                .map(|(_, index, count)| (index, count))
+                .filter(|click| click.gen == gen && Some(click.slide) == current)
+                .map(|click| (click.index, click.count))
                 .unwrap_or((None, None));
             self.show_control.on_local_position_clicked(
                 gen,
