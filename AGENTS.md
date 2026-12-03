@@ -246,11 +246,15 @@ PowerPoint по командам Controller.
   освобождают host. FIX №2 добавляет единый NavigationPlan.operator, pending/
   expected для операторского runtime, защиту от запоздавшей локальной позиции,
   отмену закрытия viewport при неудачном detach и фиксацию режима текущего
-  runtime при запуске. Реальная визуальная приёмка SetParent, гиперссылок,
+  runtime при запуске. FIX №3 реализует mixed DPI hosting (`SetThreadDpiHostingBehavior` +
+  RAII, preflight/post-attach проверки), раннее встраивание до Reveal, удаляет
+  отдельную панель следующего слайда/страницы, подтверждает Close по
+  идентичности HWND/PID/класса/заголовка и разделяет уникальных Agent и
+  операции закрытия. Реальная визуальная приёмка SetParent, гиперссылок,
   анимаций, видео, DPI и мониторов — **SKIP** по ограничениям рабочего стола.
   Версия 3.2.0, Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены.
-  Release 81 018 880 байт, SHA-256
-  `6175C9B6C8B7C51AB250A4BDAD278341689C0C1B49ED6ED1956D5AF9CE4DF028`.
+  Release 81 032 192 байт, SHA-256
+  `C60C1F4880FC99AB11F81BB5FF919BD9259E4BA352626253CD93EC4A9EF289A9`.
 - Пакет №4 (6.9) реализует `.presentatorpack`: ZIP с манифестом версии 1 и
   уникальными объектами по SHA-256. Controller экспортирует выбранные/все
   Native-материалы и по выбору Raster-слайды через существующую подготовку;

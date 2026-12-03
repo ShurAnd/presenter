@@ -81,21 +81,46 @@ PowerPoint через Win32 `SetParent`.
 
 ## Проверки
 
-- `ppt_host` — 4 PASS: DPI/клиппинг физической области, отказ
-  некорректного HWND, PID Presentator и несовместимый/неизвестный DPI.
-- `ppt_embed_tests` — 4 PASS: координаты/отрицательные origin, матрица
+- `ppt_host` — 5 PASS: DPI/клиппинг физической области, mixed/equal/unknown
+  DPI plans, отказ некорректного HWND и PID Presentator.
+- `ppt_embed_tests` — 5 PASS: координаты/отрицательные origin, матрица
   Controller/Fullscreen, статический override и сериализация настройки,
-  отсутствие ложного embedded HWND.
-- `ui_operator` — 53 PASS, включая ограничение ввода при председателе.
-- `ppt` — 69 PASS, 14 ignored; `show_coordinator` — 217 PASS;
-  `agent_show` — 68 PASS, 1 ignored; `commands::flow_tests` — 281 PASS;
-  `ui_fleet` — 18 PASS; `display` — 4 PASS; `stage` — целей тестов нет.
-  Итого уникальных целевых: **718 PASS, 0 FAIL, 15 ignored**.
+  отсутствие ложного embedded HWND, операторский runtime вне participants.
+- `ui_operator` — 53 PASS, включая ограничение ввода при председателе,
+  отсутствие панели следующего слайда и фиксацию режима runtime.
+- `ppt` — 70 PASS, 14 ignored (добавлено различение Gone/Reused/Hidden/Showing
+  при закрытии); `show_coordinator` — 217 PASS; `agent_show` — 68 PASS,
+  1 ignored; `commands::flow_tests` — 281 PASS; `ui_fleet` — 19 PASS
+  (уникальные Agent и операции Close); `display` — 4 PASS; `stage` — целей
+  тестов нет. Итого уникальных целевых: **722 PASS, 0 FAIL, 15 ignored**.
 - `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` и
   Release — PASS.
-- Release: **81 018 880 байт**, SHA-256
-  `6175C9B6C8B7C51AB250A4BDAD278341689C0C1B49ED6ED1956D5AF9CE4DF028`,
-  дата 2026-12-04 00:41:49.
+- Release: **81 032 192 байт**, SHA-256
+  `C60C1F4880FC99AB11F81BB5FF919BD9259E4BA352626253CD93EC4A9EF289A9`,
+  дата 2026-12-04 01:25:36.
+
+## 8.10 FIX №3 — ручная приёмка владельца
+
+Автоматические тесты не заменяют визуальную проверку. До её выполнения пакет №5
+не считается полностью принятым.
+
+1. **Локальный PowerPoint:** Controller, Fullscreen выключен, открыть PPTX;
+   проверить автоматическое встраивание в центральную область и отсутствие
+   отдельного окна слайд-шоу.
+2. **Группа без Controller:** два Agent, Controller не выбран, Fullscreen
+   включён, запустить PPTX; PowerPoint должен быть встроен, участников — два.
+3. **Группа с Controller:** Controller выбран, Fullscreen выключен — встроенный
+   показ; завершить, включить Fullscreen, повторить — обычный полноэкранный
+   показ.
+4. **Интерактивность:** многослайдовая презентация с анимациями, внутренними
+   гиперссылками и встроенным видео; проверить мышь, клавиатуру, шаги,
+   гиперссылки, видео, передачу навигации Agent и председателя.
+5. **Оконная инфраструктура:** перемещение, resize, минимизация/восстановление,
+   настройки, отдельное окно оператора, перенос между мониторами и DPI.
+6. **PDF:** отсутствие отдельной области следующей страницы, текущая страница
+   использует всю центральную область, миниатюры/стрелки/масштаб работают.
+7. **Закрытие:** кнопка Close, повторный запуск, двойной Esc, повторное
+   открытие, журнал `CloseFailed`, число уникальных Agent в сообщениях.
 
 ## 8.10 FIX — итоговая матрица и операторский runtime
 
@@ -158,6 +183,89 @@ PowerPoint через Win32 `SetParent`.
   `operator_ppt_static_preview`.
 - Recovery с сохранённым PPTX без Controller создаёт операторский runtime после
   успешной критической записи; при ошибке записи прежний runtime не закрывается.
+
+## 8.10 FIX №3 — mixed DPI hosting, компоновка и закрытие
+
+### Подтверждённая причина отказа встраивания
+
+Реальный журнал сборки `87f73d5` показал:
+
+```text
+[PptHost] ATTACH_REJECTED ... reason=несовместимый DPI Awareness: Presentator=2, PowerPoint=1
+```
+
+PID и `PPTFrameClass` были найдены, PowerPoint запущен; отказ происходил только
+на проверке равенства `PROCESS_DPI_AWARENESS`. Presentator — Per-Monitor (2),
+PowerPoint — System (1). Глобальный DPI Awareness процессов не меняется.
+
+### Mixed DPI hosting
+
+- `src/ppt_host.rs` динамически загружает `SetThreadDpiHostingBehavior`,
+  `GetWindowDpiHostingBehavior`, `GetWindowDpiAwarenessContext`,
+  `GetAwarenessFromDpiAwarenessContext` и `AreDpiAwarenessContextsEqual`.
+  На Windows 10 < 1803 API отсутствуют — mixed-встраивание отклоняется с точной
+  причиной, равные контексты по-прежнему работают напрямую.
+- Промежуточный `PresentatorPptHost` создаётся при временно включённом
+  `DPI_HOSTING_BEHAVIOR_MIXED`; RAII guard возвращает прежнее значение потока
+  при успехе, ошибке и panic. После создания host поведение потока немедленно
+  восстанавливается; DPI Awareness потока не переключается.
+- Preflight проверяет process awareness, window DPI awareness context, равенство
+  контекстов и доступность mixed hosting. Разрешены: одинаковые контексты;
+  Per-Monitor host + System/Unaware дочернее окно через mixed. Обратное
+  направление (System host + Per-Monitor ребёнок) отклоняется.
+- После `SetParent` проверяются `GetLastError`, фактический parent, `WS_CHILD`
+  без `WS_POPUP`, отсутствие `WS_EX_TOPMOST`, PID/класс, DPI context и process
+  awareness PowerPoint, hosting behavior host, видимость и геометрия внутри
+  host. При любом отклонении выполняется rollback; host не уничтожается, пока
+  живой PowerPoint остаётся его дочерним окном.
+- Диагностика: `REQUEST`/`PREFLIGHT`/`HOST_CREATED`/`ATTACH_BEGIN`/
+  `ATTACH_SUCCESS`/`ATTACH_REJECTED`/`ROLLBACK`/`DETACH`/`DETACH_FAILED` с
+  generation, HWND, PID, классом, контекстами и причиной.
+- Встраивание пытается выполниться сразу после появления HWND, не дожидаясь
+  Reveal/фокуса: окно уже скрыто `hide_slideshow`, поэтому самостоятельное окно
+  PowerPoint не успевает появиться. Полноэкранный Agent/Controller сохраняет
+  прежний порядок запуска.
+- Матрица не изменилась: fullscreen только при выбранном Controller и
+  включённом Fullscreen; иначе встроенный режим. Независимый локальный показ —
+  всегда встроенный. Режим фиксируется при запуске runtime.
+
+### Компоновка оператора
+
+- Удалена отдельная панель следующего слайда/страницы
+  (`embedded_operator_next`, `operator_next_preview`, `operator_next_key`,
+  `NextSlideKind`). Центральная область текущего слайда/страницы и встроенный
+  PowerPoint занимают всю доступную ширину.
+- Сохранены нижняя лента миниатюр, ◀/▶, строка позиции, масштаб и панорамирование.
+  Встроенное предварительное кэширование следующего слайда в `PreviewEngine`
+  не отключалось: оно ускоряет навигацию и не требует отдельной панели.
+- Изменение применяется и к основному, и к отдельному окну оператора, к PPTX и
+  PDF, к светлой и тёмной темам.
+
+### Закрытие PowerPoint
+
+Расследование `CloseFailed` выявило две причины в существующей проверке:
+
+1. успех определялся голым `IsWindow(hwnd)`; тот же HWND мог быть переиспользован
+   другим окном PowerPoint и не доказывал, что прежнее слайд-шоу живо;
+2. `EnumWindows` не перечисляет дочернее окно внутри host, поэтому после
+   встраивания резервный поиск HWND мог не найти показ.
+
+Теперь закрытие фиксирует идентичность окна (HWND, PID, класс) и для
+`PPTFrameClass` дополнительно сверяет заголовок с именем управляемого документа.
+`Gone`/`Reused`/`Hidden` означают, что конкретное слайд-шоу больше не показано;
+`Showing` — ошибка. Скрытое окно, сохранённое приложением, не выдаётся за
+успешное закрытие живого показа, но и не требует завершения процесса
+PowerPoint. Ожидание асинхронного закрытия ограничено 1,5 с и опрашивает
+идентичность, а не только факт существования HWND. Для встроенного runtime
+используется проверенный HWND текущего host. Процесс POWERPNT.EXE не
+завершается.
+
+### Счётчики Agent
+
+`dispatch_close_targets` теперь возвращает уникальные Agent отдельно от числа
+операций Close. Основное сообщение показывает число устройств, подробности —
+число операций, включая retired-показы. Защита session/show_id/operation_id не
+ослаблена.
 
 ## 8.10 FIX — проверки
 - PID/DPI/geometry/attach rejection: `ppt_host` 4 PASS.

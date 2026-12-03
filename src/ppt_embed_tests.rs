@@ -54,3 +54,38 @@ fn invalid_hwnd_never_marks_window_as_embedded() {
     let rect = ClientRect { x: 0, y: 0, w: 16, h: 9 };
     assert!(ppt_host::PptEmbedder::attach(0, 0, 1, 0, rect).is_err());
 }
+
+#[test]
+fn fix3_operator_runtime_is_not_counted_as_agent_participant() {
+    use crate::fleet::protocol::FileMeta;
+    use crate::show_coordinator::{
+        ParticipantSeed, ShowCoordinator, LOCAL_TARGET,
+    };
+    fn meta() -> FileMeta {
+        FileMeta {
+            sha256: "a".repeat(64),
+            size: 10,
+            name: "deck.pptx".into(),
+        }
+    }
+    fn seed(agent_id: &str, show_id: u64) -> ParticipantSeed {
+        ParticipantSeed {
+            agent_id: agent_id.into(),
+            session_id: 1,
+            show_id,
+            slide_sync: true,
+            chairman_control: false,
+            raster_show: false,
+            chairman_ack: false,
+        }
+    }
+    let mut coordinator = ShowCoordinator::default();
+    coordinator.start(1, meta(), vec![seed("a", 10), seed("b", 11)]);
+    assert!(coordinator.note_operator_runtime(1, 77, meta()));
+    let active = coordinator.active().unwrap();
+    assert_eq!(active.participants.len(), 2, "два удалённых Agent");
+    assert!(
+        !active.participants.contains_key(LOCAL_TARGET),
+        "операторский runtime не входит в participants"
+    );
+}
