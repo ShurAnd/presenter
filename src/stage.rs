@@ -75,6 +75,7 @@ impl App {
         let mut hide = false;
         let mut esc = false;
         let mut typed = (String::new(), false);
+        let mut stage_nav: Option<i8> = None;
         // Без показа на сцене может быть экран часов или таймера.
         let scr = if self.session.show.is_none() { self.stage.screen } else { Screen::Background };
         let timer = self.stage.timer.info();
@@ -129,6 +130,9 @@ impl App {
                 }
             }
             cmds.extend(nav_keys(ctx, &view, group_active));
+            if view.active.is_some() || group_active {
+                stage_nav = crate::ui::consume_presentation_arrow(ctx);
+            }
             let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let esc_released = ctx.input(|i| i.key_released(egui::Key::Escape));
             esc = !global_esc_show && crate::esc_key_edge(esc_pressed, esc_released, &mut self.stage.esc_held);
@@ -303,6 +307,11 @@ impl App {
         }
         for cmd in cmds {
             self.apply(cmd);
+        }
+        match stage_nav {
+            Some(direction) if direction < 0 => self.presentation_prev(),
+            Some(_) => self.presentation_next(),
+            None => {}
         }
         if esc {
             self.esc_press();

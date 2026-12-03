@@ -131,10 +131,9 @@ fn operator_key_nav(
             )
         })
     };
-    if pressed(egui::Key::ArrowLeft) || pressed(egui::Key::PageUp) {
+    if pressed(egui::Key::PageUp) {
         (target > 1).then_some(OperatorNav::Prev)
-    } else if pressed(egui::Key::ArrowRight)
-        || pressed(egui::Key::PageDown)
+    } else if pressed(egui::Key::PageDown)
         || pressed(egui::Key::Space)
     {
         total.is_none_or(|total| target < total).then_some(OperatorNav::Next)
@@ -3153,6 +3152,99 @@ impl App {
             });
     }
 
+    /// Локальный показ без группы: тот же кадр и та же пара ◀/▶, что в
+    /// групповом режиме. Отдельное окно оператора переиспользует этот путь.
+    fn operator_local_current(&mut self, ui: &mut egui::Ui, handle_keys: bool) -> bool {
+        let view = self.local_state();
+        let Some(id) = view.active else { return false };
+        if view.video.is_some() {
+            return false;
+        }
+        let Some(item) = view.items.iter().find(|item| item.id == id) else { return false };
+        let (name, single) = (item.name.clone(), item.kind == KIND_IMAGE);
+        let (page, pages) = (view.page, view.pages);
+        if handle_keys {
+            self.handle_presentation_arrows(ui.ctx());
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Локальный показ").size(10.5).strong().color(ui_muted()));
+            ui.add(
+                egui::Label::new(RichText::new(&name).size(12.0).color(ui_ink())).truncate()
+            ).on_hover_text(&name);
+            if !single {
+                ui.label(
+                    RichText::new(format!("{} / {}", page + 1, pages.max(1)))
+                        .size(11.0)
+                        .color(ui_accent()),
+                );
+            }
+        });
+        let frame = ui.available_rect_before_wrap();
+        let show_nav = !single && pages > 0;
+        let nav_h = if show_nav { 24.0 } else { 0.0 };
+        let preview_h = (frame.height() - nav_h).max(1.0);
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(frame.width(), preview_h),
+            egui::Sense::hover()
+        );
+        if rect.width() < 2.0 || rect.height() < 2.0 {
+            return true;
+        }
+        let texture = self
+            .render
+            .previews
+            .get(&(id, page))
+            .map(|texture| (texture.id(), texture.size_vec2()));
+        let painter = ui.painter();
+        painter.rect_filled(rect, 4.0, ui_surface_alt());
+        if let Some((texture, size)) = texture {
+            let image_rect = fit_rect(rect, size);
+            painter.image(
+                texture,
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.rect_stroke(
+                image_rect,
+                3.0,
+                egui::Stroke::new(1.0_f32, ui_line()),
+                egui::StrokeKind::Outside,
+            );
+        } else if single {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Изображение",
+                egui::FontId::proportional(14.0),
+                ui_muted(),
+            );
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Подготовка изображения…",
+                egui::FontId::proportional(14.0),
+                ui_muted(),
+            );
+        }
+        if show_nav {
+            let (prev, next) = crate::ui_preview::preview_nav_pair(
+                ui,
+                frame.width(),
+                page > 0,
+                page + 1 < pages
+            );
+            if prev {
+                self.presentation_prev();
+            }
+            if next {
+                self.presentation_next();
+            }
+        }
+        true
+    }
+
     fn operator_current(
         &mut self,
         ui: &mut egui::Ui,
@@ -3161,6 +3253,9 @@ impl App {
         handle_keys: bool,
     ) {
         let Some(group) = group else {
+            if self.operator_local_current(ui, handle_keys) {
+                return;
+            }
             ui.centered_and_justified(|ui| {
                 ui.set_max_width(ui.available_width());
                 ui.add(
@@ -3290,7 +3385,7 @@ impl App {
         let frame = ui.available_rect_before_wrap();
         let show_nav = !single
             && group.kind.is_some_and(crate::material::MaterialKind::supports_navigation);
-        let nav_h = if show_nav { 30.0 } else { 0.0 };
+        let nav_h = if show_nav { 24.0 } else { 0.0 };
         let preview_h = (frame.height() - nav_h).max(1.0);
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(frame.width(), preview_h),
@@ -3349,29 +3444,14 @@ impl App {
             let next_enabled = nav_allowed
                 && (!pdf || total.is_none_or(|total| target < total));
             let (mut prev, mut next) = (false, false);
-            ui.allocate_ui_with_layout(
-                egui::vec2(frame.width(), nav_h),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    let gap = ui.spacing().item_spacing.x;
-                    let button_w = ((frame.width() - gap) / 2.0).clamp(1.0, 36.0);
-                    ui.add_space(((frame.width() - 2.0 * button_w - gap) / 2.0).max(0.0));
-                    if ui
-                        .add_enabled(prev_enabled, cbutton("◀", GRAY))
-                        .on_hover_text("Предыдущий слайд или шаг (Left)")
-                        .clicked()
-                    {
-                        prev = true;
-                    }
-                    if ui
-                        .add_enabled(next_enabled, cbutton("▶", GRAY))
-                        .on_hover_text("Следующий слайд или шаг (Right)")
-                        .clicked()
-                    {
-                        next = true;
-                    }
-                },
+            let (p, n) = crate::ui_preview::preview_nav_pair(
+                ui,
+                frame.width(),
+                prev_enabled,
+                next_enabled
             );
+            prev |= p;
+            next |= n;
             if prev {
                 self.presentation_prev();
             }
@@ -3787,8 +3867,6 @@ impl App {
             // клавиши не прокручивают ленту или панели под курсором.
             ctx.input_mut(|i| {
                 for key in [
-                    egui::Key::ArrowLeft,
-                    egui::Key::ArrowRight,
                     egui::Key::PageUp,
                     egui::Key::PageDown,
                     egui::Key::Space,
@@ -4243,6 +4321,64 @@ mod tests {
         assert_eq!(app.show_control.active().unwrap().group_id, 7);
         assert_eq!(app.show_control.active().unwrap().material.name, NAME);
         assert_eq!(app.show_control.active().unwrap().target_slide, 3);
+    }
+
+    #[test]
+    fn operator_local_preview_and_arrows_work_without_group() {
+        let mut app = app();
+        app.session.items.push(Item {
+            id: 516,
+            name: "local.pdf".into(),
+            kind: "PDF".into(),
+            src: std::path::PathBuf::from("local.pdf"),
+            pdf: Some(std::path::PathBuf::from("local.pdf")),
+            pages: 4,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        app.apply(Cmd::Open { id: 516 });
+        assert!(app.show_control.active().is_none());
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events = vec![egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE
+        }];
+        let mut rendered = false;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                rendered = app.operator_local_current(ui, true);
+            });
+        });
+        assert!(rendered, "локальный слайд должен отображаться без группы");
+        assert_eq!(app.session.show.as_ref().unwrap().page, 1);
+    }
+
+    #[test]
+    fn operator_key_nav_does_not_handle_left_right() {
+        let right = [key_event(egui::Key::ArrowRight, false)];
+        assert_eq!(
+            operator_key_nav(&right, false, false, 1, Some(5)),
+            None,
+            "Left/Right обрабатываются общим presentation_arrows"
+        );
+        let ctrl_left = [egui::Event::Key {
+            key: egui::Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, ..Default::default() }
+        }];
+        assert_eq!(
+            operator_key_nav(&ctrl_left, false, false, 3, Some(5)),
+            None,
+            "Ctrl+стрелка не должна перелистывать слайд"
+        );
     }
 
     #[test]

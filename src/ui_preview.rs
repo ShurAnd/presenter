@@ -54,6 +54,42 @@ pub(crate) fn arrow_button(ui: &mut egui::Ui, dir: u8, enabled: bool) -> egui::R
     })
 }
 
+/// Одна и та же пара ◀/▶ под текущим превью: локальный показ и группа.
+/// Возвращает (нажата_назад, нажата_вперёд); маршрутизацию выполняет вызывающий.
+pub(crate) fn preview_nav_pair(
+    ui: &mut egui::Ui,
+    frame_w: f32,
+    prev_enabled: bool,
+    next_enabled: bool
+) -> (bool, bool) {
+    let mut prev = false;
+    let mut next = false;
+    ui.allocate_ui_with_layout(
+        egui::vec2(frame_w, 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let button_w = ((frame_w - gap) / 2.0).clamp(1.0, 36.0);
+            ui.add_space(((frame_w - 2.0 * button_w - gap) / 2.0).max(0.0));
+            let prev_resp = ui.add_enabled_ui(prev_enabled, |ui| {
+                ui.add_sized([button_w, 24.0], cbutton("◀", GRAY))
+                    .on_hover_text("Предыдущий слайд или шаг (Left)")
+            }).inner;
+            if prev_resp.clicked() {
+                prev = true;
+            }
+            let next_resp = ui.add_enabled_ui(next_enabled, |ui| {
+                ui.add_sized([button_w, 24.0], cbutton("▶", GRAY))
+                    .on_hover_text("Следующий слайд или шаг (Right)")
+            }).inner;
+            if next_resp.clicked() {
+                next = true;
+            }
+        },
+    );
+    (prev, next)
+}
+
 impl App {
     /// Превью у оператора: миниатюры предыдущего, текущего и следующего слайда.
     pub(crate) fn preview_bar(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
@@ -124,21 +160,18 @@ impl App {
                     self.media_marks(ui, cur, &view.media);
                     ui.add_space(2.0);
                     // Навигация локального показа строго под текущей миниатюрой.
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(frame_w, 24.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let gap = ui.spacing().item_spacing.x;
-                            let button_w = ((frame_w - gap) / 2.0).clamp(1.0, 36.0);
-                            ui.add_space(((frame_w - 2.0 * button_w - gap) / 2.0).max(0.0));
-                            if ui.add_sized([button_w, 24.0], cbutton("◀", GRAY)).on_hover_text("Назад (Left)").clicked() {
-                                self.presentation_prev();
-                            }
-                            if ui.add_sized([button_w, 24.0], cbutton("▶", GRAY)).on_hover_text("Вперёд (Right)").clicked() {
-                                self.presentation_next();
-                            }
-                        },
+                    let (prev, next) = preview_nav_pair(
+                        ui,
+                        frame_w,
+                        page > 0,
+                        page + 1 < view.pages
                     );
+                    if prev {
+                        self.presentation_prev();
+                    }
+                    if next {
+                        self.presentation_next();
+                    }
                 });
                 ui.add_space(GAP);
                 if page + 1 < view.pages {

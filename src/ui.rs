@@ -247,6 +247,43 @@ pub(crate) fn typed_digits(ctx: &egui::Context) -> (String, bool) {
     })
 }
 
+/// Потребляет одно обычное нажатие Left/Right. Возвращает -1/1.
+/// Модификаторы, автоповтор и текстовый ввод оставляют клавишу другим обработчикам.
+pub(crate) fn consume_presentation_arrow(ctx: &egui::Context) -> Option<i8> {
+    if ctx.wants_keyboard_input() || !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+        return None;
+    }
+    let direction = ctx.input(|i| {
+        if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.shift {
+            return None;
+        }
+        i.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key: egui::Key::ArrowLeft,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if *modifiers == egui::Modifiers::NONE => Some(-1),
+            egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if *modifiers == egui::Modifiers::NONE => Some(1),
+            _ => None
+        })
+    });
+    if direction.is_some() {
+        ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+        });
+    }
+    direction
+}
+
 /// Клавиши управления показом — общие для главного окна и сцены. Esc обрабатывает только сцена (`esc_press`).
 pub(crate) fn nav_keys(ctx: &egui::Context, view: &StateMsg, group_active: bool) -> Vec<Cmd> {
     use egui::Key;
@@ -1333,39 +1370,10 @@ impl App {
     /// Общая обработка Left/Right для всех окон: одна клавиша — одна команда.
     /// Текстовый ввод, модификаторы и автоповтор не перехватываются.
     pub(crate) fn handle_presentation_arrows(&mut self, ctx: &egui::Context) -> bool {
-        if ctx.wants_keyboard_input() || !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
-            return false;
-        }
         if self.show_control.active().is_none() && self.session.show.is_none() {
             return false;
         }
-        let direction = ctx.input(|i| {
-            if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.shift {
-                return None;
-            }
-            i.events.iter().find_map(|event| match event {
-                egui::Event::Key {
-                    key: egui::Key::ArrowLeft,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } if *modifiers == egui::Modifiers::NONE => Some(-1),
-                egui::Event::Key {
-                    key: egui::Key::ArrowRight,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } if *modifiers == egui::Modifiers::NONE => Some(1),
-                _ => None
-            })
-        });
-        let Some(direction) = direction else { return false };
-        ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
-            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
-        });
+        let Some(direction) = consume_presentation_arrow(ctx) else { return false };
         if direction < 0 {
             self.presentation_prev();
         } else {

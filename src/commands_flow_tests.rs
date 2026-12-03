@@ -1793,6 +1793,39 @@ fn press_presentation_arrow(app: &mut App, key: egui::Key) -> bool {
 }
 
 #[test]
+fn stage_screen_arrow_helper_consumes_plain_once_and_keeps_ctrl() {
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events = vec![egui::Event::Key {
+        key: egui::Key::ArrowRight,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE
+    }];
+    let (mut first, mut second) = (None, None);
+    let _ = ctx.run(raw, |ctx| {
+        first = consume_presentation_arrow(ctx);
+        second = consume_presentation_arrow(ctx);
+    });
+    assert_eq!(first, Some(1));
+    assert_eq!(second, None, "одно нажатие потребляется один раз");
+
+    let mut raw = egui::RawInput::default();
+    raw.modifiers = egui::Modifiers { ctrl: true, ..Default::default() };
+    raw.events = vec![egui::Event::Key {
+        key: egui::Key::ArrowRight,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: raw.modifiers
+    }];
+    let mut handled = Some(0);
+    let _ = ctx.run(raw, |ctx| handled = consume_presentation_arrow(ctx));
+    assert_eq!(handled, None, "Ctrl+стрелка остаётся для панорамирования");
+}
+
+#[test]
 fn presentation_arrows_route_group_first_and_one_press_one_step() {
     let mut group = test_app();
     group
