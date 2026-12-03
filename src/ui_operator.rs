@@ -2354,23 +2354,31 @@ impl App {
                     self.show_restore_all();
                 }
                 if !is_video {
-                    let desync = group.is_some_and(|group| {
-                        group
-                            .synced
-                            .is_none_or(|(synced, total)| synced != total)
-                            || group.participants.iter().any(|participant| {
-                                matches!(
-                                    participant.sync,
-                                    SlideSyncState::Pending | SlideSyncState::OutOfSync
-                                )
-                            })
-                    });
+                    let corrections = self.show_control.sync_correction_count();
+                    let desync = corrections > 0
+                        || group.is_some_and(|group| {
+                            group
+                                .synced
+                                .is_none_or(|(synced, total)| synced != total)
+                                || group.participants.iter().any(|participant| {
+                                    matches!(
+                                        participant.sync,
+                                        SlideSyncState::Pending | SlideSyncState::OutOfSync
+                                    )
+                                })
+                        });
                     let can_sync = group.is_some_and(|group| {
                         !group.closing
+                            && corrections > 0
                             && (group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
                                 || group.kind == Some(crate::material::MaterialKind::Image))
                     });
                     let sync_color = if desync { INSERT } else { BLUE };
+                    let sync_label = if corrections > 0 {
+                        format!("Синхронизировать ({corrections})")
+                    } else {
+                        "Синхронизировать".into()
+                    };
                     let image = group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Image));
                     let target_hint = if image {
                         "активному изображению; отсутствующие показы будут восстановлены"
@@ -2380,11 +2388,14 @@ impl App {
                         "целевому слайду; отсутствующие показы будут восстановлены"
                     };
                     if ui
-                        .add_enabled(can_sync, cbutton("Синхронизировать", sync_color))
-                        .on_hover_text(if desync {
-                            format!("Есть рассинхронизация: выровнять участников по {target_hint}")
+                        .add_enabled(can_sync, cbutton(&sync_label, sync_color))
+                        .on_hover_text(if corrections > 0 {
+                            format!("Доступная коррекция нужна {corrections} участникам")
+                        } else if desync {
+                            "Недоступные или неподтверждённые участники не получают команду; используйте «Восстановить показ» при необходимости"
+                                .to_string()
                         } else {
-                            format!("Выровнять участников по {target_hint}")
+                            format!("Все доступные участники уже выровнены по {target_hint}")
                         })
                         .clicked()
                     {

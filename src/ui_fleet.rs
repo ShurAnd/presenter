@@ -3424,9 +3424,16 @@ impl App {
         let mut next = || next_presentation_id();
         match self.show_control.synchronize(now, &mut next) {
             Ok(plan) => {
-                let count = plan.commands.len();
+                let count = plan.commands.len() + usize::from(plan.local_target.is_some());
+                let notice = plan.notice.clone();
                 self.dispatch_navigation_plan(plan);
-                self.ui.status = format!("Синхронизация и восстановление запрошены: {count} переходов");
+                if notice.is_none() {
+                    self.ui.status = if count == 0 {
+                        "Синхронизация: все доступные участники уже на целевой позиции".into()
+                    } else {
+                        format!("Синхронизация: отправлено корректирующих команд {count}")
+                    };
+                }
                 self.fleet_recovery_tick();
             }
             Err(error) => self.ui.status = error,

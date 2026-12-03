@@ -559,6 +559,62 @@ impl Participant {
                 || self.pending.as_ref().is_some_and(|p| p.error.is_some()))
     }
 
+    /// 7.6.4.4.1: нужна ли этому участнику именно доступная коррекция позиции.
+    /// `None` — команда не нужна или runtime нельзя безопасно корректировать
+    /// (Offline, не Shown, чужой материал, переключение режима). Неизвестная
+    /// позиция не считается синхронизированной и требует абсолютной коррекции.
+    fn sync_correction(
+        &self,
+        target: ShowPosition,
+        material: &FileMeta,
+        target_click: Option<i32>
+    ) -> Option<Option<i32>> {
+        if !self.online
+            || !self.slide_sync
+            || self.phase != PresentationPhase::Shown
+            || self.display_transition.is_some()
+            || self.actual_show_id != Some(self.show_id)
+            || !same_material(material, self.actual_material.as_ref())
+        {
+            return None;
+        }
+        let slide = target.index()?;
+        let click_target = target_click.filter(|_| {
+            self.animation_sync
+                && self.display_mode == DisplayMode::Native
+                && self.actual_display_mode != Some(DisplayMode::Raster)
+        });
+        let slide_ok = self.current_position == Some(ShowPosition::Indexed(slide));
+        let click_ok = match click_target {
+            None => true,
+            Some(-2) => {
+                self.current_click.is_some()
+                    && self.current_click == self.current_click_count
+            }
+            Some(click) => self.current_click == Some(click)
+        };
+        if slide_ok && click_ok {
+            return None;
+        }
+        let pending_correct = self.pending.as_ref().is_some_and(|pending| {
+            pending.target_slide == slide
+                && pending.target_click == click_target
+                && pending.error.is_none()
+        });
+        let pending_failed = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.error.is_some());
+        let inflight_correct = self.inflight.is_some_and(|(_, target_slide)| {
+            target_slide == slide
+                && (click_target.is_none() || self.inflight_click == click_target)
+        });
+        if pending_correct || (inflight_correct && !pending_failed) {
+            return None;
+        }
+        Some(click_target)
+    }
+
     /// Отправленный переход в другую позицию ещё может изменить слайд.
     fn conflicting_inflight(&self, target_slide: u32, target_click: Option<i32>) -> bool {
         self.inflight.is_some_and(|(_, target)| {
@@ -4404,6 +4460,10 @@ impl ShowCoordinator {
         }
     }
 
+    /// 7.6.4.4.1: ручная синхронизация проверяет всех участников, но
+    /// отправляет команды только тем, у кого подтверждена рассинхронизация.
+    /// Целевая позиция группы и сохранённый шаг не сбрасываются. Исправный
+    /// runtime не переоткрывается; отсутствующий runtime — задача Restore 8.8.
     pub fn synchronize(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
         {
             let active = self.active.as_ref().ok_or("нет активной группы показа")?;
@@ -4414,45 +4474,92 @@ impl ShowCoordinator {
         // Явная синхронизация — разрешённая ручная повторная попытка после
         // ошибки recovery/переключения. Самопроизвольного цикла здесь нет.
         self.reconcile_manual_modes(now);
-        if let Some((slide, click, count, _)) = self.consume_restore_click() {
-            let mut plan = self.change_target_click(
-                slide,
-                click,
-                count,
-                false,
-                true,
-                now,
-                next_operation,
-                None
-            )?;
-            plan.notice = Some(format!(
-                "Применён сохранённый шаг анимации {click} после восстановления"
-            ));
-            return Ok(plan);
-        }
-        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        let restore = self.pending_restore_click();
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         if active.kind == Some(MaterialKind::Image) {
-            let intent_seq = active.intent_seq.saturating_add(1);
-            let active = self.active.as_mut().expect("active checked");
-            active.intent_seq = intent_seq;
-            for participant in active.participants.values_mut() {
-                if participant.online && participant.agent_id != LOCAL_TARGET && participant.locally_closed {
-                    begin_return(participant, intent_seq);
-                }
-            }
+            // Изображение не имеет шаговой позиции; отсутствующий runtime
+            // восстанавливает Restore, а не Sync.
             return Ok(NavigationPlan::default());
         }
         if !active.kind.is_some_and(MaterialKind::supports_navigation) {
             return Err("материал не поддерживает синхронизацию позиции".into());
         }
-        let number = active.target_slide
-            .index()
-            .ok_or("целевая позиция неизвестна")?;
-        // Ручная синхронизация должна дойти до Agent даже если последняя
-        // известная позиция уже совпадает: чёрный экран PowerPoint сохраняет
-        // номер слайда, но не нормальное отображение. Локально закрытые показы
-        // восстанавливаются через тот же recovery, остальные участники не перезапускаются.
-        self.change_target(number, true, true, now, next_operation, None)
+        let mut plan = NavigationPlan::default();
+        if let Some((slide, click, count, _)) = restore {
+            active.target_slide = ShowPosition::Indexed(slide);
+            active.target_click = Some(click);
+            active.target_click_count = count;
+            active.restore_click = None;
+            plan.notice = Some(format!(
+                "Применён сохранённый шаг анимации {click} после восстановления"
+            ));
+        }
+        let target = active.target_slide;
+        let number = target.index().ok_or("целевая позиция неизвестна")?;
+        let target_click = active.target_click;
+        let material = active.material.clone();
+        active.intent_seq = active.intent_seq.saturating_add(1);
+        let mut corrected = false;
+        for participant in active.participants.values_mut() {
+            let Some(click) = participant.sync_correction(target, &material, target_click) else {
+                continue;
+            };
+            let operation_id = next_operation();
+            let timeout = if participant.display_mode == DisplayMode::Raster {
+                RASTER_CONFIRM_TIMEOUT
+            } else {
+                SLIDE_CONFIRM_TIMEOUT
+            };
+            participant.pending = Some(PendingSlide {
+                operation_id,
+                target_slide: number,
+                target_click: click,
+                sent: false,
+                accepted: false,
+                deadline: now + timeout,
+                error: None,
+                force: true
+            });
+            if participant.agent_id == LOCAL_TARGET {
+                plan.local_target = Some(number);
+                plan.local_click = click;
+            } else {
+                mark_inflight(participant);
+                plan.commands.push(SlideCommand {
+                    agent_id: participant.agent_id.clone(),
+                    session_id: participant.session_id,
+                    show_id: participant.show_id,
+                    operation_id,
+                    position: ShowPosition::Indexed(number),
+                    click_index: click
+                });
+            }
+            corrected = true;
+        }
+        if !corrected && plan.notice.is_none() {
+            plan.notice = Some("Все доступные участники уже на целевой позиции".into());
+        }
+        Ok(plan)
+    }
+
+    /// Сколько участников требуют именно доступной коррекции позиции.
+    /// Offline, чужой материал и незавершённые переходы сюда не входят.
+    pub fn sync_correction_count(&self) -> usize {
+        let Some(active) = self.active.as_ref() else { return 0 };
+        if active.closing {
+            return 0;
+        }
+        let target = active.target_slide;
+        let target_click = active.restore_click.or(active.target_click);
+        active
+            .participants
+            .values()
+            .filter(|participant| {
+                participant
+                    .sync_correction(target, &active.material, target_click)
+                    .is_some()
+            })
+            .count()
     }
 
     fn change_target(
@@ -7432,7 +7539,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_sync_forces_raster_goto_and_refreshes_confirmation() {
+    fn manual_sync_does_not_force_matching_raster_goto() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -7441,8 +7548,7 @@ mod tests {
         let mut next = || { id += 1; id };
         assert!(c.go_to(1, now, &mut next).unwrap().commands.is_empty());
         let sync = c.synchronize(now, &mut next).unwrap();
-        assert_eq!(sync.commands.len(), 1);
-        assert_eq!(sync.commands[0].position, ShowPosition::Indexed(1));
+        assert!(sync.commands.is_empty(), "Raster уже на целевом слайде");
     }
 
     #[test]
@@ -7908,8 +8014,9 @@ mod tests {
         assert_eq!(c.sync_summary(), Some((1, 2)));
         c.expire(now + Duration::from_secs(6));
         let plan = c.synchronize(now + Duration::from_secs(6), &mut next).unwrap();
-        assert_eq!(plan.commands.len(), 2, "ручная синхронизация заново отправляет и совпавшему участнику");
-        assert!(plan.commands.iter().all(|command| command.position == 2));
+        assert_eq!(plan.commands.len(), 1, "команда нужна только участнику с ошибкой/тайм-аутом");
+        assert_eq!(plan.commands[0].agent_id, "b");
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(2));
         for (index, command) in plan.commands.iter().enumerate() {
             c.on_status(
                 &command.agent_id,
@@ -8082,7 +8189,7 @@ mod tests {
         assert_eq!(participant.current_position, position(4));
         assert!(participant.pending.is_none());
         let sync = c.synchronize(now, &mut next).unwrap();
-        assert_eq!(sync.commands.len(), 2, "ручная синхронизация охватывает всех отставших");
+        assert_eq!(sync.commands.len(), 2, "оба участника с ошибкой/тайм-аутом требуют коррекции");
         assert!(sync.commands.iter().any(|command| command.agent_id == "a" && command.session_id == 2));
         let rejected_operation = c.active().unwrap().participants["b"].pending.as_ref().unwrap().operation_id;
         c.on_reject("b", 1, rejected_operation, "bad slide".into());
@@ -8243,12 +8350,12 @@ mod tests {
         let failed = plan.commands[3].clone();
         c.on_reject(&failed.agent_id, failed.session_id, failed.operation_id, "COM busy".into());
         let repair = c.synchronize(now, &mut next).unwrap();
-        assert_eq!(repair.commands.len(), 10, "ручная синхронизация охватывает всех участников");
+        assert_eq!(repair.commands.len(), 1, "команда только участнику с ошибкой");
         assert!(repair
             .commands
             .iter()
             .any(|command| command.agent_id == failed.agent_id));
-        for (index, command) in repair
+        for (index, command) in plan
             .commands
             .iter()
             .enumerate()
@@ -8260,7 +8367,12 @@ mod tests {
                 now,
             );
         }
-        assert_eq!(c.sync_summary(), Some((9, 10)));
+        c.on_status(
+            &failed.agent_id,
+            &status(failed.show_id, 2, repair.commands[0].operation_id, 40),
+            now,
+        );
+        assert_eq!(c.sync_summary(), Some((10, 10)));
         assert_eq!(c.close_active().close.len(), 10);
     }
 
@@ -8328,7 +8440,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_sync_forces_goto_even_when_position_matches() {
+    fn manual_sync_does_not_duplicate_matching_participant() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -8339,12 +8451,11 @@ mod tests {
             "обычный переход на совпадающую цель не дублируется"
         );
         let sync = c.synchronize(now, &mut next).unwrap();
-        assert_eq!(sync.commands.len(), 1, "ручная синхронизация всегда доходит до Agent");
-        assert_eq!(sync.commands[0].position, ShowPosition::Indexed(1));
+        assert!(sync.commands.is_empty(), "совпавшему участнику команда не нужна");
     }
 
     #[test]
-    fn manual_sync_forces_local_goto_even_when_position_matches() {
+    fn manual_sync_does_not_duplicate_matching_local_goto() {
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![local_seed(50)]);
         let now = Instant::now();
@@ -9581,8 +9692,9 @@ mod tests {
         c.on_status("b", &status(20, 1, 0, 1), now);
         c.on_status("a", &idle_without_file(10, 0, 2), now);
         let sync = c.synchronize(now, &mut next).unwrap();
-        assert_eq!(sync.commands.len(), 1);
-        assert_eq!(sync.commands[0].agent_id, "b", "чёрный экран остальных участников по-прежнему исправляется");
+        assert!(sync.commands.is_empty(), "обычная синхронизация не переоткрывает закрытый показ");
+        assert!(c.recovery_requests().is_empty());
+        c.restore_agent("a").unwrap();
         let requests = c.recovery_requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].agent_id, "a");
@@ -9609,6 +9721,7 @@ mod tests {
         images.on_status("a", &idle, now);
         let plan = images.synchronize(now, &mut next).unwrap();
         assert!(plan.commands.is_empty());
+        images.restore_agent("a").unwrap();
         let requests = images.recovery_requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].agent_id, "a");
@@ -9847,8 +9960,9 @@ mod tests {
         let mut next = || { id += 1; id };
         c.go_to(2, now, &mut next).unwrap();
         let plan = c.synchronize(now, &mut next).unwrap();
-        assert!(plan.commands.iter().all(|command| command.agent_id == "b"),
-            "работающий Raster B только получает GoTo");
+        assert!(plan.commands.is_empty(), "работающий Raster B уже получил GoTo; повтор не нужен");
+        assert!(c.recovery_requests().is_empty());
+        c.restore_agent("a").unwrap();
         let request = c.recovery_requests().pop().expect("Raster A возвращается");
         assert_eq!(request.agent_id, "a");
         assert_eq!(request.display_mode, DisplayMode::Raster);

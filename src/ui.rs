@@ -857,7 +857,21 @@ impl App {
                 if ui.add_enabled(group_active && !chairman_active, cbutton("▶", GRAY)).on_hover_text("Следующий слайд группы").clicked() {
                     self.show_next();
                 }
-                if ui.add_enabled(group_active, cbutton("Синхр.", BLUE)).on_hover_text("Синхронизировать группу").clicked() {
+                let corrections = self.show_control.sync_correction_count();
+                let sync_label = if corrections > 0 {
+                    format!("Синхр. ({corrections})")
+                } else {
+                    "Синхр.".into()
+                };
+                if ui
+                    .add_enabled(group_active && corrections > 0, cbutton(&sync_label, BLUE))
+                    .on_hover_text(if corrections > 0 {
+                        "Синхронизировать только отстающих участников"
+                    } else {
+                        "Все доступные участники уже на целевой позиции"
+                    })
+                    .clicked()
+                {
                     self.show_synchronize();
                 }
             }
