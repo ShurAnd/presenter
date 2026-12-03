@@ -602,3 +602,68 @@ AgentId, Controller завершился кодом 0 и закрыл тольк
   Native/Raster, старый Agent без `slide_animations`, неизвестная позиция,
   Offline, pending/inflight, повтор, локальный Controller, председатель,
   отсутствие повторного медиа, Restore 8.8 — целевые тесты PASS.
+
+## 7.6.4.1 — стабильная индикация передачи материалов
+
+- `sync::AgentConn` хранит `known` (SHA, подтверждённые в этой и прошлых
+  сессиях) отдельно от `files` (готовность текущей сессии). Offline переносит
+  `known` в `offline_known`; reconnect сохраняет его и запускает новый
+  FileOffer/Cached Verify. `KnownAgent` не содержит session_id и не считается
+  доказательством готовности.
+- `FileStatus` получил `known/online/recheck`, `MaterialAgentStatus` —
+  `known/online/recheck`; `Snapshot` — `online_agents`, `known_agents`,
+  `active_transfers`. Общий знаменатель не уменьшается при Offline, «готово»
+  остаётся текущей сессией, «получено ранее» — отдельным счётчиком.
+- Cached/FileReady добавляют known; NeedUpload, удаление материала, смена
+  SHA-256 и AgentRemoved инвалидируют его. Устаревшие session_id/transfer_id
+  игнорируются существующей проверкой response.
+- UI списка материалов показывает «получено … · готово …» и «проверка»,
+  фактический progress; 100 % не публикуется до Ready/проверки. Raster
+  использует тот же known-набор и сохраняет offline-участников в счётчиках.
+- Проверки: 24 Agent/8 известных/2 Offline, reconnect без потери known,
+  NeedUpload, удаление материала, AgentRemoved, старые session_id — PASS.
+
+## 7.6.4.2 — докачка файлов после обрыва
+
+- Совместимость: optional `AgentCapabilities.resume_transfer` и
+  `HelloAck/Registered.resume_transfer`; новый вариант
+  `FileOfferResult::Resume { offset }` отправляется только при согласии обеих
+  сторон. Старый Controller не объявляет capability, новый Agent начинает с
+  нуля; старый Agent получает обычный NeedUpload. Protocol 4 не менялся.
+- `Cache::begin` использует стабильное имя `<sha>.<size>.part`, а
+  `begin_resume` проверяет метаданные, обычный файл, зарезервированный размер,
+  непрерывный `received`, prefix-SHA и TTL. Offset не выводится из
+  `metadata.len()`; перед продолжением prefix перечитывается и хешируется в
+  cache worker.
+- `PartialMeta` хранит SHA-256, полный размер, непрерывное смещение, имя,
+  prefix-SHA и время. Sidecar пишется при checkpoint (4 МиБ/2 с) и при
+  временном закрытии сессии; частичные файлы учитываются в лимите кэша и
+  очищаются по TTL. Явная отмена/повреждение вызывают `discard`; Drop
+  сохраняет только пригодную часть.
+- Controller при Resume проверяет capability и `offset <= size`, передаёт
+  только хвост с новым transfer_id. Agent публикует объект лишь после полного
+  SHA-256; при несовпадении/повреждении часть удаляется, повтор начинается с
+  нуля. FileReady после потери подтверждения повторно проверяется как Cached.
+- Реальный loopback smoke: файл 3 276 800 байт, обрыв на 688 128 байт,
+  повторно передано 2 588 672 байта, объект совпал; отдельные unit-тесты
+  10/50/90 %, полностью записанная часть, поддельный offset, TTL, cancel.
+
+## 7.6.4.3 — управление сетевой нагрузкой
+
+- `ControllerSettings.max_parallel_transfers` (1–4, default 4) и
+  `transfer_rate_limit_mbit` (0 — без ограничения, единица Мбит/с) сохранены в
+  `fleet_settings.json`; UI «Сервер» применяет их к работающему sync без
+  перезапуска и сохраняет отдельной кнопкой.
+- `BandwidthLimiter` — общий token-reservation limiter всех worker-ов; при
+  лимите уменьшается размер блока (4/8/32 КиБ), поэтому управляющие сообщения
+  и Heartbeat не ждут мегабайтный блок. `SessionData` остаётся отдельным
+  ограниченным каналом, `select!` имеет `biased` и приоритет управляющих
+  событий/cancel/heartbeat над data. Уже идущие передачи при понижении лимита
+  не прерываются; новые не стартуют выше нового лимита.
+- Планировщик оставляет Raster один слот при наличии Raster-задач; обычные
+  материалы не занимают все слоты, Raster получает оставшийся. Повторные
+  ошибки не запускаются бесконечно без retry.
+- Проверки: параллельность 1→2→1 live, общий rate limiter, отмена, Raster
+  precedence, полный fleet suite — PASS. Задержка управляющих сообщений на
+  реальном Wi-Fi не измерялась (SKIP); локальный loopback не выдан за
+  испытание 24 планшетов.

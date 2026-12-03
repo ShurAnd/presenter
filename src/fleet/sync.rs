@@ -2096,6 +2096,439 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn next_offer(
+        receivers: &mut [tokio::sync::mpsc::Receiver<ControllerToAgent>],
+        timeout: Duration,
+    ) -> Option<(usize, u64)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            for (index, rx) in receivers.iter_mut().enumerate() {
+                match rx.try_recv() {
+                    Ok(ControllerToAgent::FileOffer { transfer_id, .. }) => {
+                        return Some((index, transfer_id));
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return None,
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn known_material_survives_offline_and_reconnect_until_reverified() {
+        let root = scratch("known_offline");
+        let file = root.join("deck.pptx");
+        let data = vec![9u8; 4096];
+        std::fs::write(&file, &data).unwrap();
+        let handle = Handle::start(Arc::new(|| {}));
+        handle.set_materials(vec![MaterialSource {
+            key: "i:1".into(),
+            name: "deck.pptx".into(),
+            path: file,
+        }]);
+        let mut receivers = Vec::new();
+        let mut data_receivers = Vec::new();
+        for index in 0..24usize {
+            let (ctrl, data_rx, _cancel) = agent_online_named(
+                &handle,
+                &format!("agent-{index}"),
+                index as u64 + 1,
+                true,
+                true,
+            );
+            receivers.push(ctrl);
+            data_receivers.push(data_rx);
+        }
+        for _ in 0..8 {
+            let (index, transfer_id) = next_offer(&mut receivers, Duration::from_secs(5))
+                .expect("FileOffer");
+            let _ = handle.sender().send(Input::Response {
+                agent_id: format!("agent-{index}"),
+                session_id: index as u64 + 1,
+                response: TransferResponse::OfferResult {
+                    transfer_id,
+                    result: FileOfferResult::Cached,
+                },
+            });
+        }
+        let snap = wait_ready_count(&handle, "i:1", 8);
+        assert_eq!(snap.capable_agents, 24);
+        assert_eq!(snap.known_agents, 24);
+        assert_eq!(snap.files["i:1"].total, 24);
+        assert_eq!(snap.files["i:1"].known, 8);
+        assert_eq!(snap.files["i:1"].online, 24);
+        // Остальные предложения в тесте не подтверждаем: сначала проверяем
+        // стабильную индикацию при двух offline, затем освобождаем слоты
+        // планировщика и проверяем возврат одного Agent.
+        let _ = handle.sender().send(Input::AgentOffline {
+            agent_id: "agent-0".into(),
+            session_id: 1,
+        });
+        let _ = handle.sender().send(Input::AgentOffline {
+            agent_id: "agent-1".into(),
+            session_id: 2,
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        let snap = handle.snapshot();
+        assert_eq!(snap.capable_agents, 24, "offline не уменьшает выбранную базу");
+        assert_eq!(snap.online_agents, 22);
+        assert_eq!(snap.files["i:1"].known, 8, "полученное ранее не теряется");
+        assert_eq!(snap.files["i:1"].ready, 6, "готовность текущей сессии отдельно");
+        assert_eq!(
+            snap.materials["i:1"].agents["agent-0"],
+            MaterialAgentStatus {
+                known: true,
+                ready: false,
+                online: false,
+                recheck: false,
+                error: None
+            }
+        );
+
+        for index in 0..24u64 {
+            let _ = handle.sender().send(Input::AgentOffline {
+                agent_id: format!("agent-{index}"),
+                session_id: if index == 0 { 1 } else if index == 1 { 2 } else { index + 1 },
+            });
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let snap = handle.snapshot();
+        assert_eq!(snap.files["i:1"].known, 8, "known переживает полный offline");
+        assert_eq!(snap.files["i:1"].ready, 0);
+        assert_eq!(snap.online_agents, 0);
+
+        // Возврат с новым session_id: историческое наличие остаётся, готовность
+        // появляется только после нового Cached.
+        let (ctrl, _data, _cancel) = agent_online_named(&handle, "agent-0", 100, true, true);
+        receivers[0] = ctrl;
+        std::thread::sleep(Duration::from_millis(150));
+        let snap = handle.snapshot();
+        assert_eq!(snap.files["i:1"].known, 8);
+        assert_eq!(snap.files["i:1"].ready, 0);
+        assert_eq!(snap.online_agents, 1);
+        assert_eq!(snap.files["i:1"].recheck, 0, "активная повторная проверка не считается unsynced");
+        let offer = recv_tokio(&mut receivers[0], Duration::from_secs(5))
+            .expect("повторный FileOffer");
+        let transfer_id = match offer {
+            ControllerToAgent::FileOffer { transfer_id, .. } => transfer_id,
+            other => panic!("ожидался FileOffer: {other:?}"),
+        };
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-0".into(),
+            session_id: 100,
+            response: TransferResponse::OfferResult {
+                transfer_id,
+                result: FileOfferResult::Cached,
+            },
+        });
+        let snap = wait_ready_count(&handle, "i:1", 1);
+        assert_eq!(snap.files["i:1"].known, 8);
+        assert_eq!(snap.files["i:1"].recheck, 0);
+
+        // Устаревший ответ старой сессии не меняет индикацию.
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-1".into(),
+            session_id: 2,
+            response: TransferResponse::OfferResult {
+                transfer_id: 999_999,
+                result: FileOfferResult::Cached,
+            },
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(handle.snapshot().files["i:1"].ready, 1);
+
+        // AgentRemoved освобождает историческое состояние.
+        let _ = handle.sender().send(Input::AgentRemoved {
+            agent_id: "agent-0".into(),
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let snap = handle.snapshot();
+        assert_eq!(snap.capable_agents, 23);
+        assert_eq!(snap.known_agents, 23);
+        assert_eq!(snap.files["i:1"].known, 7);
+        assert!(!snap.materials["i:1"].agents.contains_key("agent-0"));
+        drop(data_receivers);
+        let _ = handle.stop_async();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn need_upload_and_removed_material_clear_historical_presence() {
+        let root = scratch("known_invalidate");
+        let file = root.join("deck.pptx");
+        std::fs::write(&file, b"payload").unwrap();
+        let handle = Handle::start(Arc::new(|| {}));
+        handle.set_materials(vec![MaterialSource {
+            key: "i:1".into(),
+            name: "deck.pptx".into(),
+            path: file,
+        }]);
+        let (mut ctrl_rx, _data_rx, _cancel_rx) = agent_online(&handle);
+        let offer = recv_tokio(&mut ctrl_rx, Duration::from_secs(5)).expect("FileOffer");
+        let transfer_id = match offer {
+            ControllerToAgent::FileOffer { transfer_id, .. } => transfer_id,
+            other => panic!("ожидался FileOffer: {other:?}"),
+        };
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-test".into(),
+            session_id: 7,
+            response: TransferResponse::OfferResult {
+                transfer_id,
+                result: FileOfferResult::Cached,
+            },
+        });
+        assert_eq!(wait_ready(&handle, "i:1", 1).files["i:1"].known, 1);
+
+        // Новая сессия просит загрузку: старое подтверждение инвалидируется.
+        let _ = handle.sender().send(Input::AgentOffline {
+            agent_id: "agent-test".into(),
+            session_id: 7,
+        });
+        let (mut ctrl_rx, _data_rx, _cancel_rx) = agent_online_named(&handle, "agent-test", 8, true, true);
+        let offer = recv_tokio(&mut ctrl_rx, Duration::from_secs(5))
+            .expect("FileOffer после reconnect");
+        let transfer_id = match offer {
+            ControllerToAgent::FileOffer { transfer_id, .. } => transfer_id,
+            other => panic!("ожидался FileOffer: {other:?}"),
+        };
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-test".into(),
+            session_id: 8,
+            response: TransferResponse::OfferResult {
+                transfer_id,
+                result: FileOfferResult::NeedUpload,
+            },
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let snap = handle.snapshot();
+        assert_eq!(snap.files["i:1"].known, 0);
+        assert_eq!(snap.files["i:1"].ready, 0);
+
+        // Удаление материала из списка Controller очищает историю.
+        handle.set_materials(Vec::new());
+        std::thread::sleep(Duration::from_millis(100));
+        let snap = handle.snapshot();
+        assert!(snap.files.is_empty());
+        let _ = handle.stop_async();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manager_resumes_from_agent_offset_and_sends_only_the_tail() {
+        let root = scratch("resume_upload");
+        let file = root.join("deck.pptx");
+        let data: Vec<u8> = (0..(CHUNK_BYTES * 3 + 777)).map(|i| (i % 197) as u8).collect();
+        std::fs::write(&file, &data).unwrap();
+        let sha = crate::fleet::transfer::hex(&Sha256::digest(&data));
+        let handle = Handle::start(Arc::new(|| {}));
+        handle.set_materials(vec![MaterialSource {
+            key: "i:1".into(),
+            name: "deck.pptx".into(),
+            path: file,
+        }]);
+        let (mut ctrl_rx, mut data_rx, _cancel_rx) = agent_online(&handle);
+        let offer = recv_tokio(&mut ctrl_rx, Duration::from_secs(5)).expect("FileOffer");
+        let transfer_id = match offer {
+            ControllerToAgent::FileOffer { transfer_id, .. } => transfer_id,
+            other => panic!("ожидался FileOffer: {other:?}"),
+        };
+        let offset = (CHUNK_BYTES + 123) as u64;
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-test".into(),
+            session_id: 7,
+            response: TransferResponse::OfferResult {
+                transfer_id,
+                result: FileOfferResult::Resume { offset },
+            },
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = handle.snapshot();
+            if snap.files["i:1"].resumed_from == offset {
+                break;
+            }
+            assert!(Instant::now() < deadline, "смещение докачки не опубликовано: {snap:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut tail = Vec::new();
+        let mut finished = false;
+        while let Some(item) = recv_tokio(&mut data_rx, Duration::from_secs(5)) {
+            match item {
+                SessionData::Chunk(frame) => {
+                    let (id, chunk_offset, chunk) = decode_chunk(&frame).unwrap();
+                    assert_eq!(id, transfer_id);
+                    assert_eq!(chunk_offset, offset + tail.len() as u64);
+                    tail.extend_from_slice(chunk);
+                }
+                SessionData::Control(ControllerToAgent::FileFinish { transfer_id: id }) => {
+                    assert_eq!(id, transfer_id);
+                    finished = true;
+                    break;
+                }
+                SessionData::Control(other) => panic!("неожиданное сообщение: {other:?}"),
+            }
+        }
+        assert!(finished);
+        assert_eq!(tail, data[offset as usize..]);
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-test".into(),
+            session_id: 7,
+            response: TransferResponse::Ready { transfer_id, sha256: sha },
+        });
+        wait_ready(&handle, "i:1", 1);
+        let _ = handle.stop_async();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manager_rejects_resume_offset_beyond_file() {
+        let root = scratch("resume_invalid");
+        let file = root.join("deck.pptx");
+        std::fs::write(&file, b"payload").unwrap();
+        let handle = Handle::start(Arc::new(|| {}));
+        handle.set_materials(vec![MaterialSource {
+            key: "i:1".into(),
+            name: "deck.pptx".into(),
+            path: file,
+        }]);
+        let (mut ctrl_rx, mut data_rx, _cancel_rx) = agent_online(&handle);
+        let offer = recv_tokio(&mut ctrl_rx, Duration::from_secs(5)).expect("FileOffer");
+        let transfer_id = match offer {
+            ControllerToAgent::FileOffer { transfer_id, .. } => transfer_id,
+            other => panic!("ожидался FileOffer: {other:?}"),
+        };
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-test".into(),
+            session_id: 7,
+            response: TransferResponse::OfferResult {
+                transfer_id,
+                result: FileOfferResult::Resume { offset: 999 },
+            },
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(recv_tokio(&mut data_rx, Duration::from_millis(100)).is_none());
+        assert!(handle.snapshot().files["i:1"].failed > 0);
+        let _ = handle.stop_async();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bandwidth_limiter_is_bounded_and_cancel_aware() {
+        let limiter = BandwidthLimiter::new(125_000);
+        let cancel = AtomicBool::new(false);
+        assert!(limiter.wait(32 * 1024, &cancel));
+        let started = Instant::now();
+        assert!(limiter.wait(32 * 1024, &cancel));
+        assert!(started.elapsed() >= Duration::from_millis(180), "лимит не применён");
+        limiter.set_rate(0);
+        let started = Instant::now();
+        assert!(limiter.wait(32 * 1024, &cancel));
+        assert!(started.elapsed() < Duration::from_millis(100), "без лимита ожидание не нужно");
+        let cancelled = AtomicBool::new(true);
+        assert!(!limiter.wait(32 * 1024, &cancelled));
+    }
+
+    #[test]
+    fn parallel_limit_can_be_lowered_and_raised_live() {
+        let root = scratch("parallel_live");
+        let mut materials = Vec::new();
+        for index in 0..4u64 {
+            let path = root.join(format!("file-{index}.pptx"));
+            std::fs::write(&path, vec![index as u8; 2048]).unwrap();
+            materials.push(MaterialSource {
+                key: format!("i:{index}"),
+                name: format!("file-{index}.pptx"),
+                path,
+            });
+        }
+        let handle = Handle::start_with_limits(Arc::new(|| {}), 1, 0);
+        handle.set_materials(materials);
+        let mut receivers = Vec::new();
+        for index in 0..4usize {
+            receivers.push(agent_online_named(
+                &handle,
+                &format!("agent-{index}"),
+                index as u64 + 1,
+                true,
+                false,
+            ));
+        }
+        let active = |handle: &Handle| handle.snapshot().active_transfers;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while active(&handle) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(active(&handle), 1, "параллельность 1");
+        handle.set_network_limits(2, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while active(&handle) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(active(&handle), 2, "повышение лимита применяется без перезапуска");
+        handle.set_network_limits(1, 0);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(active(&handle), 2, "понижение не прерывает уже идущие передачи");
+        drop(receivers);
+        let _ = handle.stop_async();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manager_applies_global_rate_limit_to_upload() {
+        let root = scratch("rate_upload");
+        let file = root.join("deck.pptx");
+        let data: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 239) as u8).collect();
+        std::fs::write(&file, &data).unwrap();
+        let sha = crate::fleet::transfer::hex(&Sha256::digest(&data));
+        let handle = Handle::start_with_limits(Arc::new(|| {}), 1, 1);
+        handle.set_materials(vec![MaterialSource {
+            key: "i:1".into(),
+            name: "deck.pptx".into(),
+            path: file,
+        }]);
+        let (mut ctrl_rx, mut data_rx, _cancel_rx) = agent_online(&handle);
+        let offer = recv_tokio(&mut ctrl_rx, Duration::from_secs(5)).expect("FileOffer");
+        let transfer_id = match offer {
+            ControllerToAgent::FileOffer { transfer_id, .. } => transfer_id,
+            other => panic!("ожидался FileOffer: {other:?}"),
+        };
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-test".into(),
+            session_id: 7,
+            response: TransferResponse::OfferResult {
+                transfer_id,
+                result: FileOfferResult::NeedUpload,
+            },
+        });
+        let started = Instant::now();
+        let mut received = 0usize;
+        while let Some(item) = recv_tokio(&mut data_rx, Duration::from_secs(5)) {
+            match item {
+                SessionData::Chunk(frame) => received += decode_chunk(&frame).unwrap().2.len(),
+                SessionData::Control(ControllerToAgent::FileFinish { .. }) => break,
+                SessionData::Control(other) => panic!("неожиданное сообщение: {other:?}"),
+            }
+        }
+        assert_eq!(received, data.len());
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "глобальный лимит скорости не применён"
+        );
+        let _ = handle.sender().send(Input::Response {
+            agent_id: "agent-test".into(),
+            session_id: 7,
+            response: TransferResponse::Ready { transfer_id, sha256: sha },
+        });
+        wait_ready(&handle, "i:1", 1);
+        let _ = handle.stop_async();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn manager_stop_cancels_blocked_transfer_without_consumer() {
         let root = scratch("stop_blocked");

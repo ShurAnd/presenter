@@ -943,7 +943,11 @@ impl App {
         self.fleet.registry.clear();
         self.fleet.controller.results.clear();
         self.fleet.controller.selected.clear();
-        let sync = fleet::sync::Handle::start(wake.clone());
+        let sync = fleet::sync::Handle::start_with_limits(
+            wake.clone(),
+            self.fleet.controller.cfg.max_parallel_transfers,
+            self.fleet.controller.cfg.transfer_rate_limit_mbit,
+        );
         let sync_tx = sync.sender();
         self.fleet.controller.sync = Some(sync);
         self.raster.reset_transport();
@@ -5512,6 +5516,55 @@ impl App {
                     });
 
                     ui.add_space(8.0);
+                    ui_card().show(ui, |ui| {
+                        ui.label(RichText::new("Сетевые ограничения передачи").strong().size(14.0));
+                        ui.label(
+                            RichText::new(
+                                "Общий лимит Controller для всех Agent. 0 Мбит/с — без дополнительного ограничения."
+                            )
+                            .size(11.0)
+                            .color(ui_muted()),
+                        );
+                        let mut parallel = self.fleet.controller.cfg.max_parallel_transfers;
+                        let mut rate = self.fleet.controller.cfg.transfer_rate_limit_mbit;
+                        let mut changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Одновременных файлов на Agent:");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut parallel).range(1..=4).speed(1))
+                                .changed();
+                            ui.label("Скорость всех передач:");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut rate)
+                                        .range(0..=100_000)
+                                        .speed(1)
+                                        .suffix(" Мбит/с"),
+                                )
+                                .changed();
+                        });
+                        if changed {
+                            self.fleet.controller.cfg.max_parallel_transfers = parallel;
+                            self.fleet.controller.cfg.transfer_rate_limit_mbit = rate;
+                            if let Some(sync) = &self.fleet.controller.sync {
+                                sync.set_network_limits(parallel, rate);
+                            }
+                        }
+                        if ui.add(cbutton("Сохранить сетевые ограничения", BLUE)).clicked() {
+                            self.fleet.cfg.controller = self.fleet.controller.cfg.clone();
+                            match self.fleet.save_section(fleet::config::FleetSection::Controller) {
+                                Ok(()) => {
+                                    self.ui.status = "Сетевые ограничения сохранены".into();
+                                }
+                                Err(error) => {
+                                    self.ui.status =
+                                        format!("Не удалось сохранить сетевые ограничения: {error}");
+                                }
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
                     return;
                 }
                 if self.ui.fleet_page == 2 {
@@ -5536,8 +5589,18 @@ impl App {
                 let records: Vec<AgentRecord> = self.fleet.registry.agents().to_vec();
                 let sync_snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
                 if let Some(snapshot) = &sync_snapshot {
-                    let sending = snapshot.files.values().filter(|file| file.active).count();
-                    if sending > 0 { ui.label(format!("Передача материалов: {sending}")); }
+                    let sending = snapshot.active_transfers;
+                    if sending > 0 {
+                        ui.label(format!(
+                            "Передача материалов: {sending} · в сети: {}/{}",
+                            snapshot.online_agents, snapshot.known_agents
+                        ));
+                    } else if snapshot.known_agents > 0 {
+                        ui.label(format!(
+                            "Материалы: устройств в сети {}/{}",
+                            snapshot.online_agents, snapshot.known_agents
+                        ));
+                    }
                 }
                 for rec in records {
                     ui.add_space(4.0);
