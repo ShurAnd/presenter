@@ -1353,6 +1353,12 @@ impl App {
     /// позволит отправить Close конкретным show_id.
     fn fleet_recovery_continue_cleanup(&mut self, saved: fleet::recovery::SavedActiveShow) {
         let pending = saved.retired.len();
+        // Старые show_id не должны быть переиспользованы новым мероприятием
+        // даже после отката системного времени.
+        let max_id = saved
+            .group_id
+            .max(saved.retired.iter().map(|retired| retired.show_id).max().unwrap_or(0));
+        reserve_presentation_id_above(max_id);
         for retired in &saved.retired {
             self.show_control.restore_retired_show(
                 &retired.agent_id,
@@ -6735,9 +6741,15 @@ mod tests {
         assert_eq!(saved.retired.len(), 1, "обязательство закрытия сохранено");
         app.recovery_prompt = Some(saved);
         app.recovery_enabled = false;
+        let retired_show_id = app
+            .recovery_prompt
+            .as_ref()
+            .and_then(|saved| saved.retired.first().map(|retired| retired.show_id))
+            .unwrap_or(0);
         app.fleet_recovery_continue(true);
         assert!(app.show_control.active().is_none(), "Cleanup не создаёт активную группу");
         assert_eq!(app.show_control.retired().count(), 1);
+        assert!(next_presentation_id() > retired_show_id, "retired show_id зарезервирован");
         let _ = std::fs::remove_file(&path);
     }
 

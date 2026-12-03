@@ -456,6 +456,7 @@ impl Handle {
             next_transfer: 1,
             max_parallel,
             bandwidth: Arc::new(BandwidthLimiter::new(rate_bps)),
+            raster_turn: false,
             hash_tx: None,
             hash_join: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -568,6 +569,29 @@ fn request_cancel(agent: &mut AgentConn, transfer_id: u64, reason: &str) {
     });
 }
 
+/// 7.6.4.5/3.2: порядок проходов и лимит обычных материалов. При
+/// max_parallel=1 проходы чередуются, чтобы Raster не голодал; при этом
+/// raster pass выполняется даже после заполнения normal limit.
+fn schedule_plan(
+    raster_waiting: bool,
+    max_parallel: usize,
+    raster_turn: &mut bool
+) -> (usize, [bool; 2]) {
+    let normal_limit = if raster_waiting {
+        max_parallel.saturating_sub(1).max(1)
+    } else {
+        max_parallel
+    };
+    let order = if max_parallel <= 1 && raster_waiting {
+        let order = if *raster_turn { [true, false] } else { [false, true] };
+        *raster_turn = !*raster_turn;
+        order
+    } else {
+        [false, true]
+    };
+    (normal_limit, order)
+}
+
 struct Manager {
     rx: Receiver<Input>,
     tx: Sender<Input>,
@@ -580,6 +604,7 @@ struct Manager {
     next_transfer: u64,
     max_parallel: usize,
     bandwidth: Arc<BandwidthLimiter>,
+    raster_turn: bool,
     hash_tx: Option<Sender<HashJob>>,
     hash_join: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -1310,15 +1335,27 @@ impl Manager {
         agent_ids.sort();
         // Обычные материалы не занимают последний слот, если есть Raster-задачи:
         // это не позволяет потоку PNG голодать. Raster использует все слоты.
-        let normal_limit = if self.raster_tasks.is_empty() {
-            self.max_parallel
-        } else {
-            self.max_parallel.saturating_sub(1).max(1)
-        };
-        for raster_pass in [false, true] {
+        let raster_waiting = self.agents.iter().any(|(agent_id, agent)| {
+            agent.raster_capable
+                && self.raster_tasks.iter().any(|task| {
+                    task.targets
+                        .as_ref()
+                        .is_none_or(|targets| targets.contains(agent_id.as_str()))
+                        && matches!(
+                            agent.raster_files.get(&task.key),
+                            None | Some(RasterFileState { state: FileState::Unknown, .. })
+                        )
+                })
+        });
+        let (normal_limit, order) =
+            schedule_plan(raster_waiting, self.max_parallel, &mut self.raster_turn);
+        for raster_pass in order {
             let limit = if raster_pass { self.max_parallel } else { normal_limit };
             if active_count >= limit {
-                break;
+                if raster_pass {
+                    break;
+                }
+                continue;
             }
             for agent_id in &agent_ids {
                 if active_count >= limit {

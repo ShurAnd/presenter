@@ -238,7 +238,7 @@ pub struct CacheObject {
 /// записанное непрерывное смещение, а не `metadata.len()` зарезервированного
 /// `.part` (файл заранее расширен до полного размера).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct PartialMeta {
+pub(crate) struct PartialMeta {
     version: u32,
     sha256: String,
     size: u64,
@@ -285,6 +285,25 @@ fn write_partial_meta(path: &Path, meta: &PartialMeta) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
     std::fs::rename(&tmp, path)
         .map_err(|error| format!("не удалось опубликовать частичные метаданные: {error}"))
+}
+
+/// 7.6.4.5/3.3: checkpoint выполняется в cache worker, а не в сетевом цикле.
+#[derive(Clone, Debug)]
+pub(crate) struct PartialCheckpoint {
+    pub part: PathBuf,
+    pub sidecar: PathBuf,
+    pub meta: PartialMeta,
+}
+
+pub(crate) fn write_partial_checkpoint(checkpoint: &PartialCheckpoint) -> Result<(), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&checkpoint.part)
+        .map_err(|error| format!("не удалось открыть часть для checkpoint: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("не удалось сохранить часть на диск: {error}"))?;
+    write_partial_meta(&checkpoint.sidecar, &checkpoint.meta)
 }
 
 pub type SharedCache = Arc<std::sync::Mutex<Cache>>;
@@ -801,26 +820,21 @@ impl Cache {
             preserve: true,
             checkpoint_offset: 0,
             checkpoint_at: Instant::now(),
+            pending_checkpoint: None,
         })
     }
 
     /// Открыть сохранённую часть для докачки. Возвращает `None`, если
     /// метаданные/файл непригодны (тогда безопасно начать с нуля).
-    pub fn begin_resume(
-        &mut self,
-        sha: &str,
-        size: u64,
-        name: &str
-    ) -> Result<Option<Incoming>, String> {
+    /// Быстрые пути и метаданные пригодной части без чтения/хеширования
+    /// префикса. Длительная работа выполняется вне блокировки Cache.
+    pub(crate) fn partial_parts(&self, sha: &str, size: u64) -> Option<(PathBuf, PathBuf, PartialMeta)> {
         if size > self.max_file || !plain_dir(&self.incoming) {
-            return Ok(None);
+            return None;
         }
         let sha = sha.to_ascii_lowercase();
-        let (part_path, sidecar) = partial_paths(&self.incoming, &sha, size);
-        let Some(meta) = read_partial_meta(&sidecar) else {
-            let _ = std::fs::remove_file(&sidecar);
-            return Ok(None);
-        };
+        let (part, sidecar) = partial_paths(&self.incoming, &sha, size);
+        let meta = read_partial_meta(&sidecar)?;
         let ttl_ms = PARTIAL_TTL.as_millis().min(u128::from(u64::MAX)) as u64;
         let age = now_unix_ms().saturating_sub(meta.updated_at_unix_ms);
         let valid = meta.sha256.eq_ignore_ascii_case(&sha)
@@ -828,54 +842,28 @@ impl Cache {
             && meta.received > 0
             && meta.received <= size
             && age <= ttl_ms
-            && plain_file(&part_path)
-            && std::fs::metadata(&part_path).is_ok_and(|file| file.len() == size);
-        if !valid {
-            let _ = std::fs::remove_file(&part_path);
+            && plain_file(&part)
+            && std::fs::metadata(&part).is_ok_and(|file| file.len() == size);
+        if valid {
+            Some((part, sidecar, meta))
+        } else {
+            let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(&sidecar);
+            None
+        }
+    }
+
+    #[allow(dead_code)] // тесты и будущий офлайн-импорт; worker использует partial_parts
+    pub fn begin_resume(
+        &mut self,
+        sha: &str,
+        size: u64,
+        name: &str
+    ) -> Result<Option<Incoming>, String> {
+        let Some((part, sidecar, meta)) = self.partial_parts(sha, size) else {
             return Ok(None);
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&part_path)
-            .map_err(|error| format!("не удалось открыть частичную копию: {error}"))?;
-        // Восстанавливаем SHA-256-состояние перечитыванием сохранённого префикса.
-        // Это выполняется в cache worker, не в GUI/сетевом цикле.
-        let mut hasher = Sha256::new();
-        let mut left = meta.received;
-        let mut buffer = vec![0u8; 256 * 1024];
-        while left > 0 {
-            let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
-            file.read_exact(&mut buffer[..want])
-                .map_err(|error| format!("не удалось перечитать частичную копию: {error}"))?;
-            hasher.update(&buffer[..want]);
-            left -= want as u64;
-        }
-        if !meta.prefix_sha256.is_empty()
-            && !hex(&hasher.clone().finalize()).eq_ignore_ascii_case(&meta.prefix_sha256)
-        {
-            drop(file);
-            let _ = std::fs::remove_file(&part_path);
-            let _ = std::fs::remove_file(&sidecar);
-            return Ok(None);
-        }
-        file.seek(SeekFrom::Start(meta.received))
-            .map_err(|error| format!("не удалось продолжить частичную копию: {error}"))?;
-        Ok(Some(Incoming {
-            part: Some(part_path),
-            sidecar,
-            file: Some(file),
-            hasher,
-            received: meta.received,
-            sha,
-            size,
-            name: meta_name(name),
-            ext: safe_ext(name),
-            preserve: true,
-            checkpoint_offset: meta.received,
-            checkpoint_at: Instant::now(),
-        }))
+        };
+        Incoming::resume_from(part, sidecar, meta, name)
     }
 
     fn save_index(&self) -> Result<(), String> {
@@ -980,6 +968,7 @@ pub struct Incoming {
     preserve: bool,
     checkpoint_offset: u64,
     checkpoint_at: Instant,
+    pending_checkpoint: Option<PartialCheckpoint>,
 }
 
 impl Incoming {
@@ -987,11 +976,55 @@ impl Incoming {
         self.received
     }
 
+    pub(crate) fn resume_from(
+        part: PathBuf,
+        sidecar: PathBuf,
+        meta: PartialMeta,
+        name: &str
+    ) -> Result<Option<Incoming>, String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part)
+            .map_err(|error| format!("не удалось открыть частичную копию: {error}"))?;
+        let mut hasher = Sha256::new();
+        let mut left = meta.received;
+        let mut buffer = vec![0u8; 256 * 1024];
+        while left > 0 {
+            let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
+            file.read_exact(&mut buffer[..want])
+                .map_err(|error| format!("не удалось перечитать частичную копию: {error}"))?;
+            hasher.update(&buffer[..want]);
+            left -= want as u64;
+        }
+        if !meta.prefix_sha256.is_empty()
+            && !hex(&hasher.clone().finalize()).eq_ignore_ascii_case(&meta.prefix_sha256)
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&sidecar);
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(meta.received))
+            .map_err(|error| format!("не удалось продолжить частичную копию: {error}"))?;
+        Ok(Some(Incoming {
+            part: Some(part),
+            sidecar,
+            file: Some(file),
+            hasher,
+            received: meta.received,
+            sha: meta.sha256,
+            size: meta.size,
+            name: meta_name(name),
+            ext: safe_ext(name),
+            preserve: true,
+            checkpoint_offset: meta.received,
+            checkpoint_at: Instant::now(),
+            pending_checkpoint: None,
+        }))
+    }
+
     fn checkpoint(&mut self) -> Result<(), String> {
-        let Some(file) = self.file.as_mut() else { return Ok(()) };
-        file.flush()
-            .and_then(|_| file.sync_data())
-            .map_err(|error| format!("не удалось сохранить частичную копию: {error}"))?;
         let meta = PartialMeta {
             version: PARTIAL_VERSION,
             sha256: self.sha.clone(),
@@ -1001,10 +1034,20 @@ impl Incoming {
             prefix_sha256: hex(&self.hasher.clone().finalize()),
             updated_at_unix_ms: now_unix_ms(),
         };
-        write_partial_meta(&self.sidecar, &meta)?;
+        if let Some(part) = self.part.clone() {
+            self.pending_checkpoint = Some(PartialCheckpoint {
+                part,
+                sidecar: self.sidecar.clone(),
+                meta,
+            });
+        }
         self.checkpoint_offset = self.received;
         self.checkpoint_at = Instant::now();
         Ok(())
+    }
+
+    pub(crate) fn take_checkpoint(&mut self) -> Option<PartialCheckpoint> {
+        self.pending_checkpoint.take()
     }
 
     /// Явно отказаться от частичной копии (отмена/повреждение).

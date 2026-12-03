@@ -17,7 +17,7 @@ use super::protocol::{
     INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
 };
 use super::raster::{RasterSlideMetadata, RasterSlideQuery};
-use super::transfer::{decode_chunk, verify_object_file, Incoming, SharedCache};
+use super::transfer::{decode_chunk, verify_object_file, Incoming, PartialCheckpoint, SharedCache};
 use super::tls;
 use crate::jlog;
 use futures_util::{SinkExt, StreamExt};
@@ -488,6 +488,7 @@ enum CacheJob {
         size: u64,
         name: String,
     },
+    Checkpoint(PartialCheckpoint),
     Resolve {
         file: FileMeta,
         reply: std::sync::mpsc::Sender<Result<PathBuf, String>>,
@@ -634,10 +635,22 @@ fn cache_worker(
                     session_id, transfer_id, sha, result,
                 });
             }
+            CacheJob::Checkpoint(checkpoint) => {
+                if let Err(error) = super::transfer::write_partial_checkpoint(&checkpoint) {
+                    jlog!("[FleetAgent] CHECKPOINT_FAIL reason={error}");
+                }
+            }
             CacheJob::Resume { session_id, transfer_id, sha, size, name } => {
-                let result = {
-                    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-                    c.begin_resume(&sha, size, &name)
+                let parts = {
+                    let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    c.partial_parts(&sha, size)
+                };
+                let result = match parts {
+                    Some((part, sidecar, meta)) => {
+                        // Длительное перечитывание префикса не держит Cache mutex.
+                        Incoming::resume_from(part, sidecar, meta, &name)
+                    }
+                    None => Ok(None),
                 };
                 let _ = results.send(CacheResult::Resume {
                     session_id,
@@ -1475,7 +1488,7 @@ async fn run_once(
         Err(f) => return fail(f, trusted),
     };
     let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video, mut controller_resume_transfer) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer } => {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _ } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
@@ -1625,7 +1638,7 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _ }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_slide_animations &= slide_animations;
@@ -2144,6 +2157,13 @@ async fn run_once(
                                 match state.incoming.append(offset, chunk) {
                                     Ok(()) => {
                                         state.last_activity = Instant::now();
+                                        if let Some(checkpoint) = state.incoming.take_checkpoint() {
+                                            if let Some(jobs) = &cache_jobs {
+                                                if jobs.send(CacheJob::Checkpoint(checkpoint)).is_err() {
+                                                    jlog!("[FleetAgent] CHECKPOINT_QUEUE_CLOSED transfer={}", state.transfer_id);
+                                                }
+                                            }
+                                        }
                                         let size = state.size;
                                         let pct = if size == 0 {
                                             99
@@ -2608,6 +2628,7 @@ fn capabilities() -> AgentCapabilities {
         chairman_ack: true,
         chairman_video: true,
         resume_transfer: true,
+        absolute_click: true,
         remote_show_materials: vec![
             crate::material::MaterialKind::PowerPoint,
             crate::material::MaterialKind::Pdf,
