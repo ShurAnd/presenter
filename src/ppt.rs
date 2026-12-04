@@ -1421,10 +1421,17 @@ enum DocumentState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // классификация используется проверками и будущими путями
 enum DocumentProbeError {
     Missing,
     Busy,
     Other,
+}
+
+/// Только подтверждённая потеря документа или процесса разрешает завершить
+/// показ. Busy и Unknown сохраняют runtime и повторяются ограниченно.
+fn poll_confirms_end(document: DocumentState, pid: u32, process_alive: bool) -> bool {
+    document == DocumentState::Closed || (pid != 0 && !process_alive)
 }
 
 fn document_state_from_probe<T>(probe: Result<T, DocumentProbeError>) -> DocumentState {
@@ -1461,6 +1468,34 @@ fn end_guard_release_confirmed(show_released: bool, preview_released: bool) -> b
 
 fn restart_may_kill(pid: u32, owned: bool, visible_user_documents: usize) -> bool {
     pid != 0 && owned && visible_user_documents == 0
+}
+
+/// Процесс PowerPoint ещё существует. Используется только как один из
+/// признаков при проверке runtime: завершение процесса подтверждает потерю
+/// документа, но временная ошибка COM сама по себе — нет.
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == 259;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
+
+#[cfg(not(windows))]
+fn process_alive(_pid: u32) -> bool {
+    false
 }
 
 /// Итог ожидания старого моста. Закрытие канала/выход потока без сигнала
@@ -1676,6 +1711,19 @@ mod placement_tests {
         assert_eq!(document_state_from_probe::<()>(Err(DocumentProbeError::Missing)), DocumentState::Closed);
         assert_eq!(document_state_from_probe::<()>(Err(DocumentProbeError::Busy)), DocumentState::Unknown);
         assert_eq!(document_state_from_probe::<()>(Err(DocumentProbeError::Other)), DocumentState::Unknown);
+    }
+
+    #[test]
+    fn only_confirmed_document_or_process_loss_ends_poll_runtime() {
+        use super::{poll_confirms_end, DocumentState};
+        assert!(poll_confirms_end(DocumentState::Closed, 42, true));
+        assert!(poll_confirms_end(DocumentState::Unknown, 42, false));
+        assert!(!poll_confirms_end(DocumentState::Unknown, 42, true));
+        assert!(!poll_confirms_end(DocumentState::Alive, 42, true));
+        assert!(
+            !poll_confirms_end(DocumentState::Unknown, 0, false),
+            "неизвестный PID не доказывает завершение процесса"
+        );
     }
 
     #[test]
@@ -2718,7 +2766,7 @@ mod com {
 #[cfg(windows)]
 mod bridge {
     use super::com::{self, i, s, Disp, R};
-    use super::{now_ms, slideshow_window_for_process, document_state_from_probe, Ctx, DocumentProbeError, DocumentState, IsWindow, Media, PptEvent, Req};
+    use super::{now_ms, poll_confirms_end, process_alive, slideshow_window_for_process, document_state_from_probe, Ctx, DocumentProbeError, DocumentState, IsWindow, Media, PptEvent, Req, SlideshowCloseState, SlideshowIdentity};
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -2755,12 +2803,41 @@ mod bridge {
     /// необязательные Saved/media_report и отложенные экспорты.
     const NAV_DIAGNOSTICS_IDLE: Duration = Duration::from_millis(120);
 
+    /// После скольких подряд неудачных опросов сообщать PPT_RUNTIME_LOST.
+    /// Само по себе это число не завершает показ без подтверждения документа.
+    const RUNTIME_LOST_AFTER_FAILURES: u8 = 5;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PollState {
+        Healthy,
+        Busy,
+        DocumentUnknown,
+        WindowMissing,
+        RuntimeLost,
+    }
+
+    #[derive(Clone)]
+    enum DocumentLookup {
+        Found(Disp),
+        Absent,
+        Unknown(String),
+    }
+
     struct Bridge<'a> {
         ctx: &'a Ctx,
         sid: u64,
         app: Option<Disp>,
         pres: Option<Disp>,
         win: Option<Disp>,
+        /// Полный путь управляемого документа: по нему документ ищется заново
+        /// после потери COM-ссылки, без захвата чужих презентаций.
+        doc_path: Option<PathBuf>,
+        doc_name: String,
+        poll_failures: u8,
+        poll_state: PollState,
+        last_poll_code: Option<i32>,
+        runtime_lost_reported: bool,
+        end_confirmed: bool,
         total: usize,
         /// Размер слайда в пунктах.
         size: (f64, f64),
@@ -2804,6 +2881,13 @@ mod bridge {
                 app: None,
                 pres: None,
                 win: None,
+                doc_path: None,
+                doc_name: String::new(),
+                poll_failures: 0,
+                poll_state: PollState::Healthy,
+                last_poll_code: None,
+                runtime_lost_reported: false,
+                end_confirmed: false,
                 total: 0,
                 size: (4.0, 3.0),
                 cursor: 3,
@@ -2975,6 +3059,21 @@ mod bridge {
             self.ctx
                 .local_preview_released
                 .store(value, Ordering::SeqCst);
+        }
+
+        /// Предпросмотр одалживал Presentation показа. После подтверждённой
+        /// потери runtime ссылку и флаг освобождения нельзя оставлять старыми.
+        fn release_borrowed_preview(&mut self) {
+            if self.preview_active_show {
+                self.preview = None;
+                self.preview_generation = 0;
+                self.preview_total = 0;
+                self.preview_size = (4.0, 3.0);
+                self.preview_owned = false;
+                self.preview_active_show = false;
+                self.set_preview_released(true);
+                self.set_local_preview_released(true);
+            }
         }
 
         /// Выполнить COM Activate и сообщить о фактическом завершении вызова.
@@ -3592,21 +3691,195 @@ mod bridge {
             }
         }
 
+        fn reset_poll_state(&mut self) {
+            if self.poll_state != PollState::Healthy {
+                crate::jlog!(
+                    "[PptRuntime] PPT_STATE_RECOVERED gen={} pid={} hwnd={:#x}",
+                    self.sid,
+                    self.ctx.pid.load(Ordering::SeqCst),
+                    self.win
+                        .as_ref()
+                        .and_then(|win| win.int("HWND").ok())
+                        .map_or(0, |hwnd| hwnd as isize)
+                );
+            }
+            self.poll_failures = 0;
+            self.poll_state = PollState::Healthy;
+            self.last_poll_code = None;
+            self.runtime_lost_reported = false;
+        }
+
+        /// Подтверждённое завершение: документ закрыт, процесс завершён или
+        /// управляемый документ отсутствует в успешно прочитанной коллекции.
+        /// Только этот путь имеет право выдать PptEvent::Ended.
+        fn confirm_end(&mut self, reason: &str) {
+            if self.end_confirmed {
+                return;
+            }
+            self.end_confirmed = true;
+            let gen = self.sid;
+            let pid = self.ctx.pid.load(Ordering::SeqCst);
+            let hwnd = self
+                .win
+                .as_ref()
+                .and_then(|win| win.int("HWND").ok())
+                .map_or(0, |hwnd| hwnd as isize);
+            let name = self.doc_name.clone();
+            crate::jlog!(
+                "[PptRuntime] PPT_END_CONFIRMED gen={gen} pid={pid} hwnd={hwnd:#x} file={name} reason={reason}"
+            );
+            // Освобождаем только ссылки этого runtime. Чужие документы
+            // PowerPoint и процесс не трогаем.
+            self.emit_for(gen, PptEvent::Ended);
+            self.pres = None;
+            self.win = None;
+            self.doc_path = None;
+            self.doc_name.clear();
+            self.sid = 0;
+            self.exp = None;
+            self.mslide = -1;
+            self.mlist.clear();
+            self.mlast = None;
+            self.merror = None;
+            self.release_borrowed_preview();
+            self.set_local_show_released(true);
+        }
+
+        /// Ошибка COM-опроса. Временная ошибка, busy, неизвестное состояние
+        /// документа или пропавшее окно не являются завершением показа.
+        fn handle_command_error(&mut self, poll: bool, kind: &str, error: &windows::core::Error) {
+            let pid = self.ctx.pid.load(Ordering::SeqCst);
+            let hwnd = self
+                .win
+                .as_ref()
+                .and_then(|win| win.int("HWND").ok())
+                .map_or(0, |hwnd| hwnd as isize);
+            let doc_state = Self::probe_document(self.pres.as_ref());
+            let process_alive = pid != 0 && process_alive(pid);
+            let identity = SlideshowIdentity::capture(hwnd);
+            let window_state = identity
+                .as_ref()
+                .map_or(SlideshowCloseState::Gone, |identity| {
+                    identity.close_state(&self.doc_name)
+                });
+            let window_missing = matches!(
+                window_state,
+                SlideshowCloseState::Gone | SlideshowCloseState::Reused
+            );
+            let rediscovered = if window_missing && pid != 0 && !self.doc_name.is_empty() {
+                slideshow_window_for_process(pid, &self.doc_name)
+            } else {
+                0
+            };
+            let code = error.code().0;
+            let state = if com::is_busy(error) {
+                PollState::Busy
+            } else if doc_state == DocumentState::Closed {
+                PollState::Healthy
+            } else if pid != 0 && !process_alive {
+                PollState::Healthy
+            } else if window_missing {
+                PollState::WindowMissing
+            } else {
+                PollState::DocumentUnknown
+            };
+            if self.last_poll_code != Some(code) || self.poll_state != state {
+                crate::jlog!(
+                    "[PptRuntime] PPT_POLL_FAILED gen={} pid={pid} hwnd={hwnd:#x} kind={kind} hresult=0x{code:08X} method={} doc={doc_state:?} window={window_state:?} process_alive={process_alive} file={} error={}",
+                    self.sid,
+                    error
+                        .message()
+                        .split(':')
+                        .next()
+                        .unwrap_or("COM")
+                        .trim(),
+                    self.doc_name,
+                    error.message()
+                );
+            }
+            self.last_poll_code = Some(code);
+            if state == PollState::Busy {
+                self.poll_state = PollState::Busy;
+                self.poll_failures = 0;
+                return;
+            }
+
+            // Ошибка навигационной команды не доказывает завершение: даже
+            // окончательное решение принимает следующий опрос.
+            if !poll {
+                return;
+            }
+
+            // Подтверждённые основания завершения.
+            if poll_confirms_end(doc_state, pid, process_alive) {
+                let reason = if doc_state == DocumentState::Closed {
+                    "document_closed"
+                } else {
+                    "process_gone"
+                };
+                self.confirm_end(reason);
+                return;
+            }
+
+            self.poll_failures = self.poll_failures.saturating_add(1);
+            let mut next_state = state;
+            if self.poll_failures >= RUNTIME_LOST_AFTER_FAILURES {
+                next_state = PollState::RuntimeLost;
+            }
+            if next_state != self.poll_state {
+                if rediscovered != 0 {
+                    crate::jlog!(
+                        "[PptRuntime] PPT_WINDOW_REDISCOVERED gen={} pid={pid} old_hwnd={hwnd:#x} hwnd={rediscovered:#x}",
+                        self.sid
+                    );
+                }
+                match next_state {
+                    PollState::DocumentUnknown => crate::jlog!(
+                        "[PptRuntime] PPT_STATE_UNKNOWN gen={} pid={pid} hwnd={hwnd:#x} failures={} doc={doc_state:?} file={}",
+                        self.sid,
+                        self.poll_failures,
+                        self.doc_name
+                    ),
+                    PollState::WindowMissing => crate::jlog!(
+                        "[PptRuntime] PPT_WINDOW_MISSING gen={} pid={pid} hwnd={hwnd:#x} failures={} doc={doc_state:?} rediscovered={rediscovered:#x} file={}",
+                        self.sid,
+                        self.poll_failures,
+                        self.doc_name
+                    ),
+                    PollState::RuntimeLost if !self.runtime_lost_reported => {
+                        self.runtime_lost_reported = true;
+                        crate::jlog!(
+                            "[PptRuntime] PPT_RUNTIME_LOST gen={} pid={pid} hwnd={hwnd:#x} failures={} doc={doc_state:?} process_alive={process_alive} file={}",
+                            self.sid,
+                            self.poll_failures,
+                            self.doc_name
+                        );
+                    }
+                    _ => {}
+                }
+                self.poll_state = next_state;
+            }
+        }
+
         /// Команда показу (`None` — опрос). После неё — позиция и видео на слайде.
         fn command(&mut self, req: Option<Req>) {
             let Some(win) = self.win.clone() else { return };
-            if let Err(_e) = self.command_inner(&win, req) {
-                // PowerPoint мог быть просто занят; показ окончен, только если его окна больше нет.
-                let alive = match self.app.as_ref().map(|a| a.obj("SlideShowWindows").and_then(|w| w.int("Count"))) {
-                    Some(Ok(n)) => n > 0,
-                    Some(Err(e)) => com::is_busy(&e),
-                    None => false,
-                };
-                if !alive {
-                    self.emit(PptEvent::Ended);
-                    self.win = None;
-                    self.close_show();
-                }
+            let poll = req.is_none();
+            let kind = match &req {
+                None => "poll",
+                Some(Req::Next) => "next",
+                Some(Req::Prev) => "prev",
+                Some(Req::Goto(_)) => "goto",
+                Some(Req::GotoClick { .. }) => "goto_click",
+                Some(Req::GotoClickAbsolute { .. }) => "goto_click_absolute",
+                Some(Req::Media(..)) => "media",
+                Some(Req::MediaPoll) => "media_poll",
+                Some(Req::Cursor(_)) => "cursor",
+                _ => "other",
+            };
+            match self.command_inner(&win, req) {
+                Ok(()) => self.reset_poll_state(),
+                Err(error) => self.handle_command_error(poll, kind, &error),
             }
         }
 
