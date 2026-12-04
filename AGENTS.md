@@ -224,6 +224,9 @@ PowerPoint по командам Controller.
 - `docs/design/STAGE8_11_FIX2_PROGRESS.md` — FIX №2: GotoCompleted и быстрая
   навигация, приоритет COM-очереди, стабильное JPG-превью, упрощённая панель
   материалов и фон под часами/таймером Agent.
+- `docs/design/STAGE8_11_FIX3_PROGRESS.md` — FIX №3: fast path COM-навигации,
+  отложенные Saved/media_report/экспорты, timeout без бесконечного expected и
+  закрытие фоновой сцены Agent двойным Escape/двойным щелчком.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
   передача и manifest 7.IMG.2, RasterRuntime и протокол 7.IMG.3, индивидуальные
   режимы и переходы 7.IMG.4, проверки и точки интеграции 7.IMG.5.
@@ -240,6 +243,17 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №6 FIX №3 устраняет оставшуюся задержку встроенного PowerPoint:
+  `command_inner` сначала выполняет переход, читает позицию/шаг и отправляет
+  GotoCompleted, а `Presentation.Saved`, `media_report`, `PreviewExport` и
+  `MediaPoll` откладываются до 120 мс тишины priority-очереди. `expected`
+  освобождают только GotoCompleted/ошибка/timeout; `Pos` больше не очищает
+  выполняемую операцию и pending. Timeout снимает ожидание и запускает сверку,
+  сохраняя одну последнюю цель. Фон Agent без материала закрывается существующим
+  двойным Escape и двойным щелчком; Controller получает совместимый
+  `SceneStatus` (`operation_id=0`) и не считает скрытый фон подтверждённым.
+  Реальный визуальный smoke и численные замеры — **SKIP** по ограничению
+  автоматизации. Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены.
 - Пакет №6 FIX №2 устраняет пятисекундные задержки операторской навигации:
   успешный GotoCompleted завершает одну COM-операцию, timeout только
   диагностируется, навигация и Close идут в priority-очередь существующего COM

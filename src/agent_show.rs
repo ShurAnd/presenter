@@ -374,6 +374,8 @@ pub(crate) struct AgentShow {
     /// Подтверждение applied откладывается до фактического освобождения
     /// прежнего материала и готовности сцены.
     pending_scene_ack: Option<PendingSceneAck>,
+    /// Локально закрытая фоновая сцена, о которой нужно сообщить Controller.
+    scene_closed_notice: Option<(u64, SceneState)>,
     /// Удалённый Close/сцена оставляют фон; локальный Escape возвращает
     /// управляющее окно Agent.
     keep_stage_after_close: bool,
@@ -418,6 +420,8 @@ impl AgentShow {
             operation_id,
             scene,
         });
+        self.scene_closed_notice = None;
+        self.esc_at = None;
         self.keep_stage_after_close = true;
         self.stage_visible = true;
         self.stage_sent = false;
@@ -454,6 +458,42 @@ impl AgentShow {
 
     pub(crate) fn scene_state(&self) -> Option<SceneState> {
         self.scene.clone()
+    }
+
+    /// Самостоятельный фон без материала и без часов/таймера. Именно его
+    /// закрывают двойной Escape и двойной щелчок.
+    fn background_scene_active(&self) -> bool {
+        self.stage_visible
+            && self.current.is_none()
+            && self.finishing.is_none()
+            && self.queued_open.is_none()
+            && self.scene.as_ref().is_none_or(|scene| scene.kind == SceneKind::Background)
+    }
+
+    /// Забрать уведомление о локальном закрытии фона для Controller.
+    pub(crate) fn take_scene_closed_notice(&mut self) -> Option<(u64, SceneState)> {
+        self.scene_closed_notice.take()
+    }
+
+    /// Единый путь закрытия самостоятельного фона: двойной Escape и двойной
+    /// щелчок. Материал и часы/таймер сюда не попадают.
+    fn close_background_scene(&mut self) {
+        if !self.background_scene_active() {
+            return;
+        }
+        let revision = self.scene_revision.max(1);
+        let scene = self.scene.clone().unwrap_or(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision,
+        });
+        self.scene_closed_notice = Some((revision, scene));
+        self.pending_scene_ack = None;
+        self.scene = None;
+        self.keep_stage_after_close = false;
+        self.clear_stage();
+        self.dirty = true;
+        jlog!("[AgentShow] BACKGROUND_CLOSED_LOCAL revision={revision}");
     }
 
     /// Сцена фактически активна: материал освобождён и окно сцены видимо.
@@ -883,6 +923,7 @@ impl AgentShow {
             scene_received: Instant::now(),
             scene_revision: 0,
             pending_scene_ack: None,
+            scene_closed_notice: None,
             keep_stage_after_close: false,
         }
     }
@@ -1401,6 +1442,8 @@ impl AgentShow {
         // актуальной целью.
         self.scene = None;
         self.pending_scene_ack = None;
+        self.scene_closed_notice = None;
+        self.esc_at = None;
         self.keep_stage_after_close = false;
         self.stage_visible = true;
         match MaterialKind::from_name(&file.name) {
@@ -1447,6 +1490,8 @@ impl AgentShow {
     ) {
         self.scene = None;
         self.pending_scene_ack = None;
+        self.scene_closed_notice = None;
+        self.esc_at = None;
         self.keep_stage_after_close = false;
         self.stage_visible = true;
         if MaterialKind::from_name(&file.name) != Some(MaterialKind::PowerPoint) {
@@ -2090,6 +2135,8 @@ impl AgentShow {
                 finishing.close_posted = false;
             }
             self.close_finishing();
+        } else if self.background_scene_active() {
+            self.close_background_scene();
         }
     }
 
@@ -2621,7 +2668,7 @@ impl AgentShow {
         }
         self.stage_window(ctx);
         self.hold_show_windows(ctx);
-        ppt::grab_esc(self.current.is_some());
+        ppt::grab_esc(self.current.is_some() || self.background_scene_active());
         if self.current.is_some()
             || self.finishing.is_some()
             || self.queued_open.is_some()
@@ -3852,6 +3899,10 @@ impl AgentShow {
             .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
         let sent = self.stage_sent;
         let previous_top = self.stage_top;
+        // Двойной щелчок закрывает только самостоятельный фон; активный
+        // материал, часы и таймер сохраняют прежнее поведение.
+        let background_close_allowed = self.background_scene_active();
+        let mut background_double_click = false;
         let mut close = false;
         let bg = self.bg.as_ref().map(background::Background::texture);
         let pdf_gen = self.current.as_ref().filter(|current| current.kind == MaterialKind::Pdf)
@@ -4018,6 +4069,16 @@ impl AgentShow {
                         scene_repaint = Some(crate::screen::draw_clock(ui.painter(), rect));
                     }
                 }
+                if background_close_allowed {
+                    let response = ui.interact(
+                        rect,
+                        ui.id().with("agent-background-close"),
+                        egui::Sense::click()
+                    );
+                    if response.double_clicked() {
+                        background_double_click = true;
+                    }
+                }
             });
         });
         self.stage_sent = true;
@@ -4059,6 +4120,8 @@ impl AgentShow {
         }
         if close {
             self.close_local();
+        } else if background_double_click {
+            self.close_background_scene();
         }
     }
 
@@ -4190,6 +4253,136 @@ mod tests {
     fn test_queue(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
         let kind = MaterialKind::from_name(&file.name).unwrap();
         show.queue_open(operation_id, show_id, kind, file, dummy_resolve(), false);
+    }
+
+    #[test]
+    fn background_requires_two_escape_and_normal_interval() {
+        let mut show = empty_show();
+        show.scene = Some(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 7,
+        });
+        show.scene_revision = 7;
+        show.stage_visible = true;
+        show.esc();
+        assert!(show.stage_visible, "одно нажатие не закрывает фон");
+        show.esc();
+        assert!(!show.stage_visible, "второе нажатие закрывает фон");
+        assert!(show.scene.is_none());
+        assert!(!show.keep_stage_after_close);
+        assert!(show.scene_closed_notice.is_some(), "нужно уведомить Controller");
+        assert!(show.esc_at.is_none());
+
+        let mut late = empty_show();
+        late.scene = Some(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 8,
+        });
+        late.stage_visible = true;
+        late.esc();
+        late.esc_at = Some(Instant::now() - DOUBLE_ESC - Duration::from_millis(1));
+        late.esc();
+        assert!(late.stage_visible, "позднее второе нажатие начинает новый отсчёт");
+    }
+
+    #[test]
+    fn background_double_click_uses_same_close_path_and_clock_stays() {
+        let mut show = empty_show();
+        show.scene = Some(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 9,
+        });
+        show.scene_revision = 9;
+        show.stage_visible = true;
+        show.close_background_scene();
+        assert!(!show.stage_visible);
+        assert!(show.scene_closed_notice.take().is_some());
+
+        // Фон после удалённого Close может не иметь SceneState — это тот же
+        // самостоятельный фон для двойного Escape/щелчка.
+        let mut plain = empty_show();
+        plain.stage_visible = true;
+        plain.esc();
+        plain.esc();
+        assert!(!plain.stage_visible);
+        assert!(plain.scene_closed_notice.take().is_some());
+
+        let mut clock = empty_show();
+        clock.scene = Some(SceneState {
+            kind: SceneKind::Clock,
+            timer: None,
+            revision: 10,
+        });
+        clock.scene_revision = 10;
+        clock.stage_visible = true;
+        assert!(!clock.background_scene_active());
+        clock.esc();
+        clock.esc();
+        assert!(clock.stage_visible, "часы не закрываются двойным Escape");
+        assert!(clock.scene.is_some());
+
+        let timer = crate::fleet::protocol::SceneTimer {
+            countdown: false,
+            total: 10,
+            elapsed_ms: 0,
+            running: false,
+            revision: 11,
+        };
+        clock.scene = Some(SceneState {
+            kind: SceneKind::Timer,
+            timer: Some(timer),
+            revision: 11,
+        });
+        clock.scene_revision = 11;
+        clock.esc_at = None;
+        clock.esc();
+        clock.esc();
+        assert!(clock.stage_visible, "таймер сохраняет прежнее поведение");
+    }
+
+    #[test]
+    fn active_material_escape_keeps_existing_close_path() {
+        let mut show = empty_show();
+        let mut active = current(1, 10, file("a.pdf", 'a'));
+        active.open_started = true;
+        show.current = Some(active);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.stage_visible = true;
+        show.esc();
+        show.esc();
+        assert!(show.scene_closed_notice.is_none(), "это не фон без материала");
+        assert!(
+            show.current.as_ref().is_none_or(|current| current.closing),
+            "активный материал проходит прежний close_local"
+        );
+    }
+
+    #[test]
+    fn new_scene_or_material_resets_background_escape_sequence() {
+        let mut show = empty_show();
+        show.stage_visible = true;
+        show.scene = Some(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 12,
+        });
+        show.scene_revision = 12;
+        show.esc();
+        assert!(show.esc_at.is_some());
+        show.apply_scene(
+            13,
+            SceneState {
+                kind: SceneKind::Background,
+                timer: None,
+                revision: 13,
+            },
+        )
+        .unwrap();
+        assert!(show.esc_at.is_none(), "новая сцена сбрасывает ожидание");
     }
 
     #[test]

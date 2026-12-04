@@ -30,6 +30,8 @@ pub(crate) struct RemoteSceneTarget {
     pub operation_id: u64,
     pub confirmed: Option<SceneState>,
     pub pending: bool,
+    /// Фон закрыт локально на Agent; новая явная команда сцены снимает флаг.
+    pub locally_closed: bool,
     pub error: Option<String>,
     /// Отложенная сверка после reconnect: даёт Agent время сообщить своё
     /// фактическое состояние до лишней команды.
@@ -3794,6 +3796,7 @@ impl App {
                 operation_id: scene.revision,
                 confirmed: None,
                 pending: capable,
+                locally_closed: false,
                 error,
                 reconnect_at: None,
             },
@@ -3866,6 +3869,11 @@ impl App {
             .and_then(|remote| remote.targets.get_mut(agent_id))
         {
             target.reconnect_at = None;
+        }
+        // Локально закрытый фон не воскрешаем после reconnect. Новая явная
+        // команда сцены создаёт обычную цель и снимает этот запрет.
+        if target.locally_closed {
+            return;
         }
         // Материал имеет приоритет только для своих участников. Сцена на
         // остальных устройствах должна восстанавливаться независимо.
@@ -3944,7 +3952,7 @@ impl App {
             );
             return;
         };
-        if operation_id < target.operation_id {
+        if operation_id != 0 && operation_id < target.operation_id {
             jlog!(
                 "[FleetController] STALE_SCENE_REVISION agent={agent_id} operation={operation_id} current={}",
                 target.operation_id
@@ -3965,6 +3973,21 @@ impl App {
         // Agent мог ответить раньше, чем Controller успел обновить target.
         target.session_id = session_id;
         target.reconnect_at = None;
+        if operation_id == 0 && !accepted && !applied && error.is_none() {
+            // Совместимое уведомление нового Agent: фон закрыт локально.
+            // operation_id=0 не пересекается с реальными ревизиями сцены;
+            // старый Controller считает его устаревшим и не меняет состояние.
+            target.confirmed = None;
+            target.pending = false;
+            target.error = None;
+            target.locally_closed = true;
+            jlog!(
+                "[FleetController] SCENE_LOCAL_CLOSED agent={agent_id} session={session_id} operation={operation_id}"
+            );
+            let summary = remote.summary();
+            self.ui.status = summary;
+            return;
+        }
         if let Some(error) = error {
             target.error = Some(error);
             target.pending = false;
@@ -7158,6 +7181,36 @@ mod tests {
     }
 
     #[test]
+    fn local_background_close_clears_confirmation_and_is_not_reconciled() {
+        let mut app = crate::commands::flow_tests::test_app();
+        let scene = scene_timer(100, 1_000, false);
+        app.scene_command(scene.clone(), vec![("a".into(), 2)]);
+        app.apply_scene_status("a", 2, 100, true, true, scene.clone(), None);
+        assert!(app.remote_scene.as_ref().unwrap().targets["a"].confirmed.is_some());
+
+        // Совместимое уведомление нового Agent: accepted=false, applied=false,
+        // error=None. Скрытый фон больше не считается подтверждённым.
+        app.apply_scene_status("a", 2, 0, false, false, scene.clone(), None);
+        let target = &app.remote_scene.as_ref().unwrap().targets["a"];
+        assert!(target.confirmed.is_none());
+        assert!(target.locally_closed);
+        assert!(!target.pending);
+        assert_eq!(app.remote_scene.as_ref().unwrap().summary(), "Таймер: 0/1");
+
+        // Reconnect не воскрешает локально закрытый фон.
+        app.scene_reconcile_agent("a", 2);
+        app.scene_reconcile_tick(Instant::now() + Duration::from_secs(1));
+        let target = &app.remote_scene.as_ref().unwrap().targets["a"];
+        assert!(target.locally_closed);
+        assert!(target.error.is_none());
+
+        // Новая явная команда снова разрешает показ фона.
+        let next = scene_timer(101, 1_000, false);
+        app.scene_command(next, vec![("a".into(), 2)]);
+        assert!(!app.remote_scene.as_ref().unwrap().targets["a"].locally_closed);
+    }
+
+    #[test]
     fn scene_scope_handles_24_agents_and_ignores_outside_status() {
         let mut app = crate::commands::flow_tests::test_app();
         let scene = SceneState {
@@ -7202,6 +7255,7 @@ mod tests {
             operation_id: 300,
             confirmed: None,
             pending: false,
+            locally_closed: false,
             error: None,
             reconnect_at: None,
         };

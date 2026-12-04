@@ -228,6 +228,19 @@ impl AgentApp {
                     None,
                 );
             }
+            if let Some((_revision, scene)) = self.show.take_scene_closed_notice() {
+                // Совместимое уведомление: accepted=false, applied=false без
+                // ошибки означает локальное закрытие фона. Старый Controller
+                // проигнорирует его как отсутствие подтверждения.
+                agent.publish_scene_status(
+                    agent.current_session(),
+                    0,
+                    false,
+                    false,
+                    scene,
+                    None,
+                );
+            }
         }
         let mut n = 0;
         while n < 64 {
