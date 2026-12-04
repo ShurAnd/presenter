@@ -303,6 +303,16 @@ const CONTROLLER_INITIAL_WIDTH: f32 =
     crate::ui_operator::OPERATOR_WIDE_MIN_WIDTH + 52.0 + 20.0 + 8.0;
 const CONTROLLER_INITIAL_HEIGHT: f32 = 700.0;
 
+/// Движок PDF на старте: Controller всегда сначала пробует PDFium, Agent
+/// сохраняет свою политику.
+fn startup_pdf_engine(mode: fleet::AppMode, saved: &str) -> &str {
+    if mode == fleet::AppMode::Controller {
+        "pdfium"
+    } else {
+        saved
+    }
+}
+
 /// Вписать начальный размер в рабочую область, не выходя за её края.
 fn fit_initial_size(
     preferred: egui::Vec2,
@@ -1216,8 +1226,27 @@ impl App {
         let ctx = ctx.clone();
         let esc_ctx = ctx.clone();
         let render_ctx = ctx.clone();
-        let renderer = Renderer::new(out_tx.clone(), move || render_ctx.request_repaint(), &cfg.pdf_engine);
-        let pdf_preview = pdf_preview::PdfPreview::new(&cfg.pdf_engine);
+        // Владелец требует PDFium при обычном запуске оператора. Сохранённое
+        // значение Hayro не должно этому мешать; ручной выбор остаётся
+        // доступным в настройках текущего сеанса. Agent не затрагивается.
+        let requested_pdf = startup_pdf_engine(mode, &cfg.pdf_engine);
+        let renderer = Renderer::new(
+            out_tx.clone(),
+            move || render_ctx.request_repaint(),
+            requested_pdf,
+        );
+        let actual_pdf = renderer.engine().as_str();
+        if requested_pdf == "pdfium" && actual_pdf != "pdfium" {
+            jlog!(
+                "[PDF] PDFium недоступен при запуске; используется Hayro: {}",
+                renderer.pdfium_error().unwrap_or("причина не указана")
+            );
+        } else {
+            jlog!("[PDF] движок при запуске: {actual_pdf}");
+        }
+        // Предпросмотр обязан использовать тот же фактический движок, а не
+        // повторно запрошенный PDFium, который мог не загрузиться.
+        let pdf_preview = pdf_preview::PdfPreview::new(actual_pdf);
         let (srv_tx, srv_rx) = channel();
         let (mirror_tx, mirror_rx) = channel();
         let (cli_tx, cli_rx) = channel();

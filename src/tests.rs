@@ -818,6 +818,20 @@ fn controller_shutdown_is_idempotent_and_seen_by_focus_policy() {
 }
 
 #[test]
+fn controller_startup_forces_pdfium_and_agent_keeps_saved_engine() {
+    assert_eq!(
+        startup_pdf_engine(fleet::AppMode::Controller, "hayro"),
+        "pdfium",
+        "сохранённый Hayro не мешает требованию владельца"
+    );
+    assert_eq!(
+        startup_pdf_engine(fleet::AppMode::Agent, "hayro"),
+        "hayro",
+        "политика PDF-движка Agent не меняется"
+    );
+}
+
+#[test]
 fn controller_initial_width_reaches_operator_wide_layout() {
     assert!(
         CONTROLLER_INITIAL_WIDTH - 52.0 - 20.0 >= ui_operator::OPERATOR_WIDE_MIN_WIDTH,
