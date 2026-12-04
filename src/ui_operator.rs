@@ -1121,6 +1121,7 @@ impl App {
         });
         let video = (active.kind == Some(crate::material::MaterialKind::Video))
             .then(|| video_counts(&participants));
+        let (display_click, display_count) = self.show_control.display_animation_step();
         Some(GroupView {
             group_id: active.group_id,
             material: active.material.name.clone(),
@@ -1128,15 +1129,9 @@ impl App {
             kind: active.kind,
             target: active.target_slide.index().unwrap_or(0),
             total: active.total_slides,
-            target_click: active.target_click,
+            target_click: display_click,
             restore_click: active.restore_click,
-            click_count: active.target_click_count.or_else(|| {
-                let target = active.target_slide;
-                participants
-                    .iter()
-                    .find(|participant| participant.actual == Some(target))
-                    .and_then(|participant| participant.click_count)
-            }),
+            click_count: display_count,
             media: participants
                 .iter()
                 .find(|participant| participant.agent_id == LOCAL_TARGET)

@@ -814,6 +814,15 @@ fn operator_target_matches(
         && operator_click_matches(command.click, click, count)
 }
 
+/// Прогнозируемый target_click не может быть больше подтверждённого
+/// ClickCount текущего слайда. None остаётся неизвестным, а не нулём.
+fn normalize_animation_click(click: Option<i32>, count: Option<i32>) -> Option<i32> {
+    match (click, count) {
+        (Some(click), Some(count)) if click >= 0 && count >= 0 && click > count => Some(count),
+        _ => click,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OperatorRuntime {
     pub group_id: u64,
@@ -840,6 +849,14 @@ pub struct OperatorRuntime {
     /// Последняя позиция, для которой уже записано диагностическое событие
     /// ожидания COM. Одинаковые кадры не создают повторяющуюся строку.
     position_log: Option<(Option<u32>, Option<i32>)>,
+    /// Подтверждённо недопустимая цель (slide, click, фактический ClickCount).
+    /// Не повторяется, пока фактическое состояние не изменится или оператор не
+    /// задаст новое намерение.
+    suppressed: Option<(u32, Option<i32>, Option<i32>)>,
+    /// Фактическая позиция в момент постановки expected; нужна, чтобы отличить
+    /// полезный последовательный шаг от повторного отсутствия прогресса.
+    actual_at_send: Option<(Option<u32>, Option<i32>, Option<i32>)>,
+    mismatch_attempts: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -4045,7 +4062,7 @@ impl ShowCoordinator {
             });
             return AnimationStepState::Step {
                 slide: target_slide,
-                click,
+                click: normalize_animation_click(Some(click), count).unwrap_or(click),
                 count
             };
         }
@@ -4079,6 +4096,32 @@ impl ShowCoordinator {
             click,
             count
         }
+    }
+
+    /// Компактное отображаемое состояние шага: недопустимый target_click
+    /// (например, 1 при ClickCount=0) не должен попадать в GUI.
+    pub fn display_animation_step(&self) -> (Option<i32>, Option<i32>) {
+        let Some(active) = self.active.as_ref() else {
+            return (None, None);
+        };
+        let count = active.target_click_count.or_else(|| {
+            let slide = active.target_slide;
+            active
+                .participants
+                .values()
+                .filter(|participant| {
+                    participant.online
+                        && participant.display_mode == DisplayMode::Native
+                        && participant.animation_sync
+                        && participant.current_position == Some(slide)
+                })
+                .filter_map(|participant| participant.current_click_count)
+                .max()
+        });
+        (
+            normalize_animation_click(active.target_click, count),
+            count,
+        )
     }
 
     fn pending_restore_click(&self) -> Option<(u32, i32, Option<i32>, bool)> {
@@ -4395,6 +4438,7 @@ impl ShowCoordinator {
                 .total_slides
                 .is_some_and(|total| number > total)
             || click < -2
+            || (click >= 0 && click_count.is_some_and(|count| count >= 0 && click > count))
         {
             return Err("целевая позиция анимации вне допустимого диапазона".into());
         }
@@ -4807,6 +4851,8 @@ impl ShowCoordinator {
         let mut plan = NavigationPlan::default();
         if exclude_agent != Some(OPERATOR_RUNTIME_ID) {
             if let Some(runtime) = active.operator_runtime.as_mut() {
+                runtime.suppressed = None;
+                runtime.mismatch_attempts = 0;
                 let command = OperatorCommand {
                     operation_id: next_operation(),
                     slide: number,
@@ -6254,8 +6300,40 @@ impl ShowCoordinator {
             last_completed: None,
             timeout_reported: false,
             position_log: None,
+            suppressed: None,
+            actual_at_send: None,
+            mismatch_attempts: 0,
         });
         true
+    }
+
+    /// Привести цель шага к подтверждённому ClickCount текущего слайда.
+    /// `None` не считается нулём; при подтверждённом нуле недопустимый шаг
+    /// 1/0 превращается в 0/0 и больше не отправляется как абсолютная
+    /// коррекция. Логируется только изменение.
+    fn normalize_active_animation_target(&mut self, slide: Option<u32>, count: Option<i32>) {
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(slide) = slide.filter(|slide| *slide > 0) else { return };
+        if active.target_slide != ShowPosition::Indexed(slide) {
+            return;
+        }
+        let Some(count) = count.filter(|count| *count >= 0) else { return };
+        let old_click = active.target_click;
+        let old_count = active.target_click_count;
+        if let Some(click) = normalize_animation_click(old_click, Some(count)) {
+            if old_click.is_some_and(|old| old >= 0 && old > count) {
+                jlog!(
+                    "[ShowCoordinator] ANIMATION_TARGET_INVALID slide={slide} requested={old_click:?} count={count} corrected={click}"
+                );
+            }
+            active.target_click = Some(click);
+        }
+        if old_count != Some(count) {
+            jlog!(
+                "[ShowCoordinator] ANIMATION_COUNT_CHANGED slide={slide} old={old_count:?} new={count}"
+            );
+            active.target_click_count = Some(count);
+        }
     }
 
     pub fn on_operator_position(
@@ -6267,6 +6345,7 @@ impl ShowCoordinator {
         click_index: Option<i32>,
         click_count: Option<i32>
     ) -> bool {
+        self.normalize_active_animation_target(slide, click_count);
         let Some(active) = self.active.as_mut() else { return false };
         let Some(runtime) = active.operator_runtime.as_mut() else { return false };
         if runtime.show_id != show_id
@@ -6277,6 +6356,20 @@ impl ShowCoordinator {
         }
         let previous = (runtime.current_slide, runtime.current_click);
         let observed = (slide.filter(|slide| *slide > 0), click_index);
+        if previous != observed {
+            runtime.mismatch_attempts = 0;
+        }
+        if let Some((suppressed_slide, _, suppressed_count)) = runtime.suppressed {
+            if observed.0 != Some(suppressed_slide) || click_count != suppressed_count {
+                runtime.suppressed = None;
+                jlog!(
+                    "[ShowCoordinator] ANIMATION_SEQUENCE_CANCELLED show={show_id} slide={} observed={:?}/{:?} reason=state_changed",
+                    suppressed_slide,
+                    observed.0,
+                    observed.1
+                );
+            }
+        }
         runtime.phase = phase;
         runtime.current_slide = observed.0;
         runtime.current_click = observed.1;
@@ -6433,6 +6526,11 @@ impl ShowCoordinator {
         runtime.expected_at = Some(Instant::now());
         runtime.timeout_reported = false;
         runtime.position_log = None;
+        runtime.actual_at_send = Some((
+            runtime.current_slide,
+            runtime.current_click,
+            runtime.current_click_count,
+        ));
         jlog!(
             "[ShowCoordinator] OPERATOR_NAV_STARTED show={show_id} operation={} slide={} click={:?} absolute={} wait={wait_ms}ms",
             command.operation_id,
@@ -6497,22 +6595,123 @@ impl ShowCoordinator {
             .map_or(0, |at| at.elapsed().as_millis() as u64);
         runtime.timeout_reported = false;
         runtime.position_log = None;
+        let actual_match = operator_target_matches(
+            runtime.current_slide,
+            runtime.current_click,
+            runtime.current_click_count,
+            &command,
+        );
         match result {
-            Ok(()) => {
+            Ok(()) if actual_match => {
+                runtime.suppressed = None;
+                runtime.mismatch_attempts = 0;
                 runtime.last_completed = Some((command.clone(), Instant::now()));
                 jlog!(
-                    "[ShowCoordinator] OPERATOR_NAV_COMPLETED show={show_id} operation={operation_id} slide={} click={:?} elapsed={elapsed_ms}ms",
+                    "[ShowCoordinator] OPERATOR_NAV_COMPLETED show={show_id} operation={operation_id} slide={} click={:?} actual={:?}/{:?} elapsed={elapsed_ms}ms",
                     command.slide,
-                    command.click
+                    command.click,
+                    runtime.current_click,
+                    runtime.current_click_count
                 );
+            }
+            Ok(()) => {
+                // COM-вызов завершился, но запрошенный шаг не достигнут.
+                // Не выдавать его за подтверждённую позицию.
+                jlog!(
+                    "[ShowCoordinator] NAV_COMPLETED_WITH_MISMATCH show={show_id} operation={operation_id} requested={}/{:?} actual={:?}/{:?} count={:?} elapsed={elapsed_ms}ms",
+                    command.slide,
+                    command.click,
+                    runtime.current_slide,
+                    runtime.current_click,
+                    runtime.current_click_count
+                );
+                let actual = (
+                    runtime.current_slide,
+                    runtime.current_click,
+                    runtime.current_click_count,
+                );
+                if runtime.actual_at_send != Some(actual) {
+                    runtime.mismatch_attempts = 0;
+                } else {
+                    runtime.mismatch_attempts = runtime.mismatch_attempts.saturating_add(1);
+                }
+                if runtime.mismatch_attempts >= 2 {
+                    runtime.suppressed = Some((
+                        command.slide,
+                        command.click,
+                        runtime.current_click_count,
+                    ));
+                    jlog!(
+                        "[ShowCoordinator] ANIMATION_CORRECTION_SUPPRESSED show={show_id} operation={operation_id} slide={} click={:?} reason=no_progress",
+                        command.slide,
+                        command.click
+                    );
+                }
+                let invalid_target = command.click.is_some_and(|click| {
+                    click >= 0
+                        && runtime
+                            .current_click_count
+                            .is_some_and(|count| count >= 0 && click > count)
+                });
+                if !invalid_target {
+                    jlog!(
+                        "[ShowCoordinator] ANIMATION_STEP_MISMATCH show={show_id} operation={operation_id} requested={}/{:?} actual={:?}/{:?}",
+                        command.slide,
+                        command.click,
+                        runtime.current_click,
+                        runtime.current_click_count
+                    );
+                }
+                if invalid_target {
+                    runtime.suppressed = Some((
+                        command.slide,
+                        command.click,
+                        runtime.current_click_count,
+                    ));
+                    jlog!(
+                        "[ShowCoordinator] ANIMATION_TARGET_INVALID show={show_id} operation={operation_id} requested={}/{:?} count={:?}",
+                        command.slide,
+                        command.click,
+                        runtime.current_click_count
+                    );
+                    jlog!(
+                        "[ShowCoordinator] ANIMATION_CORRECTION_SUPPRESSED show={show_id} operation={operation_id} slide={} click={:?} reason=invalid_target",
+                        command.slide,
+                        command.click
+                    );
+                }
             }
             Err(error) => {
                 runtime.pending = None;
                 jlog!(
-                    "[ShowCoordinator] OPERATOR_NAV_FAILED show={show_id} operation={operation_id} slide={} click={:?} elapsed={elapsed_ms}ms reason={error}",
+                    "[ShowCoordinator] OPERATOR_NAV_FAILED show={show_id} operation={operation_id} slide={} click={:?} actual={:?}/{:?} elapsed={elapsed_ms}ms reason={error}",
                     command.slide,
-                    command.click
+                    command.click,
+                    runtime.current_click,
+                    runtime.current_click_count
                 );
+                if error.contains("вне диапазона")
+                    || error.contains("вне допустимого")
+                    || error.contains("подтверждённого диапазона")
+                {
+                    runtime.suppressed = Some((
+                        command.slide,
+                        command.click,
+                        runtime.current_click_count,
+                    ));
+                    jlog!(
+                        "[ShowCoordinator] ANIMATION_TARGET_INVALID show={show_id} operation={operation_id} requested={}/{:?} count={:?}",
+                        command.slide,
+                        command.click,
+                        runtime.current_click_count
+                    );
+                    jlog!(
+                        "[ShowCoordinator] ANIMATION_CORRECTION_SUPPRESSED show={show_id} operation={operation_id} slide={} click={:?} count={:?} reason=invalid",
+                        command.slide,
+                        command.click,
+                        runtime.current_click_count
+                    );
+                }
             }
         }
     }
@@ -6572,12 +6771,29 @@ impl ShowCoordinator {
         // управления, но обязан догонять актуальную цель группы. Локальная
         // команда не рассылается и обратного управления не создаёт.
         let target = active.target_slide.index()?;
-        let target_click = active.target_click;
+        let mut target_click = active.target_click;
+        if let Some(click) = normalize_animation_click(target_click, active.target_click_count) {
+            if target_click.is_some_and(|old| old >= 0 && old > click) {
+                jlog!(
+                    "[ShowCoordinator] ANIMATION_TARGET_INVALID slide={target} requested={target_click:?} count={:?} corrected={click}",
+                    active.target_click_count
+                );
+                active.target_click = Some(click);
+                target_click = Some(click);
+            }
+        }
         let runtime = active.operator_runtime.as_mut()?;
         if runtime.show_id != show_id || runtime.phase != PresentationPhase::Shown {
             return None;
         }
         if runtime.pending.is_some() || runtime.expected.is_some() {
+            return None;
+        }
+        if runtime.suppressed.is_some_and(|(slide, click, count)| {
+            slide == target
+                && click == target_click
+                && count == runtime.current_click_count
+        }) {
             return None;
         }
         let matches = runtime.current_slide == Some(target)
@@ -6893,6 +7109,7 @@ impl ShowCoordinator {
         click_count: Option<i32>,
         now: Instant
     ) {
+        self.normalize_active_animation_target(current_position, click_count);
         let Some(active) = self.active.as_mut() else { return;
         };
         let material = active.material.clone();
@@ -13952,12 +14169,59 @@ mod tests {
     }
 
     #[test]
+    fn operator_goto_completed_does_not_confirm_unreached_animation_step() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(0),
+            Some(0),
+        );
+        c.active.as_mut().unwrap().target_click = Some(1);
+        c.active.as_mut().unwrap().target_click_count = None;
+        let command = OperatorCommand {
+            operation_id: 93_100,
+            slide: 1,
+            click: Some(1),
+            absolute: true,
+        };
+        c.operator_command_sent(77, &command);
+        c.on_operator_goto_result(77, command.operation_id, Ok(()));
+        let runtime = c.active().unwrap().operator_runtime.as_ref().unwrap();
+        assert!(runtime.last_completed.is_none(), "недостигнутый шаг не подтверждён");
+        assert_eq!(
+            runtime.suppressed,
+            Some((1, Some(1), Some(0))),
+            "подтверждённо недопустимая цель 1/0 подавлена сразу"
+        );
+        let mut id = 93_200;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        assert!(
+            c.ensure_operator_target(77, &mut next).is_none(),
+            "коррекция 1/0 не повторяется"
+        );
+        // Новое явное намерение снимает подавление.
+        c.active.as_mut().unwrap().target_click = Some(0);
+        c.active.as_mut().unwrap().target_click_count = Some(0);
+        assert!(c.ensure_operator_target(77, &mut next).is_none());
+    }
+
+    #[test]
     fn stage810_operator_rapid_next_and_prev_coalesce_to_one_latest_target() {
         let now = Instant::now();
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![seed("a", 10)]);
         enable_animation(&mut c, &["a"]);
-        c.on_status("a", &status_click(10, 1, 0, 3, 1, 1), now);
+        c.on_status("a", &status_click(10, 1, 0, 30, 1, 1), now);
         assert!(c.note_operator_runtime(1, 77, file()));
         assert!(!c.on_operator_position(
             77,
@@ -13965,7 +14229,7 @@ mod tests {
             Some(1),
             Some(10),
             Some(0),
-            Some(3)
+            Some(30)
         ));
         let mut id = 90_000;
         let mut next = || {
@@ -14007,7 +14271,7 @@ mod tests {
             Some(1),
             Some(10),
             Some(1),
-            Some(3)
+            Some(30)
         ));
         assert!(c.operator_has_expected(77));
         let first = first_command.expect("первая команда");
@@ -14023,7 +14287,7 @@ mod tests {
             Some(1),
             Some(10),
             Some(2),
-            Some(3)
+            Some(30)
         ));
         assert!(!c.on_operator_position(
             77,
@@ -14031,7 +14295,7 @@ mod tests {
             Some(final_target.0),
             Some(10),
             Some(final_target.1),
-            Some(3)
+            Some(30)
         ));
         assert_eq!(
             c.active().unwrap().target_slide,
@@ -14064,8 +14328,12 @@ mod tests {
             );
             previous_slide = slide;
         }
+        let previous = c.active().unwrap();
+        let previous_slide = previous.target_slide.index().unwrap();
+        let previous_click = previous.target_click.unwrap_or(0);
         assert!(
-            c.active().unwrap().target_slide.index().unwrap() < final_target.0,
+            previous_slide < final_target.0
+                || (previous_slide == final_target.0 && previous_click < final_target.1),
             "быстрые Previous уменьшают цель"
         );
     }
