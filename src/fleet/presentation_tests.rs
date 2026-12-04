@@ -307,7 +307,7 @@ fn slide_goto_and_actual_position_use_current_session() {
 
 #[test]
 fn scene_status_roundtrip_keeps_controller_responsive() {
-    let (controller, _events, addr) = start_controller(0);
+    let (controller, events, addr) = start_controller(0);
     let port = addr_port(&addr);
     let (agent, _agent_events) =
         start_agent(agent_settings(port, "scene-a", "Scene A", false), SECRET);
@@ -336,7 +336,7 @@ fn scene_status_roundtrip_keeps_controller_responsive() {
     let (operation_id, delivered) = wait_scene_command(&agent);
     assert_eq!(operation_id, 4_242);
     assert_eq!(delivered, scene);
-    agent.publish_scene_status(session, operation_id, true, scene.clone(), None);
+    agent.publish_scene_status(session, operation_id, true, true, scene.clone(), None);
     wait_snapshot(&controller, 5.0, |s| {
         s.scenes
             .get("scene-a")
@@ -359,6 +359,22 @@ fn scene_status_roundtrip_keeps_controller_responsive() {
                 .is_some_and(|agent| agent.state == AgentConnectionState::Online)
     })
     .expect("Controller не выполнил следующую команду после SceneStatus");
+
+    // Heartbeat доказывает, что поток Controller не завис после SceneStatus.
+    assert!(
+        wait_controller(&events, 7.0, |event| {
+            matches!(
+                event,
+                FleetEvent::AgentActivity {
+                    agent_id,
+                    heartbeat: true,
+                    ..
+                } if agent_id == "scene-a"
+            )
+        })
+        .is_some(),
+        "Controller перестал обрабатывать heartbeat после SceneStatus"
+    );
 
     agent.stop();
     controller.stop();

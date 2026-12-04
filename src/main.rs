@@ -1078,8 +1078,8 @@ struct App {
     /// Фактический режим текущего локального runtime фиксируется при запуске:
     /// изменение Fullscreen не переоткрывает и не отсоединяет его.
     operator_ppt_runtime_windowed: Option<(u64, bool)>,
-    /// 8.11: последняя удалённая сцена; нужна для панели таймера и статуса.
-    remote_scene: Option<fleet::protocol::SceneKind>,
+    /// 8.11: целевая сцена с привязкой к конкретным Agent и их сессиям.
+    remote_scene: Option<crate::ui_fleet::RemoteScene>,
     /// Ошибка/недоступность конкретного поколения/HWND: не повторять SetParent
     /// бесконечно; новый runtime/gen сбрасывает запрет.
     ppt_embed_failed: Option<(u64, isize, u32)>,

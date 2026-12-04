@@ -278,6 +278,20 @@ fn raster_navigation_total(
         .and_then(|_| raster_total.or(status_total))
 }
 
+/// Результат доставки сцены. `Accepted` не равен `Applied`: при закрытии
+/// прежнего материала сцена ещё не может считаться фактически показанной.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SceneApply {
+    Accepted,
+    IgnoredStale,
+}
+
+#[derive(Clone, Debug)]
+struct PendingSceneAck {
+    operation_id: u64,
+    scene: SceneState,
+}
+
 pub(crate) struct AgentShow {
     host: ppt::Host,
     pdf: Option<agent_pdf::PdfRuntime>,
@@ -354,6 +368,15 @@ pub(crate) struct AgentShow {
     /// 8.11: сцена без открытого материала (фон/таймер/часы).
     scene: Option<SceneState>,
     scene_received: Instant,
+    /// Последняя принятая ревизия сцены. Не понижается при открытии материала,
+    /// поэтому запоздавшая SceneCommand не закрывает новый показ.
+    scene_revision: u64,
+    /// Подтверждение applied откладывается до фактического освобождения
+    /// прежнего материала и готовности сцены.
+    pending_scene_ack: Option<PendingSceneAck>,
+    /// Удалённый Close/сцена оставляют фон; локальный Escape возвращает
+    /// управляющее окно Agent.
+    keep_stage_after_close: bool,
 }
 
 impl AgentShow {
@@ -363,10 +386,24 @@ impl AgentShow {
         &mut self,
         operation_id: u64,
         scene: SceneState,
-    ) -> Result<(), String> {
+    ) -> Result<SceneApply, String> {
         if scene.kind == SceneKind::Timer && scene.timer.is_none() {
             return Err("для таймера не переданы параметры".into());
         }
+        if scene.revision == 0 {
+            return Err("нулевая ревизия сцены".into());
+        }
+        // Устаревшая и повторная команда не трогает новый материал. Это
+        // важнее идемпотентности: после Open сцена уже не является целью.
+        if scene.revision <= self.scene_revision {
+            jlog!(
+                "[AgentShow] SCENE_STALE_IGNORED operation={operation_id} revision={} last={}",
+                scene.revision,
+                self.scene_revision
+            );
+            return Ok(SceneApply::IgnoredStale);
+        }
+        self.scene_revision = scene.revision;
         if let Some(current) = self.current.as_ref() {
             let show_id = current.show_id;
             self.close(operation_id, show_id);
@@ -375,21 +412,59 @@ impl AgentShow {
             self.unpin_file(&queued.file, queued.pinned);
             self.push_released(operation_id, queued.show_id, queued.file, None);
         }
-        self.scene = Some(scene);
+        self.scene = Some(scene.clone());
         self.scene_received = Instant::now();
+        self.pending_scene_ack = Some(PendingSceneAck {
+            operation_id,
+            scene,
+        });
+        self.keep_stage_after_close = true;
         self.stage_visible = true;
         self.stage_sent = false;
         self.bg_attempted = false;
         self.dirty = true;
         jlog!(
-            "[AgentShow] SCENE_APPLY operation={operation_id} kind={:?}",
-            self.scene.as_ref().map(|scene| scene.kind)
+            "[AgentShow] SCENE_APPLY operation={operation_id} kind={:?} revision={}",
+            self.scene.as_ref().map(|scene| scene.kind),
+            self.scene_revision
         );
-        Ok(())
+        Ok(SceneApply::Accepted)
+    }
+
+    /// Подтверждение applied только после освобождения прежнего материала и
+    /// появления окна сцены. Внутренний флаг сам по себе не считается
+    /// доказательством физической видимости.
+    pub(crate) fn take_scene_ack(&mut self) -> Option<(u64, SceneState)> {
+        let ack = self.pending_scene_ack.as_ref()?;
+        if self.current.is_some()
+            || self.finishing.is_some()
+            || self.queued_open.is_some()
+            || !self.stage_visible
+            || !ppt::stage_window_ready()
+        {
+            return None;
+        }
+        if self.scene.as_ref().map(|scene| scene.revision) != Some(ack.operation_id) {
+            self.pending_scene_ack = None;
+            return None;
+        }
+        let ack = self.pending_scene_ack.take()?;
+        Some((ack.operation_id, ack.scene))
     }
 
     pub(crate) fn scene_state(&self) -> Option<SceneState> {
         self.scene.clone()
+    }
+
+    /// Сцена фактически активна: материал освобождён и окно сцены видимо.
+    /// Используется для честного SceneStatus после reconnect.
+    pub(crate) fn scene_ready_for_ack(&self) -> bool {
+        self.scene.is_some()
+            && self.current.is_none()
+            && self.finishing.is_none()
+            && self.queued_open.is_none()
+            && self.stage_visible
+            && ppt::stage_window_ready()
     }
 }
 
@@ -806,6 +881,9 @@ impl AgentShow {
             media_polled: Instant::now(),
             scene: None,
             scene_received: Instant::now(),
+            scene_revision: 0,
+            pending_scene_ack: None,
+            keep_stage_after_close: false,
         }
     }
 
@@ -1322,6 +1400,8 @@ impl AgentShow {
         // Материал заменяет сцену Agent; фон/таймер/часы больше не являются
         // актуальной целью.
         self.scene = None;
+        self.pending_scene_ack = None;
+        self.keep_stage_after_close = false;
         self.stage_visible = true;
         match MaterialKind::from_name(&file.name) {
             Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, agent),
@@ -1366,6 +1446,8 @@ impl AgentShow {
         agent: &AgentHandle,
     ) {
         self.scene = None;
+        self.pending_scene_ack = None;
+        self.keep_stage_after_close = false;
         self.stage_visible = true;
         if MaterialKind::from_name(&file.name) != Some(MaterialKind::PowerPoint) {
             self.reject_new_mode(
@@ -1918,6 +2000,8 @@ impl AgentShow {
 
     fn close(&mut self, operation_id: u64, show_id: u64) {
         self.dirty = true;
+        // Удалённое завершение оставляет Agent на фоне.
+        self.keep_stage_after_close = true;
         if show_id == 0 {
             self.reset_goto();
             self.last_close_operation = operation_id;
@@ -1992,6 +2076,8 @@ impl AgentShow {
 
     pub(crate) fn close_local(&mut self) {
         self.reset_goto();
+        // Локальный Escape — намеренный выход к управляющему окну Agent.
+        self.keep_stage_after_close = false;
         if let Some(queued) = self.queued_open.take() {
             self.unpin_file(&queued.file, queued.pinned);
         }
@@ -2355,7 +2441,11 @@ impl AgentShow {
         }
         self.resolving = None;
         self.unpin_file(&old.file, old.pinned);
-        self.clear_stage();
+        if self.keep_stage_after_close || self.scene.is_some() {
+            self.clear_material_keep_stage();
+        } else {
+            self.clear_stage();
+        }
         let finishing = self.finishing.as_ref().map(|finishing| {
             (
                 finishing.operation_id,
@@ -2407,7 +2497,11 @@ impl AgentShow {
             old.failure.clone(),
         );
         if self.current.is_none() {
-            self.clear_stage();
+            if self.keep_stage_after_close || self.scene.is_some() {
+                self.clear_material_keep_stage();
+            } else {
+                self.clear_stage();
+            }
             self.reset_status_preserving_seq();
             self.status.operation_id = if self.last_close_operation != 0 {
                 self.last_close_operation
@@ -2451,11 +2545,28 @@ impl AgentShow {
         self.esc_at = None;
     }
 
+    /// Материал освобождён, но окно сцены Agent остаётся: после Close Agent
+    /// показывает фон, а не рабочий стол или управляющее окно.
+    fn clear_material_keep_stage(&mut self) {
+        self.reset_goto();
+        self.raster_wait_slide = None;
+        self.status.current_slide = None;
+        self.status.total_slides = None;
+        self.status.click_index = None;
+        self.status.click_count = None;
+        self.esc_at = None;
+        self.stage_visible = true;
+    }
+
     fn fail_current(&mut self, error: String) {
         let Some(mut current) = self.current.take() else { return };
         jlog!("[AgentShow] FAILED show={} reason={error}", current.show_id);
         self.resolving = None;
-        self.clear_stage();
+        if self.keep_stage_after_close || self.scene.is_some() {
+            self.clear_material_keep_stage();
+        } else {
+            self.clear_stage();
+        }
         let display_mode = current.display_mode;
         self.reset_status_preserving_seq();
         self.status.operation_id = current.operation_id;
@@ -4076,6 +4187,81 @@ mod tests {
         assert!(result.is_err());
         assert!(show.scene_state().is_none());
         assert!(!show.stage_visible);
+    }
+
+    #[test]
+    fn scene_ack_waits_for_material_release_and_stage_survives_close() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pdf", 'a')));
+        let scene = SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 21,
+        };
+        show.apply_scene(2, scene).unwrap();
+        assert!(show.pending_scene_ack.is_some());
+        assert!(
+            show.take_scene_ack().is_none(),
+            "applied нельзя подтверждать, пока материал ещё освобождается"
+        );
+        show.stage_visible = false;
+        show.clear_material_keep_stage();
+        assert!(show.stage_visible, "Close оставляет сцену/фон, а не рабочий стол");
+    }
+
+    #[test]
+    fn stale_or_repeated_scene_revision_does_not_close_new_material() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pdf", 'a')));
+        show.scene_revision = 10;
+        let stale = show
+            .apply_scene(
+                2,
+                SceneState {
+                    kind: SceneKind::Background,
+                    timer: None,
+                    revision: 9,
+                },
+            )
+            .unwrap();
+        assert_eq!(stale, SceneApply::IgnoredStale);
+        assert!(
+            show.current.as_ref().is_some_and(|current| !current.closing),
+            "устаревшая сцена не закрывает новый материал"
+        );
+        assert!(show.scene_state().is_none());
+
+        // Уже применённая ревизия идемпотентна и не сбрасывает таймер.
+        show.current = None;
+        let timer = crate::fleet::protocol::SceneTimer {
+            countdown: true,
+            total: 300,
+            elapsed_ms: 7_000,
+            running: true,
+            revision: 11,
+        };
+        show.apply_scene(
+            3,
+            SceneState {
+                kind: SceneKind::Timer,
+                timer: Some(timer.clone()),
+                revision: 11,
+            },
+        )
+        .unwrap();
+        let received = show.scene_received;
+        let repeated = show
+            .apply_scene(
+                4,
+                SceneState {
+                    kind: SceneKind::Timer,
+                    timer: Some(timer),
+                    revision: 11,
+                },
+            )
+            .unwrap();
+        assert_eq!(repeated, SceneApply::IgnoredStale);
+        assert_eq!(show.scene_received, received, "повтор не сбрасывает отсчёт");
     }
 
     #[test]

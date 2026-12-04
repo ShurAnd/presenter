@@ -185,13 +185,47 @@ impl AgentApp {
             }
             if let Some((operation_id, scene)) = agent.take_scene_command() {
                 let session_id = agent.current_session();
-                let result = self.show.apply_scene(operation_id, scene.clone());
+                match self.show.apply_scene(operation_id, scene.clone()) {
+                    Ok(agent_show::SceneApply::Accepted) => {
+                        // Принято, но прежний материал может ещё закрываться.
+                        // applied будет отправлен только после фактического
+                        // освобождения runtime и готовности сцены.
+                        agent.publish_scene_status(
+                            session_id,
+                            operation_id,
+                            true,
+                            false,
+                            self.show.scene_state().unwrap_or(scene),
+                            None,
+                        );
+                    }
+                    Ok(agent_show::SceneApply::IgnoredStale) => {
+                        // Устаревшая команда не закрывает новый материал и не
+                        // выдаётся за подтверждение актуальной сцены.
+                        jlog!(
+                            "[AgentShow] SCENE_COMMAND_IGNORED operation={operation_id} session={session_id}"
+                        );
+                    }
+                    Err(error) => {
+                        agent.publish_scene_status(
+                            session_id,
+                            operation_id,
+                            false,
+                            false,
+                            self.show.scene_state().unwrap_or(scene),
+                            Some(error),
+                        );
+                    }
+                }
+            }
+            if let Some((operation_id, scene)) = self.show.take_scene_ack() {
                 agent.publish_scene_status(
-                    session_id,
+                    agent.current_session(),
                     operation_id,
-                    result.is_ok(),
-                    self.show.scene_state().unwrap_or(scene),
-                    result.err(),
+                    true,
+                    true,
+                    scene,
+                    None,
                 );
             }
         }
@@ -206,6 +240,23 @@ impl AgentApp {
                     self.fleet.agent.note = note;
                     if state == AgentLinkState::Connected {
                         self.fleet.agent.last_activity = Some(Instant::now());
+                        // После reconnect сообщаем фактическую сцену, чтобы
+                        // Controller не отправлял лишнюю команду при совпадении.
+                        if let (Some(agent), Some(scene)) = (
+                            self.fleet.agent.handle.as_ref(),
+                            self.show.scene_state(),
+                        ) {
+                            if self.show.scene_ready_for_ack() {
+                                agent.publish_scene_status(
+                                    agent.current_session(),
+                                    scene.revision,
+                                    true,
+                                    true,
+                                    scene,
+                                    None,
+                                );
+                            }
+                        }
                     }
                 }
                 AgentEvent::HeartbeatAck => {

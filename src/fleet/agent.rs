@@ -265,10 +265,12 @@ impl AgentHandle {
         agent_snapshot_lock(&self.snapshot).scene_command.take()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_scene_status(
         &self,
         session_id: u64,
         operation_id: u64,
+        accepted: bool,
         applied: bool,
         scene: SceneState,
         error: Option<String>,
@@ -276,6 +278,7 @@ impl AgentHandle {
         let _ = self.rejections.send(AgentToController::SceneStatus {
             session_id,
             operation_id,
+            accepted,
             applied,
             scene,
             error,

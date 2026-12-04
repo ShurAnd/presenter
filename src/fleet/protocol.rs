@@ -405,9 +405,13 @@ pub enum AgentToController {
     /// Последнее фактическое состояние долгой операции показа PowerPoint.
     PresentationState { status: PresentationStatus },
     /// 8.11: фактическое состояние сцены Agent (фон/таймер/часы).
+    /// `accepted` — команда принята, но старый материал ещё освобождается;
+    /// `applied` — сцена действительно стала активной после освобождения.
     SceneStatus {
         session_id: u64,
         operation_id: u64,
+        #[serde(default)]
+        accepted: bool,
         applied: bool,
         scene: SceneState,
         error: Option<String>
@@ -1766,6 +1770,7 @@ mod raster_protocol_tests {
         let status = AgentToController::SceneStatus {
             session_id: 4,
             operation_id: 91,
+            accepted: true,
             applied: true,
             scene,
             error: None,
@@ -1774,6 +1779,18 @@ mod raster_protocol_tests {
             decode_agent::<AgentToController>(&encode(&status).unwrap()).unwrap(),
             status
         );
+        let legacy_status: AgentToController = decode_agent(
+            r#"{"t":"SceneStatus","session_id":4,"operation_id":91,"applied":true,"scene":{"kind":"background","timer":null,"revision":91},"error":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_status,
+            AgentToController::SceneStatus {
+                accepted: false,
+                applied: true,
+                ..
+            }
+        ));
         let old: AgentCapabilities = serde_json::from_str(
             r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true}"#,
         )

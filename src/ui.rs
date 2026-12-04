@@ -699,7 +699,7 @@ impl App {
                     Screen::Timer => fleet::protocol::SceneKind::Timer,
                 };
                 let selected = self
-                    .remote_scene
+                    .remote_scene_kind()
                     .map_or(!active && view.screen == screen, |kind| kind == scene_kind);
                 let response = btn(ui, label, if selected { BLUE } else { GRAY })
                     .on_hover_text(tip);
@@ -735,7 +735,7 @@ impl App {
             if btn(ui, "Окно оператора", GRAY).clicked() { self.operator_open(); }
             if btn(ui, "Справка", GRAY).clicked() { self.ui.help_open = !self.ui.help_open; }
         });
-        if self.remote_scene == Some(fleet::protocol::SceneKind::Timer)
+        if self.remote_scene_kind() == Some(fleet::protocol::SceneKind::Timer)
             || (!active && view.screen == Screen::Timer)
         {
             self.timer_bar(ui, view);

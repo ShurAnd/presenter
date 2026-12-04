@@ -235,7 +235,6 @@ impl App {
         self.session.dirty = true;
         match cmd {
             Cmd::Open { id } => {
-                self.remote_scene = None;
                 let Some(it) = self.session.items.iter().find(|i| i.id == id) else { return };
                 if !matches!(it.status, Status::Ready) {
                     return;

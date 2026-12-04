@@ -82,6 +82,7 @@ pub enum FleetEvent {
         agent_id: String,
         session_id: u64,
         operation_id: u64,
+        accepted: bool,
         applied: bool,
         scene: SceneState,
         error: Option<String>
@@ -798,6 +799,7 @@ enum Internal {
         agent_id: String,
         session_id: u64,
         operation_id: u64,
+        accepted: bool,
         applied: bool,
         scene: SceneState,
         error: Option<String>
@@ -1260,7 +1262,7 @@ async fn run_server(
                         snapshot_presentation(&snapshot, &agent_id, session_id, status.clone());
                         emit(&ev, &wake, FleetEvent::PresentationState { agent_id, status });
                     }
-                    Internal::SceneStatus { agent_id, session_id, operation_id, applied, scene, error } => {
+                    Internal::SceneStatus { agent_id, session_id, operation_id, accepted, applied, scene, error } => {
                         // Один захват snapshot на всю проверку. Вложенный
                         // snapshot_lock удерживал бы Mutex повторно и блокировал
                         // поток Controller навсегда.
@@ -1270,7 +1272,7 @@ async fn run_server(
                                 .agents
                                 .get(&agent_id)
                                 .is_some_and(|record| record.session_id == session_id);
-                            if current && applied && error.is_none() {
+                            if current && accepted && applied && error.is_none() {
                                 let newer = snap.scenes.get(&agent_id).is_none_or(
                                     |(stored_session, stored_scene)| {
                                         *stored_session < session_id
@@ -1290,6 +1292,7 @@ async fn run_server(
                                 agent_id,
                                 session_id,
                                 operation_id,
+                                accepted,
                                 applied,
                                 scene,
                                 error,
@@ -1724,6 +1727,7 @@ async fn run_server(
                                     agent_id: id,
                                     session_id: bound_session,
                                     operation_id,
+                                    accepted: false,
                                     applied: false,
                                     scene: scene.clone(),
                                     error: Some(error),
@@ -2448,12 +2452,13 @@ async fn session_loop(
                                     }
                                 }
                             }
-                            Ok(AgentToController::SceneStatus { session_id, operation_id, applied, scene, error }) => {
+                            Ok(AgentToController::SceneStatus { session_id, operation_id, accepted, applied, scene, error }) => {
                                 if session_id == session && hello.capabilities.supports_scene_control() {
                                     if internal.send(Internal::SceneStatus {
                                         agent_id: hello.agent_id.clone(),
                                         session_id,
                                         operation_id,
+                                        accepted,
                                         applied,
                                         scene,
                                         error,

@@ -4,6 +4,9 @@
 `.presentatorpack` v1. Пакет №6 не меняет формат `.fleet` и
 `.presentatorpack`.
 
+> FIX пакета №6 (навигация, звук, ширина Controller, PDFium и адресные
+> ревизии сцены) описан в [STAGE8_11_FIX_PROGRESS](STAGE8_11_FIX_PROGRESS.md).
+
 ## 8.10.7 — остаточные исправления GUI
 
 - **GUI-01:** активная запись материала определяется сохранённым `item_id`
