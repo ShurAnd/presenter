@@ -215,6 +215,9 @@ PowerPoint по командам Controller.
 - `docs/design/STAGE8_10_PROGRESS.md` — экспериментальный Win32 host PowerPoint
   через SetParent, интеграция в окно оператора, группа/председатель, жизненный
   цикл, TopMost/DPI и честный список SKIP.
+- `docs/design/STAGE8_11_PROGRESS.md` — управление сценой Agent (фон, таймер,
+  часы, Close), capability `scene_control`, статическое превью и остаточные
+  исправления GUI 8.10.7.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
   передача и manifest 7.IMG.2, RasterRuntime и протокол 7.IMG.3, индивидуальные
   режимы и переходы 7.IMG.4, проверки и точки интеграции 7.IMG.5.
@@ -231,6 +234,13 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №6 (8.10.7 + 8.11) реализует остаточные исправления GUI и удалённое
+  управление сценой Agent: `SceneCommand`/`SceneStatus` с capability
+  `scene_control`, фон/таймер/часы/Close без `show_id`, отдельный жизненный цикл
+  сцены, `scene_reconcile_agent` после reconnect. Активная запись материала
+  определяется по `item_id`; статическое превью скрывает host без detach;
+  одиночное изображение использует target=1. Реальная визуальная проверка
+  переключений и физические Agent — **SKIP**.
 - Пакет №5 (8.10) + FIX: Win32 host настоящего PowerPoint через `SetParent`
   (`src/ppt_host.rs`) использует PID из `Host::powerpoint_pid`, проверяет DPI
   Awareness до styles/SetParent, сохраняет/восстанавливает
