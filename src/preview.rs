@@ -1282,6 +1282,16 @@ impl PreviewEngine {
             if self.document.is_none() && !matches!(self.open, OpenState::Unavailable(_)) {
                 self.open = OpenState::Queued;
             }
+            // После восстановления PowerPoint заново запрашиваем то, что
+            // ранее не удалось из-за потери COM.
+            self.retry_failed();
+        } else if !available {
+            // Не оставлять export_inflight навсегда после потери runtime.
+            if let Some(inflight) = self.export_inflight.take() {
+                let reason = "PowerPoint временно недоступен; экспорт предпросмотра отменён";
+                self.last_error = Some(reason.into());
+                self.fail(&inflight.key, reason);
+            }
         }
     }
 
@@ -4442,6 +4452,22 @@ mod tests {
             PreviewAction::Export { .. } => {}
             other => panic!("expected Export retry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn losing_com_cancels_inflight_export_and_retries_after_recovery() {
+        let mut engine = test_engine("com-lost-export");
+        open(&mut engine, &sha('a'), 10);
+        let (_gen, _req, key, _path) = next_export(&mut engine);
+        engine.set_com_available(false);
+        assert!(engine.export_inflight.is_none(), "export_inflight освобождён");
+        assert!(matches!(engine.state(&key), PreviewState::Failed(_)));
+        engine.set_com_available(true);
+        let action = engine
+            .tick()
+            .into_iter()
+            .find(|action| matches!(action, PreviewAction::Export { .. }));
+        assert!(action.is_some(), "после восстановления запрос поставлен заново");
     }
 
     #[test]
