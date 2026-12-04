@@ -1261,21 +1261,44 @@ async fn run_server(
                         emit(&ev, &wake, FleetEvent::PresentationState { agent_id, status });
                     }
                     Internal::SceneStatus { agent_id, session_id, operation_id, applied, scene, error } => {
-                        if let Some(record) = snapshot_lock(&snapshot).agents.get(&agent_id) {
-                            if record.session_id == session_id {
-                                snapshot_lock(&snapshot)
-                                    .scenes
-                                    .insert(agent_id.clone(), (session_id, scene.clone()));
+                        // Один захват snapshot на всю проверку. Вложенный
+                        // snapshot_lock удерживал бы Mutex повторно и блокировал
+                        // поток Controller навсегда.
+                        let current = {
+                            let mut snap = snapshot_lock(&snapshot);
+                            let current = snap
+                                .agents
+                                .get(&agent_id)
+                                .is_some_and(|record| record.session_id == session_id);
+                            if current && applied && error.is_none() {
+                                let newer = snap.scenes.get(&agent_id).is_none_or(
+                                    |(stored_session, stored_scene)| {
+                                        *stored_session < session_id
+                                            || (*stored_session == session_id
+                                                && stored_scene.revision <= scene.revision)
+                                    },
+                                );
+                                if newer {
+                                    snap.scenes
+                                        .insert(agent_id.clone(), (session_id, scene.clone()));
+                                }
                             }
+                            current
+                        };
+                        if current {
+                            emit(&ev, &wake, FleetEvent::SceneStatus {
+                                agent_id,
+                                session_id,
+                                operation_id,
+                                applied,
+                                scene,
+                                error,
+                            });
+                        } else {
+                            jlog!(
+                                "[FleetController] STALE_SCENE_STATUS agent={agent_id} session={session_id} operation={operation_id}"
+                            );
                         }
-                        emit(&ev, &wake, FleetEvent::SceneStatus {
-                            agent_id,
-                            session_id,
-                            operation_id,
-                            applied,
-                            scene,
-                            error,
-                        });
                     }
                     Internal::ShowReturnRequest { agent_id, session_id, show_id, intent_seq } => {
                         emit(&ev, &wake, FleetEvent::ShowReturnRequest {

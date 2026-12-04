@@ -1,5 +1,8 @@
 use super::*;
-use crate::fleet::protocol::{FileMeta, PresentationCommand, PresentationPhase, PresentationStatus};
+use crate::fleet::protocol::{
+    FileMeta, FleetCommand, PresentationCommand, PresentationPhase, PresentationStatus, SceneKind,
+    SceneState, SceneTimer,
+};
 
 fn presentation_file(name: &str) -> FileMeta {
     FileMeta { sha256: "a".repeat(64), size: 100, name: name.into() }
@@ -25,6 +28,17 @@ fn wait_presentation_command(handle: &AgentHandle) -> (u64, PresentationCommand)
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("команда показа не получена Agent");
+}
+
+fn wait_scene_command(handle: &AgentHandle) -> (u64, SceneState) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if let Some(command) = handle.take_scene_command() {
+            return command;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("команда сцены не получена Agent");
 }
 
 fn presentation_status(operation_id: u64, show_id: u64, phase: PresentationPhase, file: FileMeta) -> PresentationStatus {
@@ -289,6 +303,74 @@ fn slide_goto_and_actual_position_use_current_session() {
     .expect("фактическая позиция не доставлена Controller");
     agent.stop();
     controller.stop();
+}
+
+#[test]
+fn scene_status_roundtrip_keeps_controller_responsive() {
+    let (controller, _events, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let (agent, _agent_events) =
+        start_agent(agent_settings(port, "scene-a", "Scene A", false), SECRET);
+    wait_snapshot(&controller, 5.0, |s| {
+        s.agents
+            .get("scene-a")
+            .is_some_and(|a| a.state == AgentConnectionState::Online)
+    })
+    .expect("Agent не подключился");
+    let session = agent.current_session();
+    assert!(session > 0);
+    let scene = SceneState {
+        kind: SceneKind::Timer,
+        timer: Some(SceneTimer {
+            countdown: true,
+            total: 300,
+            elapsed_ms: 5_000,
+            running: true,
+            revision: 4_242,
+        }),
+        revision: 4_242,
+    };
+    controller
+        .send_scene(vec![("scene-a".into(), session)], 4_242, scene.clone())
+        .unwrap();
+    let (operation_id, delivered) = wait_scene_command(&agent);
+    assert_eq!(operation_id, 4_242);
+    assert_eq!(delivered, scene);
+    agent.publish_scene_status(session, operation_id, true, scene.clone(), None);
+    wait_snapshot(&controller, 5.0, |s| {
+        s.scenes
+            .get("scene-a")
+            .is_some_and(|(scene_session, stored)| {
+                *scene_session == session && stored.revision == scene.revision
+            })
+    })
+    .expect("SceneStatus не обновил снимок Controller");
+
+    // Controller не заблокирован: обычная команда проходит после сцены.
+    controller
+        .send_command(vec!["scene-a".into()], FleetCommand::Ping)
+        .unwrap();
+    wait_snapshot(&controller, 5.0, |s| {
+        s.results
+            .get("scene-a")
+            .is_some_and(|result| result.contains("pong"))
+            && s.agents
+                .get("scene-a")
+                .is_some_and(|agent| agent.state == AgentConnectionState::Online)
+    })
+    .expect("Controller не выполнил следующую команду после SceneStatus");
+
+    agent.stop();
+    controller.stop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!agent.finished() || !controller.finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(agent.finished(), "Agent не завершился после SceneStatus");
+    assert!(
+        controller.finished(),
+        "Controller не завершился после SceneStatus (возможен deadlock)"
+    );
 }
 
 #[test]
