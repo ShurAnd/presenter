@@ -820,6 +820,27 @@ mod tests {
     }
 
     #[test]
+    fn explicit_unmute_before_confirmation_reaches_backend() {
+        let mut t = runtime(false);
+        // Новый runtime ещё не подтвердил звук. Явный Unmute оператора должен
+        // действительно дойти до движка, а не остаться только флагом.
+        t.runtime.set_muted(false).unwrap();
+        assert_eq!(commands(&t), vec![MockCommand::SetMuted(false)]);
+        t.events
+            .send(VideoEvent::Mute {
+                desired: false,
+                confirmed: Some(false),
+                error: None,
+            })
+            .unwrap();
+        t.runtime.poll();
+        assert_eq!(t.runtime.status().muted_confirmed, Some(false));
+        // Повторное подтверждённое состояние не дублирует команду.
+        t.runtime.set_muted(false).unwrap();
+        assert_eq!(commands(&t), vec![MockCommand::SetMuted(false)]);
+    }
+
+    #[test]
     fn mute_can_be_set_before_ready_and_during_pause() {
         let mut t = runtime(false);
         t.runtime.set_muted(true).unwrap();

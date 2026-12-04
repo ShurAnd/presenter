@@ -37,6 +37,7 @@ fn dll_ok(path: &std::path::Path) -> bool {
     format!("{:x}", hasher.finalize()) == MPV_DLL_SHA256
 }
 
+pub const FORMAT_STRING: i32 = 1;
 pub const FORMAT_FLAG: i32 = 3;
 pub const FORMAT_DOUBLE: i32 = 5;
 pub const EVENT_NONE: i32 = 0;
@@ -71,6 +72,7 @@ struct Api {
     wait_event: unsafe extern "C" fn(Handle, f64) -> *mut Event,
     terminate_destroy: unsafe extern "C" fn(Handle),
     error_string: unsafe extern "C" fn(i32) -> *const c_char,
+    free: unsafe extern "C" fn(*mut c_void),
 }
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
@@ -124,6 +126,7 @@ fn load() -> Result<Api, String> {
             wait_event: std::mem::transmute(sym(s!("mpv_wait_event"))?),
             terminate_destroy: std::mem::transmute(sym(s!("mpv_terminate_destroy"))?),
             error_string: std::mem::transmute(sym(s!("mpv_error_string"))?),
+            free: std::mem::transmute(sym(s!("mpv_free"))?),
         })
     }
 }
@@ -191,6 +194,26 @@ impl Mpv {
         let mut v = 0i32;
         let r = unsafe { (self.api.get_property)(self.h, cstr(name).as_ptr(), FORMAT_FLAG, &mut v as *mut i32 as *mut c_void) };
         (r >= 0).then_some(v != 0)
+    }
+
+    /// Строковое свойство (например, `audio-params`/`audio-device`).
+    /// libmpv выделяет строку сама; освобождаем её через `mpv_free`.
+    pub fn get_string(&self, name: &str) -> Option<String> {
+        let mut ptr: *mut c_char = std::ptr::null_mut();
+        let r = unsafe {
+            (self.api.get_property)(
+                self.h,
+                cstr(name).as_ptr(),
+                FORMAT_STRING,
+                &mut ptr as *mut *mut c_char as *mut c_void,
+            )
+        };
+        if r < 0 || ptr.is_null() {
+            return None;
+        }
+        let value = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe { (self.api.free)(ptr as *mut c_void) };
+        Some(value)
     }
 
     /// Все накопившиеся события: (id, код ошибки, для END_FILE — причина и её код ошибки).
@@ -288,6 +311,7 @@ mod stage9_tests {
     unsafe extern "C" fn fake_error(_: i32) -> *const c_char {
         b"fake mpv error\0".as_ptr().cast::<c_char>()
     }
+    unsafe extern "C" fn fake_free(_: *mut c_void) {}
     static FAKE_API: Api = Api {
         create: fake_create,
         initialize: fake_initialize,
@@ -298,6 +322,7 @@ mod stage9_tests {
         wait_event: fake_wait,
         terminate_destroy: fake_destroy,
         error_string: fake_error,
+        free: fake_free,
     };
 
     #[test]

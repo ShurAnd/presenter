@@ -94,7 +94,9 @@ impl Video {
             let (id_tx, id_rx) = channel();
             let src = src.to_path_buf();
             let worker_cancel = cancel.clone();
-            std::thread::spawn(move || win::run(&src, windowed, rect, rx, id_tx, worker_cancel, on_event));
+            std::thread::spawn(move || {
+                win::run(&src, windowed, rect, rx, id_tx, worker_cancel, muted, on_event)
+            });
             let thread = id_rx.recv().unwrap_or(0);
             win::wake(thread);
             Video { tx, cancel, thread }
@@ -284,6 +286,10 @@ mod win {
         fn rearm(&mut self, at: f64);
         /// Применить mute и вернуть фактически подтверждённое значение.
         fn set_muted(&mut self, muted: bool) -> Result<bool, String>;
+        /// Диагностика фактического аудиотракта для журнала Agent.
+        fn audio_debug(&self) -> String {
+            String::new()
+        }
         fn is_playing(&self) -> Option<bool>;
         /// Курсор над видео: виден при движении (сам прячется) или всегда скрыт.
         fn set_cursor(&mut self, _on: bool) {}
@@ -297,7 +303,7 @@ mod win {
     }
 
     impl MpvEngine {
-        fn new(hwnd: HWND, src: &Path) -> Result<MpvEngine, String> {
+        fn new(hwnd: HWND, src: &Path, muted: bool) -> Result<MpvEngine, String> {
             let wid = (hwnd.0 as isize).to_string();
             // Отладка: PRESENTATOR_MPV_LOG=<файл> — подробный журнал mpv.
             let log = std::env::var("PRESENTATOR_MPV_LOG").ok();
@@ -320,6 +326,10 @@ mod win {
                 ("input-cursor", "no"),
                 ("cursor-autohide", "always"),
                 ("audio-display", "no"),
+                // Начальное состояние звука задаётся до инициализации, а не
+                // только командой SetMuted после загрузки файла.
+                ("mute", if muted { "yes" } else { "no" }),
+                ("aid", "auto"),
                 ("force-window", "yes"),
                 ("terminal", "no"),
             ], extra.as_slice()].concat())?;
@@ -390,6 +400,32 @@ mod win {
                 .ok_or_else(|| "libmpv не подтвердил состояние mute".to_string())
         }
 
+        fn audio_debug(&self) -> String {
+            let mute = self
+                .mpv
+                .get_flag("mute")
+                .map_or("?", |mute| if mute { "yes" } else { "no" });
+            let volume = self
+                .mpv
+                .get_f64("volume")
+                .map_or_else(|| "?".into(), |volume| format!("{volume:.0}"));
+            let aid = self
+                .mpv
+                .get_f64("aid")
+                .map_or_else(|| "no/unknown".into(), |aid| format!("{aid:.0}"));
+            let params = self
+                .mpv
+                .get_string("audio-params")
+                .unwrap_or_else(|| "unknown".into());
+            let device = self
+                .mpv
+                .get_string("audio-device")
+                .unwrap_or_else(|| "unknown".into());
+            format!(
+                "engine=libmpv mute={mute} volume={volume} aid={aid} params={params} device={device}"
+            )
+        }
+
         fn is_playing(&self) -> Option<bool> {
             self.mpv.get_flag("pause").map(|paused| !paused)
         }
@@ -406,6 +442,8 @@ mod win {
         started: Option<std::time::Instant>,
         /// Видео действительно пошло (MFPlay был в состоянии «играет»).
         played: bool,
+        /// Ошибка начальной установки звука; не мешает показу, но видна в журнале.
+        initial_mute_error: Option<String>,
     }
 
     fn secs(p: windows::core::Result<PROPVARIANT>) -> f64 {
@@ -420,14 +458,27 @@ mod win {
     }
 
     impl MfEngine {
-        unsafe fn new(hwnd: HWND, src: &Path) -> windows::core::Result<MfEngine> {
+        unsafe fn new(hwnd: HWND, src: &Path, muted: bool) -> windows::core::Result<MfEngine> {
             let mut player: Option<IMFPMediaPlayer> = None;
             MFPCreateMediaPlayer(PCWSTR::null(), BOOL::from(false), MFP_OPTION_NONE, None, hwnd, Some(&mut player))?;
             let player = player.ok_or_else(windows::core::Error::empty)?;
             let mut item: Option<IMFPMediaItem> = None;
             player.CreateMediaItemFromURL(&HSTRING::from(src.as_os_str()), BOOL::from(true), 0, Some(&mut item))?;
             player.SetMediaItem(&item.ok_or_else(windows::core::Error::empty)?)?;
-            Ok(MfEngine { player, ready: false, duration: None, started: None, played: false })
+            // MFPlay по умолчанию не заглушён, но явно приводим состояние к
+            // запрошенному: новый runtime Agent всегда начинает со звуком.
+            let initial_mute_error = player
+                .SetMute(BOOL::from(muted))
+                .err()
+                .map(|error| format!("MFPlay начальный SetMute: {error}"));
+            Ok(MfEngine {
+                player,
+                ready: false,
+                duration: None,
+                started: None,
+                played: false,
+                initial_mute_error,
+            })
         }
     }
 
@@ -522,6 +573,18 @@ mod win {
                     .map(|value| value.as_bool())
                     .map_err(|error| format!("MFPlay GetMute: {error}"))
             }
+        }
+
+        fn audio_debug(&self) -> String {
+            let mute = unsafe {
+                self.player
+                    .GetMute()
+                    .map_or("?", |value| if value.as_bool() { "yes" } else { "no" })
+            };
+            format!(
+                "engine=mfplay mute={mute} initial_mute_error={}",
+                self.initial_mute_error.as_deref().unwrap_or("none")
+            )
         }
 
         fn is_playing(&self) -> Option<bool> {
@@ -809,7 +872,7 @@ mod win {
     const OPEN_CANCELLED: &str = "video open cancelled";
 
     /// Окно (видно, но под сценой) и движок: libmpv, если не вышло — MFPlay.
-    unsafe fn open_player(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, cancel: &AtomicBool) -> Result<Player, String> {
+    unsafe fn open_player(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, cancel: &AtomicBool, muted: bool) -> Result<Player, String> {
         if cancel.load(Ordering::SeqCst) {
             return Err(OPEN_CANCELLED.into());
         }
@@ -823,12 +886,15 @@ mod win {
         // Явно в самый низ: новое окно иначе встаёт выше обычных окон, и если сцена вдруг
         // не «поверх всех», зритель увидел бы первый кадр до «Старт».
         let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        let engine: Result<Box<dyn Engine>, String> = match MpvEngine::new(hwnd, src) {
+        let engine: Result<Box<dyn Engine>, String> = match MpvEngine::new(hwnd, src, muted) {
             Ok(e) => Ok(Box::new(e)),
             // libmpv недоступен — играем движком Windows.
-            Err(mpv_err) => MfEngine::new(hwnd, src)
-                .map(|e| Box::new(e) as Box<dyn Engine>)
-                .map_err(|e| format!("{mpv_err}; Media Foundation: {}", e.message())),
+            Err(mpv_err) => {
+                crate::jlog!("[Video] libmpv недоступен, используется MFPlay: {mpv_err}");
+                MfEngine::new(hwnd, src, muted)
+                    .map(|e| Box::new(e) as Box<dyn Engine>)
+                    .map_err(|e| format!("{mpv_err}; Media Foundation: {}", e.message()))
+            }
         };
         match engine {
             Ok(engine) if cancel.load(Ordering::SeqCst) => {
@@ -844,7 +910,8 @@ mod win {
         }
     }
 
-    pub fn run(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, rx: Receiver<VCmd>, id_tx: Sender<u32>, cancel: Arc<AtomicBool>, on_event: impl Fn(VideoEvent)) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, rx: Receiver<VCmd>, id_tx: Sender<u32>, cancel: Arc<AtomicBool>, muted: bool, on_event: impl Fn(VideoEvent)) {
         unsafe {
             // Очередь сообщений потока должна существовать до того, как в неё начнут писать.
             let mut msg = MSG::default();
@@ -854,12 +921,18 @@ mod win {
             let opened = if cancel.load(Ordering::SeqCst) {
                 Err(OPEN_CANCELLED.into())
             } else {
-                open_player(src, windowed, rect, &cancel)
+                open_player(src, windowed, rect, &cancel, muted)
             };
             match opened {
                 Ok(main) if !cancel.load(Ordering::SeqCst) => {
                     on_event(VideoEvent::Window(main.hwnd.0 as isize));
-                    event_loop(main, &|| open_player(src, windowed, rect, &cancel), &rx, &on_event)
+                    event_loop(
+                        main,
+                        muted,
+                        &|| open_player(src, windowed, rect, &cancel, muted),
+                        &rx,
+                        &on_event,
+                    )
                 }
                 Ok(_) => {}
                 Err(e) if e == OPEN_CANCELLED => {}
@@ -876,12 +949,25 @@ mod win {
     /// включён повтор, рядом держится второй проигрыватель того же файла: загружен, в начале, на
     /// паузе, окно под сценой. Доиграл первый (его последний кадр ещё на экране) — второй выходит
     /// наверх и сразу играет, а первый уходит вниз и перематывается: к следующему кругу роли меняются.
-    unsafe fn event_loop(mut main: Player, open_spare: &dyn Fn() -> Result<Player, String>, rx: &Receiver<VCmd>, on_event: &impl Fn(VideoEvent)) {
+    unsafe fn event_loop(mut main: Player, initial_muted: bool, open_spare: &dyn Fn() -> Result<Player, String>, rx: &Receiver<VCmd>, on_event: &impl Fn(VideoEvent)) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         let timer = SetTimer(None, 0, TICK_MS, None);
         let mut stage_hwnd = HWND::default();
         let (mut started, mut repeat) = (false, false);
-        let mut muted = false;
+        let mut muted = initial_muted;
+        // Явно подтверждаем стартовое состояние звука до первого кадра.
+        match main.engine.set_muted(muted) {
+            Ok(confirmed) => on_event(VideoEvent::Mute {
+                desired: muted,
+                confirmed: Some(confirmed),
+                error: None,
+            }),
+            Err(error) => on_event(VideoEvent::Mute {
+                desired: muted,
+                confirmed: None,
+                error: Some(error),
+            }),
+        }
         let mut stop_pending = false;
         let mut restart_pending = false;
         // Режим курсора — как выбран сейчас; меняется на лету (проверяем на каждом такте).
@@ -950,6 +1036,9 @@ mod win {
                                 Ok(actual) => confirmed = Some(actual),
                                 Err(reason) => error = Some(reason),
                             }
+                            crate::jlog!(
+                                "[Video] SET_MUTED desired={value} confirmed={confirmed:?} error={error:?}"
+                            );
                             if let Some(sp) = spare.as_mut() {
                                 if let Err(reason) = sp.engine.set_muted(value) {
                                     error.get_or_insert(reason);
@@ -1014,6 +1103,7 @@ mod win {
                     if !main.ready {
                         main.ready = true;
                         raise_video_window(main.hwnd);
+                        crate::jlog!("[Video] READY {}", main.engine.audio_debug());
                         on_event(VideoEvent::Ready(dur));
                         if stop_pending {
                             stop_pending = false;
