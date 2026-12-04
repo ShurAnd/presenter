@@ -688,15 +688,28 @@ impl App {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Экран").color(ui_muted()));
-            for (screen, command, label, tip) in [
+            for (screen, _command, label, tip) in [
                 (Screen::Background, Cmd::Background, "Фон", "Закрыть показ и вывести фон. Правый щелчок — выбрать картинку или анимацию фона"),
                 (Screen::Clock, Cmd::Clock, "Часы", "Закрыть показ и вывести часы на весь экран"),
                 (Screen::Timer, Cmd::Timer, "Таймер", "Закрыть показ и вывести таймер; управление — в нижней панели"),
             ] {
-                let selected = !active && view.screen == screen;
+                let scene_kind = match screen {
+                    Screen::Background => fleet::protocol::SceneKind::Background,
+                    Screen::Clock => fleet::protocol::SceneKind::Clock,
+                    Screen::Timer => fleet::protocol::SceneKind::Timer,
+                };
+                let selected = self
+                    .remote_scene
+                    .map_or(!active && view.screen == screen, |kind| kind == scene_kind);
                 let response = btn(ui, label, if selected { BLUE } else { GRAY })
                     .on_hover_text(tip);
-                if response.clicked() { self.act(command); }
+                if response.clicked() {
+                    match screen {
+                        Screen::Background => self.scene_background(),
+                        Screen::Clock => self.scene_clock(),
+                        Screen::Timer => self.scene_timer(),
+                    }
+                }
                 if screen == Screen::Background {
                     response.context_menu(|ui| self.background_menu(ui, &view.background));
                 }
@@ -722,7 +735,11 @@ impl App {
             if btn(ui, "Окно оператора", GRAY).clicked() { self.operator_open(); }
             if btn(ui, "Справка", GRAY).clicked() { self.ui.help_open = !self.ui.help_open; }
         });
-        if !active && view.screen == Screen::Timer { self.timer_bar(ui, view); }
+        if self.remote_scene == Some(fleet::protocol::SceneKind::Timer)
+            || (!active && view.screen == Screen::Timer)
+        {
+            self.timer_bar(ui, view);
+        }
         if self.ui.tab != Tab::List && view.video.is_none() && !self.operator.local_controls_open {
             if ui.button("Управление показом").clicked() { self.operator.local_controls_open = true; }
             if !self.ui.status.is_empty() {
@@ -907,7 +924,7 @@ impl App {
             }
             let remote_active = group_active || self.show_control.retired().next().is_some();
             if ui.add_enabled(remote_active, cbutton("Закрыть группу", GRAY)).clicked() {
-                self.fleet_close_presentations();
+                self.scene_close();
             }
         });
         if let Some(summary) = self.fleet_presentation_summary() {
