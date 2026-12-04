@@ -1446,6 +1446,11 @@ impl AgentShow {
         self.esc_at = None;
         self.keep_stage_after_close = false;
         self.stage_visible = true;
+        jlog!(
+            "[AgentShow] STAGE_HANDOFF_BEGIN show={show_id} file={} kind={:?}",
+            file.name,
+            MaterialKind::from_name(&file.name)
+        );
         match MaterialKind::from_name(&file.name) {
             Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, agent),
             Some(MaterialKind::Pdf) => self.open_pdf(operation_id, show_id, file, agent),
@@ -3514,7 +3519,15 @@ impl AgentShow {
         }
         let current = u32::try_from(current).ok().filter(|current| *current > 0);
         let total = u32::try_from(total).ok().filter(|total| *total > 0);
+        let first_position = self.status.current_slide.is_none() && current.is_some();
         let changed = self.status.current_slide != current || self.status.total_slides != total;
+        if first_position {
+            jlog!(
+                "[AgentShow] STAGE_HANDOFF_COMPLETE gen={gen} slide={current:?} top={:?} visible={}",
+                self.stage_top,
+                self.stage_visible
+            );
+        }
         if self.status.current_slide != current {
             // Старый шаг и медиа не относятся к новому слайду.
             self.status.click_index = None;
@@ -3919,11 +3932,11 @@ impl AgentShow {
                 let _ = tx.send(background::load(max_side));
             });
         }
-        let normal_top = self.current.as_ref().is_none_or(|current| {
-            matches!(current.kind, MaterialKind::Pdf | MaterialKind::Image)
-                || current.is_raster()
-                || !current.phase.slideshow_on_screen()
-        });
+        // Сцена остаётся AlwaysOnTop также под Native PowerPoint. Иначе при
+        // появлении slideshow уровень окна меняется Normal↔AlwaysOnTop, и при
+        // видимой панели задач фон успевает мигнуть. PowerPoint поднимается
+        // отдельно существующим hold_slideshow_topmost и остаётся выше сцены.
+        let normal_top = true;
         let video_hwnd = self.live_video_hwnd();
         let video_active = video_hwnd.is_some();
         let top = video::stage_on_top(normal_top, video_hwnd);
@@ -3937,6 +3950,12 @@ impl AgentShow {
             .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
         let sent = self.stage_sent;
         let previous_top = self.stage_top;
+        if sent && previous_top != Some(top) {
+            let gen = self.current.as_ref().map_or(0, |current| current.com_gen);
+            jlog!(
+                "[AgentShow] STAGE_ZORDER_CHANGED gen={gen} top={top} previous={previous_top:?} video={video_active}"
+            );
+        }
         // Двойной щелчок закрывает только самостоятельный фон; активный
         // материал, часы и таймер сохраняют прежнее поведение.
         let background_close_allowed = self.background_scene_active();

@@ -98,6 +98,18 @@ mod win {
             }
             let (x, y, w, h) = (rect.0, rect.1, rect.2, rect.3 + extra_h);
             if (cur.left, cur.top, cur.right - cur.left, cur.bottom - cur.top) != (x, y, w, h) {
+                crate::jlog!(
+                    "[Display] STAGE_GEOMETRY_CHANGED hwnd={} from={}x{}+{},{} to={}x{}+{},{}",
+                    hwnd.0 as isize,
+                    cur.right - cur.left,
+                    cur.bottom - cur.top,
+                    cur.left,
+                    cur.top,
+                    w,
+                    h,
+                    x,
+                    y
+                );
                 let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
         }
