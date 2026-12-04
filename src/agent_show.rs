@@ -3640,14 +3640,52 @@ impl AgentShow {
         }
         self.status.operation_id = pending.operation_id;
         let succeeded = result.is_ok();
+        let matches = self.goto_matches_status(&pending);
+        // Один COM-вызов выполняет один последовательный шаг. Если цель была
+        // дальше, продолжаем её следующим шагом только после завершения
+        // предыдущего вызова, сохраняя порядок авторских анимаций.
+        let target_in_range = pending
+            .click
+            .zip(self.status.click_count)
+            .is_none_or(|(target, count)| target < 0 || count < 0 || target <= count);
+        let continuation = if succeeded && !matches && !pending.absolute && target_in_range {
+            match (pending.click, self.status.current_slide, self.status.click_index) {
+                (Some(target), Some(slide), Some(actual))
+                    if slide == pending.slide && target >= 0 && actual >= 0 && target != actual =>
+                {
+                    Some(if target > actual {
+                        actual.saturating_add(1)
+                    } else {
+                        actual.saturating_sub(1)
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(next_click) = continuation {
+            self.desired_goto = Some(GotoRequest {
+                click: Some(next_click),
+                ..pending
+            });
+            self.status.error = None;
+            jlog!(
+                "[AgentShow] ANIMATION_SEQUENCE_CONTINUED show={} operation={} slide={} actual={:?} next={next_click}",
+                pending.show_id,
+                pending.operation_id,
+                pending.slide,
+                self.status.click_index
+            );
+        }
         if self.desired_goto.is_none() {
             self.status.error = match result {
                 Err(error) => Some(format!("переход PowerPoint не выполнен: {error}")),
-                Ok(()) if self.goto_matches_status(&pending) => None,
+                Ok(()) if matches => None,
                 Ok(()) => Some("COM-переход завершён, но фактическая позиция не подтверждена".into()),
             };
         }
-        if self.goto_matches_status(&pending) {
+        if matches {
             // Результат команды Controller не становится самостоятельной
             // навигацией председателя.
             if succeeded {
@@ -4996,6 +5034,38 @@ mod tests {
         assert!(show.goto_in_flight.is_none());
         assert_eq!(show.status.operation_id, 44);
         assert_eq!(show.status.error, None);
+    }
+
+    #[test]
+    fn animation_target_continues_one_step_after_partial_goto() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(2);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(3);
+        let request = GotoRequest {
+            operation_id: 44,
+            show_id: 10,
+            slide: 2,
+            click: Some(2),
+            absolute: false,
+        };
+        show.goto_in_flight = Some(GotoFlight {
+            request,
+            com_gen: 10,
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        show.goto_completed(10, 44, Ok(()));
+        assert_eq!(
+            show.desired_goto.map(|request| request.click),
+            Some(Some(1)),
+            "следующий шаг не пропускает анимацию и не завершает цель 2"
+        );
+        assert!(show.status.error.is_none());
     }
 
     #[test]

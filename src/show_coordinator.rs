@@ -4284,9 +4284,7 @@ impl ShowCoordinator {
                     } else {
                         click
                     };
-                    if count.is_some_and(|count| effective < count)
-                        || (count.is_none() && click >= 0)
-                    {
+                    if count.is_some_and(|count| effective < count) {
                         let mut plan = self.step_to(
                             slide,
                             effective.saturating_add(1),
@@ -4296,6 +4294,15 @@ impl ShowCoordinator {
                         )?;
                         self.append_animation_limit(&mut plan);
                         return Ok(plan);
+                    }
+                    if count.is_none() && click >= 0 {
+                        // Неизвестное количество шагов не считается нулём:
+                        // сначала ждём подтверждённый ClickCount, иначе Next
+                        // мог бы уйти на следующий слайд и откатить цель.
+                        return Err(
+                            "Количество шагов анимации ещё не подтверждено PowerPoint; повторите после обновления состояния"
+                                .into(),
+                        );
                     }
                     if total.is_some_and(|total| slide >= total) {
                         return Err("достигнут последний слайд".into());
@@ -6805,12 +6812,32 @@ impl ShowCoordinator {
         if matches {
             return None;
         }
+        // Обычный догоняющий шаг выполняем последовательно: не больше одного
+        // Click за COM-вызов. Абсолютный GotoClick оставляем для cross-slide,
+        // Restore/Recovery и служебного -2.
+        let (command_click, absolute) = match target_click {
+            Some(click) if click >= 0 && runtime.current_slide == Some(target) => {
+                match runtime.current_click {
+                    Some(actual) if click > actual => (Some(actual.saturating_add(1)), false),
+                    Some(actual) if click < actual => (Some(actual.saturating_sub(1)), false),
+                    Some(_) => (target_click, true),
+                    None => (target_click, true),
+                }
+            }
+            _ => (target_click, true),
+        };
         let command = OperatorCommand {
             operation_id: next_operation(),
             slide: target,
-            click: target_click,
-            absolute: true,
+            click: command_click,
+            absolute,
         };
+        if command.click != target_click {
+            jlog!(
+                "[ShowCoordinator] ANIMATION_SEQUENCE_QUEUED show={show_id} slide={target} target_click={target_click:?} step_click={:?} absolute={absolute}",
+                command.click
+            );
+        }
         runtime.pending = Some(command.clone());
         runtime.pending_at = Some(Instant::now());
         Some(command)
