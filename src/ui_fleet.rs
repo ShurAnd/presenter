@@ -4786,8 +4786,9 @@ impl App {
                 if let Some(operation) =
                     self.show_control.operator_command_timeout(gen, now)
                 {
-                    self.ui.status =
-                        format!("Локальный PowerPoint: нет подтверждения перехода {operation}");
+                    self.ui.status = format!(
+                        "Локальный PowerPoint: переход {operation} ещё выполняется; ожидание COM"
+                    );
                 }
                 let mut next = || next_presentation_id();
                 let _ = self.show_control.ensure_operator_target(gen, &mut next);

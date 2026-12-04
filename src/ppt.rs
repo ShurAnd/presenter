@@ -1371,6 +1371,8 @@ struct Ctx {
 
 struct Worker {
     tx: Sender<Req>,
+    /// Навигация и Close обходят очередь необязательного предпросмотра.
+    priority_tx: Sender<Req>,
     /// Номер запуска потока — чтобы конец старого потока не путать с новым.
     epoch: u64,
     /// Закрывается, когда поток моста завершился (закрыл показ и, если можно, PowerPoint).
@@ -1785,9 +1787,11 @@ mod placement_tests {
         use std::time::Duration;
         let host = Host::new(|_, _| {});
         let (worker_tx, _worker_rx) = mpsc::channel();
+        let (worker_priority_tx, _worker_priority_rx) = mpsc::channel();
         let (worker_done_tx, worker_done_rx) = mpsc::channel();
         *host.worker.lock().unwrap() = Some(Worker {
             tx: worker_tx,
+            priority_tx: worker_priority_tx,
             epoch: 1,
             done: worker_done_rx,
         });
@@ -1964,6 +1968,7 @@ impl Host {
             return Err(reason);
         }
         let (tx, rx) = mpsc::channel();
+        let (priority_tx, priority_rx) = mpsc::channel();
         let (done_tx, done) = mpsc::channel::<()>();
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.active_bridge.store(epoch, Ordering::SeqCst);
@@ -1994,10 +1999,15 @@ impl Host {
             .name("powerpoint".into())
             .spawn(move || {
                 let _guard = guard;
-                bridge::run(rx, ctx);
+                bridge::run(rx, priority_rx, ctx);
             })
             .map_err(|e| format!("не удалось запустить мост к PowerPoint: {e}"))?;
-        *g = Some(Worker { tx, epoch, done });
+        *g = Some(Worker {
+            tx,
+            priority_tx,
+            epoch,
+            done,
+        });
         Ok(())
     }
 
@@ -2016,6 +2026,22 @@ impl Host {
         w.tx.send(req).map_err(|_| "поток PowerPoint недоступен".to_string())
     }
 
+    fn post_priority(&self, req: Req) {
+        if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = w.priority_tx.send(req);
+        }
+    }
+
+    fn post_priority_checked(&self, req: Req) -> Result<(), String> {
+        let g = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = g.as_ref() else {
+            return Err("мост PowerPoint не запущен".into());
+        };
+        w.priority_tx
+            .send(req)
+            .map_err(|_| "поток PowerPoint недоступен".to_string())
+    }
+
     /// Открыть презентацию и запустить показ. Прежний показ (если был) мост закроет сам.
     /// `monitor` — системное имя монитора для показа (пусто — как настроено в PowerPoint).
     /// `slides` — папка, куда во время показа сохранить слайды картинками шириной `width` (превью).
@@ -2024,7 +2050,7 @@ impl Host {
         self.current.store(sid, Ordering::SeqCst);
         // Мост мог перезапуститься — режим указателя напоминаем перед каждым показом.
         self.post(Req::Cursor(if self.cursor.load(Ordering::SeqCst) { 4 } else { 3 }));
-        self.post(Req::Open { sid, path: src.to_path_buf(), windowed, monitor: monitor.to_string(), slides: slides.map(Path::to_path_buf), width });
+        self.post_priority(Req::Open { sid, path: src.to_path_buf(), windowed, monitor: monitor.to_string(), slides: slides.map(Path::to_path_buf), width });
         Ok(())
     }
 
@@ -2044,7 +2070,7 @@ impl Host {
         if self.current.load(Ordering::SeqCst) != gen {
             return Err("показ уже закрыт или заменён".into());
         }
-        self.post_checked(Req::Activate { gen, request_id })
+        self.post_priority_checked(Req::Activate { gen, request_id })
     }
 
     /// Перейти к слайду `n` (с единицы).
@@ -2058,7 +2084,7 @@ impl Host {
         if self.current.load(Ordering::SeqCst) != gen {
             return Err("показ уже закрыт или заменён".into());
         }
-        self.post_checked(Req::GotoChecked { gen, request_id, slide: n })
+        self.post_priority_checked(Req::GotoChecked { gen, request_id, slide: n })
     }
 
     /// 6.7.2: подтверждаемый абсолютный переход к тому же или другому слайду
@@ -2077,7 +2103,7 @@ impl Host {
         if click < -2 {
             return Err("недопустимый шаг анимации".into());
         }
-        self.post_checked(Req::GotoClickChecked {
+        self.post_priority_checked(Req::GotoClickChecked {
             gen,
             request_id,
             slide: n,
@@ -2115,7 +2141,7 @@ impl Host {
         if self.current.load(Ordering::SeqCst) != gen {
             return Err("показ уже заменён или закрыт".into());
         }
-        self.post_checked(Req::MediaChecked {
+        self.post_priority_checked(Req::MediaChecked {
             gen,
             request_id,
             slide,
@@ -2194,7 +2220,7 @@ impl Host {
         // ресурс уже освобождённым.
         let sid = self.current.load(Ordering::SeqCst);
         if sid != 0 {
-            self.post(Req::Close(sid));
+            self.post_priority(Req::Close(sid));
         }
     }
 
@@ -2202,7 +2228,7 @@ impl Host {
     /// новый документ, поэтому повтор после CloseFailed адресуется gen.
     pub fn close_generation(&self, gen: u64) {
         if gen != 0 {
-            self.post(Req::Close(gen));
+            self.post_priority(Req::Close(gen));
         }
     }
 
@@ -2234,8 +2260,9 @@ impl Host {
             );
         }
         if let Some(worker) = worker {
-            let Worker { tx, done, .. } = worker;
+            let Worker { tx, priority_tx, done, .. } = worker;
             drop(tx);
+            drop(priority_tx);
             match restart_exit(done.recv_timeout(Duration::from_millis(750))) {
                 RestartExit::Confirmed => {
                     *self.restart_blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2756,7 +2783,7 @@ mod bridge {
         preview_active_show: bool,
     }
 
-    pub fn run(rx: Receiver<Req>, ctx: Ctx) {
+    pub fn run(rx: Receiver<Req>, priority_rx: Receiver<Req>, ctx: Ctx) {
         // Многопоточный «апартамент»: этому потоку не нужен цикл сообщений Windows.
         let inited = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         {
@@ -2790,18 +2817,28 @@ mod bridge {
             });
             let mut next_poll = Instant::now();
             loop {
+                // Навигация/Close имеют отдельную очередь и проверяются раньше
+                // накопленных экспортов предпросмотра.
+                if let Ok(req) = priority_rx.try_recv() {
+                    if matches!(req, Req::Quit) {
+                        break;
+                    }
+                    b.busy(|b| b.handle(req));
+                    continue;
+                }
                 // Ждём запрос; пока идёт показ — не дольше, чем до следующего опроса; пока есть
-                // несохранённые слайды — не ждём совсем.
+                // несохранённые слайды — не ждём совсем. Короткий timeout нужен,
+                // чтобы заметить запрос в priority-очереди.
                 let wait = if b.exp.is_some() {
                     Some(Duration::ZERO)
                 } else if b.win.is_some() {
-                    Some(next_poll.saturating_duration_since(Instant::now()))
+                    Some(next_poll.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)))
                 } else {
-                    None
+                    Some(Duration::from_millis(50))
                 };
                 let got = match wait {
-                    None => rx.recv().map_err(|_| true),
                     Some(d) => rx.recv_timeout(d).map_err(|e| e == RecvTimeoutError::Disconnected),
+                    None => rx.recv().map_err(|_| true),
                 };
                 match got {
                     Ok(Req::Quit) | Err(true) => break,
@@ -4393,8 +4430,19 @@ mod bridge {
     use super::{Ctx, PptEvent, Req};
     use std::sync::mpsc::Receiver;
 
-    pub fn run(rx: Receiver<Req>, ctx: Ctx) {
-        while let Ok(req) = rx.recv() {
+    pub fn run(rx: Receiver<Req>, priority_rx: Receiver<Req>, ctx: Ctx) {
+        loop {
+            let req = match priority_rx.try_recv() {
+                Ok(req) => req,
+                Err(std::sync::mpsc::TryRecvError::Empty) => match rx.recv() {
+                    Ok(req) => req,
+                    Err(_) => break,
+                },
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => match rx.recv() {
+                    Ok(req) => req,
+                    Err(_) => break,
+                },
+            };
             match req {
                 Req::Open { sid, .. } if ctx.current.load(Ordering::SeqCst) == sid => {
                     (ctx.on_event)(sid, PptEvent::Error("PowerPoint есть только в Windows".into()));

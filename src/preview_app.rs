@@ -280,6 +280,8 @@ impl App {
             embedded_active || static_host,
             visual_without_com,
         ));
+        self.preview
+            .set_defer_optional_exports(self.show_control.operator_navigation_busy());
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
         let item_id = self.raster_current_item();

@@ -791,6 +791,10 @@ pub struct PreviewEngine {
     /// Встроенный PowerPoint уже показывает текущий слайд: полноразмерные
     /// статические запросы не нужны, готовим только миниатюры ленты.
     thumbnail_only: bool,
+    /// Пока идёт интенсивная навигация, COM-экспорт необязательных превью
+    /// уступает место Goto/Close. Уже выполняющийся экспорт не прерывается.
+    defer_optional_exports: bool,
+    defer_logged: bool,
     request_seq: u64,
     export_inflight: Option<InflightExport>,
     decode_inflight: Option<InflightDecode>,
@@ -828,6 +832,8 @@ impl PreviewEngine {
             document: None,
             com_available: true,
             thumbnail_only: false,
+            defer_optional_exports: false,
+            defer_logged: false,
             request_seq: 0,
             export_inflight: None,
             decode_inflight: None,
@@ -1211,6 +1217,17 @@ impl PreviewEngine {
             });
         }
         self.refresh_requests();
+    }
+
+    /// Отложить COM-экспорт необязательных превью на время навигации.
+    /// Обязательный Raster и изображения без COM не затрагиваются.
+    pub fn set_defer_optional_exports(&mut self, defer: bool) {
+        if self.defer_optional_exports != defer {
+            self.defer_optional_exports = defer;
+            if !defer {
+                self.defer_logged = false;
+            }
+        }
     }
 
     pub fn set_com_available(&mut self, available: bool) {
@@ -2052,10 +2069,31 @@ impl PreviewEngine {
             return actions;
         }
 
-        let Some((key, _meta)) = self.next_queued() else {
+        let Some((key, meta)) = self.next_queued() else {
             self.evict_cache_bounded();
             return actions;
         };
+        let image_without_com = self.material.as_ref().is_some_and(|material| {
+            crate::material::MaterialKind::from_name(&material.name)
+                == Some(crate::material::MaterialKind::Image)
+        });
+        if self.defer_optional_exports
+            && !image_without_com
+            && !key.is_raster()
+            && self.cache.lookup(&key).is_none()
+        {
+            if !self.defer_logged {
+                self.defer_logged = true;
+                crate::jlog!(
+                    "[Preview] PREVIEW_DEFERRED_FOR_NAVIGATION key={} slide={} priority={:?}",
+                    key.cache_stem(),
+                    key.slide,
+                    meta.priority
+                );
+            }
+            self.evict_cache_bounded();
+            return actions;
+        }
         if let Some(path) = self.cache.lookup(&key) {
             if (!key.is_raster() && self.decode_inflight.is_some())
                 || (key.is_raster() && self.raster_verify_inflight.is_some())

@@ -18,6 +18,8 @@ const OPERATOR_RUNTIME_ID: &str = "controller-operator-runtime";
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Операторская COM-команда не может ждать подтверждения бесконечно.
 const OPERATOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// После GotoCompleted запоздавший Pos на пути команды не считается вводом.
+const OPERATOR_COMPLETED_GRACE: Duration = Duration::from_millis(1_000);
 /// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
 /// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
 const RASTER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -787,6 +789,31 @@ pub struct OperatorCommand {
     pub absolute: bool,
 }
 
+/// Служебные отрицательные MsoClickState (-1/-2) не сравниваются буквально
+/// с фактическим неотрицательным ClickIndex. Для них достаточно подтверждения
+/// слайда: конкретный шаг проверяется по ClickIndex/ClickCount и GotoCompleted.
+fn operator_click_matches(
+    expected: Option<i32>,
+    observed: Option<i32>,
+    _count: Option<i32>,
+) -> bool {
+    match expected {
+        None => true,
+        Some(click) if click < 0 => observed.is_some_and(|actual| actual >= 0),
+        Some(click) => observed == Some(click),
+    }
+}
+
+fn operator_target_matches(
+    slide: Option<u32>,
+    click: Option<i32>,
+    count: Option<i32>,
+    command: &OperatorCommand,
+) -> bool {
+    slide == Some(command.slide)
+        && operator_click_matches(command.click, click, count)
+}
+
 #[derive(Clone, Debug)]
 pub struct OperatorRuntime {
     pub group_id: u64,
@@ -801,8 +828,15 @@ pub struct OperatorRuntime {
     pub pending: Option<OperatorCommand>,
     /// Команда отправлена; запоздавшее старое наблюдение не является навигацией.
     pub expected: Option<OperatorCommand>,
-    /// Когда отправлена expected-команда: после отказа COM ожидание не вечное.
+    /// Когда отправлена expected-команда. Это не тайм-аут продвижения очереди:
+    /// следующая команда не отправляется, пока COM не сообщит GotoCompleted.
     pub expected_at: Option<Instant>,
+    /// Когда текущая pending-цель была поставлена оператором.
+    pub pending_at: Option<Instant>,
+    /// Последняя успешно завершённая COM-команда: её Pos не является вводом.
+    pub last_completed: Option<(OperatorCommand, Instant)>,
+    /// Тайм-аут уже отмечен в журнале; ожидание GotoCompleted продолжается.
+    pub timeout_reported: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3526,10 +3560,11 @@ impl ShowCoordinator {
                     if let Some(number) = active.target_slide.index() {
                         let target_click = active.target_click;
                         let matches = runtime.current_slide == Some(number)
-                            && match target_click {
-                                Some(click) => runtime.current_click == Some(click),
-                                None => true,
-                            };
+                            && operator_click_matches(
+                                target_click,
+                                runtime.current_click,
+                                runtime.current_click_count,
+                            );
                         if !matches {
                             let command = OperatorCommand {
                                 operation_id: next_operation(),
@@ -3538,6 +3573,7 @@ impl ShowCoordinator {
                                 absolute: true,
                             };
                             runtime.pending = Some(command.clone());
+                            runtime.pending_at = Some(now);
                             queued = Some(command);
                         }
                     }
@@ -4606,10 +4642,11 @@ impl ShowCoordinator {
         active.intent_seq = active.intent_seq.saturating_add(1);
         if let Some(runtime) = active.operator_runtime.as_mut() {
             let matches = runtime.current_slide == Some(number)
-                && match target_click {
-                    Some(click) => runtime.current_click == Some(click),
-                    None => true,
-                };
+                && operator_click_matches(
+                    target_click,
+                    runtime.current_click,
+                    runtime.current_click_count,
+                );
             if !matches {
                 let command = OperatorCommand {
                     operation_id: next_operation(),
@@ -4618,6 +4655,7 @@ impl ShowCoordinator {
                     absolute: true,
                 };
                 runtime.pending = Some(command.clone());
+                runtime.pending_at = Some(now);
                 plan.operator = Some(command);
             }
         }
@@ -4774,7 +4812,27 @@ impl ShowCoordinator {
                 };
                 // Последняя цель заменяет ожидающую, но не отправляется поверх
                 // ещё выполняемой COM-команды.
-                runtime.pending = Some(command.clone());
+                if let Some(previous) = runtime.pending.replace(command.clone()) {
+                    if previous.operation_id != command.operation_id {
+                        jlog!(
+                            "[ShowCoordinator] OPERATOR_NAV_PENDING_REPLACED show={} old={} new={} slide={} click={:?}",
+                            runtime.show_id,
+                            previous.operation_id,
+                            command.operation_id,
+                            command.slide,
+                            command.click
+                        );
+                    }
+                }
+                runtime.pending_at = Some(now);
+                jlog!(
+                    "[ShowCoordinator] OPERATOR_NAV_QUEUED show={} operation={} slide={} click={:?} absolute={}",
+                    runtime.show_id,
+                    command.operation_id,
+                    command.slide,
+                    command.click,
+                    command.absolute
+                );
                 if runtime.expected.is_none() {
                     plan.operator = Some(command);
                 }
@@ -6189,6 +6247,9 @@ impl ShowCoordinator {
             pending: None,
             expected: None,
             expected_at: None,
+            pending_at: None,
+            last_completed: None,
+            timeout_reported: false,
         });
         true
     }
@@ -6221,15 +6282,26 @@ impl ShowCoordinator {
             active.total_slides = Some(total);
         }
         if let Some(expected) = runtime.expected.clone() {
-            let matches = observed.0 == Some(expected.slide)
-                && match expected.click {
-                    Some(click) => observed.1 == Some(click),
-                    None => true,
-                };
-            if matches {
+            if operator_target_matches(
+                observed.0,
+                observed.1,
+                runtime.current_click_count,
+                &expected,
+            ) {
                 // Это подтверждение уже отправленной команды, не новый ввод.
+                let elapsed_ms = runtime
+                    .expected_at
+                    .take()
+                    .map_or(0, |at| at.elapsed().as_millis() as u64);
+                jlog!(
+                    "[ShowCoordinator] OPERATOR_NAV_POSITION show={show_id} operation={} slide={} click={:?}/{:?} elapsed={elapsed_ms}ms",
+                    expected.operation_id,
+                    expected.slide,
+                    expected.click,
+                    runtime.current_click_count
+                );
                 runtime.expected = None;
-                runtime.expected_at = None;
+                runtime.timeout_reported = false;
                 return false;
             }
             let Some(previous_slide) = previous.0 else {
@@ -6257,7 +6329,38 @@ impl ShowCoordinator {
             runtime.expected = None;
             runtime.expected_at = None;
             runtime.pending = None;
+            runtime.timeout_reported = false;
             return true;
+        }
+        // Успешный GotoCompleted мог завершиться раньше, чем пришёл Pos.
+        // Такой Pos подтверждает нашу команду, а не является новым вводом.
+        if let Some((completed, at)) = runtime.last_completed.clone() {
+            if operator_target_matches(
+                observed.0,
+                observed.1,
+                runtime.current_click_count,
+                &completed,
+            ) || (observed.0 == Some(completed.slide)
+                && at.elapsed() <= OPERATOR_COMPLETED_GRACE)
+            {
+                runtime.last_completed = None;
+                return false;
+            }
+            if at.elapsed() <= OPERATOR_COMPLETED_GRACE {
+                if let Some(previous_slide) = previous.0 {
+                    if let Some(observed_slide) = observed.0 {
+                        let intermediate = if completed.slide >= previous_slide {
+                            observed_slide > previous_slide && observed_slide <= completed.slide
+                        } else {
+                            observed_slide < previous_slide && observed_slide >= completed.slide
+                        };
+                        if intermediate || observed_slide == previous_slide {
+                            return false;
+                        }
+                    }
+                }
+            }
+            runtime.last_completed = None;
         }
         match previous {
             (None, _) => false,
@@ -6305,6 +6408,10 @@ impl ShowCoordinator {
             // уже ожидаемой новой.
             return;
         }
+        let wait_ms = runtime
+            .pending_at
+            .take()
+            .map_or(0, |at| at.elapsed().as_millis() as u64);
         if runtime
             .pending
             .as_ref()
@@ -6312,8 +6419,17 @@ impl ShowCoordinator {
         {
             runtime.pending = None;
         }
+        runtime.last_completed = None;
         runtime.expected = Some(command.clone());
         runtime.expected_at = Some(Instant::now());
+        runtime.timeout_reported = false;
+        jlog!(
+            "[ShowCoordinator] OPERATOR_NAV_STARTED show={show_id} operation={} slide={} click={:?} absolute={} wait={wait_ms}ms",
+            command.operation_id,
+            command.slide,
+            command.click,
+            command.absolute
+        );
     }
 
     pub fn operator_command_failed(&mut self, show_id: u64, operation_id: u64) {
@@ -6336,42 +6452,94 @@ impl ShowCoordinator {
         {
             runtime.expected = None;
             runtime.expected_at = None;
+            runtime.timeout_reported = false;
+            runtime.last_completed = None;
         }
     }
 
-    /// Асинхронный результат COM-перехода операторского runtime.
+    /// Асинхронный результат COM-перехода операторского runtime. Успешный
+    /// GotoCompleted освобождает именно эту операцию: ждать Pos больше не нужно,
+    /// а следующая команда не попадёт поверх незавершённой.
     pub fn on_operator_goto_result(
         &mut self,
         show_id: u64,
         operation_id: u64,
         result: Result<(), String>,
     ) {
-        if let Err(error) = result {
-            self.operator_command_failed(show_id, operation_id);
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(runtime) = active.operator_runtime.as_mut() else { return };
+        if runtime.show_id != show_id
+            || !runtime
+                .expected
+                .as_ref()
+                .is_some_and(|expected| expected.operation_id == operation_id)
+        {
             jlog!(
-                "[ShowCoordinator] OPERATOR_GOTO_FAILED show={show_id} operation={operation_id} reason={error}"
+                "[ShowCoordinator] OPERATOR_NAV_STALE_RESULT show={show_id} operation={operation_id}"
             );
+            return;
+        }
+        let Some(command) = runtime.expected.take() else { return };
+        let elapsed_ms = runtime
+            .expected_at
+            .take()
+            .map_or(0, |at| at.elapsed().as_millis() as u64);
+        runtime.timeout_reported = false;
+        match result {
+            Ok(()) => {
+                runtime.last_completed = Some((command.clone(), Instant::now()));
+                jlog!(
+                    "[ShowCoordinator] OPERATOR_NAV_COMPLETED show={show_id} operation={operation_id} slide={} click={:?} elapsed={elapsed_ms}ms",
+                    command.slide,
+                    command.click
+                );
+            }
+            Err(error) => {
+                runtime.pending = None;
+                jlog!(
+                    "[ShowCoordinator] OPERATOR_NAV_FAILED show={show_id} operation={operation_id} slide={} click={:?} elapsed={elapsed_ms}ms reason={error}",
+                    command.slide,
+                    command.click
+                );
+            }
         }
     }
 
-    /// Снять зависшее ожидание COM и разрешить отправку последней цели.
-    /// Возвращает operation_id, если срок действительно истёк.
+    /// Отметить, что GotoCompleted не пришёл за отведённое время. Это только
+    /// диагностика: expected сохраняется, следующая COM-команда не отправляется
+    /// поверх потенциально выполняющейся. Очередь продвигает GotoCompleted/ошибка.
     pub fn operator_command_timeout(&mut self, show_id: u64, now: Instant) -> Option<u64> {
         let active = self.active.as_mut()?;
         let runtime = active.operator_runtime.as_mut()?;
-        if runtime.show_id != show_id {
+        if runtime.show_id != show_id || runtime.timeout_reported {
             return None;
         }
         let at = runtime.expected_at?;
         if now.saturating_duration_since(at) < OPERATOR_COMMAND_TIMEOUT {
             return None;
         }
-        let operation_id = runtime.expected.take()?.operation_id;
-        runtime.expected_at = None;
+        let operation_id = runtime.expected.as_ref()?.operation_id;
+        runtime.timeout_reported = true;
         jlog!(
-            "[ShowCoordinator] OPERATOR_GOTO_TIMEOUT show={show_id} operation={operation_id}"
+            "[ShowCoordinator] OPERATOR_NAV_TIMEOUT show={show_id} operation={operation_id} elapsed={}ms waiting=GotoCompleted",
+            now.saturating_duration_since(at).as_millis()
         );
         Some(operation_id)
+    }
+
+    /// Идёт ли операторская навигация: optional preview exports должны
+    /// уступить COM-навигации, пока очередь не успокоилась.
+    pub fn operator_navigation_busy(&self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|active| active.operator_runtime.as_ref())
+            .is_some_and(|runtime| {
+                runtime.expected.is_some()
+                    || runtime.pending.is_some()
+                    || runtime.last_completed.as_ref().is_some_and(|(_, at)| {
+                        at.elapsed() <= OPERATOR_COMPLETED_GRACE
+                    })
+            })
     }
 
     /// Догнать актуальную цель группы после поздней готовности/Recovery.
@@ -6395,10 +6563,11 @@ impl ShowCoordinator {
             return None;
         }
         let matches = runtime.current_slide == Some(target)
-            && match target_click {
-                Some(click) => runtime.current_click == Some(click),
-                None => true,
-            };
+            && operator_click_matches(
+                target_click,
+                runtime.current_click,
+                runtime.current_click_count,
+            );
         if matches {
             return None;
         }
@@ -6409,6 +6578,7 @@ impl ShowCoordinator {
             absolute: true,
         };
         runtime.pending = Some(command.clone());
+        runtime.pending_at = Some(Instant::now());
         Some(command)
     }
 
@@ -13904,7 +14074,7 @@ mod tests {
     }
 
     #[test]
-    fn stage810_operator_com_failure_and_timeout_release_expected() {
+    fn stage810_operator_goto_completion_and_timeout_keep_single_flight() {
         let now = Instant::now();
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![seed("a", 10)]);
@@ -13919,19 +14089,72 @@ mod tests {
         let first = c.go_to(2, now, &mut next).unwrap().operator.unwrap();
         c.operator_command_sent(77, &first);
         assert!(c.operator_has_expected(77));
-        c.on_operator_goto_result(77, first.operation_id, Err("COM отказал".into()));
-        assert!(!c.operator_has_expected(77), "отказ COM снимает expected");
-        let retry = c.ensure_operator_target(77, &mut next).expect("повтор цели");
-        assert!(retry.absolute);
-        c.operator_command_sent(77, &retry);
+        // Новая цель накапливается, но не отправляется поверх выполняемой.
+        let second = c.go_to(3, now, &mut next).unwrap();
+        assert!(second.operator.is_none());
+        assert!(c.ensure_operator_target(77, &mut next).is_none());
+
+        // Timeout только диагностирует: expected и единственная COM-операция
+        // сохраняются, параллельная команда не отправляется.
         assert!(c
             .operator_command_timeout(
                 77,
                 Instant::now() + OPERATOR_COMMAND_TIMEOUT + Duration::from_millis(1)
             )
             .is_some());
-        assert!(!c.operator_has_expected(77), "timeout не оставляет вечное ожидание");
-        assert!(c.ensure_operator_target(77, &mut next).is_some());
+        assert!(c.operator_has_expected(77), "timeout не означает завершение COM");
+        assert!(
+            c.operator_command_timeout(
+                77,
+                Instant::now() + OPERATOR_COMMAND_TIMEOUT + Duration::from_secs(1)
+            )
+            .is_none(),
+            "повторный timeout не засоряет журнал"
+        );
+        assert!(c.ensure_operator_target(77, &mut next).is_none());
+
+        // Успешный GotoCompleted освобождает именно первую операцию, после
+        // чего отправляется только последняя pending-цель.
+        c.on_operator_goto_result(77, first.operation_id, Ok(()));
+        assert!(!c.operator_has_expected(77));
+        let latest = c.take_operator_command(77).expect("последняя цель");
+        assert_eq!(latest.slide, 3);
+        c.operator_command_sent(77, &latest);
+        c.on_operator_goto_result(77, latest.operation_id, Err("COM отказал".into()));
+        assert!(!c.operator_has_expected(77), "ошибка COM снимает expected");
+    }
+
+    #[test]
+    fn stage810_operator_negative_click_completion_is_not_literal() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.on_status("a", &status_click(10, 2, 0, 3, 1, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        c.on_operator_position(77, PresentationPhase::Shown, Some(2), Some(10), Some(0), Some(3));
+        let mut id = 94_000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let command = c
+            .step_to(2, -2, None, now, &mut next)
+            .expect("Previous to all animations")
+            .operator
+            .expect("operator command");
+        assert_eq!(command.click, Some(-2));
+        c.operator_command_sent(77, &command);
+        // Фактический ClickIndex неотрицателен; служебное -2 не сравнивается
+        // буквально и не удерживает expected до timeout.
+        assert!(!c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(2),
+            Some(10),
+            Some(3),
+            Some(3)
+        ));
+        assert!(!c.operator_has_expected(77));
     }
 
     #[test]
