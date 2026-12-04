@@ -2063,7 +2063,10 @@ impl App {
                                     jlog!("[PptHost] REATTACH_BLOCKED gen={gen} event=GotoCompleted request={request_id}");
                                     continue;
                                 }
+                                let operator_result = result.clone();
                                 self.show_control.on_local_goto_result(gen, request_id, result);
+                                self.show_control
+                                    .on_operator_goto_result(gen, request_id, operator_result);
                             }
                             ppt::PptEvent::Closed => {
                                 jlog!("[PptLaunch] gen={gen} CloseCompleted");

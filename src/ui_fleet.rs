@@ -2949,6 +2949,14 @@ impl App {
         gen: u64,
         command: &show_coordinator::OperatorCommand,
     ) -> bool {
+        if self.ppt.closing.is_some() {
+            return false;
+        }
+        if self.show_control.operator_has_expected(gen) {
+            // Одна COM-команда уже выполняется; последняя цель остаётся
+            // в pending и будет отправлена после подтверждения.
+            return false;
+        }
         let result = match command.click {
             Some(click) => self.ppt.host.goto_click_checked(
                 gen,
@@ -4448,7 +4456,14 @@ impl App {
                 }
             }
             if phase == fleet::protocol::PresentationPhase::Shown {
-                let _ = self.show_control.ensure_operator_target(gen);
+                if let Some(operation) =
+                    self.show_control.operator_command_timeout(gen, now)
+                {
+                    self.ui.status =
+                        format!("Локальный PowerPoint: нет подтверждения перехода {operation}");
+                }
+                let mut next = || next_presentation_id();
+                let _ = self.show_control.ensure_operator_target(gen, &mut next);
                 if let Some(command) = self.show_control.take_operator_command(gen) {
                     self.send_operator_runtime_command(gen, &command);
                 }

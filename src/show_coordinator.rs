@@ -16,6 +16,8 @@ pub const LOCAL_TARGET: &str = "controller-local";
 /// намеренно не входит в participants.
 const OPERATOR_RUNTIME_ID: &str = "controller-operator-runtime";
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Операторская COM-команда не может ждать подтверждения бесконечно.
+const OPERATOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
 /// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
 const RASTER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -799,6 +801,8 @@ pub struct OperatorRuntime {
     pub pending: Option<OperatorCommand>,
     /// Команда отправлена; запоздавшее старое наблюдение не является навигацией.
     pub expected: Option<OperatorCommand>,
+    /// Когда отправлена expected-команда: после отказа COM ожидание не вечное.
+    pub expected_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -4744,6 +4748,9 @@ impl ShowCoordinator {
         include_agents: Option<&HashSet<String>>
     ) -> Result<NavigationPlan, String> {
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
         if active.kind == Some(MaterialKind::Video) {
             return Err("видео не поддерживает навигацию по слайдам".into());
         }
@@ -4765,8 +4772,12 @@ impl ShowCoordinator {
                     click,
                     absolute: force,
                 };
+                // Последняя цель заменяет ожидающую, но не отправляется поверх
+                // ещё выполняемой COM-команды.
                 runtime.pending = Some(command.clone());
-                plan.operator = Some(command);
+                if runtime.expected.is_none() {
+                    plan.operator = Some(command);
+                }
             }
         }
         for participant in active.participants.values_mut() {
@@ -6177,6 +6188,7 @@ impl ShowCoordinator {
             total_slides: None,
             pending: None,
             expected: None,
+            expected_at: None,
         });
         true
     }
@@ -6217,21 +6229,34 @@ impl ShowCoordinator {
             if matches {
                 // Это подтверждение уже отправленной команды, не новый ввод.
                 runtime.expected = None;
+                runtime.expected_at = None;
                 return false;
             }
-            if previous.0.is_none() {
+            let Some(previous_slide) = previous.0 else {
                 // Первое наблюдение после отправки команды ещё не доказывает
                 // нативное действие.
                 return false;
-            }
-            if observed.0 == Some(expected.slide) || observed.0 == previous.0 {
-                // Промежуточный шаг анимации или запоздавшее старое наблюдение.
-                // Цель группы не откатывается и обратная команда не создаётся.
+            };
+            let Some(observed_slide) = observed.0 else {
+                return false;
+            };
+            // Пока одна команда выполняется, PowerPoint может сообщать
+            // промежуточные слайды на пути к цели. Это не действие оператора:
+            // иначе запоздавший Pos от уже отправленной очереди откатывал бы
+            // цель группы и заново рассылал пройденные переходы.
+            let intermediate = if expected.slide >= previous_slide {
+                observed_slide > previous_slide && observed_slide <= expected.slide
+            } else {
+                observed_slide < previous_slide && observed_slide >= expected.slide
+            };
+            if intermediate || observed_slide == previous_slide {
                 return false;
             }
-            // Позиция ушла на другой слайд — это новое действие пользователя
-            // во время ожидания; ожидание снимается.
+            // Позиция вне пути ожидаемой команды — это новое действие
+            // пользователя; ожидание снимается.
             runtime.expected = None;
+            runtime.expected_at = None;
+            runtime.pending = None;
             return true;
         }
         match previous {
@@ -6248,7 +6273,19 @@ impl ShowCoordinator {
         if runtime.show_id != show_id || runtime.phase != PresentationPhase::Shown {
             return None;
         }
+        // Не более одной выполняемой COM-команды. Новая цель остаётся в
+        // pending и заменит предыдущую, а не создаст очередь.
+        if runtime.expected.is_some() {
+            return None;
+        }
         runtime.pending.take()
+    }
+
+    pub fn operator_has_expected(&self, show_id: u64) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|active| active.operator_runtime.as_ref())
+            .is_some_and(|runtime| runtime.show_id == show_id && runtime.expected.is_some())
     }
 
     /// Подтвердить факт постановки команды в COM; expected отделяет её от
@@ -6260,6 +6297,15 @@ impl ShowCoordinator {
             return;
         }
         if runtime
+            .expected
+            .as_ref()
+            .is_some_and(|expected| expected.operation_id != command.operation_id)
+        {
+            // Подтверждение старой операции не должно подменять идентичность
+            // уже ожидаемой новой.
+            return;
+        }
+        if runtime
             .pending
             .as_ref()
             .is_some_and(|pending| pending.operation_id == command.operation_id)
@@ -6267,6 +6313,7 @@ impl ShowCoordinator {
             runtime.pending = None;
         }
         runtime.expected = Some(command.clone());
+        runtime.expected_at = Some(Instant::now());
     }
 
     pub fn operator_command_failed(&mut self, show_id: u64, operation_id: u64) {
@@ -6282,11 +6329,58 @@ impl ShowCoordinator {
         {
             runtime.pending = None;
         }
+        if runtime
+            .expected
+            .as_ref()
+            .is_some_and(|expected| expected.operation_id == operation_id)
+        {
+            runtime.expected = None;
+            runtime.expected_at = None;
+        }
+    }
+
+    /// Асинхронный результат COM-перехода операторского runtime.
+    pub fn on_operator_goto_result(
+        &mut self,
+        show_id: u64,
+        operation_id: u64,
+        result: Result<(), String>,
+    ) {
+        if let Err(error) = result {
+            self.operator_command_failed(show_id, operation_id);
+            jlog!(
+                "[ShowCoordinator] OPERATOR_GOTO_FAILED show={show_id} operation={operation_id} reason={error}"
+            );
+        }
+    }
+
+    /// Снять зависшее ожидание COM и разрешить отправку последней цели.
+    /// Возвращает operation_id, если срок действительно истёк.
+    pub fn operator_command_timeout(&mut self, show_id: u64, now: Instant) -> Option<u64> {
+        let active = self.active.as_mut()?;
+        let runtime = active.operator_runtime.as_mut()?;
+        if runtime.show_id != show_id {
+            return None;
+        }
+        let at = runtime.expected_at?;
+        if now.saturating_duration_since(at) < OPERATOR_COMMAND_TIMEOUT {
+            return None;
+        }
+        let operation_id = runtime.expected.take()?.operation_id;
+        runtime.expected_at = None;
+        jlog!(
+            "[ShowCoordinator] OPERATOR_GOTO_TIMEOUT show={show_id} operation={operation_id}"
+        );
+        Some(operation_id)
     }
 
     /// Догнать актуальную цель группы после поздней готовности/Recovery.
     /// Не создаёт команду, если уже есть pending/expected или позиция совпала.
-    pub fn ensure_operator_target(&mut self, show_id: u64) -> Option<OperatorCommand> {
+    pub fn ensure_operator_target(
+        &mut self,
+        show_id: u64,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Option<OperatorCommand> {
         let active = self.active.as_mut()?;
         if active.closing || self.chairman.is_some() {
             return None;
@@ -6309,7 +6403,7 @@ impl ShowCoordinator {
             return None;
         }
         let command = OperatorCommand {
-            operation_id: 0,
+            operation_id: next_operation(),
             slide: target,
             click: target_click,
             absolute: true,
@@ -6403,6 +6497,7 @@ impl ShowCoordinator {
                 runtime.current_click_count = event.click_count;
                 runtime.pending = None;
                 runtime.expected = None;
+                runtime.expected_at = None;
                 if let Some(total) = total_slides.filter(|total| *total > 0) {
                     runtime.total_slides = Some(total);
                     active.total_slides = Some(total);
@@ -13666,6 +13761,196 @@ mod tests {
         assert_eq!(command.slide, 3);
         c.operator_command_sent(77, &command);
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+    }
+
+    #[test]
+    fn stage810_operator_rapid_next_and_prev_coalesce_to_one_latest_target() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        enable_animation(&mut c, &["a"]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 1, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        assert!(!c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(0),
+            Some(3)
+        ));
+        let mut id = 90_000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let mut expected = Vec::new();
+        for step in 0..20 {
+            let plan = c.next(now, &mut next).expect("rapid next");
+            if step == 0 {
+                assert!(plan.operator.is_some(), "первая команда отправляется");
+                let command = plan.operator.clone().unwrap();
+                c.operator_command_sent(77, &command);
+            } else {
+                assert!(
+                    plan.operator.is_none(),
+                    "вторая COM-команда не отправляется поверх выполняемой"
+                );
+            }
+            let active = c.active().unwrap();
+            let slide = active.target_slide.index().unwrap();
+            let click = active.target_click.unwrap_or(0);
+            if let Some((last_slide, last_click)) = expected.last().copied() {
+                assert!(
+                    slide > last_slide || (slide == last_slide && click >= last_click),
+                    "Next не должен откатывать цель: {last_slide}/{last_click} -> {slide}/{click}"
+                );
+            }
+            expected.push((slide, click));
+        }
+        let final_target = *expected.last().unwrap();
+        // Подтверждаем первую команду и отправляем только последнюю цель.
+        assert!(!c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(1),
+            Some(3)
+        ));
+        let command = c.take_operator_command(77).expect("последняя цель");
+        assert_eq!(command.slide, final_target.0);
+        assert_eq!(command.click, Some(final_target.1));
+        c.operator_command_sent(77, &command);
+        // Промежуточные Pos между первой и последней целью не создают fan-out.
+        assert!(!c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(2),
+            Some(3)
+        ));
+        assert!(!c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(final_target.0),
+            Some(10),
+            Some(final_target.1),
+            Some(3)
+        ));
+        assert_eq!(
+            c.active().unwrap().target_slide,
+            ShowPosition::Indexed(final_target.0)
+        );
+        assert_eq!(c.active().unwrap().target_click, Some(final_target.1));
+        assert!(!c.operator_has_expected(77));
+
+        // 20 Previous также оставляют только одну актуальную цель и не
+        // разворачивают направление назад вперёд.
+        let mut previous_slide = final_target.0;
+        for step in 0..20 {
+            let plan = c.prev(now, &mut next).expect("rapid prev");
+            if step == 0 {
+                assert!(plan.operator.is_some(), "первый Previous отправляется");
+                let command = plan.operator.clone().unwrap();
+                c.operator_command_sent(77, &command);
+            } else {
+                assert!(
+                    plan.operator.is_none(),
+                    "второй Previous не отправляется поверх выполняемого"
+                );
+            }
+            let slide = c.active().unwrap().target_slide.index().unwrap();
+            assert!(
+                slide <= previous_slide,
+                "Previous не должен уходить вперёд: {previous_slide} -> {slide}"
+            );
+            previous_slide = slide;
+        }
+        assert!(
+            c.active().unwrap().target_slide.index().unwrap() < final_target.0,
+            "быстрые Previous уменьшают цель"
+        );
+    }
+
+    #[test]
+    fn stage810_operator_alternating_next_prev_keeps_target_in_bounds() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        enable_animation(&mut c, &["a"]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 1, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        c.on_operator_position(77, PresentationPhase::Shown, Some(1), Some(10), Some(0), Some(3));
+        let mut id = 93_000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        for step in 0..20 {
+            let plan = if step % 2 == 0 {
+                c.next(now, &mut next).expect("alternating next")
+            } else {
+                c.prev(now, &mut next).expect("alternating prev")
+            };
+            if let Some(command) = plan.operator {
+                c.operator_command_sent(77, &command);
+            }
+            let active = c.active().unwrap();
+            assert!((1..=10).contains(&active.target_slide.index().unwrap()));
+            assert!(active.target_click.unwrap_or(0) >= -2);
+        }
+    }
+
+    #[test]
+    fn stage810_operator_com_failure_and_timeout_release_expected() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 1, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        c.on_operator_position(77, PresentationPhase::Shown, Some(1), Some(10), Some(0), Some(3));
+        let mut id = 91_000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let first = c.go_to(2, now, &mut next).unwrap().operator.unwrap();
+        c.operator_command_sent(77, &first);
+        assert!(c.operator_has_expected(77));
+        c.on_operator_goto_result(77, first.operation_id, Err("COM отказал".into()));
+        assert!(!c.operator_has_expected(77), "отказ COM снимает expected");
+        let retry = c.ensure_operator_target(77, &mut next).expect("повтор цели");
+        assert!(retry.absolute);
+        c.operator_command_sent(77, &retry);
+        assert!(c
+            .operator_command_timeout(
+                77,
+                Instant::now() + OPERATOR_COMMAND_TIMEOUT + Duration::from_millis(1)
+            )
+            .is_some());
+        assert!(!c.operator_has_expected(77), "timeout не оставляет вечное ожидание");
+        assert!(c.ensure_operator_target(77, &mut next).is_some());
+    }
+
+    #[test]
+    fn stage810_closing_group_rejects_pending_operator_navigation() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 1, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        c.on_operator_position(77, PresentationPhase::Shown, Some(1), Some(10), Some(0), Some(3));
+        let mut id = 92_000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        c.close_active();
+        assert!(c.next(now, &mut next).is_err(), "закрываемая группа не навигируется");
+        assert!(c.go_to(2, now, &mut next).is_err());
+        assert!(c.take_operator_command(77).is_none());
     }
 
     #[test]
