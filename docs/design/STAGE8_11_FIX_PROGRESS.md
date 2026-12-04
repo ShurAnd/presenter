@@ -4,6 +4,7 @@
 `.presentatorpack` v1. Форматы не менялись.
 
 Пакет исправляет шесть подтверждённых дефектов после реализации 8.10.7/8.11.
+Последующий FIX №2 описан в [STAGE8_11_FIX2_PROGRESS](STAGE8_11_FIX2_PROGRESS.md).
 Основной механизм встроенного PowerPoint (SetParent, Mixed DPI Hosting,
 статическое превью, миниатюры, анимации, встроенные медиа, председатель,
 NavigationPlan, OperatorRuntime) не перерабатывался.

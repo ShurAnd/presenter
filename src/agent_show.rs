@@ -2592,8 +2592,11 @@ impl AgentShow {
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(result) = self.bg_rx.try_recv() {
             self.bg_loading = false;
-            if let Ok(frames) = result {
-                self.bg = Some(background::Background::new(ctx, frames));
+            match result {
+                Ok(frames) => self.bg = Some(background::Background::new(ctx, frames)),
+                Err(error) => {
+                    jlog!("[AgentShow] BACKGROUND_LOAD_FAILED reason={error}");
+                }
             }
         }
         self.poll_resolve();
@@ -3826,7 +3829,9 @@ impl AgentShow {
             let tx = self.bg_tx.clone();
             let max_side = ctx.input(|i| i.max_texture_side) as u32;
             std::thread::spawn(move || {
-                let _ = tx.send(background::load_default(max_side));
+                // Каждый Agent использует собственный настроенный фон;
+                // при его отсутствии load() сам берёт стандартный Presentator.
+                let _ = tx.send(background::load(max_side));
             });
         }
         let normal_top = self.current.as_ref().is_none_or(|current| {
@@ -3984,23 +3989,34 @@ impl AgentShow {
                     if *desired {
                         presented = Some((*page, texture.clone()));
                     }
-                } else if let Some(timer) = &scene_timer {
-                    scene_repaint = crate::screen::draw_timer(ui.painter(), rect, timer);
-                } else if scene.as_ref().is_some_and(|scene| scene.kind == SceneKind::Clock) {
-                    scene_repaint = Some(crate::screen::draw_clock(ui.painter(), rect));
-                } else if let Some(texture) = bg {
-                    let size = texture.size_vec2();
-                    let scale = (rect.width() / size.x).max(rect.height() / size.y);
-                    let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
-                    ui.painter().with_clip_rect(rect).image(
-                        texture.id(),
-                        image_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    bg_drawn = true;
                 } else {
-                    ui.painter().rect_filled(rect, 0.0, STAGE_BG);
+                    // Сцена без материала: пользовательский фон рисуется
+                    // первым, часы/таймер — поверх него. Чёрная сцена остаётся
+                    // только безопасным fallback при отсутствии фона.
+                    if let Some(texture) = bg {
+                        let size = texture.size_vec2();
+                        let scale = (rect.width() / size.x).max(rect.height() / size.y);
+                        let image_rect =
+                            egui::Rect::from_center_size(rect.center(), size * scale);
+                        ui.painter().with_clip_rect(rect).image(
+                            texture.id(),
+                            image_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        bg_drawn = true;
+                    } else {
+                        ui.painter().rect_filled(rect, 0.0, STAGE_BG);
+                    }
+                    if let Some(timer) = &scene_timer {
+                        scene_repaint =
+                            crate::screen::draw_timer(ui.painter(), rect, timer);
+                    } else if scene
+                        .as_ref()
+                        .is_some_and(|scene| scene.kind == SceneKind::Clock)
+                    {
+                        scene_repaint = Some(crate::screen::draw_clock(ui.painter(), rect));
+                    }
                 }
             });
         });
@@ -4275,6 +4291,41 @@ mod tests {
             show.current.is_none()
                 || show.current.as_ref().is_some_and(|current| current.closing)
         );
+        assert!(show.stage_visible);
+    }
+
+    #[test]
+    fn clock_and_timer_reload_agent_configured_background() {
+        let mut show = empty_show();
+        show.bg_attempted = true;
+        show.apply_scene(
+            1,
+            SceneState {
+                kind: SceneKind::Clock,
+                timer: None,
+                revision: 1,
+            },
+        )
+        .unwrap();
+        assert!(!show.bg_attempted, "часы заново запрашивают фон Agent");
+        show.bg_attempted = true;
+        let timer = crate::fleet::protocol::SceneTimer {
+            countdown: true,
+            total: 300,
+            elapsed_ms: 0,
+            running: false,
+            revision: 2,
+        };
+        show.apply_scene(
+            2,
+            SceneState {
+                kind: SceneKind::Timer,
+                timer: Some(timer),
+                revision: 2,
+            },
+        )
+        .unwrap();
+        assert!(!show.bg_attempted, "таймер использует тот же фон Agent");
         assert!(show.stage_visible);
     }
 

@@ -68,6 +68,10 @@
 - [`design/STAGE8_11_FIX_PROGRESS.md`](design/STAGE8_11_FIX_PROGRESS.md) — FIX
   пакета №6: SceneStatus Mutex, навигация, звук видео, ширина Controller,
   PDFium при старте и адресные ревизии сцены.
+- [`design/STAGE8_11_FIX2_PROGRESS.md`](design/STAGE8_11_FIX2_PROGRESS.md) —
+  FIX №2: быстрая навигация по GotoCompleted, priority-очередь COM,
+  стабильное JPG-превью, упрощённая панель материалов и фон под часами и
+  таймером Agent.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster

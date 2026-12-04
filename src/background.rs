@@ -72,7 +72,10 @@ pub fn load(max_side: u32) -> Result<Frames, String> {
         match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| decode(&b, max_side)) {
             Ok(frames) => return Ok(frames),
             // Испорченный файл — не повод оставлять экран без фона: берём вшитый.
-            Err(e) => eprintln!("фон {}: {e}", f.display()),
+            Err(e) => crate::jlog!(
+                "[Background] файл {} не прочитан: {e}; используется стандартный фон",
+                f.display()
+            ),
         }
     }
     load_default(max_side)
