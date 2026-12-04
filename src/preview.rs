@@ -880,7 +880,18 @@ impl PreviewEngine {
         (self.target_slide < total).then_some(self.target_slide + 1)
     }
 
+    fn material_is_image(&self) -> bool {
+        self.material.as_ref().is_some_and(|material| {
+            crate::material::MaterialKind::from_name(&material.name)
+                == Some(crate::material::MaterialKind::Image)
+        })
+    }
+
     pub fn is_ready(&self) -> bool {
+        if self.material_is_image() {
+            // Одиночное изображение не требует COM-документа.
+            return matches!(self.open, OpenState::Ready);
+        }
         matches!(
             self.document.as_ref(),
             Some(PreviewDocument::Open { generation, .. }) if *generation == self.generation
@@ -1120,9 +1131,22 @@ impl PreviewEngine {
             path,
         });
         self.target_slide = 1;
-        self.total_slides = None;
+        let image = crate::material::MaterialKind::from_name(
+            &self.material.as_ref().map(|material| material.name.clone()).unwrap_or_default(),
+        ) == Some(crate::material::MaterialKind::Image);
+        self.total_slides = image.then_some(1);
         self.aspect = None;
-        self.open = OpenState::Queued;
+        // Для изображения COM-документ не нужен и не должен задерживать
+        // декодирование. Старый документ PPTX/PDF закроется в tick отдельно.
+        self.open = if image { OpenState::Ready } else { OpenState::Queued };
+        if image {
+            crate::jlog!(
+                "[Preview] IMAGE_PREVIEW_REQUEST sha={} path={} generation={}",
+                self.material.as_ref().map_or("", |material| material.sha256.as_str()),
+                self.material.as_ref().map_or_else(|| "?".into(), |material| material.path.display().to_string()),
+                self.generation
+            );
+        }
         // export_inflight относится к прежнему поколению: его результат будет
         // учтён в кэше, но не опубликован для нового материала.
         self.decode_inflight = None;
@@ -1140,6 +1164,11 @@ impl PreviewEngine {
         self.cache_misses = 0;
         self.last_cache_hit = None;
         self.last_error = None;
+        if image {
+            // COM-Open для изображения отсутствует, поэтому очередь
+            // декодирования создаётся сразу.
+            self.refresh_requests();
+        }
     }
 
     pub fn clear_material(&mut self) {
@@ -1500,20 +1529,36 @@ impl PreviewEngine {
         key: &PreviewKey,
         result: Result<ColorImage, String>,
     ) {
-        let Some(inflight) = self.decode_inflight.clone() else { return };
+        let image = self.material_is_image();
+        let Some(inflight) = self.decode_inflight.clone() else {
+            crate::jlog!(
+                "[Preview] IMAGE_RESULT_DISCARDED generation={generation} request={request_id} reason=no_inflight"
+            );
+            return;
+        };
         if inflight.generation != generation
             || inflight.request_id != request_id
             || inflight.key != *key
         {
+            crate::jlog!(
+                "[Preview] IMAGE_RESULT_DISCARDED generation={generation} request={request_id} reason=stale_inflight inflight_gen={} inflight_request={}",
+                inflight.generation,
+                inflight.request_id
+            );
             return;
         }
         self.decode_inflight = None;
-        if !matches!(
-            self.document,
-            Some(PreviewDocument::Open { generation: document_generation, .. })
-                if document_generation == generation
-        ) {
+        if !image
+            && !matches!(
+                self.document,
+                Some(PreviewDocument::Open { generation: document_generation, .. })
+                    if document_generation == generation
+            )
+        {
             // Close/замена уже начались: поздний кадр не должен появиться.
+            crate::jlog!(
+                "[Preview] IMAGE_RESULT_DISCARDED generation={generation} request={request_id} reason=document_not_open"
+            );
             self.states.remove(key);
             return;
         }
@@ -1524,22 +1569,48 @@ impl PreviewEngine {
         if generation != self.generation
             || self.material.as_ref().is_none_or(|m| m.sha256 != key.sha256)
         {
+            crate::jlog!(
+                "[Preview] IMAGE_RESULT_DISCARDED generation={generation} request={request_id} key_sha={} current_gen={} reason=material_changed",
+                key.sha256,
+                self.generation
+            );
+            self.states.remove(key);
             return;
         }
         if !self.is_wanted(key) {
+            crate::jlog!(
+                "[Preview] IMAGE_RESULT_DISCARDED generation={generation} request={request_id} slide={} reason=not_wanted",
+                key.slide
+            );
             self.states.remove(key);
             return;
         }
         match result {
-            Ok(image) => {
-                if self.insert_texture(ctx, key.clone(), image) {
+            Ok(image_data) => {
+                let size = image_data.size;
+                if self.insert_texture(ctx, key.clone(), image_data) {
+                    crate::jlog!(
+                        "[Preview] IMAGE_TEXTURE_READY sha={} slide={} generation={} {}x{}",
+                        key.sha256,
+                        key.slide,
+                        generation,
+                        size[0],
+                        size[1]
+                    );
                     self.states.insert(key.clone(), PreviewState::Ready);
                     self.retries.remove(key);
+                    self.last_error = None;
                 } else {
                     self.fail(key, "изображение предпросмотра больше лимита памяти");
                 }
             }
             Err(error) => {
+                crate::jlog!(
+                    "[Preview] IMAGE_DECODE_FAILED sha={} slide={} generation={} reason={error}",
+                    key.sha256,
+                    key.slide,
+                    generation
+                );
                 self.cache.remove(key);
                 let attempt = self.retries.entry(key.clone()).or_insert(0);
                 if *attempt == 0 {
@@ -1786,13 +1857,16 @@ impl PreviewEngine {
             let priority = self.raster_priority_for(&key);
             self.queue_key(key, priority);
         }
-        // Небольшой диапазон вокруг текущего и отдельно видимая область ленты.
-        for slide in thumb_from..=thumb_to {
-            self.queue_request(slide, THUMB_SIZE, PreviewPriority::Thumbnail);
-        }
-        if let Some((from, to)) = visible {
-            for slide in from..=to {
+        // Одиночному изображению миниатюры не нужны: только его собственный
+        // полноразмерный кадр.
+        if !self.material_is_image() {
+            for slide in thumb_from..=thumb_to {
                 self.queue_request(slide, THUMB_SIZE, PreviewPriority::Thumbnail);
+            }
+            if let Some((from, to)) = visible {
+                for slide in from..=to {
+                    self.queue_request(slide, THUMB_SIZE, PreviewPriority::Thumbnail);
+                }
             }
         }
         self.enforce_queue_limit();
@@ -1921,6 +1995,11 @@ impl PreviewEngine {
     pub fn tick_at(&mut self, now: Instant) -> Vec<PreviewAction> {
         let mut actions = Vec::new();
         self.finish_pending_cache_clear();
+        let image = self.material_is_image();
+        if image && matches!(self.open, OpenState::Queued | OpenState::Unavailable(_)) {
+            self.open = OpenState::Ready;
+            self.total_slides = Some(1);
+        }
 
         // Физический документ имеет приоритет перед желаемым материалом.
         match &self.document {
@@ -1962,16 +2041,21 @@ impl PreviewEngine {
                     sent_at: now,
                 });
                 actions.push(PreviewAction::Close { generation, request_id });
+                if !image {
+                    return actions;
+                }
+            } else if !image {
+                // Исчерпаны попытки или ещё рано: новый Open запрещён.
                 return actions;
             }
-            // Исчерпаны попытки или ещё рано: новый Open запрещён.
-            return actions;
         }
 
-        if matches!(
-            self.document.as_ref(),
-            Some(PreviewDocument::Opening { .. } | PreviewDocument::Closing { .. })
-        ) {
+        if !image
+            && matches!(
+                self.document.as_ref(),
+                Some(PreviewDocument::Opening { .. } | PreviewDocument::Closing { .. })
+            )
+        {
             return actions;
         }
 
@@ -1992,7 +2076,9 @@ impl PreviewEngine {
                     self.open = OpenState::Idle;
                 }
                 actions.push(PreviewAction::Close { generation, request_id });
-                return actions;
+                if !image {
+                    return actions;
+                }
             }
             if generation == self.generation && !matches!(self.open, OpenState::Unavailable(_)) {
                 self.total_slides = Some(total);
@@ -2001,7 +2087,12 @@ impl PreviewEngine {
             }
         }
 
-        if self.document.is_none() {
+        if image {
+            // Изображение декодируется без COM и не ждёт закрытия старого
+            // документа предпросмотра.
+            self.open = OpenState::Ready;
+            self.total_slides = Some(1);
+        } else if self.document.is_none() {
             if !self.com_available || self.material.is_none() {
                 self.open = OpenState::Idle;
                 return actions;
@@ -2018,7 +2109,7 @@ impl PreviewEngine {
             return actions;
         }
 
-        if !self.is_ready() {
+        if !self.is_ready() && !image {
             return actions;
         }
 
@@ -2158,7 +2249,13 @@ impl PreviewEngine {
                 request_id,
                 key: key.clone(),
             });
-            crate::jlog!("[Preview] image decode slide={} without COM", key.slide);
+            crate::jlog!(
+                "[Preview] IMAGE_DECODE_STARTED sha={} slide={} generation={} path={}",
+                key.sha256,
+                key.slide,
+                generation,
+                path.display()
+            );
             actions.push(PreviewAction::Decode { generation, request_id, key, path });
             return actions;
         }
@@ -2815,9 +2912,39 @@ fn decode_preview_image(path: &Path) -> Result<ColorImage, String> {
         ));
     }
     let image = image::open(path).map_err(|e| format!("не удалось прочитать изображение: {e}"))?;
-    let rgba = image.to_rgba8();
+    let mut rgba = image.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    let max_texels = (MAX_TEXTURE_BYTES / 4) as u64;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > max_texels || width > 4096 || height > 4096 {
+        let by_pixels = (max_texels as f64 / pixels as f64).sqrt();
+        let by_side = 4096.0 / f64::from(width.max(height));
+        let scale = by_pixels.min(by_side).min(1.0);
+        let new_width = ((f64::from(width) * scale).round() as u32).max(1);
+        let new_height = ((f64::from(height) * scale).round() as u32).max(1);
+        rgba = image::imageops::resize(
+            &rgba,
+            new_width,
+            new_height,
+            image::imageops::FilterType::Triangle,
+        );
+        crate::jlog!(
+            "[Preview] IMAGE_DOWNSCALED {}x{} -> {}x{}",
+            width,
+            height,
+            new_width,
+            new_height
+        );
+    }
+    let (width, height) = (rgba.width(), rgba.height());
+    crate::jlog!(
+        "[Preview] IMAGE_DECODE_COMPLETED {}x{} bytes={}",
+        width,
+        height,
+        rgba.as_raw().len()
+    );
     Ok(ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
+        [width as usize, height as usize],
         rgba.as_raw(),
     ))
 }
@@ -2919,16 +3046,83 @@ mod tests {
     fn static_image_preview_uses_decode_without_com_export() {
         let mut engine = test_engine("image-static");
         engine.select_material(&sha('i'), "photo.png", "photo.png");
-        let (generation, request_id) = match engine.tick().into_iter().next().expect("Open action") {
+        let (generation, request_id, key) = match engine.tick().into_iter().next().expect("Decode action") {
+            PreviewAction::Decode { generation, request_id, key, .. } => (generation, request_id, key),
+            other => panic!("image preview must decode without Open/COM, got {other:?}"),
+        };
+        assert_eq!(key.slide, 1);
+        engine.on_decode(generation, request_id, &Context::default(), &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+    }
+
+    #[test]
+    fn optional_export_is_deferred_while_operator_navigation_is_busy() {
+        let mut engine = test_engine("defer-nav");
+        open(&mut engine, &sha('a'), 10);
+        engine.set_defer_optional_exports(true);
+        assert!(
+            engine.tick().is_empty(),
+            "Current/Next экспорт уступает навигации"
+        );
+        engine.set_defer_optional_exports(false);
+        assert!(
+            engine
+                .tick()
+                .iter()
+                .any(|action| matches!(action, PreviewAction::Export { .. })),
+            "после навигации экспорт возобновляется"
+        );
+    }
+
+    #[test]
+    fn rapid_image_switch_discards_stale_and_publishes_current() {
+        let mut engine = test_engine("image-ab");
+        let ctx = Context::default();
+        engine.select_material(&sha('a'), "a.jpg", "a.jpg");
+        let (old_gen, old_req, old_key) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, key, .. } => {
+                (generation, request_id, key)
+            }
+            other => panic!("expected A decode, got {other:?}"),
+        };
+        engine.select_material(&sha('b'), "b.jpg", "b.jpg");
+        let (new_gen, new_req, new_key) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, key, .. } => {
+                (generation, request_id, key)
+            }
+            other => panic!("expected B decode, got {other:?}"),
+        };
+        engine.on_decode(old_gen, old_req, &ctx, &old_key, Ok(image()));
+        assert_ne!(engine.state(&old_key), PreviewState::Ready);
+        assert_eq!(engine.state(&new_key), PreviewState::Generating);
+        engine.on_decode(new_gen, new_req, &ctx, &new_key, Ok(image()));
+        assert_eq!(engine.state(&new_key), PreviewState::Ready);
+    }
+
+    #[test]
+    fn image_decode_does_not_wait_for_previous_com_document_close() {
+        let mut engine = test_engine("image-after-ppt");
+        engine.select_material(&sha('p'), "deck.pptx", "deck.pptx");
+        let (ppt_gen, open_req) = match engine.tick().into_iter().next().expect("Open action") {
             PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
             other => panic!("expected Open, got {other:?}"),
         };
-        engine.on_open(generation, request_id, Ok((1, 800.0, 600.0)));
-        let (generation, request_id, key) = match engine.tick().into_iter().next().expect("Decode action") {
-            PreviewAction::Decode { generation, request_id, key, .. } => (generation, request_id, key),
-            other => panic!("image preview must not use Export/COM, got {other:?}"),
-        };
-        assert_eq!(key.slide, 1);
+        engine.on_open(ppt_gen, open_req, Ok((10, 16.0, 9.0)));
+        engine.select_material(&sha('i'), "photo.jpg", "photo.jpg");
+        let actions = engine.tick();
+        assert!(
+            actions.iter().any(|action| matches!(action, PreviewAction::Close { .. })),
+            "старый COM-документ закрывается"
+        );
+        let (generation, request_id, key) = actions
+            .into_iter()
+            .find_map(|action| match action {
+                PreviewAction::Decode { generation, request_id, key, .. } => {
+                    Some((generation, request_id, key))
+                }
+                _ => None,
+            })
+            .expect("изображение декодируется, не дожидаясь Close старого документа");
         engine.on_decode(generation, request_id, &Context::default(), &key, Ok(image()));
         assert_eq!(engine.state(&key), PreviewState::Ready);
     }
