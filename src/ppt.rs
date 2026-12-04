@@ -1356,6 +1356,8 @@ struct Ctx {
     waiting: Arc<AtomicU64>,
     /// Процесс PowerPoint — чтобы завершить его, если он завис.
     pid: Arc<AtomicU32>,
+    /// Время создания процесса PowerPoint (FILETIME) для защиты от PID reuse.
+    pid_created: Arc<AtomicU64>,
     /// Процесс запущен этой программой, а не был открыт пользователем заранее.
     pid_owned: Arc<AtomicBool>,
     /// Актуальное поколение показа: по нему мост проверяет запрос перед COM Activate,
@@ -1400,6 +1402,7 @@ pub struct Host {
     /// Курсор в слайд-шоу виден при движении («Показать курсор»).
     cursor: AtomicBool,
     pid: Arc<AtomicU32>,
+    pid_created: Arc<AtomicU64>,
     pid_owned: Arc<AtomicBool>,
     preview_released: Arc<AtomicBool>,
     /// Поколение активного моста. Старый поток COM не имеет права менять
@@ -1433,15 +1436,28 @@ enum DocumentProbeError {
 
 /// Только подтверждённая потеря документа или процесса разрешает завершить
 /// показ. Busy и Unknown сохраняют runtime и повторяются ограниченно.
-fn poll_confirms_end(document: DocumentState, pid: u32, process_alive: bool) -> bool {
-    document == DocumentState::Closed || (pid != 0 && !process_alive)
+fn poll_confirms_end(document: DocumentState, process: ProcessState) -> bool {
+    document == DocumentState::Closed || process == ProcessState::Exited
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn document_state_from_probe<T>(probe: Result<T, DocumentProbeError>) -> DocumentState {
     match probe {
         Ok(_) => DocumentState::Alive,
         Err(DocumentProbeError::Missing) => DocumentState::Closed,
         Err(DocumentProbeError::Busy | DocumentProbeError::Other) => DocumentState::Unknown,
+    }
+}
+
+/// Busy и Unknown сильнее Missing: если хотя бы одно свойство временно
+/// недоступно, документ нельзя объявлять закрытым.
+fn document_state_from_flags(alive: bool, busy: bool, unknown: bool) -> DocumentState {
+    if alive {
+        DocumentState::Alive
+    } else if busy || unknown {
+        DocumentState::Unknown
+    } else {
+        DocumentState::Closed
     }
 }
 
@@ -1473,32 +1489,109 @@ fn restart_may_kill(pid: u32, owned: bool, visible_user_documents: usize) -> boo
     pid != 0 && owned && visible_user_documents == 0
 }
 
-/// Процесс PowerPoint ещё существует. Используется только как один из
-/// признаков при проверке runtime: завершение процесса подтверждает потерю
-/// документа, но временная ошибка COM сама по себе — нет.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessState {
+    Alive,
+    Exited,
+    /// OpenProcess/GetExitCodeProcess не дали достоверного ответа (например,
+    /// Access Denied). Это не завершение процесса.
+    Unknown,
+}
+
 #[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
+fn process_creation_time(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = Default::default();
+        let mut exit = Default::default();
+        let mut kernel = Default::default();
+        let mut user = Default::default();
+        let result = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).ok();
+        let _ = CloseHandle(handle);
+        result?;
+        Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_creation_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Три состояния процесса. Ошибка доступа не превращается в «завершён».
+/// Ожидаемое время создания защищает от повторного использования PID.
+#[cfg(windows)]
+fn process_state(pid: u32, expected_created: u64) -> ProcessState {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     if pid == 0 {
-        return false;
+        return ProcessState::Unknown;
     }
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => handle,
+            Err(error) if error.code().0 == 0x8007_0057u32 as i32 => {
+                // ERROR_INVALID_PARAMETER: процесса с таким PID нет.
+                return ProcessState::Exited;
+            }
+            Err(_) => return ProcessState::Unknown,
         };
         let mut code = 0u32;
-        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == 259;
+        let status = GetExitCodeProcess(handle, &mut code);
         let _ = CloseHandle(handle);
-        alive
+        if status.is_err() {
+            return ProcessState::Unknown;
+        }
+        if code != 259 {
+            return ProcessState::Exited;
+        }
+        if expected_created != 0 {
+            match process_creation_time(pid) {
+                Some(created) if created == expected_created => ProcessState::Alive,
+                Some(_) => ProcessState::Exited,
+                None => ProcessState::Unknown,
+            }
+        } else {
+            ProcessState::Alive
+        }
     }
 }
 
 #[cfg(not(windows))]
-fn process_alive(_pid: u32) -> bool {
-    false
+fn process_state(_pid: u32, _expected_created: u64) -> ProcessState {
+    ProcessState::Unknown
+}
+
+#[cfg(windows)]
+fn process_exit_code(pid: u32) -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut code = 0u32;
+        let result = GetExitCodeProcess(handle, &mut code).is_ok() && code != 259;
+        let _ = CloseHandle(handle);
+        result.then_some(code)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_exit_code(_pid: u32) -> Option<u32> {
+    None
 }
 
 /// Итог ожидания старого моста. Закрытие канала/выход потока без сигнала
@@ -1717,15 +1810,28 @@ mod placement_tests {
     }
 
     #[test]
+    fn busy_document_properties_are_unknown_not_closed() {
+        use super::{document_state_from_flags, DocumentState};
+        assert_eq!(
+            document_state_from_flags(false, true, false),
+            DocumentState::Unknown,
+            "Busy Name/FullName не доказывает закрытие"
+        );
+        assert_eq!(document_state_from_flags(false, false, true), DocumentState::Unknown);
+        assert_eq!(document_state_from_flags(true, true, true), DocumentState::Alive);
+        assert_eq!(document_state_from_flags(false, false, false), DocumentState::Closed);
+    }
+
+    #[test]
     fn only_confirmed_document_or_process_loss_ends_poll_runtime() {
-        use super::{poll_confirms_end, DocumentState};
-        assert!(poll_confirms_end(DocumentState::Closed, 42, true));
-        assert!(poll_confirms_end(DocumentState::Unknown, 42, false));
-        assert!(!poll_confirms_end(DocumentState::Unknown, 42, true));
-        assert!(!poll_confirms_end(DocumentState::Alive, 42, true));
+        use super::{poll_confirms_end, DocumentState, ProcessState};
+        assert!(poll_confirms_end(DocumentState::Closed, ProcessState::Alive));
+        assert!(poll_confirms_end(DocumentState::Unknown, ProcessState::Exited));
+        assert!(!poll_confirms_end(DocumentState::Unknown, ProcessState::Alive));
+        assert!(!poll_confirms_end(DocumentState::Alive, ProcessState::Alive));
         assert!(
-            !poll_confirms_end(DocumentState::Unknown, 0, false),
-            "неизвестный PID не доказывает завершение процесса"
+            !poll_confirms_end(DocumentState::Unknown, ProcessState::Unknown),
+            "неизвестное состояние процесса не доказывает завершение"
         );
     }
 
@@ -1949,6 +2055,7 @@ impl Host {
             on_event,
             cursor: AtomicBool::new(false),
             pid: Arc::new(AtomicU32::new(0)),
+            pid_created: Arc::new(AtomicU64::new(0)),
             pid_owned: Arc::new(AtomicBool::new(false)),
             preview_released: Arc::new(AtomicBool::new(true)),
             active_bridge: Arc::new(AtomicU64::new(0)),
@@ -2029,6 +2136,7 @@ impl Host {
             on_event: self.on_event.clone(),
             waiting: self.waiting.clone(),
             pid: self.pid.clone(),
+            pid_created: self.pid_created.clone(),
             pid_owned: self.pid_owned.clone(),
             current: self.current.clone(),
             preview_released: self.preview_released.clone(),
@@ -2338,6 +2446,7 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         let pid = self.pid.swap(0, Ordering::SeqCst);
+        self.pid_created.store(0, Ordering::SeqCst);
         let owned = self.pid_owned.swap(false, Ordering::SeqCst);
         let user_documents = visible_powerpoint_documents(pid);
         if restart_may_kill(pid, owned, user_documents) {
@@ -2807,7 +2916,7 @@ mod com {
 #[cfg(windows)]
 mod bridge {
     use super::com::{self, i, s, Disp, R};
-    use super::{now_ms, poll_confirms_end, process_alive, slideshow_window_for_process, document_state_from_probe, Ctx, DocumentProbeError, DocumentState, IsWindow, Media, PptEvent, Req, SlideshowCloseState, SlideshowIdentity};
+    use super::{now_ms, poll_confirms_end, process_creation_time, process_exit_code, process_state, slideshow_window_for_process, document_state_from_flags, Ctx, DocumentState, IsWindow, Media, PptEvent, ProcessState, Req, SlideshowCloseState, SlideshowIdentity};
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -2868,6 +2977,7 @@ mod bridge {
         ctx: &'a Ctx,
         sid: u64,
         app: Option<Disp>,
+        app_version: String,
         pres: Option<Disp>,
         win: Option<Disp>,
         /// Полный путь управляемого документа: по нему документ ищется заново
@@ -2920,6 +3030,7 @@ mod bridge {
                 ctx: &ctx,
                 sid: 0,
                 app: None,
+                app_version: String::new(),
                 pres: None,
                 win: None,
                 doc_path: None,
@@ -3285,6 +3396,7 @@ mod bridge {
             // завершать, даже если мост решит перезапуститься.
             let existing_pid = crate::health::powerpoint_pid().unwrap_or(0);
             let a = Disp::create("PowerPoint.Application")?;
+            self.app_version = a.text("Version").unwrap_or_default();
             // Номер процесса — чтобы завершить PowerPoint, если он зависнет. PowerPoint один на
             // пользователя, поэтому ищем его по имени: Application.HWND через IDispatch недоступен.
             let pid = crate::health::powerpoint_pid().unwrap_or(0);
@@ -3294,6 +3406,9 @@ mod bridge {
             crate::jlog!("PowerPoint запущен (процесс {pid})");
             if self.owns_flags() {
                 self.ctx.pid.store(pid, Ordering::SeqCst);
+                self.ctx
+                    .pid_created
+                    .store(process_creation_time(pid).unwrap_or(0), Ordering::SeqCst);
             }
             self.app = Some(a.clone());
             Ok(a)
@@ -3638,19 +3753,18 @@ mod bridge {
         /// действительно закрыт. Любая иная ошибка — только Unknown.
         fn probe_document(pres: Option<&Disp>) -> DocumentState {
             let Some(p) = pres else { return DocumentState::Closed };
+            let mut alive = false;
+            let mut busy = false;
             let mut unknown = false;
             for property in ["Name", "FullName"] {
                 match p.text(property) {
-                    Ok(_) => return DocumentState::Alive,
-                    Err(e) if com::is_busy(&e) || com::is_missing_object(&e) => {}
+                    Ok(_) => alive = true,
+                    Err(e) if com::is_busy(&e) => busy = true,
+                    Err(e) if com::is_missing_object(&e) => {}
                     Err(_) => unknown = true,
                 }
             }
-            if unknown {
-                DocumentState::Unknown
-            } else {
-                document_state_from_probe::<()>(Err(DocumentProbeError::Missing))
-            }
+            document_state_from_flags(alive, busy, unknown)
         }
 
         /// Найти только управляемый документ по сохранённому полному пути.
@@ -3721,9 +3835,11 @@ mod bridge {
         /// успешно прочитанной коллекции без управляемого документа.
         fn reconcile_document_state(&mut self) -> DocumentState {
             let pid = self.ctx.pid.load(Ordering::SeqCst);
-            if pid != 0 && !process_alive(pid) {
+            let created = self.ctx.pid_created.load(Ordering::SeqCst);
+            let process = process_state(pid, created);
+            if process == ProcessState::Exited {
                 crate::jlog!(
-                    "[PptRuntime] PPT_DOC_LOOKUP gen={} pid={pid} result=process_gone",
+                    "[PptRuntime] PPT_DOC_LOOKUP gen={} pid={pid} created={created} result=process_gone",
                     self.sid
                 );
                 return DocumentState::Closed;
@@ -3992,8 +4108,14 @@ mod bridge {
                 .and_then(|win| win.int("HWND").ok())
                 .map_or(0, |hwnd| hwnd as isize);
             let name = self.doc_name.clone();
+            let created = self.ctx.pid_created.load(Ordering::SeqCst);
+            let exit_code = if process_state(pid, created) == ProcessState::Exited {
+                process_exit_code(pid)
+            } else {
+                None
+            };
             crate::jlog!(
-                "[PptRuntime] PPT_END_CONFIRMED gen={gen} pid={pid} hwnd={hwnd:#x} file={name} reason={reason}"
+                "[PptRuntime] PPT_END_CONFIRMED gen={gen} pid={pid} created={created} hwnd={hwnd:#x} exit_code={exit_code:?} file={name} reason={reason}"
             );
             // Освобождаем только ссылки этого runtime. Чужие документы
             // PowerPoint и процесс не трогаем.
@@ -4022,7 +4144,14 @@ mod bridge {
                 .and_then(|win| win.int("HWND").ok())
                 .map_or(0, |hwnd| hwnd as isize);
             let doc_state = Self::probe_document(self.pres.as_ref());
-            let process_alive = pid != 0 && process_alive(pid);
+            let mut created = self.ctx.pid_created.load(Ordering::SeqCst);
+            if created == 0 && pid != 0 {
+                if let Some(value) = process_creation_time(pid) {
+                    created = value;
+                    self.ctx.pid_created.store(value, Ordering::SeqCst);
+                }
+            }
+            let process = process_state(pid, created);
             let identity = SlideshowIdentity::capture(hwnd);
             let window_state = identity
                 .as_ref()
@@ -4043,7 +4172,7 @@ mod bridge {
                 PollState::Busy
             } else if doc_state == DocumentState::Closed {
                 PollState::Healthy
-            } else if pid != 0 && !process_alive {
+            } else if process == ProcessState::Exited {
                 PollState::Healthy
             } else if window_missing {
                 PollState::WindowMissing
@@ -4052,7 +4181,7 @@ mod bridge {
             };
             if self.last_poll_code != Some(code) || self.poll_state != state {
                 crate::jlog!(
-                    "[PptRuntime] PPT_POLL_FAILED gen={} pid={pid} hwnd={hwnd:#x} kind={kind} hresult=0x{code:08X} method={} doc={doc_state:?} window={window_state:?} process_alive={process_alive} file={} error={}",
+                    "[PptRuntime] PPT_POLL_FAILED gen={} pid={pid} created={created} hwnd={hwnd:#x} kind={kind} hresult=0x{code:08X} method={} doc={doc_state:?} window={window_state:?} process={process:?} file={} error={}",
                     self.sid,
                     error
                         .message()
@@ -4062,6 +4191,18 @@ mod bridge {
                         .trim(),
                     self.doc_name,
                     error.message()
+                );
+                let exit_code = if process == ProcessState::Exited {
+                    process_exit_code(pid)
+                } else {
+                    None
+                };
+                crate::jlog!(
+                    "[PptRuntime] PPT_RUNTIME_CONTEXT gen={} version={} arch={} pid={pid} created={created} hwnd={hwnd:#x} doc={doc_state:?} window={window_state:?} process={process:?} exit_code={exit_code:?} last_com={kind} deferred={}",
+                    self.sid,
+                    self.app_version,
+                    std::env::consts::ARCH,
+                    self.deferred_preview.len()
                 );
             }
             self.last_poll_code = Some(code);
@@ -4078,7 +4219,7 @@ mod bridge {
             }
 
             // Подтверждённые основания завершения.
-            if poll_confirms_end(doc_state, pid, process_alive) {
+            if poll_confirms_end(doc_state, process) {
                 let reason = if doc_state == DocumentState::Closed {
                     "document_closed"
                 } else {
@@ -4116,7 +4257,7 @@ mod bridge {
                     PollState::RuntimeLost if !self.runtime_lost_reported => {
                         self.runtime_lost_reported = true;
                         crate::jlog!(
-                            "[PptRuntime] PPT_RUNTIME_LOST gen={} pid={pid} hwnd={hwnd:#x} failures={} doc={doc_state:?} process_alive={process_alive} file={}",
+                            "[PptRuntime] PPT_RUNTIME_LOST gen={} pid={pid} created={created} hwnd={hwnd:#x} failures={} doc={doc_state:?} process={process:?} file={}",
                             self.sid,
                             self.poll_failures,
                             self.doc_name
