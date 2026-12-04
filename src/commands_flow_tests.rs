@@ -187,6 +187,8 @@ pub(crate) fn test_app() -> App {
         operator_ppt_item: None,
         operator_ppt_runtime_windowed: None,
         remote_scene: None,
+        operator_ppt_restore: None,
+        operator_ppt_restore_result: None,
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),
         preview,

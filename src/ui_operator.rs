@@ -866,6 +866,8 @@ impl App {
         }
         self.operator_ppt_group = None;
         self.operator_ppt_item = None;
+        self.operator_ppt_restore = None;
+        self.operator_ppt_restore_result = None;
         let _ = self.ppt_embed_detach();
     }
 
@@ -896,6 +898,44 @@ impl App {
         {
             self.ui.selected = None;
         }
+    }
+
+    /// Компактное состояние встроенного PowerPoint оператора отдельно от
+    /// готовности Agent. Не включает его в счётчики участников.
+    fn operator_ppt_status(&self) -> Option<(&'static str, Color32)> {
+        let group_id = self.operator_ppt_group?;
+        let active = self.show_control.active()?;
+        if active.group_id != group_id
+            || active.kind != Some(crate::material::MaterialKind::PowerPoint)
+            || active.closing
+        {
+            return None;
+        }
+        if self.operator_ppt_restore.is_some() {
+            return Some(("PowerPoint оператора: восстанавливается", BLUE));
+        }
+        if let Some(result) = &self.operator_ppt_restore_result {
+            match result.outcome {
+                crate::show_coordinator::RestoreOutcome::Impossible
+                | crate::show_coordinator::RestoreOutcome::Unconfirmed => {
+                    return Some(("PowerPoint оператора: ошибка", RED));
+                }
+                crate::show_coordinator::RestoreOutcome::Unavailable => {
+                    return Some(("PowerPoint оператора: недоступен", warn_text_color()));
+                }
+                _ => {}
+            }
+        }
+        if self.operator_ppt_show_healthy() {
+            if self.operator_ppt_embed_restore_needed() {
+                return Some(("PowerPoint оператора: встраивание", warn_text_color()));
+            }
+            return Some(("PowerPoint оператора: готов", ok_text_color()));
+        }
+        if self.ppt.closing.is_some() {
+            return Some(("PowerPoint оператора: освобождение", warn_text_color()));
+        }
+        Some(("PowerPoint оператора: недоступен", RED))
     }
 
     fn operator_group_view(&self) -> Option<GroupView> {
@@ -2701,6 +2741,9 @@ impl App {
                 "Показ не запущен".into()
             };
             ui.label(RichText::new(subtitle).size(10.5).color(ui_muted()));
+            if let Some((status, color)) = self.operator_ppt_status() {
+                ui.label(RichText::new(format!("· {status}")).size(10.5).color(color));
+            }
             let ppt_mode_available = group
                 .and_then(|group| group.kind)
                 .is_some_and(|kind| kind == crate::material::MaterialKind::PowerPoint)
@@ -2835,6 +2878,20 @@ impl App {
             ui.add(
                 egui::Label::new(RichText::new(summary).size(10.0).color(ui_muted())).wrap()
             );
+        }
+        if let Some(result) = &self.operator_ppt_restore_result {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "PowerPoint оператора: {}",
+                        restore_label(result.outcome)
+                    ))
+                    .size(10.0)
+                    .color(restore_color(result.outcome)),
+                )
+                .wrap(),
+            )
+            .on_hover_text(&result.detail);
         }
         if let Some(alert) = alert {
             ui.add(
@@ -5217,6 +5274,117 @@ mod tests {
         );
         assert!(app.operator_group_view().is_none());
         assert!(app.operator.open, "окно оператора остаётся открытым");
+    }
+
+    #[test]
+    fn restore_without_local_participant_reopens_operator_powerpoint() {
+        let mut app = app();
+        app.session.items.push(Item {
+            id: 530,
+            name: "operator-group.pptx".into(),
+            kind: "PPTX".into(),
+            src: std::env::temp_dir().join("operator-group.pptx"),
+            pdf: None,
+            pages: 10,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        let handles = start_group(&mut app, &["agent-a", "agent-b"]);
+        let now = Instant::now();
+        shown(&mut app, &handles, 5, 10, now);
+        let mut id = 9_000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        app.show_control.go_to(5, now, &mut next).unwrap();
+        app.show_control.set_local_selected(false);
+        app.operator_ppt_group = Some(7);
+        app.operator_ppt_item = Some(530);
+
+        app.show_restore_all();
+
+        assert!(
+            !app.show_control
+                .active()
+                .unwrap()
+                .participants
+                .contains_key(LOCAL_TARGET),
+            "операторский runtime не становится участником"
+        );
+        assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(530));
+        assert_eq!(
+            app.show_control.active().unwrap().target_slide,
+            crate::material::ShowPosition::Indexed(5),
+            "повторное открытие не сбрасывает цель группы на первый слайд"
+        );
+        assert!(app.operator_ppt_restore.is_some());
+        assert_eq!(
+            app.operator_ppt_restore_result.as_ref().unwrap().outcome,
+            show_coordinator::RestoreOutcome::InProgress
+        );
+        assert_eq!(
+            app.show_control
+                .restore_result("agent-a")
+                .unwrap()
+                .outcome,
+            show_coordinator::RestoreOutcome::AlreadyHealthy,
+            "исправный Agent не перезапускается"
+        );
+    }
+
+    #[test]
+    fn operator_restore_is_cancelled_when_group_material_changes() {
+        let mut app = app();
+        app.session.items.push(Item {
+            id: 531,
+            name: "operator-group.pptx".into(),
+            kind: "PPTX".into(),
+            src: std::env::temp_dir().join("operator-group.pptx"),
+            pdf: None,
+            pages: 10,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        let handles = start_group(&mut app, &["agent-a"]);
+        shown(&mut app, &handles, 1, 10, Instant::now());
+        app.operator_ppt_group = Some(7);
+        app.operator_ppt_item = Some(531);
+        app.operator_ppt_restore = Some(crate::OperatorPptRestore {
+            group_id: 7,
+            item_id: 531,
+            sha256: SHA.into(),
+            started: Instant::now(),
+            attempts: 0,
+            last_request_at: None,
+        });
+        app.show_control.start(
+            8,
+            FileMeta {
+                sha256: "b".repeat(64),
+                size: 2,
+                name: "other.pptx".into(),
+            },
+            vec![ParticipantSeed {
+                agent_id: "agent-a".into(),
+                session_id: 1,
+                show_id: 900,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            }],
+        );
+        app.operator_ppt_restore_tick(Instant::now());
+        assert!(app.operator_ppt_restore.is_none());
+        assert_eq!(
+            app.operator_ppt_restore_result.as_ref().unwrap().outcome,
+            show_coordinator::RestoreOutcome::Unavailable
+        );
     }
 
     #[test]

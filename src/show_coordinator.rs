@@ -6553,9 +6553,12 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Option<OperatorCommand> {
         let active = self.active.as_mut()?;
-        if active.closing || self.chairman.is_some() {
+        if active.closing {
             return None;
         }
+        // При председателе операторский PowerPoint не является источником
+        // управления, но обязан догонять актуальную цель группы. Локальная
+        // команда не рассылается и обратного управления не создаёт.
         let target = active.target_slide.index()?;
         let target_click = active.target_click;
         let runtime = active.operator_runtime.as_mut()?;
@@ -14217,6 +14220,48 @@ mod tests {
         let mut stale = event.clone();
         stale.show_id = 78;
         assert!(c.on_operator_navigation(&stale, Some(3), now, &mut next).commands.is_empty());
+    }
+
+    #[test]
+    fn stage810_operator_runtime_follows_group_target_under_chairman_without_reverse_control() {
+        let now = Instant::now();
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.on_status("a", &status_click(10, 1, 0, 3, 1, 1), now);
+        assert!(c.note_operator_runtime(1, 77, file()));
+        c.on_operator_position(
+            77,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(3),
+            Some(0),
+            Some(3),
+        );
+        c.active.as_mut().unwrap().target_slide = ShowPosition::Indexed(3);
+        c.active.as_mut().unwrap().target_click = Some(0);
+        c.chairman = Some(ChairmanAuthority {
+            agent_id: "a".into(),
+            session_id: 1,
+            show_id: 10,
+            material_sha256: file().sha256,
+            kind: MaterialKind::PowerPoint,
+            authority_epoch: c.authority_epoch(),
+            last_sequence: 1,
+            last_video_sequence: 0,
+            last_media_sequence: 0,
+        });
+        let mut id = 81100;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let command = c
+            .ensure_operator_target(77, &mut next)
+            .expect("операторский PowerPoint догоняет цель председателя");
+        assert_eq!(command.slide, 3);
+        assert_eq!(command.click, Some(0));
+        // Это локальная команда операторскому runtime, а не рассылка Agent.
+        assert!(c.active().unwrap().participants["a"].pending.is_none());
     }
 
     #[test]

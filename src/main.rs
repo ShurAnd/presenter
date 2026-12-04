@@ -1085,6 +1085,10 @@ struct App {
     operator_ppt_runtime_windowed: Option<(u64, bool)>,
     /// 8.11: целевая сцена с привязкой к конкретным Agent и их сессиям.
     remote_scene: Option<crate::ui_fleet::RemoteScene>,
+    /// BUG-810-19: отдельное восстановление операторского PowerPoint,
+    /// который не является участником группы.
+    operator_ppt_restore: Option<OperatorPptRestore>,
+    operator_ppt_restore_result: Option<show_coordinator::RestoreResult>,
     /// Ошибка/недоступность конкретного поколения/HWND: не повторять SetParent
     /// бесконечно; новый runtime/gen сбрасывает запрет.
     ppt_embed_failed: Option<(u64, isize, u32)>,
@@ -1185,6 +1189,18 @@ struct RecoveryLocalOpen {
     show_id: u64,
     sha256: String,
     target: u32,
+}
+
+/// BUG-810-19: восстановление встроенного PowerPoint оператора. Это не
+/// участник группы, поэтому состояние и итог Restore хранятся отдельно.
+#[derive(Clone, Debug)]
+pub(crate) struct OperatorPptRestore {
+    pub group_id: u64,
+    pub item_id: u64,
+    pub sha256: String,
+    pub started: Instant,
+    pub attempts: u8,
+    pub last_request_at: Option<Instant>,
 }
 
 impl App {
@@ -1460,6 +1476,8 @@ impl App {
             operator_ppt_item: None,
             operator_ppt_runtime_windowed: None,
             remote_scene: None,
+            operator_ppt_restore: None,
+            operator_ppt_restore_result: None,
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
             preview,

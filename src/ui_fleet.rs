@@ -2397,6 +2397,8 @@ impl App {
             && remote_count > 0;
         self.operator_ppt_group = operator_local.then_some(group_id);
         self.operator_ppt_item = operator_local.then_some(id);
+        self.operator_ppt_restore = None;
+        self.operator_ppt_restore_result = None;
         if operator_local {
             self.operator_ppt_runtime_windowed = None;
         }
@@ -4361,7 +4363,15 @@ impl App {
 
     pub(crate) fn show_restore_all(&mut self) {
         if self.ppt.closing.is_some() {
-            self.ui.status = "PowerPoint оператора закрывается".into();
+            // Restore — явное действие оператора: даём застрявшему Closing
+            // ещё одну ограниченную попытку безопасно найти и отпустить
+            // управляемый документ, не завершая чужие процессы. Операторский
+            // runtime продолжит восстановление после подтверждения Closed.
+            if self.operator_ppt_group.is_some() {
+                self.show_restore_operator_runtime(Instant::now());
+            } else if !self.request_ppt_runtime_recovery(true) {
+                self.ui.status = "PowerPoint оператора закрывается".into();
+            }
             return;
         }
         self.show_restore_targets(None);
@@ -4375,8 +4385,188 @@ impl App {
         self.show_restore_targets(Some(agent_id));
     }
 
+    /// BUG-810-19: операторский PowerPoint исправен, даже если он не выбран
+    /// участником группы. Проверяется именно его show_id/материал/окно.
+    pub(crate) fn operator_ppt_show_healthy(&self) -> bool {
+        let Some(group_id) = self.operator_ppt_group else { return false };
+        let Some(item_id) = self.operator_ppt_item else { return false };
+        let Some(active) = self.show_control.active() else { return false };
+        if active.group_id != group_id || active.closing {
+            return false;
+        }
+        let Some(show) = self.session.show.as_ref() else { return false };
+        if show.id != item_id {
+            return false;
+        }
+        matches!(
+            &show.kind,
+            ShowKind::Ppt(ppt)
+                if ppt.phase == PptPhase::Shown
+                    && ppt.hwnd != 0
+                    && crate::ppt::slideshow_window_valid(ppt.hwnd)
+        )
+    }
+
+    pub(crate) fn operator_ppt_embed_restore_needed(&self) -> bool {
+        self.local_ppt_runtime_windowed()
+            && !self.ppt_embed_detached
+            && self.ppt_embed.as_ref().is_none_or(|embed| !embed.is_alive())
+    }
+
+    /// Запустить отдельное восстановление операторского PowerPoint. Не
+    /// изменяет цель группы и не создаёт второго участника.
+    fn show_restore_operator_runtime(&mut self, now: Instant) {
+        let Some(active) = self.show_control.active() else { return };
+        if active.closing || active.kind != Some(crate::material::MaterialKind::PowerPoint) {
+            return;
+        }
+        let Some(group_id) = self.operator_ppt_group else { return };
+        if active.group_id != group_id {
+            return;
+        }
+        let item_id = self
+            .active_material_item_id()
+            .or(self.operator_ppt_item)
+            .or(self.recovery_material_item_id);
+        let Some(item_id) = item_id else {
+            self.operator_ppt_restore = None;
+            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                outcome: show_coordinator::RestoreOutcome::Impossible,
+                detail: "Операторский PowerPoint: материал группы не найден в списке".into(),
+            });
+            return;
+        };
+        if self.operator_ppt_show_healthy() {
+            self.operator_ppt_restore = None;
+            if self.operator_ppt_embed_restore_needed() {
+                self.ppt_embed_failed = None;
+                self.ppt_embed_error = None;
+                self.ctx.request_repaint();
+                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                    outcome: show_coordinator::RestoreOutcome::Restored,
+                    detail:
+                        "Окно PowerPoint оператора найдено; встраивание восстанавливается".into(),
+                });
+            } else {
+                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                    outcome: show_coordinator::RestoreOutcome::AlreadyHealthy,
+                    detail: "PowerPoint оператора уже работает; повторный запуск не нужен".into(),
+                });
+            }
+            return;
+        }
+        self.operator_ppt_restore = Some(crate::OperatorPptRestore {
+            group_id,
+            item_id,
+            sha256: active.material.sha256.clone(),
+            started: now,
+            attempts: 0,
+            last_request_at: None,
+        });
+        self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+            outcome: show_coordinator::RestoreOutcome::InProgress,
+            detail: "PowerPoint оператора восстанавливается; Agent не перезапускаются".into(),
+        });
+        if self.ppt.closing.is_some() {
+            self.request_ppt_runtime_recovery(true);
+            return;
+        }
+        self.operator_ppt_restore_tick(now);
+    }
+
+    pub(crate) fn operator_ppt_restore_tick(&mut self, now: Instant) {
+        let Some(mut pending) = self.operator_ppt_restore.clone() else { return };
+        let Some(active) = self.show_control.active() else {
+            self.operator_ppt_restore = None;
+            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                outcome: show_coordinator::RestoreOutcome::Unavailable,
+                detail: "Групповой показ завершился; восстановление PowerPoint оператора отменено"
+                    .into(),
+            });
+            return;
+        };
+        if active.group_id != pending.group_id
+            || active.closing
+            || active.kind != Some(crate::material::MaterialKind::PowerPoint)
+            || !active.material.sha256.eq_ignore_ascii_case(&pending.sha256)
+        {
+            self.operator_ppt_restore = None;
+            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                outcome: show_coordinator::RestoreOutcome::Unavailable,
+                detail: "Группа завершается или материал сменился; восстановление отменено".into(),
+            });
+            return;
+        }
+        if self.operator_ppt_show_healthy() {
+            self.operator_ppt_restore = None;
+            if self.operator_ppt_embed_restore_needed() {
+                self.ppt_embed_failed = None;
+                self.ppt_embed_error = None;
+                self.ctx.request_repaint();
+                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                    outcome: show_coordinator::RestoreOutcome::Restored,
+                    detail:
+                        "PowerPoint оператора открыт; встраивание восстанавливается".into(),
+                });
+            } else {
+                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                    outcome: show_coordinator::RestoreOutcome::Restored,
+                    detail:
+                        "PowerPoint оператора восстановлен; актуальная позиция догоняется".into(),
+                });
+            }
+            return;
+        }
+        if self.ppt.closing.is_some() {
+            self.request_ppt_runtime_recovery(false);
+            return;
+        }
+        if let Some(show) = self.session.show.as_ref() {
+            if show.id != pending.item_id {
+                self.operator_ppt_restore = None;
+                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                    outcome: show_coordinator::RestoreOutcome::Impossible,
+                    detail: "Локальный показ занят независимым материалом; он не заменён".into(),
+                });
+                return;
+            }
+            if matches!(&show.kind, ShowKind::Ppt(ppt) if ppt.phase != PptPhase::Shown) {
+                if pending.started.elapsed() > Duration::from_secs(15) {
+                    self.operator_ppt_restore = None;
+                    self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                        outcome: show_coordinator::RestoreOutcome::Unconfirmed,
+                        detail: "PowerPoint оператора не подтвердил готовность за 15 с".into(),
+                    });
+                }
+                return;
+            }
+        }
+        if pending.started.elapsed() > Duration::from_secs(15) || pending.attempts >= 2 {
+            self.operator_ppt_restore = None;
+            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                outcome: show_coordinator::RestoreOutcome::Unconfirmed,
+                detail: "PowerPoint оператора не удалось открыть; нужна повторная попытка".into(),
+            });
+            return;
+        }
+        if pending
+            .last_request_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        pending.attempts = pending.attempts.saturating_add(1);
+        pending.last_request_at = Some(now);
+        let item_id = pending.item_id;
+        self.operator_ppt_restore = Some(pending);
+        self.act(Cmd::Open { id: item_id });
+    }
+
     fn show_restore_targets(&mut self, agent_id: Option<&str>) {
         let now = Instant::now();
+        if agent_id.is_none() {
+            self.show_restore_operator_runtime(now);
+        }
         let local_requested = self.show_control.active().is_some_and(|active| {
             active.participants.contains_key(show_coordinator::LOCAL_TARGET)
                 && agent_id.is_none_or(|agent_id| agent_id == show_coordinator::LOCAL_TARGET)
@@ -4533,6 +4723,7 @@ impl App {
 
     pub(crate) fn show_control_tick(&mut self) {
         let now = Instant::now();
+        self.operator_ppt_restore_tick(now);
         self.show_control.expire(now);
         self.show_control.expire_transitions(now);
         let local_focus = match &self.ppt.focus {
