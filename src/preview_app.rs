@@ -284,6 +284,20 @@ impl App {
             .set_defer_optional_exports(self.show_control.operator_navigation_busy());
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
+        // Raster готовится только для фактического Raster-участника активной
+        // группы, явной подготовки/офлайн-экспорта или recovery. Наличие
+        // capability у Native-устройств не является такой потребностью.
+        let raster_active_need = self.show_control.active().is_some_and(|active| {
+            !active.closing
+                && active.kind == Some(crate::material::MaterialKind::PowerPoint)
+                && active
+                    .participants
+                    .values()
+                    .any(|participant| {
+                        participant.display_mode == crate::material::DisplayMode::Raster
+                    })
+        });
+        self.raster.set_active_need(raster_active_need);
         let item_id = self.raster_current_item();
         self.raster.tick(
             item_id,
@@ -319,7 +333,7 @@ impl App {
             self.ui.status = "Изображения слайдов подготавливаются только для PowerPoint".into();
             return;
         }
-        self.raster.prepare_all(item_id);
+        self.raster.prepare_all_explicit(item_id);
         self.preview_select_item(item_id);
         if self.show_control.active().is_some() && self.raster_current_item() != Some(item_id) {
             self.ui.status = "Подготовка всех изображений начнётся после завершения активной группы".into();

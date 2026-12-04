@@ -16,6 +16,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_PENDING_RASTER: usize = 12;
 
+/// Окно текущих/соседних Raster-слайдов нужно только при фактическом
+/// Raster-участнике, явной полной подготовке или recovery-цели.
+fn raster_window_required(
+    active_need: bool,
+    capable_agents: usize,
+    prepare_all: bool,
+    recovery_active: bool,
+) -> bool {
+    prepare_all || recovery_active || (active_need && capable_agents > 0)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RasterReadiness {
     pub original_ready: bool,
@@ -34,6 +45,13 @@ pub struct RasterPreparation {
     staged: HashMap<PreviewKey, RasterSource>,
     retired: HashSet<PathBuf>,
     prepare_all: Option<u64>,
+    /// Полная подготовка запрошена оператором/для офлайн-пакета. Она не
+    /// отменяется автоматически при Native-only группе.
+    prepare_all_explicit: bool,
+    /// В активной группе есть участник, которому действительно нужен Raster.
+    /// Наличие capability `raster_slides` у Native-устройств само по себе не
+    /// является потребностью.
+    active_need: bool,
     /// Текущая цель восстановления Raster: её PNG готовится и передаётся с
     /// приоритетом Current, даже если диагностический предпросмотр смотрит
     /// другой слайд.
@@ -71,6 +89,8 @@ impl RasterPreparation {
             staged: HashMap::new(),
             retired: HashSet::new(),
             prepare_all: None,
+            prepare_all_explicit: false,
+            active_need: false,
             recovery_target: None,
             current_item: None,
             current_sha: None,
@@ -80,9 +100,31 @@ impl RasterPreparation {
         }
     }
 
+    /// Полная подготовка, связанная с активной группой/восстановлением.
+    /// Может быть снята, когда Raster-участников не осталось.
     pub fn prepare_all(&mut self, item_id: u64) {
         self.prepare_all = Some(item_id);
+        self.prepare_all_explicit = false;
         self.retry_failed = true;
+    }
+
+    /// Явная подготовка оператором или для офлайн-пакета. Не отменяется
+    /// автоматическим переходом группы в Native.
+    pub fn prepare_all_explicit(&mut self, item_id: u64) {
+        self.prepare_all_explicit = true;
+        self.prepare_all = Some(item_id);
+        self.retry_failed = true;
+    }
+
+    /// Отметить, что текущей группе действительно нужен Raster. Native-only
+    /// группа сбрасывает автоматическую подготовку и не создаёт PNG «на
+    /// будущее»; явная подготовка сохраняется.
+    pub fn set_active_need(&mut self, need: bool) {
+        self.active_need = need;
+        if !need && !self.prepare_all_explicit {
+            self.prepare_all = None;
+            self.retry_failed = false;
+        }
     }
 
     #[cfg(test)]
@@ -112,6 +154,7 @@ impl RasterPreparation {
     pub fn remove_item(&mut self, item_id: u64, preview: &mut PreviewEngine, sync: Option<&SyncHandle>) {
         if self.prepare_all == Some(item_id) {
             self.prepare_all = None;
+            self.prepare_all_explicit = false;
         }
         if self.recovery_target.is_some_and(|(id, _)| id == item_id) {
             self.recovery_target = None;
@@ -161,9 +204,9 @@ impl RasterPreparation {
             return;
         }
 
-        let capable = sync
-            .map(|sync| sync.snapshot().raster_capable_agents > 0)
-            .unwrap_or(false);
+        let capable_agents = sync
+            .map(|sync| sync.snapshot().raster_capable_agents)
+            .unwrap_or(0);
         let prepare_all = self.prepare_all.is_some() && self.prepare_all == item_id;
         let Some(total) = preview.total_slides() else {
             self.publish(Vec::new(), sync);
@@ -185,7 +228,12 @@ impl RasterPreparation {
             .unwrap_or(1)
             .clamp(1, total.max(1));
         let mut wanted = BTreeSet::new();
-        if capable || prepare_all || recovery_active {
+        if raster_window_required(
+            self.active_need,
+            capable_agents,
+            prepare_all,
+            recovery_active,
+        ) {
             for slide in [Some(target), target.checked_add(1).filter(|slide| *slide <= total), target.checked_sub(1)]
                 .into_iter()
                 .flatten()
@@ -341,7 +389,10 @@ impl RasterPreparation {
         };
         let preparing = current
             && (self.prepare_all == Some(item_id)
-                || snapshot.as_ref().is_some_and(|snapshot| snapshot.raster_capable_agents > 0))
+                || (self.active_need
+                    && snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.raster_capable_agents > 0)))
             && controller_ready < total;
         let agents = snapshot
             .as_ref()
@@ -670,6 +721,29 @@ mod tests {
             file_size: meta.len(),
             modified: meta.modified().unwrap(),
         }
+    }
+
+    #[test]
+    fn native_only_group_cancels_auto_preparation_but_keeps_explicit() {
+        let mut manager = RasterPreparation::new(Path::new("preview-cache"));
+        manager.prepare_all(7);
+        manager.set_active_need(false);
+        assert!(!manager.is_preparing_all(7), "автоматическая подготовка снята");
+        manager.prepare_all_explicit(7);
+        manager.set_active_need(false);
+        assert!(
+            manager.is_preparing_all(7),
+            "явная подготовка для офлайн-пакета сохраняется"
+        );
+    }
+
+    #[test]
+    fn native_capability_alone_does_not_require_raster_window() {
+        assert!(!raster_window_required(false, 2, false, false));
+        assert!(raster_window_required(true, 1, false, false));
+        assert!(raster_window_required(false, 0, true, false));
+        assert!(raster_window_required(false, 0, false, true));
+        assert!(!raster_window_required(true, 0, false, false));
     }
 
     #[test]

@@ -837,6 +837,9 @@ pub struct OperatorRuntime {
     pub last_completed: Option<(OperatorCommand, Instant)>,
     /// Тайм-аут уже отмечен в журнале; ожидание GotoCompleted продолжается.
     pub timeout_reported: bool,
+    /// Последняя позиция, для которой уже записано диагностическое событие
+    /// ожидания COM. Одинаковые кадры не создают повторяющуюся строку.
+    position_log: Option<(Option<u32>, Option<i32>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -6250,6 +6253,7 @@ impl ShowCoordinator {
             pending_at: None,
             last_completed: None,
             timeout_reported: false,
+            position_log: None,
         });
         true
     }
@@ -6324,12 +6328,17 @@ impl ShowCoordinator {
             // Любая наблюдаемая позиция, пока COM-вызов не завершён, не
             // освобождает expected и не создаёт новое намерение. Пользователь
             // может поставить новую цель через pending; её отправит
-            // GotoCompleted/ошибка/ timeout.
-            jlog!(
-                "[ShowCoordinator] OPERATOR_NAV_POSITION_DURING_COMMAND show={show_id} operation={} observed={observed_slide}/{:?} previous={previous_slide} intermediate={intermediate} waiting=GotoCompleted",
-                expected.operation_id,
-                observed.1
-            );
+            // GotoCompleted/ошибка/ timeout. Одинаковая позиция каждого кадра
+            // не пишется повторно.
+            let observed_key = (Some(observed_slide), observed.1);
+            if runtime.position_log != Some(observed_key) {
+                runtime.position_log = Some(observed_key);
+                jlog!(
+                    "[ShowCoordinator] OPERATOR_NAV_POSITION_DURING_COMMAND show={show_id} operation={} observed={observed_slide}/{:?} previous={previous_slide} intermediate={intermediate} waiting=GotoCompleted",
+                    expected.operation_id,
+                    observed.1
+                );
+            }
             return false;
         }
         // Успешный GotoCompleted мог завершиться раньше, чем пришёл Pos.
@@ -6423,6 +6432,7 @@ impl ShowCoordinator {
         runtime.expected = Some(command.clone());
         runtime.expected_at = Some(Instant::now());
         runtime.timeout_reported = false;
+        runtime.position_log = None;
         jlog!(
             "[ShowCoordinator] OPERATOR_NAV_STARTED show={show_id} operation={} slide={} click={:?} absolute={} wait={wait_ms}ms",
             command.operation_id,
@@ -6454,6 +6464,7 @@ impl ShowCoordinator {
             runtime.expected_at = None;
             runtime.timeout_reported = false;
             runtime.last_completed = None;
+            runtime.position_log = None;
         }
     }
 
@@ -6485,6 +6496,7 @@ impl ShowCoordinator {
             .take()
             .map_or(0, |at| at.elapsed().as_millis() as u64);
         runtime.timeout_reported = false;
+        runtime.position_log = None;
         match result {
             Ok(()) => {
                 runtime.last_completed = Some((command.clone(), Instant::now()));
