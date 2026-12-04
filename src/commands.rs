@@ -235,6 +235,7 @@ impl App {
         self.session.dirty = true;
         match cmd {
             Cmd::Open { id } => {
+                self.remote_scene = None;
                 let Some(it) = self.session.items.iter().find(|i| i.id == id) else { return };
                 if !matches!(it.status, Status::Ready) {
                     return;
@@ -435,9 +436,18 @@ impl App {
                 self.stage.bg_checked = false; // сцена перечитает фон
                 self.ui.status = "Фон: стандартный".into();
             }
-            Cmd::TimerSet { countdown, secs } => self.stage.timer.set(countdown, secs),
-            Cmd::TimerRun { run } => self.stage.timer.run(run),
-            Cmd::TimerReset => self.stage.timer.reset(),
+            Cmd::TimerSet { countdown, secs } => {
+                self.stage.timer.set(countdown, secs);
+                self.scene_timer_changed();
+            }
+            Cmd::TimerRun { run } => {
+                self.stage.timer.run(run);
+                self.scene_timer_changed();
+            }
+            Cmd::TimerReset => {
+                self.stage.timer.reset();
+                self.scene_timer_changed();
+            }
             Cmd::GoTo { page } => self.go(|s| page.min(s.pages.saturating_sub(1))),
             Cmd::Close => {
                 self.close_show();
