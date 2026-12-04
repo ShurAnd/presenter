@@ -3009,9 +3009,7 @@ mod bridge {
                     {
                         // Экспорт превью и опрос медиа не должны задерживать
                         // следующую навигацию; вернём их после серии команд.
-                        if b.deferred_preview.len() < 8 {
-                            b.deferred_preview.push_back(req);
-                        }
+                        b.defer_preview_req(req);
                     }
                     Ok(req) => b.busy(|b| b.handle(req)),
                     Err(false) => {
@@ -4311,6 +4309,56 @@ mod bridge {
                 ))));
             }
             Ok(())
+        }
+
+        /// Отложить необязательные запросы на время навигации. MediaPoll
+        /// схлопывается, а принятый PreviewExport не теряется: при
+        /// переполнении он завершается явной ошибкой, чтобы PreviewEngine не
+        /// остался навсегда в состоянии Generating.
+        fn defer_preview_req(&mut self, req: Req) {
+            const MAX_DEFERRED_EXPORTS: usize = 8;
+            match req {
+                Req::MediaPoll => {
+                    if !self
+                        .deferred_preview
+                        .iter()
+                        .any(|queued| matches!(queued, Req::MediaPoll))
+                    {
+                        self.deferred_preview.push_back(Req::MediaPoll);
+                    }
+                }
+                Req::PreviewExport {
+                    generation,
+                    request_id,
+                    slide,
+                    ..
+                } => {
+                    let exports = self
+                        .deferred_preview
+                        .iter()
+                        .filter(|queued| matches!(queued, Req::PreviewExport { .. }))
+                        .count();
+                    if exports < MAX_DEFERRED_EXPORTS {
+                        self.deferred_preview.push_back(req);
+                    } else {
+                        crate::jlog!(
+                            "[Preview] DEFERRED_QUEUE_FULL generation={generation} request={request_id} slide={slide}"
+                        );
+                        self.emit_for(
+                            generation,
+                            PptEvent::PreviewExported {
+                                request_id,
+                                slide,
+                                result: Err(
+                                    "очередь отложенного экспорта предпросмотра переполнена"
+                                        .into(),
+                                ),
+                            },
+                        );
+                    }
+                }
+                other => self.deferred_preview.push_back(other),
+            }
         }
 
         /// Необязательная диагностика после серии навигаций. Выполняется

@@ -45,6 +45,9 @@ pub const CACHE_EVICT_PER_TICK: usize = 4;
 pub const MAX_DECODE_PIXELS: u64 = 64 * 1024 * 1024;
 pub const MAX_DECODE_SIDE: u32 = 8192;
 const PREVIEW_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Страховка от потерянного ответа COM: запрос не должен навсегда оставлять
+/// export_inflight и состояние Generating у текущего слайда.
+const PREVIEW_EXPORT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CLOSE_RETRIES: u8 = 3;
 const CLOSE_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(200),
@@ -702,6 +705,7 @@ struct InflightExport {
     generation: u64,
     request_id: u64,
     key: PreviewKey,
+    sent_at: Instant,
 }
 
 #[derive(Clone)]
@@ -1255,6 +1259,11 @@ impl PreviewEngine {
             self.defer_optional_exports = defer;
             if !defer {
                 self.defer_logged = false;
+                // Пока навигация шла, запрос мог законно ждать в мосте.
+                // Отсчёт страховочного тайм-аута начинается после её окончания.
+                if let Some(inflight) = self.export_inflight.as_mut() {
+                    inflight.sent_at = Instant::now();
+                }
             }
         }
     }
@@ -2156,6 +2165,33 @@ impl PreviewEngine {
             return actions;
         }
 
+        if !self.defer_optional_exports {
+            let expired = self.export_inflight.as_ref().is_some_and(|inflight| {
+                now.saturating_duration_since(inflight.sent_at) >= PREVIEW_EXPORT_TIMEOUT
+            });
+            if expired {
+                if let Some(inflight) = self.export_inflight.take() {
+                    let error = format!(
+                        "нет подтверждения экспорта слайда {} за {} с",
+                        inflight.key.slide,
+                        PREVIEW_EXPORT_TIMEOUT.as_secs()
+                    );
+                    crate::jlog!(
+                        "[Preview] EXPORT_TIMEOUT generation={} request={} slide={} key={}",
+                        inflight.generation,
+                        inflight.request_id,
+                        inflight.key.slide,
+                        inflight.key.cache_stem()
+                    );
+                    self.last_error = Some(error.clone());
+                    if self.is_wanted(&inflight.key) {
+                        self.fail(&inflight.key, &error);
+                    } else {
+                        self.states.remove(&inflight.key);
+                    }
+                }
+            }
+        }
         if self.export_inflight.is_some() {
             return actions;
         }
@@ -2286,6 +2322,7 @@ impl PreviewEngine {
             generation,
             request_id,
             key: key.clone(),
+            sent_at: now,
         });
         actions.push(PreviewAction::Export {
             generation,
@@ -4405,6 +4442,33 @@ mod tests {
             PreviewAction::Export { .. } => {}
             other => panic!("expected Export retry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn lost_export_is_failed_after_timeout_and_does_not_block_forever() {
+        let mut engine = test_engine("export-timeout");
+        open(&mut engine, &sha('a'), 10);
+        let (_gen, _req, key, _path) = next_export(&mut engine);
+        engine.set_defer_optional_exports(true);
+        let deferred_at = Instant::now();
+        assert!(
+            engine.tick_at(deferred_at + PREVIEW_EXPORT_TIMEOUT * 2).is_empty(),
+            "во время навигации экспорт намеренно отложен"
+        );
+        assert!(engine.export_inflight.is_some());
+        engine.set_defer_optional_exports(false);
+        let after_timeout = Instant::now() + PREVIEW_EXPORT_TIMEOUT + Duration::from_secs(1);
+        let _ = engine.tick_at(after_timeout);
+        assert!(
+            engine
+                .export_inflight
+                .as_ref()
+                .is_none_or(|inflight| inflight.key != key),
+            "потерянный запрос не остаётся выполняющимся"
+        );
+        assert!(matches!(engine.state(&key), PreviewState::Failed(_)));
+        // Следующий tick не зависает на старом запросе.
+        let _ = engine.tick_at(after_timeout + Duration::from_secs(1));
     }
 
     #[test]

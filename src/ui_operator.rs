@@ -2906,6 +2906,20 @@ impl App {
         let Some(group) = group else {
             return PreviewUiState::NoGroup;
         };
+        if group.kind == Some(crate::material::MaterialKind::PowerPoint)
+            && self.operator_ppt_group.is_some()
+            && !self.operator_ppt_show_healthy()
+        {
+            // Не выдавать отсутствие COM-документа за бесконечную подготовку.
+            // Если готовый кэш есть, ниже он будет показан; иначе — конкретное
+            // состояние ошибки/восстановления.
+            if self
+                .operator_current_key(group)
+                .is_none_or(|key| self.preview.state(&key) != PreviewState::Ready)
+            {
+                return PreviewUiState::Unavailable;
+            }
+        }
         if !matches!(
             group.kind,
             Some(crate::material::MaterialKind::Pdf | crate::material::MaterialKind::Image)
@@ -4091,10 +4105,29 @@ impl App {
         let painter = ui.painter();
         painter.rect_filled(rect, 4.0, ui_surface_alt());
         let key = self.operator_current_key(group);
-        let texture = key
+        let mut texture = key
             .as_ref()
             .and_then(|key| self.preview.texture(key))
             .map(|texture| (texture.id(), texture.size_vec2()));
+        let mut cache_fallback = false;
+        if texture.is_none()
+            && group.kind == Some(crate::material::MaterialKind::PowerPoint)
+            && !self.operator_ppt_show_healthy()
+        {
+            // При недоступном интерактивном PowerPoint допускается увеличенная
+            // миниатюра того же материала; чужой/предыдущий материал не берём.
+            if let Some(thumb) = self
+                .preview
+                .thumbnail_key(group.target)
+                .filter(|key| key.sha256.eq_ignore_ascii_case(&group.sha256))
+            {
+                texture = self
+                    .preview
+                    .texture(&thumb)
+                    .map(|texture| (texture.id(), texture.size_vec2()));
+                cache_fallback = texture.is_some();
+            }
+        }
         // Состояние читаем после texture(): вытесненная текстура могла
         // перейти в Queued и загрузиться из дискового кэша.
         let state = key
@@ -4115,6 +4148,15 @@ impl App {
                 egui::Stroke::new(1.0_f32, ui_line()),
                 egui::StrokeKind::Outside,
             );
+            if cache_fallback {
+                painter.text(
+                    egui::pos2(rect.left() + 6.0, rect.bottom() - 6.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    "Кэш миниатюры · статический режим",
+                    egui::FontId::proportional(10.0),
+                    ui_muted(),
+                );
+            }
         } else {
             let text = match state {
                 PreviewState::Failed(_) | PreviewState::Unavailable(_) => {
