@@ -13,7 +13,7 @@ use super::protocol::{
     Capability, ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent,
     ChairmanMediaCommand,
     CommandOutcome, ControllerToAgent, FileMeta, FileOfferResult, FleetCommand,
-    PresentationCommand, PresentationPhase, PresentationStatus, FLEET_PROTOCOL_VERSION,
+    PresentationCommand, PresentationPhase, PresentationStatus, SceneState, FLEET_PROTOCOL_VERSION,
     INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
 };
 use super::raster::{RasterSlideMetadata, RasterSlideQuery};
@@ -92,6 +92,10 @@ pub struct AgentSnapshot {
     pub cache_bytes: u64,
     /// Последнее авторитетное разрешение Controller на возврат в показ.
     pub show_return: Option<super::protocol::ShowReturnState>,
+    /// 8.11: последняя команда сцены для AgentShow; забирается один раз.
+    pub scene_command: Option<(u64, SceneState)>,
+    /// Фактическое/желаемое состояние сцены для reconnect и GUI.
+    pub scene: Option<SceneState>,
 }
 
 impl Default for AgentSnapshot {
@@ -106,6 +110,8 @@ impl Default for AgentSnapshot {
             cache_count: 0,
             cache_bytes: 0,
             show_return: None,
+            scene_command: None,
+            scene: None,
         }
     }
 }
@@ -186,6 +192,7 @@ pub struct AgentHandle {
     done: Arc<AtomicBool>,
     snapshot: SharedAgentSnapshot,
     presentation_commands: Arc<std::sync::Mutex<tokio::sync::mpsc::Receiver<(u64, PresentationCommand)>>>,
+
     presentation_status: tokio::sync::watch::Sender<PresentationStatus>,
     /// Отдельная очередь подтверждений освобождения: watch хранит только последнее.
     presentation_releases: tokio::sync::mpsc::UnboundedSender<PresentationStatus>,
@@ -252,6 +259,27 @@ impl AgentHandle {
             out.push(command);
         }
         out
+    }
+
+    pub fn take_scene_command(&self) -> Option<(u64, SceneState)> {
+        agent_snapshot_lock(&self.snapshot).scene_command.take()
+    }
+
+    pub fn publish_scene_status(
+        &self,
+        session_id: u64,
+        operation_id: u64,
+        applied: bool,
+        scene: SceneState,
+        error: Option<String>,
+    ) {
+        let _ = self.rejections.send(AgentToController::SceneStatus {
+            session_id,
+            operation_id,
+            applied,
+            scene,
+            error,
+        });
     }
 
     pub fn current_session(&self) -> u64 {
@@ -1488,7 +1516,7 @@ async fn run_once(
         Err(f) => return fail(f, trusted),
     };
     let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video, mut controller_resume_transfer) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _ } => {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _ } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
@@ -1638,7 +1666,7 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _ }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _ }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_slide_animations &= slide_animations;
@@ -1846,6 +1874,22 @@ async fn run_once(
                                     drop(slot);
                                     emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
                                 }
+                            }
+                            Ok(ControllerToAgent::SceneCommand { session_id: command_session, operation_id, scene }) => {
+                                last_rx = Instant::now();
+                                emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
+                                if command_session != session_id {
+                                    jlog!(
+                                        "[FleetAgent] STALE_SCENE_COMMAND session={command_session} current={session_id} operation={operation_id}"
+                                    );
+                                    continue;
+                                }
+                                {
+                                    let mut snap = agent_snapshot_lock(snapshot);
+                                    snap.scene_command = Some((operation_id, scene.clone()));
+                                    snap.scene = Some(scene);
+                                }
+                                (wake)();
                             }
                             Ok(ControllerToAgent::PresentationCommand { session_id: command_session, command }) => {
                                 last_rx = Instant::now();
@@ -2629,6 +2673,7 @@ fn capabilities() -> AgentCapabilities {
         chairman_video: true,
         resume_transfer: true,
         absolute_click: true,
+        scene_control: true,
         remote_show_materials: vec![
             crate::material::MaterialKind::PowerPoint,
             crate::material::MaterialKind::Pdf,

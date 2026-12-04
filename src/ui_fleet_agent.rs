@@ -183,6 +183,17 @@ impl AgentApp {
             for (session_id, command) in commands {
                 self.show.handle(session_id, command, agent);
             }
+            if let Some((operation_id, scene)) = agent.take_scene_command() {
+                let session_id = agent.current_session();
+                let result = self.show.apply_scene(operation_id, scene.clone());
+                agent.publish_scene_status(
+                    session_id,
+                    operation_id,
+                    result.is_ok(),
+                    self.show.scene_state().unwrap_or(scene),
+                    result.err(),
+                );
+            }
         }
         let mut n = 0;
         while n < 64 {

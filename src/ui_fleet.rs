@@ -3,7 +3,9 @@
 //! анимаций и фоновых перерисовок нет.
 
 use super::*;
-use fleet::protocol::{FleetCommand, FLEET_PROTOCOL_VERSION, HEARTBEAT_SECS};
+use fleet::protocol::{
+    FleetCommand, SceneKind, SceneState, SceneTimer, FLEET_PROTOCOL_VERSION, HEARTBEAT_SECS,
+};
 use fleet::registry::{AgentConnectionState, AgentRecord};
 use fleet::{AgentEvent, AgentLinkState, FleetEvent};
 
@@ -259,6 +261,10 @@ impl App {
                     self.fleet.controller.rx = None;
                 }
                 FleetEvent::AgentUpsert(rec) => {
+                    let was_online = self.fleet.registry.get(&rec.agent_id).is_some_and(|old| {
+                        old.state == AgentConnectionState::Online
+                            && old.session_id == rec.session_id
+                    });
                     if self.fleet.controller.chairman_states.get(&rec.agent_id).is_some_and(|(session, _)| *session != rec.session_id) {
                         self.fleet.controller.chairman_states.remove(&rec.agent_id);
                     }
@@ -294,7 +300,16 @@ impl App {
                     self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
                         agent_id != &rec.agent_id || pending.session_id == rec.session_id
                     });
-                    self.fleet.registry.upsert(rec)
+                    let (agent_id, session_id, online, scene_capable) = (
+                        rec.agent_id.clone(),
+                        rec.session_id,
+                        rec.state == AgentConnectionState::Online,
+                        rec.capabilities.supports_scene_control(),
+                    );
+                    self.fleet.registry.upsert(rec);
+                    if online && !was_online && scene_capable {
+                        self.scene_reconcile_agent(&agent_id, session_id);
+                    }
                 }
                 FleetEvent::AgentActivity { agent_id, session_id, heartbeat } => {
                     self.show_control.authorize_session(&agent_id, session_id);
@@ -608,6 +623,28 @@ impl App {
                             }
                         }
                         self.fleet_chairman_tick();
+                    }
+                }
+                FleetEvent::SceneStatus {
+                    agent_id,
+                    session_id,
+                    operation_id,
+                    applied,
+                    scene,
+                    error,
+                } => {
+                    if let Some(error) = error {
+                        self.ui.status =
+                            format!("Сцена {agent_id} (сессия {session_id}): {error}");
+                    } else if applied {
+                        self.remote_scene = Some(scene.kind);
+                        let label = match scene.kind {
+                            SceneKind::Background => "Фон",
+                            SceneKind::Timer => "Таймер",
+                            SceneKind::Clock => "Часы",
+                        };
+                        self.ui.status =
+                            format!("{label}: подтверждено {agent_id} (операция {operation_id})");
                     }
                 }
                 FleetEvent::PresentationState { agent_id, status } => {
@@ -3539,6 +3576,222 @@ impl App {
             Ok(()) => self.ppt.goto_in_flight = Some((show_id, operation_id)),
             Err(error) => self.show_control.on_local_goto_result(show_id, operation_id, Err(error)),
         }
+    }
+
+    /// 8.11: область действия команд сцены. Активное мероприятие имеет
+    /// приоритет над выбором следующей группы; Controller не добавляется
+    /// автоматически.
+    fn scene_scope(&self) -> (Vec<(String, u64)>, bool) {
+        if let Some(active) = self.show_control.active() {
+            let targets = active
+                .participants
+                .values()
+                .filter(|participant| {
+                    participant.agent_id != show_coordinator::LOCAL_TARGET
+                        && participant.online
+                })
+                .map(|participant| {
+                    (participant.agent_id.clone(), participant.session_id)
+                })
+                .collect();
+            let local = active
+                .participants
+                .contains_key(show_coordinator::LOCAL_TARGET);
+            return (targets, local);
+        }
+        let targets = self
+            .show_control
+            .selected_targets()
+            .iter()
+            .filter_map(|agent_id| {
+                self.fleet
+                    .registry
+                    .get(agent_id)
+                    .map(|record| (agent_id.clone(), record.session_id))
+            })
+            .collect();
+        let local = self.show_control.local_selected()
+            || self.show_control.selected_targets().is_empty();
+        (targets, local)
+    }
+
+    /// После reconnect сравнить фактическую сцену Agent с последней целью.
+    /// Материал имеет приоритет: пока он активен, сцена не восстанавливается.
+    fn scene_reconcile_agent(&mut self, agent_id: &str, session_id: u64) {
+        let Some(kind) = self.remote_scene else {
+            return;
+        };
+        if self.show_control.active().is_some() {
+            return;
+        }
+        let Some(handle) = self.fleet.controller.handle.as_ref() else {
+            return;
+        };
+        let already = handle
+            .snapshot()
+            .scenes
+            .get(agent_id)
+            .is_some_and(|(scene_session, scene)| {
+                *scene_session == session_id && scene.kind == kind
+            });
+        if already {
+            return;
+        }
+        let scene = self.scene_state(kind);
+        let operation_id = scene.revision;
+        if let Err(error) = handle.send_scene(
+            vec![(agent_id.to_string(), session_id)],
+            operation_id,
+            scene,
+        ) {
+            jlog!("[FleetController] SCENE_RECONCILE_FAILED agent={agent_id} reason={error}");
+        }
+    }
+
+    fn scene_send(&mut self, scene: SceneState) -> usize {
+        let (targets, _local) = self.scene_scope();
+        let mut supported = Vec::new();
+        let mut unsupported = 0usize;
+        for (agent_id, session_id) in targets {
+            let record = self.fleet.registry.get(&agent_id);
+            if record.is_some_and(|record| {
+                record.state == AgentConnectionState::Online
+                    && record.session_id == session_id
+                    && record.capabilities.supports_scene_control()
+            }) {
+                supported.push((agent_id, session_id));
+            } else {
+                unsupported += 1;
+            }
+        }
+        let sent = if supported.is_empty() {
+            0
+        } else {
+            let operation_id = scene.revision;
+            let result = self.fleet.controller.handle.as_ref().map_or_else(
+                || Err("Fleet-сервер не запущен".to_string()),
+                |handle| handle.send_scene(supported.clone(), operation_id, scene.clone()),
+            );
+            match result {
+                Ok(()) => supported.len(),
+                Err(error) => {
+                    self.ui.status = error;
+                    0
+                }
+            }
+        };
+        if sent > 0 {
+            self.remote_scene = Some(scene.kind);
+            self.ui.status = format!(
+                "{}: отправлено {}{}",
+                match scene.kind {
+                    SceneKind::Background => "Фон",
+                    SceneKind::Timer => "Таймер",
+                    SceneKind::Clock => "Часы",
+                },
+                sent,
+                if unsupported > 0 {
+                    format!("; не поддерживают: {unsupported}")
+                } else {
+                    String::new()
+                }
+            );
+        } else if unsupported > 0 {
+            self.ui.status = format!(
+                "Сцена: эта сборка Agent не поддерживает удалённое управление"
+            );
+        }
+        sent
+    }
+
+    fn scene_timer_state(&self, revision: u64) -> SceneTimer {
+        let info = self.stage.timer.info();
+        SceneTimer {
+            countdown: info.countdown,
+            total: info.total,
+            elapsed_ms: info.elapsed,
+            running: info.running,
+            revision,
+        }
+    }
+
+    fn scene_state(&self, kind: SceneKind) -> SceneState {
+        let revision = next_presentation_id();
+        SceneState {
+            kind,
+            timer: (kind == SceneKind::Timer)
+                .then(|| self.scene_timer_state(revision)),
+            revision,
+        }
+    }
+
+    pub(crate) fn scene_background(&mut self) {
+        if self
+            .show_control
+            .active()
+            .is_some_and(|active| !active.closing)
+            && !self.fleet_close_presentations()
+        {
+            return;
+        }
+        let (targets, local) = self.scene_scope();
+        let sent = self.scene_send(self.scene_state(SceneKind::Background));
+        if local || (sent == 0 && targets.is_empty()) {
+            self.act(Cmd::Background);
+        }
+    }
+
+    pub(crate) fn scene_clock(&mut self) {
+        if self
+            .show_control
+            .active()
+            .is_some_and(|active| !active.closing)
+            && !self.fleet_close_presentations()
+        {
+            return;
+        }
+        let (targets, local) = self.scene_scope();
+        let sent = self.scene_send(self.scene_state(SceneKind::Clock));
+        if local || (sent == 0 && targets.is_empty()) {
+            self.act(Cmd::Clock);
+        }
+    }
+
+    pub(crate) fn scene_timer(&mut self) {
+        if self
+            .show_control
+            .active()
+            .is_some_and(|active| !active.closing)
+            && !self.fleet_close_presentations()
+        {
+            return;
+        }
+        let (targets, local) = self.scene_scope();
+        let sent = self.scene_send(self.scene_state(SceneKind::Timer));
+        if local || (sent == 0 && targets.is_empty()) {
+            self.act(Cmd::Timer);
+        }
+    }
+
+    /// Изменение локального демонстрационного таймера применяется к уже
+    /// выбранной удалённой сцене без ежесекундной рассылки.
+    pub(crate) fn scene_timer_changed(&mut self) {
+        if self.remote_scene == Some(SceneKind::Timer) {
+            let _ = self.scene_send(self.scene_state(SceneKind::Timer));
+        }
+    }
+
+    pub(crate) fn scene_close(&mut self) {
+        if self.show_control.active().is_some()
+            || self.show_control.retired().next().is_some()
+        {
+            self.fleet_close_presentations();
+            self.remote_scene = Some(SceneKind::Background);
+            return;
+        }
+        // Без активного материала «Закрыть показ» возвращает сцену в фон,
+        // не создавая фиктивный show_id.
+        let _ = self.scene_send(self.scene_state(SceneKind::Background));
     }
 
     pub(crate) fn show_next(&mut self) {

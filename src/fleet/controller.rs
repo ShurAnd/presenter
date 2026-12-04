@@ -5,7 +5,7 @@ use super::auth;
 use super::protocol::{
     encode, AgentToController, AuthRejectCode, ChairmanAuthorityAck, ChairmanAuthorityState,
     ChairmanNavigationEvent, ChairmanVideoCommand, ChairmanMediaCommand, CommandOutcome, ControllerToAgent,
-    DisconnectReason, FileMeta, FleetCommand, PresentationCommand, PresentationStatus,
+    DisconnectReason, FileMeta, FleetCommand, PresentationCommand, PresentationStatus, SceneState,
     FLEET_PROTOCOL_VERSION,
     COMMAND_TIMEOUT_SECS, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS,
     MAX_MESSAGE_BYTES,
@@ -77,6 +77,15 @@ pub enum FleetEvent {
     AgentRejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
     AgentRemoved { agent_id: String },
     PresentationState { agent_id: String, status: PresentationStatus },
+    /// 8.11: фактическое состояние сцены после команды Agent.
+    SceneStatus {
+        agent_id: String,
+        session_id: u64,
+        operation_id: u64,
+        applied: bool,
+        scene: SceneState,
+        error: Option<String>
+    },
     ShowReturnRequest { agent_id: String, session_id: u64, show_id: u64, intent_seq: u64 },
     ChairmanNavigation {
         agent_id: String,
@@ -146,6 +155,7 @@ pub struct ControllerSnapshot {
     pub agents: HashMap<String, Record>,
     pub results: HashMap<String, String>,
     pub presentations: HashMap<String, PresentationStatus>,
+    pub scenes: HashMap<String, (u64, SceneState)>,
 }
 
 /// Итог управляющей операции. Хранится в отдельной ограниченной очереди
@@ -382,6 +392,7 @@ fn emit(ev: &SyncSender<FleetEvent>, wake: &Arc<dyn Fn() + Send + Sync>, event: 
 enum ControllerReq {
     Send { agents: Vec<String>, command: FleetCommand },
     Presentation { targets: Vec<(String, u64)>, command: PresentationCommand },
+    Scene { targets: Vec<(String, u64)>, operation_id: u64, scene: SceneState },
     ShowReturn { agent_id: String, session_id: u64, state: Option<super::protocol::ShowReturnState> },
     ChairmanAuthority { agent_id: String, session_id: u64, state: Option<ChairmanAuthorityState> },
     Disconnect { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
@@ -459,6 +470,21 @@ impl ControllerHandle {
 
     pub fn close_presentation(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64) -> Result<(), String> {
         self.send_presentation(targets, PresentationCommand::Close { operation_id, show_id })
+    }
+
+    /// 8.11: сцена Agent не требует show_id.
+    pub fn send_scene(
+        &self,
+        targets: Vec<(String, u64)>,
+        operation_id: u64,
+        scene: SceneState,
+    ) -> Result<(), String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("сервер остановлен".into());
+        }
+        self.req
+            .try_send(ControllerReq::Scene { targets, operation_id, scene })
+            .map_err(|_| "очередь сервера заполнена".to_string())
     }
 
     pub fn go_to_slide(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64, slide_number: u32) -> Result<(), String> {
@@ -768,6 +794,14 @@ enum Internal {
     Closed { agent_id: String, session_id: u64, error: String },
     Result { agent_id: String, session_id: u64, command_id: u64, status: CommandOutcome, message: String },
     Presentation { agent_id: String, session_id: u64, status: PresentationStatus },
+    SceneStatus {
+        agent_id: String,
+        session_id: u64,
+        operation_id: u64,
+        applied: bool,
+        scene: SceneState,
+        error: Option<String>
+    },
     ShowReturnRequest { agent_id: String, session_id: u64, show_id: u64, intent_seq: u64 },
     ChairmanNavigation {
         agent_id: String,
@@ -1226,6 +1260,23 @@ async fn run_server(
                         snapshot_presentation(&snapshot, &agent_id, session_id, status.clone());
                         emit(&ev, &wake, FleetEvent::PresentationState { agent_id, status });
                     }
+                    Internal::SceneStatus { agent_id, session_id, operation_id, applied, scene, error } => {
+                        if let Some(record) = snapshot_lock(&snapshot).agents.get(&agent_id) {
+                            if record.session_id == session_id {
+                                snapshot_lock(&snapshot)
+                                    .scenes
+                                    .insert(agent_id.clone(), (session_id, scene.clone()));
+                            }
+                        }
+                        emit(&ev, &wake, FleetEvent::SceneStatus {
+                            agent_id,
+                            session_id,
+                            operation_id,
+                            applied,
+                            scene,
+                            error,
+                        });
+                    }
                     Internal::ShowReturnRequest { agent_id, session_id, show_id, intent_seq } => {
                         emit(&ev, &wake, FleetEvent::ShowReturnRequest {
                             agent_id, session_id, show_id, intent_seq,
@@ -1612,6 +1663,51 @@ async fn run_server(
                             }
                         }
                     }
+                    ControllerReq::Scene { targets, operation_id, scene } => {
+                        for (id, bound_session) in targets {
+                            let session = sessions.get(&id);
+                            let current_session = session.map_or(0, |s| s.session_id);
+                            let supported = snapshot_lock(&snapshot)
+                                .agents
+                                .get(&id)
+                                .is_some_and(|rec| {
+                                    rec.capabilities.supports_scene_control()
+                                        && rec.session_id == current_session
+                                });
+                            let rejection = if bound_session == 0 || session.is_none() {
+                                Some("устройство офлайн; сцена не сохранена для будущей сессии".to_string())
+                            } else if current_session != bound_session {
+                                Some("сессия Agent сменилась; команда сцены не перенесена".to_string())
+                            } else if security.session_state(&id) != SessionState::Allowed {
+                                Some("устройство офлайн; команда сцены не выполнена".to_string())
+                            } else if !supported {
+                                Some("эта сборка Agent не поддерживает удалённое управление сценой".to_string())
+                            } else {
+                                None
+                            };
+                            let sent = rejection.is_none()
+                                && session.is_some_and(|s| {
+                                    s.tx.try_send(ControllerToAgent::SceneCommand {
+                                        session_id: bound_session,
+                                        operation_id,
+                                        scene: scene.clone(),
+                                    })
+                                    .is_ok()
+                                });
+                            if rejection.is_some() || !sent {
+                                let error = rejection
+                                    .unwrap_or_else(|| "очередь команд Agent заполнена".into());
+                                emit(&ev, &wake, FleetEvent::SceneStatus {
+                                    agent_id: id,
+                                    session_id: bound_session,
+                                    operation_id,
+                                    applied: false,
+                                    scene: scene.clone(),
+                                    error: Some(error),
+                                });
+                            }
+                        }
+                    }
                     ControllerReq::Send { agents, command } => {
                         for id in agents {
                             if security.session_state(&id) != SessionState::Allowed {
@@ -1892,7 +1988,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -2162,7 +2258,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -2324,6 +2420,20 @@ async fn session_loop(
                                     status.confirmed = true;
                                     if internal.send(Internal::Presentation {
                                         agent_id: hello.agent_id.clone(), session_id: session, status,
+                                    }).await.is_err() {
+                                        break Err("сервер остановлен".to_string());
+                                    }
+                                }
+                            }
+                            Ok(AgentToController::SceneStatus { session_id, operation_id, applied, scene, error }) => {
+                                if session_id == session && hello.capabilities.supports_scene_control() {
+                                    if internal.send(Internal::SceneStatus {
+                                        agent_id: hello.agent_id.clone(),
+                                        session_id,
+                                        operation_id,
+                                        applied,
+                                        scene,
+                                        error,
                                     }).await.is_err() {
                                         break Err("сервер остановлен".to_string());
                                     }

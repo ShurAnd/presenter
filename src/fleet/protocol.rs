@@ -101,7 +101,11 @@ pub struct AgentCapabilities {
     pub resume_transfer: bool,
     /// 7.6.4.4: Agent понимает абсолютный GoToClick без серии Next.
     #[serde(default)]
-    pub absolute_click: bool
+    pub absolute_click: bool,
+    /// 8.11: удалённое управление демонстрационной сценой Agent без
+    /// открытого show_id (фон, таймер, часы).
+    #[serde(default)]
+    pub scene_control: bool
 }
 
 impl AgentCapabilities {
@@ -172,6 +176,53 @@ impl AgentCapabilities {
     /// capability. Старый Agent не получает ни полномочий, ни команд.
     pub fn supports_video_chairman(&self) -> bool {
         self.supports_video_show() && self.chairman_video
+    }
+
+    /// Сцена Agent не зависит от открытого материала.
+    pub fn supports_scene_control(&self) -> bool {
+        self.scene_control
+    }
+}
+
+/// 8.11: состояние демонстрационной сцены Agent без привязки к show_id.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneKind {
+    #[default]
+    Background,
+    Timer,
+    Clock
+}
+
+/// Параметры демонстрационного таймера. `elapsed_ms` — накопленное время на
+/// момент формирования состояния; Agent продолжает отсчёт по своим монотонным
+/// часам.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SceneTimer {
+    pub countdown: bool,
+    pub total: u32,
+    pub elapsed_ms: u64,
+    pub running: bool,
+    #[serde(default)]
+    pub revision: u64
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SceneState {
+    pub kind: SceneKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<SceneTimer>,
+    #[serde(default)]
+    pub revision: u64
+}
+
+impl Default for SceneState {
+    fn default() -> Self {
+        Self {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 0
+        }
     }
 }
 
@@ -353,6 +404,14 @@ pub enum AgentToController {
     },
     /// Последнее фактическое состояние долгой операции показа PowerPoint.
     PresentationState { status: PresentationStatus },
+    /// 8.11: фактическое состояние сцены Agent (фон/таймер/часы).
+    SceneStatus {
+        session_id: u64,
+        operation_id: u64,
+        applied: bool,
+        scene: SceneState,
+        error: Option<String>
+    },
     /// Явный запрос возврата; исполняется только в текущей авторизованной сессии.
     ShowReturnRequest { session_id: u64, show_id: u64, intent_seq: u64 },
     /// Подтверждённая самостоятельная навигация председателя.
@@ -853,7 +912,10 @@ pub enum ControllerToAgent {
         resume_transfer: bool,
         /// Controller умеет отправлять абсолютный GoToClick.
         #[serde(default)]
-        absolute_click: bool
+        absolute_click: bool,
+        /// Controller умеет управлять сценой Agent 8.11.
+        #[serde(default)]
+        scene_control: bool
     },
     AuthResult {
         ok: bool,
@@ -907,7 +969,10 @@ pub enum ControllerToAgent {
         resume_transfer: bool,
         /// Controller умеет отправлять абсолютный GoToClick.
         #[serde(default)]
-        absolute_click: bool
+        absolute_click: bool,
+        /// Controller умеет управлять сценой Agent 8.11.
+        #[serde(default)]
+        scene_control: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -918,6 +983,13 @@ pub enum ControllerToAgent {
         #[serde(default)]
         session_id: u64,
         command: PresentationCommand
+    },
+    /// 8.11: состояние сцены не требует открытого show_id. Отправляется только
+    /// Agent с capability `scene_control`.
+    SceneCommand {
+        session_id: u64,
+        operation_id: u64,
+        scene: SceneState
     },
     /// Отправляется только Agent с согласованной capability `show_return`.
     ShowReturnState { session_id: u64, state: Option<ShowReturnState> },
@@ -1667,6 +1739,66 @@ mod raster_protocol_tests {
             ..AgentCapabilities::default()
         };
         assert!(new_agent.supports_slide_animations());
+    }
+
+    #[test]
+    fn scene_command_roundtrip_and_legacy_capabilities_default_off() {
+        let scene = SceneState {
+            kind: SceneKind::Timer,
+            timer: Some(SceneTimer {
+                countdown: true,
+                total: 300,
+                elapsed_ms: 12_345,
+                running: true,
+                revision: 7,
+            }),
+            revision: 7,
+        };
+        let command = ControllerToAgent::SceneCommand {
+            session_id: 4,
+            operation_id: 91,
+            scene: scene.clone(),
+        };
+        assert_eq!(
+            decode_controller::<ControllerToAgent>(&encode(&command).unwrap()).unwrap(),
+            command
+        );
+        let status = AgentToController::SceneStatus {
+            session_id: 4,
+            operation_id: 91,
+            applied: true,
+            scene,
+            error: None,
+        };
+        assert_eq!(
+            decode_agent::<AgentToController>(&encode(&status).unwrap()).unwrap(),
+            status
+        );
+        let old: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true}"#,
+        )
+        .unwrap();
+        assert!(!old.scene_control);
+        assert!(!old.supports_scene_control());
+        let new = AgentCapabilities {
+            scene_control: true,
+            ..old
+        };
+        assert!(new.supports_scene_control());
+        let legacy_ack: ControllerToAgent =
+            decode_controller(r#"{"t":"HelloAck","protocol_version":4,"challenge":"x"}"#).unwrap();
+        assert!(matches!(
+            legacy_ack,
+            ControllerToAgent::HelloAck { scene_control: false, .. }
+        ));
+        let legacy_registered: ControllerToAgent = decode_controller(
+            r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_registered,
+            ControllerToAgent::Registered { scene_control: false, .. }
+        ));
     }
 
     #[test]

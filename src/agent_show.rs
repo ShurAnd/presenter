@@ -5,7 +5,8 @@ use fleet::protocol::{
     ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, ChairmanVideoCommand,
     ChairmanMediaCommand,
     ChairmanVideoControl, FileMeta, MediaControl, MediaObjectStatus, MediaPlaybackState,
-    PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus,
+    PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus, SceneKind,
+    SceneState,
 };
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 
@@ -350,6 +351,42 @@ pub(crate) struct AgentShow {
     chairman_media_sequence: u64,
     media_last_operation: u64,
     media_polled: Instant,
+    /// 8.11: сцена без открытого материала (фон/таймер/часы).
+    scene: Option<SceneState>,
+    scene_received: Instant,
+}
+
+impl AgentShow {
+    /// Применить состояние сцены. Активный материал штатно закрывается, новый
+    /// runtime не создаётся; show_id для сцены не требуется.
+    pub(crate) fn apply_scene(
+        &mut self,
+        operation_id: u64,
+        scene: SceneState,
+    ) -> Result<(), String> {
+        if scene.kind == SceneKind::Timer && scene.timer.is_none() {
+            return Err("для таймера не переданы параметры".into());
+        }
+        if let Some(current) = self.current.as_ref() {
+            let show_id = current.show_id;
+            self.close(operation_id, show_id);
+        }
+        self.scene = Some(scene);
+        self.scene_received = Instant::now();
+        self.stage_visible = true;
+        self.stage_sent = false;
+        self.bg_attempted = false;
+        self.dirty = true;
+        jlog!(
+            "[AgentShow] SCENE_APPLY operation={operation_id} kind={:?}",
+            self.scene.as_ref().map(|scene| scene.kind)
+        );
+        Ok(())
+    }
+
+    pub(crate) fn scene_state(&self) -> Option<SceneState> {
+        self.scene.clone()
+    }
 }
 
 impl AgentShow {
@@ -763,6 +800,8 @@ impl AgentShow {
             media_error: None,
             media_last_operation: 0,
             media_polled: Instant::now(),
+            scene: None,
+            scene_received: Instant::now(),
         }
     }
 
@@ -1276,6 +1315,10 @@ impl AgentShow {
     }
 
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        // Материал заменяет сцену Agent; фон/таймер/часы больше не являются
+        // актуальной целью.
+        self.scene = None;
+        self.stage_visible = true;
         match MaterialKind::from_name(&file.name) {
             Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, agent),
             Some(MaterialKind::Pdf) => self.open_pdf(operation_id, show_id, file, agent),
@@ -1318,6 +1361,8 @@ impl AgentShow {
         export_version: u32,
         agent: &AgentHandle,
     ) {
+        self.scene = None;
+        self.stage_visible = true;
         if MaterialKind::from_name(&file.name) != Some(MaterialKind::PowerPoint) {
             self.reject_new_mode(
                 operation_id,
@@ -3586,6 +3631,17 @@ impl AgentShow {
         }
         self.window_guard_at = now + Duration::from_millis(500);
         let Some(current) = self.current.as_ref() else {
+            // Сцена без материала (фон/таймер/часы) также занимает экран.
+            if self.stage_visible {
+                if !self.main_minimized || !ppt::main_window_minimized(self.main_hwnd) {
+                    ctx.send_viewport_cmd_to(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportCommand::Minimized(true),
+                    );
+                    self.main_minimized = true;
+                }
+                return;
+            }
             // Основное окно возвращаем только после фактического завершения
             // показа и всех ожидающих/закрывающихся runtime, а не по одному
             // признаку stage_visible.
@@ -3700,6 +3756,20 @@ impl AgentShow {
                 .as_ref()
                 .and_then(agent_raster::RasterRuntime::texture)
         });
+        let scene = self.scene.clone();
+        let scene_extra = self.scene_received.elapsed().as_millis() as u64;
+        let scene_timer = scene.as_ref().and_then(|scene| {
+            if scene.kind != SceneKind::Timer {
+                return None;
+            }
+            scene.timer.as_ref().map(|timer| crate::net::TimerInfo {
+                countdown: timer.countdown,
+                total: timer.total,
+                elapsed: timer.elapsed_ms + if timer.running { scene_extra } else { 0 },
+                running: timer.running,
+            })
+        });
+        let mut scene_repaint = None;
         let mut presented = None;
         let mut presented_image = None;
         let mut presented_raster = None;
@@ -3799,6 +3869,10 @@ impl AgentShow {
                     if *desired {
                         presented = Some((*page, texture.clone()));
                     }
+                } else if let Some(timer) = &scene_timer {
+                    scene_repaint = crate::screen::draw_timer(ui.painter(), rect, timer);
+                } else if scene.as_ref().is_some_and(|scene| scene.kind == SceneKind::Clock) {
+                    scene_repaint = Some(crate::screen::draw_clock(ui.painter(), rect));
                 } else if let Some(texture) = bg {
                     let size = texture.size_vec2();
                     let scale = (rect.width() / size.x).max(rect.height() / size.y);
@@ -3817,6 +3891,9 @@ impl AgentShow {
         });
         self.stage_sent = true;
         self.stage_top = Some(top);
+        if let Some(delay) = scene_repaint {
+            ctx.request_repaint_after(delay);
+        }
         if video_action.is_some() {
             self.chairman_video_action = video_action;
         }
@@ -3982,6 +4059,47 @@ mod tests {
     fn test_queue(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
         let kind = MaterialKind::from_name(&file.name).unwrap();
         show.queue_open(operation_id, show_id, kind, file, dummy_resolve(), false);
+    }
+
+    #[test]
+    fn scene_command_closes_current_material_before_showing_scene() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pdf", 'a')));
+        show.apply_scene(2, SceneState { kind: SceneKind::Background, timer: None, revision: 2 })
+            .unwrap();
+        assert!(show.scene_state().is_some());
+        assert!(
+            show.current.is_none()
+                || show.current.as_ref().is_some_and(|current| current.closing)
+        );
+        assert!(show.stage_visible);
+    }
+
+    #[test]
+    fn scene_background_timer_and_clock_are_independent_of_material() {
+        let mut show = empty_show();
+        assert!(show.scene_state().is_none());
+        show.apply_scene(1, SceneState { kind: SceneKind::Background, timer: None, revision: 1 })
+            .unwrap();
+        assert!(show.stage_visible);
+        assert_eq!(show.scene_state().unwrap().kind, SceneKind::Background);
+        let timer = crate::fleet::protocol::SceneTimer {
+            countdown: true,
+            total: 300,
+            elapsed_ms: 0,
+            running: false,
+            revision: 2,
+        };
+        show.apply_scene(2, SceneState {
+            kind: SceneKind::Timer,
+            timer: Some(timer.clone()),
+            revision: 2,
+        }).unwrap();
+        assert_eq!(show.scene_state().unwrap().timer, Some(timer));
+        show.apply_scene(3, SceneState { kind: SceneKind::Clock, timer: None, revision: 3 })
+            .unwrap();
+        assert_eq!(show.scene_state().unwrap().kind, SceneKind::Clock);
+        assert!(show.current.is_none());
     }
 
     #[test]
