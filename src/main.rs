@@ -833,10 +833,15 @@ struct PptClickState {
 pub(crate) struct PptClosing {
     pub gen: u64,
     pub group_id: Option<u64>,
+    /// Полный путь управляемого документа для ограниченного восстановления
+    /// после CloseFailed/Unknown.
+    pub path: Option<std::path::PathBuf>,
     pub started: Instant,
     pub attempts: u8,
     pub retry_at: Option<Instant>,
     pub detach_attempts: u8,
+    /// Не спамить запросами восстановления при повторных Open/Restore.
+    pub recovery_at: Option<Instant>,
 }
 
 /// Постоянный мост к PowerPoint и контроль фокуса на машине показа.

@@ -3902,10 +3902,12 @@ fn fix4_closing_blocks_new_open_and_keeps_runtime_identity() {
     a.ppt.closing = Some(PptClosing {
         gen,
         group_id: None,
+        path: None,
         started: Instant::now(),
         attempts: 1,
         retry_at: Some(Instant::now() + Duration::from_millis(750)),
         detach_attempts: 0,
+        recovery_at: None,
     });
     a.session.items.push(Item {
         id: 970,
@@ -3933,10 +3935,12 @@ fn fix4_closing_is_idempotent_and_blocks_navigation_and_focus() {
     a.ppt.closing = Some(PptClosing {
         gen,
         group_id: None,
+        path: None,
         started: Instant::now(),
         attempts: 1,
         retry_at: None,
         detach_attempts: 0,
+        recovery_at: None,
     });
     assert!(!a.close_show());
     assert!(!a.close_show());
@@ -3957,10 +3961,12 @@ fn fix4_finish_closing_releases_show_and_runs_pending_open() {
     a.ppt.closing = Some(PptClosing {
         gen,
         group_id: None,
+        path: None,
         started: Instant::now(),
         attempts: 1,
         retry_at: None,
         detach_attempts: 0,
+        recovery_at: None,
     });
     a.ppt.pending_open = Some(971);
     a.session.items.push(Item {

@@ -364,6 +364,9 @@ enum Req {
     /// Периодический опрос фактического состояния медиа текущего слайда.
     MediaPoll,
     Close(u64),
+    /// Ограниченное восстановление после неизвестного состояния документа:
+    /// повторно найти управляемый документ по пути и безопасно отпустить runtime.
+    Recover { gen: u64, path: PathBuf },
     Quit,
 }
 
@@ -2280,6 +2283,44 @@ impl Host {
         }
     }
 
+    /// Ограниченное восстановление после CloseFailed/Unknown. При отсутствии
+    /// живого моста запускает новый и поручает ему найти управляемый документ
+    /// по полному пути, не трогая другие документы пользователя.
+    pub fn recover_generation(&self, gen: u64, path: &Path) -> Result<(), String> {
+        if gen == 0 {
+            return Err("не задано поколение PowerPoint для восстановления".into());
+        }
+        let no_worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        let no_pending_exit = self
+            .pending_exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        if no_worker && no_pending_exit {
+            // Старый поток уже завершился. Для явного восстановления
+            // разрешаем новый мост: он сначала найдёт только управляемый
+            // документ по полному пути и безопасно его отпустит.
+            let mut blocked = self
+                .restart_blocked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if blocked.take().is_some() {
+                crate::jlog!(
+                    "PowerPoint: явное восстановление снимает прежнюю блокировку нового моста"
+                );
+            }
+        }
+        self.ensure()?;
+        self.post_priority_checked(Req::Recover {
+            gen,
+            path: path.to_path_buf(),
+        })
+    }
+
     /// PowerPoint завис: бросаем поток моста и завершаем процесс PowerPoint (иначе и новый мост
     /// подключился бы к тому же зависшему PowerPoint). Следующий показ запустит всё заново.
     pub fn restart(&self) {
@@ -3269,6 +3310,71 @@ mod bridge {
             }
         }
 
+        /// Ограниченное восстановление застрявшего поколения. Ищет только
+        /// управляемый документ по полному пути; чужие презентации не
+        /// закрываются, процесс PowerPoint не завершается.
+        fn recover_generation(&mut self, gen: u64, path: &Path) {
+            if gen == 0 {
+                self.emit_for(gen, PptEvent::CloseFailed(
+                    "не задано поколение PowerPoint для восстановления".into()
+                ));
+                return;
+            }
+            if self.sid != 0 && self.sid != gen {
+                crate::jlog!(
+                    "[PptRuntime] PPT_RECOVER_STALE gen={gen} current={}",
+                    self.sid
+                );
+                // Устаревший запрос не трогает новый документ; для старого
+                // поколения подтверждаем только отсутствие его runtime.
+                self.emit_for(gen, PptEvent::Closed);
+                return;
+            }
+            self.sid = gen;
+            self.doc_path = Some(path.to_path_buf());
+            self.doc_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            crate::jlog!(
+                "[PptRuntime] PPT_RECOVER_START gen={gen} pid={} file={}",
+                self.ctx.pid.load(Ordering::SeqCst),
+                self.doc_name
+            );
+            let result = if self.pres.is_none() && self.win.is_none() {
+                match self.locate_managed_document() {
+                    DocumentLookup::Found(pres) => {
+                        self.pres = Some(pres);
+                        self.close_show_confirmed()
+                    }
+                    DocumentLookup::Absent => Ok(()),
+                    DocumentLookup::Unknown(reason) => Err(reason),
+                }
+            } else {
+                self.close_show_confirmed()
+            };
+            match result {
+                Ok(()) => {
+                    self.pres = None;
+                    self.win = None;
+                    self.doc_path = None;
+                    self.doc_name.clear();
+                    self.sid = 0;
+                    self.release_borrowed_preview();
+                    self.set_local_show_released(true);
+                    crate::jlog!("[PptRuntime] PPT_RECOVER_CONFIRMED gen={gen}");
+                    self.emit_for(gen, PptEvent::Closed);
+                }
+                Err(error) => {
+                    crate::jlog!(
+                        "[PptRuntime] PPT_RECOVER_FAILED gen={gen} reason={error}"
+                    );
+                    self.emit_for(gen, PptEvent::CloseFailed(error));
+                }
+            }
+        }
+
         fn handle(&mut self, req: Req) {
             match req {
                 Req::Open { sid, path, windowed, monitor, slides, width } => {
@@ -3324,6 +3430,17 @@ mod bridge {
                     self.sid = sid;
                     self.last_pos = None;
                     self.last_click = None;
+                    self.doc_path = Some(path.clone());
+                    self.doc_name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    self.poll_failures = 0;
+                    self.poll_state = PollState::Healthy;
+                    self.last_poll_code = None;
+                    self.runtime_lost_reported = false;
+                    self.end_confirmed = false;
                     // Новый документ пока не освобождён. Если Open не удался и
                     // закрытие подтверждено, флаг вернётся в true ниже.
                     self.set_local_show_released(false);
@@ -3360,6 +3477,7 @@ mod bridge {
                         self.emit_for(sid, PptEvent::Closed);
                     }
                 }
+                Req::Recover { gen, path } => self.recover_generation(gen, &path),
                 Req::Activate { gen, request_id } => self.activate(gen, request_id),
                 Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
                 Req::GotoClickChecked { gen, request_id, slide, click, absolute } => {
@@ -3516,38 +3634,166 @@ mod bridge {
             Ok(())
         }
 
-        fn close_show(&mut self) {
-            if let Err(e) = self.close_show_confirmed() {
-                crate::jlog!("PowerPoint: закрытие показа не подтверждено: {e}");
+        /// Состояние конкретного управляемого документа. `Name`/`FullName` —
+        /// строковые свойства; `obj("Name")` здесь неприменим (ожидает
+        /// IDispatch). Если оба свойства ответили «объекта нет», документ
+        /// действительно закрыт. Любая иная ошибка — только Unknown.
+        fn probe_document(pres: Option<&Disp>) -> DocumentState {
+            let Some(p) = pres else { return DocumentState::Closed };
+            let mut unknown = false;
+            for property in ["Name", "FullName"] {
+                match p.text(property) {
+                    Ok(_) => return DocumentState::Alive,
+                    Err(e) if com::is_busy(&e) || com::is_missing_object(&e) => {}
+                    Err(_) => unknown = true,
+                }
+            }
+            if unknown {
+                DocumentState::Unknown
+            } else {
+                document_state_from_probe::<()>(Err(DocumentProbeError::Missing))
             }
         }
 
-        /// Состояние конкретного управляемого документа. `Name` — строковое
-        /// свойство; `obj("Name")` здесь неприменим (ожидает IDispatch).
-        fn probe_document(pres: Option<&Disp>) -> DocumentState {
-            let Some(p) = pres else { return DocumentState::Closed };
-            document_state_from_probe(p.text("Name").map(|_| ()).map_err(|e| {
-                if com::is_busy(&e) {
-                    DocumentProbeError::Busy
-                } else if com::is_missing_object(&e) {
-                    DocumentProbeError::Missing
-                } else {
-                    DocumentProbeError::Other
+        /// Найти только управляемый документ по сохранённому полному пути.
+        /// `Absent` означает, что коллекция Presentations была прочитана
+        /// успешно и нашего документа в ней нет; это основание считать его
+        /// закрытым. Ошибка коллекции — `Unknown`, а не ложное освобождение.
+        fn locate_managed_document(&mut self) -> DocumentLookup {
+            let Some(path) = self.doc_path.clone() else {
+                return DocumentLookup::Unknown(
+                    "полный путь управляемого документа неизвестен".into(),
+                );
+            };
+            let app = match self.app() {
+                Ok(app) => app,
+                Err(error) => {
+                    return DocumentLookup::Unknown(format!(
+                        "PowerPoint Application недоступен: {error}"
+                    ));
                 }
-            }))
+            };
+            let presentations = match app.obj("Presentations") {
+                Ok(presentations) => presentations,
+                Err(error) => {
+                    return DocumentLookup::Unknown(format!(
+                        "коллекция Presentations недоступна: {error}"
+                    ));
+                }
+            };
+            let count = match presentations.int("Count") {
+                Ok(count) => count.max(0),
+                Err(error) => {
+                    return DocumentLookup::Unknown(format!(
+                        "не удалось прочитать Presentations.Count: {error}"
+                    ));
+                }
+            };
+            for index in 1..=count {
+                let pres = match presentations.obj_at("Item", &[i(index as i32)]) {
+                    Ok(pres) => pres,
+                    Err(error) if com::is_missing_object(&error) => continue,
+                    Err(error) => {
+                        return DocumentLookup::Unknown(format!(
+                            "не удалось прочитать Presentations.Item({index}): {error}"
+                        ));
+                    }
+                };
+                match pres.text("FullName") {
+                    Ok(full_name) => {
+                        if !full_name.is_empty()
+                            && super::same_presentation_path(&full_name, &path)
+                        {
+                            return DocumentLookup::Found(pres);
+                        }
+                    }
+                    Err(error) if com::is_missing_object(&error) => continue,
+                    Err(error) => {
+                        return DocumentLookup::Unknown(format!(
+                            "не удалось прочитать FullName презентации {index}: {error}"
+                        ));
+                    }
+                }
+            }
+            DocumentLookup::Absent
+        }
+
+        /// Проверить документ заново, не полагаясь только на старую COM-ссылку.
+        /// Возвращает Closed только при подтверждённой потере процесса или
+        /// успешно прочитанной коллекции без управляемого документа.
+        fn reconcile_document_state(&mut self) -> DocumentState {
+            let pid = self.ctx.pid.load(Ordering::SeqCst);
+            if pid != 0 && !process_alive(pid) {
+                crate::jlog!(
+                    "[PptRuntime] PPT_DOC_LOOKUP gen={} pid={pid} result=process_gone",
+                    self.sid
+                );
+                return DocumentState::Closed;
+            }
+            let direct = Self::probe_document(self.pres.as_ref());
+            if direct != DocumentState::Unknown {
+                return direct;
+            }
+            let lookup = self.locate_managed_document();
+            match lookup {
+                DocumentLookup::Found(pres) => {
+                    let state = Self::probe_document(Some(&pres));
+                    crate::jlog!(
+                        "[PptRuntime] PPT_DOC_LOOKUP gen={} pid={pid} result=found state={state:?}",
+                        self.sid
+                    );
+                    if state == DocumentState::Alive {
+                        self.pres = Some(pres);
+                    }
+                    state
+                }
+                DocumentLookup::Absent => {
+                    crate::jlog!(
+                        "[PptRuntime] PPT_DOC_LOOKUP gen={} pid={pid} result=absent",
+                        self.sid
+                    );
+                    DocumentState::Closed
+                }
+                DocumentLookup::Unknown(reason) => {
+                    crate::jlog!(
+                        "[PptRuntime] PPT_DOC_LOOKUP gen={} pid={pid} result=unknown reason={reason}",
+                        self.sid
+                    );
+                    DocumentState::Unknown
+                }
+            }
         }
 
         /// Попытка закрытия не считается успешной по одному факту вызова COM.
         /// Проверяются конкретное окно показа и конкретный управляемый документ;
         /// при ошибке или неопределённом ответе ресурсы остаются учтёнными.
         fn close_show_confirmed(&mut self) -> Result<(), String> {
-            use super::{GetWindowThreadProcessId, SlideshowCloseState, SlideshowIdentity};
+            use super::GetWindowThreadProcessId;
             let win = self.win.clone();
-            let pres = self.pres.clone();
+            let mut pres = self.pres.clone();
             let mut errors = Vec::new();
 
-            let doc_before = Self::probe_document(pres.as_ref());
-            let doc_name = pres.as_ref().and_then(|p| p.text("Name").ok()).unwrap_or_default();
+            let mut doc_before = Self::probe_document(pres.as_ref());
+            if doc_before == DocumentState::Unknown {
+                // Старая ссылка могла стать недействительной, хотя документ
+                // уже закрыт или доступен через новый Application. Ищем только
+                // управляемый файл по полному пути.
+                doc_before = self.reconcile_document_state();
+                pres = self.pres.clone();
+                if doc_before == DocumentState::Closed {
+                    self.pres = None;
+                    self.win = None;
+                    self.doc_path = None;
+                    self.doc_name.clear();
+                    self.release_borrowed_preview();
+                    self.set_local_show_released(true);
+                    return Ok(());
+                }
+            }
+            let doc_name = pres
+                .as_ref()
+                .and_then(|p| p.text("Name").ok())
+                .unwrap_or_else(|| self.doc_name.clone());
             let mut hwnd = win
                 .as_ref()
                 .and_then(|w| w.int("HWND").ok())
@@ -3627,7 +3873,7 @@ mod bridge {
             // но успехом считаем только конкретную идентичность окна: голый
             // IsWindow(hwnd) мог бы подтвердить уже переиспользованный HWND.
             let deadline = Instant::now() + Duration::from_millis(1500);
-            let mut doc_state = Self::probe_document(pres.as_ref());
+            let mut doc_state = Self::probe_document(self.pres.as_ref());
             while Instant::now() < deadline
                 && (window_state == SlideshowCloseState::Showing
                     || doc_state == DocumentState::Unknown)
@@ -3638,7 +3884,33 @@ mod bridge {
                     .map_or(SlideshowCloseState::Gone, |identity| {
                         identity.close_state(&doc_name)
                     });
-                doc_state = Self::probe_document(pres.as_ref());
+                doc_state = Self::probe_document(self.pres.as_ref());
+            }
+            // Неизвестное состояние после первой попытки не оставляем навсегда:
+            // проверяем процесс, заново находим только свой документ по пути и
+            // при подтверждённом наличии делаем ещё одну ограниченную попытку.
+            if doc_state == DocumentState::Unknown {
+                doc_state = self.reconcile_document_state();
+            }
+            if doc_state == DocumentState::Alive {
+                if let Some(p) = self.pres.clone() {
+                    let _ = p.put("Saved", i(-1));
+                    let second_close = p.call("Close", &[]);
+                    let second_deadline = Instant::now() + Duration::from_millis(750);
+                    doc_state = Self::probe_document(Some(&p));
+                    while Instant::now() < second_deadline && doc_state == DocumentState::Unknown {
+                        std::thread::sleep(Duration::from_millis(25));
+                        doc_state = Self::probe_document(Some(&p));
+                    }
+                    if doc_state == DocumentState::Unknown {
+                        doc_state = self.reconcile_document_state();
+                    }
+                    if let Err(error) = second_close {
+                        if doc_state == DocumentState::Alive {
+                            errors.push(format!("Close (повтор): {}", error.message()));
+                        }
+                    }
+                }
             }
             let window_gone = matches!(
                 window_state,
@@ -3657,20 +3929,17 @@ mod bridge {
                     "PowerPoint: HWND показа переиспользован другим окном; закрытие не считается утечкой"
                 );
             }
-            if doc_state == DocumentState::Closed && self.preview_active_show {
+            if doc_state == DocumentState::Closed {
                 // Предпросмотр одалживал этот Presentation; после закрытия
                 // показа ссылку на него не сохраняем.
-                self.preview = None;
-                self.preview_generation = 0;
-                self.preview_total = 0;
-                self.preview_size = (4.0, 3.0);
-                self.preview_owned = false;
-                self.preview_active_show = false;
-                self.set_preview_released(true);
-                self.set_local_preview_released(true);
+                self.release_borrowed_preview();
             }
             match doc_state {
-                DocumentState::Closed => self.pres = None,
+                DocumentState::Closed => {
+                    self.pres = None;
+                    self.doc_path = None;
+                    self.doc_name.clear();
+                }
                 DocumentState::Alive => errors.push("управляемый документ PowerPoint ещё открыт".into()),
                 DocumentState::Unknown => errors.push(
                     "состояние управляемого документа не определено; ресурсы и файл сохранены".into(),

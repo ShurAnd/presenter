@@ -258,8 +258,11 @@ impl App {
                 // остаётся сцена с фоном, новый показ появится на ней.
                 if !self.close_show() {
                     // Открытие начнётся после подтверждённого освобождения
-                    // старого встроенного PowerPoint.
+                    // старого встроенного PowerPoint. Если Closing завис в
+                    // неизвестном состоянии, явный Open запускает ограниченное
+                    // восстановление вместо бесконечного отказа.
                     self.ppt.pending_open = Some(id);
+                    self.request_ppt_runtime_recovery(false);
                     return;
                 }
                 // Предпросмотр миниатюр привязываем к открываемому материалу
@@ -653,15 +656,23 @@ impl App {
         if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
             return true;
         }
+        let path = self
+            .session
+            .items
+            .iter()
+            .find(|item| item.id == show.id)
+            .map(|item| item.src.clone());
         self.ppt.closing = Some(PptClosing {
             gen,
             group_id: self
                 .operator_ppt_group
                 .or_else(|| self.show_control.active().map(|active| active.group_id)),
+            path,
             started: Instant::now(),
             attempts: 1,
             retry_at: Some(Instant::now() + Duration::from_millis(750)),
             detach_attempts: 0,
+            recovery_at: None,
         });
         self.ppt.auto_attempts = 0;
         self.ppt.lost_since = None;
@@ -715,6 +726,48 @@ impl App {
             }
         }
         true
+    }
+
+    /// Ограниченный запрос восстановления застрявшего Closing. Вызывается
+    /// явным Open/«Восстановить показ», а не бесконечным таймером.
+    pub(crate) fn request_ppt_runtime_recovery(&mut self, force: bool) -> bool {
+        let Some(closing) = self.ppt.closing.as_ref() else {
+            return false;
+        };
+        let now = Instant::now();
+        if !force
+            && closing
+                .recovery_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2))
+        {
+            return false;
+        }
+        let gen = closing.gen;
+        let Some(path) = closing.path.clone() else {
+            self.ui.status =
+                "PowerPoint: не удалось восстановить закрытие — неизвестен путь документа".into();
+            return false;
+        };
+        if let Some(closing) = self.ppt.closing.as_mut() {
+            closing.recovery_at = Some(now);
+        }
+        match self.ppt.host.recover_generation(gen, &path) {
+            Ok(()) => {
+                self.ui.status =
+                    "PowerPoint оператора: запрошено безопасное восстановление после ошибки закрытия"
+                        .into();
+                crate::jlog!(
+                    "[PptHost] RECOVERY_REQUESTED gen={gen} file={}",
+                    path.display()
+                );
+                true
+            }
+            Err(error) => {
+                self.ui.status = format!("PowerPoint: восстановление недоступно: {error}");
+                crate::jlog!("[PptHost] RECOVERY_REJECTED gen={gen} reason={error}");
+                false
+            }
+        }
     }
 
     /// Ограниченный повтор COM Close. Не выполняет SetParent и не трогает
