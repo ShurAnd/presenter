@@ -988,11 +988,21 @@ pub fn hide_slideshow(slideshow: isize) {
             if crate::ppt_host::is_embedded(slideshow) {
                 return;
             }
+            let visible_before = IsWindowVisible(slideshow) != 0;
+            // Run создаёт отдельное окно показа. Пока идёт DPI preflight и
+            // SetParent, его нельзя показывать пользователю: Z-order снизу
+            // недостаточно, окно всё равно может перекрыть Presentator.
+            const SW_HIDE: i32 = 0;
+            let _ = ShowWindow(slideshow, SW_HIDE);
+            let visible_after = IsWindowVisible(slideshow) != 0;
             const HWND_BOTTOM: isize = 1;
             const SWP_NOSIZE: u32 = 0x0001;
             const SWP_NOMOVE: u32 = 0x0002;
             const SWP_NOACTIVATE: u32 = 0x0010;
             SetWindowPos(slideshow, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+            crate::jlog!(
+                "[PptHost] PPT_WINDOW_HIDDEN hwnd={slideshow:#x} before={visible_before} after={visible_after}"
+            );
         }
     }
     #[cfg(not(windows))]
@@ -3729,12 +3739,20 @@ mod bridge {
                 ss.put("ShowWithAnimation", i(-1))
             );
             Self::soft("не удалось выключить режим докладчика — на экране показа может появиться панель докладчика", ss.put("ShowPresenterView", i(0)));
+            let run_started = Instant::now();
             let win = ss.obj("Run")?;
+            let mut run_hwnd = 0isize;
             // Run создаёт окно slideshow сразу; скрываем его до готовности сцены,
             // не дожидаясь следующего кадра GUI.
             if let Ok(hwnd) = win.int("HWND") {
-                super::hide_slideshow(hwnd as isize);
+                run_hwnd = hwnd as isize;
+                super::hide_slideshow(run_hwnd);
             }
+            crate::jlog!(
+                "[PptRuntime] PPT_RUN gen={} hwnd={run_hwnd:#x} run_ms={} hide_to_attach_pending=true",
+                self.sid,
+                run_started.elapsed().as_millis()
+            );
             self.win = Some(win.clone());
             // Настройки показа выше меняют презентацию. Помечаем её сохранённой: иначе при закрытии
             // PowerPoint спросит о сохранении файла, открытого только для чтения.

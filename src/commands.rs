@@ -1932,6 +1932,15 @@ impl App {
                                     "PowerPoint: показ готов, слайдов {total}, slideshow HWND={hwnd}, {}",
                                     ppt::focus_diagnostics(hwnd)
                                 );
+                                let elapsed = self
+                                    .session
+                                    .show
+                                    .as_ref()
+                                    .filter(|show| show.gen == gen)
+                                    .map_or(0, |show| show.opened.elapsed().as_millis());
+                                jlog!(
+                                    "[PptRuntime] PPT_WINDOW_DETECTED gen={gen} hwnd={hwnd:#x} elapsed={elapsed}ms"
+                                );
                                 self.ui.status.clear();
                                 // Горячая клавиша Esc привязывается к текущему слайд-шоу:
                                 // полноэкранному (screenClass) и оконному (PPTFrameClass).
