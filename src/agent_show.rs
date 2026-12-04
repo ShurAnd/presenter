@@ -371,6 +371,10 @@ impl AgentShow {
             let show_id = current.show_id;
             self.close(operation_id, show_id);
         }
+        if let Some(queued) = self.queued_open.take() {
+            self.unpin_file(&queued.file, queued.pinned);
+            self.push_released(operation_id, queued.show_id, queued.file, None);
+        }
         self.scene = Some(scene);
         self.scene_received = Instant::now();
         self.stage_visible = true;
@@ -4059,6 +4063,19 @@ mod tests {
     fn test_queue(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
         let kind = MaterialKind::from_name(&file.name).unwrap();
         show.queue_open(operation_id, show_id, kind, file, dummy_resolve(), false);
+    }
+
+    #[test]
+    fn scene_timer_without_parameters_is_rejected_without_changing_scene() {
+        let mut show = empty_show();
+        let result = show.apply_scene(1, SceneState {
+            kind: SceneKind::Timer,
+            timer: None,
+            revision: 1,
+        });
+        assert!(result.is_err());
+        assert!(show.scene_state().is_none());
+        assert!(!show.stage_visible);
     }
 
     #[test]

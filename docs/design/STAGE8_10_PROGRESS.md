@@ -95,9 +95,9 @@ PowerPoint через Win32 `SetParent`.
   тестов нет. Итого уникальных целевых: **722 PASS, 0 FAIL, 15 ignored**.
 - `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` и
   Release — PASS.
-- Release: **80 996 352 байт**, SHA-256
-  `A5302E94976654046CC92DE73209F970B5352963E3D89C1332A9E47BBE8E3B12`,
-  дата 2026-12-04 02:13:18.
+- Release: **81 104 896 байт**, SHA-256
+  `563620F71ECD2B5F62B0A49B9EBBA8CB739A5D1531203B7E843DA655044E1CA3`,
+  дата 2026-12-04 03:06:23.
 
 ## 8.10 FIX №4 — ручная приёмка владельца
 

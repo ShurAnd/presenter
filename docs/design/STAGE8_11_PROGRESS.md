@@ -87,12 +87,19 @@
 ## Проверки
 
 - `fleet::protocol` — 27 PASS, включая SceneCommand/SceneStatus roundtrip и
-  legacy defaults.
-- `agent_show` — 70 PASS, 1 ignored; `ui_fleet` — 20 PASS;
-  `commands::flow_tests` — 284 PASS; `ui_operator` — 53 PASS;
+  legacy defaults; `fleet::agent` — 9 PASS; `fleet::controller` — 10 PASS.
+- `agent_show` — 71 PASS, 1 ignored; `ui_fleet` — 20 PASS;
+  `commands::flow_tests` — 284 PASS; `ui_operator` — 54 PASS;
   `preview_app` — 14 PASS; `ppt_embed_tests` — 8 PASS; `ppt` — 70 PASS,
-  14 ignored; `preview` — 75 PASS.
+  14 ignored; `preview` — 75 PASS; `screen` — 3 PASS; `video` — 28 PASS,
+  10 ignored; `show_coordinator` — 217 PASS; `display` — 4 PASS.
+- `ui_fleet_agent` — 1 PASS.
+- Итого уникальных целевых: **901 PASS, 0 FAIL, 25 ignored**. `stage` не
+  содержит отдельных целевых тестов; полная регрессия не запускалась.
 - `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS.
+- Release: **81 104 896 байт**, SHA-256
+  `563620F71ECD2B5F62B0A49B9EBBA8CB739A5D1531203B7E843DA655044E1CA3`,
+  дата 2026-12-04 03:06:23.
 
 ## SKIP
 

@@ -2619,6 +2619,7 @@ impl App {
         if self.ppt.closing.is_some() {
             self.ui.status.push_str("; PowerPoint оператора закрывается");
         }
+        self.remote_scene = Some(SceneKind::Background);
         true
     }
 
