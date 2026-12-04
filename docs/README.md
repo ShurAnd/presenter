@@ -76,6 +76,10 @@
   FIX №3: fast path COM-навигации, отложенные Saved/media_report/экспорты,
   timeout без бесконечного expected и закрытие фоновой сцены Agent двойным
   Escape/двойным щелчком.
+- [`design/STAGE8_11_FIX4_PROGRESS.md`](design/STAGE8_11_FIX4_PROGRESS.md) —
+  FIX №4: защита от ложного Ended при ошибках COM, восстановление после
+  потери COM-документа, Restore операторского PowerPoint, надёжность очереди
+  предпросмотра и отключение необязательного Raster для Native-группы.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
