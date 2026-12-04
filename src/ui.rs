@@ -226,7 +226,7 @@ pub(crate) const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Вкладка «Агенты»", "Запуск Fleet-сервера, файл подключения, зарегистрированные устройства, ручное подтверждение и локальный тестовый стенд. Сервер запускается только вручную."),
         ("Файл .fleet", "Экспортируется на вкладке «Агенты» и импортируется в Presentator Agent. Содержит адрес Controller, сертификат, fingerprint и приглашение."),
         ("Доверие", "После регистрации каждый Agent использует индивидуальный DPAPI-секрет. Повторное подключение не требует файла; удаление требует новой регистрации."),
-        ("Удалённый показ", "В рабочем месте на вкладке «Презентации» выберите материал слева и устройства справа, затем «Запустить выбранный». Центральная панель управляет группой; кнопка «Отдельное окно» открывает дополнительный режим для второго монитора."),
+        ("Удалённый показ", "В рабочем месте на вкладке «Презентации» выберите материал слева и устройства справа, затем «Запустить» в верхней панели. Центральная панель управляет группой; кнопка «Отдельное окно» открывает дополнительный режим для второго монитора."),
     ]),
     ("Настройки Controller", &[
         ("Монитор для показа", "Основной или любой из подключённых мониторов этого компьютера. Отключили выбранный — показ идёт на основном."),
@@ -1114,9 +1114,6 @@ impl App {
             )
         });
         let group_material_id = self.active_material_item_id();
-        ui.add(egui::TextEdit::singleline(&mut self.operator.material_search)
-            .hint_text("Поиск по названию").desired_width(f32::INFINITY));
-        let query = self.operator.material_search.trim().to_lowercase();
         egui::Frame::new()
             .fill(ui_surface())
             .stroke(egui::Stroke::new(1.0_f32, ui_line()))
@@ -1129,10 +1126,7 @@ impl App {
                     return;
                 }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if !view.items.iter().any(|it| dashboard::matches_name(&it.name, &query)) {
-                        ui.label("Совпадений нет");
-                    }
-                    for it in view.items.iter().filter(|it| dashboard::matches_name(&it.name, &query)) {
+                    for it in view.items.iter() {
                         let is_local_active = view.active == Some(it.id);
                         let is_group_active = group_material_id == Some(it.id);
                         let is_active = is_local_active || is_group_active;

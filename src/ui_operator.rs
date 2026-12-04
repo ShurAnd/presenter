@@ -34,7 +34,6 @@ fn offline_size_text(bytes: u64) -> String {
 
 pub(crate) struct OperatorState {
     pub(crate) open: bool,
-    pub(crate) material_search: String,
     pub(crate) material_details: Option<u64>,
     agent_search: String,
     problems_only: bool,
@@ -58,7 +57,6 @@ impl Default for OperatorState {
     fn default() -> Self {
         Self {
             open: false,
-            material_search: String::new(),
             material_details: None,
             agent_search: String::new(),
             problems_only: false,
@@ -1572,19 +1570,6 @@ impl App {
             {
                 self.offline_export_open(view);
             }
-            let selected = self.ui.selected.and_then(|id| view.items.iter().find(|item| item.id == id));
-            let remote = selected.is_some_and(|item| {
-                item.ready
-                    && crate::material::MaterialKind::from_name(&item.name)
-                        .is_some_and(crate::material::MaterialKind::has_remote_runtime)
-            });
-            if ui
-                .add_enabled(remote, cbutton("Запустить выбранный", GREEN))
-                .on_hover_text("Запустить на устройствах, выбранных на правой панели")
-                .clicked()
-            {
-                self.fleet_open_selected_presentation();
-            }
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
@@ -1619,13 +1604,6 @@ impl App {
                     ui.close_menu();
                 }
             });
-            if let Some(id) = selected.filter(|_| raster) {
-                ui.label(
-                    RichText::new(self.raster_status_text(id))
-                        .size(10.0)
-                        .color(ui_muted()),
-                );
-            }
         });
         if self.offline.pending.is_some() || self.offline.job.is_some() {
             let hint = self
@@ -1659,9 +1637,6 @@ impl App {
             ui.label(RichText::new(&self.offline.status).size(10.5).color(ui_muted()));
         }
         ui.add_space(3.0);
-        if let Some(elapsed) = self.operator.timer.frozen {
-            ui.label(RichText::new(format!("Завершённый показ: {} · {}", self.operator.timer.material, fmt_duration(elapsed))).small());
-        }
         self.list(ui, view);
     }
 
@@ -2738,6 +2713,14 @@ impl App {
                 if detached && ui.add(cbutton("Закрыть", GRAY)).clicked() {
                     *close_window = true;
                 }
+                let launch_ready = self.operator_launch_selected_enabled();
+                if ui
+                    .add_enabled(launch_ready, cbutton("Запустить", GREEN))
+                    .on_hover_text("Запустить выбранный материал на выбранных устройствах")
+                    .clicked()
+                {
+                    self.fleet_open_selected_presentation();
+                }
                 if group.is_none() {
                     return;
                 }
@@ -2771,7 +2754,7 @@ impl App {
                 if ui
                     .add_enabled(
                         can_restore,
-                        cbutton("Восстановить показ на всех устройствах", GREEN),
+                        cbutton("Восстановить показ", INSERT),
                     )
                     .on_hover_text(if is_video {
                         "Проверить видео, окно, звук и при необходимости подготовить runtime до Ready без запуска"
@@ -2802,7 +2785,9 @@ impl App {
                             && (group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
                                 || group.kind == Some(crate::material::MaterialKind::Image))
                     });
-                    let sync_color = if desync { INSERT } else { BLUE };
+                    // «Синхронизировать» сохраняет существующий синий цвет;
+                    // оранжевый закреплён за восстановлением показа.
+                    let sync_color = BLUE;
                     let sync_label = if corrections > 0 {
                         format!("Синхронизировать ({corrections})")
                     } else {
@@ -2911,6 +2896,18 @@ impl App {
             key.slide == group.target
         };
         (key.sha256.eq_ignore_ascii_case(&group.sha256) && position_matches).then_some(key)
+    }
+
+    /// Та же готовность, что у прежней кнопки «Запустить выбранный»:
+    /// выбранный материал готов и имеет удалённый runtime.
+    fn operator_launch_selected_enabled(&self) -> bool {
+        let Some(id) = self.ui.selected else { return false };
+        self.session.items.iter().find(|item| item.id == id).is_some_and(|item| {
+            matches!(item.status, Status::Ready)
+                && crate::material::MaterialKind::from_name(&item.name)
+                    .or_else(|| crate::material::MaterialKind::from_path(&item.src))
+                    .is_some_and(crate::material::MaterialKind::has_remote_runtime)
+        })
     }
 
     fn operator_alert_text(&self) -> Option<&str> {
@@ -3877,7 +3874,7 @@ impl App {
                 ui.set_max_width(ui.available_width());
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Групповой показ не запущен.\nВыберите материал слева и устройства справа, затем нажмите «Запустить выбранный».")
+                        RichText::new("Групповой показ не запущен.\nВыберите материал слева и устройства справа, затем нажмите «Запустить».")
                             .size(17.0)
                             .color(ui_muted()),
                     )

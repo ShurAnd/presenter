@@ -328,6 +328,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)] // подробная диагностика Raster доступна через API/журнал
     pub(crate) fn raster_status_text(&self, item_id: u64) -> String {
         let readiness = self.raster.readiness(
             item_id,
