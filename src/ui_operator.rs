@@ -190,6 +190,10 @@ fn fmt_duration(duration: Duration) -> String {
     )
 }
 
+/// Минимальная ширина рабочей области, при которой материалы, показ и
+/// устройства видны одновременно. Меньше — компактные вкладки.
+pub(crate) const OPERATOR_WIDE_MIN_WIDTH: f32 = 960.0;
+
 /// Геометрия окна оператора считается по доступным логическим точкам, а не
 /// по физическому разрешению монитора. Сначала резервируются шапка, лента и
 /// навигация, затем текущий слайд получает основную площадь.
@@ -1116,7 +1120,7 @@ impl App {
     }
 
     fn operator_panels(&mut self, ui: &mut egui::Ui, view: &StateMsg, detached: bool, close: &mut bool) {
-        if ui.available_width() < 960.0 {
+        if ui.available_width() < OPERATOR_WIDE_MIN_WIDTH {
             crate::ui_settings::section_tabs(ui, &mut self.operator.compact_page, &["Материалы", "Показ", "Устройства"]);
             if self.operator.compact_page != 1 {
                 self.ppt_embed_detach();

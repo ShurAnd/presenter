@@ -816,3 +816,24 @@ fn controller_shutdown_is_idempotent_and_seen_by_focus_policy() {
     }
     assert_eq!(barrier.poll(), ShutdownStatus::Completed, "первое завершение подтвердилось");
 }
+
+#[test]
+fn controller_initial_width_reaches_operator_wide_layout() {
+    assert!(
+        CONTROLLER_INITIAL_WIDTH - 52.0 - 20.0 >= ui_operator::OPERATOR_WIDE_MIN_WIDTH,
+        "начальная ширина Controller должна открывать все три панели"
+    );
+    let fitted = fit_initial_size(
+        egui::vec2(CONTROLLER_INITIAL_WIDTH, CONTROLLER_INITIAL_HEIGHT),
+        egui::vec2(1920.0, 1040.0),
+        egui::vec2(640.0, 430.0),
+    );
+    assert_eq!(fitted.x, CONTROLLER_INITIAL_WIDTH);
+    let small = fit_initial_size(
+        egui::vec2(CONTROLLER_INITIAL_WIDTH, CONTROLLER_INITIAL_HEIGHT),
+        egui::vec2(800.0, 600.0),
+        egui::vec2(640.0, 430.0),
+    );
+    assert!(small.x <= 780.0 && small.y <= 545.0, "окно не выходит за рабочую область");
+    assert!(small.x >= 640.0 && small.y >= 430.0, "минимальный размер сохранён");
+}

@@ -201,7 +201,11 @@ fn main() -> eframe::Result {
     journal::init();
     let initial_mode = launch_mode();
     let light_agent = initial_mode == fleet::AppMode::Agent;
-    let (w, h) = if light_agent { (720.0, 560.0) } else { (1000.0, 700.0) };
+    let (w, h) = if light_agent {
+        (AGENT_INITIAL_WIDTH, AGENT_INITIAL_HEIGHT)
+    } else {
+        (CONTROLLER_INITIAL_WIDTH, CONTROLLER_INITIAL_HEIGHT)
+    };
     let title = if light_agent { agent_window_title() } else { format!("Presentator v{}", env!("CARGO_PKG_VERSION")) };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
@@ -210,7 +214,7 @@ fn main() -> eframe::Result {
         .with_icon(app_icon());
     // По центру рабочей области: иначе Windows при каскадной раскладке мог открыть окно так низко,
     // что нижняя панель с кнопками уходила за край экрана (1080p при масштабе 150 %).
-    let geometry = initial_geometry();
+    let geometry = initial_geometry(light_agent);
     if let Some((pos, size)) = geometry {
         viewport = viewport.with_position(pos).with_inner_size(size);
     }
@@ -290,9 +294,31 @@ struct Resume {
     since: Instant,
 }
 
+const AGENT_INITIAL_WIDTH: f32 = 720.0;
+const AGENT_INITIAL_HEIGHT: f32 = 560.0;
+/// 960 (широкое рабочее место оператора) + 52 (компактное меню) + 20 (поля
+/// центральной панели) + 8 запаса. При этой ширине панели «Материалы»,
+/// «Показ» и «Устройства» видны сразу, без разворота окна вручную.
+const CONTROLLER_INITIAL_WIDTH: f32 =
+    crate::ui_operator::OPERATOR_WIDE_MIN_WIDTH + 52.0 + 20.0 + 8.0;
+const CONTROLLER_INITIAL_HEIGHT: f32 = 700.0;
+
+/// Вписать начальный размер в рабочую область, не выходя за её края.
+fn fit_initial_size(
+    preferred: egui::Vec2,
+    work: egui::Vec2,
+    min: egui::Vec2,
+) -> egui::Vec2 {
+    let max = egui::vec2((work.x - 20.0).max(1.0), (work.y - 45.0 - 10.0).max(1.0));
+    egui::vec2(
+        preferred.x.min(max.x).max(min.x.min(max.x)),
+        preferred.y.min(max.y).max(min.y.min(max.y)),
+    )
+}
+
 /// Положение и размер главного окна: по центру рабочей области (экран без панели задач)
 /// и не выше неё. В логических точках — как их ждёт egui.
-fn initial_geometry() -> Option<(egui::Pos2, egui::Vec2)> {
+fn initial_geometry(agent: bool) -> Option<(egui::Pos2, egui::Vec2)> {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::RECT;
@@ -304,13 +330,26 @@ fn initial_geometry() -> Option<(egui::Pos2, egui::Vec2)> {
         let k = windows::Win32::UI::HiDpi::GetDpiForSystem().max(96) as f32 / 96.0;
         let (x, y) = (r.left as f32 / k, r.top as f32 / k);
         let (w, h) = ((r.right - r.left) as f32 / k, (r.bottom - r.top) as f32 / k);
-        const FRAME: f32 = 45.0; // заголовок и рамки окна
-        let size = egui::vec2(1000f32.min(w - 20.0), 700f32.min(h - FRAME - 10.0)).max(egui::vec2(760.0, 430.0));
-        let pos = egui::pos2(x + (w - size.x) / 2.0, y + (h - size.y - FRAME) / 2.0).max(egui::pos2(x, y));
+        let (preferred, min) = if agent {
+            (
+                egui::vec2(AGENT_INITIAL_WIDTH, AGENT_INITIAL_HEIGHT),
+                egui::vec2(640.0, 480.0),
+            )
+        } else {
+            (
+                egui::vec2(CONTROLLER_INITIAL_WIDTH, CONTROLLER_INITIAL_HEIGHT),
+                egui::vec2(640.0, 430.0),
+            )
+        };
+        let size = fit_initial_size(preferred, egui::vec2(w, h), min);
+        let pos = egui::pos2(x + (w - size.x) / 2.0, y + (h - size.y - 45.0) / 2.0).max(egui::pos2(x, y));
         Some((pos, size))
     }
     #[cfg(not(windows))]
-    None
+    {
+        let _ = agent;
+        None
+    }
 }
 
 /// Дескриптор главного окна — своего, а не найденного по заголовку (у двух копий программы
