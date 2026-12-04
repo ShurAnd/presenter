@@ -1,4 +1,4 @@
-//! Показ PPTX через установленный PowerPoint: запускается настоящее слайд-шоу,
+﻿//! Показ PPTX через установленный PowerPoint: запускается настоящее слайд-шоу,
 //! которым мы управляем (вперёд, назад, переход к слайду) и за которым следим.
 //! Мост к PowerPoint — свой поток программы, работающий с ним по COM (`IDispatch`) напрямую.
 //! До 18.10.2026 мостом был скрытый процесс PowerShell со скриптом — его отвергли: скрытый
@@ -2719,6 +2719,7 @@ mod com {
 mod bridge {
     use super::com::{self, i, s, Disp, R};
     use super::{now_ms, slideshow_window_for_process, document_state_from_probe, Ctx, DocumentProbeError, DocumentState, IsWindow, Media, PptEvent, Req};
+    use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -2749,6 +2750,10 @@ mod bridge {
         h: i32,
         todo: Vec<usize>,
     }
+
+    /// Сколько ждать тишины после навигации, прежде чем выполнять
+    /// необязательные Saved/media_report и отложенные экспорты.
+    const NAV_DIAGNOSTICS_IDLE: Duration = Duration::from_millis(120);
 
     struct Bridge<'a> {
         ctx: &'a Ctx,
@@ -2781,6 +2786,12 @@ mod bridge {
         /// Предпросмотр одолжил Presentation активного встроенного показа.
         /// Экспорт разрешён без второй копии и без закрытия показа.
         preview_active_show: bool,
+        /// После навигации отложены Saved и media_report, чтобы не
+        /// задерживать следующую priority-команду.
+        nav_diagnostics_due: bool,
+        nav_diagnostics_since: Instant,
+        /// Необязательные экспорты, отложенные на время интенсивной навигации.
+        deferred_preview: VecDeque<Req>,
     }
 
     pub fn run(rx: Receiver<Req>, priority_rx: Receiver<Req>, ctx: Ctx) {
@@ -2810,6 +2821,9 @@ mod bridge {
                 preview_size: (4.0, 3.0),
                 preview_owned: false,
                 preview_active_show: false,
+                nav_diagnostics_due: false,
+                nav_diagnostics_since: Instant::now(),
+                deferred_preview: VecDeque::new(),
             };
             // PowerPoint запускаем сразу (скрыто) — к первому показу он уже готов.
             b.busy(|b| {
@@ -2825,6 +2839,28 @@ mod bridge {
                     }
                     b.busy(|b| b.handle(req));
                     continue;
+                }
+                // Навигация уже отправлена. Не запускаем Saved/media_report,
+                // пока не закончится короткая серия priority-команд.
+                if b.nav_diagnostics_due
+                    && b.nav_diagnostics_since.elapsed() >= NAV_DIAGNOSTICS_IDLE
+                {
+                    match priority_rx.try_recv() {
+                        Ok(req) => {
+                            if matches!(req, Req::Quit) {
+                                break;
+                            }
+                            b.busy(|b| b.handle(req));
+                            continue;
+                        }
+                        Err(_) => b.busy(|b| b.flush_nav_diagnostics()),
+                    }
+                }
+                if !b.nav_diagnostics_due {
+                    if let Some(req) = b.deferred_preview.pop_front() {
+                        b.busy(|b| b.handle(req));
+                        continue;
+                    }
                 }
                 // Ждём запрос; пока идёт показ — не дольше, чем до следующего опроса; пока есть
                 // несохранённые слайды — не ждём совсем. Короткий timeout нужен,
@@ -2842,6 +2878,16 @@ mod bridge {
                 };
                 match got {
                     Ok(Req::Quit) | Err(true) => break,
+                    Ok(req)
+                        if b.nav_diagnostics_due
+                            && matches!(req, Req::PreviewExport { .. } | Req::MediaPoll) =>
+                    {
+                        // Экспорт превью и опрос медиа не должны задерживать
+                        // следующую навигацию; вернём их после серии команд.
+                        if b.deferred_preview.len() < 8 {
+                            b.deferred_preview.push_back(req);
+                        }
+                    }
                     Ok(req) => b.busy(|b| b.handle(req)),
                     Err(false) => {
                         if b.win.is_some() && Instant::now() >= next_poll {
@@ -2952,6 +2998,7 @@ mod bridge {
         }
 
         fn goto_checked(&mut self, gen: u64, request_id: u64, slide: usize) {
+            let received = Instant::now();
             let host_current = self.ctx.current.load(Ordering::SeqCst);
             let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
                 Err("устаревший запрос перехода".into())
@@ -2960,7 +3007,15 @@ mod bridge {
             } else {
                 Err("окно показа не открыто".into())
             };
+            let apply_ms = received.elapsed().as_millis() as u64;
+            let emit_started = Instant::now();
+            let ok = result.is_ok();
             self.emit_for(gen, PptEvent::GotoCompleted { request_id, result });
+            crate::jlog!(
+                "[ComTiming] request kind=goto gen={gen} request={request_id} slide={slide} apply_ms={apply_ms} emit_ms={} total_ms={} ok={ok}",
+                emit_started.elapsed().as_millis(),
+                received.elapsed().as_millis()
+            );
         }
 
         fn media_checked(
@@ -3041,6 +3096,7 @@ mod bridge {
         }
 
         fn goto_click_checked(&mut self, gen: u64, request_id: u64, slide: usize, click: i32, absolute: bool) {
+            let received = Instant::now();
             let host_current = self.ctx.current.load(Ordering::SeqCst);
             let request = if absolute {
                 Req::GotoClickAbsolute { gen, slide, click }
@@ -3057,7 +3113,15 @@ mod bridge {
             } else {
                 Err("окно показа не открыто".into())
             };
+            let apply_ms = received.elapsed().as_millis() as u64;
+            let emit_started = Instant::now();
+            let ok = result.is_ok();
             self.emit_for(gen, PptEvent::GotoCompleted { request_id, result });
+            crate::jlog!(
+                "[ComTiming] request kind=goto_click gen={gen} request={request_id} slide={slide} click={click} absolute={absolute} apply_ms={apply_ms} emit_ms={} total_ms={} ok={ok}",
+                emit_started.elapsed().as_millis(),
+                received.elapsed().as_millis()
+            );
         }
 
         /// Пока PowerPoint выполняет запрос — для показателя «PowerPoint не отвечает».
@@ -3707,8 +3771,53 @@ mod bridge {
             Ok(())
         }
 
+        /// Необязательная диагностика после серии навигаций. Выполняется
+        /// только когда priority-очередь молчит, и не задерживает переходы.
+        fn flush_nav_diagnostics(&mut self) {
+            let started = Instant::now();
+            let saved_started = Instant::now();
+            if let Some(p) = &self.pres {
+                Self::soft(
+                    "не удалось пометить презентацию сохранённой",
+                    p.put("Saved", i(-1))
+                );
+            }
+            let saved_ms = saved_started.elapsed().as_millis() as u64;
+            let media_started = Instant::now();
+            let view = self
+                .win
+                .clone()
+                .and_then(|win| win.obj("View").ok());
+            if let Some(view) = &view {
+                self.media_report(view);
+            }
+            let media_ms = media_started.elapsed().as_millis() as u64;
+            self.nav_diagnostics_due = false;
+            crate::jlog!(
+                "[ComTiming] nav_diagnostics saved_ms={saved_ms} media_ms={media_ms} total_ms={} slide={:?} click={:?}/{:?}",
+                started.elapsed().as_millis(),
+                self.last_pos,
+                self.last_click.as_ref().map(|(_, index, _)| *index),
+                self.last_click.as_ref().and_then(|(_, _, count)| *count)
+            );
+        }
+
         fn command_inner(&mut self, win: &Disp, req: Option<Req>) -> R<()> {
             let view = win.obj("View")?;
+            let kind = match &req {
+                Some(Req::Next) => "next",
+                Some(Req::Prev) => "prev",
+                Some(Req::Goto(_)) => "goto",
+                Some(Req::GotoClick { .. }) => "goto_click",
+                Some(Req::GotoClickAbsolute { .. }) => "goto_click_absolute",
+                Some(Req::Media(..)) => "media",
+                _ => "other",
+            };
+            let navigation = matches!(
+                kind,
+                "next" | "prev" | "goto" | "goto_click" | "goto_click_absolute"
+            );
+            let transition_started = Instant::now();
             match &req {
                 Some(Req::Next) => {
                     // На последнем шаге последнего слайда не идём дальше, иначе показ закроется.
@@ -3794,12 +3903,8 @@ mod bridge {
                 }
                 _ => {}
             }
-            // Опрос PowerPoint лишний раз не трогаем — он может как раз менять слайд.
-            if req.is_some() {
-                if let Some(p) = &self.pres {
-                    Self::soft("не удалось пометить презентацию сохранённой", p.put("Saved", i(-1)));
-                }
-            }
+            let transition_ms = transition_started.elapsed().as_millis() as u64;
+            let position_started = Instant::now();
             // GotoSlide адресуется SlideIndex, а не позицией в пользовательском показе.
             let cur = view.obj("Slide")?.int("SlideIndex")?.max(0) as usize;
             // Ответ на опрос обычно тот же — без изменений GUI не будим.
@@ -3815,6 +3920,24 @@ mod bridge {
                     click_index,
                     click_count
                 });
+            }
+            let position_ms = position_started.elapsed().as_millis() as u64;
+            if navigation {
+                // Saved и media_report не должны задерживать GotoCompleted и
+                // следующую priority-команду. Они будут выполнены в тишине.
+                self.nav_diagnostics_due = true;
+                self.nav_diagnostics_since = Instant::now();
+                crate::jlog!(
+                    "[ComTiming] command kind={kind} transition_ms={transition_ms} position_ms={position_ms} total_ms={} slide={cur} click={click_index:?}/{click_count:?}",
+                    transition_started.elapsed().as_millis()
+                );
+                return Ok(());
+            }
+            // Опрос PowerPoint лишний раз не трогаем — он может как раз менять слайд.
+            if req.is_some() {
+                if let Some(p) = &self.pres {
+                    Self::soft("не удалось пометить презентацию сохранённой", p.put("Saved", i(-1)));
+                }
             }
             self.media_report(&view);
             Ok(())
@@ -4497,3 +4620,4 @@ pub(crate) fn own_stage_window() -> isize {
 
 #[cfg(not(windows))]
 pub(crate) fn own_stage_window() -> isize { 0 }
+

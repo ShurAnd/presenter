@@ -6288,20 +6288,20 @@ impl ShowCoordinator {
                 runtime.current_click_count,
                 &expected,
             ) {
-                // Это подтверждение уже отправленной команды, не новый ввод.
+                // Это наблюдаемая позиция уже отправленной команды, но ещё не
+                // подтверждение COM. Expected освобождает только
+                // GotoCompleted/ошибка/timeout, иначе следующая команда может
+                // уйти поверх ещё выполняющегося вызова.
                 let elapsed_ms = runtime
                     .expected_at
-                    .take()
                     .map_or(0, |at| at.elapsed().as_millis() as u64);
                 jlog!(
-                    "[ShowCoordinator] OPERATOR_NAV_POSITION show={show_id} operation={} slide={} click={:?}/{:?} elapsed={elapsed_ms}ms",
+                    "[ShowCoordinator] OPERATOR_NAV_POSITION show={show_id} operation={} slide={} click={:?}/{:?} elapsed={elapsed_ms}ms waiting=GotoCompleted",
                     expected.operation_id,
                     expected.slide,
                     expected.click,
                     runtime.current_click_count
                 );
-                runtime.expected = None;
-                runtime.timeout_reported = false;
                 return false;
             }
             let Some(previous_slide) = previous.0 else {
@@ -6321,16 +6321,16 @@ impl ShowCoordinator {
             } else {
                 observed_slide < previous_slide && observed_slide >= expected.slide
             };
-            if intermediate || observed_slide == previous_slide {
-                return false;
-            }
-            // Позиция вне пути ожидаемой команды — это новое действие
-            // пользователя; ожидание снимается.
-            runtime.expected = None;
-            runtime.expected_at = None;
-            runtime.pending = None;
-            runtime.timeout_reported = false;
-            return true;
+            // Любая наблюдаемая позиция, пока COM-вызов не завершён, не
+            // освобождает expected и не создаёт новое намерение. Пользователь
+            // может поставить новую цель через pending; её отправит
+            // GotoCompleted/ошибка/ timeout.
+            jlog!(
+                "[ShowCoordinator] OPERATOR_NAV_POSITION_DURING_COMMAND show={show_id} operation={} observed={observed_slide}/{:?} previous={previous_slide} intermediate={intermediate} waiting=GotoCompleted",
+                expected.operation_id,
+                observed.1
+            );
+            return false;
         }
         // Успешный GotoCompleted мог завершиться раньше, чем пришёл Pos.
         // Такой Pos подтверждает нашу команду, а не является новым вводом.
@@ -6505,9 +6505,12 @@ impl ShowCoordinator {
         }
     }
 
-    /// Отметить, что GotoCompleted не пришёл за отведённое время. Это только
-    /// диагностика: expected сохраняется, следующая COM-команда не отправляется
-    /// поверх потенциально выполняющейся. Очередь продвигает GotoCompleted/ошибка.
+    /// Отметить, что GotoCompleted не пришёл за отведённое время. Метод сам
+    /// не освобождает expected: UI после этого вызывает
+    /// `operator_command_failed` и заново сверяет актуальную позицию. Так
+    /// timeout не считается подтверждением COM, но и не блокирует навигацию
+    /// навсегда. Работающий COM-вызов не прерывается, а новая цель остаётся
+    /// одной pending-командой.
     pub fn operator_command_timeout(&mut self, show_id: u64, now: Instant) -> Option<u64> {
         let active = self.active.as_mut()?;
         let runtime = active.operator_runtime.as_mut()?;
@@ -13955,12 +13958,14 @@ mod tests {
             id
         };
         let mut expected = Vec::new();
+        let mut first_command = None;
         for step in 0..20 {
             let plan = c.next(now, &mut next).expect("rapid next");
             if step == 0 {
                 assert!(plan.operator.is_some(), "первая команда отправляется");
                 let command = plan.operator.clone().unwrap();
                 c.operator_command_sent(77, &command);
+                first_command = Some(command);
             } else {
                 assert!(
                     plan.operator.is_none(),
@@ -13979,7 +13984,8 @@ mod tests {
             expected.push((slide, click));
         }
         let final_target = *expected.last().unwrap();
-        // Подтверждаем первую команду и отправляем только последнюю цель.
+        // Pos сам по себе не освобождает первую COM-команду: её завершает
+        // только GotoCompleted. После него отправляется последняя цель.
         assert!(!c.on_operator_position(
             77,
             PresentationPhase::Shown,
@@ -13988,6 +13994,9 @@ mod tests {
             Some(1),
             Some(3)
         ));
+        assert!(c.operator_has_expected(77));
+        let first = first_command.expect("первая команда");
+        c.on_operator_goto_result(77, first.operation_id, Ok(()));
         let command = c.take_operator_command(77).expect("последняя цель");
         assert_eq!(command.slide, final_target.0);
         assert_eq!(command.click, Some(final_target.1));
@@ -14014,6 +14023,8 @@ mod tests {
             ShowPosition::Indexed(final_target.0)
         );
         assert_eq!(c.active().unwrap().target_click, Some(final_target.1));
+        assert!(c.operator_has_expected(77), "Pos не заменяет GotoCompleted");
+        c.on_operator_goto_result(77, command.operation_id, Ok(()));
         assert!(!c.operator_has_expected(77));
 
         // 20 Previous также оставляют только одну актуальную цель и не
@@ -14094,34 +14105,27 @@ mod tests {
         assert!(second.operator.is_none());
         assert!(c.ensure_operator_target(77, &mut next).is_none());
 
-        // Timeout только диагностирует: expected и единственная COM-операция
-        // сохраняются, параллельная команда не отправляется.
-        assert!(c
+        // Timeout сам не считает COM завершённым: expected сохраняется, пока
+        // UI не выполнит безопасную сверку. Затем ожидание снимается, и
+        // отправляется только последняя pending-цель — один COM-вызов.
+        let timed_out = c
             .operator_command_timeout(
                 77,
                 Instant::now() + OPERATOR_COMMAND_TIMEOUT + Duration::from_millis(1)
             )
-            .is_some());
+            .expect("timeout обнаружен");
         assert!(c.operator_has_expected(77), "timeout не означает завершение COM");
-        assert!(
-            c.operator_command_timeout(
-                77,
-                Instant::now() + OPERATOR_COMMAND_TIMEOUT + Duration::from_secs(1)
-            )
-            .is_none(),
-            "повторный timeout не засоряет журнал"
-        );
-        assert!(c.ensure_operator_target(77, &mut next).is_none());
-
-        // Успешный GotoCompleted освобождает именно первую операцию, после
-        // чего отправляется только последняя pending-цель.
-        c.on_operator_goto_result(77, first.operation_id, Ok(()));
+        c.operator_command_failed(77, timed_out);
         assert!(!c.operator_has_expected(77));
         let latest = c.take_operator_command(77).expect("последняя цель");
         assert_eq!(latest.slide, 3);
         c.operator_command_sent(77, &latest);
         c.on_operator_goto_result(77, latest.operation_id, Err("COM отказал".into()));
         assert!(!c.operator_has_expected(77), "ошибка COM снимает expected");
+        // Устаревший GotoCompleted первой операции не трогает новую.
+        c.operator_command_sent(77, &latest);
+        c.on_operator_goto_result(77, first.operation_id, Ok(()));
+        assert!(c.operator_has_expected(77), "старый результат не снимает новую операцию");
     }
 
     #[test]
@@ -14145,7 +14149,8 @@ mod tests {
         assert_eq!(command.click, Some(-2));
         c.operator_command_sent(77, &command);
         // Фактический ClickIndex неотрицателен; служебное -2 не сравнивается
-        // буквально и не удерживает expected до timeout.
+        // буквально. Pos не освобождает expected — это делает только
+        // GotoCompleted.
         assert!(!c.on_operator_position(
             77,
             PresentationPhase::Shown,
@@ -14154,6 +14159,8 @@ mod tests {
             Some(3),
             Some(3)
         ));
+        assert!(c.operator_has_expected(77));
+        c.on_operator_goto_result(77, command.operation_id, Ok(()));
         assert!(!c.operator_has_expected(77));
     }
 

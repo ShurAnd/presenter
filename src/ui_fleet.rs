@@ -4786,8 +4786,18 @@ impl App {
                 if let Some(operation) =
                     self.show_control.operator_command_timeout(gen, now)
                 {
+                    // Не ждём потерянное GotoCompleted бесконечно. Снимаем
+                    // только ожидание подтверждения; фактическая позиция
+                    // сверяется ниже, а новая команда остаётся одной
+                    // последней целью в pending. Работающий COM-вызов не
+                    // прерывается.
+                    self.show_control.operator_command_failed(gen, operation);
                     self.ui.status = format!(
-                        "Локальный PowerPoint: переход {operation} ещё выполняется; ожидание COM"
+                        "Локальный PowerPoint: переход {operation} не подтверждён; выполняется сверка позиции"
+                    );
+                    jlog!(
+                        "[FleetController] OPERATOR_NAV_TIMEOUT_CLEARED gen={} operation={operation}",
+                        gen
                     );
                 }
                 let mut next = || next_presentation_id();
