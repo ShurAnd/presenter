@@ -6493,6 +6493,22 @@ impl ShowCoordinator {
         runtime.pending.take()
     }
 
+    /// Достиг ли операторский runtime текущей цели группы. Используется
+    /// подтверждением Restore, чтобы не выдавать открытие за готовую позицию.
+    pub fn operator_target_reached(&self, show_id: u64) -> bool {
+        let Some(active) = self.active.as_ref() else { return false };
+        let Some(runtime) = active.operator_runtime.as_ref() else { return false };
+        let Some(target) = active.target_slide.index() else { return false };
+        runtime.show_id == show_id
+            && runtime.phase == PresentationPhase::Shown
+            && runtime.current_slide == Some(target)
+            && operator_click_matches(
+                active.target_click,
+                runtime.current_click,
+                runtime.current_click_count,
+            )
+    }
+
     pub fn operator_has_expected(&self, show_id: u64) -> bool {
         self.active
             .as_ref()

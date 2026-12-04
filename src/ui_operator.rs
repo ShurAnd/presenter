@@ -5352,12 +5352,20 @@ mod tests {
             "операторский runtime не становится участником"
         );
         assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(530));
+        assert!(
+            app.fleet_group_takes_input(),
+            "операторский runtime относится к группе, а не к независимому показу"
+        );
         assert_eq!(
             app.show_control.active().unwrap().target_slide,
             crate::material::ShowPosition::Indexed(5),
             "повторное открытие не сбрасывает цель группы на первый слайд"
         );
         assert!(app.operator_ppt_restore.is_some());
+        assert!(
+            app.local_ppt_windowed(),
+            "операторский runtime всегда идёт через встроенный оконный режим"
+        );
         assert_eq!(
             app.operator_ppt_restore_result.as_ref().unwrap().outcome,
             show_coordinator::RestoreOutcome::InProgress

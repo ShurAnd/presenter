@@ -1600,6 +1600,16 @@ impl App {
     /// выбран как устройство демонстрации и Fullscreen включён. Во всех
     /// остальных случаях локальный PowerPoint открывается оконно для host.
     pub(crate) fn local_ppt_windowed(&self) -> bool {
+        // Операторский runtime, обслуживающий группу, всегда встраивается,
+        // даже если флаг локального участника остался от прежнего состояния
+        // или пришёл из Recovery. Отдельное полноэкранное окно здесь не путь.
+        if self.operator_ppt_group.is_some()
+            && self.show_control.active().is_some_and(|active| {
+                !active.participants.contains_key(show_coordinator::LOCAL_TARGET)
+            })
+        {
+            return true;
+        }
         local_ppt_windowed_policy(
             self.show_control.active().is_some(),
             self.show_control.local_selected(),

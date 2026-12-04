@@ -2912,7 +2912,10 @@ impl App {
             return false;
         }
         match self.session.show.as_ref() {
-            Some(show) => self.local_group_runtime_gen() == Some(show.gen),
+            Some(show) => {
+                self.local_group_runtime_gen() == Some(show.gen)
+                    || self.operator_group_runtime_gen() == Some(show.gen)
+            }
             None => true,
         }
     }
@@ -4437,22 +4440,30 @@ impl App {
             return;
         };
         if self.operator_ppt_show_healthy() {
-            self.operator_ppt_restore = None;
             if self.operator_ppt_embed_restore_needed() {
+                self.operator_ppt_restore = Some(crate::OperatorPptRestore {
+                    group_id,
+                    item_id,
+                    sha256: active.material.sha256.clone(),
+                    started: now,
+                    attempts: 0,
+                    last_request_at: Some(now),
+                });
                 self.ppt_embed_failed = None;
                 self.ppt_embed_error = None;
                 self.ctx.request_repaint();
                 self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                    outcome: show_coordinator::RestoreOutcome::Restored,
-                    detail:
-                        "Окно PowerPoint оператора найдено; встраивание восстанавливается".into(),
+                    outcome: show_coordinator::RestoreOutcome::InProgress,
+                    detail: "Окно PowerPoint оператора найдено; ожидается подтверждение встраивания"
+                        .into(),
                 });
-            } else {
-                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                    outcome: show_coordinator::RestoreOutcome::AlreadyHealthy,
-                    detail: "PowerPoint оператора уже работает; повторный запуск не нужен".into(),
-                });
+                return;
             }
+            self.operator_ppt_restore = None;
+            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                outcome: show_coordinator::RestoreOutcome::AlreadyHealthy,
+                detail: "PowerPoint оператора уже работает; повторный запуск не нужен".into(),
+            });
             return;
         }
         self.operator_ppt_restore = Some(crate::OperatorPptRestore {
@@ -4498,23 +4509,50 @@ impl App {
             return;
         }
         if self.operator_ppt_show_healthy() {
-            self.operator_ppt_restore = None;
             if self.operator_ppt_embed_restore_needed() {
+                if pending.started.elapsed() > Duration::from_secs(15) {
+                    self.operator_ppt_restore = None;
+                    self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                        outcome: show_coordinator::RestoreOutcome::Unconfirmed,
+                        detail: "Окно PowerPoint открыто, но встраивание не подтверждено за 15 с"
+                            .into(),
+                    });
+                    return;
+                }
                 self.ppt_embed_failed = None;
                 self.ppt_embed_error = None;
                 self.ctx.request_repaint();
                 self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                    outcome: show_coordinator::RestoreOutcome::Restored,
-                    detail:
-                        "PowerPoint оператора открыт; встраивание восстанавливается".into(),
+                    outcome: show_coordinator::RestoreOutcome::InProgress,
+                    detail: "PowerPoint оператора открыт; ожидается подтверждение встраивания"
+                        .into(),
                 });
-            } else {
-                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                    outcome: show_coordinator::RestoreOutcome::Restored,
-                    detail:
-                        "PowerPoint оператора восстановлен; актуальная позиция догоняется".into(),
-                });
+                return;
             }
+            let position_ready = self
+                .operator_group_runtime_gen()
+                .is_some_and(|gen| self.show_control.operator_target_reached(gen));
+            if !position_ready {
+                if pending.started.elapsed() > Duration::from_secs(15) {
+                    self.operator_ppt_restore = None;
+                    self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                        outcome: show_coordinator::RestoreOutcome::Unconfirmed,
+                        detail: "PowerPoint оператора открыт, но позиция группы не подтверждена"
+                            .into(),
+                    });
+                } else {
+                    self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                        outcome: show_coordinator::RestoreOutcome::InProgress,
+                        detail: "PowerPoint оператора готов; позиция группы догоняется".into(),
+                    });
+                }
+                return;
+            }
+            self.operator_ppt_restore = None;
+            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
+                outcome: show_coordinator::RestoreOutcome::Restored,
+                detail: "PowerPoint оператора восстановлен на актуальной позиции".into(),
+            });
             return;
         }
         if self.ppt.closing.is_some() {
