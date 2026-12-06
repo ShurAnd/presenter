@@ -107,7 +107,12 @@
   верхние панели Controller, нижняя статусная строка, удаление технических
   сообщений из рабочего GUI, восстановление экранной и клавиатурной навигации,
   сохранение последовательных Next, телеметрический порядок Click/Pos и
-  корректное подтверждение `-2`.
+  корректное подтверждение `-2`. FIX №6.5.3: единая COM-идентичность окна
+  PowerPoint без ложного Failed, устойчивая политика Hidden, безопасный
+  fallback managed HWND, последовательные намерения Next/Previous, атомарный
+  снимок телеметрии Pos/Click, закрепление нижней панели Controller, очистка
+  временных превью после подтверждённого shutdown, защита reparse points и
+  ограниченная политика зависшего Media Foundation ReadSample.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
