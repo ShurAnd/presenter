@@ -1933,16 +1933,62 @@ pub fn show_operator_slideshow(
             return Err(error);
         }
         const SW_SHOW: i32 = 5;
-        let _ = ShowWindow(identity.hwnd, SW_SHOW);
+        const SW_RESTORE: i32 = 9;
+        const SW_SHOWNOACTIVATE: i32 = 4;
+        let was_minimized = IsIconic(identity.hwnd) != 0;
         if foreground {
-            let _ = SetForegroundWindow(identity.hwnd);
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_FOREGROUND_REQUESTED hwnd={:#x} minimized={was_minimized} visible={}",
+                identity.hwnd,
+                IsWindowVisible(identity.hwnd) != 0
+            );
         }
+        let show_cmd = if foreground {
+            if was_minimized {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            }
+        } else {
+            SW_SHOWNOACTIVATE
+        };
+        let _ = ShowWindow(identity.hwnd, show_cmd);
+        let visible_after_show = IsWindowVisible(identity.hwnd) != 0;
+        let mut set_foreground = None;
+        let mut foreground_after = GetForegroundWindow();
+        let mut retried = false;
+        if foreground && visible_after_show {
+            set_foreground = Some(SetForegroundWindow(identity.hwnd) != 0);
+            foreground_after = GetForegroundWindow();
+            if foreground_after != identity.hwnd {
+                // Одна ограниченная попытка. Windows может запретить смену
+                // foreground; системные ограничения агрессивно не обходим.
+                retried = true;
+                let _ = BringWindowToTop(identity.hwnd);
+                let flags = 0x0001 | 0x0002 | 0x0010; // NOSIZE | NOMOVE | NOACTIVATE
+                let _ = SetWindowPos(identity.hwnd, 0, 0, 0, 0, 0, flags);
+                let _ = SetForegroundWindow(identity.hwnd);
+                foreground_after = GetForegroundWindow();
+            }
+        }
+        let foreground_confirmed = foreground_after == identity.hwnd;
         crate::jlog!(
-            "[OperatorRuntime] OPERATOR_WINDOW_SHOWN hwnd={:#x} foreground={foreground} visible={}",
+            "[OperatorRuntime] OPERATOR_WINDOW_SHOWN hwnd={:#x} foreground_requested={foreground} set_foreground={set_foreground:?} actual_foreground={:#x} foreground_confirmed={foreground_confirmed} retried={retried} minimized={was_minimized} visible={visible_after_show}",
             identity.hwnd,
-            IsWindowVisible(identity.hwnd) != 0
+            foreground_after,
         );
-        if IsWindowVisible(identity.hwnd) == 0 {
+        if foreground && !foreground_confirmed {
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_FOREGROUND_DENIED hwnd={:#x} visible={visible_after_show} retried={retried} reason=windows_activation_policy",
+                identity.hwnd
+            );
+        } else if foreground {
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_FOREGROUND_CONFIRMED hwnd={:#x}",
+                identity.hwnd
+            );
+        }
+        if !visible_after_show {
             return Err("окно не стало видимым после Show".into());
         }
         Ok(())
