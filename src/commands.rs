@@ -977,8 +977,14 @@ impl App {
                 if let Some(rect) = target {
                     display::fit_hwnd(hwnd, rect, 0);
                 }
-                // Окно уже создано, но до финального вывода остаётся за сценой.
-                ppt::hide_slideshow(hwnd);
+                // Встроенный Controller временно скрывает сырое окно до
+                // SetParent; Native/полноэкранный режим только опускает его
+                // за сцену и оставляет видимым для последующего Reveal.
+                if ppt::slideshow_prepare_hidden(embedded) {
+                    ppt::hide_slideshow_for_embed(hwnd);
+                } else {
+                    ppt::hide_slideshow(hwnd);
+                }
                 ppt::set_show_hwnd(hwnd);
                 jlog!(
                     "[PptLaunch] gen={gen} SlideshowReady hwnd={hwnd:#x} elapsed={}ms",
@@ -992,9 +998,9 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
             LaunchStep::Reveal => {
-                let target = if self.local_ppt_windowed() { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
+                let target = if embedded { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
                 // Финальный порядок окон — один раз, без активации клавиатуры.
-                if let Err(error) = self.ppt.host.reveal_windows(hwnd, target) {
+                if let Err(error) = self.ppt.host.reveal_windows(gen, hwnd, target) {
                     self.ppt_fail(gen, "Reveal", &format!("окно показа не подтверждено: {error}"));
                     return;
                 }
@@ -1952,8 +1958,14 @@ impl App {
                                         p.hwnd = hwnd;
                                     }
                                 }
-                                // Сырой кадр slideshow не должен мелькать раньше фона.
-                                ppt::hide_slideshow(hwnd);
+                                // Сырой кадр slideshow не должен мелькать раньше
+                                // фона; скрытие оставляем только встроенному
+                                // Controller, Native/полноэкранный только опускаем.
+                                if ppt::slideshow_prepare_hidden(self.local_ppt_runtime_windowed()) {
+                                    ppt::hide_slideshow_for_embed(hwnd);
+                                } else {
+                                    ppt::hide_slideshow(hwnd);
+                                }
                                 jlog!(
                                     "[PptLaunch] gen={gen} SlideshowCreated hwnd={hwnd:#x}"
                                 );

@@ -3192,7 +3192,7 @@ impl AgentShow {
             }
             LaunchStep::Reveal => {
                 let rect = target.map(|m| m.rect);
-                match self.host.reveal_windows(hwnd, rect) {
+                match self.host.reveal_windows(gen, hwnd, rect) {
                     Ok(()) => {
                         jlog!("[AgentShow] SHOWN show={gen} hwnd={hwnd:#x} focus=pending");
                         self.status.phase = PresentationPhase::Shown;

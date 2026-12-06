@@ -981,6 +981,25 @@ pub fn request_focus(slideshow: isize) {
 
 /// Убрать slideshow за сцену до готовности фона. Не активирует окно и не
 /// меняет его размер: пользователь видит фон, а не сырой кадр PowerPoint.
+/// Native PowerPoint (Agent, локальный полноэкранный показ, Classic) не
+/// скрывается: окно остаётся видимым под фоновой сценой и только опускается
+/// по Z-order. Фактическое SW_HIDE здесь ломало Agent Reveal.
+/// Native/полноэкранный показ не скрывается, встраиваемый Controller — да.
+pub(crate) fn slideshow_prepare_hidden(windowed: bool) -> bool {
+    windowed
+}
+
+/// Перед Reveal видимость нужно восстановить, если окно было скрыто.
+fn reveal_needs_show(visible: bool) -> bool {
+    !visible
+}
+
+/// Поколение 0 означает «проверка недоступна» для старых вызовов; иначе
+/// показывать можно только HWND текущего управляемого показа.
+fn reveal_generation_matches(current: u64, requested: u64) -> bool {
+    requested == 0 || current == requested
+}
+
 pub fn hide_slideshow(slideshow: isize) {
     #[cfg(windows)]
     unsafe {
@@ -988,10 +1007,32 @@ pub fn hide_slideshow(slideshow: isize) {
             if crate::ppt_host::is_embedded(slideshow) {
                 return;
             }
+            let visible = IsWindowVisible(slideshow) != 0;
+            const HWND_BOTTOM: isize = 1;
+            const SWP_NOSIZE: u32 = 0x0001;
+            const SWP_NOMOVE: u32 = 0x0002;
+            const SWP_NOACTIVATE: u32 = 0x0010;
+            SetWindowPos(slideshow, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+            crate::jlog!(
+                "[PptHost] PPT_PREPARE_VISIBILITY hwnd={slideshow:#x} mode=native visible={visible} hidden=false"
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = slideshow;
+}
+
+/// Только для временно встраиваемого Controller runtime: скрыть сырой
+/// slideshow до завершения DPI preflight и SetParent. Native Agent/Classic
+/// этот путь не используют.
+pub fn hide_slideshow_for_embed(slideshow: isize) {
+    #[cfg(windows)]
+    unsafe {
+        if slideshow != 0 && IsWindow(slideshow) != 0 {
+            if crate::ppt_host::is_embedded(slideshow) {
+                return;
+            }
             let visible_before = IsWindowVisible(slideshow) != 0;
-            // Run создаёт отдельное окно показа. Пока идёт DPI preflight и
-            // SetParent, его нельзя показывать пользователю: Z-order снизу
-            // недостаточно, окно всё равно может перекрыть Presentator.
             const SW_HIDE: i32 = 0;
             let _ = ShowWindow(slideshow, SW_HIDE);
             let visible_after = IsWindowVisible(slideshow) != 0;
@@ -1000,6 +1041,9 @@ pub fn hide_slideshow(slideshow: isize) {
             const SWP_NOMOVE: u32 = 0x0002;
             const SWP_NOACTIVATE: u32 = 0x0010;
             SetWindowPos(slideshow, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+            crate::jlog!(
+                "[PptHost] PPT_PREPARE_VISIBILITY hwnd={slideshow:#x} mode=embed visible={visible_before} hidden_after={visible_after}"
+            );
             crate::jlog!(
                 "[PptHost] PPT_WINDOW_HIDDEN hwnd={slideshow:#x} before={visible_before} after={visible_after}"
             );
@@ -1021,6 +1065,21 @@ fn unique_stage_window(pid: u32, windows: &[(isize, u32, String)]) -> isize {
     );
     let first = matching.next().map_or(0, |window| window.0);
     if matching.next().is_some() { 0 } else { first }
+}
+
+/// Класс и процесс окна показа должны принадлежать управляемому PowerPoint.
+/// Проверка выполняется до ShowWindow/SetWindowPos, чтобы не показать чужое
+/// или устаревшее окно.
+fn slideshow_identity_ok(class: &str, owner_pid: u32, expected_pid: u32) -> Result<(), String> {
+    if class != "screenClass" && class != "PPTFrameClass" {
+        return Err(format!("неожиданный класс окна показа: {class}"));
+    }
+    if expected_pid != 0 && owner_pid != expected_pid {
+        return Err(format!(
+            "HWND окна показа принадлежит другому процессу ({owner_pid}, ожидался {expected_pid})"
+        ));
+    }
+    Ok(())
 }
 
 /// Удержать актуальное окно слайд-шоу поверх обычных окон. Проверяет
@@ -1757,17 +1816,10 @@ fn confirm_slideshow_window(
         }
         let mut owner = 0u32;
         GetWindowThreadProcessId(hwnd, &mut owner);
-        if expected_pid != 0 && owner != expected_pid {
-            return Err(format!(
-                "HWND окна показа принадлежит другому процессу ({owner}, ожидался {expected_pid})"
-            ));
-        }
         let mut class = [0u16; 128];
         let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
-        if class != "screenClass" && class != "PPTFrameClass" {
-            return Err(format!("неожиданный класс окна показа: {class}"));
-        }
+        slideshow_identity_ok(&class, owner, expected_pid)?;
         if let Some(target) = target {
             let rect = window_rect(hwnd).ok_or_else(|| "не удалось прочитать прямоугольник окна показа".to_string())?;
             if !placement_matches(rect, target, 4) {
@@ -1792,6 +1844,29 @@ fn confirm_slideshow_window(
 #[cfg(test)]
 mod placement_tests {
     use super::placement_matches;
+
+    #[test]
+    fn native_slideshow_is_not_hidden_and_reveal_restores_hidden_window() {
+        use super::{reveal_needs_show, slideshow_prepare_hidden};
+        assert!(!slideshow_prepare_hidden(false), "Native/Agent не скрывается");
+        assert!(slideshow_prepare_hidden(true), "встраиваемый Controller скрывается");
+        assert!(reveal_needs_show(false), "скрытое окно должно быть показано");
+        assert!(!reveal_needs_show(true), "видимое окно не трогаем лишний раз");
+    }
+
+    #[test]
+    fn reveal_accepts_only_current_generation_and_managed_window() {
+        use super::{reveal_generation_matches, slideshow_identity_ok};
+        assert!(reveal_generation_matches(7, 7));
+        assert!(reveal_generation_matches(7, 0), "вызов без поколения сохраняет совместимость");
+        assert!(!reveal_generation_matches(7, 6), "устаревшее поколение");
+        assert!(!reveal_generation_matches(0, 7), "показ уже закрыт или мост перезапущен");
+        assert!(slideshow_identity_ok("screenClass", 42, 42).is_ok());
+        assert!(slideshow_identity_ok("PPTFrameClass", 42, 42).is_ok());
+        assert!(slideshow_identity_ok("screenClass", 42, 0).is_ok(), "PID неизвестен — проверяем класс");
+        assert!(slideshow_identity_ok("screenClass", 7, 42).is_err(), "чужой процесс");
+        assert!(slideshow_identity_ok("NotPowerPoint", 42, 42).is_err(), "чужой класс");
+    }
 
     #[test]
     fn placement_requires_matching_monitor_geometry() {
@@ -2513,7 +2588,12 @@ impl Host {
     /// сцену прямо под него. Не активирует клавиатуру и не шлёт COM Activate:
     /// это делает только координатор на следующем этапе, один раз.
     /// `target` — монитор для показа: если PowerPoint открыл слайд-шоу не там, переставляем окно.
-    pub fn reveal_windows(&self, slideshow: isize, target: Option<(i32, i32, i32, i32)>) -> Result<(), String> {
+    pub fn reveal_windows(
+        &self,
+        gen: u64,
+        slideshow: isize,
+        target: Option<(i32, i32, i32, i32)>,
+    ) -> Result<(), String> {
         if crate::ppt_host::is_embedded(slideshow) {
             // Встроенный runtime уже находится в host; глобальный TopMost,
             // monitor-fit и поднятие сцены к нему не применяются.
@@ -2521,33 +2601,84 @@ impl Host {
         }
         #[cfg(test)]
         if self.test_reveal_ok.load(Ordering::SeqCst) {
-            let _ = (slideshow, target);
+            let _ = (gen, slideshow, target);
             return Ok(());
+        }
+        if !reveal_generation_matches(self.current.load(Ordering::SeqCst), gen) {
+            crate::jlog!("[PptHost] PPT_REVEAL_FAILED gen={gen} reason=stale_generation");
+            return Err("окно показа относится к устаревшему поколению".into());
         }
         #[cfg(windows)]
         unsafe {
-            const SWP: u32 = 0x0001 | 0x0002 | 0x0010; // NOSIZE | NOMOVE | NOACTIVATE
+            const SWP: u32 = 0x0001 | 0x0002 | 0x0010 | 0x0040; // NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
             // PowerPoint не всегда отдаёт дескриптор окна показа — тогда ищем его по классу.
             let class: Vec<u16> = "screenClass".encode_utf16().chain(Some(0)).collect();
             let slideshow = if slideshow != 0 { slideshow } else { FindWindowW(class.as_ptr(), std::ptr::null()) };
             if slideshow == 0 {
+                crate::jlog!("[PptHost] PPT_REVEAL_FAILED gen={gen} reason=window_not_found");
                 return Err("окно показа не найдено".into());
             }
+            // Принадлежность проверяем до ShowWindow/SetWindowPos: устаревший
+            // HWND не должен на миг показать предыдущую презентацию.
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(slideshow, &mut owner);
+            let mut class_buf = [0u16; 128];
+            let n = GetClassNameW(slideshow, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            let class = String::from_utf16_lossy(&class_buf[..n.max(0) as usize]);
+            if let Err(error) = slideshow_identity_ok(&class, owner, self.powerpoint_pid()) {
+                crate::jlog!(
+                    "[PptHost] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason={error}"
+                );
+                return Err(error);
+            }
+            crate::jlog!(
+                "[PptHost] PPT_REVEAL_BEGIN gen={gen} hwnd={slideshow:#x} visible_before={} topmost={} target={target:?}",
+                IsWindowVisible(slideshow) != 0,
+                GetWindowLongW(slideshow, -20) & 0x8 != 0
+            );
             if let Some(r) = target {
                 crate::display::fit_hwnd(slideshow, r, 0);
             }
+            // SW_HIDE мог быть применён только к временно встраиваемому
+            // Controller runtime. Здесь видимость восстанавливается явно и
+            // без активации клавиатуры.
+            if reveal_needs_show(IsWindowVisible(slideshow) != 0) {
+                let _ = ShowWindow(slideshow, 4); // SW_SHOWNOACTIVATE
+                crate::jlog!(
+                    "[PptHost] PPT_VISIBILITY_RESTORED gen={gen} hwnd={slideshow:#x} visible={}",
+                    IsWindowVisible(slideshow) != 0
+                );
+            }
+            // Видимость восстановлена; окно показа поднимаем над сценой.
+            // Фактический порядок пары дополнительно удерживает guard Agent.
             if SetWindowPos(slideshow, -1, 0, 0, 0, 0, SWP) == 0 {
+                crate::jlog!(
+                    "[PptHost] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason=set_window_pos"
+                );
                 return Err("не удалось поднять окно показа (SetWindowPos)".into());
             }
             let stage = own_stage_window();
             if stage != 0 {
-                let _ = SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP);
+                let _ = SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040);
             }
-            confirm_slideshow_window(slideshow, self.powerpoint_pid(), target)
+            match confirm_slideshow_window(slideshow, self.powerpoint_pid(), target) {
+                Ok(()) => {
+                    crate::jlog!(
+                        "[PptHost] PPT_REVEAL_CONFIRMED gen={gen} hwnd={slideshow:#x} visible=true"
+                    );
+                    Ok(())
+                }
+                Err(error) => {
+                    crate::jlog!(
+                        "[PptHost] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason={error}"
+                    );
+                    Err(error)
+                }
+            }
         }
         #[cfg(not(windows))]
         {
-            let _ = (slideshow, target);
+            let _ = (gen, slideshow, target);
             Err("подтверждение окна показа доступно только в Windows".into())
         }
     }
@@ -3692,9 +3823,13 @@ mod bridge {
                     if hwnd == 0 { super::diagnose_slideshow_windows(pid); }
                 }
             }
-            // Прячем сырой slideshow сразу, как только узнали HWND: сцена
-            // покажет фон, а reveal вернёт презентацию после готовности.
-            super::hide_slideshow(hwnd);
+            // Встроенный Controller скрывает сырой slideshow до SetParent;
+            // Native/полноэкранный только опускает его за сцену.
+            if super::slideshow_prepare_hidden(windowed) {
+                super::hide_slideshow_for_embed(hwnd);
+            } else {
+                super::hide_slideshow(hwnd);
+            }
             self.emit(PptEvent::Ready(self.total, hwnd));
             if let Some(view) = self.win.as_ref().and_then(|win| win.obj("View").ok()) {
                 let slide = view
@@ -3742,14 +3877,18 @@ mod bridge {
             let run_started = Instant::now();
             let win = ss.obj("Run")?;
             let mut run_hwnd = 0isize;
-            // Run создаёт окно slideshow сразу; скрываем его до готовности сцены,
-            // не дожидаясь следующего кадра GUI.
+            // Run создаёт окно slideshow сразу; до готовности сцены Native
+            // опускаем его за фон, встроенный Controller временно скрывает.
             if let Ok(hwnd) = win.int("HWND") {
                 run_hwnd = hwnd as isize;
-                super::hide_slideshow(run_hwnd);
+                if super::slideshow_prepare_hidden(windowed) {
+                    super::hide_slideshow_for_embed(run_hwnd);
+                } else {
+                    super::hide_slideshow(run_hwnd);
+                }
             }
             crate::jlog!(
-                "[PptRuntime] PPT_RUN gen={} hwnd={run_hwnd:#x} run_ms={} hide_to_attach_pending=true",
+                "[PptRuntime] PPT_RUN gen={} hwnd={run_hwnd:#x} run_ms={} windowed={windowed}",
                 self.sid,
                 run_started.elapsed().as_millis()
             );
