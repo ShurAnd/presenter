@@ -81,6 +81,8 @@ const GRAY: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
 const OFF: Color32 = Color32::from_rgb(0x6c, 0x75, 0x7d);
 /// Вставка (фанфары) в плеере.
 const INSERT: Color32 = Color32::from_rgb(0xe0, 0x8a, 0x00);
+/// Управление видимостью операторского окна.
+const PURPLE: Color32 = Color32::from_rgb(0x79, 0x56, 0xb5);
 /// Рамка видимой части увеличенного слайда на миниатюре.
 const ZOOM_FRAME: Color32 = Color32::from_rgb(0xf0, 0x8c, 0x00);
 /// Фон сцены, если картинки фона нет.

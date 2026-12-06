@@ -1788,7 +1788,7 @@ impl App {
                     fixed_control(
                         ui,
                         runtime_label,
-                        GRAY,
+                        PURPLE,
                         132.0,
                         self.cfg.operator_show_material
                             && (group.is_some() || runtime_present)
