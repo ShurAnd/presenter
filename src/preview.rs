@@ -1234,6 +1234,11 @@ impl PreviewEngine {
         self.set_thumbnail_range(slide, slide);
     }
 
+    #[cfg(test)]
+    pub fn is_thumbnail_only(&self) -> bool {
+        self.thumbnail_only
+    }
+
     /// Локальный показ имеет приоритет. Предпросмотр закрывает свой документ
     /// и ждёт подтверждения освобождения.
     pub fn set_thumbnail_only(&mut self, thumbnail_only: bool) {
@@ -1248,6 +1253,9 @@ impl PreviewEngine {
             self.states.retain(|key, state| {
                 *state != PreviewState::Queued || self.requests.contains_key(key)
             });
+            crate::jlog!(
+                "[Preview] PREVIEW_FULLSIZE_REQUEST_SUPPRESSED mode=thumbnail_only"
+            );
         }
         self.refresh_requests();
     }

@@ -262,7 +262,9 @@ impl App {
         if image_show {
             self.preview.set_target(1);
         }
-        self.preview.set_thumbnail_only(false);
+        // Controller больше не рисует большое статическое превью: движок
+        // готовит только миниатюры, Raster и явные экспорты.
+        self.preview.set_thumbnail_only(true);
         self.preview.set_com_available(preview_com_available(
             local_ppt,
             visual_without_com,
@@ -1083,154 +1085,46 @@ impl App {
                     ui.label(RichText::new("Последнее изображение взято из дискового кэша").size(10.5).color(GREEN));
                 }
 
-                let mut step = 0i32;
-                let mut target_change = None;
-                let mut retry = false;
-                ui.horizontal(|ui| {
-                    if ui.add(cbutton("Назад", GRAY)).clicked() {
-                        step = -1;
-                    }
-                    if ui.add(cbutton("Вперёд", GRAY)).clicked() {
-                        step = 1;
-                    }
-                    let failed = self
-                        .preview
-                        .current_key()
-                        .is_some_and(|key| matches!(self.preview.state(&key), PreviewState::Failed(_)));
-                    if failed && ui.add(cbutton("Повторить подготовку", GRAY)).clicked() {
-                        retry = true;
-                    }
-                    if let (Some(target), Some(total)) = (target, total) {
-                        let mut value = target;
-                        if ui
-                            .add(egui::DragValue::new(&mut value).range(1..=total).speed(1.0))
-                            .changed()
+                // Полноразмерные текущий/следующий кадры больше не рисуются
+                // в Controller. Оставляем только компактное состояние
+                // подготовки текущей миниатюры и повтор ошибки.
+                if let Some(key) = self.preview.current_key() {
+                    let state = self.preview.state(&key);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Текущий слайд {}: {}",
+                                key.slide,
+                                state.label()
+                            ))
+                            .size(10.5)
+                            .color(if state == PreviewState::Ready {
+                                GREEN
+                            } else {
+                                ui_muted()
+                            }),
+                        )
+                        .on_hover_text(
+                            state
+                                .error()
+                                .unwrap_or("Состояние подготовки изображения"),
+                        );
+                        if matches!(state, PreviewState::Failed(_))
+                            && ui.add(cbutton("Повторить подготовку", GRAY)).clicked()
                         {
-                            target_change = Some(value);
-                        }
-                    }
-                });
-                if retry {
-                    self.preview.retry_failed();
-                }
-                if step != 0 {
-                    if self.show_control.active().is_some() {
-                        if step < 0 {
-                            self.show_prev();
-                        } else {
-                            self.show_next();
-                        }
-                    } else if let Some(target) = target {
-                        let next = if step < 0 {
-                            target.saturating_sub(1).max(1)
-                        } else {
-                            target.saturating_add(1)
-                        };
-                        self.preview.set_target(next);
-                    }
-                }
-                if let Some(value) = target_change {
-                    if self.show_control.active().is_some() {
-                        self.show_go_to(value);
-                    } else {
-                        self.preview.set_target(value);
-                    }
-                }
-
-                if let (Some(current), Some(next)) = (self.preview.current_key(), self.preview.next_key()) {
-                    let states = [
-                        ("Текущий", current.clone()),
-                        ("Следующий", next),
-                    ];
-                    ui.horizontal(|ui| {
-                        for (title, key) in states {
-                            ui.vertical(|ui| {
-                                let state = self.preview.state(&key);
-                                ui.label(
-                                    RichText::new(format!("{title} — слайд {} · {}", key.slide, state.label()))
-                                        .size(10.5)
-                                        .color(if state == PreviewState::Ready { GREEN } else { ui_muted() }),
-                                )
-                                .on_hover_text(state.error().unwrap_or("Состояние подготовки изображения"));
-                                let frame = egui::vec2(160.0, 90.0);
-                                let (rect, _) = ui.allocate_exact_size(frame, egui::Sense::hover());
-                                let painter = ui.painter();
-                                painter.rect_filled(rect, 3.0, ui_bg());
-                                let texture = self.preview.texture(&key).map(|texture| (texture.id(), texture.size_vec2()));
-                                match texture {
-                                    Some((id, size)) => {
-                                        let k = (frame.x / size.x.max(1.0)).min(frame.y / size.y.max(1.0));
-                                        let image_rect = egui::Rect::from_center_size(rect.center(), size * k);
-                                        painter.image(
-                                            id,
-                                            image_rect,
-                                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                            Color32::WHITE,
-                                        );
-                                    }
-                                    None => {
-                                        let text = match &state {
-                                            PreviewState::Failed(error) | PreviewState::Unavailable(error) => error.as_str(),
-                                            _ => "готовится…",
-                                        };
-                                        painter.text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            text,
-                                            egui::FontId::proportional(10.0),
-                                            GRAY,
-                                        );
-                                    }
-                                }
-                                painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, ui_line()), egui::StrokeKind::Outside);
-                            });
+                            self.preview.retry_failed();
                         }
                     });
                 }
-
-                // Несколько миниатюр: целевой слайд и соседние.
                 if let (Some(target), Some(total)) = (target, total) {
-                    let from = target.saturating_sub(2).max(1);
-                    let to = target.saturating_add(2).min(total);
-                    self.preview.set_thumbnail_range(from, to);
-                    ui.horizontal(|ui| {
-                        for slide in from..=to {
-                            let Some(key) = self.preview.thumbnail_key(slide) else { continue };
-                            let state = self.preview.state(&key);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(format!("{slide}")).size(9.5).color(ui_muted()));
-                                let frame = egui::vec2(80.0, 45.0);
-                                let (rect, _) = ui.allocate_exact_size(frame, egui::Sense::hover());
-                                let painter = ui.painter();
-                                painter.rect_filled(rect, 2.0, ui_bg());
-                                if let Some(texture) = self.preview.texture(&key) {
-                                    let size = texture.size_vec2();
-                                    let id = texture.id();
-                                    let k = (frame.x / size.x.max(1.0)).min(frame.y / size.y.max(1.0));
-                                    painter.image(
-                                        id,
-                                        egui::Rect::from_center_size(rect.center(), size * k),
-                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                        Color32::WHITE,
-                                    );
-                                } else {
-                                    painter.text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        state.label(),
-                                        egui::FontId::proportional(8.5),
-                                        GRAY,
-                                    );
-                                }
-                                painter.rect_stroke(
-                                    rect,
-                                    2.0,
-                                    egui::Stroke::new(1.0_f32, if state == PreviewState::Ready { GREEN } else { ui_line() }),
-                                    egui::StrokeKind::Outside,
-                                );
-                            });
-                        }
-                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Диагностика: цель {} / {}; изображения ленты готовятся по видимой области",
+                            target, total
+                        ))
+                        .size(10.0)
+                        .color(ui_muted()),
+                    );
                 }
             });
     }
@@ -1466,6 +1360,16 @@ mod tests {
         assert!(!app.preview_invalidate_changed_material());
         assert!(app.preview.material().is_some_and(|m| m.path == snapshot));
         assert!(app.show_control.active().is_some());
+    }
+
+    #[test]
+    fn controller_preview_tick_never_requests_fullsize_static_images() {
+        let mut app = crate::commands::flow_tests::test_app();
+        app.preview_finish_tick(&egui::Context::default());
+        assert!(
+            app.preview.is_thumbnail_only(),
+            "Controller после FIX №6.5 готовит только миниатюры"
+        );
     }
 
     #[test]
