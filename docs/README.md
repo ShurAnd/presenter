@@ -90,7 +90,9 @@
   фактический Z-order фона и возврат сцены после ошибки запуска Agent.
   FIX №6.2: удаление SetParent/PptHost/Mixed DPI и локального демонстрационного
   участника Controller, подтверждение Z-order/HWND, совместимость настроек,
-  Recovery и Restore.
+  Recovery и Restore. FIX №6.3: независимая групповая навигация,
+  последовательные анимации без потери конечной цели, защита от устаревших
+  событий, удаление OperatorRuntime и безопасное обновление managed HWND.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
