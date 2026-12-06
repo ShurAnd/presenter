@@ -115,6 +115,9 @@ impl PreviewTemp {
     /// блокируют завершение приложения: занятый файл останется, а следующий
     /// запуск удалит осиротевший каталог после освобождения mutex.
     pub(crate) fn finish(&self) -> Result<(), String> {
+        // Повторная проверка непосредственно перед удалением: каталог мог быть
+        // подменён junction/reparse point уже после создания сессии.
+        ensure_no_reparse_chain(&self.session)?;
         for attempt in 1..=REMOVE_ATTEMPTS {
             let _ = remove_children(&self.session);
             match std::fs::remove_dir(&self.session) {
@@ -170,7 +173,7 @@ fn cleanup_stale(root: &Path) {
             continue;
         }
         let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => meta,
+            Ok(meta) if meta.is_dir() && !is_reparse_point(&meta) => meta,
             _ => continue,
         };
         if lockfile::is_locked(&path.join("session")) {
@@ -211,11 +214,51 @@ fn cleanup_stale(root: &Path) {
     }
 }
 
+/// Windows reparse point (symlink, junction, mount point и др.). Проверка
+/// `is_symlink()` недостаточна: junction не является symlink, но перенаправляет
+/// обход каталога за пределы служебной области.
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Проверить сам каталог и принадлежащую приложению цепочку
+/// `<base>\Presentator\temp\preview` (в тестах — `<base>\temp\preview`).
+/// Родительская база (LOCALAPPDATA/профиль) не является нашей собственностью,
+/// поэтому выше неё проверка не расширяется.
+fn ensure_no_reparse_chain(path: &Path) -> Result<(), String> {
+    let mut current = Some(path);
+    for _ in 0..3 {
+        let Some(dir) = current else { break };
+        if dir.exists() {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|error| format!("не удалось проверить {}: {error}", dir.display()))?;
+            if !meta.is_dir() || is_reparse_point(&meta) {
+                return Err(format!(
+                    "временный путь предпросмотра содержит reparse point или не является каталогом: {}",
+                    dir.display()
+                ));
+            }
+        }
+        current = dir.parent();
+    }
+    Ok(())
+}
+
 fn ensure_plain_dir(path: &Path) -> Result<(), String> {
+    ensure_no_reparse_chain(path)?;
     if path.exists() {
         let meta = std::fs::symlink_metadata(path)
             .map_err(|error| format!("не удалось проверить {}: {error}", path.display()))?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !meta.is_dir() || is_reparse_point(&meta) {
             return Err(format!(
                 "временный путь предпросмотра не является обычным каталогом: {}",
                 path.display()
@@ -224,19 +267,30 @@ fn ensure_plain_dir(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     std::fs::create_dir_all(path)
-        .map_err(|error| format!("не удалось создать {}: {error}", path.display()))
+        .map_err(|error| format!("не удалось создать {}: {error}", path.display()))?;
+    // create_dir_all мог пройти через существующий reparse point. Повторная
+    // проверка после создания обязательна.
+    ensure_no_reparse_chain(path)
 }
 
 /// Удаляет только обычные файлы и каталоги внутри принадлежащего нам корня.
-/// Symlink/reparse point не пересекается: такой элемент пропускается.
+/// Symlink/junction/reparse point не пересекается: такой элемент пропускается.
 fn remove_children(dir: &Path) -> Result<(), String> {
+    let own = std::fs::symlink_metadata(dir)
+        .map_err(|error| format!("не удалось проверить {}: {error}", dir.display()))?;
+    if !own.is_dir() || is_reparse_point(&own) {
+        return Err(format!(
+            "очистка остановлена: {} не является обычным каталогом",
+            dir.display()
+        ));
+    }
     let entries = std::fs::read_dir(dir)
         .map_err(|error| format!("не удалось прочитать {}: {error}", dir.display()))?;
     let mut first_error = None;
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if meta.file_type().is_symlink() {
+        if is_reparse_point(&meta) {
             continue;
         }
         let result = if meta.is_dir() {
@@ -337,6 +391,84 @@ mod tests {
             "каталог, созданный параллельным запуском, не удаляется"
         );
         let _ = live.finish();
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn junction_inside_session_is_not_followed_and_cleanup_is_deferred() {
+        let data = root("junction-child");
+        let temp = PreviewTemp::open_in(&data).unwrap();
+        let outside = data.join("outside_junction_child");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let junction = temp.session_dir().join("jump");
+        if !make_junction(&junction, &outside) {
+            eprintln!("SKIP: создание junction недоступно в этой среде");
+            return;
+        }
+        let result = temp.finish();
+        assert!(result.is_err(), "очистка с reparse point отложена");
+        assert!(outside.join("keep.txt").exists(), "цель junction не удалена");
+        assert!(junction.exists(), "reparse point не обойдён");
+        // После удаления самой junction повторная очистка завершается.
+        std::fs::remove_dir(&junction).unwrap();
+        assert!(temp.finish().is_ok(), "повторная очистка идемпотентна");
+        assert!(!temp.session_dir().exists());
+        assert!(outside.join("keep.txt").exists(), "цель junction не затронута");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn session_junction_is_not_treated_as_orphan_and_never_traversed() {
+        let data = root("junction-session");
+        let root_dir = data.join("temp").join("preview");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let outside = data.join("outside_junction_session");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(outside.join(OWNER_FILE), b"{\"pid\":1}").unwrap();
+        let junction = root_dir.join("session-1-dead-junction");
+        if !make_junction(&junction, &outside) {
+            eprintln!("SKIP: создание junction недоступно в этой среде");
+            return;
+        }
+        let live = PreviewTemp::open_in(&data).unwrap();
+        assert!(outside.join("keep.txt").exists(), "чужой каталог не очищен");
+        let _ = std::fs::remove_dir(&junction);
+        let _ = live.finish();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn service_root_junction_is_rejected_without_deleting_target() {
+        let data = root("junction-root");
+        let temp_dir = data.join("temp");
+        let outside = data.join("outside_junction_root");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let preview = temp_dir.join("preview");
+        if !make_junction(&preview, &outside) {
+            eprintln!("SKIP: создание junction недоступно в этой среде");
+            return;
+        }
+        let error = match PreviewTemp::open_in(&data) {
+            Ok(_) => panic!("junction в служебном корне должен быть отклонён"),
+            Err(error) => error,
+        };
+        assert!(error.contains("reparse") || error.contains("каталог"), "{error}");
+        assert!(outside.join("keep.txt").exists(), "цель root junction не удалена");
+        let _ = std::fs::remove_dir(&preview);
     }
 
     #[test]

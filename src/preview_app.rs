@@ -973,7 +973,16 @@ impl App {
 
     /// Best-effort удаление собственных снимков при завершении Controller.
     /// Пользовательские файлы и дисковый кэш предпросмотра не затрагиваются.
-    pub(crate) fn preview_cleanup_all_snapshots(&mut self) {
+    /// Возвращает true только после подтверждённой остановки worker и
+    /// освобождения COM-документа предпросмотра.
+    pub(crate) fn preview_cleanup_all_snapshots(&mut self) -> bool {
+        // Не удаляем файлы, которые ещё может использовать живой worker.
+        if self.preview_worker.is_alive() {
+            crate::jlog!(
+                "[Preview] PREVIEW_SNAPSHOT_CLEANUP_DEFERRED reason=worker_alive"
+            );
+            return false;
+        }
         // Снимок нельзя удалять, пока не подтверждено физическое освобождение
         // документа предпросмотра в COM. Тайм-аут не считается закрытием.
         if !self
@@ -983,9 +992,9 @@ impl App {
             .load(Ordering::SeqCst)
         {
             crate::jlog!(
-                "[Preview] снимки оставлены: освобождение документа предпросмотра не подтверждено"
+                "[Preview] PREVIEW_SNAPSHOT_CLEANUP_DEFERRED reason=release_unconfirmed"
             );
-            return;
+            return false;
         }
         self.preview_cleanup_retired_snapshots();
         if let Some(snapshot) = self.preview_snapshot.take() {
@@ -994,12 +1003,32 @@ impl App {
         // Убираем из учёта только пути, которых уже нет; оставшиеся файлы
         // сохраняем и не удаляем при следующем запуске автоматически.
         self.preview_created_snapshots.retain(|path, _| path.exists());
+        true
     }
 
     /// FIX №6.5.1: удалить временную область текущего экземпляра после
     /// освобождения документов предпросмотра. Занятый файл не ждём бесконечно:
     /// каталог останется, а следующий запуск удалит его по освобождённому mutex.
     pub(crate) fn preview_temp_finish(&mut self) {
+        // Повторный вызов on_exit не должен обходить решение об отложенной
+        // очистке, если worker/COM ещё не подтвердили завершение.
+        if self.preview_worker.is_alive() {
+            crate::jlog!(
+                "[Preview] PREVIEW_TEMP_CLEANUP_DEFERRED reason=worker_alive"
+            );
+            return;
+        }
+        if !self
+            .ppt
+            .host
+            .preview_release_flag()
+            .load(Ordering::SeqCst)
+        {
+            crate::jlog!(
+                "[Preview] PREVIEW_TEMP_CLEANUP_DEFERRED reason=release_unconfirmed"
+            );
+            return;
+        }
         let Some(temp) = self.preview_temp.take() else { return };
         if let Err(error) = temp.finish() {
             crate::jlog!("[Preview] PREVIEW_TEMP_CLEANUP_DEFERRED reason={error}");
@@ -1548,6 +1577,29 @@ mod tests {
             b.preview_snapshot_namespace(),
             "изолированные кэши профилей дают разные пространства имён"
         );
+    }
+
+    #[test]
+    fn preview_temp_finish_waits_for_confirmed_release() {
+        let mut app = crate::commands::flow_tests::test_app();
+        let data = std::env::temp_dir().join(format!(
+            "presentator_preview_temp_gate_{}",
+            crate::net::unique_prefix()
+        ));
+        let temp = crate::preview_temp::PreviewTemp::open_in(&data).unwrap();
+        let session = temp.session_dir().to_path_buf();
+        std::fs::write(session.join("snapshot.pptx"), b"bytes").unwrap();
+        app.preview_temp = Some(temp);
+        let release = app.ppt.host.preview_release_flag();
+        release.store(false, Ordering::SeqCst);
+        assert!(!app.preview_cleanup_all_snapshots());
+        app.preview_temp_finish();
+        assert!(session.exists(), "неподтверждённый shutdown оставляет снимки");
+        release.store(true, Ordering::SeqCst);
+        assert!(app.preview_cleanup_all_snapshots());
+        app.preview_temp_finish();
+        assert!(!session.exists(), "подтверждённый shutdown очищает каталог");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
