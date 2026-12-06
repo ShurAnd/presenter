@@ -85,7 +85,7 @@ pub struct Media {
 /// эффекты; абсолютный GotoClick оставлен для неизвестной позиции, сброса и
 /// служебного «после всех анимаций».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StepPlan {
+pub(crate) enum StepPlan {
     Noop,
     Next(u32),
     Previous(u32),
@@ -97,7 +97,7 @@ enum StepPlan {
     Invalid
 }
 
-fn step_plan(
+pub(crate) fn step_plan(
     current_slide: usize,
     current_click: Option<i32>,
     current_count: Option<i32>,
@@ -649,6 +649,18 @@ fn classify_slideshow_close(
     }
 }
 
+/// Источник HWND. Только COM-свойство управляемого SlideShowWindow считается
+/// достаточным доказательством для `screenClass`: одноимённый класс у другого
+/// показа того же процесса не должен приниматься за управляемый.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HwndEvidence {
+    Com,
+    /// Поиск по процессу/классу/заголовку. Не доказывает принадлежность
+    /// управляемому документу и не может заменить COM при повторном поиске.
+    ProcessFallback,
+}
+
 #[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SlideshowIdentity {
@@ -686,16 +698,21 @@ impl SlideshowIdentity {
         })
     }
 
-    /// Окно принадлежит именно управляемому документу: screenClass однозначен
-    /// для окна показа, PPTFrameClass дополнительно сверяется по заголовку.
-    fn matches_document(&self, pid: u32, doc_name: &str) -> bool {
+    /// Окно принадлежит именно управляемому документу. Для `screenClass`
+    /// доказательством служит только HWND, полученный от управляемого COM
+    /// SlideShowWindow: PID и класс окна сами по себе допускают чужой показ
+    /// того же процесса. `PPTFrameClass` дополнительно сверяется по заголовку,
+    /// но и он не заменяет COM при повторном поиске.
+    fn matches_document(&self, pid: u32, doc_name: &str, evidence: HwndEvidence) -> bool {
         if pid == 0 || self.pid != pid {
             return false;
         }
         match self.class.as_str() {
-            "screenClass" => true,
+            "screenClass" => evidence == HwndEvidence::Com,
             "PPTFrameClass" => {
-                !doc_name.is_empty() && windowed_slideshow_title(&self.title, doc_name)
+                evidence == HwndEvidence::Com
+                    && !doc_name.is_empty()
+                    && windowed_slideshow_title(&self.title, doc_name)
             }
             _ => false,
         }
@@ -924,42 +941,63 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn rediscovered_hwnd_requires_new_identity_of_the_managed_process() {
-        use super::rediscovered_hwnd_replacement;
-        assert_eq!(rediscovered_hwnd_replacement(10, 11, Some(42), 42), Some(11));
-        assert_eq!(rediscovered_hwnd_replacement(10, 10, Some(42), 42), None);
-        assert_eq!(rediscovered_hwnd_replacement(10, 11, Some(7), 42), None);
-        assert_eq!(rediscovered_hwnd_replacement(10, 11, None, 42), None);
-        assert_eq!(rediscovered_hwnd_replacement(10, 0, Some(42), 42), None);
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn slideshow_identity_binds_screen_and_windowed_show_to_document() {
-        use super::SlideshowIdentity;
+    fn process_fallback_never_confirms_screen_class_or_windowed_show() {
+        use super::{HwndEvidence, SlideshowIdentity};
         let screen = SlideshowIdentity {
             hwnd: 10,
             pid: 42,
             class: "screenClass".into(),
             title: String::new(),
         };
-        assert!(screen.matches_document(42, "deck.pptx"));
-        assert!(!screen.matches_document(7, "deck.pptx"));
+        assert!(
+            !screen.matches_document(42, "deck.pptx", HwndEvidence::ProcessFallback),
+            "PID и screenClass сами по себе не доказывают управляемый документ"
+        );
+        assert!(screen.matches_document(42, "deck.pptx", HwndEvidence::Com));
         let windowed = SlideshowIdentity {
             hwnd: 11,
             pid: 42,
             class: "PPTFrameClass".into(),
             title: "PowerPoint Slide Show - [deck.pptx] - PowerPoint".into(),
         };
-        assert!(windowed.matches_document(42, "deck.pptx"));
-        assert!(!windowed.matches_document(42, "other.pptx"));
+        assert!(
+            !windowed.matches_document(42, "deck.pptx", HwndEvidence::ProcessFallback),
+            "заголовок и PID не заменяют COM при повторном поиске"
+        );
+        assert!(windowed.matches_document(42, "deck.pptx", HwndEvidence::Com));
+        assert!(
+            !windowed.matches_document(7, "deck.pptx", HwndEvidence::Com),
+            "чужой процесс отклоняется даже с совпадающим заголовком"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn slideshow_identity_binds_screen_and_windowed_show_to_document() {
+        use super::{HwndEvidence, SlideshowIdentity};
+        let screen = SlideshowIdentity {
+            hwnd: 10,
+            pid: 42,
+            class: "screenClass".into(),
+            title: String::new(),
+        };
+        assert!(screen.matches_document(42, "deck.pptx", HwndEvidence::Com));
+        assert!(!screen.matches_document(7, "deck.pptx", HwndEvidence::Com));
+        let windowed = SlideshowIdentity {
+            hwnd: 11,
+            pid: 42,
+            class: "PPTFrameClass".into(),
+            title: "PowerPoint Slide Show - [deck.pptx] - PowerPoint".into(),
+        };
+        assert!(windowed.matches_document(42, "deck.pptx", HwndEvidence::Com));
+        assert!(!windowed.matches_document(42, "other.pptx", HwndEvidence::Com));
         let editor = SlideshowIdentity {
             hwnd: 12,
             pid: 42,
             class: "PPTFrameClass".into(),
             title: "deck.pptx - PowerPoint".into(),
         };
-        assert!(!editor.matches_document(42, "deck.pptx"));
+        assert!(!editor.matches_document(42, "deck.pptx", HwndEvidence::Com));
     }
 
     #[test]
@@ -1238,22 +1276,7 @@ fn slideshow_identity_ok(class: &str, owner_pid: u32, expected_pid: u32) -> Resu
     Ok(())
 }
 
-/// Решение о замене managed HWND после повторного обнаружения. Старое окно,
-/// отсутствующее кандидат или чужой процесс не принимаются.
-fn rediscovered_hwnd_replacement(
-    old: isize,
-    candidate: isize,
-    candidate_pid: Option<u32>,
-    expected_pid: u32,
-) -> Option<isize> {
-    if candidate == 0 || candidate == old || expected_pid == 0 {
-        return None;
-    }
-    if candidate_pid != Some(expected_pid) {
-        return None;
-    }
-    Some(candidate)
-}
+
 
 /// Сцена участвует в проверке порядка, только если она существует, видима и
 /// принадлежит этому процессу. Невидимая/чужая сцена не может перекрывать показ.
@@ -3344,7 +3367,7 @@ mod com {
 #[cfg(windows)]
 mod bridge {
     use super::com::{self, i, s, Disp, R};
-    use super::{now_ms, poll_confirms_end, process_creation_time, process_exit_code, process_state, slideshow_window_for_process_with_preexisting, rediscovered_hwnd_replacement, document_state_from_flags, Ctx, DocumentState, IsWindow, Media, PptEvent, ProcessState, Req, SlideshowCloseState, SlideshowIdentity};
+    use super::{now_ms, poll_confirms_end, process_creation_time, process_exit_code, process_state, slideshow_window_for_process_with_preexisting, document_state_from_flags, Ctx, DocumentState, HwndEvidence, IsWindow, Media, PptEvent, ProcessState, Req, SlideshowCloseState, SlideshowIdentity};
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -4625,8 +4648,9 @@ mod bridge {
             } else if managed != 0 && hwnd != managed {
                 // COM уже вернул новое окно управляемого SlideShowWindow.
                 // Принимаем его только после проверки принадлежности процессу.
-                let valid = SlideshowIdentity::capture(hwnd)
-                    .is_some_and(|identity| identity.matches_document(pid, &self.doc_name));
+                let valid = SlideshowIdentity::capture(hwnd).is_some_and(|identity| {
+                    identity.matches_document(pid, &self.doc_name, HwndEvidence::Com)
+                });
                 if valid {
                     self.ctx.managed_hwnd.store(hwnd, Ordering::SeqCst);
                     crate::jlog!(
@@ -4668,43 +4692,19 @@ mod bridge {
                     self.doc_name
                 );
             }
-            let mut rediscovered = if window_missing
-                && pid != 0
-                && !self.doc_name.is_empty()
-                && doc_state == DocumentState::Alive
-            {
-                slideshow_window_for_process_with_preexisting(
-                    pid,
-                    &self.doc_name,
-                    &self.pre_run_windows,
-                )
-            } else {
-                0
-            };
-            if rediscovered != 0 {
-                let candidate_pid = SlideshowIdentity::capture(rediscovered)
-                    .filter(|identity| identity.matches_document(pid, &self.doc_name))
-                    .map(|identity| identity.pid);
-                if let Some(new_hwnd) =
-                    rediscovered_hwnd_replacement(hwnd, rediscovered, candidate_pid, pid)
-                {
-                    let old = self.ctx.managed_hwnd.swap(new_hwnd, Ordering::SeqCst);
-                    crate::jlog!(
-                        "[PptRuntime] PPT_HWND_REPLACED gen={} old_hwnd={old:#x} hwnd={new_hwnd:#x} source=rediscovery",
-                        self.sid
-                    );
-                    self.emit_for(
-                        self.sid,
-                        PptEvent::WindowChanged { old, hwnd: new_hwnd },
-                    );
-                } else {
-                    crate::jlog!(
-                        "[PptRuntime] PPT_HWND_REDISCOVERY_UNCONFIRMED gen={} pid={pid} hwnd={rediscovered:#x} old_hwnd={hwnd:#x}",
-                        self.sid
-                    );
-                    rediscovered = 0;
-                }
+            // Повторный поиск по PID/классу/заголовку не доказывает, что
+            // найденное окно принадлежит управляемому документу: у того же
+            // процесса может быть открыт другой показ. Новый HWND принимается
+            // только из COM SlideShowWindow (ветка выше). Иначе сохраняем
+            // WindowMissing/Unknown и не воздействуем на найденное окно.
+            if window_missing && doc_state == DocumentState::Alive {
+                crate::jlog!(
+                    "[PptRuntime] PPT_HWND_REDISCOVERY_REJECTED gen={} pid={pid} old_hwnd={hwnd:#x} reason=no_com_identity doc={}",
+                    self.sid,
+                    self.doc_name
+                );
             }
+            let rediscovered = 0isize;
             let code = error.code().0;
             let state = if com::is_busy(error) {
                 PollState::Busy
