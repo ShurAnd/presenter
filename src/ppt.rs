@@ -655,6 +655,7 @@ struct SlideshowIdentity {
     hwnd: isize,
     pid: u32,
     class: String,
+    title: String,
 }
 
 #[cfg(windows)]
@@ -675,11 +676,29 @@ impl SlideshowIdentity {
         if n <= 0 {
             return None;
         }
+        let mut title = [0u16; 1024];
+        let title_len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
         Some(Self {
             hwnd,
             pid,
             class: String::from_utf16_lossy(&class[..n as usize]),
+            title: String::from_utf16_lossy(&title[..title_len.max(0) as usize]),
         })
+    }
+
+    /// Окно принадлежит именно управляемому документу: screenClass однозначен
+    /// для окна показа, PPTFrameClass дополнительно сверяется по заголовку.
+    fn matches_document(&self, pid: u32, doc_name: &str) -> bool {
+        if pid == 0 || self.pid != pid {
+            return false;
+        }
+        match self.class.as_str() {
+            "screenClass" => true,
+            "PPTFrameClass" => {
+                !doc_name.is_empty() && windowed_slideshow_title(&self.title, doc_name)
+            }
+            _ => false,
+        }
     }
 
     fn close_state(&self, doc_name: &str) -> SlideshowCloseState {
@@ -912,6 +931,35 @@ mod slideshow_handle_tests {
         assert_eq!(rediscovered_hwnd_replacement(10, 11, Some(7), 42), None);
         assert_eq!(rediscovered_hwnd_replacement(10, 11, None, 42), None);
         assert_eq!(rediscovered_hwnd_replacement(10, 0, Some(42), 42), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn slideshow_identity_binds_screen_and_windowed_show_to_document() {
+        use super::SlideshowIdentity;
+        let screen = SlideshowIdentity {
+            hwnd: 10,
+            pid: 42,
+            class: "screenClass".into(),
+            title: String::new(),
+        };
+        assert!(screen.matches_document(42, "deck.pptx"));
+        assert!(!screen.matches_document(7, "deck.pptx"));
+        let windowed = SlideshowIdentity {
+            hwnd: 11,
+            pid: 42,
+            class: "PPTFrameClass".into(),
+            title: "PowerPoint Slide Show - [deck.pptx] - PowerPoint".into(),
+        };
+        assert!(windowed.matches_document(42, "deck.pptx"));
+        assert!(!windowed.matches_document(42, "other.pptx"));
+        let editor = SlideshowIdentity {
+            hwnd: 12,
+            pid: 42,
+            class: "PPTFrameClass".into(),
+            title: "deck.pptx - PowerPoint".into(),
+        };
+        assert!(!editor.matches_document(42, "deck.pptx"));
     }
 
     #[test]
@@ -4578,7 +4626,7 @@ mod bridge {
                 // COM уже вернул новое окно управляемого SlideShowWindow.
                 // Принимаем его только после проверки принадлежности процессу.
                 let valid = SlideshowIdentity::capture(hwnd)
-                    .is_some_and(|identity| identity.pid == pid);
+                    .is_some_and(|identity| identity.matches_document(pid, &self.doc_name));
                 if valid {
                     self.ctx.managed_hwnd.store(hwnd, Ordering::SeqCst);
                     crate::jlog!(
@@ -4635,6 +4683,7 @@ mod bridge {
             };
             if rediscovered != 0 {
                 let candidate_pid = SlideshowIdentity::capture(rediscovered)
+                    .filter(|identity| identity.matches_document(pid, &self.doc_name))
                     .map(|identity| identity.pid);
                 if let Some(new_hwnd) =
                     rediscovered_hwnd_replacement(hwnd, rediscovered, candidate_pid, pid)
