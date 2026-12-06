@@ -383,8 +383,16 @@ impl PptxAnalysisBook {
     /// Готовая карта по исходному пути материала (для standalone, где
     /// операторская идентичность файла является fingerprint, а не SHA).
     pub(crate) fn analysis_for_path(&self, path: &Path) -> Option<Arc<PptxAnalysis>> {
+        let current_fingerprint = crate::preview_app::preview_material_fingerprint(path);
         self.entries.values().find_map(|entry| {
             if entry.path == path {
+                if entry.fingerprint != current_fingerprint {
+                    crate::jlog!(
+                        "[PptxAnalysis] PPTX_ANIMATION_IDENTITY_REJECTED path={} reason=file_changed",
+                        path.display()
+                    );
+                    return None;
+                }
                 match &entry.status {
                     AnalysisStatus::Ready(analysis) => Some(analysis.clone()),
                     _ => None,
@@ -474,7 +482,42 @@ impl App {
             self.pptx_analysis.invalidate(request.item_id);
             return;
         }
-        self.pptx_analysis.complete(&request, actual_sha256, result);
+        self.pptx_analysis.complete(&request, actual_sha256.clone(), result);
+        self.refresh_animation_expectations_for_sha(&actual_sha256);
+    }
+
+    /// Передать активной группе независимую XML-оценку шагов. Значения
+    /// используются только при неизвестном фактическом ClickCount и не
+    /// передаются Agent как подтверждённая телеметрия.
+    pub(crate) fn refresh_animation_expectations_for_sha(&mut self, sha256: &str) {
+        let Some(active) = self.show_control.active() else { return };
+        if active.kind != Some(crate::material::MaterialKind::PowerPoint) {
+            return;
+        }
+        if !active.material.sha256.eq_ignore_ascii_case(sha256) {
+            return;
+        }
+        let Some(analysis) = self.pptx_analysis.analysis_for_sha(sha256) else {
+            return;
+        };
+        let expectations: BTreeMap<u32, u32> = analysis
+            .slide_animations
+            .iter()
+            .filter_map(|(slide, info)| {
+                info.navigation_steps()
+                    .filter(|steps| *steps > 0)
+                    .map(|steps| (*slide, steps))
+            })
+            .collect();
+        if !expectations.is_empty() {
+            crate::jlog!(
+                "[PptxAnalysis] PPTX_ANIMATION_EXPECTATIONS_APPLIED sha={} slides={}",
+                &sha256[..sha256.len().min(12)],
+                expectations.len()
+            );
+        }
+        self.show_control
+            .set_animation_expectations(expectations);
     }
 
     pub(crate) fn pptx_analysis_worker_down(&mut self, reason: &str) {

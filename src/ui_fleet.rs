@@ -1679,6 +1679,7 @@ impl App {
             seeds,
             &modes
         );
+        self.refresh_animation_expectations_for_sha(&saved.material.file_meta().sha256);
         for participant in &saved_participants {
             self.show_control.restore_participant(
                 &participant.agent_id,
@@ -2176,6 +2177,7 @@ impl App {
         let previous_material_item_id = self.recovery_material_item_id;
         let previous_source_error = self.recovery_source_error.clone();
         let plan = self.show_control.start_with_modes(group_id, file.clone(), seeds.clone(), &modes);
+        self.refresh_animation_expectations_for_sha(&file.sha256);
         self.scene_material_started(&seeds);
         for seed in &seeds {
             if seed.agent_id == show_coordinator::LOCAL_TARGET {

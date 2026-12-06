@@ -733,6 +733,9 @@ pub struct ActiveShow {
     /// 6.7.2: целевой шаг анимации на target_slide. None — навигация только
     /// по слайду. -2 означает «после всех анимаций» для Previous.
     pub target_click: Option<i32>,
+    /// Независимая XML-оценка обычных шагов по слайдам. Используется только
+    /// при неизвестном фактическом ClickCount и не подменяет телеметрию Agent.
+    pub animation_expectations: BTreeMap<u32, u32>,
     /// Количество шагов на целевом слайде, если было известно при переходе.
     pub target_click_count: Option<i32>,
     /// 6.7.4: сохранённый шаг из recovery, который не применяется
@@ -1826,6 +1829,15 @@ impl ShowCoordinator {
         self.active.as_ref()
     }
 
+    /// Установить независимую XML-оценку шагов активного материала. Пустая
+    /// карта не является доказательством отсутствия анимаций. Значения не
+    /// передаются Agent как подтверждённая телеметрия и не меняют протокол.
+    pub fn set_animation_expectations(&mut self, expectations: BTreeMap<u32, u32>) {
+        if let Some(active) = self.active.as_mut() {
+            active.animation_expectations = expectations;
+        }
+    }
+
     pub fn started_at(&self) -> Option<Instant> {
         self.active.as_ref().and_then(|active| active.started_at)
     }
@@ -2000,6 +2012,7 @@ impl ShowCoordinator {
                 .collect(),
             target_slide: kind.map_or(ShowPosition::NotApplicable, MaterialKind::initial_position),
             target_click: None,
+            animation_expectations: BTreeMap::new(),
             target_click_count: None,
             restore_click: None,
             total_slides: None,
@@ -4115,13 +4128,32 @@ impl ShowCoordinator {
                         return Ok(plan);
                     }
                     if count.is_none() && click >= 0 {
-                        // Неизвестное количество шагов не считается нулём:
-                        // сначала ждём подтверждённый ClickCount, иначе Next
-                        // мог бы уйти на следующий слайд и откатить цель.
-                        return Err(
-                            "Количество шагов анимации ещё не подтверждено PowerPoint; повторите после обновления состояния"
-                                .into(),
-                        );
+                        // Фактическое количество шагов не получено. XML-оценка
+                        // позволяет выполнить только следующий шаг и не даёт
+                        // права перескакивать слайд или выдавать оценку за COM.
+                        let expected = self
+                            .active
+                            .as_ref()
+                            .and_then(|active| active.animation_expectations.get(&slide))
+                            .copied()
+                            .map(|steps| steps as i32);
+                        if expected.is_some_and(|expected| click < expected) {
+                            let mut plan = self.step_to(
+                                slide,
+                                click.saturating_add(1),
+                                expected,
+                                now,
+                                next_operation,
+                            )?;
+                            self.append_animation_limit(&mut plan);
+                            return Ok(plan);
+                        }
+                        if expected.is_none_or(|expected| click < expected) {
+                            return Err(
+                                "Количество шагов анимации ещё не подтверждено PowerPoint; повторите после обновления состояния"
+                                    .into(),
+                            );
+                        }
                     }
                     if total.is_some_and(|total| slide >= total) {
                         return Err("достигнут последний слайд".into());
@@ -12071,6 +12103,28 @@ mod tests {
         assert!(second.commands.iter().all(|command| command.click_index == Some(2)));
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
         assert_eq!(c.active().unwrap().target_click, Some(2));
+    }
+
+    #[test]
+    fn xml_expectations_advance_one_step_without_confirmed_click_count() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        enable_animation(&mut c, &["a"]);
+        let mut status = status_click(10, 1, 0, 4, 0, 1);
+        status.click_count = None;
+        c.on_status("a", &status, now);
+        c.set_animation_expectations(BTreeMap::from([(1, 4)]));
+        let mut id = 88_000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let plan = c.next(now, &mut next).expect("XML-оценка подтверждает шаг");
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(1));
+        assert_eq!(plan.commands[0].click_index, Some(1));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
     }
 
     #[test]
