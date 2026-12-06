@@ -115,7 +115,31 @@ impl App {
                 );
             }
             self.preview.set_cache_only(true);
-            desired = Some((identity.sha256, name, path, None, false));
+            // Цель ленты — фактическая позиция, только если выбранный
+            // материал действительно демонстрируется. Выбор B во время показа A
+            // не должен переносить слайд A на миниатюры B.
+            let selected_in_group = active
+                .as_ref()
+                .is_some_and(|(sha, ..)| sha.eq_ignore_ascii_case(&identity.sha256));
+            let selected_standalone = self
+                .operator_runtime_showing_material_sha()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(&identity.sha256));
+            let target = if selected_in_group {
+                active.as_ref().and_then(|(_, _, _, target, closing)| {
+                    (!*closing).then(|| target.index()).flatten()
+                })
+            } else if selected_standalone {
+                self.operator_runtime_local_position().map(|position| position.slide)
+            } else {
+                None
+            };
+            desired = Some((
+                identity.sha256,
+                name,
+                path,
+                target,
+                selected_in_group,
+            ));
         }
         if desired.is_none() {
             if let Some((sha, name, kind, target, closing)) = active {
@@ -697,11 +721,19 @@ impl App {
         if reuse_verified {
             self.preview_selected = Some(id);
             self.preview_material_error = None;
-            if let Some(target) = self
-                .show_control
-                .active()
-                .and_then(|active| active.target_slide.index())
-            {
+            let verified_sha = self
+                .preview_verified
+                .as_ref()
+                .map(|verified| verified.sha256.clone())
+                .unwrap_or_default();
+            if let Some(target) = self.show_control.active().and_then(|active| {
+                active
+                    .material
+                    .sha256
+                    .eq_ignore_ascii_case(&verified_sha)
+                    .then(|| active.target_slide.index())
+                    .flatten()
+            }) {
                 self.preview.set_target(target);
             }
             crate::jlog!(
@@ -730,11 +762,14 @@ impl App {
                     manifest.expected,
                 );
                 self.preview.set_cache_only(true);
-                if let Some(target) = self
-                    .show_control
-                    .active()
-                    .and_then(|active| active.target_slide.index())
-                {
+                if let Some(target) = self.show_control.active().and_then(|active| {
+                    active
+                        .material
+                        .sha256
+                        .eq_ignore_ascii_case(&identity.sha256)
+                        .then(|| active.target_slide.index())
+                        .flatten()
+                }) {
                     self.preview.set_target(target);
                 }
                 crate::jlog!(
@@ -1631,6 +1666,87 @@ mod tests {
             Some(sha)
         );
         assert_eq!(app.preview.total_slides(), Some(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selected_preview_target_separates_demonstrated_and_other_material() {
+        let path_a = temp_file("shown-a.pptx", b"a bytes");
+        let path_b = temp_file("selected-b.pdf", b"b bytes");
+        let sha_a = sha_of(&path_a);
+        let sha_b = sha_of(&path_b);
+        let (mut app, id_a) = app_with_item("shown-a.pptx", &path_a);
+        let id_b = app.session.next_id;
+        app.session.next_id += 1;
+        app.session.items.push(Item {
+            id: id_b,
+            name: "selected-b.pdf".into(),
+            kind: "PDF".into(),
+            src: path_b.clone(),
+            pdf: None,
+            pages: 5,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        let dir = std::env::temp_dir().join("presentator-tests").join(format!(
+            "preview-selection-{}-{}",
+            std::process::id(),
+            app.preview_hash_seq
+        ));
+        let store = crate::thumbnails::ThumbnailStore::open_at(&dir).unwrap();
+        for (sha, path) in [(&sha_a, &path_a), (&sha_b, &path_b)] {
+            let mut manifest = crate::thumbnails::ThumbnailManifest::new(
+                sha,
+                std::fs::metadata(path).unwrap().len(),
+                "pptx",
+                path,
+                5,
+            );
+            manifest.completed = 5;
+            manifest.complete = true;
+            store.save(&manifest).unwrap();
+        }
+        app.thumbnail_store = Some(store);
+        app.material_identity
+            .seed(id_a, &path_a, &sha_a, std::fs::metadata(&path_a).unwrap().len());
+        app.material_identity
+            .seed(id_b, &path_b, &sha_b, std::fs::metadata(&path_b).unwrap().len());
+
+        start_group(&mut app, &sha_a, "shown-a.pptx", &path_a);
+        app.show_control
+            .go_to(3, Instant::now(), &mut || 1)
+            .unwrap();
+        let ctx = egui::Context::default();
+
+        app.preview_select_item(id_a);
+        app.preview_tick(&ctx);
+        assert_eq!(
+            app.preview.material().map(|material| material.sha256.clone()),
+            Some(sha_a.clone())
+        );
+        assert_eq!(
+            app.preview.target_slide(),
+            Some(3),
+            "рамка следует фактической цели демонстрируемого материала"
+        );
+
+        app.preview_select_item(id_b);
+        app.preview_tick(&ctx);
+        assert_eq!(
+            app.preview.material().map(|material| material.sha256.clone()),
+            Some(sha_b.clone())
+        );
+        assert_eq!(
+            app.preview.target_slide(),
+            Some(1),
+            "чужой материал B не наследует слайд 3 демонстрируемого A"
+        );
+
+        app.preview_select_item(id_a);
+        app.preview_tick(&ctx);
+        assert_eq!(app.preview.target_slide(), Some(3));
         let _ = std::fs::remove_dir_all(dir);
     }
 

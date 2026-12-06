@@ -4137,10 +4137,23 @@ impl App {
                 .find(|item| item.id == id)
                 .map(|item| (item.name.clone(), item.pages))
         });
+        let selected_sha = selected_id.and_then(|id| {
+            let item = self.session.items.iter().find(|item| item.id == id)?;
+            self.material_identity
+                .get(id, &item.src)
+                .map(|identity| identity.sha256)
+        });
         let no_group_preview_ready = self
             .preview_selected
             .is_some_and(|id| Some(id) == selected_id);
         let standalone = group.is_none().then(|| self.operator_runtime_local_position()).flatten();
+        let standalone_for_selected = standalone.filter(|_| {
+            selected_id.is_none()
+                || selected_sha.as_deref().is_some_and(|sha| {
+                    self.operator_runtime_showing_material_sha()
+                        .is_some_and(|shown| shown.eq_ignore_ascii_case(sha))
+                })
+        });
         let selected_preview = self.preview_selected.and_then(|id| {
             let item = self.session.items.iter().find(|item| item.id == id)?;
             let identity = self.material_identity.get(id, &item.src)?;
@@ -4158,13 +4171,21 @@ impl App {
         });
         let (expected_sha, total, target, material_name, thumbnails_ready) =
             if let Some((sha, total, name)) = selected_preview {
-                (
-                    Some(sha),
-                    total,
-                    self.preview.target_slide().unwrap_or(1),
-                    name,
-                    true,
-                )
+                let selected_is_group = group
+                    .as_ref()
+                    .is_some_and(|group| group.sha256.eq_ignore_ascii_case(&sha));
+                let selected_is_standalone = standalone.is_some()
+                    && self
+                        .operator_runtime_showing_material_sha()
+                        .is_some_and(|shown| shown.eq_ignore_ascii_case(&sha));
+                let target = if selected_is_group {
+                    group.as_ref().map_or(1, |group| group.target)
+                } else if selected_is_standalone {
+                    standalone.map_or(1, |position| position.slide)
+                } else {
+                    self.preview.target_slide().unwrap_or(1)
+                };
+                (Some(sha), total, target, name, true)
             } else if let Some(group) = group {
                 (
                     Some(group.sha256.clone()),
@@ -4182,7 +4203,7 @@ impl App {
                     .then(|| self.preview.material())
                     .flatten()
                     .filter(|material| material.name == name);
-                let total = standalone
+                let total = standalone_for_selected
                     .and_then(|position| position.total)
                     .or_else(|| verified.and_then(|_| self.preview.total_slides()))
                     .or_else(|| selected_item.as_ref().and_then(|(_, pages)| u32::try_from(*pages).ok()))
@@ -4190,7 +4211,7 @@ impl App {
                 (
                     verified.map(|material| material.sha256.clone()),
                     total,
-                    standalone
+                    standalone_for_selected
                         .map(|position| position.slide)
                         .unwrap_or_else(|| self.preview.target_slide().unwrap_or(1)),
                     name,
