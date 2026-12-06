@@ -389,6 +389,8 @@ enum Req {
         sha256: String,
     },
     Next,
+    /// Безопасный последовательный Next только для актуального поколения.
+    NextChecked { gen: u64 },
     Prev,
     /// Перейти к слайду (с единицы).
     Goto(usize),
@@ -2518,6 +2520,8 @@ pub struct Host {
     restart_blocked: Mutex<Option<String>>,
     #[cfg(test)]
     pub(crate) test_reveal_ok: AtomicBool,
+    #[cfg(test)]
+    pub(crate) test_next_checked_ok: AtomicBool,
 }
 
 /// Состояние управляемого COM-документа. `Unknown` принципиально не считается
@@ -3311,6 +3315,8 @@ impl Host {
             restart_blocked: Mutex::new(None),
             #[cfg(test)]
             test_reveal_ok: AtomicBool::new(false),
+            #[cfg(test)]
+            test_next_checked_ok: AtomicBool::new(false),
         }
     }
 
@@ -3520,6 +3526,30 @@ impl Host {
 
     pub fn next(&self) {
         self.post(Req::Next);
+    }
+
+    /// Последовательный Next с проверкой поколения. Используется только как
+    /// безопасный резерв, когда метаданные анимаций противоречивы, но показ
+    /// ещё активен. Результат подтверждается обычной телеметрией Pos/Click.
+    pub fn next_checked(&self, gen: u64) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже закрыт или заменён".into());
+        }
+        #[cfg(test)]
+        if self.test_next_checked_ok.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.post_priority_checked(Req::NextChecked { gen })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_current_generation(&self, gen: u64) {
+        self.current.store(gen, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_allow_next_checked(&self) {
+        self.test_next_checked_ok.store(true, Ordering::SeqCst);
     }
 
     pub fn prev(&self) {
@@ -5392,6 +5422,24 @@ mod bridge {
                     visible,
                     foreground,
                 } => self.operator_visibility(gen, request_id, visible, foreground),
+                Req::NextChecked { gen } => {
+                    let host_current = self.ctx.current.load(Ordering::SeqCst);
+                    if !super::activation_request_is_current(gen, self.sid, host_current) {
+                        crate::jlog!(
+                            "[PptRuntime] PPT_NEXT_STALE gen={gen} sid={} current={host_current}",
+                            self.sid
+                        );
+                    } else if let Some(win) = self.win.clone() {
+                        if let Err(error) = self.command_inner(&win, Some(Req::Next)) {
+                            crate::jlog!(
+                                "[PptRuntime] PPT_NEXT_FAILED gen={gen} error={}",
+                                error.message()
+                            );
+                        }
+                    } else {
+                        crate::jlog!("[PptRuntime] PPT_NEXT_NO_VIEW gen={gen}");
+                    }
+                }
                 Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
                 Req::GotoClickChecked { gen, request_id, slide, click, absolute } => {
                     self.goto_click_checked(gen, request_id, slide, click, absolute)
@@ -6195,6 +6243,7 @@ mod bridge {
             let kind = match &req {
                 None => "poll",
                 Some(Req::Next) => "next",
+                Some(Req::NextChecked { .. }) => "next_checked",
                 Some(Req::Prev) => "prev",
                 Some(Req::Goto(_)) => "goto",
                 Some(Req::GotoClick { .. }) => "goto_click",
@@ -6460,6 +6509,7 @@ mod bridge {
             let view = win.obj("View")?;
             let kind = match &req {
                 Some(Req::Next) => "next",
+                Some(Req::NextChecked { .. }) => "next_checked",
                 Some(Req::Prev) => "prev",
                 Some(Req::Goto(_)) => "goto",
                 Some(Req::GotoClick { .. }) => "goto_click",
@@ -6469,11 +6519,11 @@ mod bridge {
             };
             let navigation = matches!(
                 kind,
-                "next" | "prev" | "goto" | "goto_click" | "goto_click_absolute"
+                "next" | "next_checked" | "prev" | "goto" | "goto_click" | "goto_click_absolute"
             );
             let transition_started = Instant::now();
             match &req {
-                Some(Req::Next) => {
+                Some(Req::Next) | Some(Req::NextChecked { .. }) => {
                     // На последнем шаге последнего слайда не идём дальше, иначе показ закроется.
                     let cur = view.int("CurrentShowPosition")?.max(0) as usize;
                     let last = cur >= self.total
