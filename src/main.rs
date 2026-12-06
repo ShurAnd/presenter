@@ -1814,7 +1814,7 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| self.controller_controls_bar(ui, &view));
         }
-        if controller_workspace && self.session.show.is_none() {
+        if controller_workspace {
             egui::TopBottomPanel::bottom("controller_status")
                 .exact_height(36.0)
                 .frame(
@@ -1830,7 +1830,8 @@ impl eframe::App for App {
         }
         // Во время группового показа основной предпросмотр находится в центре
         // рабочего места; старая панель остаётся для независимого локального показа.
-        if self.ui.tab == Tab::List
+        if !controller_workspace
+            && self.ui.tab == Tab::List
             && view.active.is_some()
             && view.video.is_none()
             && self.show_control.active().is_none()
@@ -2118,6 +2119,16 @@ impl Runtime {
         }
     }
 
+    /// Идемпотентная очистка временных снимков после подтверждённого барьера.
+    /// Вызывается перед заменой runtime; при timeout cleanup останется
+    /// отложенной до следующего запуска.
+    fn finish_shutdown_cleanup(&mut self) {
+        if let Runtime::Controller(app) = self {
+            app.preview_cleanup_all_snapshots();
+            app.preview_temp_finish();
+        }
+    }
+
     /// Начать неблокирующее завершение текущего runtime.
     fn begin_shutdown(&mut self) -> ShutdownBarrier {
         match self {
@@ -2311,6 +2322,9 @@ impl eframe::App for AppShell {
             match switch_action(&status) {
                 SwitchAction::Proceed => {
                     let from = self.runtime.mode();
+                    // Барьер подтвердил остановку worker/COM — только теперь
+                    // можно удалить временную область текущего экземпляра.
+                    self.runtime.finish_shutdown_cleanup();
                     self.create_runtime(ctx, phase.target);
                     let total = phase.started.elapsed().as_millis();
                     persist_app_mode(phase.target);
