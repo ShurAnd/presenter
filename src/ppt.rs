@@ -5,7 +5,7 @@
 //! `powershell -ExecutionPolicy Bypass` антивирусы считают подозрительным.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -389,7 +389,6 @@ struct GuiThreadInfo {
 #[link(name = "user32")]
 extern "system" {
     fn AllowSetForegroundWindow(pid: u32) -> i32;
-    fn FindWindowW(class: *const u16, title: *const u16) -> isize;
     fn GetWindow(hwnd: isize, command: u32) -> isize;
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
@@ -723,8 +722,37 @@ fn slideshow_window_for_process(pid: u32, filename: &str) -> isize {
     let mut search = Search { pid, windows: Vec::new() };
     unsafe {
         if EnumWindows(collect, &mut search as *mut Search as isize) == 0 { return 0; }
+        let matching = search
+            .windows
+            .iter()
+            .filter(|(hwnd, owner, class, title)| {
+                *hwnd != 0
+                    && *owner == pid
+                    && (class == "screenClass"
+                        || (class == "PPTFrameClass"
+                            && windowed_slideshow_title(title, filename)))
+            })
+            .count();
+        if matching > 1 {
+            crate::jlog!(
+                "[PptRuntime] PPT_WINDOW_IDENTITY_AMBIGUOUS pid={pid} file={filename} candidates={matching}"
+            );
+            return 0;
+        }
         let hwnd = unique_slideshow_window(pid, filename, &search.windows);
-        if hwnd != 0 && IsWindow(hwnd) != 0 { hwnd } else { 0 }
+        if hwnd != 0 && IsWindow(hwnd) != 0 {
+            crate::jlog!(
+                "[PptRuntime] PPT_WINDOW_IDENTITY_CONFIRMED pid={pid} hwnd={hwnd:#x} file={filename}"
+            );
+            hwnd
+        } else {
+            if matching == 1 {
+                crate::jlog!(
+                    "[PptRuntime] PPT_WINDOW_IDENTITY_REJECTED pid={pid} file={filename} reason=invalid_hwnd"
+                );
+            }
+            0
+        }
     }
 }
 
@@ -1087,6 +1115,16 @@ fn z_order_fix(show_topmost: bool, stage_above_show: bool) -> ZOrderFix {
     }
 }
 
+/// Итоговая проверка пары «фон — показ»: видимая сцена этого процесса не
+/// должна оставаться выше PowerPoint. Невидимая/отсутствующая сцена не мешает.
+fn confirm_zorder_pair(stage_relevant: bool, stage_above: bool) -> Result<(), &'static str> {
+    if stage_relevant && stage_above {
+        Err("фоновая сцена осталась выше окна показа")
+    } else {
+        Ok(())
+    }
+}
+
 /// Класс и процесс окна показа должны принадлежать управляемому PowerPoint.
 /// Проверка выполняется до ShowWindow/SetWindowPos, чтобы не показать чужое
 /// или устаревшее окно.
@@ -1100,6 +1138,18 @@ fn slideshow_identity_ok(class: &str, owner_pid: u32, expected_pid: u32) -> Resu
         ));
     }
     Ok(())
+}
+
+/// Сцена участвует в проверке порядка, только если она существует, видима и
+/// принадлежит этому процессу. Невидимая/чужая сцена не может перекрывать показ.
+#[cfg(windows)]
+fn stage_relevant(stage: isize) -> bool {
+    if stage == 0 || unsafe { IsWindow(stage) } == 0 || unsafe { IsWindowVisible(stage) } == 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(stage, &mut pid) };
+    pid == std::process::id()
 }
 
 /// `candidate` находится выше `target` в фактическом Z-order. Обход ограничен:
@@ -1500,6 +1550,9 @@ struct Ctx {
     /// Поколение моста: старый поток не может менять флаги нового.
     bridge_token: u64,
     active_bridge: Arc<AtomicU64>,
+    /// HWND именно управляемого SlideShowWindow. Поздний Reveal/Close не должен
+    /// воздействовать на другое окно того же процесса PowerPoint.
+    managed_hwnd: Arc<AtomicIsize>,
 }
 
 struct Worker {
@@ -1533,6 +1586,9 @@ pub struct Host {
     pid_created: Arc<AtomicU64>,
     pid_owned: Arc<AtomicBool>,
     preview_released: Arc<AtomicBool>,
+    /// HWND управляемого SlideShowWindow, подтверждённый COM или однозначным
+    /// Win32-поиском. Другие окна того же процесса не затрагиваются.
+    managed_hwnd: Arc<AtomicIsize>,
     /// Поколение активного моста. Старый поток COM не имеет права менять
     /// общие флаги нового моста.
     active_bridge: Arc<AtomicU64>,
@@ -1929,11 +1985,18 @@ mod placement_tests {
 
     #[test]
     fn z_order_fixes_only_actual_inversion() {
-        use super::{z_order_fix, ZOrderFix};
+        use super::{confirm_zorder_pair, z_order_fix, ZOrderFix};
         assert_eq!(z_order_fix(true, false), ZOrderFix::None);
         assert_eq!(z_order_fix(true, true), ZOrderFix::LowerStage);
         assert_eq!(z_order_fix(false, false), ZOrderFix::RaiseShow);
         assert_eq!(z_order_fix(false, true), ZOrderFix::RaiseShow, "поднятие показа важнее");
+        assert!(confirm_zorder_pair(false, true).is_ok(), "невидимая сцена не мешает");
+        assert!(confirm_zorder_pair(false, false).is_ok());
+        assert!(confirm_zorder_pair(true, false).is_ok());
+        assert!(
+            confirm_zorder_pair(true, true).is_err(),
+            "видимая сцена выше показа не подтверждает Shown"
+        );
     }
 
     #[test]
@@ -2211,6 +2274,7 @@ impl Host {
             pid_created: Arc::new(AtomicU64::new(0)),
             pid_owned: Arc::new(AtomicBool::new(false)),
             preview_released: Arc::new(AtomicBool::new(true)),
+            managed_hwnd: Arc::new(AtomicIsize::new(0)),
             active_bridge: Arc::new(AtomicU64::new(0)),
             pending_exit: Mutex::new(None),
             restart_blocked: Mutex::new(None),
@@ -2297,6 +2361,7 @@ impl Host {
             local_preview_released: local_preview_released.clone(),
             bridge_token: epoch,
             active_bridge: self.active_bridge.clone(),
+            managed_hwnd: self.managed_hwnd.clone(),
         };
         let guard = EndGuard {
             _done: done_tx,
@@ -2662,11 +2727,6 @@ impl Host {
         slideshow: isize,
         target: Option<(i32, i32, i32, i32)>,
     ) -> Result<(), String> {
-        if crate::ppt_host::is_embedded(slideshow) {
-            // Встроенный runtime уже находится в host; глобальный TopMost,
-            // monitor-fit и поднятие сцены к нему не применяются.
-            return Ok(());
-        }
         #[cfg(test)]
         if self.test_reveal_ok.load(Ordering::SeqCst) {
             let _ = (gen, slideshow, target);
@@ -2679,12 +2739,23 @@ impl Host {
         #[cfg(windows)]
         unsafe {
             const SWP: u32 = 0x0001 | 0x0002 | 0x0010 | 0x0040; // NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
-            // PowerPoint не всегда отдаёт дескриптор окна показа — тогда ищем его по классу.
-            let class: Vec<u16> = "screenClass".encode_utf16().chain(Some(0)).collect();
-            let slideshow = if slideshow != 0 { slideshow } else { FindWindowW(class.as_ptr(), std::ptr::null()) };
+            // Никакого поиска «по классу вообще»: без подтверждённого HWND
+            // нельзя отличить управляемый показ от другого окна того же
+            // процесса PowerPoint. Fallback уже выполнен в COM worker с
+            // проверкой уникальности и имени документа.
+            let managed = self.managed_hwnd.load(Ordering::SeqCst);
+            let slideshow = if slideshow != 0 { slideshow } else { managed };
             if slideshow == 0 {
-                crate::jlog!("[PptHost] PPT_REVEAL_FAILED gen={gen} reason=window_not_found");
-                return Err("окно показа не найдено".into());
+                crate::jlog!(
+                    "[PptHost] PPT_WINDOW_IDENTITY_AMBIGUOUS gen={gen} reason=no_managed_hwnd"
+                );
+                return Err("окно управляемого показа не подтверждено".into());
+            }
+            if managed != 0 && slideshow != managed {
+                crate::jlog!(
+                    "[PptHost] PPT_WINDOW_IDENTITY_REJECTED gen={gen} hwnd={slideshow:#x} managed={managed:#x}"
+                );
+                return Err("HWND не совпадает с управляемым SlideShowWindow".into());
             }
             // Принадлежность проверяем до ShowWindow/SetWindowPos: устаревший
             // HWND не должен на миг показать предыдущую презентацию.
@@ -2695,7 +2766,7 @@ impl Host {
             let class = String::from_utf16_lossy(&class_buf[..n.max(0) as usize]);
             if let Err(error) = slideshow_identity_ok(&class, owner, self.powerpoint_pid()) {
                 crate::jlog!(
-                    "[PptHost] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason={error}"
+                    "[PptHost] PPT_WINDOW_IDENTITY_REJECTED gen={gen} hwnd={slideshow:#x} reason={error}"
                 );
                 return Err(error);
             }
@@ -2707,9 +2778,7 @@ impl Host {
             if let Some(r) = target {
                 crate::display::fit_hwnd(slideshow, r, 0);
             }
-            // SW_HIDE мог быть применён только к временно встраиваемому
-            // Controller runtime. Здесь видимость восстанавливается явно и
-            // без активации клавиатуры.
+            // Видимость восстанавливается явно и без активации клавиатуры.
             if reveal_needs_show(IsWindowVisible(slideshow) != 0) {
                 let _ = ShowWindow(slideshow, 4); // SW_SHOWNOACTIVATE
                 crate::jlog!(
@@ -2720,7 +2789,7 @@ impl Host {
             // Относительный порядок пары проверяем по фактическому Z-order.
             // SetWindowPos — только при нарушении, без попеременного поднятия.
             let stage = own_stage_window();
-            let stage_above = stage != 0 && window_above(slideshow, stage);
+            let stage_above = stage_relevant(stage) && window_above(slideshow, stage);
             let topmost = GetWindowLongW(slideshow, -20) & 0x8 != 0;
             match z_order_fix(topmost, stage_above) {
                 ZOrderFix::None => {}
@@ -2731,24 +2800,49 @@ impl Host {
                         );
                         return Err("не удалось поднять окно показа (SetWindowPos)".into());
                     }
-                    if stage != 0 {
-                        let _ = SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040);
+                    if stage_relevant(stage)
+                        && SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040) == 0
+                    {
+                        crate::jlog!(
+                            "[PptHost] PPT_REVEAL_ZORDER_UNCONFIRMED gen={gen} hwnd={slideshow:#x} stage={stage:#x} reason=set_window_pos"
+                        );
+                        return Err("не удалось опустить фоновую сцену под окно показа".into());
                     }
                     crate::jlog!(
                         "[PptHost] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=show_topmost stage={stage:#x}"
                     );
                 }
                 ZOrderFix::LowerStage => {
-                    let _ = SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040);
+                    if SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040) == 0 {
+                        crate::jlog!(
+                            "[PptHost] PPT_REVEAL_ZORDER_UNCONFIRMED gen={gen} hwnd={slideshow:#x} stage={stage:#x} reason=set_window_pos"
+                        );
+                        return Err("не удалось опустить фоновую сцену под окно показа".into());
+                    }
                     crate::jlog!(
                         "[PptHost] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=stage_below_show stage={stage:#x}"
                     );
                 }
             }
+            // Повторная фактическая проверка: успешный вызов SetWindowPos сам
+            // по себе не доказывает достигнутый порядок. Фон не должен
+            // перекрывать готовый показ; иначе Shown не подтверждается.
+            let stage_after = own_stage_window();
+            let stage_after_above =
+                stage_relevant(stage_after) && window_above(slideshow, stage_after);
+            if let Err(error) = confirm_zorder_pair(stage_relevant(stage_after), stage_after_above) {
+                crate::jlog!(
+                    "[PptHost] PPT_REVEAL_ZORDER_UNCONFIRMED gen={gen} hwnd={slideshow:#x} stage={stage_after:#x} visible={} topmost={}",
+                    IsWindowVisible(stage_after) != 0,
+                    GetWindowLongW(slideshow, -20) & 0x8 != 0
+                );
+                return Err(error.into());
+            }
             match confirm_slideshow_window(slideshow, self.powerpoint_pid(), target) {
                 Ok(()) => {
                     crate::jlog!(
-                        "[PptHost] PPT_REVEAL_CONFIRMED gen={gen} hwnd={slideshow:#x} visible=true"
+                        "[PptHost] PPT_REVEAL_CONFIRMED gen={gen} hwnd={slideshow:#x} visible=true stage_relevant={}",
+                        stage_relevant(stage_after)
                     );
                     Ok(())
                 }
@@ -3428,6 +3522,9 @@ mod bridge {
 
         fn set_local_show_released(&self, value: bool) {
             self.ctx.local_show_released.store(value, Ordering::SeqCst);
+            if value {
+                self.ctx.managed_hwnd.store(0, Ordering::SeqCst);
+            }
         }
 
         fn set_local_preview_released(&self, value: bool) {
@@ -3891,6 +3988,29 @@ mod bridge {
                 }
                 None => 0,
             };
+            if hwnd != 0 {
+                // COM может вернуть чужой/устаревший HWND, если процесс
+                // PowerPoint обслуживает несколько документов. Принимаем
+                // только окно своего процесса ожидаемого класса, иначе
+                // используем однозначный Win32-fallback или честно отказываем.
+                let mut owner = 0u32;
+                unsafe {
+                    super::GetWindowThreadProcessId(hwnd, &mut owner);
+                }
+                let mut class_buf = [0u16; 128];
+                let n = unsafe {
+                    super::GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32)
+                };
+                let class = String::from_utf16_lossy(&class_buf[..n.max(0) as usize]);
+                let expected_pid = self.ctx.pid.load(Ordering::SeqCst);
+                if let Err(error) = super::slideshow_identity_ok(&class, owner, expected_pid) {
+                    crate::jlog!(
+                        "[PptRuntime] PPT_WINDOW_IDENTITY_REJECTED gen={} hwnd={hwnd:#x} owner={owner} expected={expected_pid} class={class} reason={error}",
+                        self.sid
+                    );
+                    hwnd = 0;
+                }
+            }
             if hwnd != 0 && unsafe { IsWindow(hwnd) } == 0 { hwnd = 0; }
             if hwnd == 0 {
                 let pid = self.ctx.pid.load(Ordering::SeqCst);
@@ -3906,6 +4026,22 @@ mod bridge {
                     eprintln!("PPT HWND FALLBACK: recorded PID={pid}, HWND={hwnd}");
                     if hwnd == 0 { super::diagnose_slideshow_windows(pid); }
                 }
+            }
+            if hwnd != 0 {
+                self.ctx.managed_hwnd.store(hwnd, Ordering::SeqCst);
+                crate::jlog!(
+                    "[PptRuntime] PPT_WINDOW_IDENTITY_CONFIRMED gen={} hwnd={hwnd:#x} pid={} file={}",
+                    self.sid,
+                    self.ctx.pid.load(Ordering::SeqCst),
+                    self.doc_name
+                );
+            } else {
+                crate::jlog!(
+                    "[PptRuntime] PPT_WINDOW_IDENTITY_AMBIGUOUS gen={} pid={} file={}",
+                    self.sid,
+                    self.ctx.pid.load(Ordering::SeqCst),
+                    self.doc_name
+                );
             }
             // Встроенный Controller скрывает сырой slideshow до SetParent;
             // Native/полноэкранный только опускает его за сцену.
