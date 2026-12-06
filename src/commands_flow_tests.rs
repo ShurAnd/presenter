@@ -640,8 +640,9 @@ fn initial_fullscreen_focus_requires_stable_foreground() {
 }
 
 #[test]
-fn new_local_pptx_starts_embedded_without_waiting_for_stage() {
+fn windowed_local_pptx_starts_without_background_stage() {
     let mut a = test_app();
+    a.cfg.windowed = true;
     a.session.items.push(Item {
         id: 960,
         name: "new.pptx".into(),
@@ -655,7 +656,7 @@ fn new_local_pptx_starts_embedded_without_waiting_for_stage() {
         linked: Vec::new(),
     });
     a.apply(Cmd::Open { id: 960 });
-    assert!(!a.stage.visible, "встроенному PowerPoint фоновая сцена не нужна");
+    assert!(!a.stage.visible, "оконному PowerPoint фоновая сцена не нужна");
     assert!(matches!(stage8_ppt_info(&a).phase, PptPhase::PreparingBackground));
     let ctx = a.ctx.clone();
     a.tick_ppt(&ctx);
@@ -4742,38 +4743,43 @@ fn stage898_local_coordinator_receives_click_only_for_current_slide() {
     assert_eq!(local.current_click_count, None);
 }
 
+
 #[test]
-fn stage51_local_goto_uses_checked_operation_and_waits_for_actual_position() {
+fn remote_group_navigation_updates_target_without_local_slideshow() {
     let mut a = test_app();
-    stage8_ppt(&mut a, 30);
-    let gen = a.session.show_gen;
-    if let Some(ShowKind::Ppt(ppt)) = a.session.show.as_mut().map(|show| &mut show.kind) {
-        ppt.phase = PptPhase::Shown;
-    }
-    a.show_control.start(1, stage51_group_file(), vec![stage51_local_seed(gen)]);
-    a.ppt.pos = Some((gen, 1, 10));
-    a.show_control_tick();
-    a.act(Cmd::GoTo { page: 1 });
-    assert_eq!(a.show_control.active().unwrap().target_slide, 2);
-    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
-    let operation = local.pending.as_ref().expect("локальная цель сохранена").operation_id;
-    // В тестовом Host COM-поколение не открыто, поэтому проверяемый запрос
-    // завершается ошибкой, а не обычным неподтверждённым goto.
-    assert!(local.pending.as_ref().unwrap().error.is_some());
-    a.ppt.goto_in_flight = Some((gen, operation));
-    stage8_out(&mut a, Out::Ppt {
-        gen,
-        ev: ppt::PptEvent::GotoCompleted { request_id: operation, result: Ok(()) },
-    });
-    assert!(a.ppt.goto_in_flight.is_none(), "GotoCompleted освобождает только свой запрос");
-    assert!(a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET]
-        .pending.as_ref().is_some_and(|pending| pending.operation_id == operation),
-        "успех COM ещё не подтверждает фактическую позицию");
-    a.ppt.pos = Some((gen, 2, 10));
-    a.show_control_tick();
-    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
-    assert!(local.pending.is_none());
-    assert_eq!(local.current_position.and_then(crate::material::ShowPosition::index), Some(2));
+    a.show_control.start(
+        1,
+        stage51_group_file(),
+        vec![show_coordinator::ParticipantSeed {
+            agent_id: "agent-a".into(),
+            session_id: 1,
+            show_id: 77,
+            slide_sync: true,
+            chairman_control: false,
+            raster_show: false,
+            chairman_ack: false,
+        }],
+    );
+    let mut status = fleet::protocol::PresentationStatus::idle();
+    status.session_id = 1;
+    status.show_id = 77;
+    status.phase = fleet::protocol::PresentationPhase::Shown;
+    status.file = Some(stage51_group_file());
+    status.current_slide = Some(1);
+    status.total_slides = Some(10);
+    a.show_control.on_status("agent-a", &status, Instant::now());
+    a.show_next();
+    let active = a.show_control.active().unwrap();
+    assert_eq!(active.target_slide.index(), Some(2));
+    assert_eq!(
+        active.participants["agent-a"]
+            .pending
+            .as_ref()
+            .map(|pending| pending.target_slide),
+        Some(2),
+        "удалённый Agent получает цель без локального GotoCompleted"
+    );
+    assert!(a.session.show.is_none(), "Controller не открывает локальный показ");
 }
 
 #[test]

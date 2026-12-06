@@ -795,7 +795,8 @@ impl App {
                     }).unwrap_or_else(|| "Показ не запущен".into());
                 ui.add(egui::Label::new(RichText::new(summary).color(if active { ui_ink() } else { ui_muted() })).truncate());
                 if selected.is_some() && ui.add(cbutton("Показать локально", BLUE)).clicked() {
-                    self.act(Cmd::Open { id: selected.unwrap().id });
+                    let id = selected.unwrap().id;
+                    self.launch_material_from_list(id);
                 }
                 if active {
                     if ui.add(cbutton("Закрыть локальный", RED)).clicked() {
@@ -894,7 +895,8 @@ impl App {
             }
             let sel = self.ui.selected.and_then(|id| view.items.iter().find(|i| i.id == id)).filter(|i| i.ready);
             if ui.add_enabled(sel.is_some(), cbutton("▶ Показать", if sel.is_some() { BLUE } else { GRAY })).clicked() {
-                self.act(Cmd::Open { id: sel.unwrap().id });
+                let id = sel.unwrap().id;
+                self.launch_material_from_list(id);
             }
             if let Some(v) = &view.video {
                 let (t, c) = match v.state {
@@ -1450,13 +1452,19 @@ impl App {
                 });
             self.handle_presentation_arrows(ctx);
             for cmd in nav_keys(ctx, view, group_active) {
-                self.act(cmd);
+                match cmd {
+                    Cmd::Open { id } if self.mode == crate::fleet::AppMode::Controller => {
+                        self.ui.selected = Some(id);
+                        self.fleet_open_selected_presentation();
+                    }
+                    _ => self.act(cmd),
+                }
             }
         }
         let digits = if self.cfg.keyboard { digits } else { String::new() };
         if !self.goto_typed(&digits, enter, view) && enter {
             if let Some(id) = self.ui.selected {
-                self.act(Cmd::Open { id });
+                self.launch_material_from_list(id);
             }
         }
     }

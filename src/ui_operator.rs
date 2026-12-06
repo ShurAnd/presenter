@@ -5135,7 +5135,11 @@ mod tests {
         };
         app.pptx_analysis.set_ready(505, path, "a", analysis);
         let readiness = app.operator_material_readiness(505).unwrap();
-        assert_eq!((readiness.ready, readiness.total), (1, 1));
+        assert_eq!(
+            (readiness.ready, readiness.total),
+            (0, 0),
+            "Controller больше не учитывается как демонстрационное устройство"
+        );
         app.apply(Cmd::Open { id: 505 });
         assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(505));
         assert_eq!(

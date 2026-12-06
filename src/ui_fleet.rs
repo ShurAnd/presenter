@@ -3843,15 +3843,15 @@ impl App {
         }
     }
 
-    /// Двойной клик по материалу: выбранные удалённые устройства запускают
-    /// группу, иначе используется обычный локальный показ. Ошибка группы не
-    /// откатывается скрытно в локальный запуск.
+    /// Двойной клик по материалу: Controller запускает выбранные устройства,
+    /// Classic/Agent — обычный локальный показ. Скрытого локального запуска
+    /// в Controller больше нет.
     pub(crate) fn launch_material_from_list(&mut self, id: u64) {
         self.ui.selected = Some(id);
-        if self.show_control.selected_targets().is_empty() {
-            self.act(Cmd::Open { id });
-        } else {
+        if self.mode == fleet::AppMode::Controller {
             self.fleet_open_selected_presentation();
+        } else {
+            self.act(Cmd::Open { id });
         }
     }
 
@@ -7049,7 +7049,7 @@ mod tests {
         assert_eq!(active.target_click, None, "шаг не применяется автоматически");
         assert_eq!(active.restore_click, Some(4), "сохранённый шаг ждёт оператора");
         assert_eq!(active.total_slides, Some(10));
-        assert_eq!(active.participants.len(), 2);
+        assert_eq!(active.participants.len(), 1);
         assert_eq!(
             active.participants["agent-a"].show_id,
             701,
