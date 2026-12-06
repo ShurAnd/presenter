@@ -289,7 +289,7 @@ PowerPoint по командам Controller.
   Версия 3.2.0, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1
   сохранены. Целевые проверки: **915 PASS, 25 ignored, 0 FAIL** без полного
   прогона. Release: **81 543 680 байт**, SHA-256
-  `FF4DB1A56717459E4978AF62E0AFC6B5AE2346AC863449CA3380B0AFB711C82C`, дата 2026-12-06 19:39:26. Реальная
+  `407CD44AB6490BC0389C44AFB141077C95D3A60FE296F41C06DCBBEEF2FB21F3`, дата 2026-12-06 19:42:38. Реальная
   визуальная/физическая приёмка — **SKIP**. Подробности —
   `docs/design/STAGE8_11_FIX6_PROGRESS.md`.
 - Пакет №6 FIX №6.5.2 стабилизирует рабочее место Controller: основные
