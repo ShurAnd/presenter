@@ -624,10 +624,12 @@ impl App {
             self.operator_runtime.visibility_retry_at = None;
             self.operator_runtime.last_visibility_reassert = None;
             self.operator_runtime_apply_visibility(visible);
+            // Пока VisibilityConfirmed не получен, это только запрошенное
+            // намерение, а не подтверждённое состояние окна.
             self.ui.status = if visible {
-                "Окно оператора показано".into()
+                "Показ окна оператора…".into()
             } else {
-                "Окно оператора скрыто; самостоятельный показ продолжается".into()
+                "Скрытие окна оператора…".into()
             };
             return;
         }
@@ -657,7 +659,7 @@ impl App {
                 self.operator_runtime.visibility_retry_at = None;
                 self.operator_runtime.last_visibility_reassert = None;
                 self.operator_runtime_apply_visibility(false);
-                self.ui.status = "Окно оператора скрыто; показ и группа продолжаются".into();
+                self.ui.status = "Скрытие окна оператора…".into();
                 jlog!("[OperatorRuntime] OPERATOR_WINDOW_HIDDEN source=button");
             }
             OperatorRuntimeState::Hidden => {
@@ -673,7 +675,7 @@ impl App {
                 self.operator_runtime.last_visibility_reassert = None;
                 self.operator_runtime_apply_visibility(true);
                 self.operator_runtime_check_lost_window();
-                self.ui.status = "Окно оператора показано".into();
+                self.ui.status = "Показ окна оператора…".into();
                 jlog!("[OperatorRuntime] OPERATOR_WINDOW_SHOWN source=button");
             }
             OperatorRuntimeState::Failed
@@ -2543,6 +2545,14 @@ impl App {
                             };
                         }
                         self.operator_runtime.error = None;
+                        // Только фактическое подтверждение меняет рабочую
+                        // подпись; постановка Hide/Show в очередь успехом не
+                        // считается.
+                        self.ui.status = if *visible {
+                            "Окно оператора показано".into()
+                        } else {
+                            "Окно оператора скрыто".into()
+                        };
                     }
                     Err(error) => {
                         // Ошибка одной операции Hide/Show не доказывает
