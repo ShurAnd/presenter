@@ -154,6 +154,8 @@ struct GotoRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GotoFlight {
     request: GotoRequest,
+    /// Внутренний id COM-вызова (не Controller operation_id).
+    request_id: u64,
     com_gen: u64,
     /// Фактический ClickIndex в момент отправки COM-шага. Нужен, чтобы
     /// отличить продолжение последовательности от повторного шага без прогресса.
@@ -326,6 +328,10 @@ pub(crate) struct AgentShow {
     /// Освобождения прежних показов, которые нельзя потерять при слиянии watch.
     releases: Vec<PresentationStatus>,
     com_seq: u64,
+    /// Внутренний идентификатор COM-вызова перехода. Он отличается от
+    /// Controller operation_id, чтобы поздний GotoCompleted одного шага не
+    /// подтвердил следующий шаг последовательности.
+    goto_request_seq: u64,
     status: PresentationStatus,
     dirty: bool,
     stopping: bool,
@@ -892,6 +898,7 @@ impl AgentShow {
             raster_wait_deadline: Instant::now(),
             releases: Vec::new(),
             com_seq: 0,
+            goto_request_seq: 0,
             status: PresentationStatus::idle(),
             dirty: true,
             stopping: false,
@@ -3398,6 +3405,19 @@ impl AgentShow {
             self.goto_in_flight = None;
         }
         match event {
+            ppt::PptEvent::WindowChanged { old, hwnd } => {
+                if let Some(current) = self.current.as_mut().filter(|current| {
+                    current.com_gen == gen && !current.closing
+                }) {
+                    current.hwnd = hwnd;
+                    ppt::set_show_hwnd(hwnd);
+                    self.dirty = true;
+                    jlog!(
+                        "[AgentShow] PPT_HWND_REPLACED gen={gen} old_hwnd={old:#x} hwnd={hwnd:#x} show={}",
+                        current.show_id
+                    );
+                }
+            }
             ppt::PptEvent::Ready(total, hwnd) => {
                 if let Some(current) = self.current.as_mut().filter(|current| current.com_gen == gen) {
                     current.hwnd = hwnd;
@@ -3673,9 +3693,14 @@ impl AgentShow {
         }
     }
 
+    fn next_goto_request_id(&mut self) -> u64 {
+        self.goto_request_seq = self.goto_request_seq.wrapping_add(1).max(1);
+        self.goto_request_seq
+    }
+
     fn goto_completed(&mut self, gen: u64, request_id: u64, result: Result<(), String>) {
         if !self.goto_in_flight.is_some_and(|flight| {
-            flight.com_gen == gen && flight.request.operation_id == request_id
+            flight.com_gen == gen && flight.request_id == request_id
         }) {
             return;
         }
@@ -3801,6 +3826,7 @@ impl AgentShow {
             return;
         }
         let Some(request) = self.desired_goto else { return };
+        let com_request_id = self.next_goto_request_id();
         let Some(current) = self.current.as_ref() else { return };
         if current.kind == MaterialKind::Pdf {
             if current.closing || self.status.phase != PresentationPhase::Shown || current.show_id != request.show_id {
@@ -3836,14 +3862,14 @@ impl AgentShow {
         let result = match request.click {
             Some(click) => self.host.goto_click_checked(
                 current.com_gen,
-                request.operation_id,
+                com_request_id,
                 request.slide as usize,
                 click,
                 request.absolute
             ),
             None => self.host.goto_checked(
                 current.com_gen,
-                request.operation_id,
+                com_request_id,
                 request.slide as usize
             )
         };
@@ -3851,6 +3877,7 @@ impl AgentShow {
             Ok(()) => {
                 self.goto_in_flight = Some(GotoFlight {
                     request,
+                    request_id: com_request_id,
                     com_gen: current.com_gen,
                     started_click: self.status.click_index,
                     deadline: now + GOTO_CONFIRM_TIMEOUT,
@@ -4872,6 +4899,37 @@ mod tests {
     }
 
     #[test]
+    fn window_changed_updates_only_matching_runtime_hwnd() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.hwnd = 401;
+        presentation.phase = PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.ppt_event(
+            10,
+            ppt::PptEvent::WindowChanged {
+                old: 401,
+                hwnd: 402,
+            },
+        );
+        assert_eq!(show.current.as_ref().unwrap().hwnd, 402);
+        show.ppt_event(
+            11,
+            ppt::PptEvent::WindowChanged {
+                old: 402,
+                hwnd: 403,
+            },
+        );
+        assert_eq!(
+            show.current.as_ref().unwrap().hwnd,
+            402,
+            "чужое поколение не меняет HWND текущего runtime"
+        );
+    }
+
+    #[test]
     fn close_during_start_waits_for_actual_closed_event() {
         let mut show = empty_show();
         let mut presentation = current(1, 10, file("a.pptx", 'a'));
@@ -5120,6 +5178,7 @@ mod tests {
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
         let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None, absolute: false };
         show.goto_in_flight = Some(GotoFlight {
+            request_id: request.operation_id,
             request,
             com_gen: 10,
             started_click: None,
@@ -5154,6 +5213,7 @@ mod tests {
             absolute: false,
         };
         show.goto_in_flight = Some(GotoFlight {
+            request_id: request.operation_id,
             request,
             com_gen: 10,
             started_click: None,
@@ -5188,6 +5248,7 @@ mod tests {
         };
         for actual in 1..=4 {
             show.goto_in_flight = Some(GotoFlight {
+                request_id: 44,
                 request,
                 com_gen: 10,
                 started_click: Some(actual - 1),
@@ -5234,6 +5295,7 @@ mod tests {
             absolute: false,
         };
         show.goto_in_flight = Some(GotoFlight {
+            request_id: 44,
             request: old,
             com_gen: 10,
             started_click: Some(0),
@@ -5269,6 +5331,7 @@ mod tests {
             absolute: false,
         };
         show.goto_in_flight = Some(GotoFlight {
+            request_id: request.operation_id,
             request,
             com_gen: 10,
             started_click: Some(1),
@@ -5664,6 +5727,7 @@ mod tests {
         show.update_position(10, 5, 10);
         assert!(show.chairman_navigation().is_none(), "команда Controller не событие");
         show.goto_in_flight = Some(GotoFlight {
+            request_id: request.operation_id,
             request,
             com_gen: 10,
             started_click: None,
@@ -5740,6 +5804,7 @@ mod tests {
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
         let request = GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None, absolute: false };
         show.goto_in_flight = Some(GotoFlight {
+            request_id: request.operation_id,
             request,
             com_gen: 10,
             started_click: None,
@@ -5762,6 +5827,7 @@ mod tests {
         show.current = Some(current(2, 20, file("b.pptx", 'b')));
         show.status.operation_id = 200;
         show.goto_in_flight = Some(GotoFlight {
+            request_id: 44,
             request: GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None, absolute: false },
             com_gen: 10,
             started_click: None,

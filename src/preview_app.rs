@@ -267,8 +267,6 @@ impl App {
             local_ppt,
             visual_without_com,
         ));
-        self.preview
-            .set_defer_optional_exports(self.show_control.operator_navigation_busy());
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
         // Raster готовится только для фактического Raster-участника активной

@@ -1254,6 +1254,7 @@ impl PreviewEngine {
 
     /// Отложить COM-экспорт необязательных превью на время навигации.
     /// Обязательный Raster и изображения без COM не затрагиваются.
+    #[allow(dead_code)] // зарезервировано для будущего операторского окна
     pub fn set_defer_optional_exports(&mut self, defer: bool) {
         if self.defer_optional_exports != defer {
             self.defer_optional_exports = defer;

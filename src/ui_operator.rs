@@ -4070,40 +4070,6 @@ mod tests {
         handles
     }
 
-    fn start_video_group_with_local(
-        app: &mut App,
-        agents: &[&str],
-        local_show: u64,
-    ) -> Vec<(String, u64)> {
-        let mut seeds: Vec<ParticipantSeed> = agents
-            .iter()
-            .enumerate()
-            .map(|(index, agent)| ParticipantSeed {
-                agent_id: (*agent).into(),
-                session_id: 1,
-                show_id: 200 + index as u64,
-                slide_sync: true,
-                chairman_control: false,
-                raster_show: false,
-                chairman_ack: false,
-            })
-            .collect();
-        seeds.push(ParticipantSeed {
-            agent_id: LOCAL_TARGET.into(),
-            session_id: 0,
-            show_id: local_show,
-            slide_sync: true,
-            chairman_control: false,
-            raster_show: false,
-            chairman_ack: false,
-        });
-        let handles = seeds
-            .iter()
-            .map(|seed| (seed.agent_id.clone(), seed.show_id))
-            .collect();
-        let _ = app.show_control.start(7, video_meta(), seeds);
-        handles
-    }
 
     #[allow(clippy::too_many_arguments)]
     fn send_video_status(
@@ -5166,8 +5132,8 @@ mod tests {
             600,
             crate::fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "photo.png".into() },
             vec![show_coordinator::ParticipantSeed {
-                agent_id: show_coordinator::LOCAL_TARGET.into(),
-                session_id: 0,
+                agent_id: "agent-a".into(),
+                session_id: 1,
                 show_id: 600,
                 slide_sync: true,
             chairman_control: false, raster_show: false, chairman_ack: false,
@@ -5364,58 +5330,6 @@ mod tests {
     }
 
     #[test]
-    fn local_video_status_is_used_without_treating_shown_as_playing() {
-        let mut app = app();
-        app.session.items.push(Item {
-            id: 1,
-            name: "clip.mp4".into(),
-            kind: "ВИДЕО".into(),
-            src: std::path::PathBuf::from("clip.mp4"),
-            pdf: None,
-            pages: 1,
-            status: Status::Ready,
-            slides: None,
-            repeat: false,
-            linked: Vec::new(),
-        });
-        let handles = start_video_group_with_local(&mut app, &["agent-a"], 50);
-        let (a, a_show) = &handles[0];
-        send_video_status(&mut app, a, *a_show, 1, VideoPhase::Ready, Some(false));
-        let local_status = |state: VideoPhase, confirmed: Option<bool>| VideoStatus {
-            generation: 50,
-            material_sha256: SHA.into(),
-            state,
-            duration: Some(10.0),
-            position: Some(1.0),
-            muted_desired: confirmed == Some(true),
-            muted_confirmed: confirmed,
-            mute_error: None,
-            playback_error: None,
-        };
-        app.show_control
-            .on_local_video_status(50, local_status(VideoPhase::Ready, Some(false)));
-        let group = app.operator_group_view().unwrap();
-        let local = group.participants.iter().find(|p| p.agent_id == LOCAL_TARGET).unwrap();
-        assert_eq!(video_participant_state(local), Some(VideoPhase::Ready));
-        assert!(video_can_start(&group));
-        app.show_control
-            .on_local_video_status(50, local_status(VideoPhase::Playing, Some(false)));
-        let group = app.operator_group_view().unwrap();
-        assert!(video_can_pause(&group));
-        app.show_control
-            .on_local_video_status(50, local_status(VideoPhase::Stopped, Some(false)));
-        let group = app.operator_group_view().unwrap();
-        let local = group.participants.iter().find(|p| p.agent_id == LOCAL_TARGET).unwrap();
-        assert_eq!(video_participant_state(local), Some(VideoPhase::Stopped));
-        assert!(video_can_start(&group), "Stopped остаётся готовым к новому запуску");
-        app.show_control
-            .on_local_video_status(50, local_status(VideoPhase::Ended, Some(false)));
-        let group = app.operator_group_view().unwrap();
-        let local = group.participants.iter().find(|p| p.agent_id == LOCAL_TARGET).unwrap();
-        assert_eq!(video_phase_label(video_participant_state(local).unwrap()), "Видео завершено");
-    }
-
-    #[test]
     fn video_hotkey_space_consumes_one_group_action() {
         let mut app = app();
         let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
@@ -5461,85 +5375,6 @@ mod tests {
         assert!(!app.show_control.active().unwrap().closing);
         assert!(app.fleet_close_presentations());
         assert!(app.show_control.active().unwrap().closing);
-    }
-
-    #[test]
-    fn independent_local_video_is_not_controlled_by_group() {
-        let mut app = app();
-        let handles = start_video_group_with_local(&mut app, &["agent-a"], 50);
-        let _ = handles;
-        app.session.show_gen = 77;
-        app.session.show = Some(Show {
-            id: 1,
-            page: 0,
-            pages: 1,
-            gen: 77,
-            kind: ShowKind::Video(VideoShow {
-                player: video::mock_for_tests(),
-                hwnd: None,
-                state: VideoState::Armed,
-                phase: VideoPhase::Ready,
-                pos: 0.0,
-                dur: 10.0,
-                muted_desired: false,
-                muted_confirmed: Some(false),
-                mute_error: None,
-                playback_error: None,
-            }),
-            opened: Instant::now(),
-            zoom: 1.0,
-            center: (0.5, 0.5),
-        });
-        app.apply_local_video_control(VideoControl::Start);
-        assert!(app.ui.status.contains("не принадлежит активной группе"));
-    }
-
-    #[test]
-    fn local_group_video_close_waits_for_confirmed_closed() {
-        let mut app = app();
-        app.session.items.push(Item {
-            id: 1,
-            name: "clip.mp4".into(),
-            kind: "ВИДЕО".into(),
-            src: std::path::PathBuf::from("clip.mp4"),
-            pdf: None,
-            pages: 1,
-            status: Status::Ready,
-            slides: None,
-            repeat: false,
-            linked: Vec::new(),
-        });
-        let handles = start_video_group_with_local(&mut app, &[], 50);
-        assert_eq!(handles[0].1, 50);
-        app.session.show_gen = 50;
-        app.session.show = Some(Show {
-            id: 1,
-            page: 0,
-            pages: 1,
-            gen: 50,
-            kind: ShowKind::Video(VideoShow {
-                player: video::mock_for_tests(),
-                hwnd: None,
-                state: VideoState::Armed,
-                phase: VideoPhase::Ready,
-                pos: 0.0,
-                dur: 10.0,
-                muted_desired: false,
-                muted_confirmed: Some(false),
-                mute_error: None,
-                playback_error: None,
-            }),
-            opened: Instant::now(),
-            zoom: 1.0,
-            center: (0.5, 0.5),
-        });
-        assert!(app.local_group_video_gen().is_some());
-        app.close_show();
-        assert_eq!(app.local_video_closing.len(), 1, "локальное видео ждёт Closed");
-        assert!(app.show_control.active().is_some(), "группа ещё не подтвердила освобождение");
-        app.local_video_closed(50);
-        assert!(app.local_video_closing.is_empty());
-        assert!(app.show_control.active().is_none(), "после Closed группа завершается");
     }
 
     #[test]

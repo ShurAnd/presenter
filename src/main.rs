@@ -471,22 +471,6 @@ struct VideoShow {
     playback_error: Option<String>,
 }
 
-impl VideoShow {
-    fn protocol_status(&self, generation: u64, material_sha256: &str) -> crate::fleet::protocol::VideoStatus {
-        crate::fleet::protocol::VideoStatus {
-            generation,
-            material_sha256: material_sha256.to_string(),
-            state: self.phase,
-            duration: (self.dur > 0.0).then_some(self.dur),
-            position: (self.dur > 0.0 || self.pos > 0.0).then_some(self.pos),
-            muted_desired: self.muted_desired,
-            muted_confirmed: self.muted_confirmed,
-            mute_error: self.mute_error.clone(),
-            playback_error: self.playback_error.clone(),
-        }
-    }
-}
-
 /// Показ PowerPoint запускается за сценой и выходит на экран, только когда готов.
 struct PptShow {
     phase: PptPhase,
@@ -879,8 +863,6 @@ struct PptState {
     pos: Option<(u64, u32, u32)>,
     /// 6.7.2/8.9.8: фактический шаг анимации, привязанный к поколению и слайду.
     click: Option<PptClickState>,
-    /// 6.7.3: ограничение частоты опроса встроенного медиа.
-    media_polled: Instant,
     /// Проверяемый локальный переход, ожидающий `GotoCompleted`.
     goto_in_flight: Option<(u64, u64)>,
     /// Когда потеря фокуса впервые замечена (для подтверждения ~300 мс).
@@ -1307,7 +1289,6 @@ impl App {
                 closed_gens: HashSet::new(),
                 pos: None,
                 click: None,
-                media_polled: Instant::now(),
                 goto_in_flight: None,
                 lost_since: None,
                 focus_ok_since: None,

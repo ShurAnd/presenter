@@ -735,16 +735,8 @@ impl App {
 
     /// Завершение уже освобождённого показа: прежняя логика close_show без detach.
     fn finalize_show_close(&mut self) {
-        // Принадлежность локального показа группе проверяется до снятия
-        // session.show: посторонний материал группа не закрывает и не завершает.
-        let group_local_gen = self.local_group_runtime_gen();
-        let group_closing = self.show_control.active().is_some_and(|active| active.closing);
         if let Some(s) = self.session.show.take() {
-            let was_group_local = group_local_gen == Some(s.gen);
-            let was_retired_local = self.show_control.has_retired_local(s.gen);
             if s.is_ppt() {
-                let release_pending = self.ppt.opened_gens.contains(&s.gen)
-                    && !self.ppt.closed_gens.contains(&s.gen);
                 // Сцена лежит прямо под слайд-шоу, поэтому при его закрытии сразу виден фон.
                 self.ppt.host.close_generation(s.gen);
                 // Незавершённая активация относилась к закрытому показу: признак занятости
@@ -755,30 +747,9 @@ impl App {
                 // Окно слайд-шоу исчезло — сцена должна заново забрать фокус.
                 self.stage.sent = None;
                 self.ctx.request_repaint();
-                if was_group_local {
-                    if !release_pending {
-                        if group_closing {
-                            // COM ещё не открывал документ либо закрытие
-                            // уже подтверждено.
-                            self.show_control.confirm_local_closed(s.gen);
-                        } else {
-                            // Локальный участник завершён сам, удалённая
-                            // группа продолжает показ.
-                            self.show_control.local_ended(s.gen);
-                        }
-                    } else if !group_closing {
-                        // A заменяется другим материалом/B до Closed A:
-                        // сохраняем A в retired, новый показ не закрываем.
-                        self.show_control.local_replaced();
-                    }
-                } else if was_retired_local && !release_pending {
-                    // Прежний локальный показ, заменённый новым материалом.
-                    self.show_control.confirm_local_closed(s.gen);
-                }
             } else if matches!(s.kind, ShowKind::Video(_)) {
-                // Даже независимое локальное видео удерживаем до Closed: пока HWND
-                // жив, сцена остаётся под ним. Для группы тот же элемент подтверждает
-                // завершение участника через существующий local_video_closed.
+                // Независимое локальное видео удерживаем до Closed: пока HWND
+                // жив, сцена остаётся под ним.
                 let ShowKind::Video(v) = s.kind else { unreachable!() };
                 let already_closed = v.phase == crate::fleet::protocol::VideoPhase::Closed;
                 v.player.close();
@@ -786,14 +757,6 @@ impl App {
                 if already_closed {
                     self.local_video_closed(s.gen);
                 }
-            } else if was_group_local {
-                if group_closing {
-                    self.show_control.confirm_local_closed(s.gen);
-                } else {
-                    self.show_control.local_ended(s.gen);
-                }
-            } else if was_retired_local {
-                self.show_control.confirm_local_closed(s.gen);
             }
             self.ppt.goto_in_flight = None;
             self.ppt.pos = None;
@@ -1785,12 +1748,10 @@ impl App {
                                 if self.ppt.goto_in_flight.is_some_and(|(flight_gen, _)| flight_gen == gen) {
                                     self.ppt.goto_in_flight = None;
                                 }
-                                self.local_group_closed(gen);
                             }
-                            ppt::PptEvent::GotoCompleted { request_id, result } => {
+                            ppt::PptEvent::GotoCompleted { request_id, result: _ } => {
                                 if self.ppt.goto_in_flight == Some((gen, request_id)) {
                                     self.ppt.goto_in_flight = None;
-                                    self.show_control.on_local_goto_result(gen, request_id, result);
                                 }
                             }
                             ppt::PptEvent::CloseFailed(error) => {
@@ -1816,6 +1777,19 @@ impl App {
                                 | ppt::PptEvent::GotoCompleted { .. }
                         );
                         match ev {
+                            ppt::PptEvent::WindowChanged { old, hwnd } => {
+                                if let Some(ShowKind::Ppt(p)) =
+                                    self.session.show.as_mut().map(|show| &mut show.kind)
+                                {
+                                    p.hwnd = hwnd;
+                                }
+                                ppt::set_show_hwnd(hwnd);
+                                self.stage.sent = None;
+                                self.ctx.request_repaint();
+                                jlog!(
+                                    "[PptRuntime] PPT_HWND_REPLACED gen={gen} old_hwnd={old:#x} hwnd={hwnd:#x} runtime=local"
+                                );
+                            }
                             ppt::PptEvent::Ready(total, hwnd) => {
                                 if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
                                     jlog!("[PptRuntime] REATTACH_BLOCKED gen={gen} event=Ready hwnd={hwnd:#x}");
@@ -2010,7 +1984,7 @@ impl App {
                                     }
                                 }
                             }
-                            ppt::PptEvent::GotoCompleted { request_id, result } => {
+                            ppt::PptEvent::GotoCompleted { request_id, result: _ } => {
                                 if self.ppt.goto_in_flight == Some((gen, request_id)) {
                                     self.ppt.goto_in_flight = None;
                                 }
@@ -2018,10 +1992,6 @@ impl App {
                                     jlog!("[PptRuntime] REATTACH_BLOCKED gen={gen} event=GotoCompleted request={request_id}");
                                     continue;
                                 }
-                                let operator_result = result.clone();
-                                self.show_control.on_local_goto_result(gen, request_id, result);
-                                self.show_control
-                                    .on_operator_goto_result(gen, request_id, operator_result);
                             }
                             ppt::PptEvent::Closed => {
                                 jlog!("[PptLaunch] gen={gen} CloseCompleted");
@@ -2123,18 +2093,8 @@ impl App {
                 }
                 Out::Health(h) => self.net.local_health = Some(h),
                 Out::Video { gen, ev } => {
-                    let group_local = self.local_group_runtime_gen() == Some(gen);
-                    let group_sha = group_local
-                        .then(|| {
-                            self.show_control
-                                .active()
-                                .map(|active| active.material.sha256.clone())
-                        })
-                        .flatten();
                     let Some(s) = self.session.show.as_mut().filter(|s| s.gen == gen) else {
                         if matches!(ev, video::VideoEvent::Closed) {
-                            // Освобождение локального участника группы: только
-                            // фактический Closed снимает ожидание закрытия.
                             self.local_video_closed(gen);
                         }
                         continue;
@@ -2195,14 +2155,6 @@ impl App {
                         video::VideoEvent::Error(e) => {
                             v.phase = VideoPhase::Failed;
                             v.playback_error = Some(e.clone());
-                            if let Some(sha) = group_sha.as_deref() {
-                                // Статус ошибки отправляем до удаления show:
-                                // групповой видеопульт не должен потерять причину.
-                                self.show_control.on_local_video_status(
-                                    gen,
-                                    v.protocol_status(gen, sha),
-                                );
-                            }
                             self.close_show();
                             self.ui.status = format!("Видео: {e}");
                             self.session.dirty = true;

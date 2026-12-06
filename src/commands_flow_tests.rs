@@ -79,7 +79,6 @@ pub(crate) fn test_app() -> App {
             closed_gens: HashSet::new(),
             pos: None,
             click: None,
-            media_polled: Instant::now(),
             goto_in_flight: None,
             lost_since: None,
             focus_ok_since: None,
@@ -2610,117 +2609,6 @@ fn stage642_local_video_mute_event_is_kept_for_group_status() {
 }
 
 #[test]
-fn stage642_local_video_group_tick_feeds_actual_status_to_coordinator() {
-    let mut a = test_app();
-    a.session.items.push(Item {
-        id: 1,
-        name: "clip.mp4".into(),
-        kind: "ВИДЕО".into(),
-        src: PathBuf::from("clip.mp4"),
-        pdf: None,
-        pages: 1,
-        status: Status::Ready,
-        slides: None,
-        repeat: false,
-        linked: Vec::new(),
-    });
-    stage8_video(&mut a, 1);
-    let gen = a.session.show_gen;
-    let plan = a.show_control.start(
-        700,
-        fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "clip.mp4".into() },
-        vec![show_coordinator::ParticipantSeed {
-            agent_id: show_coordinator::LOCAL_TARGET.into(),
-            session_id: 0,
-            show_id: gen,
-            slide_sync: true,
-            chairman_control: false,
-            raster_show: false,
-            chairman_ack: false,
-        }],
-    );
-    assert!(plan.close.is_empty());
-    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(10.0) });
-    a.show_control_tick();
-    let video = a.show_control.video_status(show_coordinator::LOCAL_TARGET).unwrap();
-    assert_eq!(video.state, fleet::protocol::VideoPhase::Ready);
-    assert_eq!(video.material_sha256, "a".repeat(64));
-    assert_eq!(
-        a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET].phase,
-        fleet::protocol::PresentationPhase::Shown
-    );
-    stage8_out(&mut a, Out::Video {
-        gen,
-        ev: video::VideoEvent::Mute {
-            desired: true,
-            confirmed: Some(true),
-            error: None,
-        },
-    });
-    a.show_control_tick();
-    let video = a.show_control.video_status(show_coordinator::LOCAL_TARGET).unwrap();
-    assert_eq!(video.muted_confirmed, Some(true));
-    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Stopped });
-    a.show_control_tick();
-    let video = a.show_control.video_status(show_coordinator::LOCAL_TARGET).unwrap();
-    assert_eq!(video.state, fleet::protocol::VideoPhase::Stopped);
-    assert!(a.show_control.active().is_some(), "Stop не завершает группу");
-    stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ended });
-    a.show_control_tick();
-    let video = a.show_control.video_status(show_coordinator::LOCAL_TARGET).unwrap();
-    assert_eq!(video.state, fleet::protocol::VideoPhase::Ended);
-    assert!(a.show_control.active().is_some(), "Ended не завершает группу");
-}
-
-#[test]
-fn stage642_local_video_group_commands_require_group_ownership() {
-    let mut a = test_app();
-    a.session.items.push(Item {
-        id: 1,
-        name: "clip.mp4".into(),
-        kind: "ВИДЕО".into(),
-        src: PathBuf::from("clip.mp4"),
-        pdf: None,
-        pages: 1,
-        status: Status::Ready,
-        slides: None,
-        repeat: false,
-        linked: Vec::new(),
-    });
-    stage8_video(&mut a, 1);
-    let gen = a.session.show_gen;
-    a.show_control.start(
-        700,
-        fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "clip.mp4".into() },
-        vec![show_coordinator::ParticipantSeed {
-            agent_id: show_coordinator::LOCAL_TARGET.into(),
-            session_id: 0,
-            show_id: gen,
-            slide_sync: true,
-            chairman_control: false,
-            raster_show: false,
-            chairman_ack: false,
-        }],
-    );
-    for control in [
-        fleet::protocol::VideoControl::Start,
-        fleet::protocol::VideoControl::Pause,
-        fleet::protocol::VideoControl::Resume,
-        fleet::protocol::VideoControl::Stop,
-        fleet::protocol::VideoControl::Restart,
-        fleet::protocol::VideoControl::SetMuted(true),
-    ] {
-        a.apply_local_video_control(control);
-        assert!(a.session.dirty);
-    }
-    // Другой локальный материал не получает групповые команды.
-    a.session.show.as_mut().unwrap().gen = gen + 1;
-    a.ui.status.clear();
-    a.apply_local_video_control(fleet::protocol::VideoControl::Pause);
-    assert!(a.ui.status.contains("не принадлежит активной группе"));
-}
-
-#[test]
 fn stage8_video_end_arms_again_without_closing_file() {
     let mut a = test_app(); stage8_video(&mut a, 22);
     let gen = a.session.show_gen;
@@ -4702,55 +4590,6 @@ fn stage51_local_home_end_outside_group_keep_previous_behavior() {
     assert_eq!(a.session.show.as_ref().unwrap().page, 0);
 }
 
-#[test]
-fn stage51_local_position_requires_com_and_does_not_trust_show_page_zero() {
-    let mut a = test_app();
-    stage8_ppt(&mut a, 29);
-    let gen = a.session.show_gen;
-    if let Some(ShowKind::Ppt(ppt)) = a.session.show.as_mut().map(|show| &mut show.kind) {
-        ppt.phase = PptPhase::Shown;
-    }
-    a.show_control.start(1, stage51_group_file(), vec![stage51_local_seed(gen)]);
-    a.show_control_tick();
-    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
-    assert_eq!(local.current_position, None, "Show.page=0 не считается слайдом 1");
-    a.ppt.pos = Some((gen, 1, 10));
-    a.show_control_tick();
-    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
-    assert_eq!(local.current_position.and_then(crate::material::ShowPosition::index), Some(1));
-    assert_eq!(local.phase, fleet::protocol::PresentationPhase::Shown);
-}
-
-#[test]
-fn stage898_local_coordinator_receives_click_only_for_current_slide() {
-    let mut a = test_app();
-    stage8_ppt(&mut a, 35);
-    let gen = a.session.show_gen;
-    if let Some(ShowKind::Ppt(ppt)) = a.session.show.as_mut().map(|show| &mut show.kind) {
-        ppt.phase = PptPhase::Shown;
-    }
-    a.show_control.start(1, stage51_group_file(), vec![stage51_local_seed(gen)]);
-    a.ppt.pos = Some((gen, 1, 2));
-    a.ppt.click = Some(PptClickState {
-        gen,
-        slide: 1,
-        index: Some(0),
-        count: Some(0)
-    });
-    a.show_control_tick();
-    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
-    assert_eq!(local.current_click, Some(0));
-    assert_eq!(local.current_click_count, Some(0));
-
-    // Слайд сменился, а событие Click нового слайда ещё не пришло: старый
-    // шаг не должен попасть в координатор как шаг слайда 2.
-    a.ppt.pos = Some((gen, 2, 2));
-    a.show_control_tick();
-    let local = &a.show_control.active().unwrap().participants[show_coordinator::LOCAL_TARGET];
-    assert_eq!(local.current_click, None);
-    assert_eq!(local.current_click_count, None);
-}
-
 
 #[test]
 fn remote_group_navigation_updates_target_without_local_slideshow() {
@@ -4790,51 +4629,6 @@ fn remote_group_navigation_updates_target_without_local_slideshow() {
     assert!(a.session.show.is_none(), "Controller не открывает локальный показ");
 }
 
-#[test]
-fn stage511_local_close_keeps_retired_a_until_closed_and_does_not_touch_b() {
-    let mut a = test_app();
-    stage8_ppt(&mut a, 31);
-    let gen_a = a.session.show_gen;
-    if let Some(ShowKind::Ppt(ppt)) = a.session.show.as_mut().map(|show| &mut show.kind) {
-        ppt.phase = PptPhase::Shown;
-    }
-    a.show_control.start(1, stage51_group_file(), vec![
-        stage51_remote_seed(),
-        stage51_local_seed(gen_a),
-    ]);
-    // COM Open был поставлен, но Closed ещё не подтверждён.
-    a.ppt.opened_gens.insert(gen_a);
-    a.ppt.pos = Some((gen_a, 1, 10));
-    a.show_control_tick();
-    a.close_show();
-    assert!(a.show_control.active().is_some(), "удалённая группа продолжает показ");
-    assert!(a.show_control.has_retired_local(gen_a), "A ждёт подтверждённого Closed");
-    assert!(a.session.show.is_none());
-
-    open_pdf(&mut a, 32, 5);
-    let gen_b = a.session.show_gen;
-    assert_ne!(gen_a, gen_b);
-    a.show_control_tick();
-    assert!(a.show_control.has_retired_local(gen_a), "позиция B не снимает учёт A");
-    assert_eq!(a.session.show.as_ref().map(|show| show.gen), Some(gen_b));
-
-    stage8_out(&mut a, Out::Ppt { gen: gen_a, ev: ppt::PptEvent::Closed });
-    assert!(!a.show_control.has_retired_local(gen_a), "поздний Closed A снимает только A");
-    assert_eq!(a.session.show.as_ref().map(|show| show.gen), Some(gen_b), "B не закрыт");
-}
-
-#[test]
-fn stage511_local_close_retry_target_is_the_unconfirmed_generation() {
-    let mut a = test_app();
-    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed(), stage51_local_seed(77)]);
-    a.ppt.opened_gens.insert(77);
-    a.show_control.local_replaced();
-    assert!(a.show_control.has_retired_local(77));
-    assert_eq!(a.show_control.local_close_target(), Some(77));
-    a.show_control.confirm_local_closed(77);
-    assert!(!a.show_control.has_retired_local(77));
-    assert_eq!(a.show_control.local_close_target(), None);
-}
 
 #[test]
 fn stage512_com_error_does_not_confirm_document_release() {
