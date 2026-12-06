@@ -13,6 +13,41 @@ const MAX_XML_NODES: usize = 200_000;
 const RELATIONSHIPS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const STRICT_RELATIONSHIPS_NS: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 
+#[allow(dead_code)] // полная модель достоверности используется по мере подключения runtime
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum AnimationConfidence {
+    #[default]
+    Unknown,
+    NoSequentialAnimations,
+    Estimated,
+    Preloaded,
+    RuntimeConfirmed,
+    Conflict,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SlideAnimationInfo {
+    pub slide: u32,
+    pub effect_count: usize,
+    /// Предполагаемое число последовательных нажатий Next. `None` — неизвестно.
+    pub estimated_steps: Option<u32>,
+    pub has_on_click: bool,
+    pub has_automatic: bool,
+    pub has_triggers: bool,
+    pub confidence: AnimationConfidence,
+}
+
+impl SlideAnimationInfo {
+    /// Значение для безопасной навигации: неизвестная сложная структура с
+    /// эффектами консервативно считается хотя бы одним шагом.
+    pub fn navigation_steps(&self) -> Option<u32> {
+        self.estimated_steps.or_else(|| {
+            (self.effect_count > 0 && self.confidence == AnimationConfidence::Unknown)
+                .then_some(1)
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PptxAnalysis {
     pub slide_count: usize,
@@ -25,6 +60,7 @@ pub(crate) struct PptxAnalysis {
     pub media_objects: Vec<MediaObject>,
     pub external_dependencies: Vec<ExternalDependency>,
     pub web_links: Vec<SlideTarget>,
+    pub slide_animations: BTreeMap<u32, SlideAnimationInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,6 +169,10 @@ impl PptxAnalysis {
 
     pub fn has_embedded_media(&self) -> bool {
         self.media_objects.iter().any(|object| object.embedded)
+    }
+
+    pub fn slide_animation(&self, slide: u32) -> Option<&SlideAnimationInfo> {
+        self.slide_animations.get(&slide)
     }
 
     #[cfg(test)]
@@ -861,17 +901,27 @@ pub(crate) fn resolve_local_target(source: &Path, target: &str) -> Result<PathBu
 }
 
 fn inspect_slide_dynamics(nodes: &[&XmlNode], slide: u32, analysis: &mut PptxAnalysis) {
+    let mut info = SlideAnimationInfo {
+        slide,
+        estimated_steps: Some(0),
+        confidence: AnimationConfidence::NoSequentialAnimations,
+        ..SlideAnimationInfo::default()
+    };
     let timing = nodes.iter().find(|node| node.name == "timing");
     if let Some(timing) = timing {
         let mut timing_nodes = Vec::new();
         timing.descendants(&mut timing_nodes);
-        let animated = timing_nodes.iter().any(|node| {
-            matches!(
-                node.name.as_str(),
-                "anim" | "animClr" | "animEffect" | "animMotion" | "animRot" | "animScale" | "cmd" | "set"
-            )
-        });
-        if animated {
+        let effect_count = timing_nodes
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node.name.as_str(),
+                    "anim" | "animClr" | "animEffect" | "animMotion" | "animRot" | "animScale" | "cmd" | "set"
+                )
+            })
+            .count();
+        info.effect_count = effect_count;
+        if effect_count > 0 {
             analysis.animation_slides.insert(slide);
         }
         for node in &timing_nodes {
@@ -881,25 +931,43 @@ fn inspect_slide_dynamics(nodes: &[&XmlNode], slide: u32, analysis: &mut PptxAna
             match node.attribute("evt").unwrap_or("") {
                 "onNext" | "onPrev" => {
                     analysis.stepped_animation_slides.insert(slide);
+                    info.has_on_click = true;
                 }
                 "onClick" => {
                     let mut targets = Vec::new();
                     node.descendants(&mut targets);
                     if targets.iter().any(|target| target.name == "spTgt") {
                         analysis.trigger_animation_slides.insert(slide);
+                        info.has_triggers = true;
                     } else if targets.iter().any(|target| target.name == "sldTgt") {
                         analysis.stepped_animation_slides.insert(slide);
+                        info.has_on_click = true;
                     }
                 }
                 "withPrev" | "afterPrev" | "onBegin" => {
                     analysis.automatic_animation_slides.insert(slide);
+                    info.has_automatic = true;
                 }
                 _ => {}
             }
         }
         inspect_automatic_conditions(timing, false, &mut analysis.automatic_animation_slides, slide);
+        info.has_automatic |= analysis.automatic_animation_slides.contains(&slide);
+        if effect_count > 0 {
+            info.estimated_steps = main_sequence_step_count(timing);
+            info.confidence = if info.estimated_steps.is_some() {
+                AnimationConfidence::Estimated
+            } else {
+                AnimationConfidence::Unknown
+            };
+            if info.estimated_steps == Some(0) {
+                info.confidence = AnimationConfidence::NoSequentialAnimations;
+            }
+        } else {
+            info.estimated_steps = Some(0);
+            info.confidence = AnimationConfidence::NoSequentialAnimations;
+        }
     }
-
     for transition in nodes.iter().filter(|node| node.name == "transition") {
         analysis.transition_slides.insert(slide);
         if transition
@@ -908,6 +976,59 @@ fn inspect_slide_dynamics(nodes: &[&XmlNode], slide: u32, analysis: &mut PptxAna
         {
             analysis.automatic_transition_slides.insert(slide);
         }
+    }
+    analysis.slide_animations.insert(slide, info);
+}
+
+fn first_descendant<'a>(node: &'a XmlNode, name: &str) -> Option<&'a XmlNode> {
+    if node.name == name {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = first_descendant(child, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Число верхнеуровневых групп основной последовательности. Это именно
+/// предполагаемое число нажатий, а не количество эффектов: withPrev/afterPrev
+/// и триггеры входят в ту же группу. Точное значение подтверждает COM.
+fn main_sequence_step_count(timing: &XmlNode) -> Option<u32> {
+    let sequence = first_descendant(timing, "seq")?;
+    let ctn = first_descendant(sequence, "cTn")?;
+    let children = ctn.children.iter().find(|node| node.name == "childTnLst")?;
+    let groups: Vec<&XmlNode> = children
+        .children
+        .iter()
+        .filter(|node| node.name == "par")
+        .collect();
+    if groups.is_empty() {
+        return Some(0);
+    }
+    let steps = groups
+        .iter()
+        .filter(|group| {
+            let mut nodes = Vec::new();
+            group.descendants(&mut nodes);
+            nodes.iter().any(|node| {
+                node.name == "cond"
+                    && matches!(node.attribute("evt"), Some("onClick") | Some("onNext"))
+                    && {
+                        let mut targets = Vec::new();
+                        node.descendants(&mut targets);
+                        targets.iter().any(|target| target.name == "sldTgt")
+                    }
+            })
+        })
+        .count();
+    // Если в структуре есть par-группы, но ни одна не содержит явного
+    // sldTgt-условия, точная семантика неизвестна. Не выдаём ноль.
+    if steps == 0 {
+        None
+    } else {
+        u32::try_from(steps).ok()
     }
 }
 
@@ -1072,6 +1193,38 @@ mod tests {
         assert_eq!(analysis.slide_count, 1);
         assert!(!analysis.has_dynamic_content());
         assert!(analysis.warnings().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn animation_map_estimates_click_groups_not_effect_count() {
+        let dir = scratch("animation-map");
+        let path = dir.join("map.pptx");
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn><p:childTnLst><p:seq><p:cTn><p:childTnLst>\
+            <p:par><p:cTn><p:stCondLst><p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:anim/><p:animEffect/></p:childTnLst></p:cTn></p:par>\
+            <p:par><p:cTn><p:stCondLst><p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:anim/></p:childTnLst></p:cTn></p:par>\
+            <p:par><p:cTn><p:stCondLst><p:cond evt=\"afterPrev\" delay=\"0\"/></p:stCondLst><p:childTnLst><p:anim/></p:childTnLst></p:cTn></p:par>\
+            </p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        write_pptx(
+            &path,
+            &[
+                slide_with_body(timing),
+                TestSlide::new("ppt/slides/slide2.xml"),
+            ],
+        );
+        let analysis = analyze_pptx(&path).unwrap();
+        let first = analysis.slide_animation(1).unwrap();
+        assert_eq!(first.effect_count, 4);
+        assert_eq!(first.estimated_steps, Some(2), "две группы нажатий");
+        assert_eq!(first.confidence, AnimationConfidence::Estimated);
+        assert!(first.has_on_click);
+        assert!(first.has_automatic);
+        let second = analysis.slide_animation(2).unwrap();
+        assert_eq!(second.estimated_steps, Some(0));
+        assert_eq!(
+            second.confidence,
+            AnimationConfidence::NoSequentialAnimations
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

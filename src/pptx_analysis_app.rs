@@ -2,10 +2,120 @@ use super::*;
 use crate::pptx_analysis::{MediaKind, PptxAnalysis};
 use crate::preview_app::preview_material_fingerprint;
 use crate::ui_operator::warn_text_color;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 const MAX_RUNNING_ANALYSES: usize = 2;
 const MAX_CACHED_ANALYSES: usize = 64;
+const ANALYSIS_SCHEMA_VERSION: u32 = 2;
+
+fn analysis_cache_key(sha256: &str) -> String {
+    format!("{ANALYSIS_SCHEMA_VERSION}:{}", sha256.to_ascii_lowercase())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AnimationCacheFile {
+    version: u32,
+    slide_count: usize,
+    animations: BTreeMap<u32, crate::pptx_analysis::SlideAnimationInfo>,
+}
+
+fn animation_cache_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        std::env::temp_dir()
+            .join("presentator-tests")
+            .join("pptx-animations")
+    }
+    #[cfg(not(test))]
+    {
+        crate::profile::data_dir()
+            .join("cache")
+            .join("pptx-animations")
+    }
+}
+
+#[cfg(test)]
+fn load_animation_cache_for_book(_sha256: &str) -> Option<Arc<PptxAnalysis>> {
+    None
+}
+
+#[cfg(not(test))]
+fn load_animation_cache_for_book(sha256: &str) -> Option<Arc<PptxAnalysis>> {
+    load_animation_cache(sha256)
+}
+
+fn load_animation_cache(sha256: &str) -> Option<Arc<PptxAnalysis>> {
+    if sha256.is_empty() {
+        return None;
+    }
+    let path = animation_cache_dir().join(format!(
+        "{}.json",
+        sha256.to_ascii_lowercase()
+    ));
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let file: AnimationCacheFile = serde_json::from_slice(&bytes).ok()?;
+    if file.version != ANALYSIS_SCHEMA_VERSION {
+        return None;
+    }
+    Some(Arc::new(PptxAnalysis {
+        slide_count: file.slide_count,
+        slide_animations: file.animations,
+        ..PptxAnalysis::default()
+    }))
+}
+
+fn store_animation_cache(sha256: &str, analysis: &PptxAnalysis) {
+    if sha256.is_empty() {
+        return;
+    }
+    let dir = animation_cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let file = AnimationCacheFile {
+        version: ANALYSIS_SCHEMA_VERSION,
+        slide_count: analysis.slide_count,
+        animations: analysis.slide_animations.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&file) else { return };
+    let path = dir.join(format!("{}.json", sha256.to_ascii_lowercase()));
+    let part = path.with_extension("part");
+    let Ok(mut handle) = std::fs::File::create(&part) else { return };
+    if handle.write_all(&bytes).is_err() || handle.flush().is_err() {
+        let _ = std::fs::remove_file(&part);
+        return;
+    }
+    drop(handle);
+    if std::fs::rename(&part, &path).is_err() {
+        // Windows не заменяет существующий файл через rename.
+        let _ = std::fs::remove_file(&path);
+        if std::fs::rename(&part, &path).is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+    // Ограниченная очистка: не более 64 карт, старые по mtime.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+                    .then(|| (entry.metadata().and_then(|meta| meta.modified()).ok(), path))
+            })
+            .collect();
+        if files.len() > MAX_CACHED_ANALYSES {
+            let remove_count = files.len() - MAX_CACHED_ANALYSES;
+            files.sort_by_key(|(modified, _)| *modified);
+            for (_, path) in files.into_iter().take(remove_count) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct AnalysisCandidate {
@@ -46,7 +156,9 @@ struct AnalysisEntry {
 #[derive(Default)]
 pub(crate) struct PptxAnalysisBook {
     entries: HashMap<u64, AnalysisEntry>,
-    cache: HashMap<(String, PathBuf), Arc<PptxAnalysis>>,
+    /// Ключ — только SHA-256 содержимого и версия схемы анализа. Имя/путь не
+    /// входят в ключ: одинаковое содержимое переиспользует карту.
+    cache: HashMap<String, Arc<PptxAnalysis>>,
     next_request: u64,
 }
 
@@ -94,18 +206,24 @@ impl PptxAnalysisBook {
             if !candidate.supported {
                 continue;
             }
-            let (Some(sha256), Some(_)) = (&candidate.sha256, candidate.fingerprint) else {
+            if candidate.fingerprint.is_none() {
                 continue;
-            };
-            let cached = self
-                .cache
-                .get(&(sha256.to_ascii_lowercase(), candidate.path.clone()))
-                .cloned();
-            if let Some(analysis) = cached {
-                if let Some(entry) = self.entries.get_mut(&candidate.item_id) {
-                    if !matches!(entry.status, AnalysisStatus::Running) {
-                        entry.sha256 = Some(sha256.clone());
-                        entry.status = AnalysisStatus::Ready(analysis);
+            }
+            // SHA может быть ещё неизвестен для только что добавленного
+            // локального файла: worker вычислит его сам и запустит анализ.
+            if let Some(sha256) = &candidate.sha256 {
+                let cached = self.cache.get(&analysis_cache_key(sha256)).cloned();
+                if let Some(analysis) = cached {
+                    if let Some(entry) = self.entries.get_mut(&candidate.item_id) {
+                        if !matches!(entry.status, AnalysisStatus::Running) {
+                            entry.sha256 = Some(sha256.clone());
+                            entry.status = AnalysisStatus::Ready(analysis);
+                            crate::jlog!(
+                                "[PptxAnalysis] PPTX_ANIMATION_ANALYSIS_CACHE_HIT item={} sha={}",
+                                candidate.item_id,
+                                &sha256[..sha256.len().min(12)]
+                            );
+                        }
                     }
                 }
             }
@@ -143,6 +261,12 @@ impl PptxAnalysisBook {
                 entry.request_id = request.request_id;
                 entry.status = AnalysisStatus::Running;
             }
+            crate::jlog!(
+                "[PptxAnalysis] PPTX_ANIMATION_ANALYSIS_STARTED item={} request={} path={}",
+                request.item_id,
+                request.request_id,
+                request.path.display()
+            );
             requests.push(request);
             running += 1;
         }
@@ -197,10 +321,24 @@ impl PptxAnalysisBook {
                     }
                 }
                 self.cache
-                    .insert((actual_sha256.to_ascii_lowercase(), request.path.clone()), analysis.clone());
+                    .insert(analysis_cache_key(&actual_sha256), analysis.clone());
+                store_animation_cache(&actual_sha256, &analysis);
+                crate::jlog!(
+                    "[PptxAnalysis] PPTX_ANIMATION_ANALYSIS_COMPLETED item={} sha={} slides={} animations={}",
+                    request.item_id,
+                    &actual_sha256[..actual_sha256.len().min(12)],
+                    analysis.slide_count,
+                    analysis.slide_animations.len()
+                );
                 entry.status = AnalysisStatus::Ready(analysis);
             }
-            Err(error) => entry.status = AnalysisStatus::Failed(error),
+            Err(error) => {
+                crate::jlog!(
+                    "[PptxAnalysis] PPTX_ANIMATION_ANALYSIS_FAILED item={} reason={error}",
+                    request.item_id
+                );
+                entry.status = AnalysisStatus::Failed(error);
+            }
         }
         true
     }
@@ -219,6 +357,42 @@ impl PptxAnalysisBook {
                 entry.status = AnalysisStatus::Pending;
             }
         }
+    }
+
+    /// Готовая XML-карта по SHA-256 содержимого. Используется операторским
+    /// runtime без запуска PowerPoint и без второго анализатора.
+    pub(crate) fn analysis_for_sha(&self, sha256: &str) -> Option<Arc<PptxAnalysis>> {
+        self.cache
+            .get(&analysis_cache_key(sha256))
+            .cloned()
+            .or_else(|| load_animation_cache_for_book(sha256))
+            .or_else(|| {
+                self.entries.values().find_map(|entry| {
+                    if entry.sha256.as_deref().is_some_and(|sha| sha.eq_ignore_ascii_case(sha256)) {
+                        match &entry.status {
+                            AnalysisStatus::Ready(analysis) => Some(analysis.clone()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+            })
+    }
+
+    /// Готовая карта по исходному пути материала (для standalone, где
+    /// операторская идентичность файла является fingerprint, а не SHA).
+    pub(crate) fn analysis_for_path(&self, path: &Path) -> Option<Arc<PptxAnalysis>> {
+        self.entries.values().find_map(|entry| {
+            if entry.path == path {
+                match &entry.status {
+                    AnalysisStatus::Ready(analysis) => Some(analysis.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
     }
 
     #[cfg(test)]
@@ -403,6 +577,18 @@ fn show_analysis(ui: &mut egui::Ui, analysis: &PptxAnalysis) {
         }
     }
 
+    if !analysis.slide_animations.is_empty() {
+        let estimated = analysis
+            .slide_animations
+            .values()
+            .filter(|info| info.estimated_steps.is_some_and(|steps| steps > 0))
+            .count();
+        ui.label(format!(
+            "Карта анимаций: {} слайдов, предварительные шаги на {} слайдах (уточняются COM)",
+            analysis.slide_animations.len(),
+            estimated
+        ));
+    }
     show_slide_set(ui, "Анимации объектов", &analysis.animation_slides);
     show_slide_set(ui, "Пошаговые анимации", &analysis.stepped_animation_slides);
     show_slide_set(ui, "Автоматические анимации", &analysis.automatic_animation_slides);
@@ -529,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_is_reused_only_for_same_content_and_path() {
+    fn cache_is_reused_by_content_regardless_of_path() {
         let mut book = PptxAnalysisBook::default();
         let fingerprint = (10, SystemTime::UNIX_EPOCH);
         let first = request(&mut book, candidate(1, Some("abc"), fingerprint));
@@ -540,11 +726,43 @@ mod tests {
 
         book.invalidate(1);
         let requests = book.prepare(&[candidate(1, Some("abc"), fingerprint)]);
-        assert!(requests.is_empty(), "тот же SHA-256 и путь берутся из кэша");
+        assert!(requests.is_empty(), "тот же SHA-256 берётся из кэша");
         assert!(matches!(book.status(1), Some(AnalysisStatus::Ready(_))));
 
-        let other = candidate(2, Some("def"), fingerprint);
+        let mut copy = candidate(2, Some("abc"), fingerprint);
+        copy.path = PathBuf::from("copy-of-deck.pptx");
+        assert!(
+            book.prepare(&[copy]).is_empty(),
+            "одинаковое содержимое по другому пути переиспользует карту"
+        );
+        assert!(matches!(book.status(2), Some(AnalysisStatus::Ready(_))));
+
+        let other = candidate(3, Some("def"), fingerprint);
         assert_eq!(request(&mut book, other).expected_sha256.as_deref(), Some("def"));
+    }
+
+    #[test]
+    fn animation_map_disk_cache_roundtrip() {
+        let sha = format!("disk-{}", crate::net::unique_prefix());
+        let mut analysis = PptxAnalysis {
+            slide_count: 2,
+            ..Default::default()
+        };
+        analysis.slide_animations.insert(
+            2,
+            crate::pptx_analysis::SlideAnimationInfo {
+                slide: 2,
+                estimated_steps: Some(3),
+                confidence: crate::pptx_analysis::AnimationConfidence::Estimated,
+                ..Default::default()
+            },
+        );
+        store_animation_cache(&sha, &analysis);
+        let ready = load_animation_cache(&sha).expect("постоянная карта найдена по SHA");
+        assert_eq!(
+            ready.slide_animation(2).and_then(|info| info.estimated_steps),
+            Some(3)
+        );
     }
 
     #[test]
