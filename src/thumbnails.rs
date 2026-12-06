@@ -604,6 +604,13 @@ mod tests {
     }
 
     #[test]
+    fn test_thumbnail_cache_is_isolated_from_working_profile() {
+        let path = thumbnail_cache_path();
+        let expected = std::env::temp_dir().join("presentator-tests").join("preview-cache");
+        assert_eq!(path, expected, "unit-тесты не используют рабочий кэш профиля");
+    }
+
+    #[test]
     fn removal_scan_removes_only_matching_sha_thumbnails() {
         let root = temp_root("remove-sha");
         let mut cache =
