@@ -249,8 +249,8 @@ impl App {
                 }
                 let linked_warn = (!it.linked.is_empty()).then(|| format!("Внимание: в «{}» {} — их не будет на экране", it.name, linked_text(&it.linked)));
                 // Режим локального PowerPoint определяется до создания сцены:
-                // встроенному показу полноэкранный фон не нужен.
-                let embedded_ppt = pdf.is_none()
+                // оконному показу полноэкранный фон не нужен.
+                let windowed_ppt = pdf.is_none()
                     && !is_image
                     && !is_video
                     && self.local_ppt_windowed();
@@ -271,7 +271,7 @@ impl App {
                     self.preview_selected = Some(id);
                 }
                 self.stage.esc_at = None;
-                if embedded_ppt {
+                if windowed_ppt {
                     self.stage.visible = false;
                     self.stage.sent = None;
                     self.stage.bg_shown = false;
@@ -501,12 +501,12 @@ impl App {
             }
             Cmd::SetPdfEngine { engine } => self.change_pdf_engine(&engine),
             Cmd::RestoreFocus
-                if self.ppt.closing.is_none() && !self.local_ppt_embedded_active() =>
+                if self.ppt.closing.is_none() =>
             {
                 self.apply(if self.show_uses_stage_focus() { Cmd::RestoreStageFocus } else { Cmd::RestorePptFocus });
             }
             Cmd::RestorePptFocus
-                if self.ppt.closing.is_none() && !self.local_ppt_embedded_active() =>
+                if self.ppt.closing.is_none() =>
             {
                 self.restore_ppt_focus(false)
             }
@@ -609,113 +609,32 @@ impl App {
     }
 
     /// Закрывает показ. Возвращает false, если новый материал нельзя начинать:
-    /// встроенный PowerPoint ещё не принял Close или не освободил host.
+    /// прежний локальный PowerPoint ещё не подтвердил освобождение.
     pub(crate) fn close_show(&mut self) -> bool {
         if self.ppt.closing.is_some() {
             // Повторный Close идемпотентен, но новый материал начинать нельзя
             // до подтверждённого освобождения старого runtime.
-            self.ui.status = "PowerPoint оператора закрывается".into();
-            return false;
-        }
-        let embedded_ppt = crate::local_ppt_embedded_close(
-            self.session.show.as_ref().is_some_and(Show::is_ppt),
-            self.ppt_embed.is_some(),
-            self.local_ppt_runtime_windowed(),
-        );
-        if embedded_ppt {
-            let _ = self.begin_embedded_ppt_close();
-            // Close принят, но освобождение ещё не подтверждено: новый
-            // материал начинать нельзя.
-            return false;
-        }
-        if !self.ppt_embed_detach() {
-            if self.session.show.as_ref().is_some_and(Show::is_ppt)
-                && self.ppt_embed.is_some()
-            {
-                // Окно всё ещё внутри host: переходим в Closing и закрываем его
-                // штатным COM-путём, не повторяя SetParent каждый кадр.
-                let _ = self.begin_embedded_ppt_close();
-            } else {
-                self.ui.status =
-                    "Показ не закрыт: не подтверждено отсоединение встроенного PowerPoint"
-                        .into();
-            }
+            self.ui.status = "PowerPoint закрывается".into();
             return false;
         }
         self.finalize_show_close();
         true
     }
 
-    /// Встроенный PowerPoint закрывается внутри host штатным COM-путём.
-    /// Предварительный SetParent на рабочий стол не требуется.
-    fn begin_embedded_ppt_close(&mut self) -> bool {
-        let Some(show) = self.session.show.as_ref().filter(|show| show.is_ppt()) else {
-            return true;
-        };
-        let gen = show.gen;
-        if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
-            return true;
-        }
-        let path = self
-            .session
-            .items
-            .iter()
-            .find(|item| item.id == show.id)
-            .map(|item| item.src.clone());
-        self.ppt.closing = Some(PptClosing {
-            gen,
-            group_id: self
-                .operator_ppt_group
-                .or_else(|| self.show_control.active().map(|active| active.group_id)),
-            path,
-            started: Instant::now(),
-            attempts: 1,
-            retry_at: Some(Instant::now() + Duration::from_millis(750)),
-            detach_attempts: 0,
-            recovery_at: None,
-        });
-        self.ppt.auto_attempts = 0;
-        self.ppt.lost_since = None;
-        self.ppt.focus_ok_since = None;
-        self.ppt.focus_restore_deadline = None;
-        self.ppt.focus_candidate = None;
-        self.ppt.auto_defer = None;
-        self.stage.sent = None;
-        // Экспорт миниатюр уступает Close; новые задачи не запускаются.
-        self.preview.set_com_available(false);
-        if let Some(embed) = &mut self.ppt_embed {
-            embed.prepare_close();
-        }
-        self.ppt.host.close_generation(gen);
-        crate::jlog!("[PptHost] CLOSE_COM_SENT gen={gen} attempt=1");
-        self.ui.status = "PowerPoint оператора закрывается".into();
-        let hwnd = self.ppt_embed.as_ref().map_or(0, |embed| embed.hwnd());
-        let group_id = self.ppt.closing.as_ref().and_then(|closing| closing.group_id);
-        crate::jlog!("[PptHost] CLOSE_REQUEST hwnd={hwnd:#x} gen={gen} group={group_id:?}");
-        crate::jlog!("[PptHost] CLOSING gen={gen} group={group_id:?} phase=com_sent");
-        true
-    }
-
-    /// Завершить Closing после подтверждённого COM Closed/Ended или исчезновения
-    /// окна. Host освобождается только при физическом отсутствии дочернего окна.
-    pub(crate) fn finish_embedded_ppt_close(&mut self, gen: u64) -> bool {
-        if self.ppt.closing.as_ref().is_none_or(|closing| closing.gen != gen) {
-            return false;
-        }
-        if !self.ppt_embed_detach() {
-            let retry_at = Instant::now() + Duration::from_millis(250);
-            if let Some(closing) = self.ppt.closing.as_mut() {
-                closing.detach_attempts = closing.detach_attempts.saturating_add(1);
-                closing.retry_at = Some(retry_at);
-            }
-            self.ui.status =
-                "PowerPoint оператора закрывается: host ещё удерживает окно".into();
+    /// Завершить подтверждённое закрытие локального PowerPoint и выполнить
+    /// отложенный Open. Не содержит host/detach-механизмов.
+    pub(crate) fn finish_ppt_close(&mut self, gen: u64) -> bool {
+        if self
+            .ppt
+            .closing
+            .as_ref()
+            .is_none_or(|closing| closing.gen != gen)
+        {
             return false;
         }
         self.ppt.closing = None;
         self.ppt.closed_gens.insert(gen);
         self.finalize_show_close();
-        crate::jlog!("[PptHost] HOST_RELEASED gen={gen}");
         if let Some(id) = self.ppt.pending_open.take() {
             if !self
                 .show_control
@@ -757,23 +676,23 @@ impl App {
                     "PowerPoint оператора: запрошено безопасное восстановление после ошибки закрытия"
                         .into();
                 crate::jlog!(
-                    "[PptHost] RECOVERY_REQUESTED gen={gen} file={}",
+                    "[PptRuntime] RECOVERY_REQUESTED gen={gen} file={}",
                     path.display()
                 );
                 true
             }
             Err(error) => {
                 self.ui.status = format!("PowerPoint: восстановление недоступно: {error}");
-                crate::jlog!("[PptHost] RECOVERY_REJECTED gen={gen} reason={error}");
+                crate::jlog!("[PptRuntime] RECOVERY_REJECTED gen={gen} reason={error}");
                 false
             }
         }
     }
 
-    /// Ограниченный повтор COM Close. Не выполняет SetParent и не трогает
-    /// геометрию/фокус; после исчерпания попыток состояние остаётся Closing.
+    /// Ограниченный повтор COM Close. Не трогает геометрию/фокус; после
+    /// исчерпания попыток состояние остаётся Closing.
     pub(crate) fn ppt_close_tick(&mut self, now: Instant) {
-        let Some((gen, retry_at, attempts, detach_attempts, started)) = self
+        let Some((gen, retry_at, attempts, started)) = self
             .ppt
             .closing
             .as_ref()
@@ -782,7 +701,6 @@ impl App {
                     closing.gen,
                     closing.retry_at,
                     closing.attempts,
-                    closing.detach_attempts,
                     closing.started,
                 )
             })
@@ -791,46 +709,24 @@ impl App {
         };
         if self.session.show.as_ref().is_none_or(|show| show.gen != gen) {
             self.ppt.closing = None;
-            let _ = self.ppt_embed_detach();
-            return;
-        }
-        if self
-            .ppt_embed
-            .as_ref()
-            .is_none_or(|embed| !embed.is_alive())
-        {
-            let _ = self.finish_embedded_ppt_close(gen);
             return;
         }
         if retry_at.is_none_or(|retry_at| now >= retry_at) {
-            if detach_attempts > 0 {
-                if detach_attempts < 5 {
-                    let _ = self.finish_embedded_ppt_close(gen);
-                } else {
-                    if let Some(closing) = self.ppt.closing.as_mut() {
-                        closing.retry_at = Some(now + Duration::from_secs(30));
-                    }
-                    self.ui.status =
-                        "PowerPoint оператора: host не освобождён, ожидается завершение".into();
-                    crate::jlog!(
-                        "[PptHost] CLEANUP_FAILED gen={gen} detach_attempts={detach_attempts} reason=host_retained"
-                    );
-                }
-            } else if attempts < 3 {
+            if attempts < 3 {
                 if let Some(closing) = self.ppt.closing.as_mut() {
                     closing.attempts = closing.attempts.saturating_add(1);
                     closing.retry_at = None;
                 }
                 self.ppt.host.close_generation(gen);
-                crate::jlog!("[PptHost] CLOSE_COM_SENT gen={gen} retry={}", attempts + 1);
+                crate::jlog!("[PptRuntime] CLOSE_COM_SENT gen={gen} retry={}", attempts + 1);
             } else if retry_at.is_none() {
                 if let Some(closing) = self.ppt.closing.as_mut() {
                     closing.retry_at = Some(now + Duration::from_secs(30));
                 }
                 self.ui.status =
-                    "PowerPoint оператора не подтвердил закрытие; ожидается освобождение".into();
+                    "PowerPoint не подтвердил закрытие; ожидается освобождение".into();
                 crate::jlog!(
-                    "[PptHost] CLEANUP_FAILED gen={gen} elapsed={}ms reason=close_not_confirmed",
+                    "[PptRuntime] CLEANUP_FAILED gen={gen} elapsed={}ms reason=close_not_confirmed",
                     started.elapsed().as_millis()
                 );
             }
@@ -923,7 +819,6 @@ impl App {
             _ => None,
         }) else { return };
         let now = Instant::now();
-        let embedded = self.local_ppt_runtime_windowed();
         let input = LaunchInput {
             now,
             opened,
@@ -931,10 +826,8 @@ impl App {
             minimize_needed: self.ppt_minimize_needed(),
             main_minimized: ppt::main_window_minimized(self.stage.main_hwnd),
             slideshow_ready: ppt::slideshow_window_valid(hwnd),
-            // Встроенное окно — часть GUI оператора, отдельная активация
-            // самостоятельного slideshow не требуется.
-            focus_ok: embedded || matches!(ppt::probe_focus(hwnd, false), ppt::FocusProbe::Focused),
-            background_hold_ok: embedded || opened.elapsed() >= SWITCH_BG,
+            focus_ok: matches!(ppt::probe_focus(hwnd, false), ppt::FocusProbe::Focused),
+            background_hold_ok: opened.elapsed() >= SWITCH_BG,
         };
         match launch_step(phase, input) {
             LaunchStep::Wait(ms) => ctx.request_repaint_after(Duration::from_millis(ms)),
@@ -977,14 +870,9 @@ impl App {
                 if let Some(rect) = target {
                     display::fit_hwnd(hwnd, rect, 0);
                 }
-                // Встроенный Controller временно скрывает сырое окно до
-                // SetParent; Native/полноэкранный режим только опускает его
-                // за сцену и оставляет видимым для последующего Reveal.
-                if ppt::slideshow_prepare_hidden(embedded) {
-                    ppt::hide_slideshow_for_embed(hwnd);
-                } else {
-                    ppt::hide_slideshow(hwnd);
-                }
+                // Оконный/Native показ не скрывается: только опускается за
+                // сцену до подтверждённого Reveal.
+                ppt::hide_slideshow(hwnd);
                 ppt::set_show_hwnd(hwnd);
                 jlog!(
                     "[PptLaunch] gen={gen} SlideshowReady hwnd={hwnd:#x} elapsed={}ms",
@@ -998,7 +886,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
             LaunchStep::Reveal => {
-                let target = if embedded { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
+                let target = if self.local_ppt_windowed() { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
                 // Финальный порядок окон — один раз, без активации клавиатуры.
                 if let Err(error) = self.ppt.host.reveal_windows(gen, hwnd, target) {
                     let since = match phase {
@@ -1021,19 +909,6 @@ impl App {
                     "[PptLaunch] gen={gen} Revealed hwnd={hwnd:#x} elapsed={}ms",
                     opened.elapsed().as_millis()
                 );
-                if crate::ppt_host::is_embedded(hwnd) {
-                    // Встроенный PowerPoint — часть GUI оператора. Не поднимаем
-                    // его как самостоятельное окно и не боремся за фокус.
-                    self.update_ppt_focus(PptFocus::Ok);
-                    self.set_ppt_phase(gen, PptPhase::Shown);
-                    jlog!(
-                        "[PptLaunch] gen={gen} Shown embedded=true elapsed={}ms",
-                        opened.elapsed().as_millis()
-                    );
-                    ctx.request_repaint_after(Duration::from_millis(16));
-                    self.tick_ppt_zoom();
-                    return;
-                }
                 // Дальше — только подтверждаемая COM-активация; Win32 до ответа нельзя.
                 let stage = if matches!(phase, PptPhase::RestoreReveal(_)) { "restore" } else { "launch" };
                 if !self.request_com_activation(gen, opened, stage) {
@@ -1944,7 +1819,7 @@ impl App {
                         match ev {
                             ppt::PptEvent::Ready(total, hwnd) => {
                                 if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
-                                    jlog!("[PptHost] REATTACH_BLOCKED gen={gen} event=Ready hwnd={hwnd:#x}");
+                                    jlog!("[PptRuntime] REATTACH_BLOCKED gen={gen} event=Ready hwnd={hwnd:#x}");
                                     continue;
                                 }
                                 jlog!(
@@ -1972,13 +1847,8 @@ impl App {
                                     }
                                 }
                                 // Сырой кадр slideshow не должен мелькать раньше
-                                // фона; скрытие оставляем только встроенному
-                                // Controller, Native/полноэкранный только опускаем.
-                                if ppt::slideshow_prepare_hidden(self.local_ppt_runtime_windowed()) {
-                                    ppt::hide_slideshow_for_embed(hwnd);
-                                } else {
-                                    ppt::hide_slideshow(hwnd);
-                                }
+                                // фона; Native/оконный показ только опускаем.
+                                ppt::hide_slideshow(hwnd);
                                 jlog!(
                                     "[PptLaunch] gen={gen} SlideshowCreated hwnd={hwnd:#x}"
                                 );
@@ -2078,7 +1948,7 @@ impl App {
                             ppt::PptEvent::ActivateCompleted { request_id, result } => {
                                 if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
                                     self.ppt.activation_in_flight = None;
-                                    jlog!("[PptHost] REATTACH_BLOCKED gen={gen} event=ActivateCompleted request={request_id}");
+                                    jlog!("[PptRuntime] REATTACH_BLOCKED gen={gen} event=ActivateCompleted request={request_id}");
                                     continue;
                                 }
                                 let in_flight = self.ppt.activation_in_flight;
@@ -2146,7 +2016,7 @@ impl App {
                                     self.ppt.goto_in_flight = None;
                                 }
                                 if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
-                                    jlog!("[PptHost] REATTACH_BLOCKED gen={gen} event=GotoCompleted request={request_id}");
+                                    jlog!("[PptRuntime] REATTACH_BLOCKED gen={gen} event=GotoCompleted request={request_id}");
                                     continue;
                                 }
                                 let operator_result = result.clone();
@@ -2161,13 +2031,10 @@ impl App {
                                     self.ppt.goto_in_flight = None;
                                 }
                                 if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
-                                    crate::jlog!("[PptHost] CLOSE_CONFIRMED gen={gen}");
-                                    self.finish_embedded_ppt_close(gen);
-                                } else if self.ppt_embed_detach() {
-                                    // Документ уже закрыт COM; повторный Close не нужен.
-                                    self.finalize_show_close();
+                                    crate::jlog!("[PptRuntime] CLOSE_CONFIRMED gen={gen}");
+                                    self.finish_ppt_close(gen);
                                 } else {
-                                    let _ = self.begin_embedded_ppt_close();
+                                    self.finalize_show_close();
                                 }
                             }
                             ppt::PptEvent::CloseFailed(e) => {
@@ -2179,7 +2046,7 @@ impl App {
                                             Some(Instant::now() + Duration::from_millis(750));
                                     }
                                     self.ui.status = "PowerPoint оператора: закрытие не подтверждено, повтор".into();
-                                    crate::jlog!("[PptHost] CLEANUP_FAILED gen={gen} reason={e}");
+                                    crate::jlog!("[PptRuntime] CLEANUP_FAILED gen={gen} reason={e}");
                                 } else {
                                     self.ui.status = format!("PowerPoint: закрытие не подтверждено: {e}");
                                 }
@@ -2187,7 +2054,7 @@ impl App {
                             ppt::PptEvent::Ended => {
                                 jlog!("PowerPoint: показ закончился (закрыт в PowerPoint)");
                                 if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
-                                    self.finish_embedded_ppt_close(gen);
+                                    self.finish_ppt_close(gen);
                                 } else {
                                     self.close_show();
                                 }

@@ -178,11 +178,6 @@ pub(crate) fn test_app() -> App {
         recovery_material_item_id: None,
         recovery_snapshot_at: Instant::now(),
         operator: ui_operator::OperatorState::default(),
-        ppt_embed: None,
-        ppt_embed_detached: false,
-        ppt_embed_error: None,
-        ppt_embed_modal_open: false,
-        ppt_embed_failed: None,
         operator_ppt_group: None,
         operator_ppt_item: None,
         operator_ppt_runtime_windowed: None,
@@ -3914,12 +3909,10 @@ fn fix4_closing_blocks_new_open_and_keeps_runtime_identity() {
     let gen = a.session.show_gen;
     a.ppt.closing = Some(PptClosing {
         gen,
-        group_id: None,
         path: None,
         started: Instant::now(),
         attempts: 1,
         retry_at: Some(Instant::now() + Duration::from_millis(750)),
-        detach_attempts: 0,
         recovery_at: None,
     });
     a.session.items.push(Item {
@@ -3947,12 +3940,10 @@ fn fix4_closing_is_idempotent_and_blocks_navigation_and_focus() {
     let gen = a.session.show_gen;
     a.ppt.closing = Some(PptClosing {
         gen,
-        group_id: None,
         path: None,
         started: Instant::now(),
         attempts: 1,
         retry_at: None,
-        detach_attempts: 0,
         recovery_at: None,
     });
     assert!(!a.close_show());
@@ -3973,12 +3964,10 @@ fn fix4_finish_closing_releases_show_and_runs_pending_open() {
     let gen = a.session.show_gen;
     a.ppt.closing = Some(PptClosing {
         gen,
-        group_id: None,
         path: None,
         started: Instant::now(),
         attempts: 1,
         retry_at: None,
-        detach_attempts: 0,
         recovery_at: None,
     });
     a.ppt.pending_open = Some(971);
@@ -3994,7 +3983,7 @@ fn fix4_finish_closing_releases_show_and_runs_pending_open() {
         repeat: false,
         linked: Vec::new(),
     });
-    assert!(a.finish_embedded_ppt_close(gen));
+    assert!(a.finish_ppt_close(gen));
     assert!(a.ppt.closing.is_none());
     assert!(a.ppt.closed_gens.contains(&gen));
     assert_eq!(a.session.show.as_ref().map(|show| show.id), Some(971));

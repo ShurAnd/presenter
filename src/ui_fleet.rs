@@ -4410,12 +4410,6 @@ impl App {
         )
     }
 
-    pub(crate) fn operator_ppt_embed_restore_needed(&self) -> bool {
-        self.local_ppt_runtime_windowed()
-            && !self.ppt_embed_detached
-            && self.ppt_embed.as_ref().is_none_or(|embed| !embed.is_alive())
-    }
-
     /// Запустить отдельное восстановление операторского PowerPoint. Не
     /// изменяет цель группы и не создаёт второго участника.
     fn show_restore_operator_runtime(&mut self, now: Instant) {
@@ -4440,25 +4434,6 @@ impl App {
             return;
         };
         if self.operator_ppt_show_healthy() {
-            if self.operator_ppt_embed_restore_needed() {
-                self.operator_ppt_restore = Some(crate::OperatorPptRestore {
-                    group_id,
-                    item_id,
-                    sha256: active.material.sha256.clone(),
-                    started: now,
-                    attempts: 0,
-                    last_request_at: Some(now),
-                });
-                self.ppt_embed_failed = None;
-                self.ppt_embed_error = None;
-                self.ctx.request_repaint();
-                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                    outcome: show_coordinator::RestoreOutcome::InProgress,
-                    detail: "Окно PowerPoint оператора найдено; ожидается подтверждение встраивания"
-                        .into(),
-                });
-                return;
-            }
             self.operator_ppt_restore = None;
             self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
                 outcome: show_coordinator::RestoreOutcome::AlreadyHealthy,
@@ -4509,26 +4484,6 @@ impl App {
             return;
         }
         if self.operator_ppt_show_healthy() {
-            if self.operator_ppt_embed_restore_needed() {
-                if pending.started.elapsed() > Duration::from_secs(15) {
-                    self.operator_ppt_restore = None;
-                    self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                        outcome: show_coordinator::RestoreOutcome::Unconfirmed,
-                        detail: "Окно PowerPoint открыто, но встраивание не подтверждено за 15 с"
-                            .into(),
-                    });
-                    return;
-                }
-                self.ppt_embed_failed = None;
-                self.ppt_embed_error = None;
-                self.ctx.request_repaint();
-                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                    outcome: show_coordinator::RestoreOutcome::InProgress,
-                    detail: "PowerPoint оператора открыт; ожидается подтверждение встраивания"
-                        .into(),
-                });
-                return;
-            }
             let position_ready = self
                 .operator_group_runtime_gen()
                 .is_some_and(|gen| self.show_control.operator_target_reached(gen));

@@ -257,29 +257,6 @@ fn position_word(kind: Option<crate::material::MaterialKind>) -> &'static str {
     kind.map_or("слайд", crate::material::MaterialKind::position_label)
 }
 
-/// Повторная попытка attach для того же generation/HWND/PID запрещена:
-/// иначе неустранимая DPI-ошибка повторялась бы каждый кадр. Новая
-/// generation или другое окно снова разрешают попытку.
-/// Видимость host не смешивает модальное скрытие, статическое превью и Closing.
-fn host_visible(modal: bool, static_preview: bool, closing: bool) -> bool {
-    !modal && !static_preview && !closing
-}
-
-fn embed_retry_allowed(
-    failed: Option<(u64, isize, u32)>,
-    generation: u64,
-    hwnd: isize,
-    pid: u32,
-) -> bool {
-    failed != Some((generation, hwnd, pid))
-}
-
-/// Режим текущего runtime фиксируется при запуске. Изменение Fullscreen
-/// применяется только к следующему запуску и не отсоединяет работающий host.
-fn fixed_runtime_windowed(fixed: Option<(u64, bool)>, generation: u64) -> Option<bool> {
-    fixed.filter(|(fixed_gen, _)| *fixed_gen == generation).map(|(_, windowed)| windowed)
-}
-
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PreviewUiState {
@@ -868,24 +845,12 @@ impl App {
         self.operator_ppt_item = None;
         self.operator_ppt_restore = None;
         self.operator_ppt_restore_result = None;
-        let _ = self.ppt_embed_detach();
     }
 
     pub(crate) fn operator_tick(&mut self, now: Instant) {
         self.operator.timer.tick(&self.show_control, now);
         self.ppt_close_tick(now);
         self.operator_runtime_tick();
-        if let Some(embed) = &self.ppt_embed {
-            if !embed.is_alive() {
-                let generation = embed.generation();
-                let hwnd = embed.hwnd();
-                let pid = self.ppt.host.powerpoint_pid();
-                self.ppt_embed_failed = Some((generation, hwnd, pid));
-                self.ppt_embed_error =
-                    Some("Окно PowerPoint закрылось; показано статическое превью.".into());
-                self.ppt_embed_detach();
-            }
-        }
         let target = self.show_control.active().and_then(|active| active.target_slide.index());
         if target != self.operator.last_target {
             self.operator.last_target = target;
@@ -898,44 +863,6 @@ impl App {
         {
             self.ui.selected = None;
         }
-    }
-
-    /// Компактное состояние встроенного PowerPoint оператора отдельно от
-    /// готовности Agent. Не включает его в счётчики участников.
-    fn operator_ppt_status(&self) -> Option<(&'static str, Color32)> {
-        let group_id = self.operator_ppt_group?;
-        let active = self.show_control.active()?;
-        if active.group_id != group_id
-            || active.kind != Some(crate::material::MaterialKind::PowerPoint)
-            || active.closing
-        {
-            return None;
-        }
-        if self.operator_ppt_restore.is_some() {
-            return Some(("PowerPoint оператора: восстанавливается", BLUE));
-        }
-        if let Some(result) = &self.operator_ppt_restore_result {
-            match result.outcome {
-                crate::show_coordinator::RestoreOutcome::Impossible
-                | crate::show_coordinator::RestoreOutcome::Unconfirmed => {
-                    return Some(("PowerPoint оператора: ошибка", RED));
-                }
-                crate::show_coordinator::RestoreOutcome::Unavailable => {
-                    return Some(("PowerPoint оператора: недоступен", warn_text_color()));
-                }
-                _ => {}
-            }
-        }
-        if self.operator_ppt_show_healthy() {
-            if self.operator_ppt_embed_restore_needed() {
-                return Some(("PowerPoint оператора: встраивание", warn_text_color()));
-            }
-            return Some(("PowerPoint оператора: готов", ok_text_color()));
-        }
-        if self.ppt.closing.is_some() {
-            return Some(("PowerPoint оператора: освобождение", warn_text_color()));
-        }
-        Some(("PowerPoint оператора: недоступен", RED))
     }
 
     fn operator_group_view(&self) -> Option<GroupView> {
@@ -1155,9 +1082,6 @@ impl App {
     fn operator_panels(&mut self, ui: &mut egui::Ui, view: &StateMsg, detached: bool, close: &mut bool) {
         if ui.available_width() < OPERATOR_WIDE_MIN_WIDTH {
             crate::ui_settings::section_tabs(ui, &mut self.operator.compact_page, &["Материалы", "Показ", "Устройства"]);
-            if self.operator.compact_page != 1 {
-                self.ppt_embed_detach();
-            }
             match self.operator.compact_page {
                 0 => self.operator_materials_panel(ui, view),
                 2 => self.operator_devices_panel(ui),
@@ -2517,11 +2441,6 @@ impl App {
             self.operator.open = false;
         }
         if !self.operator.open {
-            if !self.ppt_embed_detach_window() {
-                self.operator.open = true;
-                self.ui.status = "Окно оператора не закрыто: не подтверждено отсоединение PowerPoint".into();
-                return;
-            }
             self.operator.titlebar_dark = None;
             crate::ppt::set_operator_focus(false);
             return;
@@ -2581,15 +2500,6 @@ impl App {
         );
         self.operator.positioned = true;
         if close {
-            if !self.ppt_embed_detach_window() {
-                ctx.send_viewport_cmd_to(
-                    egui::ViewportId::from_hash_of(OPERATOR_VIEWPORT),
-                    egui::ViewportCommand::CancelClose,
-                );
-                self.ui.status =
-                    "Окно оператора не закрыто: не подтверждено отсоединение PowerPoint".into();
-                return;
-            }
             self.operator.open = false;
             self.operator.titlebar_dark = None;
             crate::ppt::set_operator_focus(false);
@@ -2736,17 +2646,6 @@ impl App {
                 "Показ не запущен".into()
             };
             ui.label(RichText::new(subtitle).size(10.5).color(ui_muted()));
-            if let Some((status, color)) = self.operator_ppt_status() {
-                ui.label(RichText::new(format!("· {status}")).size(10.5).color(color));
-            }
-            let ppt_mode_available = group
-                .and_then(|group| group.kind)
-                .is_some_and(|kind| kind == crate::material::MaterialKind::PowerPoint)
-                || (group.is_none()
-                    && self.session.show.as_ref().is_some_and(Show::is_ppt));
-            if ppt_mode_available {
-                self.ppt_interactive_toggle(ui);
-            }
             let mut controls = |ui: &mut egui::Ui| {
                 if detached && ui.add(cbutton("Закрыть", GRAY)).clicked() {
                     *close_window = true;
@@ -3591,7 +3490,7 @@ impl App {
 
     /// Локальный показ без группы: тот же кадр и та же пара ◀/▶, что в
     /// групповом режиме. Отдельное окно оператора переиспользует этот путь.
-    fn operator_local_current(&mut self, ui: &mut egui::Ui, handle_keys: bool, detached: bool) -> bool {
+    fn operator_local_current(&mut self, ui: &mut egui::Ui, handle_keys: bool, _detached: bool) -> bool {
         let view = self.local_state();
         let Some(id) = view.active else { return false };
         if view.video.is_some() {
@@ -3617,11 +3516,6 @@ impl App {
                 );
             }
         });
-        if self.ppt_embed.is_some() {
-            ui.label(RichText::new("Живой PowerPoint · Native").size(9.5).color(ui_accent()));
-        } else if let Some(error) = self.ppt_embed_error.as_ref() {
-            ui.label(RichText::new(error).size(9.5).color(ui_muted()));
-        }
         let frame = ui.available_rect_before_wrap();
         let show_nav = !single && pages > 0;
         let nav_h = if show_nav { 24.0 } else { 0.0 };
@@ -3633,7 +3527,6 @@ impl App {
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return true;
         }
-        self.ppt_embed_tick(ui, detached, rect, true);
         let texture = self
             .render
             .previews
@@ -3689,25 +3582,6 @@ impl App {
         true
     }
 
-    fn local_ppt_runtime(&self) -> Option<(u64, isize, u32)> {
-        let show = self.session.show.as_ref()?;
-        let pid = self.ppt.host.powerpoint_pid();
-        if pid == 0 {
-            return None;
-        }
-        match &show.kind {
-            // Встроенный runtime можно присоединять сразу после появления
-            // HWND, не дожидаясь Reveal/фокуса: так самостоятельное окно
-            // PowerPoint не успевает появиться на экране.
-            ShowKind::Ppt(ppt)
-                if ppt.hwnd != 0 && crate::ppt::slideshow_window_valid(ppt.hwnd) =>
-            {
-                Some((show.gen, ppt.hwnd, pid))
-            }
-            _ => None,
-        }
-    }
-
     pub(crate) fn operator_group_runtime_gen(&self) -> Option<u64> {
         let group_id = self.operator_ppt_group?;
         let item_id = self.operator_ppt_item?;
@@ -3722,207 +3596,6 @@ impl App {
         Some(show.gen)
     }
 
-    pub(crate) fn ppt_embed_detach(&mut self) -> bool {
-        if let Some(embed) = &mut self.ppt_embed {
-            match embed.detach() {
-                Ok(()) => {
-                    self.ppt_embed = None;
-                }
-                Err(error) => {
-                    self.ppt_embed_error = Some(format!("Отсоединение PowerPoint: {error}"));
-                    crate::jlog!("[PptHost] DETACH_RETAINED reason={error}");
-                    return false;
-                }
-            }
-        }
-        self.ppt_embed_detached = false;
-        true
-    }
-
-    pub(crate) fn ppt_embed_detach_window(&mut self) -> bool {
-        if self.ppt_embed_detached {
-            self.ppt_embed_detach()
-        } else {
-            true
-        }
-    }
-
-    pub(crate) fn ppt_embed_modal(&mut self, modal: bool) {
-        self.ppt_embed_modal_open = modal;
-        if let Some(embed) = &mut self.ppt_embed {
-            embed.set_visible(host_visible(
-                modal,
-                self.cfg.operator_ppt_static_preview,
-                self.ppt.closing.is_some(),
-            ));
-        }
-    }
-
-    fn ppt_embed_tick(
-        &mut self,
-        ui: &egui::Ui,
-        detached: bool,
-        rect: egui::Rect,
-        allow_input: bool,
-    ) {
-        if self.ppt.closing.is_some() {
-            // Закрываемое поколение не переподключается и не меняет геометрию.
-            if let Some(embed) = &mut self.ppt_embed {
-                embed.set_enabled(false);
-                embed.set_visible(false);
-            }
-            return;
-        }
-        if !detached && self.operator.open {
-            // Отдельное окно оператора уже является владельцем host; основное
-            // рабочее место не создаёт второй host того же HWND и не отбирает
-            // уже переданный host.
-            if !self.ppt_embed_detached {
-                self.ppt_embed_detach();
-            }
-            return;
-        }
-        let Some((generation, hwnd, ppt_pid)) = self.local_ppt_runtime() else {
-            self.ppt_embed_detach();
-            if self.ppt_embed_error.is_none() {
-                self.ppt_embed_error = Some(
-                    "Нет активного локального PowerPoint с известным PID; ожидание оконного показа."
-                        .into(),
-                );
-            }
-            return;
-        };
-        let windowed = fixed_runtime_windowed(self.operator_ppt_runtime_windowed, generation)
-            .unwrap_or_else(|| self.local_ppt_windowed());
-        if !windowed {
-            if !self.ppt_embed_detach() {
-                return;
-            }
-            self.ppt_embed_error = None;
-            return;
-        }
-        if embed_retry_allowed(self.ppt_embed_failed, generation, hwnd, ppt_pid) {
-            self.ppt_embed_failed = None;
-        } else {
-            self.ppt_embed_detach();
-            // Сохраняем исходную причину (DPI/PID/Win32), а не подменяем её
-            // общим сообщением о прежнем отказе.
-            if self.ppt_embed_error.is_none() {
-                self.ppt_embed_error = Some(
-                    "Встраивание этого окна ранее завершилось ошибкой; показано статическое превью."
-                        .into(),
-                );
-            }
-            return;
-        }
-        let parent = if detached {
-            crate::ppt_host::find_operator_window(
-                std::process::id(),
-                OPERATOR_WINDOW_TITLE,
-            )
-        } else {
-            self.stage.main_hwnd
-        };
-        if parent == 0 {
-            self.ppt_embed_error = Some("Ожидание нативного окна оператора…".into());
-            return;
-        }
-        let Some((client_w, client_h)) = crate::ppt_host::client_size_of(parent) else {
-            return;
-        };
-        if client_w < 2 || client_h < 2 || rect.width() < 2.0 || rect.height() < 2.0 {
-            return;
-        }
-        let physical = crate::ppt_host::physical_rect(
-            (rect.min.x, rect.min.y),
-            (rect.width(), rect.height()),
-            ui.ctx().pixels_per_point(),
-            (client_w, client_h),
-        );
-        if physical.w < 2 || physical.h < 2 {
-            return;
-        }
-        let stale_embed = self.ppt_embed.as_ref().is_some_and(|embed| {
-            embed.generation() != generation || embed.hwnd() != hwnd || embed.parent() != parent
-        });
-        if stale_embed && !self.ppt_embed_detach() {
-            return;
-        }
-        if self.ppt_embed.is_none() {
-            match crate::ppt_host::PptEmbedder::attach(hwnd, ppt_pid, generation, parent, physical)
-            {
-                Ok(mut embed) => {
-                    self.ppt_embed_detached = detached;
-                    self.ppt_embed_error = None;
-                    embed.set_enabled(allow_input);
-                    self.ppt_embed = Some(embed);
-                }
-                Err(error) => {
-                    self.ppt_embed_failed = Some((generation, hwnd, ppt_pid));
-                    self.ppt_embed_error = Some(format!("Встраивание PowerPoint: {error}"));
-                    crate::jlog!("[PptHost] ATTACH_REJECTED hwnd={hwnd:#x} gen={generation} reason={error}");
-                    self.ppt_embed_detach();
-                }
-            }
-        }
-        if let Some(embed) = &mut self.ppt_embed {
-            if !embed.is_alive() {
-                self.ppt_embed_failed = Some((generation, hwnd, ppt_pid));
-                self.ppt_embed_error = Some("Окно PowerPoint закрылось; показано статическое превью.".into());
-                self.ppt_embed_detach();
-                return;
-            }
-            if let Err(error) = embed.update_rect(physical) {
-                self.ppt_embed_error = Some(format!("Геометрия встроенного PowerPoint: {error}"));
-            } else {
-                self.ppt_embed_error = None;
-            }
-            embed.set_enabled(allow_input && !self.cfg.operator_ppt_static_preview);
-            embed.set_visible(host_visible(
-                self.ppt_embed_modal_open,
-                self.cfg.operator_ppt_static_preview,
-                false,
-            ));
-        }
-    }
-
-    fn ppt_interactive_toggle(&mut self, ui: &mut egui::Ui) {
-        let interactive = !self.cfg.operator_ppt_static_preview;
-        ui.separator();
-        if ui.selectable_label(!interactive, "Статическое превью").clicked() && interactive {
-            // Только способ отображения: host и COM runtime сохраняются,
-            // окно PowerPoint не выходит на рабочий стол.
-            self.cfg.operator_ppt_static_preview = true;
-            self.save_cfg();
-        }
-        if ui
-            .selectable_label(interactive, "Интерактивный PowerPoint")
-            .clicked()
-            && !interactive
-        {
-            self.cfg.operator_ppt_static_preview = false;
-            self.ppt_embed_failed = None;
-            self.save_cfg();
-        }
-    }
-
-    /// 8.10.3: встроенный PowerPoint получает ввод только когда Controller —
-    /// участник активной Native-группы и управление принадлежит оператору.
-    fn ppt_embed_group_input(
-        kind: Option<crate::material::MaterialKind>,
-        local_selected: bool,
-        operator_runtime: bool,
-        chairman_active: bool,
-    ) -> Option<bool> {
-        if kind != Some(crate::material::MaterialKind::PowerPoint)
-            || (!local_selected && !operator_runtime)
-        {
-            None
-        } else {
-            Some(!chairman_active)
-        }
-    }
-
     fn operator_current(
         &mut self,
         ui: &mut egui::Ui,
@@ -3935,7 +3608,6 @@ impl App {
             if self.operator_local_current(ui, handle_keys, detached) {
                 return;
             }
-            self.ppt_embed_detach();
             ui.centered_and_justified(|ui| {
                 ui.set_max_width(ui.available_width());
                 ui.add(
@@ -3956,13 +3628,6 @@ impl App {
             return;
         }
         let chairman_active = group.chairman_name.is_some();
-        if let Some(error) = self
-            .ppt_embed_error
-            .as_ref()
-            .filter(|error| status_is_critical(error))
-        {
-            ui.label(RichText::new(error).size(9.5).color(RED));
-        }
         let preview_state = self.operator_preview_state(Some(group));
         if matches!(
             preview_state,
@@ -4086,16 +3751,6 @@ impl App {
         );
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
-        }
-        if let Some(allow_input) = Self::ppt_embed_group_input(
-            group.kind,
-            self.show_control.local_selected(),
-            self.operator_group_runtime_gen().is_some(),
-            chairman_active,
-        ) {
-            self.ppt_embed_tick(ui, detached, rect, allow_input);
-        } else {
-            self.ppt_embed_detach();
         }
         let painter = ui.painter();
         painter.rect_filled(rect, 4.0, ui_surface_alt());
@@ -4487,42 +4142,6 @@ mod tests {
 
     fn app() -> App {
         crate::commands::flow_tests::test_app()
-    }
-
-    #[test]
-    fn ppt_embed_input_requires_local_group_and_operator_control() {
-        use crate::material::MaterialKind;
-        assert_eq!(
-            super::App::ppt_embed_group_input(Some(MaterialKind::PowerPoint), true, false, false),
-            Some(true)
-        );
-        assert_eq!(
-            super::App::ppt_embed_group_input(Some(MaterialKind::PowerPoint), true, false, true),
-            Some(false),
-            "председатель блокирует ввод встроенного окна"
-        );
-        assert_eq!(
-            super::App::ppt_embed_group_input(Some(MaterialKind::PowerPoint), false, false, false),
-            None,
-            "Controller не участник группы"
-        );
-        assert_eq!(
-            super::App::ppt_embed_group_input(Some(MaterialKind::PowerPoint), false, true, false),
-            Some(true),
-            "операторский runtime без участия Controller"
-        );
-        assert_eq!(
-            super::App::ppt_embed_group_input(Some(MaterialKind::Pdf), true, true, false),
-            None
-        );
-    }
-
-    #[test]
-    fn interactive_ppt_setting_is_automatic_by_default() {
-        let app = app();
-        assert!(!app.cfg.operator_ppt_static_preview);
-        assert!(app.cfg.operator_ppt_interactive, "legacy default");
-        assert!(app.ppt_embed.is_none());
     }
 
     fn meta(sha: &str) -> FileMeta {
@@ -5612,30 +5231,6 @@ mod tests {
             "в очередь попали только видимые миниатюры, а не все 100: {range:?}"
         );
         assert!(range.0 <= 50 && range.1 >= 50);
-    }
-
-    #[test]
-    fn fullscreen_change_does_not_change_current_runtime_mode() {
-        assert_eq!(fixed_runtime_windowed(Some((7, true)), 7), Some(true));
-        assert_eq!(fixed_runtime_windowed(Some((7, false)), 8), None);
-        assert_eq!(fixed_runtime_windowed(None, 7), None);
-    }
-
-    #[test]
-    fn static_preview_hides_but_does_not_detach_host() {
-        assert!(host_visible(false, false, false));
-        assert!(!host_visible(false, true, false));
-        assert!(!host_visible(true, false, false));
-        assert!(!host_visible(false, false, true));
-        assert!(!host_visible(true, true, true));
-    }
-
-    #[test]
-    fn failed_embed_is_not_retried_every_frame_for_same_window() {
-        assert!(!embed_retry_allowed(Some((1, 0x1234, 77)), 1, 0x1234, 77));
-        assert!(embed_retry_allowed(Some((1, 0x1234, 77)), 2, 0x1234, 77));
-        assert!(embed_retry_allowed(Some((1, 0x1234, 77)), 1, 0x5678, 77));
-        assert!(embed_retry_allowed(None, 1, 0x1234, 77));
     }
 
     #[test]

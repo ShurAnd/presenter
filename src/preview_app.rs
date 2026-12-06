@@ -251,13 +251,6 @@ impl App {
                 Some(crate::material::MaterialKind::Pdf | crate::material::MaterialKind::Image)
             )
         });
-        // Встроенный PowerPoint уже открыт в том же COM worker. Разрешаем
-        // предпросмотру одолжить активный Presentation для экспорта миниатюр,
-        // не открывая вторую копию. При Closing экспорт запрещён.
-        let embedded_active = local_ppt
-            && self.local_ppt_runtime_windowed()
-            && self.ppt_embed.is_some()
-            && self.ppt.closing.is_none();
         // У одиночного изображения позиция всегда 1; иначе после PPTX/PDF
         // target оставался прежним, и current_key не совпадал с декодированным.
         let image_show = self.session.show.as_ref().is_some_and(|show| {
@@ -269,15 +262,9 @@ impl App {
         if image_show {
             self.preview.set_target(1);
         }
-        // Статический режим сохраняет host скрытым, но продолжает использовать
-        // тот же Presentation для полноразмерного текущего слайда.
-        let static_host =
-            local_ppt && self.cfg.operator_ppt_static_preview && self.ppt.closing.is_none();
-        self.preview
-            .set_thumbnail_only(embedded_active && !static_host);
+        self.preview.set_thumbnail_only(false);
         self.preview.set_com_available(preview_com_available(
             local_ppt,
-            embedded_active || static_host,
             visual_without_com,
         ));
         self.preview
@@ -1728,12 +1715,8 @@ mod tests {
     }
 }
 
-/// COM-экспорт разрешён, если локального показа нет, материал не требует COM
-/// (PDF/изображение) или встроенный PowerPoint уже открыт и не закрывается.
-pub(crate) fn preview_com_available(
-    local_ppt: bool,
-    embedded_active: bool,
-    visual_without_com: bool,
-) -> bool {
-    visual_without_com || !local_ppt || embedded_active
+/// COM-экспорт разрешён, если локального показа нет или материал не требует COM
+/// (PDF/изображение). Локальный PowerPoint больше не одалживается предпросмотру.
+pub(crate) fn preview_com_available(local_ppt: bool, visual_without_com: bool) -> bool {
+    visual_without_com || !local_ppt
 }

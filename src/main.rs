@@ -22,7 +22,6 @@ mod network;
 mod pdf_preview;
 mod player;
 mod ppt;
-mod ppt_host;
 mod pptx_analysis;
 mod pptx_analysis_app;
 mod preview;
@@ -842,14 +841,12 @@ struct PptClickState {
 #[derive(Clone, Debug)]
 pub(crate) struct PptClosing {
     pub gen: u64,
-    pub group_id: Option<u64>,
     /// Полный путь управляемого документа для ограниченного восстановления
     /// после CloseFailed/Unknown.
     pub path: Option<std::path::PathBuf>,
     pub started: Instant,
     pub attempts: u8,
     pub retry_at: Option<Instant>,
-    pub detach_attempts: u8,
     /// Не спамить запросами восстановления при повторных Open/Restore.
     pub recovery_at: Option<Instant>,
 }
@@ -1005,30 +1002,10 @@ struct Ui {
     /// Поле «перейти к слайду» в главном окне.
     goto_field: String,
 }
-/// 8.10 FIX: матрица локального режима. Полноэкранный PowerPoint разрешён
-/// только для Controller-участника при включённом Fullscreen.
-fn local_ppt_windowed_policy(group_active: bool, local_selected: bool, fullscreen: bool) -> bool {
-    if !group_active {
-        // Независимый локальный показ без выбранного Controller всегда
-        // использует встроенный режим.
-        true
-    } else if !local_selected {
-        true
-    } else {
-        fullscreen
-    }
-}
-
 /// Полноэкранная фоновая сцена нужна только обычному показу PowerPoint.
-/// Встроенному режиму она не требуется и не должна блокировать запуск.
+/// Оконный показ не требует отдельной сцены и не должен блокировать запуск.
 fn local_ppt_background_required(windowed: bool) -> bool {
     !windowed
-}
-
-/// Встроенный PowerPoint закрывается существующим COM-путём внутри host,
-/// без предварительного возврата окна на рабочий стол.
-fn local_ppt_embedded_close(show_is_ppt: bool, has_embed: bool, windowed: bool) -> bool {
-    show_is_ppt && has_embed && windowed
 }
 
 struct App {
@@ -1081,11 +1058,6 @@ struct App {
     recovery_snapshot_at: Instant,
     /// Окно оператора (один immediate viewport общего App).
     operator: ui_operator::OperatorState,
-    /// 8.10: настоящее встроенное окно PowerPoint.
-    ppt_embed: Option<ppt_host::PptEmbedder>,
-    ppt_embed_detached: bool,
-    ppt_embed_error: Option<String>,
-    ppt_embed_modal_open: bool,
     /// 8.10 FIX: активный операторский PowerPoint, запущенный для группы без
     /// Controller. Он не входит в participants и не учитывается в счётчиках.
     operator_ppt_group: Option<u64>,
@@ -1099,9 +1071,6 @@ struct App {
     /// который не является участником группы.
     operator_ppt_restore: Option<OperatorPptRestore>,
     operator_ppt_restore_result: Option<show_coordinator::RestoreResult>,
-    /// Ошибка/недоступность конкретного поколения/HWND: не повторять SetParent
-    /// бесконечно; новый runtime/gen сбрасывает запрет.
-    ppt_embed_failed: Option<(u64, isize, u32)>,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
     /// Последний опубликованный набор материалов Fleet (этап 3).
@@ -1477,11 +1446,6 @@ impl App {
             recovery_material_item_id: None,
             recovery_snapshot_at: Instant::now(),
             operator: ui_operator::OperatorState::default(),
-            ppt_embed: None,
-            ppt_embed_detached: false,
-            ppt_embed_error: None,
-            ppt_embed_modal_open: false,
-            ppt_embed_failed: None,
             operator_ppt_group: None,
             operator_ppt_item: None,
             operator_ppt_runtime_windowed: None,
@@ -1606,44 +1570,16 @@ impl App {
             .is_some_and(|s| matches!(s.kind, ShowKind::Ppt(_) | ShowKind::Video(_)))
     }
 
-    /// 8.10 FIX: полноэкранный локальный показ разрешён только когда Controller
-    /// выбран как устройство демонстрации и Fullscreen включён. Во всех
-    /// остальных случаях локальный PowerPoint открывается оконно для host.
+    /// Локальный показ использует выбранный пользователем оконный режим.
+    /// Controller не запускает демонстрационный runtime автоматически.
     pub(crate) fn local_ppt_windowed(&self) -> bool {
-        // Операторский runtime, обслуживающий группу, всегда встраивается,
-        // даже если флаг локального участника остался от прежнего состояния
-        // или пришёл из Recovery. Отдельное полноэкранное окно здесь не путь.
-        if self.operator_ppt_group.is_some()
-            && self.show_control.active().is_some_and(|active| {
-                !active.participants.contains_key(show_coordinator::LOCAL_TARGET)
-            })
-        {
-            return true;
-        }
-        local_ppt_windowed_policy(
-            self.show_control.active().is_some(),
-            self.show_control.local_selected(),
-            self.cfg.windowed,
-        )
+        self.cfg.windowed
     }
 
-    /// Текущий локальный показ — именно встроенный PowerPoint, а не PDF/видео
-    /// и не обычный полноэкранный показ.
+    /// Фактический режим локального показа. Runtime больше не переключается
+    /// скрытым host-механизмом: используется выбранный оконный режим.
     pub(crate) fn local_ppt_runtime_windowed(&self) -> bool {
-        self.session
-            .show
-            .as_ref()
-            .and_then(|show| {
-                self.operator_ppt_runtime_windowed
-                    .filter(|(gen, _)| *gen == show.gen)
-                    .map(|(_, windowed)| windowed)
-            })
-            .unwrap_or_else(|| self.local_ppt_windowed())
-    }
-
-    pub(crate) fn local_ppt_embedded_active(&self) -> bool {
-        self.session.show.as_ref().is_some_and(Show::is_ppt)
-            && self.local_ppt_runtime_windowed()
+        self.local_ppt_windowed()
     }
 
     /// Начать неблокирующее завершение Controller: быстрые действия — сразу,
@@ -1658,7 +1594,6 @@ impl App {
         self.stage.auto_focus_paused = true;
         keep_awake(false);
         ppt::grab_esc(false);
-        self.ppt_embed_detach();
 
         // Предпросмотр: отменить подготовку снимка, закрыть собственный
         // COM-документ и подтверждаемо остановить фоновый worker.
@@ -1758,7 +1693,6 @@ impl App {
         self.shutdown_begun = true;
         keep_awake(false);
         ppt::grab_esc(false);
-        self.ppt_embed_detach();
         self.preview_cancel_pending();
         self.preview.shutdown();
         let preview_actions = self.preview.tick();
@@ -1858,15 +1792,6 @@ impl eframe::App for App {
 
         self.tick_ppt_focus(ctx);
         let view = self.view();
-        let modal = self.ui.confirm.is_some()
-            || self.ui.force_finish_confirm
-            || self.ui.help_open
-            || self.recovery_prompt.is_some()
-            || self.offline.dialog;
-        self.ppt_embed_modal(modal);
-        if self.ui.tab != Tab::List && !self.ppt_embed_detached {
-            self.ppt_embed_detach();
-        }
         let main_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if main_focused {
             self.keys(ctx, &view);
@@ -2449,7 +2374,5 @@ fn write_main_preference(cfg: &Config) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod ppt_embed_tests;
 #[cfg(test)]
 mod regression_tests;
