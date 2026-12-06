@@ -637,6 +637,18 @@ fn video_route(group_active: bool, standalone: bool, has_operator_video: bool) -
     }
 }
 
+fn video_seek_allowed(group_active: bool, standalone: bool, phase: VideoPhase) -> bool {
+    !group_active
+        && standalone
+        && !matches!(
+            phase,
+            VideoPhase::Preparing
+                | VideoPhase::Closing
+                | VideoPhase::Closed
+                | VideoPhase::Failed
+        )
+}
+
 fn video_space_control(phase: VideoPhase) -> Option<VideoControl> {
     match phase {
         VideoPhase::Preparing
@@ -3652,7 +3664,38 @@ impl App {
 
     /// Одно намерение Space из активного окна/главного Controller. Возвращает
     /// false, если видео ещё не готово или состояние не допускает команду.
+    /// Перемотка standalone-видео на +/-10 с. Групповое видео не перематывается
+    /// локально, чтобы не расходиться с Agent.
+    pub(crate) fn operator_video_seek_intent(&mut self, delta: i32, source: &str) -> bool {
+        if !self.cfg.keyboard {
+            return false;
+        }
+        let Some(video) = self.operator_runtime.video.as_ref() else {
+            return false;
+        };
+        if !video_seek_allowed(
+            self.show_control.active().is_some(),
+            self.operator_runtime.standalone,
+            video.phase,
+        ) {
+            return false;
+        }
+        let position = video.position;
+        video.player.seek(f64::from(delta));
+        jlog!(
+            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_REQUESTED source={source} delta={delta} position={position:?} phase={:?}",
+            video.phase
+        );
+        jlog!(
+            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_ROUTED context=standalone delta={delta}"
+        );
+        true
+    }
+
     pub(crate) fn operator_video_space_intent(&mut self, source: &str) -> bool {
+        if !self.cfg.keyboard {
+            return false;
+        }
         let Some(phase) = self.operator_runtime.video.as_ref().map(|video| video.phase) else {
             return false;
         };
@@ -5763,6 +5806,22 @@ mod tests {
         assert_eq!(video_route(false, true, false), VideoRoute::Fleet);
         assert_eq!(video_route(true, true, true), VideoRoute::Fleet);
         assert_eq!(video_route(true, false, false), VideoRoute::Fleet);
+    }
+
+    #[test]
+    fn video_seek_is_standalone_only_and_not_during_preparation() {
+        assert!(video_seek_allowed(false, true, VideoPhase::Playing));
+        assert!(video_seek_allowed(false, true, VideoPhase::Paused));
+        assert!(!video_seek_allowed(true, true, VideoPhase::Playing));
+        assert!(!video_seek_allowed(false, false, VideoPhase::Playing));
+        for phase in [
+            VideoPhase::Preparing,
+            VideoPhase::Closing,
+            VideoPhase::Closed,
+            VideoPhase::Failed,
+        ] {
+            assert!(!video_seek_allowed(false, true, phase), "{phase:?}");
+        }
     }
 
     #[test]

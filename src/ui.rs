@@ -1460,14 +1460,27 @@ impl App {
                 && self.show_control.active().is_none_or(|active| {
                     active.kind.is_some_and(material::MaterialKind::supports_navigation)
                 });
-            self.handle_presentation_arrows(ctx);
             if self.show_control.active().is_none()
                 && self.operator_runtime.standalone
                 && self.operator_runtime.video.is_some()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
             {
-                self.operator_video_space_intent("controller");
+                let direction = ctx.input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                        -1
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                        1
+                    } else {
+                        0
+                    }
+                });
+                if direction != 0 {
+                    self.operator_video_seek_intent(direction * 10, "controller");
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+                    self.operator_video_space_intent("controller");
+                }
             }
+            self.handle_presentation_arrows(ctx);
             for cmd in nav_keys(ctx, view, group_active) {
                 match cmd {
                     Cmd::Open { id } if self.mode == crate::fleet::AppMode::Controller => {

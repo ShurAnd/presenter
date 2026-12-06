@@ -2164,7 +2164,7 @@ impl App {
                             v.mute_error = error;
                             self.session.dirty = true;
                         }
-                        video::VideoEvent::KeySpace => {}
+                        video::VideoEvent::KeySpace | video::VideoEvent::KeySeek(_) => {}
                         video::VideoEvent::Closed => {
                             v.hwnd = None;
                             v.phase = VideoPhase::Closed;

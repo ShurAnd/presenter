@@ -212,10 +212,10 @@ struct OperatorImage {
 
 pub(crate) struct OperatorVideo {
     gen: u64,
-    player: video::Video,
+    pub(crate) player: video::Video,
     hwnd: Option<isize>,
     pub(crate) phase: VideoPhase,
-    position: Option<f64>,
+    pub(crate) position: Option<f64>,
     duration: Option<f64>,
     desired_after_ready: Option<(VideoPhase, Option<f64>)>,
     pending_control: Option<VideoControl>,
@@ -335,6 +335,17 @@ pub(crate) struct OperatorRuntime {
     /// игнорируются, пока источник передаёт такие снимки.
     last_telemetry_seq: u64,
     telemetry_seen: bool,
+    /// XML-карта анимаций текущего материала и окно предзагрузки +/-3.
+    animation_sha: Option<String>,
+    animation_map: Option<std::sync::Arc<crate::pptx_analysis::PptxAnalysis>>,
+    animation_slide: Option<u32>,
+    animation_entry_seq: u64,
+    animation_expected_steps: Option<u32>,
+    animation_prefetched: std::collections::BTreeSet<u32>,
+    animation_settle_at: Option<Instant>,
+    animation_settled: bool,
+    animation_wait_slide: Option<u32>,
+    animation_conflict_logged: Option<u32>,
     /// Компактная пользовательская причина, не содержащая COM/request/gen.
     pub(crate) nav_problem: Option<&'static str>,
     visibility_seq: u64,
@@ -345,6 +356,7 @@ pub(crate) struct OperatorRuntime {
     /// Последнее запрошенное направление видимости. При ошибке оно остаётся
     /// намерением для повтора, а не превращается в противоположное действие.
     visibility_target: Option<bool>,
+    visibility_request_origin_user: bool,
     visibility_failures: u32,
     visibility_exhausted: bool,
     pub(crate) visibility_confirmed: Option<bool>,
@@ -384,6 +396,16 @@ impl Default for OperatorRuntime {
             standalone_wait_since: None,
             last_telemetry_seq: 0,
             telemetry_seen: false,
+            animation_sha: None,
+            animation_map: None,
+            animation_slide: None,
+            animation_entry_seq: 0,
+            animation_expected_steps: None,
+            animation_prefetched: std::collections::BTreeSet::new(),
+            animation_settle_at: None,
+            animation_settled: false,
+            animation_wait_slide: None,
+            animation_conflict_logged: None,
             nav_problem: None,
             visibility_seq: 0,
             visibility_pending: None,
@@ -391,6 +413,7 @@ impl Default for OperatorRuntime {
             visibility_retry_at: None,
             last_visibility_reassert: None,
             visibility_target: None,
+            visibility_request_origin_user: false,
             visibility_failures: 0,
             visibility_exhausted: false,
             visibility_confirmed: None,
@@ -675,6 +698,7 @@ impl App {
         self.operator_runtime.visible = visible;
         self.operator_runtime.visibility_policy_hidden = !visible;
         self.operator_runtime.visibility_target = Some(visible);
+        self.operator_runtime.visibility_request_origin_user = true;
         self.operator_runtime.visibility_pending = None;
         self.operator_runtime.visibility_pending_since = None;
         self.operator_runtime.visibility_retry_at = None;
@@ -884,11 +908,22 @@ impl App {
         self.operator_runtime.nav_problem = None;
         self.operator_runtime.last_telemetry_seq = 0;
         self.operator_runtime.telemetry_seen = false;
+        self.operator_runtime.animation_sha = None;
+        self.operator_runtime.animation_map = None;
+        self.operator_runtime.animation_slide = None;
+        self.operator_runtime.animation_entry_seq = 0;
+        self.operator_runtime.animation_expected_steps = None;
+        self.operator_runtime.animation_prefetched.clear();
+        self.operator_runtime.animation_settle_at = None;
+        self.operator_runtime.animation_settled = true;
+        self.operator_runtime.animation_wait_slide = None;
+        self.operator_runtime.animation_conflict_logged = None;
         self.operator_runtime.visibility_pending = None;
         self.operator_runtime.visibility_pending_since = None;
         self.operator_runtime.visibility_retry_at = None;
         self.operator_runtime.last_visibility_reassert = None;
         self.operator_runtime.visibility_target = None;
+        self.operator_runtime.visibility_request_origin_user = false;
         self.operator_runtime.visibility_failures = 0;
         self.operator_runtime.visibility_exhausted = false;
         self.operator_runtime.visibility_confirmed = None;
@@ -1120,7 +1155,7 @@ impl App {
         }
         self.ppt
             .host
-            .open(gen, &material.path, true, "", None, 0)
+            .open_operator(gen, &material.path, true, "", None, 0)
             .map_err(|error| format!("PowerPoint: {error}"))?;
         self.operator_runtime.ppt = Some(OperatorPpt {
             gen,
@@ -1342,6 +1377,9 @@ impl App {
                 let backoff = visibility_backoff(failures);
                 self.operator_runtime.error =
                     Some(format!("операция видимости не подтверждена: {error}"));
+                if !self.operator_runtime.visibility_request_origin_user {
+                    self.operator_runtime.visibility_target = None;
+                }
                 self.operator_runtime.visibility_retry_at = Some(Instant::now() + backoff);
                 self.operator_runtime.visibility_confirmed = None;
                 if failures >= OPERATOR_VISIBILITY_MAX_FAILURES {
@@ -1626,6 +1664,8 @@ impl App {
             return;
         }
         self.operator_runtime_poll_visibility(now);
+        let current_slide = self.operator_runtime.ppt.as_ref().and_then(|ppt| ppt.slide);
+        self.operator_runtime_refresh_animation_metadata(current_slide, now);
         self.operator_runtime_visibility_guard(now);
         if self.operator_runtime.state == OperatorRuntimeState::Opening
             && now.duration_since(self.operator_runtime.opened_at) > OPERATOR_OPEN_TIMEOUT
@@ -1783,6 +1823,112 @@ impl App {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn refresh_animation_metadata_for_test(&mut self, slide: u32) {
+        self.operator_runtime_refresh_animation_metadata(Some(slide), Instant::now());
+    }
+
+    fn operator_runtime_refresh_animation_metadata(&mut self, slide: Option<u32>, now: Instant) {
+        let Some(material) = self.operator_runtime.material.as_ref() else {
+            return;
+        };
+        if material.kind != MaterialKind::PowerPoint {
+            return;
+        }
+        let sha = material.file.sha256.clone();
+        let material_path = material.path.clone();
+        if self.operator_runtime.animation_sha.as_deref() != Some(sha.as_str())
+            || self.operator_runtime.animation_map.is_none()
+        {
+            let sha_changed =
+                self.operator_runtime.animation_sha.as_deref() != Some(sha.as_str());
+            self.operator_runtime.animation_sha = Some(sha.clone());
+            self.operator_runtime.animation_map = self
+                .pptx_analysis
+                .analysis_for_sha(&sha)
+                .or_else(|| self.pptx_analysis.analysis_for_path(&material_path));
+            if sha_changed {
+                self.operator_runtime.animation_prefetched.clear();
+                jlog!(
+                    "[OperatorRuntime] PPT_ANIMATION_ANALYSIS_CACHE_HIT sha={} available={}",
+                    &sha[..sha.len().min(12)],
+                    self.operator_runtime.animation_map.is_some()
+                );
+            }
+        }
+        let Some(slide) = slide.filter(|slide| *slide > 0) else {
+            return;
+        };
+        if self.operator_runtime.animation_slide != Some(slide) {
+            self.operator_runtime.animation_slide = Some(slide);
+            self.operator_runtime.animation_entry_seq = self.operator_runtime.last_telemetry_seq;
+            self.operator_runtime.animation_settle_at = Some(now);
+            self.operator_runtime.animation_settled = false;
+            self.operator_runtime.animation_wait_slide = None;
+            self.operator_runtime.animation_conflict_logged = None;
+            self.operator_runtime.animation_expected_steps = self
+                .operator_runtime
+                .animation_map
+                .as_ref()
+                .and_then(|map| map.slide_animation(slide))
+                .and_then(|info| info.navigation_steps());
+            if let Some(expected) = self.operator_runtime.animation_expected_steps {
+                jlog!(
+                    "[OperatorRuntime] PPT_ANIMATION_RUNTIME_EXPECTED slide={slide} steps={expected} confidence=estimated"
+                );
+            }
+            if let Some(map) = self.operator_runtime.animation_map.as_ref() {
+                let first = slide.saturating_sub(3).max(1);
+                let last = slide.saturating_add(3).min(map.slide_count.max(1) as u32);
+                jlog!(
+                    "[OperatorRuntime] PPT_ANIMATION_PREFETCH_WINDOW current={slide} range={first}-{last}"
+                );
+            }
+        } else if !self.operator_runtime.animation_settled
+            && self.operator_runtime.last_telemetry_seq > self.operator_runtime.animation_entry_seq
+            && self
+                .operator_runtime
+                .animation_settle_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(150))
+        {
+            self.operator_runtime.animation_settled = true;
+            jlog!(
+                "[OperatorRuntime] PPT_ANIMATION_RUNTIME_CONFIRMED slide={slide} seq={}",
+                self.operator_runtime.last_telemetry_seq
+            );
+        }
+        let Some(map) = self.operator_runtime.animation_map.clone() else {
+            return;
+        };
+        if self.operator_runtime.animation_expected_steps.is_none() {
+            if let Some(steps) = map
+                .slide_animation(slide)
+                .and_then(|info| info.navigation_steps())
+            {
+                self.operator_runtime.animation_expected_steps = Some(steps);
+                if steps > 0 && !self.operator_runtime.animation_settled {
+                    self.operator_runtime.animation_settle_at = Some(now);
+                }
+                jlog!(
+                    "[OperatorRuntime] PPT_ANIMATION_RUNTIME_EXPECTED slide={slide} steps={steps} source=late_xml"
+                );
+            }
+        }
+        let first = slide.saturating_sub(3).max(1);
+        let last = slide.saturating_add(3).min(map.slide_count.max(1) as u32);
+        for nearby in first..=last {
+            if self.operator_runtime.animation_prefetched.contains(&nearby) {
+                continue;
+            }
+            if map.slide_animation(nearby).is_some() {
+                self.operator_runtime.animation_prefetched.insert(nearby);
+                jlog!(
+                    "[OperatorRuntime] PPT_ANIMATION_PREFETCH_COMPLETED slide={nearby} source=xml current={slide}"
+                );
+            }
+        }
+    }
+
     fn operator_runtime_enqueue_standalone(&mut self, direction: i32) -> bool {
         if self.operator_runtime.standalone_pending.len() >= OPERATOR_MAX_SEQUENCE {
             jlog!(
@@ -1799,8 +1945,46 @@ impl App {
     /// Выполнить принятые направления, когда фактическая позиция догнала
     /// предыдущую цель. Пока цель другого слайда ещё не достигнута, очередь
     /// сохраняется и не пересчитывается от устаревшей позиции.
+    /// Ждать ограниченное время, пока PowerPoint подтвердит ClickCount слайда,
+    /// для которого XML-карта ожидает анимационные шаги. Ноль, полученный сразу
+    /// после перехода, не считается окончательным до повторной телеметрии.
+    fn operator_runtime_animation_settle_pending(&mut self, now: Instant) -> bool {
+        let Some(slide) = self.operator_runtime.animation_wait_slide else {
+            return false;
+        };
+        if self.operator_runtime.animation_slide != Some(slide) {
+            self.operator_runtime.animation_wait_slide = None;
+            return false;
+        }
+        if self.operator_runtime.animation_settled {
+            self.operator_runtime.animation_wait_slide = None;
+            return false;
+        }
+        if self
+            .operator_runtime
+            .animation_settle_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(900))
+        {
+            self.operator_runtime.animation_settled = true;
+            self.operator_runtime.animation_wait_slide = None;
+            if self.operator_runtime.animation_conflict_logged != Some(slide) {
+                self.operator_runtime.animation_conflict_logged = Some(slide);
+                jlog!(
+                    "[OperatorRuntime] PPT_ANIMATION_METADATA_CONFLICT slide={slide} expected={:?} actual={:?} action=limited_wait_expired",
+                    self.operator_runtime.animation_expected_steps,
+                    self.operator_runtime.ppt.as_ref().and_then(operator_ppt_click_count)
+                );
+            }
+            return false;
+        }
+        true
+    }
+
     fn operator_runtime_process_standalone_pending(&mut self, now: Instant) {
         if self.operator_runtime.standalone_pending.is_empty() {
+            return;
+        }
+        if self.operator_runtime_animation_settle_pending(now) {
             return;
         }
         let Some(position) = self.operator_runtime_local_position() else {
@@ -1896,6 +2080,31 @@ impl App {
                     // Предыдущая цель ещё не достигнута. Не пропускаем её
                     // анимации, но сохраняем принятое нажатие до достижения.
                     return self.operator_runtime_enqueue_standalone(direction);
+                }
+                if direction > 0
+                    && same_slide
+                    && count == Some(0)
+                    && self
+                        .operator_runtime
+                        .animation_expected_steps
+                        .is_some_and(|steps| steps > 0)
+                    && !self.operator_runtime.animation_settled
+                {
+                    // Сразу после входа на слайд PowerPoint может временно
+                    // сообщить ClickCount=0, хотя XML-карта ожидает шаги.
+                    // Не переходим на следующий слайд до ограниченной сверки.
+                    if !self.operator_runtime_enqueue_standalone(direction) {
+                        return false;
+                    }
+                    self.operator_runtime.animation_wait_slide = Some(actual_slide);
+                    self.operator_runtime.animation_settle_at.get_or_insert(now);
+                    self.operator_runtime.nav_problem = None;
+                    jlog!(
+                        "[OperatorRuntime] PPT_NAV_WAITING_ANIMATION_INFO gen={} slide={actual_slide} expected={:?} actual=0",
+                        self.operator_runtime.generation,
+                        self.operator_runtime.animation_expected_steps
+                    );
+                    return true;
                 }
                 let target = if direction > 0 {
                     match (base.1, count) {
@@ -2398,6 +2607,8 @@ impl App {
                     *click_count,
                     now,
                 );
+                let current = self.operator_runtime.ppt.as_ref().and_then(|ppt| ppt.slide);
+                self.operator_runtime_refresh_animation_metadata(current, now);
             }
             ppt::PptEvent::Ready(total, hwnd) => {
                 self.operator_runtime.last_telemetry_seq = 0;
@@ -2451,6 +2662,7 @@ impl App {
                 self.operator_runtime.error = None;
                 // Однократная активация при явном открытии/включении опции.
                 // Последующие слайды и позиции окно не активируют.
+                self.operator_runtime.visibility_request_origin_user = false;
                 self.operator_runtime_apply_visibility(true);
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     let target = self
@@ -2674,6 +2886,7 @@ impl App {
                     Ok(()) => {
                         self.operator_runtime.visibility_confirmed = Some(*visible);
                         self.operator_runtime.visibility_target = Some(*visible);
+                        self.operator_runtime.visibility_request_origin_user = false;
                         self.operator_runtime.visibility_failures = 0;
                         self.operator_runtime.visibility_exhausted = false;
                         self.operator_runtime.visibility_retry_at = None;
@@ -2704,6 +2917,9 @@ impl App {
                         self.operator_runtime.error = Some(format!(
                             "видимость операторского окна не подтверждена: {error}"
                         ));
+                        if !self.operator_runtime.visibility_request_origin_user {
+                            self.operator_runtime.visibility_target = None;
+                        }
                         self.operator_runtime.visibility_failures =
                             self.operator_runtime.visibility_failures.saturating_add(1);
                         let failures = self.operator_runtime.visibility_failures;
@@ -2757,6 +2973,7 @@ impl App {
                     self.operator_runtime.catch_up = true;
                     self.operator_runtime.catch_up_since = now;
                 }
+                self.operator_runtime.visibility_request_origin_user = false;
                 self.operator_runtime_apply_visibility(false);
                 jlog!(
                     "[OperatorRuntime] OPERATOR_WINDOW_RESTORED gen={gen} old={old:#x} hwnd={hwnd:#x}"
@@ -3126,6 +3343,7 @@ impl App {
         let mut failed = None;
         let mut mute_error = None;
         let mut space_intent = false;
+        let mut seek_intent = None;
         match event {
             video::VideoEvent::Window(hwnd) => {
                 video.hwnd = (*hwnd != 0).then_some(*hwnd);
@@ -3180,6 +3398,9 @@ impl App {
             video::VideoEvent::KeySpace => {
                 space_intent = true;
             }
+            video::VideoEvent::KeySeek(delta) => {
+                seek_intent = Some(*delta);
+            }
             video::VideoEvent::Closed => {
                 closed = Some("video_closed");
             }
@@ -3199,6 +3420,9 @@ impl App {
         }
         if space_intent && failed.is_none() && closed.is_none() {
             self.operator_video_space_intent("video_window");
+        }
+        if let Some(delta) = seek_intent.filter(|_| failed.is_none() && closed.is_none()) {
+            self.operator_video_seek_intent(delta, "video_window");
         }
         if let Some(error) = mute_error {
             self.operator_runtime.error = Some(error);
@@ -4237,6 +4461,47 @@ mod tests {
     }
 
     #[test]
+    fn animation_prefetch_window_uses_xml_map_and_current_slide() {
+        let mut app = standalone_ppt_app(10, 0, Some(0), 20);
+        let mut analysis = crate::pptx_analysis::PptxAnalysis {
+            slide_count: 20,
+            ..Default::default()
+        };
+        for slide in 1..=20u32 {
+            let mut info = crate::pptx_analysis::SlideAnimationInfo {
+                slide,
+                estimated_steps: Some(0),
+                confidence: crate::pptx_analysis::AnimationConfidence::NoSequentialAnimations,
+                ..Default::default()
+            };
+            if slide == 10 {
+                info.estimated_steps = Some(4);
+                info.confidence = crate::pptx_analysis::AnimationConfidence::Estimated;
+            }
+            analysis.slide_animations.insert(slide, info);
+        }
+        app.pptx_analysis.set_ready(
+            1,
+            PathBuf::from("C:\\standalone.pptx"),
+            &"a".repeat(64),
+            analysis,
+        );
+        app.operator_runtime_refresh_animation_metadata(Some(10), Instant::now());
+        assert_eq!(app.operator_runtime.animation_expected_steps, Some(4));
+        assert_eq!(
+            app.operator_runtime.animation_prefetched,
+            (7..=13).collect(),
+            "окно +/-3 включает текущий слайд и не выходит за границы"
+        );
+        assert!(!app.operator_runtime.animation_settled);
+        app.operator_runtime_refresh_animation_metadata(Some(1), Instant::now());
+        assert!(
+            (1..=4).all(|slide| app.operator_runtime.animation_prefetched.contains(&slide)),
+            "границы презентации соблюдаются"
+        );
+    }
+
+    #[test]
     fn pdf_page_step_respects_both_edges_and_unknown_total() {
         assert_eq!(pdf_page_step(1, Some(3), -1), None);
         assert_eq!(pdf_page_step(1, Some(3), 1), Some(2));
@@ -4271,11 +4536,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_automatic_show_does_not_offer_show_for_visible_window() {
+        let mut app = standalone_ppt_app(1, 0, Some(2), 10);
+        app.operator_runtime.visible = true;
+        app.operator_runtime.visibility_target = Some(true);
+        app.operator_runtime.visibility_request_origin_user = false;
+        app.operator_runtime.state = OperatorRuntimeState::Visible;
+        app.operator_runtime.visibility_pending = Some((1, true));
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::VisibilityConfirmed {
+                request_id: 1,
+                generation: 40,
+                visible: true,
+                result: Err("HWND не подтверждён".into()),
+            }
+        ));
+        assert_eq!(app.operator_runtime.visibility_target, None);
+        assert_eq!(
+            app.operator_runtime.button_label(),
+            "Скрыть",
+            "неподтверждённый автоматический Show не выдаётся за фактический"
+        );
+    }
+
+    #[test]
     fn repeated_visibility_failures_exhaust_without_fake_button_state() {
         let mut app = standalone_ppt_app(1, 0, Some(2), 10);
         app.operator_runtime.visible = false;
         app.operator_runtime.visibility_policy_hidden = true;
         app.operator_runtime.visibility_target = Some(false);
+        app.operator_runtime.visibility_request_origin_user = true;
         app.operator_runtime.state = OperatorRuntimeState::Hidden;
         for request in 1..=OPERATOR_VISIBILITY_MAX_FAILURES {
             app.operator_runtime.visibility_pending = Some((u64::from(request), false));
@@ -5046,6 +5337,29 @@ mod tests {
         assert_eq!(app.operator_runtime.visibility_confirmed, Some(false));
     }
 
+    fn set_animation_steps(app: &mut App, slide: u32, steps: u32, total: u32) {
+        let mut analysis = crate::pptx_analysis::PptxAnalysis {
+            slide_count: total as usize,
+            ..Default::default()
+        };
+        analysis.slide_animations.insert(
+            slide,
+            crate::pptx_analysis::SlideAnimationInfo {
+                slide,
+                estimated_steps: Some(steps),
+                confidence: crate::pptx_analysis::AnimationConfidence::Estimated,
+                ..Default::default()
+            },
+        );
+        app.pptx_analysis.set_ready(
+            1,
+            PathBuf::from("C:\\standalone.pptx"),
+            &"a".repeat(64),
+            analysis,
+        );
+        app.refresh_animation_metadata_for_test(slide);
+    }
+
     fn standalone_ppt_app(slide: u32, click: i32, count: Option<i32>, total: u32) -> App {
         let mut app = crate::commands::flow_tests::test_app();
         app.cfg.operator_show_material = true;
@@ -5166,6 +5480,55 @@ mod tests {
     }
 
     #[test]
+    fn animation_zero_is_rechecked_before_crossing_slide() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 4, 10);
+        assert!(app.operator_runtime_standalone_nav(1));
+        assert!(
+            app.operator_runtime.ppt.as_ref().unwrap().desired.is_none(),
+            "временный ноль не отправляет переход на следующий слайд"
+        );
+        assert_eq!(app.operator_runtime.animation_wait_slide, Some(5));
+        {
+            let ppt = app.operator_runtime.ppt.as_mut().unwrap();
+            ppt.click_count = Some(4);
+            ppt.animation_slide = Some(5);
+        }
+        app.operator_runtime.animation_settled = true;
+        for _ in 0..4 {
+            assert!(app.operator_runtime_standalone_nav(1));
+        }
+        let calls = drain_backend_calls(&mut app, Instant::now());
+        assert_eq!(
+            calls,
+            vec![
+                (5, Some(1)),
+                (5, Some(2)),
+                (5, Some(3)),
+                (5, Some(4)),
+                (6, Some(0))
+            ],
+            "после подтверждения шагов очередь продолжается без пропуска"
+        );
+    }
+
+    #[test]
+    fn persistent_animation_conflict_is_bounded() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 4, 10);
+        assert!(app.operator_runtime_standalone_nav(1));
+        let now = Instant::now() + Duration::from_millis(1000);
+        app.operator_runtime_process_standalone_pending(now);
+        let calls = drain_backend_calls(&mut app, now);
+        assert_eq!(
+            calls,
+            vec![(6, Some(0))],
+            "неразрешимый конфликт завершает ограниченное ожидание"
+        );
+        assert_eq!(app.operator_runtime.animation_conflict_logged, Some(5));
+    }
+
+    #[test]
     fn five_six_seven_fast_next_keep_every_intent() {
         for presses in [5usize, 6, 7] {
             let mut app = standalone_ppt_app(5, 0, Some(4), 10);
@@ -5204,6 +5567,48 @@ mod tests {
             };
             assert_eq!(calls, expected, "{presses} быстрых Next доставлены по порядку");
         }
+    }
+
+    #[test]
+    fn eight_next_cross_two_animation_slides_without_losing_steps() {
+        let mut app = standalone_ppt_app(5, 0, Some(4), 10);
+        for _ in 0..8 {
+            assert!(app.operator_runtime_standalone_nav(1));
+        }
+        let mut calls = Vec::new();
+        let now = Instant::now();
+        loop {
+            app.operator_runtime_process_standalone_pending(now);
+            let Some(call) = app
+                .operator_runtime
+                .ppt
+                .as_mut()
+                .and_then(|ppt| pump_call(ppt, now))
+            else {
+                break;
+            };
+            calls.push(call);
+            let count = match call.0 {
+                6 => Some(2),
+                7 => Some(0),
+                _ => Some(4),
+            };
+            finish_pump_call(app.operator_runtime.ppt.as_mut().unwrap(), now, count);
+        }
+        assert_eq!(
+            calls,
+            vec![
+                (5, Some(1)),
+                (5, Some(2)),
+                (5, Some(3)),
+                (5, Some(4)),
+                (6, Some(0)),
+                (6, Some(1)),
+                (6, Some(2)),
+                (7, Some(0)),
+            ],
+            "восемь Next проходят два анимационных слайда по одному шагу"
+        );
     }
 
     #[test]

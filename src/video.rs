@@ -37,6 +37,8 @@ pub enum VideoEvent {
     Mute { desired: bool, confirmed: Option<bool>, error: Option<String> },
     /// Одно физическое нажатие Space в активном операторском окне видео.
     KeySpace,
+    /// Перемотка из активного операторского окна: -10 или +10 секунд.
+    KeySeek(i32),
     /// Worker действительно освободил окно, движок и файловые ресурсы.
     Closed,
     Error(String),
@@ -817,6 +819,9 @@ mod win {
     /// ведёт себя как обычное оконное приложение.
     static OPERATOR_VIDEO_HWND: AtomicIsize = AtomicIsize::new(0);
     const WM_VIDEO_SPACE: u32 = WM_APP + 0x51;
+    const WM_VIDEO_SEEK: u32 = WM_APP + 0x52;
+    const VK_LEFT: usize = 0x25;
+    const VK_RIGHT: usize = 0x27;
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         let operator = OPERATOR_VIDEO_HWND.load(Ordering::SeqCst) == hwnd.0 as isize;
@@ -832,6 +837,20 @@ mod win {
                     GetCurrentThreadId(),
                     WM_VIDEO_SPACE,
                     WPARAM(0),
+                    LPARAM(0),
+                );
+                LRESULT(0)
+            }
+            WM_KEYDOWN
+                if operator
+                    && matches!(w.0, VK_LEFT | VK_RIGHT)
+                    && (l.0 & (1 << 30)) == 0 =>
+            {
+                let delta = if w.0 == VK_LEFT { -10 } else { 10 };
+                let _ = PostThreadMessageW(
+                    GetCurrentThreadId(),
+                    WM_VIDEO_SEEK,
+                    WPARAM(delta as isize as usize),
                     LPARAM(0),
                 );
                 LRESULT(0)
@@ -1083,6 +1102,10 @@ mod win {
         'outer: while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.hwnd.is_invalid() && msg.message == WM_VIDEO_SPACE {
                 on_event(VideoEvent::KeySpace);
+                continue;
+            }
+            if msg.hwnd.is_invalid() && msg.message == WM_VIDEO_SEEK {
+                on_event(VideoEvent::KeySeek(msg.wParam.0 as i32));
                 continue;
             }
             if msg.hwnd.is_invalid() && msg.message == WM_APP {

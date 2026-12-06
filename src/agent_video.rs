@@ -299,8 +299,8 @@ impl VideoRuntime {
                     self.status.mute_error = error.clone();
                     events.push(VideoRuntimeEvent::Mute { desired, confirmed, error });
                 }
-                VideoEvent::KeySpace => {
-                    // Space операторского окна не управляет удалённым Agent.
+                VideoEvent::KeySpace | VideoEvent::KeySeek(_) => {
+                    // Клавиши операторского окна не управляют удалённым Agent.
                 }
                 VideoEvent::Error(error) => {
                     self.status.error = Some(error);
