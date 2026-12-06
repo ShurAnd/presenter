@@ -982,12 +982,16 @@ impl App {
         }
     }
 
-    fn media_thumbnail_identity(&self) -> Option<crate::video_thumb::VideoThumbIdentity> {
-        if let Some(active) = self.show_control.active() {
-            if active.kind == Some(crate::material::MaterialKind::Video) {
-                let material = self.operator_runtime_material_key()?;
-                return crate::video_thumb::VideoThumbIdentity::from_path(&material.path);
-            }
+    fn media_thumbnail_identity(&mut self) -> Option<crate::video_thumb::VideoThumbIdentity> {
+        let active_video = self
+            .show_control
+            .active()
+            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Video));
+        if active_video {
+            let material = self.operator_runtime_material_key()?;
+            return crate::video_thumb::VideoThumbIdentity::from_path(&material.path);
+        }
+        if self.show_control.active().is_some() {
             // Активная группа другого формата имеет приоритет над выбором.
             return None;
         }
@@ -4137,38 +4141,62 @@ impl App {
             .preview_selected
             .is_some_and(|id| Some(id) == selected_id);
         let standalone = group.is_none().then(|| self.operator_runtime_local_position()).flatten();
-        let (expected_sha, total, target, material_name, thumbnails_ready) = if let Some(group) = group {
-            (
-                Some(group.sha256.clone()),
-                self.operator_total(group).unwrap_or(0),
-                group.target,
-                group.material.clone(),
-                true,
-            )
-        } else {
-            let name = selected_name
-                .map(str::to_owned)
-                .or_else(|| selected_item.as_ref().map(|(name, _)| name.clone()))
-                .unwrap_or_default();
-            let verified = no_group_preview_ready
-                .then(|| self.preview.material())
-                .flatten()
-                .filter(|material| material.name == name);
-            let total = standalone
-                .and_then(|position| position.total)
-                .or_else(|| verified.and_then(|_| self.preview.total_slides()))
-                .or_else(|| selected_item.as_ref().and_then(|(_, pages)| u32::try_from(*pages).ok()))
-                .unwrap_or(0);
-            (
-                verified.map(|material| material.sha256.clone()),
-                total,
-                standalone
-                    .map(|position| position.slide)
-                    .unwrap_or_else(|| self.preview.target_slide().unwrap_or(1)),
-                name,
-                verified.is_some(),
-            )
-        };
+        let selected_preview = self.preview_selected.and_then(|id| {
+            let item = self.session.items.iter().find(|item| item.id == id)?;
+            let identity = self.material_identity.get(id, &item.src)?;
+            let manifest = self
+                .thumbnail_store
+                .as_ref()
+                .and_then(|store| store.load(&identity.sha256))
+                .filter(|manifest| manifest.expected > 0)?;
+            self.preview
+                .material()
+                .is_some_and(|material| {
+                    material.sha256.eq_ignore_ascii_case(&identity.sha256)
+                })
+                .then_some((identity.sha256, manifest.expected, item.name.clone()))
+        });
+        let (expected_sha, total, target, material_name, thumbnails_ready) =
+            if let Some((sha, total, name)) = selected_preview {
+                (
+                    Some(sha),
+                    total,
+                    self.preview.target_slide().unwrap_or(1),
+                    name,
+                    true,
+                )
+            } else if let Some(group) = group {
+                (
+                    Some(group.sha256.clone()),
+                    self.operator_total(group).unwrap_or(0),
+                    group.target,
+                    group.material.clone(),
+                    true,
+                )
+            } else {
+                let name = selected_name
+                    .map(str::to_owned)
+                    .or_else(|| selected_item.as_ref().map(|(name, _)| name.clone()))
+                    .unwrap_or_default();
+                let verified = no_group_preview_ready
+                    .then(|| self.preview.material())
+                    .flatten()
+                    .filter(|material| material.name == name);
+                let total = standalone
+                    .and_then(|position| position.total)
+                    .or_else(|| verified.and_then(|_| self.preview.total_slides()))
+                    .or_else(|| selected_item.as_ref().and_then(|(_, pages)| u32::try_from(*pages).ok()))
+                    .unwrap_or(0);
+                (
+                    verified.map(|material| material.sha256.clone()),
+                    total,
+                    standalone
+                        .map(|position| position.slide)
+                        .unwrap_or_else(|| self.preview.target_slide().unwrap_or(1)),
+                    name,
+                    verified.is_some(),
+                )
+            };
 
         egui::TopBottomPanel::top("operator_center_nav")
             .show_separator_line(false)
@@ -6056,12 +6084,13 @@ mod tests {
         app.cfg.operator_show_material = true;
         let id = app.session.next_id;
         app.session.next_id += 1;
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/3.0/pdf_10_slides.pdf");
         app.session.items.push(Item {
             id,
             name: "standalone.pdf".into(),
             kind: "PDF".into(),
-            src: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/3.0/pdf_10_slides.pdf"),
+            src: src.clone(),
             pdf: None,
             pages: 10,
             status: Status::Ready,
@@ -6069,6 +6098,13 @@ mod tests {
             repeat: false,
             linked: Vec::new(),
         });
+        let sha = crate::fleet::transfer::sha256_file_cancellable(
+            &src,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let size = std::fs::metadata(&src).unwrap().len();
+        app.material_identity.seed(id, &src, &sha, size);
         app.fleet_start_presentation(id);
         assert!(app.operator_runtime.standalone);
         assert_eq!(app.operator_runtime.pdf.as_ref().map(|pdf| pdf.page), Some(1));

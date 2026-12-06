@@ -464,12 +464,17 @@ impl App {
                     return;
                 }
                 if let Some(pos) = self.session.items.iter().position(|i| i.id == id) {
+                    let identity = self
+                        .material_identity
+                        .get(id, &self.session.items[pos].src)
+                        .map(|identity| identity.sha256);
                     self.raster.remove_item(
                         id,
                         &mut self.preview,
                         self.fleet.controller.sync.as_ref(),
                     );
                     let it = self.session.items.remove(pos);
+                    self.thumbnail_prep_remove_item(id, identity.as_deref());
                     self.delete_files(&it);
                 }
             }
@@ -569,6 +574,19 @@ impl App {
                     return;
                 }
                 let ids: Vec<u64> = self.session.items.iter().map(|item| item.id).collect();
+                let identities: Vec<(u64, Option<String>)> = self
+                    .session
+                    .items
+                    .iter()
+                    .map(|item| {
+                        (
+                            item.id,
+                            self.material_identity
+                                .get(item.id, &item.src)
+                                .map(|identity| identity.sha256),
+                        )
+                    })
+                    .collect();
                 for id in ids {
                     self.raster.remove_item(
                         id,
@@ -578,6 +596,9 @@ impl App {
                 }
                 for it in std::mem::take(&mut self.session.items) {
                     self.delete_files(&it);
+                }
+                for (id, sha) in identities {
+                    self.thumbnail_prep_remove_item(id, sha.as_deref());
                 }
             }
         }
@@ -1579,11 +1600,15 @@ impl App {
     /// очистка кэша будет отдельным этапом.
     pub(crate) fn load_list(&mut self, ctx: &egui::Context) {
         // list.json — файл первой сборки с сохранением списка (до раздельных файлов по портам).
+        let mut list_restored = false;
         let list: Vec<SavedItem> = match std::fs::read_to_string(self.list_path())
             .or_else(|_| std::fs::read_to_string(self.work_dir.join("list.json")))
         {
             Ok(s) => match serde_json::from_str(&s) {
-                Ok(v) => v,
+                Ok(v) => {
+                    list_restored = true;
+                    v
+                }
                 Err(e) => {
                     jlog!("Список не прочитан: {e}");
                     self.ui.status = "Список не прочитан (повреждён).".into();
@@ -1620,6 +1645,9 @@ impl App {
                 self.ui.status += &format!(", не найдено: {missing}");
             }
             self.ui.status += ")";
+        }
+        if list_restored {
+            self.thumbnail_list_restored();
         }
     }
 
@@ -1729,6 +1757,12 @@ impl App {
                     }
                 }
                 Out::Ppt { gen, ev } => {
+                    // Предварительная подготовка миниатюр использует тот же
+                    // COM worker и имеет собственный generation. Её события не
+                    // должны попадать в предпросмотр/операторский runtime.
+                    if self.thumbnail_prep_on_ppt(gen, &ev) {
+                        continue;
+                    }
                     // FIX №6.4: операторский PowerPoint использует тот же
                     // COM-мост, но имеет собственное поколение и состояние.
                     if self.operator_runtime_on_ppt_event(gen, &ev) {
@@ -2242,7 +2276,16 @@ impl App {
                     self.preview_worker_unavailable(&reason);
                 }
                 Out::PreviewHash { request_id, path, result } => {
-                    let _ = (request_id, path, result);
+                    if let Some(item_id) = self
+                        .material_identity
+                        .on_hash(request_id, &path, result)
+                    {
+                        if self.thumb_prep.pending_operator_open == Some(item_id) {
+                            self.thumb_prep.pending_operator_open = None;
+                            self.operator_runtime_open_standalone(item_id);
+                        }
+                        self.thumbnail_prep_sync_queue();
+                    }
                 }
             }
         }

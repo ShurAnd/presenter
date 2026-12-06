@@ -59,6 +59,7 @@ impl App {
     /// Целевой слайд и идентичность материала остаются у `ShowCoordinator`;
     /// движок не хранит состояние группы.
     pub(crate) fn preview_tick(&mut self, ctx: &egui::Context) {
+        self.thumbnail_prep_tick(ctx);
         self.pptx_analysis_tick();
         self.pdf_preview_poll(ctx);
         // Лабораторный режим: диагностическая панель сразу получает первый
@@ -86,53 +87,83 @@ impl App {
             )
         });
 
-        // Желаемый материал: активная группа имеет приоритет над диагностикой.
+        // Желаемый материал: выбранный в списке материал с готовым постоянным
+        // комплектом имеет приоритет для ленты, даже если сейчас демонстрируется
+        // другой материал A. Это не меняет группу и её цель.
         let mut desired: Option<(String, String, PathBuf, Option<u32>, bool)> = None;
-        if let Some((sha, name, kind, target, closing)) = active {
-            if self
-                .preview_group_source
+        let selected_cache = self.preview_selected.and_then(|id| {
+            let item = self.session.items.iter().find(|item| item.id == id)?;
+            let identity = self.material_identity.get(id, &item.src)?;
+            let manifest = self
+                .thumbnail_store
                 .as_ref()
-                .is_none_or(|source| !source.sha256.eq_ignore_ascii_case(&sha))
-            {
-                if let Some(path) = self.preview_source_for_sha(&sha) {
-                    self.preview_group_source = Some(PreviewGroupSource { sha256: sha.clone(), name: name.clone(), path });
-                    self.preview_material_error = None;
-                } else {
-                    self.preview_group_source = None;
-                    if self.preview.material().is_some_and(|m| m.sha256 != sha) {
-                        self.preview.clear_material();
-                    }
-                    self.preview_material_error =
-                        Some("локальный исходник активной группы недоступен; предпросмотр недоступен".into());
-                }
+                .and_then(|store| store.load(&identity.sha256))
+                .filter(|manifest| manifest.expected > 0)?;
+            Some((item.name.clone(), item.src.clone(), identity, manifest))
+        });
+        if let Some((name, path, identity, manifest)) = selected_cache {
+            let same = self.preview.material().is_some_and(|material| {
+                material.sha256.eq_ignore_ascii_case(&identity.sha256)
+                    && self.preview.total_slides() == Some(manifest.expected)
+            });
+            if !same {
+                self.preview.select_material_with_total(
+                    &identity.sha256,
+                    &name,
+                    path.clone(),
+                    manifest.expected,
+                );
             }
-            if let Some(source) = self.preview_group_source.clone() {
-                desired = Some((
-                    sha,
-                    source.name,
-                    source.path,
-                    if !closing {
-                        if kind == Some(crate::material::MaterialKind::Image) {
-                            Some(1)
-                        } else {
-                            target.index()
-                        }
-                    } else {
-                        None
-                    },
-                    true,
-                ));
-            }
-        } else {
-            self.preview_group_source = None;
-            if self.preview_selected.is_some() {
-                if let Some(item) = self
-                    .preview_selected
-                    .and_then(|id| self.session.items.iter().find(|item| item.id == id))
+            self.preview.set_cache_only(true);
+            desired = Some((identity.sha256, name, path, None, false));
+        }
+        if desired.is_none() {
+            if let Some((sha, name, kind, target, closing)) = active {
+                if self
+                    .preview_group_source
+                    .as_ref()
+                    .is_none_or(|source| !source.sha256.eq_ignore_ascii_case(&sha))
                 {
-                    desired = Some((String::new(), item.name.clone(), item.src.clone(), None, false));
-                } else {
-                    self.preview_selected = None;
+                    if let Some(path) = self.preview_source_for_sha(&sha) {
+                        self.preview_group_source = Some(PreviewGroupSource { sha256: sha.clone(), name: name.clone(), path });
+                        self.preview_material_error = None;
+                    } else {
+                        self.preview_group_source = None;
+                        if self.preview.material().is_some_and(|m| m.sha256 != sha) {
+                            self.preview.clear_material();
+                        }
+                        self.preview_material_error =
+                            Some("локальный исходник активной группы недоступен; предпросмотр недоступен".into());
+                    }
+                }
+                if let Some(source) = self.preview_group_source.clone() {
+                    desired = Some((
+                        sha,
+                        source.name,
+                        source.path,
+                        if !closing {
+                            if kind == Some(crate::material::MaterialKind::Image) {
+                                Some(1)
+                            } else {
+                                target.index()
+                            }
+                        } else {
+                            None
+                        },
+                        true,
+                    ));
+                }
+            } else {
+                self.preview_group_source = None;
+                if self.preview_selected.is_some() {
+                    if let Some(item) = self
+                        .preview_selected
+                        .and_then(|id| self.session.items.iter().find(|item| item.id == id))
+                    {
+                        desired = Some((String::new(), item.name.clone(), item.src.clone(), None, false));
+                    } else {
+                        self.preview_selected = None;
+                    }
                 }
             }
         }
@@ -143,6 +174,20 @@ impl App {
         self.preview_invalidate_changed_material();
 
         if let Some((expected_sha, name, path, target, is_group)) = desired {
+            // В cache-only режиме готовый диск является источником изображений:
+            // не требуем PreviewOpen и не сбрасываем материал из-за отсутствия COM.
+            let cache_only_desired = self.preview.cache_only()
+                && self.preview.material().is_some_and(|material| {
+                    (expected_sha.is_empty()
+                        || material.sha256.eq_ignore_ascii_case(&expected_sha))
+                        && (expected_sha.is_empty() || material.path == path)
+                });
+            if cache_only_desired {
+                if let Some(target) = target {
+                    self.preview.set_target(target);
+                }
+                return self.preview_finish_tick(ctx);
+            }
             let source_fingerprint = preview_material_fingerprint(&path);
             let verified = self.preview_verified.as_ref().is_some_and(|verified| {
                 (expected_sha.is_empty() || verified.sha256.eq_ignore_ascii_case(&expected_sha))
@@ -265,6 +310,24 @@ impl App {
         // Controller больше не рисует большое статическое превью: движок
         // готовит только миниатюры, Raster и явные экспорты.
         self.preview.set_thumbnail_only(true);
+        let manifest_ready = self
+            .preview
+            .material()
+            .and_then(|material| {
+                self.thumbnail_store
+                    .as_ref()
+                    .and_then(|store| store.load(&material.sha256))
+                    .filter(|manifest| manifest.expected > 0)
+            })
+            .is_some();
+        self.preview
+            .set_cache_only(
+                manifest_ready
+                    || self.thumb_prep.active.is_some()
+                    || self.show_control.active().is_some()
+                    || self.operator_runtime.has_backend()
+                    || self.session.show.is_some(),
+            );
         self.preview.set_com_available(preview_com_available(
             local_ppt,
             visual_without_com,
@@ -646,6 +709,39 @@ impl App {
             );
             return;
         }
+        // Готовый постоянный комплект читается с диска без COM и без нового
+        // снимка. Это путь A→B→A во время показа A.
+        if let Some(identity) = self.material_identity.get(id, &path) {
+            if let Some(manifest) = self
+                .thumbnail_store
+                .as_ref()
+                .and_then(|store| store.load(&identity.sha256))
+                .filter(|manifest| manifest.expected > 0)
+            {
+                self.preview_selected = Some(id);
+                self.preview_material_error = None;
+                self.preview.select_material_with_total(
+                    &identity.sha256,
+                    &name,
+                    path,
+                    manifest.expected,
+                );
+                self.preview.set_cache_only(true);
+                if let Some(target) = self
+                    .show_control
+                    .active()
+                    .and_then(|active| active.target_slide.index())
+                {
+                    self.preview.set_target(target);
+                }
+                crate::jlog!(
+                    "[Preview] THUMBNAIL_CACHE_HIT item={id} sha={} total={}",
+                    &identity.sha256[..identity.sha256.len().min(12)],
+                    manifest.expected
+                );
+                return;
+            }
+        }
         self.preview_selected = Some(id);
         self.preview_material_error = None;
         if self.show_control.active().is_none() {
@@ -829,9 +925,10 @@ impl App {
                         }
                         self.retire_preview_snapshot(&snapshot);
                         self.preview_snapshot = Some(snapshot.clone());
+                        let source_path = job.path.clone();
                         self.preview_verified = Some(PreviewVerified {
                             sha256: actual.clone(),
-                            source_path: job.path,
+                            source_path: source_path.clone(),
                             path: snapshot.clone(),
                             fingerprint,
                             source_fingerprint: prepared.source_fingerprint,
@@ -839,6 +936,14 @@ impl App {
                         self.preview.select_material(&actual, &item_name, snapshot);
                         self.preview_material_error = None;
                         self.ui.status = format!("Предпросмотр: «{item_name}»");
+                        if let Ok(meta) = std::fs::metadata(&source_path) {
+                            self.material_identity.seed(
+                                *item_id,
+                                &source_path,
+                                &actual,
+                                meta.len(),
+                            );
+                        }
                     }
                 }
             }
@@ -1490,6 +1595,40 @@ mod tests {
         assert_eq!(app.preview.material().map(|m| m.path.clone()), Some(snapshot));
         assert_eq!(app.preview.material().map(|m| m.sha256.clone()), Some(sha));
         assert_eq!(app.preview_selected, Some(id));
+    }
+
+    #[test]
+    fn selecting_prepared_material_uses_disk_cache_without_com() {
+        let path = temp_file("cached.pptx", b"cached bytes");
+        let sha = sha_of(&path);
+        let (mut app, id) = app_with_item("cached.pptx", &path);
+        let dir = std::env::temp_dir().join("presentator-tests").join(format!(
+            "preview-cache-only-{}-{}",
+            std::process::id(),
+            app.preview_hash_seq
+        ));
+        let store = crate::thumbnails::ThumbnailStore::open_at(&dir).unwrap();
+        let mut manifest = crate::thumbnails::ThumbnailManifest::new(
+            &sha,
+            std::fs::metadata(&path).unwrap().len(),
+            "pptx",
+            &path,
+            5,
+        );
+        manifest.completed = 5;
+        manifest.complete = true;
+        store.save(&manifest).unwrap();
+        app.thumbnail_store = Some(store);
+        app.material_identity
+            .seed(id, &path, &sha, std::fs::metadata(&path).unwrap().len());
+        app.preview_select_item(id);
+        assert!(app.preview.cache_only(), "готовый диск не требует COM");
+        assert_eq!(
+            app.preview.material().map(|material| material.sha256.clone()),
+            Some(sha)
+        );
+        assert_eq!(app.preview.total_slides(), Some(5));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -28,6 +28,8 @@ mod pptx_analysis_app;
 mod preview;
 mod preview_app;
 mod preview_temp;
+mod material_prep;
+mod thumbnails;
 mod profile;
 mod raster;
 mod registry;
@@ -1050,6 +1052,12 @@ struct App {
     fleet_last_materials: Vec<fleet::sync::MaterialSource>,
     /// Предпросмотр оператора без локального показа (этап 5.2.1).
     preview: preview::PreviewEngine,
+    /// FIX №6.5.7: подтверждённый SHA-256 содержимого материалов.
+    material_identity: thumbnails::MaterialIdentityBook,
+    /// Постоянные manifest подготовленных миниатюр.
+    thumbnail_store: Option<thumbnails::ThumbnailStore>,
+    /// Ограниченная очередь предварительной подготовки.
+    thumb_prep: material_prep::ThumbnailPrep,
     /// Подготовка и публикация производных PNG для Fleet (7.IMG.2).
     raster: raster::RasterPreparation,
     /// 6.9: офлайн-пакеты материалов.
@@ -1237,18 +1245,25 @@ impl App {
             })
         };
         // Предпросмотр оператора: отдельный дисковый кэш профиля, не кэш Agent.
-        let (preview_cache, preview_cache_error) = match preview::PreviewCache::open(preview::cache_dir_for_profile()) {
+        let (preview_cache, preview_cache_error) = match preview::PreviewCache::open_unbounded(preview::cache_dir_for_profile()) {
             Ok(cache) => (cache, None),
             Err(error) => {
                 jlog!("Не удалось открыть кэш предпросмотра: {error}");
                 let fallback = std::env::temp_dir().join(format!("presentator-preview-cache-{}", std::process::id()));
-                let cache = preview::PreviewCache::open(&fallback)
+                let cache = preview::PreviewCache::open_unbounded(&fallback)
                     .unwrap_or_else(|e| panic!("кэш предпросмотра недоступен: {error}; {e}"));
                 (cache, Some(error))
             }
         };
         let raster = raster::RasterPreparation::new(preview_cache.root());
         let preview = preview::PreviewEngine::new(preview_cache);
+        let thumbnail_store = match thumbnails::ThumbnailStore::open() {
+            Ok(store) => Some(store),
+            Err(error) => {
+                jlog!("[Thumbnails] manifest store недоступен: {error}");
+                None
+            }
+        };
         let preview_worker = {
             let ctx = ctx.clone();
             preview::PreviewWorker::new(out_tx.clone(), move || ctx.request_repaint())
@@ -1418,6 +1433,9 @@ impl App {
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
             preview,
+            material_identity: thumbnails::MaterialIdentityBook::default(),
+            thumbnail_store,
+            thumb_prep: material_prep::ThumbnailPrep::default(),
             raster,
             offline: fleet::offline::ExportUi::default(),
             pdf_preview,
@@ -1565,6 +1583,9 @@ impl App {
         // Предпросмотр: отменить подготовку снимка, закрыть собственный
         // COM-документ и подтверждаемо остановить фоновый worker.
         self.preview_cancel_pending();
+        for (name, done) in self.thumbnail_prep_shutdown() {
+            barrier.add_done(name, done);
+        }
         self.preview.shutdown();
         let preview_actions = self.preview.tick();
         let preview_ctx = self.ctx.clone();
@@ -1667,6 +1688,7 @@ impl App {
         keep_awake(false);
         ppt::grab_esc(false);
         self.preview_cancel_pending();
+        let _ = self.thumbnail_prep_shutdown();
         self.preview.shutdown();
         let preview_actions = self.preview.tick();
         let preview_ctx = self.ctx.clone();

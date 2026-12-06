@@ -39,7 +39,9 @@ pub const MAX_TEXTURES: usize = 40;
 /// Ограничение памяти текстур (RGBA, приблизительно).
 pub const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
 /// Ограничение дискового кэша предпросмотра Controller.
+#[allow(dead_code)]
 pub const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+#[allow(dead_code)]
 pub const MAX_CACHE_FILES: usize = 5000;
 /// Сколько файлов максимум удаляем за один тик GUI, чтобы не блокировать кадр.
 pub const CACHE_EVICT_PER_TICK: usize = 4;
@@ -367,14 +369,36 @@ struct CacheFile {
 }
 
 impl PreviewCache {
+    #[allow(dead_code)]
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, String> {
         Self::open_with_limits(root, MAX_CACHE_BYTES, MAX_CACHE_FILES)
+    }
+
+    /// Постоянный кэш Controller: подготовленные миниатюры материалов списка
+    /// не вытесняются по возрасту/объёму. RAM/GPU-лимиты остаются в движке.
+    pub fn open_unbounded(root: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::open_with_limits(root, u64::MAX, usize::MAX)
     }
 
     pub fn open_with_limits(
         root: impl Into<PathBuf>,
         max_bytes: u64,
         max_files: usize,
+    ) -> Result<Self, String> {
+        Self::open_with_limits_inner(root, max_bytes, max_files, true)
+    }
+
+    /// Открыть существующий кэш без удаления `.part` и старых каталогов:
+    /// используется фоновой подготовкой, чтобы не мешать текущему экспорту.
+    pub fn open_unbounded_quiet(root: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::open_with_limits_inner(root, u64::MAX, usize::MAX, false)
+    }
+
+    fn open_with_limits_inner(
+        root: impl Into<PathBuf>,
+        max_bytes: u64,
+        max_files: usize,
+        cleanup: bool,
     ) -> Result<Self, String> {
         let root = root.into();
         std::fs::create_dir_all(&root)
@@ -387,17 +411,19 @@ impl PreviewCache {
         }
         // Кэш другого формата не используется: ключ уже содержит версию,
         // но старые каталоги только занимают место.
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let plain_entry_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-                if plain_entry_dir
-                    && path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with('v') && n != CACHE_VERSION_DIR)
-                {
-                    let _ = std::fs::remove_dir_all(&path);
+        if cleanup {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let plain_entry_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                    if plain_entry_dir
+                        && path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('v') && n != CACHE_VERSION_DIR)
+                    {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
                 }
             }
         }
@@ -409,7 +435,9 @@ impl PreviewCache {
             total_bytes: 0,
         };
         cache.scan()?;
-        cache.remove_part_files();
+        if cleanup {
+            cache.remove_part_files();
+        }
         // Стартовое вытеснение ограничено, чтобы не задерживать запуск GUI;
         // остаток добирается короткими порциями в tick().
         cache.enforce_limits_bounded(&HashSet::new(), 128);
@@ -800,6 +828,10 @@ pub struct PreviewEngine {
     /// Встроенный PowerPoint уже показывает текущий слайд: полноразмерные
     /// статические запросы не нужны, готовим только миниатюры ленты.
     thumbnail_only: bool,
+    /// Запросы миниатюр из уже подготовленного дискового кэша не требуют
+    /// COM-документа. В этом режиме движок не открывает/не заимствует
+    /// Presentation и не экспортирует отсутствующие файлы.
+    cache_only: bool,
     /// Пока идёт интенсивная навигация, COM-экспорт необязательных превью
     /// уступает место Goto/Close. Уже выполняющийся экспорт не прерывается.
     defer_optional_exports: bool,
@@ -841,6 +873,7 @@ impl PreviewEngine {
             document: None,
             com_available: true,
             thumbnail_only: false,
+            cache_only: false,
             defer_optional_exports: false,
             defer_logged: false,
             request_seq: 0,
@@ -915,6 +948,9 @@ impl PreviewEngine {
     }
 
     pub fn is_ready(&self) -> bool {
+        if self.cache_only && self.total_slides.is_some() {
+            return true;
+        }
         if self.material_is_image() {
             // Одиночное изображение не требует COM-документа.
             return matches!(self.open, OpenState::Ready);
@@ -1281,6 +1317,76 @@ impl PreviewEngine {
             );
         }
         self.refresh_requests();
+    }
+
+    /// Разрешить только чтение готовых файлов из дискового кэша. COM-документ
+    /// не открывается и не заимствуется; отсутствующие миниатюры остаются в
+    /// очереди ожидания подготовки.
+    pub fn set_cache_only(&mut self, cache_only: bool) {
+        if self.cache_only == cache_only {
+            return;
+        }
+        self.cache_only = cache_only;
+        if cache_only {
+            if self.document.is_some() {
+                self.generation = self.generation.wrapping_add(1).max(1);
+                self.document = None;
+                self.export_inflight = None;
+                self.open = if self.total_slides.is_some() {
+                    OpenState::Ready
+                } else {
+                    OpenState::Idle
+                };
+            }
+            crate::jlog!("[Preview] THUMBNAIL_CACHE_ONLY mode=on");
+        }
+        self.refresh_requests();
+    }
+
+    pub fn cache_only(&self) -> bool {
+        self.cache_only
+    }
+
+    /// Выбрать материал, количество элементов которого уже известно из
+    /// постоянного manifest. Не требует COM и не сбрасывает дисковый кэш.
+    pub fn select_material_with_total(
+        &mut self,
+        sha256: &str,
+        name: &str,
+        path: impl Into<PathBuf>,
+        total: u32,
+    ) {
+        self.select_material(sha256, name, path);
+        if total > 0 {
+            self.total_slides = Some(total);
+            self.open = OpenState::Ready;
+            if self.cache_only {
+                let _ = self.suspend_for_preparation();
+                self.total_slides = Some(total);
+                self.open = OpenState::Ready;
+            }
+            self.refresh_requests();
+        }
+    }
+
+    /// Отдать COM-документ предпросмотра фоновой подготовке, сохранив
+    /// материал, готовые состояния и текстуры.
+    pub fn suspend_for_preparation(&mut self) -> bool {
+        if self.material.is_none() {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.document = None;
+        self.open = if self.total_slides.is_some() {
+            OpenState::Ready
+        } else {
+            OpenState::Idle
+        };
+        self.export_inflight = None;
+        self.close_error = None;
+        self.defer_optional_exports = false;
+        self.defer_logged = false;
+        true
     }
 
     /// Отложить COM-экспорт необязательных превью на время навигации.
@@ -2050,6 +2156,31 @@ impl PreviewEngine {
             .map(|(key, meta)| (key.clone(), *meta))
     }
 
+    /// Ближайший запрос, для которого уже есть готовый файл. Используется в
+    /// cache-only режиме: COM не нужен, а отсутствующие файлы не блокируют
+    /// декодирование готовых.
+    fn next_queued_cached(&mut self) -> Option<(PreviewKey, RequestMeta)> {
+        let mut queued: Vec<(PreviewKey, RequestMeta)> = self
+            .requests
+            .iter()
+            .filter(|(key, _)| matches!(self.states.get(*key), None | Some(PreviewState::Queued)))
+            .map(|(key, meta)| (key.clone(), *meta))
+            .collect();
+        queued.sort_by_key(|(key, meta)| {
+            (
+                meta.priority.rank(),
+                key.slide.abs_diff(self.target_slide),
+                meta.seq,
+            )
+        });
+        for (key, meta) in queued {
+            if self.cache.lookup(&key).is_some() {
+                return Some((key, meta));
+            }
+        }
+        None
+    }
+
     /// Следующее действие для Controller. `tick_at` нужен детерминированным
     /// тестам тайм-аутов и повторных закрытий.
     pub fn tick(&mut self) -> Vec<PreviewAction> {
@@ -2156,7 +2287,7 @@ impl PreviewEngine {
             // документа предпросмотра.
             self.open = OpenState::Ready;
             self.total_slides = Some(1);
-        } else if self.document.is_none() {
+        } else if self.document.is_none() && !self.cache_only {
             if !self.com_available || self.material.is_none() {
                 self.open = OpenState::Idle;
                 return actions;
@@ -2255,7 +2386,11 @@ impl PreviewEngine {
             return actions;
         }
 
-        let Some((key, meta)) = self.next_queued() else {
+        let Some((key, meta)) = (if self.cache_only {
+            self.next_queued_cached()
+        } else {
+            self.next_queued()
+        }) else {
             self.evict_cache_bounded();
             return actions;
         };
@@ -3939,6 +4074,43 @@ mod tests {
         assert!(
             matches!(next, PreviewAction::Export { .. }),
             "ошибка одного слайда не останавливает очередь"
+        );
+    }
+
+    #[test]
+    fn cache_only_serves_ready_thumbnail_without_com_open() {
+        let mut engine = test_engine("cache-only");
+        engine.set_thumbnail_only(true);
+        engine.set_cache_only(true);
+        engine.select_material_with_total(&sha('a'), "deck.pptx", "deck.pptx", 5);
+        engine.set_thumbnail_range(2, 2);
+        let key = engine.thumbnail_key(2).unwrap();
+        let path = engine.cache.prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        engine.cache.note_written(&key);
+        let action = engine.tick().into_iter().next().expect("cache decode");
+        match action {
+            PreviewAction::Decode { key: decoded, .. } => assert_eq!(decoded, key),
+            other => panic!("expected Decode from disk, got {other:?}"),
+        }
+        assert!(engine.document.is_none(), "COM-документ не открывается");
+        assert!(engine.cache_only());
+    }
+
+    #[test]
+    fn cache_only_missing_thumbnail_waits_without_export() {
+        let mut engine = test_engine("cache-only-miss");
+        engine.set_thumbnail_only(true);
+        engine.set_cache_only(true);
+        engine.select_material_with_total(&sha('b'), "deck.pptx", "deck.pptx", 5);
+        engine.set_thumbnail_range(3, 3);
+        assert!(
+            engine.tick().is_empty(),
+            "отсутствующая миниатюра не запускает COM-экспорт"
+        );
+        assert_eq!(
+            engine.state(&engine.thumbnail_key(3).unwrap()),
+            PreviewState::Queued
         );
     }
 

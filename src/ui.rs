@@ -1277,6 +1277,12 @@ impl App {
                                 col = analysis_color;
                             }
                         }
+                        if let Some(prep) = self.thumbnail_prep_status(it.id) {
+                            info = format!("{info} · {}", prep.label());
+                            if !prep.complete && col == ui_muted() {
+                                col = INSERT;
+                            }
+                        }
                         let state_label = if is_active && is_sel {
                             "Текущий показ · Выбрано · "
                         } else if is_active {
@@ -1337,6 +1343,14 @@ impl App {
                         }
                         if let Some((_, _, analysis)) = self.pptx_analysis_indicator(it.id) {
                             tooltip = format!("{tooltip}\nАнализ PowerPoint:\n{analysis}");
+                        }
+                        if let Some(prep) = self.thumbnail_prep_status(it.id) {
+                            tooltip = format!(
+                                "{tooltip}\nПодготовка миниатюр: {} (готово {}/{})",
+                                prep.label(),
+                                prep.completed,
+                                prep.expected
+                            );
                         }
                         if self.operator.material_details == Some(it.id) {
                             ui.push_id(("material-actions",it.id), |ui| {
