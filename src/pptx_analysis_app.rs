@@ -483,6 +483,13 @@ impl App {
             return;
         }
         self.pptx_analysis.complete(&request, actual_sha256.clone(), result);
+        if let Some(item) = current {
+            if item.src == request.path {
+                let size = std::fs::metadata(&item.src).map(|meta| meta.len()).unwrap_or(0);
+                self.material_identity
+                    .seed(item.id, &item.src, &actual_sha256, size);
+            }
+        }
         self.refresh_animation_expectations_for_sha(&actual_sha256);
     }
 

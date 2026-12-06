@@ -546,8 +546,16 @@ impl OperatorRuntime {
 }
 
 impl App {
-    pub(crate) fn operator_runtime_material_key(&self) -> Option<OperatorMaterial> {
-        let active = self.show_control.active()?;
+    pub(crate) fn operator_runtime_material_key(&mut self) -> Option<OperatorMaterial> {
+        let (group_id, active_material, active_kind, active_total) = {
+            let active = self.show_control.active()?;
+            (
+                active.group_id,
+                active.material.clone(),
+                active.kind?,
+                active.total_slides.filter(|total| *total > 0),
+            )
+        };
         let source = self.recovery_material_item_id.and_then(|id| {
             self.session
                 .items
@@ -559,7 +567,7 @@ impl App {
             .or_else(|| {
                 self.preview_group_source
                     .as_ref()
-                    .filter(|source| source.sha256.eq_ignore_ascii_case(&active.material.sha256))
+                    .filter(|source| source.sha256.eq_ignore_ascii_case(&active_material.sha256))
                     .map(|source| source.path.clone())
             })
             .or_else(|| {
@@ -568,13 +576,36 @@ impl App {
                     .filter(|source| !source.trim().is_empty())
                     .map(PathBuf::from)
             })?;
+        if let Some(item) = self
+            .session
+            .items
+            .iter()
+            .find(|item| item.src == source)
+        {
+            let Some(identity) = self.material_identity.get(item.id, &item.src) else {
+                self.material_identity
+                    .request(&mut self.preview_worker, item.id, &item.src);
+                self.ui.status = "Проверка содержимого материала ещё выполняется".into();
+                return None;
+            };
+            if !identity.sha256.eq_ignore_ascii_case(&active_material.sha256) {
+                crate::jlog!(
+                    "[OperatorRuntime] MATERIAL_CONTENT_CHANGED item={} expected={} actual={}",
+                    item.id,
+                    &active_material.sha256[..active_material.sha256.len().min(12)],
+                    &identity.sha256[..identity.sha256.len().min(12)]
+                );
+                self.ui.status = "Содержимое материала изменилось; требуется повторная подготовка".into();
+                return None;
+            }
+        }
         Some(OperatorMaterial {
-            group_id: active.group_id,
+            group_id,
             standalone: false,
-            kind: active.kind?,
-            file: active.material.clone(),
+            kind: active_kind,
+            file: active_material,
             path: source,
-            total_hint: active.total_slides.filter(|total| *total > 0),
+            total_hint: active_total,
         })
     }
 
@@ -626,20 +657,39 @@ impl App {
             self.ui.status = format!("Формат «{}» пока не поддерживается оператором", kind.label());
             return false;
         }
-        let Ok(meta) = std::fs::metadata(&item_src) else {
+        if !item_src.is_file() {
             self.ui.status = format!("Файл материала недоступен: {}", item_src.display());
+            return false;
+        }
+        let Some(identity) = self.material_identity.get(item_id, &item_src) else {
+            self.material_identity
+                .request(&mut self.preview_worker, item_id, &item_src);
+            self.thumb_prep.pending_operator_open = Some(item_id);
+            self.ui.status = "Проверка содержимого материала ещё выполняется".into();
+            jlog!("[OperatorRuntime] OPERATOR_IDENTITY_PENDING item={item_id}");
             return false;
         };
         let total_hint = (kind == MaterialKind::PowerPoint || kind == MaterialKind::Pdf)
-            .then(|| u32::try_from(item_pages).ok().filter(|pages| *pages > 0))
+            .then(|| {
+                u32::try_from(item_pages)
+                    .ok()
+                    .filter(|pages| *pages > 0)
+                    .or_else(|| {
+                        self.thumbnail_store
+                            .as_ref()
+                            .and_then(|store| store.load(&identity.sha256))
+                            .map(|manifest| manifest.expected)
+                            .filter(|expected| *expected > 0)
+                    })
+            })
             .flatten();
         let material = OperatorMaterial {
             group_id: 0,
             standalone: true,
             kind,
             file: FileMeta {
-                sha256: crate::operator_runtime::local_material_identity(&item_src, &meta),
-                size: meta.len(),
+                sha256: identity.sha256,
+                size: identity.size,
                 name: item_name,
             },
             path: item_src.clone(),
@@ -822,9 +872,14 @@ impl App {
             return;
         }
         let Some(material) = self.operator_runtime_material_key() else {
-            self.operator_runtime.error =
-                Some("не удалось определить локальный источник материала".into());
-            self.operator_runtime.state = OperatorRuntimeState::Failed;
+            // Идентичность содержимого может ещё вычисляться worker'ом.
+            // Не выдаём это за окончательную ошибку и не блокируем GUI.
+            self.operator_runtime.error = None;
+            if self.operator_runtime.state != OperatorRuntimeState::Visible
+                && self.operator_runtime.state != OperatorRuntimeState::Hidden
+            {
+                self.operator_runtime.state = OperatorRuntimeState::Opening;
+            }
             return;
         };
         if self.operator_runtime.fits(&material)
@@ -3226,6 +3281,18 @@ impl App {
                     jlog!("[OperatorRuntime] OPERATOR_RUNTIME_FAILED gen={gen} reason={error}");
                 }
             }
+            ppt::PptEvent::AnimationMetadata {
+                request_id,
+                slide,
+                result,
+            } => {
+                self.operator_runtime_on_animation_metadata(
+                    gen,
+                    *request_id,
+                    *slide,
+                    result.clone(),
+                );
+            }
             _ => {}
         }
         true
@@ -3988,26 +4055,6 @@ impl App {
             });
         }
     }
-}
-
-/// Идентичность самостоятельного локального материала. Это не SHA-256
-/// содержимого: пересчитывать хэш большого видео/PPTX в GUI-потоке нельзя.
-/// Для локального показа достаточно пути, размера и времени изменения; любое
-/// изменение файла даёт новую идентичность и исключает повторное использование
-/// старого runtime.
-fn local_material_identity(path: &Path, meta: &std::fs::Metadata) -> String {
-    use sha2::{Digest, Sha256};
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let mut digest = Sha256::new();
-    digest.update(path.as_os_str().to_string_lossy().as_bytes());
-    digest.update(meta.len().to_le_bytes());
-    digest.update(modified.to_le_bytes());
-    crate::fleet::transfer::hex(&digest.finalize())
 }
 
 fn fit_operator_size(available: egui::Vec2, aspect: f32) -> egui::Vec2 {
@@ -5311,6 +5358,12 @@ mod tests {
         app.session.items = items;
         for index in 0..4 {
             let item = &app.session.items[index];
+            let sha = format!("{:064x}", index + 1);
+            app.material_identity
+                .seed(item.id, &item.src, &sha, png.len() as u64);
+        }
+        for index in 0..4 {
+            let item = &app.session.items[index];
             let file = FileMeta {
                 sha256: format!("{:064x}", index + 1),
                 size: png.len() as u64,
@@ -5354,12 +5407,19 @@ mod tests {
     }
 
     fn image_item(app: &mut App, id: u64) -> u64 {
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/3.0/image_1920x1080.png");
+        let sha = crate::fleet::transfer::sha256_file_cancellable(
+            &src,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let size = std::fs::metadata(&src).unwrap().len();
         app.session.items.push(Item {
             id,
             name: "standalone.png".into(),
             kind: KIND_IMAGE.into(),
-            src: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/3.0/image_1920x1080.png"),
+            src: src.clone(),
             pdf: None,
             pages: 1,
             status: Status::Ready,
@@ -5367,6 +5427,7 @@ mod tests {
             repeat: false,
             linked: Vec::new(),
         });
+        app.material_identity.seed(id, &src, &sha, size);
         id
     }
 
@@ -5745,6 +5806,42 @@ mod tests {
     }
 
     #[test]
+    fn animation_metadata_routed_through_operator_event_schedules_next_window_slide() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        app.operator_runtime.animation_com_seq = 1;
+        app.operator_runtime.animation_com_inflight = Some((1, 5));
+        app.operator_runtime.animation_com_requested.insert(5);
+        let event = ppt::PptEvent::AnimationMetadata {
+            request_id: 1,
+            slide: 5,
+            result: Ok(ppt::PptAnimationMetadata {
+                slide: 5,
+                main_sequence_count: Some(4),
+                on_page_click: Some(4),
+                ..Default::default()
+            }),
+        };
+        assert!(
+            app.operator_runtime_on_ppt_event(40, &event),
+            "событие должно пройти через общий маршрут операторского runtime"
+        );
+        assert!(
+            app.operator_runtime.animation_com_inflight.is_some()
+                || app
+                    .operator_runtime
+                    .animation_com_requested
+                    .iter()
+                    .any(|slide| *slide == 4 || *slide == 6),
+            "после первого результата должен быть запланирован следующий слайд"
+        );
+        assert_eq!(
+            app.operator_runtime.animation_com.get(&5).map(|m| m.on_page_click),
+            Some(Some(4))
+        );
+    }
+
+    #[test]
     fn persistent_animation_conflict_is_bounded() {
         let mut app = standalone_ppt_app(5, 0, Some(0), 10);
         set_animation_steps(&mut app, 5, 4, 10);
@@ -6042,6 +6139,12 @@ mod tests {
             repeat: false,
             linked: Vec::new(),
         });
+        let sha = crate::fleet::transfer::sha256_file_cancellable(
+            &path,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        app.material_identity.seed(id, &path, &sha, 4);
         assert!(app.operator_runtime_open_standalone(id));
         let pending = app
             .operator_runtime
