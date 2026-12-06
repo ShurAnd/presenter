@@ -4092,6 +4092,12 @@ impl ShowCoordinator {
         if kind == Some(MaterialKind::PowerPoint) {
             match self.animation_step_state() {
                 AnimationStepState::Step { slide, click, count } => {
+                    if click < 0 && count.is_none() {
+                        return Err(
+                            "Количество шагов анимации ещё не подтверждено PowerPoint; повторите после обновления состояния"
+                                .into(),
+                        );
+                    }
                     let effective = if click == -2 {
                         count.unwrap_or(0)
                     } else {
@@ -4184,6 +4190,12 @@ impl ShowCoordinator {
         if kind == Some(MaterialKind::PowerPoint) {
             match self.animation_step_state() {
                 AnimationStepState::Step { slide, click, count } => {
+                    if click < 0 && count.is_none() {
+                        return Err(
+                            "Количество шагов анимации ещё не подтверждено PowerPoint; повторите после обновления состояния"
+                                .into(),
+                        );
+                    }
                     let effective = if click == -2 {
                         count.unwrap_or(0)
                     } else {
