@@ -334,6 +334,9 @@ impl App {
         ));
         let actions = self.preview.tick();
         self.preview_dispatch(ctx, actions);
+        for sha in self.preview.take_repair_requests() {
+            self.thumbnail_request_repair(&sha);
+        }
         // Raster готовится только для фактического Raster-участника активной
         // группы, явной подготовки/офлайн-экспорта или recovery. Наличие
         // capability у Native-устройств не является такой потребностью.

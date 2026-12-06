@@ -843,6 +843,8 @@ pub struct PreviewEngine {
     raster_verify_inflight: Option<InflightDecode>,
     pending_raster_verify: Option<PendingRasterVerify>,
     close_error: Option<String>,
+    /// Запросы повторной подготовки повреждённых cache-only миниатюр.
+    repair_requests: HashSet<String>,
     cache_clear_pending: bool,
     cache_clear_done: bool,
     requests: BTreeMap<PreviewKey, RequestMeta>,
@@ -883,6 +885,7 @@ impl PreviewEngine {
             raster_verify_inflight: None,
             pending_raster_verify: None,
             close_error: None,
+            repair_requests: HashSet::new(),
             cache_clear_pending: false,
             cache_clear_done: false,
             requests: BTreeMap::new(),
@@ -969,6 +972,13 @@ impl PreviewEngine {
 
     pub fn cache_clear_pending(&self) -> bool {
         self.cache_clear_pending
+    }
+
+    /// Забрать SHA материалов, для которых cache-only JPEG повреждён. App
+    /// пометит manifest неполным и поставит материал в существующую очередь
+    /// подготовки, не создавая второго движка.
+    pub fn take_repair_requests(&mut self) -> Vec<String> {
+        self.repair_requests.drain().collect()
     }
 
     pub fn take_cache_clear_done(&mut self) -> bool {
@@ -1714,6 +1724,7 @@ impl PreviewEngine {
         }
         self.decode_inflight = None;
         if !image
+            && !self.cache_only
             && !matches!(
                 self.document,
                 Some(PreviewDocument::Open { generation: document_generation, .. })
@@ -1777,19 +1788,29 @@ impl PreviewEngine {
                     generation
                 );
                 self.cache.remove(key);
-                let attempt = self.retries.entry(key.clone()).or_insert(0);
-                if *attempt == 0 {
-                    *attempt = 1;
+                if self.cache_only {
+                    // Повреждённый файл не декодируем повторно каждый кадр.
+                    // Возвращаем ключ в ожидание и просим подготовку заново.
+                    self.repair_requests.insert(key.sha256.clone());
                     self.states.insert(key.clone(), PreviewState::Queued);
-                    if self.is_wanted(key) {
-                        let priority = self.priority_for(key);
-                        self.queue_key(key.clone(), priority);
-                    }
                     self.last_error = Some(format!(
-                        "изображение предпросмотра повреждено, повторная подготовка: {error}"
+                        "файл миниатюры повреждён, назначена повторная подготовка: {error}"
                     ));
                 } else {
-                    self.fail(key, &error);
+                    let attempt = self.retries.entry(key.clone()).or_insert(0);
+                    if *attempt == 0 {
+                        *attempt = 1;
+                        self.states.insert(key.clone(), PreviewState::Queued);
+                        if self.is_wanted(key) {
+                            let priority = self.priority_for(key);
+                            self.queue_key(key.clone(), priority);
+                        }
+                        self.last_error = Some(format!(
+                            "изображение предпросмотра повреждено, повторная подготовка: {error}"
+                        ));
+                    } else {
+                        self.fail(key, &error);
+                    }
                 }
             }
         }
@@ -1813,11 +1834,13 @@ impl PreviewEngine {
             return;
         }
         self.raster_verify_inflight = None;
-        if !matches!(
-            self.document,
-            Some(PreviewDocument::Open { generation: document_generation, .. })
-                if document_generation == generation
-        ) {
+        if !self.cache_only
+            && !matches!(
+                self.document,
+                Some(PreviewDocument::Open { generation: document_generation, .. })
+                    if document_generation == generation
+            )
+        {
             self.states.remove(key);
             return;
         }
@@ -4080,6 +4103,7 @@ mod tests {
     #[test]
     fn cache_only_serves_ready_thumbnail_without_com_open() {
         let mut engine = test_engine("cache-only");
+        let ctx = Context::default();
         engine.set_thumbnail_only(true);
         engine.set_cache_only(true);
         engine.select_material_with_total(&sha('a'), "deck.pptx", "deck.pptx", 5);
@@ -4089,12 +4113,154 @@ mod tests {
         write_jpeg(&path);
         engine.cache.note_written(&key);
         let action = engine.tick().into_iter().next().expect("cache decode");
-        match action {
-            PreviewAction::Decode { key: decoded, .. } => assert_eq!(decoded, key),
+        let (generation, request_id) = match action {
+            PreviewAction::Decode {
+                generation,
+                request_id,
+                key: decoded,
+                ..
+            } => {
+                assert_eq!(decoded, key);
+                (generation, request_id)
+            }
             other => panic!("expected Decode from disk, got {other:?}"),
-        }
+        };
+        assert_eq!(engine.state(&key), PreviewState::Generating);
         assert!(engine.document.is_none(), "COM-документ не открывается");
+        // Результат проходит фактический обработчик, а не только постановку
+        // запроса. В cache_only открытый документ не требуется.
+        engine.on_decode(
+            generation,
+            request_id,
+            &ctx,
+            &key,
+            Ok(image()),
+        );
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+        assert!(engine.texture(&key).is_some(), "GPU-текстура создана");
         assert!(engine.cache_only());
+        assert!(
+            engine.tick().is_empty(),
+            "готовое изображение не декодируется повторно"
+        );
+        // Повторная доставка того же результата не меняет состояние.
+        engine.on_decode(generation, request_id, &ctx, &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+    }
+
+    #[test]
+    fn cache_only_a_b_a_reuses_disk_files_without_opening_document() {
+        let mut engine = test_engine("cache-only-aba");
+        let ctx = Context::default();
+        engine.set_thumbnail_only(true);
+        engine.set_cache_only(true);
+        let a = sha('a');
+        let b = sha('b');
+        for value in [&a, &b] {
+            let key = PreviewKey::new(value, 1, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+            let path = engine.cache.prepare_path(&key).unwrap();
+            write_jpeg(&path);
+            engine.cache.note_written(&key);
+        }
+        for (value, name) in [(&a, "a.pptx"), (&b, "b.pptx"), (&a, "a.pptx")] {
+            engine.select_material_with_total(value, name, name, 2);
+            engine.set_thumbnail_range(1, 1);
+            let key = engine.thumbnail_key(1).unwrap();
+            let (generation, request_id) = match engine.tick().into_iter().next().unwrap() {
+                PreviewAction::Decode {
+                    generation,
+                    request_id,
+                    ..
+                } => (generation, request_id),
+                other => panic!("expected Decode for {name}, got {other:?}"),
+            };
+            engine.on_decode(generation, request_id, &ctx, &key, Ok(image()));
+            assert_eq!(engine.state(&key), PreviewState::Ready);
+            assert!(engine.texture(&key).is_some());
+            assert!(engine.document.is_none(), "COM-документ не открывается");
+        }
+    }
+
+    #[test]
+    fn cache_only_pdf_thumbnail_also_does_not_require_document() {
+        let mut engine = test_engine("cache-only-pdf");
+        let ctx = Context::default();
+        engine.set_thumbnail_only(true);
+        engine.set_cache_only(true);
+        engine.select_material_with_total(&sha('p'), "deck.pdf", "deck.pdf", 3);
+        engine.set_thumbnail_range(2, 2);
+        let key = engine.thumbnail_key(2).unwrap();
+        let path = engine.cache.prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        engine.cache.note_written(&key);
+        let (generation, request_id) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Decode, got {other:?}"),
+        };
+        engine.on_decode(generation, request_id, &ctx, &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+        assert!(engine.texture(&key).is_some());
+        assert!(engine.document.is_none());
+    }
+
+    #[test]
+    fn cache_only_decode_rejects_stale_and_foreign_results_without_requiring_document() {
+        let mut engine = test_engine("cache-only-guards");
+        let ctx = Context::default();
+        engine.set_thumbnail_only(true);
+        engine.set_cache_only(true);
+        engine.select_material_with_total(&sha('a'), "deck.pptx", "deck.pptx", 5);
+        engine.set_thumbnail_range(2, 2);
+        let key = engine.thumbnail_key(2).unwrap();
+        let path = engine.cache.prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        engine.cache.note_written(&key);
+        let (generation, request_id) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Decode, got {other:?}"),
+        };
+        let other_key = PreviewKey::new(&sha('z'), 2, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+        engine.on_decode(generation, request_id + 1, &ctx, &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Generating);
+        engine.on_decode(generation + 1, request_id, &ctx, &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Generating);
+        engine.on_decode(generation, request_id, &ctx, &other_key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Generating);
+        assert!(engine.texture(&key).is_none());
+        engine.on_decode(generation, request_id, &ctx, &key, Ok(image()));
+        assert_eq!(engine.state(&key), PreviewState::Ready);
+    }
+
+    #[test]
+    fn cache_only_corrupt_jpeg_waits_for_repair_without_tight_loop() {
+        let mut engine = test_engine("cache-only-corrupt");
+        let ctx = Context::default();
+        engine.set_thumbnail_only(true);
+        engine.set_cache_only(true);
+        engine.select_material_with_total(&sha('c'), "deck.pptx", "deck.pptx", 4);
+        engine.set_thumbnail_range(1, 1);
+        let key = engine.thumbnail_key(1).unwrap();
+        let path = engine.cache.prepare_path(&key).unwrap();
+        write_jpeg(&path);
+        engine.cache.note_written(&key);
+        let (generation, request_id) = match engine.tick().into_iter().next().unwrap() {
+            PreviewAction::Decode { generation, request_id, .. } => (generation, request_id),
+            other => panic!("expected Decode, got {other:?}"),
+        };
+        engine.on_decode(
+            generation,
+            request_id,
+            &ctx,
+            &key,
+            Err("повреждённый JPEG".into()),
+        );
+        assert_eq!(engine.state(&key), PreviewState::Queued);
+        assert_eq!(engine.take_repair_requests(), vec![sha('c')]);
+        assert!(
+            engine.tick().is_empty(),
+            "повреждённый файл не декодируется повторно каждый кадр"
+        );
+        assert!(engine.texture(&key).is_none());
     }
 
     #[test]
