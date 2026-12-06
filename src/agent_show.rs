@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::VecDeque;
 use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
 use fleet::protocol::{
@@ -163,6 +164,58 @@ struct GotoFlight {
     deadline: Instant,
 }
 
+/// Верхняя граница последовательных намерений, ожидающих выполнения.
+/// Очередь не является безразмерной: при переполнении новое намерение
+/// отклоняется с диагностируемой ошибкой, а уже принятые шаги сохраняются.
+/// Молчаливое превращение переполнения в абсолютный переход запрещено.
+const MAX_GOTO_SEQUENCE: usize = 32;
+
+/// Последовательные Next/Previous, которые ещё не были отправлены в COM.
+/// Отдельная очередь нужна потому, что новая цель другого слайда не должна
+/// заменять обязательные промежуточные шаги предыдущего слайда.
+#[derive(Default)]
+struct GotoSequence {
+    queue: VecDeque<GotoRequest>,
+}
+
+impl GotoSequence {
+    fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn contains(&self, request: GotoRequest) -> bool {
+        self.queue.iter().any(|queued| *queued == request)
+    }
+
+    /// `true` — намерение принято; `false` — очередь переполнена.
+    fn push(&mut self, request: GotoRequest) -> bool {
+        if self.queue.len() >= MAX_GOTO_SEQUENCE {
+            return false;
+        }
+        self.queue.push_back(request);
+        true
+    }
+
+    fn pop(&mut self) -> Option<GotoRequest> {
+        self.queue.pop_front()
+    }
+
+    fn retain_show(&mut self, show_id: u64) {
+        self.queue.retain(|request| request.show_id == show_id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GotoAccept {
+    Accepted,
+    Duplicate,
+    Overflow,
+}
+
 /// 6.7.6 FIX: `ClickCount` текущего слайда нельзя применять к команде,
 /// адресованной другому слайду. Для нового слайда диапазон проверяется в COM
 /// worker после фактического `GotoSlide` по его собственному `ClickCount`.
@@ -317,9 +370,13 @@ pub(crate) struct AgentShow {
     finishing: Option<AgentPresentation>,
     queued_open: Option<QueuedOpen>,
     resolving: Option<(u64, Receiver<Result<PathBuf, String>>)>,
-    /// Последняя цель заменяет ожидающую более старую, не создавая серию COM-переходов.
+    /// Текущая ближайшая цель. Более новые последовательные намерения
+    /// сохраняются в `goto_sequence`, пока предыдущее не подтверждено.
     desired_goto: Option<GotoRequest>,
     goto_in_flight: Option<GotoFlight>,
+    /// Ограниченная очередь последовательных Next/Previous. Абсолютный
+    /// переход, смена материала и Close очищают её целиком.
+    goto_sequence: GotoSequence,
     /// Raster не использует COM-переход: ожидание проверяется по фактически
     /// показанному кадру и ограниченному таймеру повторных resolve.
     raster_wait_slide: Option<u32>,
@@ -893,6 +950,7 @@ impl AgentShow {
             resolving: None,
             desired_goto: None,
             goto_in_flight: None,
+            goto_sequence: GotoSequence::default(),
             raster_wait_slide: None,
             raster_retry_at: Instant::now(),
             raster_wait_deadline: Instant::now(),
@@ -1285,6 +1343,9 @@ impl AgentShow {
         if self.desired_goto == Some(request) || self.goto_in_flight.is_some_and(|flight| flight.request == request) {
             return;
         }
+        // Обычный GoToSlide — абсолютный переход: незавершённые
+        // последовательные шаги больше не являются обязательными.
+        self.reset_sequence();
         self.desired_goto = Some(request);
         self.status.operation_id = operation_id;
         self.status.show_id = show_id;
@@ -1362,20 +1423,17 @@ impl AgentShow {
             click: Some(click_index),
             absolute
         };
-        if self.desired_goto == Some(request)
-            || self
-                .goto_in_flight
-                .is_some_and(|flight| flight.request == request)
-        {
-            return;
+        match self.accept_goto_request(request) {
+            GotoAccept::Accepted => {}
+            GotoAccept::Duplicate | GotoAccept::Overflow => return,
         }
-        self.desired_goto = Some(request);
         self.status.operation_id = operation_id;
         self.status.show_id = show_id;
         self.status.error = None;
         self.dirty = true;
         jlog!(
-            "[AgentShow] GOTO_CLICK_ACCEPTED operation={operation_id} show={show_id} slide={slide_number} click={click_index}"
+            "[AgentShow] GOTO_CLICK_ACCEPTED operation={operation_id} show={show_id} slide={slide_number} click={click_index} queue={}",
+            self.goto_sequence.len()
         );
     }
 
@@ -1387,6 +1445,7 @@ impl AgentShow {
         slide_number: u32,
         agent: &AgentHandle,
     ) {
+        self.reset_sequence();
         if slide_number == 0 {
             agent.reject_presentation(session_id, operation_id, show_id, "номер слайда не задан".into());
             return;
@@ -1455,6 +1514,9 @@ impl AgentShow {
     }
 
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        // Новый материал не наследует незавершённую последовательность
+        // предыдущего показа.
+        self.reset_sequence();
         // Материал заменяет сцену Agent; фон/таймер/часы больше не являются
         // актуальной целью.
         self.scene = None;
@@ -2598,12 +2660,62 @@ impl AgentShow {
 
     fn reset_goto(&mut self) {
         self.desired_goto = None;
+        self.goto_sequence.clear();
         // Выполняющийся COM-вызов завершается только событием GotoCompleted.
     }
 
     fn reset_goto_for_show(&mut self, show_id: u64) {
         if self.desired_goto.is_some_and(|request| request.show_id == show_id) {
             self.desired_goto = None;
+        }
+        self.goto_sequence.retain_show(show_id);
+    }
+
+    fn reset_sequence(&mut self) {
+        self.goto_sequence.clear();
+    }
+
+    /// Принять цель перехода, сохранив обязательные последовательные шаги.
+    /// Вызывается после проверки show/slide/click; здесь только порядок.
+    fn accept_goto_request(&mut self, request: GotoRequest) -> GotoAccept {
+        if self.desired_goto == Some(request)
+            || self
+                .goto_in_flight
+                .is_some_and(|flight| flight.request == request)
+            || self.goto_sequence.contains(request)
+        {
+            return GotoAccept::Duplicate;
+        }
+        if request.absolute {
+            // Явная абсолютная коррекция отменяет незавершённую
+            // последовательность и не заставляет Agent проигрывать её.
+            self.reset_sequence();
+            self.desired_goto = Some(request);
+            return GotoAccept::Accepted;
+        }
+        if self.desired_goto.is_none() && self.goto_in_flight.is_none() {
+            self.desired_goto = Some(request);
+            return GotoAccept::Accepted;
+        }
+        if self.goto_sequence.push(request) {
+            GotoAccept::Accepted
+        } else {
+            // Переполнение не превращается в абсолютный переход. Принятые
+            // шаги сохраняются, новое намерение отклоняется с причиной.
+            self.status.error = Some(format!(
+                "очередь последовательной навигации переполнена ({} шагов); шаг {}/{:?} не принят",
+                MAX_GOTO_SEQUENCE,
+                request.slide,
+                request.click
+            ));
+            self.dirty = true;
+            jlog!(
+                "[AgentShow] GROUP_SEQUENCE_OVERFLOW show={} slide={} click={:?} limit={MAX_GOTO_SEQUENCE}",
+                request.show_id,
+                request.slide,
+                request.click
+            );
+            GotoAccept::Overflow
         }
     }
 
@@ -3596,6 +3708,9 @@ impl AgentShow {
             self.dirty = true;
         }
         self.observe_chairman_position(current);
+        if self.goto_in_flight.is_none() {
+            self.pump_sequence();
+        }
     }
 
     fn update_click(
@@ -3637,6 +3752,9 @@ impl AgentShow {
             );
         }
         self.observe_chairman_position(self.status.current_slide);
+        if self.goto_in_flight.is_none() {
+            self.pump_sequence();
+        }
     }
 
     fn media_protocol_list(media: &[ppt::Media]) -> Vec<MediaObjectStatus> {
@@ -3713,6 +3831,7 @@ impl AgentShow {
             return;
         }
         let succeeded = result.is_ok();
+        let failed = result.is_err();
         let matches = self.goto_matches_status(&pending);
         // Новая команда, пришедшая во время выполнения старой, имеет приоритет.
         // Старый GotoCompleted не должен менять её статус, ошибку или
@@ -3806,7 +3925,57 @@ impl AgentShow {
         if self.desired_goto == Some(pending) && self.goto_matches_status(&pending) {
             self.desired_goto = None;
         }
+        // Следующий обязательный шаг отправляется только после подтверждения
+        // фактической позиции предыдущего. При ошибке или отсутствии прогресса
+        // очередь очищается: продолжать её от неизвестной позиции нельзя.
+        if failed || no_progress {
+            if !self.goto_sequence.queue.is_empty() {
+                jlog!(
+                    "[AgentShow] GROUP_SEQUENCE_CANCELLED show={} operation={} reason={}",
+                    pending.show_id,
+                    pending.operation_id,
+                    if failed { "com_error" } else { "no_progress" }
+                );
+            }
+            self.goto_sequence.clear();
+        } else {
+            self.pump_sequence();
+        }
         self.dirty = true;
+    }
+
+    /// Следующая цель последовательности выдаётся только после того, как
+    /// фактическое состояние подтвердило предыдущую. Уже достигнутые шаги
+    /// снимаются без повторного COM-вызова.
+    fn pump_sequence(&mut self) {
+        if self.goto_in_flight.is_some() || self.desired_goto.is_some() {
+            return;
+        }
+        let Some(current) = self.current.as_ref().filter(|current| !current.closing) else {
+            self.goto_sequence.clear();
+            return;
+        };
+        while let Some(front) = self.goto_sequence.queue.front().copied() {
+            if front.show_id != current.show_id {
+                self.goto_sequence.pop();
+                continue;
+            }
+            if self.goto_matches_status(&front) {
+                self.goto_sequence.pop();
+                continue;
+            }
+            self.goto_sequence.pop();
+            self.desired_goto = Some(front);
+            jlog!(
+                "[AgentShow] GROUP_SEQUENCE_CONTINUED show={} operation={} slide={} click={:?} remaining={}",
+                front.show_id,
+                front.operation_id,
+                front.slide,
+                front.click,
+                self.goto_sequence.len()
+            );
+            break;
+        }
     }
 
     fn poll_goto(&mut self) {
@@ -3824,6 +3993,9 @@ impl AgentShow {
                 }
             }
             return;
+        }
+        if self.desired_goto.is_none() {
+            self.pump_sequence();
         }
         let Some(request) = self.desired_goto else { return };
         let com_request_id = self.next_goto_request_id();
@@ -5310,6 +5482,335 @@ mod tests {
             "старое продолжение не перезаписывает новую команду"
         );
         assert_eq!(show.status.operation_id, 45);
+    }
+
+    /// Детерминированный тестовый COM backend: фиксирует фактические вызовы
+    /// `step_plan`, а не только конечную позицию. Он не является физическим
+    /// воспроизведением анимации PowerPoint.
+    struct RecordingStepBackend {
+        slide: usize,
+        click: Option<i32>,
+        count: Option<i32>,
+        calls: Vec<ppt::StepPlan>,
+        request_ids: Vec<u64>,
+    }
+
+    impl RecordingStepBackend {
+        fn new(slide: usize, click: i32, count: i32) -> Self {
+            Self {
+                slide,
+                click: Some(click),
+                count: Some(count),
+                calls: Vec::new(),
+                request_ids: Vec::new(),
+            }
+        }
+
+        fn apply(&mut self, request: GotoRequest) -> Result<(), String> {
+            if request.slide as usize != self.slide {
+                // Новый слайд: у него собственный подтверждённый ClickCount.
+                self.count = Some(2);
+            }
+            let plan = ppt::step_plan(
+                self.slide,
+                self.click,
+                self.count,
+                request.slide as usize,
+                request.click.unwrap_or(0)
+            );
+            self.calls.push(plan);
+            match plan {
+                ppt::StepPlan::Noop => {}
+                ppt::StepPlan::Next(steps) => {
+                    self.click = self.click.map(|click| click + steps as i32);
+                }
+                ppt::StepPlan::Previous(steps) => {
+                    self.click = self.click.map(|click| click - steps as i32);
+                }
+                ppt::StepPlan::GotoSlide { slide } => {
+                    self.slide = slide;
+                    self.click = Some(0);
+                    self.count = Some(2);
+                }
+                ppt::StepPlan::GotoSlideClick { slide, click } => {
+                    self.slide = slide;
+                    self.click = Some(click);
+                    self.count = Some(2);
+                }
+                ppt::StepPlan::GotoClick(click) => {
+                    self.click = Some(click);
+                }
+                ppt::StepPlan::Invalid => {
+                    return Err("тестовый backend отклонил шаг".into());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn five_rapid_next_commands() -> Vec<crate::show_coordinator::SlideCommand> {
+        use crate::show_coordinator::{ParticipantSeed, ShowCoordinator};
+        let material = file("a.pptx", 'a');
+        let mut coordinator = ShowCoordinator::default();
+        coordinator.start(
+            1,
+            material.clone(),
+            vec![ParticipantSeed {
+                agent_id: "a".into(),
+                session_id: 1,
+                show_id: 10,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: true,
+                chairman_ack: false,
+            }]
+        );
+        coordinator.update_slide_animation_capability("a", true);
+        coordinator.update_absolute_click_capability("a", false);
+        let mut status = PresentationStatus::idle();
+        status.session_id = 1;
+        status.operation_id = 100;
+        status.show_id = 10;
+        status.phase = PresentationPhase::Shown;
+        status.file = Some(material);
+        status.current_slide = Some(5);
+        status.total_slides = Some(10);
+        status.click_index = Some(0);
+        status.click_count = Some(4);
+        status.state_seq = 1;
+        coordinator.on_status("a", &status, Instant::now());
+        let mut operation = 1000;
+        let mut commands = Vec::new();
+        for _ in 0..5 {
+            let plan = coordinator
+                .next(Instant::now(), &mut || {
+                    operation += 1;
+                    operation
+                })
+                .expect("Next должен быть допустим");
+            commands.extend(plan.commands);
+        }
+        commands
+    }
+
+    #[test]
+    fn controller_five_rapid_next_preserve_animation_steps_before_next_slide() {
+        let commands = five_rapid_next_commands();
+        assert_eq!(commands.len(), 5, "каждый быстрый Next доставлен отдельно");
+        let sequence: Vec<(u32, Option<i32>)> = commands
+            .iter()
+            .map(|command| command.position.index().unwrap())
+            .zip(commands.iter().map(|command| command.click_index))
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                (5, Some(1)),
+                (5, Some(2)),
+                (5, Some(3)),
+                (5, Some(4)),
+                (6, Some(0)),
+            ],
+            "Controller не должен превращать пять Next в один переход на слайд 6"
+        );
+
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(5);
+        show.status.total_slides = Some(10);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(4);
+        let mut backend = RecordingStepBackend::new(5, 0, 4);
+        // Все команды приходят раньше, чем Agent успевает выполнить первую:
+        // именно этот сценарий терял анимации до FIX №6.5.
+        for command in &commands {
+            let request = GotoRequest {
+                operation_id: command.operation_id,
+                show_id: command.show_id,
+                slide: command.position.index().unwrap(),
+                click: command.click_index,
+                absolute: command.absolute_click,
+            };
+            assert_eq!(
+                show.accept_goto_request(request),
+                GotoAccept::Accepted,
+                "намерение оператора должно быть принято"
+            );
+        }
+        let mut guard = 0;
+        while show.desired_goto.is_some() || show.goto_in_flight.is_some() || show.goto_sequence.len() > 0 {
+            guard += 1;
+            assert!(guard < 100, "последовательность не должна зависнуть");
+            if show.goto_in_flight.is_none() {
+                let request = show.desired_goto.take().expect("есть следующая цель");
+                let request_id = show.next_goto_request_id();
+                backend.request_ids.push(request_id);
+                let started = show.status.click_index;
+                backend.apply(request).expect("тестовый COM шаг");
+                show.status.current_slide = Some(backend.slide as u32);
+                show.status.click_index = backend.click;
+                show.status.click_count = backend.count;
+                show.goto_in_flight = Some(GotoFlight {
+                    request,
+                    request_id,
+                    com_gen: 10,
+                    started_click: started,
+                    deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+                });
+                show.goto_completed(10, request_id, Ok(()));
+            }
+        }
+        assert_eq!(
+            backend.calls,
+            vec![
+                ppt::StepPlan::Next(1),
+                ppt::StepPlan::Next(1),
+                ppt::StepPlan::Next(1),
+                ppt::StepPlan::Next(1),
+                ppt::StepPlan::GotoSlide { slide: 6 },
+            ],
+            "фактическая последовательность: четыре шага слайда 5, затем слайд 6"
+        );
+        let mut unique = backend.request_ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            backend.request_ids.len(),
+            "каждый COM-вызов имеет отдельный внутренний request_id"
+        );
+        assert_eq!(backend.slide, 6);
+        assert_eq!(backend.click, Some(0));
+        assert_eq!(show.status.current_slide, Some(6));
+        assert_eq!(show.status.click_index, Some(0));
+        assert!(show.status.error.is_none());
+    }
+
+    #[test]
+    fn absolute_transition_cancels_pending_sequence() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(5);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(4);
+        let sequential = |operation_id, click| GotoRequest {
+            operation_id,
+            show_id: 10,
+            slide: 5,
+            click: Some(click),
+            absolute: false,
+        };
+        assert_eq!(show.accept_goto_request(sequential(1, 1)), GotoAccept::Accepted);
+        assert_eq!(show.accept_goto_request(sequential(2, 2)), GotoAccept::Accepted);
+        assert_eq!(show.goto_sequence.len(), 1);
+        let absolute = GotoRequest {
+            operation_id: 3,
+            show_id: 10,
+            slide: 8,
+            click: Some(1),
+            absolute: true,
+        };
+        assert_eq!(show.accept_goto_request(absolute), GotoAccept::Accepted);
+        assert_eq!(show.desired_goto, Some(absolute));
+        assert_eq!(
+            show.goto_sequence.len(),
+            0,
+            "явный переход отменяет незавершённую последовательность"
+        );
+    }
+
+    #[test]
+    fn sequence_queue_overflow_is_reported_and_not_converted_to_absolute() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(5);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(4);
+        let first = GotoRequest { operation_id: 1, show_id: 10, slide: 5, click: Some(1), absolute: false };
+        assert_eq!(show.accept_goto_request(first), GotoAccept::Accepted);
+        for n in 0..MAX_GOTO_SEQUENCE {
+            let request = GotoRequest {
+                operation_id: 10 + n as u64,
+                show_id: 10,
+                slide: 5,
+                click: Some(1 + (n as i32 % 3)),
+                absolute: false,
+            };
+            assert_eq!(show.accept_goto_request(request), GotoAccept::Accepted);
+        }
+        let overflow = GotoRequest { operation_id: 999, show_id: 10, slide: 6, click: Some(0), absolute: false };
+        assert_eq!(show.accept_goto_request(overflow), GotoAccept::Overflow);
+        assert_eq!(show.goto_sequence.len(), MAX_GOTO_SEQUENCE);
+        assert_eq!(show.desired_goto, Some(first));
+        assert!(show
+            .status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("переполнена")));
+        assert!(
+            show.goto_sequence.queue.iter().all(|request| !request.absolute),
+            "переполнение не создаёт абсолютный переход"
+        );
+    }
+
+    #[test]
+    fn slow_and_fast_native_agents_keep_independent_sequences() {
+        let commands = five_rapid_next_commands();
+        let mut fast = RecordingStepBackend::new(5, 0, 4);
+        let mut slow = RecordingStepBackend::new(5, 0, 4);
+        let mut fast_show = empty_show();
+        let mut slow_show = empty_show();
+        for show in [&mut fast_show, &mut slow_show] {
+            let mut presentation = current(10, 10, file("a.pptx", 'a'));
+            presentation.phase = crate::PptPhase::Shown;
+            show.current = Some(presentation);
+            show.status.show_id = 10;
+            show.status.phase = PresentationPhase::Shown;
+            show.status.current_slide = Some(5);
+            show.status.click_index = Some(0);
+            show.status.click_count = Some(4);
+        }
+        for show in [&mut fast_show, &mut slow_show] {
+            for command in &commands {
+                show.accept_goto_request(GotoRequest {
+                    operation_id: command.operation_id,
+                    show_id: command.show_id,
+                    slide: command.position.index().unwrap(),
+                    click: command.click_index,
+                    absolute: command.absolute_click,
+                });
+            }
+        }
+        // Быстрый Agent выполняет всю очередь; медленный остаётся на первом
+        // шаге, но не откатывает и не блокирует уже выполненный быстрый.
+        for _ in 0..5 {
+            let request = fast_show.desired_goto.take().unwrap();
+            fast.apply(request).unwrap();
+            fast_show.status.current_slide = Some(fast.slide as u32);
+            fast_show.status.click_index = fast.click;
+            fast_show.status.click_count = fast.count;
+            fast_show.goto_in_flight = None;
+            fast_show.pump_sequence();
+        }
+        slow.apply(slow_show.desired_goto.take().unwrap()).unwrap();
+        assert_eq!(fast.slide, 6);
+        assert_eq!(fast.click, Some(0));
+        assert_eq!(slow.slide, 5);
+        assert_eq!(slow.click, Some(1));
+        assert_eq!(fast_show.goto_sequence.len(), 0);
+        assert_eq!(slow_show.goto_sequence.len(), 4);
     }
 
     #[test]
