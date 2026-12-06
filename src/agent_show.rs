@@ -155,6 +155,9 @@ struct GotoRequest {
 struct GotoFlight {
     request: GotoRequest,
     com_gen: u64,
+    /// Фактический ClickIndex в момент отправки COM-шага. Нужен, чтобы
+    /// отличить продолжение последовательности от повторного шага без прогресса.
+    started_click: Option<i32>,
     deadline: Instant,
 }
 
@@ -3684,54 +3687,81 @@ impl AgentShow {
         if current.is_none() {
             return;
         }
-        self.status.operation_id = pending.operation_id;
         let succeeded = result.is_ok();
         let matches = self.goto_matches_status(&pending);
+        // Новая команда, пришедшая во время выполнения старой, имеет приоритет.
+        // Старый GotoCompleted не должен менять её статус, ошибку или
+        // продолжение последовательности.
+        let newer_pending = self
+            .desired_goto
+            .is_some_and(|request| request != pending);
+        if !newer_pending {
+            self.status.operation_id = pending.operation_id;
+        }
         // Один COM-вызов выполняет один последовательный шаг. Если цель была
-        // дальше, продолжаем её следующим шагом только после завершения
-        // предыдущего вызова, сохраняя порядок авторских анимаций.
+        // дальше, продолжаем её тем же конечным GotoRequest только после
+        // завершения предыдущего вызова, сохраняя порядок авторских анимаций.
         let target_in_range = pending
             .click
             .zip(self.status.click_count)
             .is_none_or(|(target, count)| target < 0 || count < 0 || target <= count);
-        let continuation = if succeeded && !matches && !pending.absolute && target_in_range {
-            match (pending.click, self.status.current_slide, self.status.click_index) {
+        let no_progress = succeeded
+            && !pending.absolute
+            && pending.click.is_some_and(|click| click >= 0)
+            && self.status.current_slide == Some(pending.slide)
+            && flight.started_click.is_some()
+            && self.status.click_index == flight.started_click;
+        let continuation = if succeeded
+            && !matches
+            && !pending.absolute
+            && target_in_range
+            && !no_progress
+            && !newer_pending
+            && matches!(
+                (pending.click, self.status.current_slide, self.status.click_index),
                 (Some(target), Some(slide), Some(actual))
-                    if slide == pending.slide && target >= 0 && actual >= 0 && target != actual =>
-                {
-                    Some(if target > actual {
-                        actual.saturating_add(1)
-                    } else {
-                        actual.saturating_sub(1)
-                    })
-                }
-                _ => None,
-            }
+                    if slide == pending.slide && target >= 0 && actual >= 0 && target != actual
+            )
+        {
+            Some(pending)
         } else {
             None
         };
-        if let Some(next_click) = continuation {
-            self.desired_goto = Some(GotoRequest {
-                click: Some(next_click),
-                ..pending
-            });
+        if let Some(request) = continuation {
+            // Конечная цель не заменяется промежуточным шагом: COM worker сам
+            // выполняет ровно один Next/Previous на основе фактического шага.
+            self.desired_goto = Some(request);
             self.status.error = None;
             jlog!(
-                "[AgentShow] ANIMATION_SEQUENCE_CONTINUED show={} operation={} slide={} actual={:?} next={next_click}",
+                "[AgentShow] ANIMATION_SEQUENCE_CONTINUED show={} operation={} slide={} actual={:?} target={:?}",
                 pending.show_id,
                 pending.operation_id,
                 pending.slide,
-                self.status.click_index
+                self.status.click_index,
+                pending.click
+            );
+        } else if no_progress && !newer_pending {
+            self.status.error = Some(
+                "шаг анимации не изменил ClickIndex; последовательность остановлена без абсолютного перехода"
+                    .into(),
+            );
+            jlog!(
+                "[AgentShow] ANIMATION_SEQUENCE_NO_PROGRESS show={} operation={} slide={} actual={:?} target={:?}",
+                pending.show_id,
+                pending.operation_id,
+                pending.slide,
+                self.status.click_index,
+                pending.click
             );
         }
-        if self.desired_goto.is_none() {
+        if self.desired_goto.is_none() && !no_progress {
             self.status.error = match result {
                 Err(error) => Some(format!("переход PowerPoint не выполнен: {error}")),
                 Ok(()) if matches => None,
                 Ok(()) => Some("COM-переход завершён, но фактическая позиция не подтверждена".into()),
             };
         }
-        if matches {
+        if matches && !newer_pending {
             // Результат команды Controller не становится самостоятельной
             // навигацией председателя.
             if succeeded {
@@ -3740,6 +3770,13 @@ impl AgentShow {
             self.chairman_suppress_slide = Some(pending.slide);
             self.chairman_baseline = Some(pending.slide);
             self.chairman_baseline_click = self.status.click_index;
+            jlog!(
+                "[AgentShow] ANIMATION_SEQUENCE_COMPLETED show={} operation={} slide={} click={:?}",
+                pending.show_id,
+                pending.operation_id,
+                pending.slide,
+                self.status.click_index
+            );
         }
         if self.desired_goto == Some(pending) && self.goto_matches_status(&pending) {
             self.desired_goto = None;
@@ -3815,6 +3852,7 @@ impl AgentShow {
                 self.goto_in_flight = Some(GotoFlight {
                     request,
                     com_gen: current.com_gen,
+                    started_click: self.status.click_index,
                     deadline: now + GOTO_CONFIRM_TIMEOUT,
                 });
                 self.status.operation_id = request.operation_id;
@@ -5084,6 +5122,7 @@ mod tests {
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
+            started_click: None,
             deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
         });
         show.update_position(10, 4, 10);
@@ -5117,15 +5156,131 @@ mod tests {
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
+            started_click: None,
             deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
         });
+        show.status.click_index = Some(1);
         show.goto_completed(10, 44, Ok(()));
         assert_eq!(
             show.desired_goto.map(|request| request.click),
-            Some(Some(1)),
-            "следующий шаг не пропускает анимацию и не завершает цель 2"
+            Some(Some(2)),
+            "промежуточный шаг не заменяет конечную цель 2"
         );
         assert!(show.status.error.is_none());
+    }
+
+    #[test]
+    fn animation_sequence_preserves_final_target_until_click_4() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(2);
+        show.status.click_count = Some(4);
+        let request = GotoRequest {
+            operation_id: 44,
+            show_id: 10,
+            slide: 2,
+            click: Some(4),
+            absolute: false,
+        };
+        for actual in 1..=4 {
+            show.goto_in_flight = Some(GotoFlight {
+                request,
+                com_gen: 10,
+                started_click: Some(actual - 1),
+                deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+            });
+            show.status.click_index = Some(actual);
+            show.goto_completed(10, 44, Ok(()));
+            if actual < 4 {
+                assert_eq!(
+                    show.desired_goto.map(|request| request.click),
+                    Some(Some(4)),
+                    "конечная цель 4 сохраняется после шага {actual}"
+                );
+                assert!(show.status.error.is_none());
+            }
+        }
+        assert_eq!(show.desired_goto, None, "цель 4 достигнута и подтверждена");
+        assert!(show.status.error.is_none());
+    }
+
+    #[test]
+    fn old_sequence_does_not_overwrite_newer_agent_command() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(2);
+        show.status.click_index = Some(1);
+        show.status.click_count = Some(4);
+        let old = GotoRequest {
+            operation_id: 44,
+            show_id: 10,
+            slide: 2,
+            click: Some(4),
+            absolute: false,
+        };
+        let newer = GotoRequest {
+            operation_id: 45,
+            show_id: 10,
+            slide: 2,
+            click: Some(0),
+            absolute: false,
+        };
+        show.goto_in_flight = Some(GotoFlight {
+            request: old,
+            com_gen: 10,
+            started_click: Some(0),
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        show.desired_goto = Some(newer);
+        show.status.operation_id = 45;
+        show.goto_completed(10, 44, Ok(()));
+        assert_eq!(
+            show.desired_goto,
+            Some(newer),
+            "старое продолжение не перезаписывает новую команду"
+        );
+        assert_eq!(show.status.operation_id, 45);
+    }
+
+    #[test]
+    fn animation_sequence_stops_after_no_progress_without_absolute_jump() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(2);
+        show.status.click_index = Some(1);
+        show.status.click_count = Some(4);
+        let request = GotoRequest {
+            operation_id: 44,
+            show_id: 10,
+            slide: 2,
+            click: Some(4),
+            absolute: false,
+        };
+        show.goto_in_flight = Some(GotoFlight {
+            request,
+            com_gen: 10,
+            started_click: Some(1),
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        show.goto_completed(10, 44, Ok(()));
+        assert_eq!(show.desired_goto, None);
+        assert!(show
+            .status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("не изменил ClickIndex")));
     }
 
     #[test]
@@ -5511,6 +5666,7 @@ mod tests {
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
+            started_click: None,
             deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
         });
         show.goto_completed(10, 44, Ok(()));
@@ -5586,6 +5742,7 @@ mod tests {
         show.goto_in_flight = Some(GotoFlight {
             request,
             com_gen: 10,
+            started_click: None,
             deadline: Instant::now() - Duration::from_secs(1),
         });
         show.poll_goto();
@@ -5607,6 +5764,7 @@ mod tests {
         show.goto_in_flight = Some(GotoFlight {
             request: GotoRequest { operation_id: 44, show_id: 10, slide: 5, click: None, absolute: false },
             com_gen: 10,
+            started_click: None,
             deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
         });
         show.goto_completed(10, 44, Ok(()));
