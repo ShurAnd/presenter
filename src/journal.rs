@@ -14,7 +14,18 @@ static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 /// Путь к журналу.
 pub fn path() -> PathBuf {
-    path_for(&crate::profile::data_dir())
+    // Автоматические тесты не должны смешиваться с рабочим журналом
+    // пользователя. Это локальное разделение, без изменения формата/ротации.
+    #[cfg(test)]
+    {
+        std::env::temp_dir()
+            .join("presentator-tests")
+            .join(format!("presentator-{}.log", std::process::id()))
+    }
+    #[cfg(not(test))]
+    {
+        path_for(&crate::profile::data_dir())
+    }
 }
 
 /// Путь к журналу конкретного каталога данных (для профилей и тестов).
@@ -66,4 +77,21 @@ pub fn write(msg: &str) {
 #[macro_export]
 macro_rules! jlog {
     ($($t:tt)*) => { $crate::journal::write(&format!($($t)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn automatic_tests_do_not_write_user_journal() {
+        let path = super::path();
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "тестовый журнал изолирован: {}",
+            path.display()
+        );
+        assert!(
+            path.to_string_lossy().contains("presentator-tests"),
+            "тестовый журнал имеет отдельный каталог"
+        );
+    }
 }
