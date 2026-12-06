@@ -358,7 +358,7 @@ fn stage8_host_open_sends_cursor_and_all_open_parameters() {
     assert_eq!(host.current.load(Ordering::SeqCst), 72);
     assert!(matches!(rx.try_recv(), Ok(Req::Cursor(4))));
     match rx.try_recv().unwrap() {
-        Req::Open { sid, path: sent_path, windowed, monitor, slides: sent_slides, width } => {
+        Req::Open { sid, path: sent_path, windowed, monitor, slides: sent_slides, width, .. } => {
             assert_eq!(sid, 72);
             assert_eq!(sent_path, path);
             assert!(windowed);
@@ -400,7 +400,7 @@ fn stage9_host_open_forwards_all_options_and_cursor_setting() {
     assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(4)));
     assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(4)));
     match rx.try_recv().unwrap() {
-        Req::Open { sid, path, windowed, monitor, slides: cache, width } => {
+        Req::Open { sid, path, windowed, monitor, slides: cache, width, .. } => {
             assert_eq!(sid, 101);
             assert_eq!(path, source);
             assert!(windowed);
@@ -419,7 +419,7 @@ fn stage9_host_open_default_cursor_and_no_slide_cache() {
     host.open(202, Path::new("no_cache.pptx"), false, "", None, 900).unwrap();
     assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(3)));
     match rx.try_recv().unwrap() {
-        Req::Open { sid, path, windowed, monitor, slides, width } => {
+        Req::Open { sid, path, windowed, monitor, slides, width, .. } => {
             assert_eq!(sid, 202);
             assert_eq!(path, PathBuf::from("no_cache.pptx"));
             assert!(!windowed);

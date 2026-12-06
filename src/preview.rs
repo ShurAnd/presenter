@@ -17,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Версия формата кэша. Входит в ключ, чтобы старые картинки не смешивались
 /// с новыми правилами экспорта.
-pub const PREVIEW_CACHE_VERSION: u32 = 1;
+// v2: инвалидация записей, которые могли быть созданы при ошибочном
+// заимствовании активного COM-документа другого материала (FIX №6.5.5).
+pub const PREVIEW_CACHE_VERSION: u32 = 2;
 
 pub const LARGE_SIZE: PreviewSize = PreviewSize {
     width: 1920,
@@ -56,7 +58,7 @@ const CLOSE_RETRY_DELAYS: [Duration; 3] = [
 ];
 
 const CACHE_DIR: &str = "preview-cache";
-const CACHE_VERSION_DIR: &str = "v1";
+const CACHE_VERSION_DIR: &str = "v2";
 const PART_SUFFIX: &str = ".part.jpg";
 /// Собственный префикс снимков исходника. Полное имя обязательно содержит
 /// уникальное пространство имён процесса/профиля и номер запроса, поэтому
@@ -3332,7 +3334,9 @@ mod tests {
         assert_eq!(PreviewSize::new(1920, 1080), LARGE_SIZE);
         assert!(base.cache_stem().contains("s00001"));
         assert!(base.cache_stem().contains("1920x1080"));
-        assert!(base.cache_stem().contains("-v1"));
+        assert!(base
+            .cache_stem()
+            .contains(&format!("-v{PREVIEW_CACHE_VERSION}")));
         assert_eq!(base.sha256, sha('a'));
     }
 
@@ -3392,7 +3396,10 @@ mod tests {
         assert_ne!(base.cache_stem(), operator.cache_stem());
         assert_eq!(
             operator.cache_stem(),
-            format!("{}-s00002-1920x1080-v1", sha('a'))
+            format!(
+                "{}-s00002-1920x1080-v{PREVIEW_CACHE_VERSION}",
+                sha('a')
+            )
         );
     }
 

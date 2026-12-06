@@ -337,7 +337,17 @@ mod step_plan_tests {
 
 /// Запросы к потоку моста.
 enum Req {
-    Open { sid: u64, path: PathBuf, windowed: bool, monitor: String, slides: Option<PathBuf>, width: u32 },
+    Open {
+        sid: u64,
+        path: PathBuf,
+        windowed: bool,
+        monitor: String,
+        slides: Option<PathBuf>,
+        width: u32,
+        /// Только операторский standalone/group runtime разрешает скрывать
+        /// служебные рамки принадлежащего нам PowerPoint.
+        operator_auxiliary: bool,
+    },
     Next,
     Prev,
     /// Перейти к слайду (с единицы).
@@ -840,6 +850,17 @@ struct WindowSnapshot {
     rect: (i32, i32, i32, i32),
 }
 
+#[cfg(any(windows, test))]
+fn utf16_buffer_string(buffer: &[u16], len: usize) -> String {
+    // len уже относится именно к этому буферу. Дополнительно отбрасываем
+    // возможный завершающий NUL, но не используем trim вместо правильной длины.
+    let mut len = len.min(buffer.len());
+    while len > 0 && buffer[len - 1] == 0 {
+        len -= 1;
+    }
+    String::from_utf16_lossy(&buffer[..len])
+}
+
 #[cfg(windows)]
 fn snapshot_window(hwnd: isize) -> Option<WindowSnapshot> {
     if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
@@ -851,12 +872,18 @@ fn snapshot_window(hwnd: isize) -> Option<WindowSnapshot> {
         return None;
     }
     let mut class = [0u16; 128];
-    let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-    if n <= 0 {
+    let class_len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    if class_len <= 0 {
         return None;
     }
+    let class_len = class_len as usize;
     let mut title = [0u16; 1024];
-    let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) }.max(0) as usize;
+    let title_len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+    // 0 — корректный пустой заголовок; отрицательное значение — ошибка API.
+    if title_len < 0 {
+        return None;
+    }
+    let title_len = title_len as usize;
     let mut rect = [0i32; 4];
     unsafe {
         let _ = GetWindowRect(hwnd, rect.as_mut_ptr());
@@ -874,8 +901,8 @@ fn snapshot_window(hwnd: isize) -> Option<WindowSnapshot> {
         hwnd,
         pid,
         tid,
-        class: String::from_utf16_lossy(&class[..n as usize]),
-        title: String::from_utf16_lossy(&title[..n]),
+        class: utf16_buffer_string(&class, class_len),
+        title: utf16_buffer_string(&title, title_len),
         visible: unsafe { IsWindowVisible(hwnd) } != 0,
         parent,
         owner,
@@ -939,13 +966,6 @@ fn snapshot_changed(before: &WindowSnapshot, now: &WindowSnapshot) -> bool {
 }
 
 #[cfg(windows)]
-fn snapshot_area(snapshot: &WindowSnapshot) -> i64 {
-    let width = i64::from(snapshot.rect.2.saturating_sub(snapshot.rect.0));
-    let height = i64::from(snapshot.rect.3.saturating_sub(snapshot.rect.1));
-    width.max(0).saturating_mul(height.max(0))
-}
-
-#[cfg(windows)]
 fn snapshot_diag(snapshot: &WindowSnapshot, before: Option<&WindowSnapshot>) -> String {
     let changed = before.is_some_and(|before| snapshot_changed(before, snapshot));
     format!(
@@ -993,36 +1013,18 @@ fn pick_unique_candidate(
     candidates: &[&WindowSnapshot],
     prefer_visible: bool,
 ) -> Option<isize> {
-    if candidates.len() == 1 {
-        return Some(candidates[0].hwnd);
-    }
-    let visible: Vec<&&WindowSnapshot> = candidates.iter().filter(|candidate| candidate.visible).collect();
-    if prefer_visible && visible.len() == 1 {
-        return Some(visible[0].hwnd);
-    }
-    let pool: Vec<&&WindowSnapshot> = if prefer_visible && !visible.is_empty() {
-        visible
-    } else {
-        candidates.iter().collect()
-    };
-    let mut best: Option<(&WindowSnapshot, i64)> = None;
-    let mut tie = false;
-    for candidate in pool {
-        let area = snapshot_area(candidate);
-        match best {
-            None => best = Some((candidate, area)),
-            Some((_, best_area)) if area > best_area => {
-                best = Some((candidate, area));
-                tie = false;
-            }
-            Some((_, best_area)) if area == best_area => tie = true,
-            _ => {}
+    // Площадь окна не является доказательством принадлежности документу.
+    // При нескольких кандидатах допускается только однозначный признак:
+    // единственное видимое окно. Иначе сохраняется неопределённость.
+    match candidates {
+        [] => None,
+        [only] => Some(only.hwnd),
+        _ if prefer_visible => {
+            let visible: Vec<&&WindowSnapshot> =
+                candidates.iter().filter(|candidate| candidate.visible).collect();
+            (visible.len() == 1).then_some(visible[0].hwnd)
         }
-    }
-    if tie {
-        None
-    } else {
-        best.map(|(candidate, _)| candidate.hwnd)
+        _ => None,
     }
 }
 
@@ -1385,12 +1387,86 @@ mod slideshow_handle_tests {
     }
 
     #[test]
+    fn preview_borrow_requires_same_document_path() {
+        use super::preview_can_borrow_active;
+        use std::path::{Path, PathBuf};
+        let active = PathBuf::from("C:\\materials\\A.pptx");
+        assert!(preview_can_borrow_active(
+            Some(&active),
+            Path::new("C:\\materials\\A.pptx")
+        ));
+        assert!(
+            !preview_can_borrow_active(
+                Some(&active),
+                Path::new("C:\\materials\\B.pptx")
+            ),
+            "другой материал не заимствует активный COM-документ"
+        );
+        assert!(
+            !preview_can_borrow_active(
+                Some(&active),
+                Path::new("D:\\other\\A.pptx")
+            ),
+            "одинаковое имя в другом каталоге не доказательство"
+        );
+        assert!(!preview_can_borrow_active(None, Path::new("A.pptx")));
+    }
+
+    #[test]
+    fn auxiliary_hiding_accepts_only_blank_application_titles() {
+        use super::is_auxiliary_frame_title;
+        assert!(is_auxiliary_frame_title(""));
+        assert!(is_auxiliary_frame_title("PowerPoint"));
+        assert!(is_auxiliary_frame_title("Microsoft PowerPoint"));
+        assert!(!is_auxiliary_frame_title("deck.pptx - PowerPoint"));
+        assert!(!is_auxiliary_frame_title(
+            "Демонстрация PowerPoint - [deck.pptx [Нередактируемый]] - PowerPoint"
+        ));
+    }
+
+    #[test]
     fn auxiliary_powerpoint_hiding_never_touches_foreign_process() {
         assert_eq!(super::hide_owned_powerpoint_frames(0, true, 0), 0);
         assert_eq!(
             super::hide_owned_powerpoint_frames(12345, false, 0),
             0,
             "чужой PowerPoint не скрывается"
+        );
+    }
+
+    #[test]
+    fn window_buffers_use_independent_class_and_title_lengths() {
+        use super::{utf16_buffer_string, windowed_slideshow_title};
+        let mut class = [0u16; 128];
+        let class_text: Vec<u16> = "PPTFrameClass".encode_utf16().collect();
+        class[..class_text.len()].copy_from_slice(&class_text);
+        let class_len = class_text.len();
+        let title_text: Vec<u16> =
+            "Демонстрация PowerPoint - [Доклад 2026.pptx [Нередактируемый]] - PowerPoint"
+                .encode_utf16()
+                .collect();
+        let mut title = [0u16; 1024];
+        title[..title_text.len()].copy_from_slice(&title_text);
+        assert_eq!(
+            utf16_buffer_string(&class, class_len),
+            "PPTFrameClass",
+            "длина заголовка не должна попадать в буфер класса"
+        );
+        assert_eq!(
+            utf16_buffer_string(&title, title_text.len()),
+            "Демонстрация PowerPoint - [Доклад 2026.pptx [Нередактируемый]] - PowerPoint"
+        );
+        assert_eq!(utf16_buffer_string(&title, 0), "", "пустой заголовок допустим");
+        assert!(
+            windowed_slideshow_title(
+                "Демонстрация PowerPoint - [Доклад 2026.pptx [Нередактируемый]] - PowerPoint",
+                "Доклад 2026.pptx"
+            ),
+            "реальный заголовок владельца с вложенной пометкой"
+        );
+        assert!(
+            !windowed_slideshow_title("Доклад 2026.pptx - PowerPoint", "Доклад 2026.pptx"),
+            "редактор не является оконным показом"
         );
     }
 
@@ -2592,6 +2668,15 @@ fn visible_powerpoint_documents(_pid: u32) -> usize {
 /// процессу. Нужно оператору: пустая рамка/редактор после закрытия показа не
 /// должна оставаться видимой подложкой. Показ (`exclude_hwnd`) не трогаем.
 /// Чужой PowerPoint (`owned == false`) не затрагивается.
+#[cfg(any(windows, test))]
+fn is_auxiliary_frame_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    if lower.is_empty() || lower == "powerpoint" || lower == "microsoft powerpoint" {
+        return true;
+    }
+    false
+}
+
 #[cfg(windows)]
 fn hide_owned_powerpoint_frames(pid: u32, owned: bool, exclude_hwnd: isize) -> usize {
     if !owned || pid == 0 {
@@ -2624,8 +2709,26 @@ fn hide_owned_powerpoint_frames(pid: u32, owned: bool, exclude_hwnd: isize) -> u
             return 1;
         }
         let mut class = [0u16; 128];
-        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-        if n <= 0 || String::from_utf16_lossy(&class[..n as usize]) != "PPTFrameClass" {
+        let class_len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        if class_len <= 0
+            || utf16_buffer_string(&class, class_len as usize) != "PPTFrameClass"
+        {
+            return 1;
+        }
+        let mut title = [0u16; 1024];
+        let title_len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        let title = if title_len > 0 {
+            utf16_buffer_string(&title, title_len as usize)
+        } else {
+            String::new()
+        };
+        // Скрываем только пустую/служебную рамку приложения. Окно с именем
+        // документа (наш или пользовательский редактор) не трогаем.
+        if !is_auxiliary_frame_title(&title) {
+            crate::jlog!(
+                "[PptRuntime] OPERATOR_PPT_AUXILIARY_WINDOW hwnd={hwnd:#x} pid={} action=skip reason=not_auxiliary title={title:?}",
+                search.pid
+            );
             return 1;
         }
         if ShowWindow(hwnd, 0) != 0 || IsWindowVisible(hwnd) == 0 {
@@ -2660,6 +2763,15 @@ fn preview_close_matches_request(request_gen: u64, doc_gen: u64, has_doc: bool) 
 }
 
 /// Сравнение путей PowerPoint без учёта регистра и `\\?\`-префикса.
+/// Предпросмотр может заимствовать активный COM-документ только если запрошен
+/// тот же материал. Имя файла и число слайдов сами по себе не доказательство.
+#[cfg(any(windows, test))]
+fn preview_can_borrow_active(active: Option<&Path>, requested: &Path) -> bool {
+    active
+        .and_then(Path::to_str)
+        .is_some_and(|active| same_presentation_path(active, requested))
+}
+
 fn same_presentation_path(left: &str, right: &Path) -> bool {
     let normalize = |path: &Path| -> String {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -3213,7 +3325,41 @@ impl Host {
         self.current.store(sid, Ordering::SeqCst);
         // Мост мог перезапуститься — режим указателя напоминаем перед каждым показом.
         self.post(Req::Cursor(if self.cursor.load(Ordering::SeqCst) { 4 } else { 3 }));
-        self.post_priority(Req::Open { sid, path: src.to_path_buf(), windowed, monitor: monitor.to_string(), slides: slides.map(Path::to_path_buf), width });
+        self.post_priority(Req::Open {
+            sid,
+            path: src.to_path_buf(),
+            windowed,
+            monitor: monitor.to_string(),
+            slides: slides.map(Path::to_path_buf),
+            width,
+            operator_auxiliary: false,
+        });
+        Ok(())
+    }
+
+    /// Операторский показ: разрешает скрытие только подтверждённых служебных
+    /// рамок PowerPoint, созданных/использованных для этого материала.
+    pub fn open_operator(
+        &self,
+        sid: u64,
+        src: &Path,
+        windowed: bool,
+        monitor: &str,
+        slides: Option<&Path>,
+        width: u32,
+    ) -> Result<(), String> {
+        self.ensure()?;
+        self.current.store(sid, Ordering::SeqCst);
+        self.post(Req::Cursor(if self.cursor.load(Ordering::SeqCst) { 4 } else { 3 }));
+        self.post_priority(Req::Open {
+            sid,
+            path: src.to_path_buf(),
+            windowed,
+            monitor: monitor.to_string(),
+            slides: slides.map(Path::to_path_buf),
+            width,
+            operator_auxiliary: true,
+        });
         Ok(())
     }
 
@@ -4135,6 +4281,9 @@ mod bridge {
         /// Нужны, чтобы fallback отличал новое окно от переиспользованного и
         /// не принимал чужое окно того же процесса PowerPoint.
         pre_run_windows: Vec<WindowSnapshot>,
+        /// Разрешение скрывать служебные рамки PowerPoint только для текущего
+        /// операторского показа, а не для Agent/Classic.
+        operator_auxiliary: bool,
         /// Документ предпросмотра оператора: отдельно от показа (`pres`/`win`).
         preview: Option<Disp>,
         preview_generation: u64,
@@ -4184,6 +4333,7 @@ mod bridge {
                 last_click: None,
                 telemetry_seq: 0,
                 pre_run_windows: Vec::new(),
+                operator_auxiliary: false,
                 preview: None,
                 preview_generation: 0,
                 preview_total: 0,
@@ -4813,11 +4963,20 @@ mod bridge {
 
         fn handle(&mut self, req: Req) {
             match req {
-                Req::Open { sid, path, windowed, monitor, slides, width } => {
+                Req::Open {
+                    sid,
+                    path,
+                    windowed,
+                    monitor,
+                    slides,
+                    width,
+                    operator_auxiliary,
+                } => {
                     if self.ctx.current.load(Ordering::SeqCst) != sid {
                         self.emit_for(sid, PptEvent::Error("показ уже заменён другой операцией".into()));
                         return;
                     }
+                    self.operator_auxiliary = operator_auxiliary;
                     // Локальный показ главнее предпросмотра: освобождаем только
                     // собственный документ предпросмотра, не трогая `pres`.
                     // Если освобождение не подтверждено, локальный показ не
@@ -5065,7 +5224,7 @@ mod bridge {
             // Native/оконный показ не скрывается: он только опускается за
             // фоновую сцену до подтверждённого Reveal.
             super::hide_slideshow(hwnd);
-            if hwnd != 0 {
+            if self.operator_auxiliary && hwnd != 0 {
                 let app_pid = self.ctx.pid.load(Ordering::SeqCst);
                 let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
                 super::hide_owned_powerpoint_frames(app_pid, owned, hwnd);
@@ -5296,9 +5455,11 @@ mod bridge {
                     self.doc_name.clear();
                     self.release_borrowed_preview();
                     self.set_local_show_released(true);
-                    let app_pid = self.ctx.pid.load(Ordering::SeqCst);
-                    let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
-                    let _ = super::hide_owned_powerpoint_frames(app_pid, owned, 0);
+                    if self.operator_auxiliary {
+                        let app_pid = self.ctx.pid.load(Ordering::SeqCst);
+                        let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
+                        let _ = super::hide_owned_powerpoint_frames(app_pid, owned, 0);
+                    }
                     return Ok(());
                 }
             }
@@ -5442,13 +5603,15 @@ mod bridge {
                     self.pres = None;
                     self.doc_path = None;
                     self.doc_name.clear();
-                    let app_pid = self.ctx.pid.load(Ordering::SeqCst);
-                    let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
-                    let hidden = super::hide_owned_powerpoint_frames(app_pid, owned, 0);
-                    crate::jlog!(
-                        "[PptRuntime] PPT_AUXILIARY_WINDOWS_HIDDEN gen={} pid={app_pid} owned={owned} hidden={hidden}",
-                        self.sid
-                    );
+                    if self.operator_auxiliary {
+                        let app_pid = self.ctx.pid.load(Ordering::SeqCst);
+                        let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
+                        let hidden = super::hide_owned_powerpoint_frames(app_pid, owned, 0);
+                        crate::jlog!(
+                            "[PptRuntime] PPT_AUXILIARY_WINDOWS_HIDDEN gen={} pid={app_pid} owned={owned} hidden={hidden}",
+                            self.sid
+                        );
+                    }
                 }
                 DocumentState::Alive => errors.push("управляемый документ PowerPoint ещё открыт".into()),
                 DocumentState::Unknown => errors.push(
@@ -6280,6 +6443,23 @@ mod bridge {
                         return;
                     }
                 }
+                let requested_matches_active =
+                    super::preview_can_borrow_active(self.doc_path.as_deref(), path);
+                if !requested_matches_active {
+                    crate::jlog!(
+                        "[Preview] PREVIEW_BORROW_IDENTITY_REJECTED gen={generation} active={:?} requested={} reason=path_mismatch",
+                        self.doc_path,
+                        path.display()
+                    );
+                    self.emit_for(
+                        generation,
+                        failed(
+                            "активный PowerPoint показывает другой материал; предпросмотр отложен до освобождения показа"
+                                .into(),
+                        ),
+                    );
+                    return;
+                }
                 let Some(active) = self.pres.clone() else {
                     self.emit_for(generation, failed("локальный показ PowerPoint активен".into()));
                     return;
@@ -6288,6 +6468,11 @@ mod bridge {
                     self.emit_for(generation, failed("количество слайдов показа неизвестно".into()));
                     return;
                 }
+                crate::jlog!(
+                    "[Preview] PREVIEW_BORROW_ACCEPTED gen={generation} path={} slides={}",
+                    path.display(),
+                    self.total
+                );
                 self.preview = Some(active);
                 self.preview_generation = generation;
                 self.preview_total = self.total;
