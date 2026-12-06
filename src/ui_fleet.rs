@@ -246,7 +246,7 @@ fn pending_timeout_error(pending: &fleet::PendingPresentation, now: Instant) -> 
 static NEXT_PRESENTATION_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-fn next_presentation_id() -> u64 {
+pub(crate) fn next_presentation_id() -> u64 {
     use std::sync::atomic::Ordering;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -577,6 +577,24 @@ impl App {
                             Ok(plan) => {
                                 let sent = plan.video.len();
                                 self.dispatch_navigation_plan(plan);
+                                let local = match command.control {
+                                    fleet::protocol::ChairmanVideoControl::Start => {
+                                        fleet::protocol::VideoControl::Start
+                                    }
+                                    fleet::protocol::ChairmanVideoControl::Pause => {
+                                        fleet::protocol::VideoControl::Pause
+                                    }
+                                    fleet::protocol::ChairmanVideoControl::Resume => {
+                                        fleet::protocol::VideoControl::Resume
+                                    }
+                                    fleet::protocol::ChairmanVideoControl::Stop => {
+                                        fleet::protocol::VideoControl::Stop
+                                    }
+                                    fleet::protocol::ChairmanVideoControl::Restart => {
+                                        fleet::protocol::VideoControl::Restart
+                                    }
+                                };
+                                self.operator_runtime_video_control(local);
                                 self.ui.status = format!(
                                     "Председатель видео: {:?}; команд отправлено: {sent}",
                                     command.control
@@ -2127,7 +2145,12 @@ impl App {
             return;
         }
         // Операторский/локальный runtime прежнего мероприятия не должен
-        // пережить смену материала или новый запуск.
+        // пережить смену материала или новый запуск. При включённой опции
+        // open_current сам закроет старый материал и сохранит политику
+        // видимости (намеренно скрытое окно не раскрывается).
+        if !self.cfg.operator_show_material {
+            self.operator_runtime_close_material("new_group");
+        }
         if self.session.show.is_some() {
             self.close_show();
         }
@@ -2317,6 +2340,11 @@ impl App {
             format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
         };
         self.operator_auto_open_after_start(sent > 0);
+        // Открытие операторского материала не является условием успешного
+        // запуска группы: ошибка локального окна не отменяет команды Agent.
+        if self.cfg.operator_show_material {
+            self.operator_runtime_open_current(false);
+        }
     }
 
     pub(crate) fn fleet_video_control(
@@ -2331,6 +2359,10 @@ impl App {
         };
         let sent = plan.video.len();
         self.dispatch_navigation_plan(plan);
+        if agent_id.is_none() {
+            // Локальный плеер не является условием отправки команды Agent.
+            self.operator_runtime_video_control(control);
+        }
         self.ui.status = format!(
             "Видео: {}; отправлено {sent} Agent",
             match control {
@@ -2403,8 +2435,12 @@ impl App {
             return true;
         }
         let scene_scope = self.scene_scope();
+        let closing_group = self.show_control.active().map(|active| active.group_id);
         let previous_control = self.show_control.clone();
         let plan = self.show_control.close_active();
+        if let Some(group_id) = closing_group {
+            self.operator_runtime_close_for_group(group_id);
+        }
         if let Err(error) = self.fleet_recovery_save_critical(true) {
             // Ни local Close, ни команды Agent не отправлены: старая группа
             // остаётся рабочей, а сохранённое состояние — прежним.
@@ -2473,6 +2509,7 @@ impl App {
             return false;
         }
         self.recovery_chairman_hint = None;
+        self.operator_runtime_close_for_group(group_id);
         let now = Instant::now();
         let dispatch = self.dispatch_close_targets(plan.close, now);
         self.ui.status = format!(
@@ -2630,7 +2667,7 @@ impl App {
     }
 
 
-    fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
+    pub(crate) fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
         if self.ppt.closing.is_some() {
             if let Some(notice) = plan.notice {
                 self.ui.status = notice;
@@ -3760,6 +3797,9 @@ impl App {
     }
 
     pub(crate) fn show_restore_all(&mut self) {
+        // Локальное операторское окно восстанавливается только если оно было
+        // потеряно, но не было намеренно скрыто. Исправное окно не трогаем.
+        self.operator_runtime_restore_lost();
         self.show_restore_targets(None);
     }
 

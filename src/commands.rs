@@ -248,6 +248,9 @@ impl App {
                     jlog!("{warn}");
                 }
                 let linked_warn = (!it.linked.is_empty()).then(|| format!("Внимание: в «{}» {} — их не будет на экране", it.name, linked_text(&it.linked)));
+                // Classic — самостоятельный локальный показ. Операторский
+                // runtime не должен делить с ним COM-документ и окно.
+                self.operator_runtime_close_material("classic_open");
                 // Режим локального PowerPoint определяется до создания сцены:
                 // оконному показу полноэкранный фон не нужен.
                 let windowed_ppt = pdf.is_none()
@@ -1726,6 +1729,11 @@ impl App {
                     }
                 }
                 Out::Ppt { gen, ev } => {
+                    // FIX №6.4: операторский PowerPoint использует тот же
+                    // COM-мост, но имеет собственное поколение и состояние.
+                    if self.operator_runtime_on_ppt_event(gen, &ev) {
+                        continue;
+                    }
                     // Предпросмотр использует тот же COM-мост, но не показ:
                     // его события не должны менять состояние show_gen.
                     if matches!(
@@ -2093,6 +2101,10 @@ impl App {
                 }
                 Out::Health(h) => self.net.local_health = Some(h),
                 Out::Video { gen, ev } => {
+                    // FIX №6.4: независимый операторский видеоплеер.
+                    if self.operator_runtime_on_video_event(gen, &ev) {
+                        continue;
+                    }
                     let Some(s) = self.session.show.as_mut().filter(|s| s.gen == gen) else {
                         if matches!(ev, video::VideoEvent::Closed) {
                             self.local_video_closed(gen);

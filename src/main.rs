@@ -19,6 +19,7 @@ mod material;
 mod mpv;
 mod net;
 mod network;
+mod operator_runtime;
 mod pdf_preview;
 mod player;
 mod ppt;
@@ -1034,6 +1035,8 @@ struct App {
     recovery_snapshot_at: Instant,
     /// Окно оператора (один immediate viewport общего App).
     operator: ui_operator::OperatorState,
+    /// FIX №6.4: независимый оконный runtime материала оператора.
+    operator_runtime: operator_runtime::OperatorRuntime,
     /// 8.11: целевая сцена с привязкой к конкретным Agent и их сессиям.
     remote_scene: Option<crate::ui_fleet::RemoteScene>,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
@@ -1146,6 +1149,7 @@ impl App {
         // Если в %APPDATA% настроек ещё нет — берём прежний файл рядом с exe (старые версии хранили их там).
         // Для профиля этот запасной путь отключён: рабочие настройки не копируются.
         let mut cfg: Config = load_main_config();
+        let operator_local_muted = cfg.operator_local_muted;
         theme::configure(ctx, cfg.dark);
         // Идемпотентная миграция: classic и отсутствующий режим уже означают
         // Controller; сохраняем каноническое значение в памяти.
@@ -1385,6 +1389,7 @@ impl App {
             recovery_material_item_id: None,
             recovery_snapshot_at: Instant::now(),
             operator: ui_operator::OperatorState::default(),
+            operator_runtime: operator_runtime::OperatorRuntime::new(operator_local_muted),
             remote_scene: None,
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
@@ -1558,6 +1563,9 @@ impl App {
         jlog!("[Shutdown] Audio elapsed={}ms", t.elapsed().as_millis());
 
         let t = Instant::now();
+        for (name, done) in self.operator_runtime_shutdown() {
+            barrier.add_done(name, done);
+        }
         if let Some(done) = self.ppt.host.stop_async() {
             barrier.add_done("PowerPoint", done);
             jlog!("[Shutdown] PowerPoint posted elapsed={}ms", t.elapsed().as_millis());
@@ -1641,6 +1649,7 @@ impl App {
         self.close_show();
         self.act(Cmd::AudioStop);
         // PowerPoint закрываем до выхода: скрытый процесс не должен остаться с файлом.
+        let _ = self.operator_runtime_shutdown();
         self.ppt.host.shutdown();
         self.preview_cleanup_all_snapshots();
         // Vinteo: только локальный исполнитель; разговор на физическом кодеке не трогаем.
@@ -1699,6 +1708,7 @@ impl eframe::App for App {
         self.show_control_tick();
         self.fleet_recovery_state_tick(Instant::now());
         self.operator_tick(Instant::now());
+        self.operator_runtime_tick(Instant::now());
         self.offline_export_tick(ctx);
         #[cfg(feature = "stage761-test-driver")]
         stage761_test_driver::tick(self);
@@ -1786,10 +1796,14 @@ impl eframe::App for App {
             self.stage_window(ctx);
         }
         self.operator_window(ctx);
+        self.operator_runtime_material_window(ctx);
         // Флаг ставится и после окна оператора: его фокус подавляет глобальный
         // Esc локального показа, не отключая перехват для самого показа.
         ppt::grab_esc(self.show_uses_global_esc());
-        if self.operator.open || self.show_control.active().is_some() {
+        if self.operator.open
+            || self.show_control.active().is_some()
+            || self.operator_runtime.has_material()
+        {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 

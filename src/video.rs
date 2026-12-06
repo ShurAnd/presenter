@@ -11,7 +11,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 /// Курсор над видео виден при движении мыши (галочка «Показать курсор»); иначе скрыт.
@@ -50,6 +50,7 @@ enum VCmd {
     Stop,
     Restart,
     SetMuted(bool),
+    SetVisible(bool),
     Seek(f64),
     SeekTo(f64),
     Quit,
@@ -59,6 +60,8 @@ enum VCmd {
 pub struct Video {
     tx: Sender<VCmd>,
     cancel: Arc<AtomicBool>,
+    /// Подтверждение фактического завершения worker-потока и окна.
+    done: Option<Receiver<()>>,
     #[cfg(windows)]
     thread: u32,
 }
@@ -68,19 +71,31 @@ impl Video {
     /// `repeat` — по окончании начинать заново; иначе оставить окно над сценой
     /// и подготовить начало для повторного «старт».
     pub fn start(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, repeat: bool, on_event: impl Fn(VideoEvent) + Send + 'static) -> Video {
-        Self::start_inner(src, windowed, rect, repeat, false, on_event)
+        Self::start_inner(src, windowed, rect, false, repeat, false, on_event)
     }
 
     /// Подготовить видео без запуска. `muted` применяется до первого кадра и
     /// подтверждается событием `Mute`; сама подготовка не начинает playback.
     pub fn start_prepared(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, muted: bool, on_event: impl Fn(VideoEvent) + Send + 'static) -> Video {
-        Self::start_inner(src, windowed, rect, false, muted, on_event)
+        Self::start_inner(src, windowed, rect, false, false, muted, on_event)
+    }
+
+    /// Независимое окно операторского видео: обычное оконное приложение,
+    /// без сцены, fullscreen и глобального TopMost. Звук задаётся отдельно.
+    pub fn start_operator(
+        src: &Path,
+        rect: Option<(i32, i32, i32, i32)>,
+        muted: bool,
+        on_event: impl Fn(VideoEvent) + Send + 'static
+    ) -> Video {
+        Self::start_inner(src, true, rect, true, false, muted, on_event)
     }
 
     fn start_inner(
         src: &Path,
         windowed: bool,
         rect: Option<(i32, i32, i32, i32)>,
+        operator: bool,
         repeat: bool,
         muted: bool,
         on_event: impl Fn(VideoEvent) + Send + 'static
@@ -92,21 +107,23 @@ impl Video {
         #[cfg(windows)]
         {
             let (id_tx, id_rx) = channel();
+            let (done_tx, done_rx) = channel();
             let src = src.to_path_buf();
             let worker_cancel = cancel.clone();
             std::thread::spawn(move || {
-                win::run(&src, windowed, rect, rx, id_tx, worker_cancel, muted, on_event)
+                win::run(&src, windowed, operator, rect, rx, id_tx, worker_cancel, muted, on_event);
+                let _ = done_tx.send(());
             });
             let thread = id_rx.recv().unwrap_or(0);
             win::wake(thread);
-            Video { tx, cancel, thread }
+            Video { tx, cancel, done: Some(done_rx), thread }
         }
         #[cfg(not(windows))]
         {
-            let _ = (src, windowed, rect, rx, muted);
+            let _ = (src, windowed, operator, rect, rx, muted);
             on_event(VideoEvent::Error("видео поддерживается только в Windows".into()));
             on_event(VideoEvent::Closed);
-            Video { tx, cancel }
+            Video { tx, cancel, done: None }
         }
     }
 
@@ -175,9 +192,23 @@ impl Video {
         self.send(VCmd::SetMuted(muted));
     }
 
+    /// Скрыть/показать именно окно операторского видео без остановки
+    /// воспроизведения и без перезапуска движка.
+    pub fn set_visible(&self, visible: bool) {
+        self.send(VCmd::SetVisible(visible));
+    }
+
     /// Запросить закрытие и подтверждение `Closed` от worker.
     pub fn close(&self) {
         self.send(VCmd::Quit);
+    }
+
+    /// Неблокирующее подтверждение фактического завершения worker-потока.
+    /// Используется ShutdownBarrier; само по себе не доказывает освобождение
+    /// видеоповерхности, но поток завершается только после Drop Player/окна.
+    pub fn stop_async(&mut self) -> Option<Receiver<()>> {
+        self.send(VCmd::Quit);
+        self.done.take()
     }
 }
 
@@ -232,13 +263,13 @@ pub(crate) fn stage_on_top_with(
 #[cfg(test)]
 pub(crate) fn mock_for_tests() -> Video {
     let (tx, _rx) = channel::<VCmd>();
-    Video { tx, cancel: Arc::new(AtomicBool::new(false)), #[cfg(windows)] thread: 0 }
+    Video { tx, cancel: Arc::new(AtomicBool::new(false)), done: None, #[cfg(windows)] thread: 0 }
 }
 
 #[cfg(windows)]
 mod win {
     use super::{VCmd, VideoEvent, SHOW_CURSOR};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use crate::mpv;
     use std::path::Path;
     use std::sync::mpsc::{Receiver, Sender};
@@ -742,9 +773,9 @@ mod win {
                 Some("I_UNDERSTAND"));
             unsafe {
                 let rect = Some((-3500, -3500, 160, 90));
-                let stage = TestWindow(create_window(false, rect).unwrap());
-                let first = TestWindow(create_window(false, rect).unwrap());
-                let spare = TestWindow(create_window(false, rect).unwrap());
+                let stage = TestWindow(create_window(false, false, rect).unwrap());
+                let first = TestWindow(create_window(false, false, rect).unwrap());
+                let spare = TestWindow(create_window(false, false, rect).unwrap());
                 let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
                 SetWindowPos(first.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
                 SetWindowPos(stage.0, HWND_TOPMOST, 0, 0, 0, 0, flags).unwrap();
@@ -780,11 +811,16 @@ mod win {
         }
     }
 
+    /// Окно операторского видео. Оно не участвует в паре «сцена — показ» и
+    /// ведёт себя как обычное оконное приложение.
+    static OPERATOR_VIDEO_HWND: AtomicIsize = AtomicIsize::new(0);
+
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        let operator = OPERATOR_VIDEO_HWND.load(Ordering::SeqCst) == hwnd.0 as isize;
         match msg {
-            // Курсор над видео не показываем.
-            WM_SETCURSOR => {
-                // Курсор над видео скрыт; с «Показать курсор» — обычная стрелка (у libmpv он сам прячет его в покое).
+            // В показе курсор над видео не показываем; в операторском окне
+            // курсор обычный, чтобы окном можно было пользоваться.
+            WM_SETCURSOR if !operator => {
                 if super::SHOW_CURSOR.load(std::sync::atomic::Ordering::SeqCst) {
                     SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
                 } else {
@@ -792,8 +828,26 @@ mod win {
                 }
                 LRESULT(1)
             }
-            // Окно не забирает фокус у сцены даже по щелчку.
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                LRESULT(1)
+            }
+            // Окно показа не забирает фокус у сцены даже по щелчку.
+            WM_MOUSEACTIVATE if !operator => LRESULT(MA_NOACTIVATE as isize),
+            WM_CLOSE if operator => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY if operator => {
+                let _ = OPERATOR_VIDEO_HWND.compare_exchange(
+                    hwnd.0 as isize,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, w, l),
         }
     }
@@ -816,7 +870,7 @@ mod win {
         len > 0 && String::from_utf16_lossy(&class[..len as usize]) == "PresentatorVideo"
     }
 
-    unsafe fn create_window(windowed: bool, rect: Option<(i32, i32, i32, i32)>) -> windows::core::Result<HWND> {
+    unsafe fn create_window(operator: bool, windowed: bool, rect: Option<(i32, i32, i32, i32)>) -> windows::core::Result<HWND> {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = w!("PresentatorVideo");
         let wc = WNDCLASSW {
@@ -824,9 +878,29 @@ mod win {
             hInstance: hinst,
             lpszClassName: class,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc); // повторная регистрация вернёт ошибку — это нормально
+        if operator {
+            let (x, y, cx, cy) = rect.unwrap_or((120, 120, 960, 540));
+            let hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class,
+                w!("Presentator — видео оператора"),
+                WS_OVERLAPPEDWINDOW,
+                x,
+                y,
+                cx,
+                cy,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+            OPERATOR_VIDEO_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            return Ok(hwnd);
+        }
         let (x, y, cx, cy) = match (windowed, rect) {
             (true, _) => (120, 120, 960, 540),
             (false, Some(r)) => r,
@@ -872,20 +946,27 @@ mod win {
     const OPEN_CANCELLED: &str = "video open cancelled";
 
     /// Окно (видно, но под сценой) и движок: libmpv, если не вышло — MFPlay.
-    unsafe fn open_player(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, cancel: &AtomicBool, muted: bool) -> Result<Player, String> {
+    unsafe fn open_player(src: &Path, operator: bool, windowed: bool, rect: Option<(i32, i32, i32, i32)>, cancel: &AtomicBool, muted: bool) -> Result<Player, String> {
         if cancel.load(Ordering::SeqCst) {
             return Err(OPEN_CANCELLED.into());
         }
-        let hwnd = create_window(windowed, rect).map_err(|e| e.message().to_string())?;
+        let hwnd = create_window(operator, windowed, rect).map_err(|e| e.message().to_string())?;
         if cancel.load(Ordering::SeqCst) {
             let _ = DestroyWindow(hwnd);
             return Err(OPEN_CANCELLED.into());
         }
-        // Окно видно, но лежит под сценой (она поверх всех окон): в него уже выводится первый кадр.
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        // Явно в самый низ: новое окно иначе встаёт выше обычных окон, и если сцена вдруг
-        // не «поверх всех», зритель увидел бы первый кадр до «Старт».
-        let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if operator {
+            // Оконное приложение создаётся скрытым: видимость применит
+            // Ready/SetVisible, поэтому намеренно скрытый материал не
+            // мелькает до первого кадра.
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        } else {
+            // Окно видно, но лежит под сценой (она поверх всех окон): в него уже выводится первый кадр.
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Явно в самый низ: новое окно иначе встаёт выше обычных окон, и если сцена вдруг
+            // не «поверх всех», зритель увидел бы первый кадр до «Старт».
+            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
         let engine: Result<Box<dyn Engine>, String> = match MpvEngine::new(hwnd, src, muted) {
             Ok(e) => Ok(Box::new(e)),
             // libmpv недоступен — играем движком Windows.
@@ -911,7 +992,8 @@ mod win {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, rx: Receiver<VCmd>, id_tx: Sender<u32>, cancel: Arc<AtomicBool>, muted: bool, on_event: impl Fn(VideoEvent)) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(src: &Path, windowed: bool, operator: bool, rect: Option<(i32, i32, i32, i32)>, rx: Receiver<VCmd>, id_tx: Sender<u32>, cancel: Arc<AtomicBool>, muted: bool, on_event: impl Fn(VideoEvent)) {
         unsafe {
             // Очередь сообщений потока должна существовать до того, как в неё начнут писать.
             let mut msg = MSG::default();
@@ -921,15 +1003,16 @@ mod win {
             let opened = if cancel.load(Ordering::SeqCst) {
                 Err(OPEN_CANCELLED.into())
             } else {
-                open_player(src, windowed, rect, &cancel, muted)
+                open_player(src, operator, windowed, rect, &cancel, muted)
             };
             match opened {
                 Ok(main) if !cancel.load(Ordering::SeqCst) => {
                     on_event(VideoEvent::Window(main.hwnd.0 as isize));
                     event_loop(
                         main,
+                        operator,
                         muted,
-                        &|| open_player(src, windowed, rect, &cancel, muted),
+                        &|| open_player(src, operator, windowed, rect, &cancel, muted),
                         &rx,
                         &on_event,
                     )
@@ -949,10 +1032,11 @@ mod win {
     /// включён повтор, рядом держится второй проигрыватель того же файла: загружен, в начале, на
     /// паузе, окно под сценой. Доиграл первый (его последний кадр ещё на экране) — второй выходит
     /// наверх и сразу играет, а первый уходит вниз и перематывается: к следующему кругу роли меняются.
-    unsafe fn event_loop(mut main: Player, initial_muted: bool, open_spare: &dyn Fn() -> Result<Player, String>, rx: &Receiver<VCmd>, on_event: &impl Fn(VideoEvent)) {
+    unsafe fn event_loop(mut main: Player, operator: bool, initial_muted: bool, open_spare: &dyn Fn() -> Result<Player, String>, rx: &Receiver<VCmd>, on_event: &impl Fn(VideoEvent)) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         let timer = SetTimer(None, 0, TICK_MS, None);
         let mut stage_hwnd = HWND::default();
+        let mut visible = true;
         let (mut started, mut repeat) = (false, false);
         let mut muted = initial_muted;
         // Явно подтверждаем стартовое состояние звука до первого кадра.
@@ -970,8 +1054,9 @@ mod win {
         }
         let mut stop_pending = false;
         let mut restart_pending = false;
-        // Режим курсора — как выбран сейчас; меняется на лету (проверяем на каждом такте).
-        let mut cursor = SHOW_CURSOR.load(Ordering::SeqCst);
+        // Режим курсора — как выбран сейчас; меняется на лету (проверяем на
+        // каждом такте). В операторском окне курсор всегда обычный.
+        let mut cursor = if operator { true } else { SHOW_CURSOR.load(Ordering::SeqCst) };
         main.engine.set_cursor(cursor);
         let mut spare: Option<Player> = None;
         let mut last_pos: Option<(u32, u32, bool)> = None;
@@ -990,7 +1075,7 @@ mod win {
                         }
                         VCmd::Start if main.ready && !started => {
                             started = true;
-                            raise_video_window(main.hwnd);
+                            if !operator { raise_video_window(main.hwnd); }
                             main.engine.play();
                         }
                         VCmd::Pause if main.ready && started => {
@@ -1000,7 +1085,7 @@ mod win {
                         }
                         VCmd::Resume if main.ready => {
                             started = true;
-                            raise_video_window(main.hwnd);
+                            if !operator { raise_video_window(main.hwnd); }
                             main.engine.play();
                         }
                         VCmd::Stop => {
@@ -1021,7 +1106,7 @@ mod win {
                                 restart_pending = false;
                                 started = true;
                                 main.engine.rearm(0.0);
-                                raise_video_window(main.hwnd);
+                                if !operator { raise_video_window(main.hwnd); }
                                 main.engine.play();
                                 last_pos = None;
                             } else {
@@ -1050,7 +1135,21 @@ mod win {
                                 error,
                             });
                         }
-                        VCmd::Raise if main.ready => raise_video_window(main.hwnd),
+                        VCmd::Raise if main.ready => {
+                            if !operator {
+                                raise_video_window(main.hwnd);
+                            }
+                        }
+                        VCmd::SetVisible(value) if operator => {
+                            visible = value;
+                            if main.ready {
+                                if value {
+                                    let _ = ShowWindow(main.hwnd, SW_SHOW);
+                                } else {
+                                    let _ = ShowWindow(main.hwnd, SW_HIDE);
+                                }
+                            }
+                        }
                         VCmd::Toggle if started => main.engine.toggle(),
                         VCmd::Seek(d) if main.ready => main.engine.seek(d, true),
                         VCmd::SeekTo(d) if main.ready => main.engine.seek(d, false),
@@ -1061,7 +1160,7 @@ mod win {
             }
             if msg.hwnd.is_invalid() && msg.message == WM_TIMER && msg.wParam.0 == timer {
                 ticks += 1;
-                if main.ready {
+                if main.ready && !operator {
                     if stage_hwnd.is_invalid() || !IsWindow(stage_hwnd).as_bool() {
                         stage_hwnd = HWND(crate::ppt::own_stage_window() as *mut _);
                     }
@@ -1069,7 +1168,7 @@ mod win {
                     // владеет одной и той же парой окон до уничтожения HWND.
                     let _ = keep_stage_below_video(stage_hwnd, main.hwnd);
                 }
-                let c = SHOW_CURSOR.load(Ordering::SeqCst);
+                let c = if operator { true } else { SHOW_CURSOR.load(Ordering::SeqCst) };
                 if c != cursor {
                     cursor = c;
                     main.engine.set_cursor(c);
@@ -1102,7 +1201,13 @@ mod win {
                 if let Some(dur) = t.ready {
                     if !main.ready {
                         main.ready = true;
-                        raise_video_window(main.hwnd);
+                        if !operator {
+                            raise_video_window(main.hwnd);
+                        } else if visible {
+                            let _ = ShowWindow(main.hwnd, SW_SHOW);
+                        } else {
+                            let _ = ShowWindow(main.hwnd, SW_HIDE);
+                        }
                         crate::jlog!("[Video] READY {}", main.engine.audio_debug());
                         on_event(VideoEvent::Ready(dur));
                         if stop_pending {
@@ -1115,7 +1220,7 @@ mod win {
                             restart_pending = false;
                             started = true;
                             main.engine.rearm(0.0);
-                            raise_video_window(main.hwnd);
+                            if !operator { raise_video_window(main.hwnd); }
                             main.engine.play();
                             last_pos = None;
                         }
@@ -1143,7 +1248,7 @@ mod win {
                     match spare.take().filter(|sp| sp.ready) {
                         // Второй — наверх и играть; первый — вниз, в начало, на паузу: он следующий.
                         Some(mut next) => {
-                            raise_video_window(next.hwnd);
+                            if !operator { raise_video_window(next.hwnd); }
                             next.engine.play();
                             let _ = SetWindowPos(main.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
                             main.engine.rearm(LOOP_START);

@@ -4303,6 +4303,54 @@ impl ShowCoordinator {
         self.change_target(number, false, false, now, next_operation, None)
     }
 
+    /// Явное локальное действие в операторском PowerPoint, достоверно
+    /// наблюдённое по фактическому SlideIndex/ClickIndex. Это абсолютное
+    /// намерение: оно отменяет незавершённую последовательность Agent и не
+    /// отправляется обратно источнику. Полномочия председателя имеют приоритет.
+    pub fn local_operator_click(
+        &mut self,
+        number: u32,
+        click: i32,
+        click_count: Option<i32>,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        if self.chairman.is_some() {
+            return Err("управление у председателя; локальное действие не распространяется".into());
+        }
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
+        if active.kind != Some(MaterialKind::PowerPoint) {
+            return Err("пошаговое локальное действие доступно только PowerPoint".into());
+        }
+        if number == 0
+            || active
+                .total_slides
+                .is_some_and(|total| number > total)
+            || click < 0
+            || click_count.is_some_and(|count| count >= 0 && click > count)
+        {
+            return Err("позиция локального действия вне допустимого диапазона".into());
+        }
+        // Наблюдённая локальная позиция важнее сохранённого restore_click:
+        // иначе следующий расчёт цели снова вернёт старый шаг.
+        if let Some(active) = self.active.as_mut() {
+            active.restore_click = None;
+        }
+        self.change_target_click(
+            number,
+            click,
+            click_count,
+            false,
+            true,
+            now,
+            next_operation,
+            None
+        )
+    }
+
     /// 6.7.3: управление одним встроенным медиаобъектом текущего слайда на
     /// всех подходящих Native-участниках. Raster и старые Agent пропускаются.
     /// Операторское управление медиа: недоступно при действующем председателе.
@@ -7440,6 +7488,41 @@ mod tests {
         assert!(plan.commands.iter().all(|command| command.position == 2));
         assert!(c.go_to(0, now, &mut next).is_err());
         assert!(c.go_to(11, now, &mut next).is_err());
+    }
+
+    #[test]
+    fn local_operator_click_is_absolute_and_never_returns_to_source() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.update_slide_animation_capability("a", true);
+        c.update_absolute_click_capability("a", true);
+        let mut shown = status(10, 2, 0, 1);
+        shown.click_index = Some(1);
+        shown.click_count = Some(3);
+        c.on_status("a", &shown, now);
+        c.active.as_mut().unwrap().restore_click = Some(1);
+        let mut id = 100;
+        let mut next = || { id += 1; id };
+        let plan = c
+            .local_operator_click(3, 2, Some(3), now, &mut next)
+            .expect("локальное действие допустимо");
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(3));
+        assert_eq!(plan.commands[0].click_index, Some(2));
+        assert!(
+            plan.commands[0].absolute_click,
+            "явное локальное действие не является последовательным Next"
+        );
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+        assert_eq!(c.active().unwrap().target_click, Some(2));
+        assert_eq!(
+            c.active().unwrap().restore_click,
+            None,
+            "локальное действие отменяет сохранённый restore_click"
+        );
+        assert!(c
+            .local_operator_click(3, 4, Some(3), now, &mut next)
+            .is_err(), "шаг вне подтверждённого диапазона отклоняется");
     }
 
     #[test]

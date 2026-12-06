@@ -174,6 +174,7 @@ pub(crate) fn test_app() -> App {
         recovery_material_item_id: None,
         recovery_snapshot_at: Instant::now(),
         operator: ui_operator::OperatorState::default(),
+        operator_runtime: crate::operator_runtime::OperatorRuntime::default(),
         remote_scene: None,
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),

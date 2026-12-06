@@ -2577,8 +2577,47 @@ impl App {
                 {
                     self.fleet_open_selected_presentation();
                 }
+                let mut show_material = self.cfg.operator_show_material;
+                if ui
+                    .checkbox(&mut show_material, "Запускать материал у оператора")
+                    .on_hover_text(
+                        "Открыть текущий материал группы в обычном окне на этом компьютере; не делает Controller участником показа",
+                    )
+                    .changed()
+                {
+                    self.operator_runtime_set_option(show_material);
+                }
                 if group.is_none() {
                     return;
+                }
+                if self.cfg.operator_show_material {
+                    let label = self.operator_runtime.button_label();
+                    let can_toggle = self.operator_runtime.state
+                        != crate::operator_runtime::OperatorRuntimeState::Closing;
+                    if ui
+                        .add_enabled(can_toggle, cbutton(label, GRAY))
+                        .on_hover_text(
+                            "Скрыть или показать операторское окно без завершения группы",
+                        )
+                        .clicked()
+                    {
+                        self.operator_runtime_toggle_visibility();
+                    }
+                    if group.is_some_and(|group| {
+                        group.kind == Some(crate::material::MaterialKind::Video)
+                    }) {
+                        let muted = self.cfg.operator_local_muted;
+                        let label = if muted { "Звук оператора: выкл" } else { "Звук оператора: вкл" };
+                        if ui
+                            .add(cbutton(label, if muted { GRAY } else { BLUE }))
+                            .on_hover_text(
+                                "Независимый звук локального окна оператора; звук Agent не меняется",
+                            )
+                            .clicked()
+                        {
+                            self.operator_runtime_toggle_local_mute();
+                        }
+                    }
                 }
                 let close_label = if group.is_some_and(|group| group.closing) {
                     "Повторить закрытие"
@@ -2687,6 +2726,20 @@ impl App {
             };
             controls(ui);
         });
+        if self.cfg.operator_show_material || self.operator_runtime.has_material() {
+            if let Some(status) = self.operator_runtime_status_text() {
+                ui.add(
+                    egui::Label::new(RichText::new(status).size(10.0).color(
+                        if self.operator_runtime.state == crate::operator_runtime::OperatorRuntimeState::Failed {
+                            RED
+                        } else {
+                            ui_muted()
+                        },
+                    ))
+                    .wrap(),
+                );
+            }
+        }
         if let Some(summary) = group.and_then(|group| restore_summary(&group.participants)) {
             ui.add(
                 egui::Label::new(RichText::new(summary).size(10.0).color(ui_muted())).wrap()

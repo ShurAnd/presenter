@@ -34,6 +34,13 @@ pub(crate) struct Config {
     pub(crate) dark: bool,
     /// Автоматически открывать отдельное окно оператора после запуска группы.
     pub(crate) operator_auto_open: bool,
+    /// Показывать текущий материал группы в отдельном оконном runtime
+    /// оператора. По умолчанию выключено; старое встраивание сюда не
+    /// мигрирует.
+    pub(crate) operator_show_material: bool,
+    /// Локальный звук операторского видеоплеера. По умолчанию выключен,
+    /// чтобы не создавать второй звуковой тракт в зале. На Agent не влияет.
+    pub(crate) operator_local_muted: bool,
     /// Режим приложения: controller / agent (применяется после перезапуска).
     /// Устаревшее значение classic читается как controller.
     pub(crate) app_mode: String,
@@ -65,6 +72,8 @@ impl Default for Config {
             background: String::new(),
             dark: false,
             operator_auto_open: false,
+            operator_show_material: false,
+            operator_local_muted: true,
             app_mode: "controller".into(),
         }
     }

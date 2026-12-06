@@ -658,6 +658,7 @@ enum HwndEvidence {
     Com,
     /// Поиск по процессу/классу/заголовку. Не доказывает принадлежность
     /// управляемому документу и не может заменить COM при повторном поиске.
+    #[allow(dead_code)]
     ProcessFallback,
 }
 
@@ -1216,6 +1217,73 @@ pub fn hide_slideshow(slideshow: isize) {
     }
     #[cfg(not(windows))]
     let _ = slideshow;
+}
+
+/// Скрыть именно операторское окно PowerPoint. Это не Close: документ и
+/// слайд-шоу остаются открытыми, следующие GoTo продолжают применяться.
+pub fn hide_operator_slideshow(slideshow: isize, expected_pid: u32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        if !operator_slideshow_identity_ok(slideshow, expected_pid) {
+            return false;
+        }
+        const SW_HIDE: i32 = 0;
+        let _ = ShowWindow(slideshow, SW_HIDE);
+        crate::jlog!(
+            "[OperatorRuntime] OPERATOR_WINDOW_HIDDEN hwnd={slideshow:#x} visible={}",
+            IsWindowVisible(slideshow) != 0
+        );
+        IsWindowVisible(slideshow) == 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (slideshow, expected_pid);
+        false
+    }
+}
+
+/// Перед ShowWindow/SetForegroundWindow проверяем, что HWND всё ещё
+/// принадлежит управляемому процессу PowerPoint и имеет класс показа.
+#[cfg(windows)]
+unsafe fn operator_slideshow_identity_ok(slideshow: isize, expected_pid: u32) -> bool {
+    if slideshow == 0 || IsWindow(slideshow) == 0 || expected_pid == 0 {
+        return false;
+    }
+    let mut owner = 0u32;
+    GetWindowThreadProcessId(slideshow, &mut owner);
+    if owner != expected_pid {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let n = GetClassNameW(slideshow, class.as_mut_ptr(), class.len() as i32);
+    let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+    class == "screenClass" || class == "PPTFrameClass"
+}
+
+/// Показать ранее скрытое окно PowerPoint без перезапуска показа.
+/// `foreground` используется только для явного открытия/кнопки «Показать».
+pub fn show_operator_slideshow(slideshow: isize, foreground: bool, expected_pid: u32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        if !operator_slideshow_identity_ok(slideshow, expected_pid) {
+            return false;
+        }
+        const SW_SHOW: i32 = 5;
+        let _ = ShowWindow(slideshow, SW_SHOW);
+        if foreground {
+            let _ = SetForegroundWindow(slideshow);
+        }
+        crate::jlog!(
+            "[OperatorRuntime] OPERATOR_WINDOW_SHOWN hwnd={slideshow:#x} foreground={foreground} visible={}",
+            IsWindowVisible(slideshow) != 0
+        );
+        IsWindowVisible(slideshow) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (slideshow, foreground, expected_pid);
+        false
+    }
 }
 
 
