@@ -9,7 +9,7 @@
 use crate::profile;
 use crate::preview::{PreviewCache, PreviewKey, PREVIEW_CACHE_VERSION, THUMB_SIZE};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -363,17 +363,37 @@ pub(crate) fn prepared_count(cache: &mut PreviewCache, sha256: &str, expected: u
 }
 
 pub(crate) fn thumbnail_cache_path() -> PathBuf {
-    crate::preview::cache_dir_for_profile()
+    #[cfg(test)]
+    {
+        // Тесты не должны сканировать и очищать рабочий кэш пользователя.
+        std::env::temp_dir()
+            .join("presentator-tests")
+            .join("preview-cache")
+    }
+    #[cfg(not(test))]
+    {
+        crate::preview::cache_dir_for_profile()
+    }
 }
 
 /// Удалить из preview-cache все миниатюры указанного SHA-256. Полноразмерные
 /// Raster PNG не затрагиваются: у них другой профиль ключа/расширение.
-pub(crate) fn remove_preview_thumbnails(cache: &mut PreviewCache, sha256: &str) -> usize {
+pub(crate) fn remove_preview_thumbnails(
+    cache: &mut PreviewCache,
+    sha256: &str,
+) -> Result<(usize, usize), String> {
     let prefix = format!("{}-s", sha256.to_ascii_lowercase());
     let mut removed = 0;
+    let mut remaining = 0;
     let mut stack = vec![cache.root().to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("не удалось прочитать каталог кэша: {error}"));
+            }
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(kind) = entry.file_type() else { continue };
@@ -394,12 +414,95 @@ pub(crate) fn remove_preview_thumbnails(cache: &mut PreviewCache, sha256: &str) 
                     .extension()
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg"));
-            if matches && std::fs::remove_file(&path).is_ok() {
-                removed += 1;
+            if !matches {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => remaining += 1,
             }
         }
     }
-    removed
+    Ok((removed, remaining))
+}
+
+/// Узнать SHA-256 из строгого имени миниатюры Presentator:
+/// `<64 hex>-s00001-320x180-v2.jpg`. Raster PNG и прочие файлы не совпадают.
+pub(crate) fn thumbnail_sha_from_name(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".jpg")?;
+    let (sha, rest) = stem.split_once("-s")?;
+    if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut parts = rest.split('-');
+    let slide = parts.next()?;
+    let size = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if slide.len() != 5 || !slide.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (width, height) = size.split_once('x')?;
+    if width.is_empty()
+        || height.is_empty()
+        || !width.bytes().all(|byte| byte.is_ascii_digit())
+        || !height.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    if version != format!("v{}", crate::preview::PREVIEW_CACHE_VERSION) {
+        return None;
+    }
+    Some(sha.to_ascii_lowercase())
+}
+
+/// Удалить собственные JPEG-миниатюры, чей SHA не входит в `keep` и для
+/// которых нет manifest. Возвращает `(удалено, осталось_из_ошибочных)`.
+pub(crate) fn cleanup_orphan_thumbnails(
+    root: &Path,
+    keep: &HashSet<String>,
+) -> Result<(usize, usize), String> {
+    let mut removed = 0;
+    let mut remaining = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("не удалось прочитать кэш миниатюр: {error}"));
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                if safe_plain_dir(&path) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(sha) = thumbnail_sha_from_name(name) else { continue };
+            if keep.contains(&sha) {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => remaining += 1,
+            }
+        }
+    }
+    Ok((removed, remaining))
 }
 
 /// Проверка, что готовый комплект относится к ожидаемому формату и количеству.
@@ -521,10 +624,105 @@ mod tests {
             let path = cache.prepare_path(key).unwrap();
             std::fs::write(path, b"jpeg").unwrap();
         }
-        assert_eq!(remove_preview_thumbnails(&mut cache, &"a".repeat(64)), 1);
+        assert_eq!(
+            remove_preview_thumbnails(&mut cache, &"a".repeat(64)).unwrap(),
+            (1, 0)
+        );
         assert!(cache.path(&keep).exists());
         assert!(!cache.path(&remove).exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn partial_removal_reports_remaining_and_can_be_retried() {
+        let root = temp_root("remove-partial");
+        let mut cache =
+            crate::preview::PreviewCache::open_with_limits(&root, u64::MAX, usize::MAX).unwrap();
+        let sha = "c".repeat(64);
+        let first = crate::preview::PreviewKey::new(
+            &sha,
+            1,
+            crate::preview::THUMB_SIZE,
+            crate::preview::PREVIEW_CACHE_VERSION,
+        );
+        let second = crate::preview::PreviewKey::new(
+            &sha,
+            2,
+            crate::preview::THUMB_SIZE,
+            crate::preview::PREVIEW_CACHE_VERSION,
+        );
+        for key in [&first, &second] {
+            let path = cache.prepare_path(key).unwrap();
+            std::fs::write(path, b"jpeg").unwrap();
+        }
+        let locked = cache.path(&second);
+        // Держим файл без FILE_SHARE_DELETE, чтобы удаление временно не удалось.
+        let hold = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap()
+        };
+        let (removed, remaining) = remove_preview_thumbnails(&mut cache, &sha).unwrap();
+        assert_eq!((removed, remaining), (1, 1));
+        assert!(locked.exists(), "занятый файл сохраняется для повтора");
+        drop(hold);
+        assert_eq!(
+            remove_preview_thumbnails(&mut cache, &sha).unwrap(),
+            (1, 0)
+        );
+        assert!(!locked.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn orphan_jpeg_scan_removes_only_known_own_names() {
+        let root = temp_root("orphan-jpeg");
+        let cache =
+            crate::preview::PreviewCache::open_with_limits(&root, u64::MAX, usize::MAX).unwrap();
+        let keep_sha = "b".repeat(64);
+        let orphan_sha = "a".repeat(64);
+        for sha in [&keep_sha, &orphan_sha] {
+            let key = crate::preview::PreviewKey::new(
+                sha,
+                1,
+                crate::preview::THUMB_SIZE,
+                crate::preview::PREVIEW_CACHE_VERSION,
+            );
+            let path = cache.prepare_path(&key).unwrap();
+            std::fs::write(&path, b"jpeg").unwrap();
+        }
+        // Чужой JPEG с нестрогим именем остаётся.
+        let foreign = cache.root().join("foreign.jpg");
+        std::fs::write(&foreign, b"user file").unwrap();
+        let mut keep = HashSet::new();
+        keep.insert(keep_sha);
+        let (removed, remaining) = cleanup_orphan_thumbnails(cache.root(), &keep).unwrap();
+        assert_eq!((removed, remaining), (1, 0));
+        assert!(foreign.exists(), "чужой файл не удаляется");
+        let keep_key = crate::preview::PreviewKey::new(
+            &"b".repeat(64),
+            1,
+            crate::preview::THUMB_SIZE,
+            crate::preview::PREVIEW_CACHE_VERSION,
+        );
+        assert!(cache.path(&keep_key).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn thumbnail_name_parser_accepts_only_strict_schema() {
+        let sha = "a".repeat(64);
+        assert_eq!(
+            thumbnail_sha_from_name(&format!("{sha}-s00001-320x180-v2.jpg")),
+            Some(sha.clone())
+        );
+        assert!(thumbnail_sha_from_name(&format!("{sha}-s00001-320x180-v2.png")).is_none());
+        assert!(thumbnail_sha_from_name(&format!("{sha}-s1-320x180-v2.jpg")).is_none());
+        assert!(thumbnail_sha_from_name(&format!("{sha}-raster-1920x1080-png-v1.png")).is_none());
+        assert!(thumbnail_sha_from_name("foreign.jpg").is_none());
     }
 
     #[test]

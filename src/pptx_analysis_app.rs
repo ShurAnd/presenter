@@ -2,7 +2,7 @@ use super::*;
 use crate::pptx_analysis::{MediaKind, PptxAnalysis};
 use crate::preview_app::preview_material_fingerprint;
 use crate::ui_operator::warn_text_color;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 
 const MAX_RUNNING_ANALYSES: usize = 2;
@@ -95,24 +95,6 @@ fn store_animation_cache(sha256: &str, analysis: &PptxAnalysis) {
         let _ = std::fs::remove_file(&path);
         if std::fs::rename(&part, &path).is_err() {
             let _ = std::fs::remove_file(&part);
-        }
-    }
-    // Ограниченная очистка: не более 64 карт, старые по mtime.
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let mut files: Vec<_> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                (path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-                    .then(|| (entry.metadata().and_then(|meta| meta.modified()).ok(), path))
-            })
-            .collect();
-        if files.len() > MAX_CACHED_ANALYSES {
-            let remove_count = files.len() - MAX_CACHED_ANALYSES;
-            files.sort_by_key(|(modified, _)| *modified);
-            for (_, path) in files.into_iter().take(remove_count) {
-                let _ = std::fs::remove_file(path);
-            }
         }
     }
 }
@@ -401,6 +383,77 @@ impl PptxAnalysisBook {
                 None
             }
         })
+    }
+
+    /// Удалить постоянную карту конкретного SHA после удаления последнего
+    /// владельца материала. RAM-кэш ограничен отдельно.
+    pub(crate) fn remove_persistent(&mut self, sha256: &str) {
+        let sha = sha256.to_ascii_lowercase();
+        self.cache.remove(&analysis_cache_key(&sha));
+        let dir = animation_cache_dir();
+        let path = dir.join(format!("{sha}.json"));
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => crate::jlog!(
+                        "[PptxAnalysis] PPTX_ANIMATION_CACHE_REMOVED sha={} reason=material_removed",
+                        &sha[..sha.len().min(12)]
+                    ),
+                    Err(error) => crate::jlog!(
+                        "[PptxAnalysis] PPTX_ANIMATION_CACHE_CLEANUP_DEFERRED sha={} error={error}",
+                        &sha[..sha.len().min(12)]
+                    ),
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        let part = dir.join(format!("{sha}.part"));
+        let _ = std::fs::remove_file(part);
+    }
+
+    /// Startup-reconcile постоянных карт. Вызывается только после успешного
+    /// восстановления списка и подтверждения SHA всех поддерживаемых материалов.
+    pub(crate) fn reconcile_persistent(&mut self, active: &HashSet<String>) -> usize {
+        let dir = animation_cache_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+        let mut removed = 0;
+        let mut remaining = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".json") else { continue };
+            if stem.len() != 64 || !stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            let sha = stem.to_ascii_lowercase();
+            if active.contains(&sha) {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    removed += 1;
+                    self.cache.remove(&analysis_cache_key(&sha));
+                    crate::jlog!(
+                        "[PptxAnalysis] PPTX_ANIMATION_CACHE_REMOVED sha={} reason=startup_orphan",
+                        &sha[..sha.len().min(12)]
+                    );
+                }
+                Err(_) => remaining += 1,
+            }
+        }
+        if removed > 0 || remaining > 0 {
+            crate::jlog!(
+                "[PptxAnalysis] PPTX_ANIMATION_CACHE_STARTUP_RECONCILED removed={removed} remaining={remaining}"
+            );
+        }
+        removed
     }
 
     #[cfg(test)]
@@ -750,6 +803,17 @@ pub(crate) fn analyze_request(
 mod tests {
     use super::*;
 
+    /// Тесты, которые сканируют реальный тестовый каталог карт анимаций,
+    /// сериализуются: иначе очистка осиротевших карт одного теста удаляет
+    /// карты, только что записанные другим.
+    static ANIMATION_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn animation_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        ANIMATION_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn candidate(id: u64, sha: Option<&str>, fingerprint: (u64, SystemTime)) -> AnalysisCandidate {
         AnalysisCandidate {
             item_id: id,
@@ -793,6 +857,7 @@ mod tests {
 
     #[test]
     fn animation_map_disk_cache_roundtrip() {
+        let _guard = animation_cache_test_guard();
         let sha = format!("disk-{}", crate::net::unique_prefix());
         let mut analysis = PptxAnalysis {
             slide_count: 2,
@@ -813,6 +878,46 @@ mod tests {
             ready.slide_animation(2).and_then(|info| info.estimated_steps),
             Some(3)
         );
+    }
+
+    #[test]
+    fn persistent_animation_maps_are_not_limited_to_64_files() {
+        let _guard = animation_cache_test_guard();
+        let base = 10_000u64;
+        let mut shas = Vec::new();
+        for id in 0..70u64 {
+            let sha = sha(base + id);
+            store_animation_cache(&sha, &PptxAnalysis { slide_count: 1, ..Default::default() });
+            shas.push(sha);
+        }
+        for sha in &shas {
+            assert!(
+                load_animation_cache(sha).is_some(),
+                "актуальная карта не вытесняется дисковым лимитом 64"
+            );
+        }
+        for sha in &shas {
+            let _ = std::fs::remove_file(animation_cache_dir().join(format!("{sha}.json")));
+        }
+    }
+
+    #[test]
+    fn animation_map_reconcile_and_remove_follow_material_owners() {
+        let _guard = animation_cache_test_guard();
+        // Изолированный каталог: убираем карты предыдущих прогонов, иначе
+        // проверка точного количества удалённых файлов была бы нестабильной.
+        let _ = std::fs::remove_dir_all(animation_cache_dir());
+        let keep = sha(20_001);
+        let orphan = sha(20_002);
+        store_animation_cache(&keep, &PptxAnalysis::default());
+        store_animation_cache(&orphan, &PptxAnalysis::default());
+        let active: HashSet<String> = [keep.clone()].into_iter().collect();
+        let mut book = PptxAnalysisBook::default();
+        assert_eq!(book.reconcile_persistent(&active), 1);
+        assert!(load_animation_cache(&keep).is_some());
+        assert!(load_animation_cache(&orphan).is_none());
+        book.remove_persistent(&keep);
+        assert!(load_animation_cache(&keep).is_none());
     }
 
     #[test]

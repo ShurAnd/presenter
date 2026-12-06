@@ -609,6 +609,13 @@ impl App {
         })
     }
 
+    pub(crate) fn operator_runtime_pending_material_sha(&self) -> Option<String> {
+        self.operator_runtime
+            .pending_open
+            .as_ref()
+            .map(|pending| pending.material.file.sha256.to_ascii_lowercase())
+    }
+
     /// Самостоятельный показ выбранного материала без Agent и Fleet-сервера.
     /// Это не участник группы и не локальный Classic: используется тот же
     /// оконный operator_runtime с отдельной локальной позицией.

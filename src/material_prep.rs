@@ -102,7 +102,7 @@ pub(crate) enum PrepActive {
     Image {
         task: PrepTask,
         cache: PreviewCache,
-        rx: std::sync::mpsc::Receiver<Result<(), String>>,
+        rx: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
         manifest: ThumbnailManifest,
     },
 }
@@ -146,8 +146,15 @@ pub(crate) struct ThumbnailPrep {
     /// на каждом кадре.
     pub manifests: std::collections::HashMap<String, ThumbnailManifest>,
     pub sync_after: Option<std::time::Instant>,
+    /// Ограниченные повторные попытки очистки комплекта.
+    pub cleanup_retry_at: Option<std::time::Instant>,
+    pub cleanup_attempts: std::collections::HashMap<String, u8>,
     /// Ожидающий запуск оператора после асинхронной проверки SHA.
     pub pending_operator_open: Option<u64>,
+    /// Поколения PowerPoint-предпросмотра, отменённые вместе с материалом.
+    /// Поздний COM-экспорт пишет JPEG напрямую в кэш, поэтому такой файл
+    /// удаляется после фактического события, а не считается завершённым.
+    pub removed_exports: std::collections::HashMap<u64, String>,
 }
 
 impl ThumbnailPrep {
@@ -296,6 +303,19 @@ impl App {
             self.thumb_prep
                 .known
                 .insert(item_id, (identity.sha256.clone(), expected));
+            if self.thumb_prep.pending_cleanup.remove(&identity.sha256) {
+                self.thumb_prep.cleanup_attempts.remove(&identity.sha256);
+                if let Some(manifest) = self.thumb_prep.manifests.get_mut(&identity.sha256) {
+                    manifest.complete = false;
+                    manifest.touch();
+                    let copy = manifest.clone();
+                    self.thumbnail_save_manifest(&copy);
+                }
+                crate::jlog!(
+                    "[Thumbnails] THUMBNAIL_CACHE_RETAINED sha={} reason=material_readded",
+                    &identity.sha256[..identity.sha256.len().min(12)]
+                );
+            }
             let complete = self
                 .thumbnail_manifest_cached(&identity.sha256)
                 .is_some_and(|manifest| {
@@ -582,19 +602,8 @@ impl App {
         let manifest = self.thumbnail_manifest(&task, 1);
         let (tx, rx) = std::sync::mpsc::channel();
         let source = task.path.clone();
-        let dest = cache
-            .prepare_path(&PreviewKey::new(
-                &task.sha256,
-                1,
-                THUMB_SIZE,
-                PREVIEW_CACHE_VERSION,
-            ))
-            .ok();
         std::thread::spawn(move || {
-            let result = (|| -> Result<(), String> {
-                let dest = dest.ok_or_else(|| "не удалось получить путь миниатюры".to_string())?;
-                save_image_thumbnail(&source, &dest)
-            })();
+            let result = encode_image_thumbnail(&source);
             let _ = tx.send(result);
         });
         crate::jlog!(
@@ -941,13 +950,27 @@ impl App {
             }
             PrepActive::Image { task, cache, rx, manifest } => {
                 match rx.try_recv() {
-                    Ok(Ok(())) => {
+                    Ok(Ok(bytes)) => {
                         let key = PreviewKey::new(
                             &task.sha256,
                             1,
                             THUMB_SIZE,
                             PREVIEW_CACHE_VERSION,
                         );
+                        let written = cache
+                            .prepare_path(&key)
+                            .and_then(|path| {
+                                std::fs::write(&path, &bytes).map_err(|e| {
+                                    format!("не удалось записать JPEG-миниатюру: {e}")
+                                })
+                            });
+                        if let Err(error) = written {
+                            crate::jlog!(
+                                "[Thumbnails] MATERIAL_PREPARATION_FAILED item={} error={error}",
+                                task.item_id
+                            );
+                            break 'tick false;
+                        }
                         let _ = cache.note_written(&key);
                         manifest.completed = 1;
                         manifest.expected = 1;
@@ -1039,7 +1062,10 @@ impl App {
     /// принадлежит ей и не должно попадать в предпросмотр/операторский runtime.
     pub(crate) fn thumbnail_prep_on_ppt(&mut self, gen: u64, event: &ppt::PptEvent) -> bool {
         let mut finish = false;
-        let Some(active) = self.thumb_prep.active.as_mut() else { return false };
+        let Some(active) = self.thumb_prep.active.as_mut() else {
+            self.thumbnail_late_ppt_event(gen, event);
+            return false;
+        };
         let (generation, open_request) = match active {
             PrepActive::Pptx { generation, open_request, .. }
             | PrepActive::Pdf { generation, open_request, .. } => (*generation, *open_request),
@@ -1183,6 +1209,93 @@ impl App {
         handled
     }
 
+    /// Поздние COM-события отменённой подготовки. Экспорт пишет файл напрямую
+    /// в кэш, поэтому после удаления материала такой JPEG нужно убрать.
+    fn thumbnail_late_ppt_event(&mut self, gen: u64, event: &ppt::PptEvent) {
+        let Some(sha) = self.thumb_prep.removed_exports.get(&gen).cloned() else {
+            return;
+        };
+        match event {
+            ppt::PptEvent::PreviewExported {
+                slide,
+                result: Ok(()),
+                ..
+            } => {
+                if self.thumbnail_sha_has_owner(&sha) {
+                    return;
+                }
+                let key =
+                    PreviewKey::new(&sha, *slide as u32, THUMB_SIZE, PREVIEW_CACHE_VERSION);
+                let Some(cache) = self.thumbnail_prep_cache() else {
+                    self.thumb_prep.pending_cleanup.insert(sha);
+                    return;
+                };
+                let path = cache.path(&key);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => crate::jlog!(
+                        "[Thumbnails] THUMBNAIL_CACHE_REMOVED sha={} files=1 reason=late_export",
+                        &sha[..sha.len().min(12)]
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        self.thumb_prep.pending_cleanup.insert(sha.clone());
+                        self.thumb_prep.cleanup_retry_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                        crate::jlog!(
+                            "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED sha={} reason=late_export error={error}",
+                            &sha[..sha.len().min(12)]
+                        );
+                    }
+                }
+            }
+            ppt::PptEvent::PreviewClosed { result, .. } => {
+                self.thumb_prep.removed_exports.remove(&gen);
+                if result.is_ok() {
+                    let _ = self.preview.rebind_document_for_active_show();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Комплект нужен, если на него ссылается материал списка (включая
+    /// неразрешённую идентичность), активный групповой или самостоятельный
+    /// показ. Проверка выполняется непосредственно перед удалением файла.
+    fn thumbnail_sha_has_owner(&mut self, sha: &str) -> bool {
+        if self
+            .show_control
+            .active()
+            .is_some_and(|active| active.material.sha256.eq_ignore_ascii_case(sha))
+        {
+            return true;
+        }
+        if self
+            .operator_runtime
+            .material
+            .as_ref()
+            .is_some_and(|material| material.file.sha256.eq_ignore_ascii_case(sha))
+        {
+            return true;
+        }
+        if self
+            .operator_runtime_pending_material_sha()
+            .is_some_and(|pending| pending.eq_ignore_ascii_case(sha))
+        {
+            return true;
+        }
+        let items: Vec<(u64, std::path::PathBuf)> = self
+            .session
+            .items
+            .iter()
+            .map(|item| (item.id, item.src.clone()))
+            .collect();
+        items.iter().any(|(id, src)| {
+            self.material_identity
+                .get(*id, src)
+                .is_none_or(|identity| identity.sha256.eq_ignore_ascii_case(sha))
+        })
+    }
+
     pub(crate) fn thumbnail_prep_status(&self, item_id: u64) -> Option<PrepStatus> {
         let (sha, expected_hint) = self.thumb_prep.known.get(&item_id)?.clone();
         if let Some(status) = self.thumb_prep.status(&sha) {
@@ -1232,7 +1345,44 @@ impl App {
         self.thumb_prep.queue.clear();
         self.thumb_prep.pending_cleanup.clear();
         self.thumb_prep.pending_operator_open = None;
+        self.thumb_prep.removed_exports.clear();
         done
+    }
+
+    pub(crate) fn thumbnail_request_repair(&mut self, sha256: &str) {
+        let sha = sha256.to_ascii_lowercase();
+        // Повреждённый файл мог быть обнаружен уже после удаления материала.
+        // Повторная подготовка не должна создавать manifest удалённого SHA.
+        let items: Vec<(u64, std::path::PathBuf)> = self
+            .session
+            .items
+            .iter()
+            .map(|item| (item.id, item.src.clone()))
+            .collect();
+        let owned = items.iter().any(|(id, src)| {
+            self.material_identity
+                .get(*id, src)
+                .is_some_and(|identity| identity.sha256.eq_ignore_ascii_case(&sha))
+        });
+        if !owned {
+            return;
+        }
+        if let Some(manifest) = self.thumb_prep.manifests.get_mut(&sha) {
+            manifest.complete = false;
+            manifest.completed = manifest.completed.min(manifest.expected.saturating_sub(1));
+            manifest.failed = manifest.failed.max(1);
+            manifest.touch();
+            let copy = manifest.clone();
+            self.thumbnail_save_manifest(&copy);
+        }
+        self.thumb_prep
+            .attempted
+            .retain(|(_, task_sha)| !task_sha.eq_ignore_ascii_case(&sha));
+        crate::jlog!(
+            "[Thumbnails] MATERIAL_PREPARATION_DEFERRED sha={} reason=corrupt_cache",
+            &sha[..sha.len().min(12)]
+        );
+        self.thumbnail_prep_sync_queue();
     }
 
     /// Удалить подготовленный комплект при удалении последней ссылки.
@@ -1260,7 +1410,23 @@ impl App {
                     PrepActive::Video { mut thumbs, .. } => {
                         let _ = thumbs.stop_async();
                     }
-                    _ => {}
+                    PrepActive::Pptx { generation, task, .. } => {
+                        // COM уже мог поставить экспорт в очередь. Запоминаем
+                        // поколение, чтобы удалить JPEG, созданный после отмены,
+                        // и закрываем документ предпросмотра.
+                        self.thumb_prep
+                            .removed_exports
+                            .insert(generation, task.sha256.to_ascii_lowercase());
+                        if self.thumb_prep.removed_exports.len() > 32 {
+                            self.thumb_prep.removed_exports.clear();
+                            self.thumb_prep
+                                .removed_exports
+                                .insert(generation, task.sha256.to_ascii_lowercase());
+                        }
+                        let request = self.thumb_prep.next_request();
+                        let _ = self.ppt.host.preview_close(generation, request);
+                    }
+                    PrepActive::Image { .. } => {}
                 }
             }
         }
@@ -1304,7 +1470,20 @@ impl App {
         let active_show = self.show_control.active().is_some_and(|active| {
             active.material.sha256.eq_ignore_ascii_case(&sha)
         });
-        if active_show || self.thumb_prep.active.is_some() {
+        let operator_active = self
+            .operator_runtime
+            .material
+            .as_ref()
+            .is_some_and(|material| material.file.sha256.eq_ignore_ascii_case(&sha))
+            || self
+                .operator_runtime_pending_material_sha()
+                .is_some_and(|pending_sha| pending_sha.eq_ignore_ascii_case(&sha));
+        let prep_active = self
+            .thumb_prep
+            .active
+            .as_ref()
+            .is_some_and(|active| active.task().sha256.eq_ignore_ascii_case(&sha));
+        if active_show || operator_active || prep_active {
             self.thumb_prep.pending_cleanup.insert(sha.clone());
             crate::jlog!(
                 "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED sha={} reason=in_use",
@@ -1312,44 +1491,126 @@ impl App {
             );
             return;
         }
-        self.thumbnail_remove_sha(&sha);
+        self.thumbnail_remove_sha(&sha, "material_removed");
     }
 
-    fn thumbnail_remove_sha(&mut self, sha: &str) {
-        if let Some(store) = self.thumbnail_store.as_ref() {
-            if let Err(error) = store.remove(sha) {
+    fn thumbnail_remove_sha(&mut self, sha: &str, reason: &str) -> bool {
+        let cleanup = self
+            .thumbnail_prep_cache()
+            .map(|mut cache| remove_preview_thumbnails(&mut cache, sha));
+        let (removed, remaining) = match cleanup {
+            Some(Ok(counts)) => counts,
+            Some(Err(error)) => {
+                let attempts = self.thumbnail_cleanup_defer(sha);
                 crate::jlog!(
-                    "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED sha={} error={error}",
+                    "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED sha={} reason=cache_scan files_removed=0 files_remaining=unknown attempts={attempts} error={error}",
                     &sha[..sha.len().min(12)]
                 );
-                return;
+                return false;
+            }
+            None => {
+                let attempts = self.thumbnail_cleanup_defer(sha);
+                crate::jlog!(
+                    "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED sha={} reason=cache_unavailable attempts={attempts}",
+                    &sha[..sha.len().min(12)]
+                );
+                return false;
+            }
+        };
+        if remaining > 0 {
+            let attempts = self.thumbnail_cleanup_defer(sha);
+            crate::jlog!(
+                "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED sha={} files_removed={removed} files_remaining={remaining} attempts={attempts} reason=file_busy",
+                &sha[..sha.len().min(12)]
+            );
+            return false;
+        }
+        if let Some(store) = self.thumbnail_store.as_ref() {
+            if let Err(error) = store.remove(sha) {
+                let attempts = self.thumbnail_cleanup_defer(sha);
+                crate::jlog!(
+                    "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED sha={} files_removed={removed} files_remaining=0 attempts={attempts} error={error} reason=manifest",
+                    &sha[..sha.len().min(12)]
+                );
+                return false;
             }
         }
         self.thumb_prep.manifests.remove(sha);
+        self.thumb_prep.cleanup_attempts.remove(sha);
         self.thumb_prep
             .attempted
             .retain(|(_, task_sha)| !task_sha.eq_ignore_ascii_case(sha));
-        let removed = self
-            .thumbnail_prep_cache()
-            .map(|mut cache| remove_preview_thumbnails(&mut cache, sha))
-            .unwrap_or(0);
+        self.pptx_analysis.remove_persistent(sha);
         crate::jlog!(
-            "[Thumbnails] THUMBNAIL_CACHE_REMOVED sha={} files={removed}",
+            "[Thumbnails] THUMBNAIL_CACHE_REMOVED sha={} files={removed} reason={reason}",
             &sha[..sha.len().min(12)]
         );
+        true
+    }
+
+    /// Зарегистрировать отложенную очистку с ограниченным числом попыток.
+    fn thumbnail_cleanup_defer(&mut self, sha: &str) -> u8 {
+        let attempts = {
+            let attempts = self
+                .thumb_prep
+                .cleanup_attempts
+                .entry(sha.to_string())
+                .or_insert(0);
+            *attempts = attempts.saturating_add(1);
+            *attempts
+        };
+        self.thumb_prep.pending_cleanup.insert(sha.to_string());
+        self.thumb_prep.cleanup_retry_at = if attempts >= 5 {
+            None
+        } else {
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2))
+        };
+        attempts
     }
 
     fn thumbnail_cleanup_tick(&mut self) {
         if self.thumb_prep.pending_cleanup.is_empty() {
+            self.thumb_prep.cleanup_retry_at = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .thumb_prep
+            .cleanup_retry_at
+            .is_some_and(|retry| now < retry)
+        {
             return;
         }
         let active_show = self
             .show_control
             .active()
             .map(|active| active.material.sha256.to_ascii_lowercase());
+        let operator_sha = self
+            .operator_runtime
+            .material
+            .as_ref()
+            .map(|material| material.file.sha256.to_ascii_lowercase());
+        let pending_open_sha = self.operator_runtime_pending_material_sha();
+        let active_prep_sha = self
+            .thumb_prep
+            .active
+            .as_ref()
+            .map(|active| active.task().sha256.to_ascii_lowercase());
         let pending: Vec<String> = self.thumb_prep.pending_cleanup.iter().cloned().collect();
         for sha in pending {
-            if active_show.as_deref() == Some(sha.as_str()) {
+            if self
+                .thumb_prep
+                .cleanup_attempts
+                .get(&sha)
+                .is_some_and(|attempts| *attempts >= 5)
+            {
+                continue;
+            }
+            if active_show.as_deref() == Some(sha.as_str())
+                || operator_sha.as_deref() == Some(sha.as_str())
+                || pending_open_sha.as_deref() == Some(sha.as_str())
+                || active_prep_sha.as_deref() == Some(sha.as_str())
+            {
                 continue;
             }
             let another_ref = self.session.items.iter().any(|item| {
@@ -1365,10 +1626,27 @@ impl App {
             }
             if another_ref {
                 self.thumb_prep.pending_cleanup.remove(&sha);
+                self.thumb_prep.cleanup_attempts.remove(&sha);
+                crate::jlog!(
+                    "[Thumbnails] THUMBNAIL_CACHE_RETAINED sha={} reason=another_reference",
+                    &sha[..sha.len().min(12)]
+                );
                 continue;
             }
             self.thumb_prep.pending_cleanup.remove(&sha);
-            self.thumbnail_remove_sha(&sha);
+            self.thumbnail_remove_sha(&sha, "deferred_cleanup");
+        }
+        let exhausted = self.thumb_prep.pending_cleanup.iter().all(|sha| {
+            self.thumb_prep
+                .cleanup_attempts
+                .get(sha)
+                .is_some_and(|attempts| *attempts >= 5)
+        });
+        if self.thumb_prep.pending_cleanup.is_empty() || exhausted {
+            self.thumb_prep.cleanup_retry_at = None;
+        } else {
+            self.thumb_prep.cleanup_retry_at =
+                Some(now + std::time::Duration::from_secs(2));
         }
     }
 
@@ -1409,7 +1687,7 @@ impl App {
         {
             return;
         }
-        let active: std::collections::HashSet<String> = supported
+        let mut active: std::collections::HashSet<String> = supported
             .iter()
             .filter_map(|(item_id, path)| {
                 self.material_identity
@@ -1417,57 +1695,83 @@ impl App {
                     .map(|identity| identity.sha256)
             })
             .collect();
-        if let Some(store) = self.thumbnail_store.as_ref() {
-            let mut prep_cache = self.thumbnail_prep_cache();
-            for mut manifest in store.list() {
-                if active.contains(&manifest.sha256) && manifest.complete {
-                    let present = prep_cache
-                        .as_mut()
-                        .map(|cache| {
-                            crate::thumbnails::prepared_count(
-                                cache,
-                                &manifest.sha256,
-                                manifest.expected,
-                            )
-                        })
-                        .unwrap_or(0);
-                    if present < manifest.expected {
-                        manifest.complete = false;
-                        manifest.completed = present;
-                        manifest.touch();
-                        let _ = store.save(&manifest);
-                        self.thumb_prep
-                            .manifests
-                            .insert(manifest.sha256.clone(), manifest.clone());
-                        crate::jlog!(
-                            "[Thumbnails] MATERIAL_PREPARATION_DEFERRED sha={} reason=incomplete_files {present}/{}",
-                            &manifest.sha256[..manifest.sha256.len().min(12)],
-                            manifest.expected
-                        );
-                    }
-                }
+        if let Some(show) = self.show_control.active() {
+            active.insert(show.material.sha256.to_ascii_lowercase());
+        }
+        if let Some(material) = self.operator_runtime.material.as_ref() {
+            active.insert(material.file.sha256.to_ascii_lowercase());
+        }
+        if let Some(pending_sha) = self.operator_runtime_pending_material_sha() {
+            active.insert(pending_sha);
+        }
+        let manifests = self
+            .thumbnail_store
+            .as_ref()
+            .map(|store| store.list())
+            .unwrap_or_default();
+        let mut prep_cache = self.thumbnail_prep_cache();
+        for manifest in &manifests {
+            if !active.contains(&manifest.sha256) || !manifest.complete {
+                continue;
             }
-            for manifest in store.list() {
-                if active.contains(&manifest.sha256) {
-                    continue;
+            let present = prep_cache
+                .as_mut()
+                .map(|cache| {
+                    crate::thumbnails::prepared_count(
+                        cache,
+                        &manifest.sha256,
+                        manifest.expected,
+                    )
+                })
+                .unwrap_or(0);
+            if present < manifest.expected {
+                let mut incomplete = manifest.clone();
+                incomplete.complete = false;
+                incomplete.completed = present;
+                incomplete.touch();
+                if let Some(store) = self.thumbnail_store.as_ref() {
+                    let _ = store.save(&incomplete);
                 }
-                match store.remove(&manifest.sha256) {
-                    Ok(()) => {
-                        if let Some(cache) = prep_cache.as_mut() {
-                            remove_preview_thumbnails(cache, &manifest.sha256);
-                        }
-                        crate::jlog!(
-                            "[Thumbnails] THUMBNAIL_CACHE_REMOVED sha={} reason=startup_orphan",
-                            &manifest.sha256[..manifest.sha256.len().min(12)]
-                        );
-                    }
-                    Err(error) => crate::jlog!(
-                        "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED sha={} error={error}",
-                        &manifest.sha256[..manifest.sha256.len().min(12)]
-                    ),
-                }
+                self.thumb_prep
+                    .manifests
+                    .insert(incomplete.sha256.clone(), incomplete.clone());
+                crate::jlog!(
+                    "[Thumbnails] MATERIAL_PREPARATION_DEFERRED sha={} reason=incomplete_files {present}/{}",
+                    &incomplete.sha256[..incomplete.sha256.len().min(12)],
+                    incomplete.expected
+                );
             }
         }
+        for manifest in &manifests {
+            if active.contains(&manifest.sha256) {
+                continue;
+            }
+            self.thumbnail_remove_sha(&manifest.sha256, "startup_orphan");
+        }
+
+        // JPEG без manifest: удаляем только строго распознанные собственные
+        // имена, сохраняя активные материалы, manifest и отложенные удаления.
+        let mut keep = active.clone();
+        keep.extend(self.thumb_prep.pending_cleanup.iter().cloned());
+        if let Some(store) = self.thumbnail_store.as_ref() {
+            keep.extend(store.list().into_iter().map(|manifest| manifest.sha256));
+        }
+        if let Some(cache) = self.thumbnail_prep_cache() {
+            let root = cache.root().to_path_buf();
+            match crate::thumbnails::cleanup_orphan_thumbnails(&root, &keep) {
+                Ok((0, 0)) => {}
+                Ok((removed, 0)) => crate::jlog!(
+                    "[Thumbnails] THUMBNAIL_CACHE_REMOVED sha=orphan files={removed} reason=startup_orphan_jpeg"
+                ),
+                Ok((removed, remaining)) => crate::jlog!(
+                    "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED reason=startup_orphan_jpeg files_removed={removed} files_remaining={remaining}"
+                ),
+                Err(error) => crate::jlog!(
+                    "[Thumbnails] THUMBNAIL_CACHE_CLEANUP_DEFERRED reason=startup_orphan_jpeg error={error}"
+                ),
+            }
+        }
+        self.pptx_analysis.reconcile_persistent(&active);
         self.thumb_prep.startup_cleanup_pending = false;
         crate::jlog!(
             "[Thumbnails] THUMBNAIL_CACHE_STARTUP_RECONCILED active={}",
@@ -1476,19 +1780,17 @@ impl App {
     }
 }
 
-fn save_image_thumbnail(source: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
-    let image = image::open(source).map_err(|e| format!("не удалось прочитать изображение: {e}"))?;
+fn encode_image_thumbnail(source: &std::path::Path) -> Result<Vec<u8>, String> {
+    let image = image::open(source)
+        .map_err(|e| format!("не удалось прочитать изображение: {e}"))?;
     let thumb = image.thumbnail(THUMB_SIZE.width, THUMB_SIZE.height);
     let rgb = thumb.to_rgb8();
-    let mut file = std::fs::File::create(dest)
-        .map_err(|e| format!("не удалось создать миниатюру: {e}"))?;
-    use std::io::Write as _;
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 82);
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
     encoder
         .encode_image(&image::DynamicImage::ImageRgb8(rgb))
         .map_err(|e| format!("не удалось записать JPEG-миниатюру: {e}"))?;
-    file.flush()
-        .map_err(|e| format!("не удалось завершить JPEG-миниатюру: {e}"))
+    Ok(out.into_inner())
 }
 
 fn save_color_image_thumbnail(dest: &std::path::Path, image: &egui::ColorImage) -> Result<(), String> {
@@ -1531,8 +1833,51 @@ fn save_rgba_thumbnail(
 mod tests {
     use super::*;
 
+    /// Тесты, работающие с общим тестовым каталогом миниатюр, сериализуются:
+    /// startup-очистка сканирует каталог целиком.
+    static THUMBNAIL_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn thumbnail_cache_guard() -> std::sync::MutexGuard<'static, ()> {
+        THUMBNAIL_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn test_item(id: u64, name: &str, src: std::path::PathBuf) -> crate::Item {
+        crate::Item {
+            id,
+            name: name.into(),
+            kind: "PPTX".into(),
+            src,
+            pdf: None,
+            pages: 0,
+            status: crate::Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        }
+    }
+
+    fn thumbnail_key(sha: &str, slide: u32) -> crate::preview::PreviewKey {
+        crate::preview::PreviewKey::new(
+            sha,
+            slide,
+            crate::preview::THUMB_SIZE,
+            crate::preview::PREVIEW_CACHE_VERSION,
+        )
+    }
+
+    fn write_thumbnail(sha: &str, slide: u32) -> std::path::PathBuf {
+        let cache = PreviewCache::open_unbounded_quiet(crate::thumbnails::thumbnail_cache_path())
+            .unwrap();
+        let path = cache.prepare_path(&thumbnail_key(sha, slide)).unwrap();
+        std::fs::write(&path, b"jpeg").unwrap();
+        path
+    }
+
     #[test]
     fn startup_reconcile_removes_only_orphan_manifests() {
+        let _guard = thumbnail_cache_guard();
         let dir = std::env::temp_dir().join("presentator-tests").join(format!(
             "prep-reconcile-{}-{}",
             std::process::id(),
@@ -1577,5 +1922,161 @@ mod tests {
             PrepStatus { completed: 19, expected: 19, complete: true, failed: false, deferred: false }.label(),
             "миниатюры готовы"
         );
+    }
+
+    #[test]
+    fn startup_reconcile_removes_orphan_jpeg_without_manifest_and_keeps_active() {
+        let _guard = thumbnail_cache_guard();
+        let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
+        let orphan = "d".repeat(64);
+        let active = "e".repeat(64);
+        let orphan_path = write_thumbnail(&orphan, 1);
+        let source_dir = std::env::temp_dir()
+            .join("presentator-tests")
+            .join(format!("prep-startup-{}", crate::net::unique_prefix()));
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("deck.pptx");
+        std::fs::write(&source, b"pptx").unwrap();
+        let active_path = write_thumbnail(&active, 1);
+
+        let mut app = crate::commands::flow_tests::test_app();
+        app.session.items.push(test_item(1, "deck.pptx", source.clone()));
+        assert!(app.material_identity.seed(1, &source, &active, 4));
+        app.thumbnail_list_restored();
+        app.thumbnail_startup_reconcile();
+
+        assert!(!orphan_path.exists(), "JPEG без manifest удалён");
+        assert!(active_path.exists(), "миниатюра материала списка сохранена");
+        let _ = std::fs::remove_dir_all(source_dir);
+        let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
+    }
+
+    #[test]
+    fn startup_reconcile_waits_for_unconfirmed_material_identity() {
+        let _guard = thumbnail_cache_guard();
+        let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
+        let orphan = "9".repeat(64);
+        let orphan_path = write_thumbnail(&orphan, 1);
+        let source_dir = std::env::temp_dir()
+            .join("presentator-tests")
+            .join(format!("prep-unresolved-{}", crate::net::unique_prefix()));
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("deck.pptx");
+        std::fs::write(&source, b"pptx").unwrap();
+        let mut app = crate::commands::flow_tests::test_app();
+        app.session.items.push(test_item(1, "deck.pptx", source.clone()));
+        app.thumbnail_list_restored();
+        app.thumbnail_startup_reconcile();
+        assert!(
+            orphan_path.exists(),
+            "очистка не начинается до подтверждения идентичности материала"
+        );
+        assert!(app.thumb_prep.startup_cleanup_pending);
+        let _ = std::fs::remove_dir_all(source_dir);
+        let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
+    }
+
+    #[test]
+    fn partial_cleanup_keeps_manifest_and_retries_after_file_release() {
+        let _guard = thumbnail_cache_guard();
+        let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
+        let sha = "f".repeat(64);
+        let store_dir = std::env::temp_dir()
+            .join("presentator-tests")
+            .join(format!("prep-partial-{}", crate::net::unique_prefix()));
+        let store = crate::thumbnails::ThumbnailStore::open_at(&store_dir).unwrap();
+        let mut manifest = ThumbnailManifest::new(
+            &sha,
+            2,
+            "pptx",
+            std::path::Path::new("deck.pptx"),
+            1,
+        );
+        manifest.complete = true;
+        manifest.completed = 2;
+        store.save(&manifest).unwrap();
+
+        let first = write_thumbnail(&sha, 1);
+        let second = write_thumbnail(&sha, 2);
+        // Держим файл без FILE_SHARE_DELETE, чтобы удаление временно не удалось.
+        let hold = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&second)
+                .unwrap()
+        };
+
+        let mut app = crate::commands::flow_tests::test_app();
+        app.thumbnail_store = Some(store);
+        assert!(!app.thumbnail_remove_sha(&sha, "test_partial"));
+        assert!(
+            app.thumbnail_store
+                .as_ref()
+                .unwrap()
+                .load(&sha)
+                .is_some(),
+            "manifest сохраняется до фактической очистки JPEG"
+        );
+        assert!(app.thumb_prep.pending_cleanup.contains(&sha));
+        assert!(!first.exists());
+        assert!(second.exists());
+
+        drop(hold);
+        app.thumb_prep.cleanup_retry_at = None;
+        app.thumbnail_cleanup_tick();
+        assert!(!second.exists(), "повторная очистка удалила оставшийся JPEG");
+        assert!(
+            app.thumbnail_store
+                .as_ref()
+                .unwrap()
+                .load(&sha)
+                .is_none(),
+            "manifest удалён только после полной очистки"
+        );
+        assert!(!app.thumb_prep.pending_cleanup.contains(&sha));
+        let _ = std::fs::remove_dir_all(store_dir);
+        let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
+    }
+
+    #[test]
+    fn late_ppt_export_is_removed_unless_material_still_owned() {
+        let _guard = thumbnail_cache_guard();
+        let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
+        let sha = "1".repeat(64);
+        let mut app = crate::commands::flow_tests::test_app();
+        app.thumb_prep.removed_exports.insert(7, sha.clone());
+        let path = write_thumbnail(&sha, 3);
+        let exported = crate::ppt::PptEvent::PreviewExported {
+            request_id: 11,
+            slide: 3,
+            result: Ok(()),
+        };
+        app.thumbnail_prep_on_ppt(7, &exported);
+        assert!(!path.exists(), "поздний экспорт удалённого материала убран");
+
+        let source_dir = std::env::temp_dir()
+            .join("presentator-tests")
+            .join(format!("prep-late-{}", crate::net::unique_prefix()));
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("deck.pptx");
+        std::fs::write(&source, b"pptx").unwrap();
+        let path = write_thumbnail(&sha, 3);
+        app.session.items.push(test_item(1, "deck.pptx", source.clone()));
+        assert!(app.material_identity.seed(1, &source, &sha, 4));
+        app.thumbnail_prep_on_ppt(7, &exported);
+        assert!(path.exists(), "комплект нужного материала не удаляется");
+
+        app.thumbnail_prep_on_ppt(
+            7,
+            &crate::ppt::PptEvent::PreviewClosed {
+                request_id: 12,
+                result: Ok(()),
+            },
+        );
+        assert!(app.thumb_prep.removed_exports.is_empty());
+        let _ = std::fs::remove_dir_all(source_dir);
+        let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
     }
 }
