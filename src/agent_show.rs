@@ -3690,7 +3690,7 @@ impl AgentShow {
                     self.dirty = true;
                 }
             }
-            ppt::PptEvent::Telemetry(_)
+            ppt::PptEvent::Telemetry { .. }
             | ppt::PptEvent::Slide(_)
             | ppt::PptEvent::Zoom(_)
             | ppt::PptEvent::ZoomFailed(_)

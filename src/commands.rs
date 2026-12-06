@@ -1751,7 +1751,7 @@ impl App {
                         // двигать новое поколение, но проверяемое закрытие и
                         // результат GotoCompleted относятся к своему show_id.
                         match ev {
-                            ppt::PptEvent::Telemetry(_) => {}
+                            ppt::PptEvent::Telemetry { .. } => {}
                             ppt::PptEvent::Closed => {
                                 self.ppt.closed_gens.insert(gen);
                                 if self.ppt.goto_in_flight.is_some_and(|(flight_gen, _)| flight_gen == gen) {
@@ -1779,7 +1779,7 @@ impl App {
                         // Позиция без изменений и сохранённые слайды рассылки не требуют.
                         self.session.dirty |= !matches!(
                             ev,
-                            ppt::PptEvent::Telemetry(_)
+                            ppt::PptEvent::Telemetry { .. }
                                 | ppt::PptEvent::Pos(..)
                                 | ppt::PptEvent::Click { .. }
                                 | ppt::PptEvent::Slide(_)
@@ -1788,7 +1788,7 @@ impl App {
                                 | ppt::PptEvent::GotoCompleted { .. }
                         );
                         match ev {
-                            ppt::PptEvent::Telemetry(_) => {}
+                            ppt::PptEvent::Telemetry { .. } => {}
                             ppt::PptEvent::WindowChanged { old, hwnd } => {
                                 if let Some(ShowKind::Ppt(p)) =
                                     self.session.show.as_mut().map(|show| &mut show.kind)

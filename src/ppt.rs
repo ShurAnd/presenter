@@ -16,10 +16,17 @@ pub enum PptEvent {
     /// Управляемый PowerPoint заменил окно показа. Runtime должен обновить
     /// сохранённый HWND, но это не новый показ и не повторный Reveal.
     WindowChanged { old: isize, hwnd: isize },
-    /// Внутренний монотонный номер COM-телеметрии. Идёт непосредственно перед
-    /// Pos/Click и позволяет отбросить устаревшее событие независимо от номера
-    /// слайда (законный переход 10 → 3 не считается устаревшим).
-    Telemetry(u64),
+    /// Атомарный снимок COM-телеметрии текущего слайда. Один seq связан с
+    /// позицией и ClickIndex/ClickCount, поэтому устаревшее событие нельзя
+    /// перепутать со следующим Pos/Click. Законный переход 10 → 3 не считается
+    /// устаревшим.
+    Telemetry {
+        seq: u64,
+        slide: usize,
+        total: usize,
+        click_index: Option<i32>,
+        click_count: Option<i32>
+    },
     /// Текущий слайд (с единицы) и всего слайдов.
     Pos(usize, usize),
     /// 6.7.2: текущий шаг обычных анимаций и их количество на слайде.
@@ -541,6 +548,20 @@ pub fn slideshow_window_valid(hwnd: isize) -> bool {
     }
 }
 
+/// Только чтение фактической видимости. Не меняет окно, фокус или Z-order;
+/// используется ограниченной сверкой желаемой политики Hidden.
+pub fn slideshow_window_visible(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        hwnd != 0 && IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
 /// Ограниченная диагностика клавиатурной цели: foreground != фокус ввода.
 #[cfg(windows)]
 pub fn focus_diagnostics(hwnd: isize) -> String {
@@ -593,12 +614,28 @@ fn windowed_slideshow_title(title: &str, filename: &str) -> bool {
     if filename.is_empty() { return false; }
     let title = title.to_lowercase();
     let filename = filename.to_lowercase();
-    ["Демонстрация PowerPoint - [", "PowerPoint Slide Show - ["].iter().any(|prefix| {
-        let prefix = prefix.to_lowercase();
-        title.strip_prefix(prefix.as_str())
-            .and_then(|rest| rest.strip_prefix(filename.as_str()))
-            .is_some_and(|suffix| suffix.starts_with(']') || suffix.starts_with(" ["))
-    })
+    // Разные версии и языки Office добавляют суффиксы [Только чтение],
+    // уточнения и сокращают длинные заголовки. Достаточно маркера показа и
+    // имени документа в скобках; редактор PowerPoint такого маркера не имеет.
+    let slideshow_marker = [
+        "демонстрация powerpoint",
+        "powerpoint slide show",
+        "показ слайдов powerpoint",
+    ]
+    .iter()
+    .any(|marker| title.contains(marker));
+    if !slideshow_marker {
+        return false;
+    }
+    let needle = format!("[{filename}");
+    let Some(pos) = title.find(&needle) else {
+        return false;
+    };
+    let rest = &title[pos + needle.len()..];
+    // После имени документа допустим закрывающий `]` или пометка Office
+    // (`[Только чтение]`, `[Нередактируемый]`). Это не даёт `deck.ppt`
+    // совпасть с `deck.pptx` и не требует перечисления всех суффиксов Office.
+    rest.is_empty() || rest.starts_with(']') || rest.starts_with(" [")
 }
 
 #[cfg(any(windows, test))]
@@ -677,8 +714,8 @@ fn classify_slideshow_close(
 enum HwndEvidence {
     Com,
     /// Поиск по процессу/классу/заголовку. Не доказывает принадлежность
-    /// управляемому документу и не может заменить COM при повторном поиске.
-    #[allow(dead_code)]
+    /// управляемому документу сам по себе: используется только для уникального
+    /// окна, появившегося после Run, и требует совпадения имени документа.
     ProcessFallback,
 }
 
@@ -719,22 +756,24 @@ impl SlideshowIdentity {
         })
     }
 
-    /// Окно принадлежит именно управляемому документу. Для `screenClass`
-    /// доказательством служит только HWND, полученный от управляемого COM
-    /// SlideShowWindow: PID и класс окна сами по себе допускают чужой показ
-    /// того же процесса. `PPTFrameClass` дополнительно сверяется по заголовку,
-    /// но и он не заменяет COM при повторном поиске.
+    /// Окно принадлежит именно управляемому документу. Для `screenClass` и
+    /// оконного `PPTFrameClass` доказательством служит HWND, полученный от
+    /// текущего управляемого COM SlideShowWindow: PID и класс окна сами по себе
+    /// допускают чужой показ того же процесса, но COM-источник уже привязан к
+    /// Presentation. Заголовок — дополнительный диагностический признак; он
+    /// обязателен только для повторного Win32-fallback, где COM-источника нет.
     fn matches_document(&self, pid: u32, doc_name: &str, evidence: HwndEvidence) -> bool {
         if pid == 0 || self.pid != pid {
             return false;
         }
         match self.class.as_str() {
             "screenClass" => evidence == HwndEvidence::Com,
-            "PPTFrameClass" => {
-                evidence == HwndEvidence::Com
-                    && !doc_name.is_empty()
-                    && windowed_slideshow_title(&self.title, doc_name)
-            }
+            "PPTFrameClass" => match evidence {
+                HwndEvidence::Com => true,
+                HwndEvidence::ProcessFallback => {
+                    !doc_name.is_empty() && windowed_slideshow_title(&self.title, doc_name)
+                }
+            },
             _ => false,
         }
     }
@@ -994,7 +1033,7 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn process_fallback_never_confirms_screen_class_or_windowed_show() {
+    fn process_fallback_requires_title_and_never_confirms_screen_class() {
         use super::{HwndEvidence, SlideshowIdentity};
         let screen = SlideshowIdentity {
             hwnd: 10,
@@ -1014,8 +1053,12 @@ mod slideshow_handle_tests {
             title: "PowerPoint Slide Show - [deck.pptx] - PowerPoint".into(),
         };
         assert!(
-            !windowed.matches_document(42, "deck.pptx", HwndEvidence::ProcessFallback),
-            "заголовок и PID не заменяют COM при повторном поиске"
+            windowed.matches_document(42, "deck.pptx", HwndEvidence::ProcessFallback),
+            "уникальное post-Run окно с маркером показа и именем документа допустимо"
+        );
+        assert!(
+            !windowed.matches_document(42, "other.pptx", HwndEvidence::ProcessFallback),
+            "чужой документ того же процесса отклоняется по заголовку"
         );
         assert!(windowed.matches_document(42, "deck.pptx", HwndEvidence::Com));
         assert!(
@@ -1026,7 +1069,7 @@ mod slideshow_handle_tests {
 
     #[test]
     #[cfg(windows)]
-    fn slideshow_identity_binds_screen_and_windowed_show_to_document() {
+    fn slideshow_identity_binds_com_and_fallback_to_document() {
         use super::{HwndEvidence, SlideshowIdentity};
         let screen = SlideshowIdentity {
             hwnd: 10,
@@ -1036,21 +1079,29 @@ mod slideshow_handle_tests {
         };
         assert!(screen.matches_document(42, "deck.pptx", HwndEvidence::Com));
         assert!(!screen.matches_document(7, "deck.pptx", HwndEvidence::Com));
+        assert!(!screen.matches_document(42, "deck.pptx", HwndEvidence::ProcessFallback));
         let windowed = SlideshowIdentity {
             hwnd: 11,
             pid: 42,
             class: "PPTFrameClass".into(),
             title: "PowerPoint Slide Show - [deck.pptx] - PowerPoint".into(),
         };
+        // COM SlideShowWindow уже привязан к управляемому Presentation:
+        // заголовок здесь диагностический и не может отменить идентичность.
         assert!(windowed.matches_document(42, "deck.pptx", HwndEvidence::Com));
-        assert!(!windowed.matches_document(42, "other.pptx", HwndEvidence::Com));
+        assert!(!windowed.matches_document(7, "deck.pptx", HwndEvidence::Com));
+        assert!(windowed.matches_document(42, "deck.pptx", HwndEvidence::ProcessFallback));
+        assert!(!windowed.matches_document(42, "other.pptx", HwndEvidence::ProcessFallback));
         let editor = SlideshowIdentity {
             hwnd: 12,
             pid: 42,
             class: "PPTFrameClass".into(),
             title: "deck.pptx - PowerPoint".into(),
         };
-        assert!(!editor.matches_document(42, "deck.pptx", HwndEvidence::Com));
+        assert!(
+            !editor.matches_document(42, "deck.pptx", HwndEvidence::ProcessFallback),
+            "окно редактора без маркера показа не принимается fallback-поиском"
+        );
     }
 
     #[test]
@@ -1334,13 +1385,20 @@ fn operator_window_identity_error(
         if class != "screenClass" && class != "PPTFrameClass" {
             return Some(format!("неожиданный класс окна показа: {class}"));
         }
+        // Заголовок не является единственным доказательством: для
+        // управляемого COM SlideShowWindow решающими являются generation,
+        // PID, время процесса, класс и сам COM-объект. Несовпадение заголовка
+        // логируется вызывающей стороной как диагностика.
         if class == "PPTFrameClass"
-            && (doc_name.is_empty() || !windowed_slideshow_title(
-                &window_title(identity.hwnd),
-                doc_name,
-            ))
+            && !doc_name.is_empty()
+            && !windowed_slideshow_title(&window_title(identity.hwnd), doc_name)
         {
-            return Some("заголовок окна не соответствует управляемому документу".into());
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_WINDOW_TITLE_DIAGNOSTIC hwnd={:#x} gen={} doc={} title_mismatch=true",
+                identity.hwnd,
+                identity.generation,
+                doc_name
+            );
         }
     }
     None
@@ -3881,11 +3939,26 @@ mod bridge {
             (self.ctx.on_event)(gen, ev);
         }
 
-        /// Номер события телеметрии. Идёт перед Pos/Click в той же очереди.
-        fn emit_telemetry(&mut self) {
+        /// Атомарный снимок позиции/шага. seq связан с самим снимком.
+        fn emit_telemetry(
+            &mut self,
+            slide: usize,
+            total: usize,
+            click_index: Option<i32>,
+            click_count: Option<i32>,
+        ) {
             self.telemetry_seq = self.telemetry_seq.wrapping_add(1).max(1);
             let seq = self.telemetry_seq;
-            self.emit_for(self.sid, PptEvent::Telemetry(seq));
+            self.emit_for(
+                self.sid,
+                PptEvent::Telemetry {
+                    seq,
+                    slide,
+                    total,
+                    click_index,
+                    click_count,
+                },
+            );
         }
 
         /// Только активное поколение моста имеет право менять общие флаги.
@@ -3974,47 +4047,118 @@ mod bridge {
                 return;
             }
             let pid = self.ctx.pid.load(Ordering::SeqCst);
-            let mut managed = self.ctx.managed_hwnd.load(Ordering::SeqCst);
-            let mut hwnd = self
+            let managed = self.ctx.managed_hwnd.load(Ordering::SeqCst);
+            let com_hwnd = self
                 .win
                 .as_ref()
                 .and_then(|win| win.int("HWND").ok())
                 .map_or(0, |hwnd| hwnd as isize);
-            if hwnd == 0 {
-                hwnd = managed;
-            }
-            // COM уже вернул SlideShowWindow. Принимаем его только после
-            // проверки принадлежности управляемому документу; иначе используем
-            // ранее подтверждённый managed_hwnd.
+            let mut hwnd = com_hwnd;
+            let mut source = "com";
+            // Текущий COM SlideShowWindow — основной источник идентичности.
+            // Сохранённый managed_hwnd — только диагностический ориентир и не
+            // подставляется автоматически, если COM не подтвердил окно.
             if hwnd != 0 {
                 let valid = SlideshowIdentity::capture(hwnd).is_some_and(|identity| {
                     identity.matches_document(pid, &self.doc_name, HwndEvidence::Com)
                 });
                 if !valid {
-                    hwnd = managed;
-                } else if managed != hwnd {
-                    self.ctx.managed_hwnd.store(hwnd, Ordering::SeqCst);
-                    self.emit_for(
-                        self.sid,
-                        PptEvent::WindowChanged {
-                            old: managed,
-                            hwnd,
-                        },
-                    );
                     crate::jlog!(
-                        "[PptRuntime] PPT_HWND_REPLACED gen={} old_hwnd={managed:#x} hwnd={hwnd:#x} source=com_visibility",
-                        self.sid
+                        "[OperatorRuntime] OPERATOR_WINDOW_IDENTITY_REJECTED gen={gen} source=com hwnd={hwnd:#x} managed={managed:#x} pid={pid} doc={} reason=com_window_invalid",
+                        self.doc_name
                     );
-                    managed = hwnd;
+                    hwnd = 0;
                 }
             }
+            if hwnd == 0 {
+                // Ограниченная повторная проверка: только уникальное окно
+                // показа, появившееся после Run, с PID/классом/заголовком.
+                // Это не делает managed_hwnd доказательством.
+                let fallback = super::slideshow_window_for_process_with_preexisting(
+                    pid,
+                    &self.doc_name,
+                    &self.pre_run_windows,
+                );
+                if fallback != 0 {
+                    let valid = SlideshowIdentity::capture(fallback).is_some_and(|identity| {
+                        identity.matches_document(pid, &self.doc_name, HwndEvidence::ProcessFallback)
+                    });
+                    if valid {
+                        hwnd = fallback;
+                        source = "fallback";
+                    } else {
+                        crate::jlog!(
+                            "[OperatorRuntime] OPERATOR_WINDOW_IDENTITY_REJECTED gen={gen} source=fallback hwnd={fallback:#x} managed={managed:#x} pid={pid} doc={} reason=fallback_invalid",
+                            self.doc_name
+                        );
+                    }
+                }
+            }
+            if hwnd == 0 {
+                let detail = self
+                    .win
+                    .as_ref()
+                    .and_then(|win| win.int("HWND").ok())
+                    .map_or(0, |hwnd| hwnd as isize);
+                let result = Err(format!(
+                    "актуальный HWND не подтверждён: com={com_hwnd:#x} com_now={detail:#x} managed={managed:#x} pid={pid} doc={}",
+                    self.doc_name
+                ));
+                crate::jlog!(
+                    "[OperatorRuntime] OPERATOR_WINDOW_IDENTITY_REJECTED gen={gen} request={request_id} source=none com={com_hwnd:#x} managed={managed:#x} pid={pid} doc={} reason={}",
+                    self.doc_name,
+                    result.as_ref().err().map(String::as_str).unwrap_or("")
+                );
+                self.emit_for(
+                    gen,
+                    PptEvent::VisibilityConfirmed {
+                        request_id,
+                        generation: gen,
+                        visible,
+                        result,
+                    },
+                );
+                return;
+            }
+            let title_diag = SlideshowIdentity::capture(hwnd).map(|identity| {
+                (
+                    identity.class.clone(),
+                    identity.title.clone(),
+                    super::windowed_slideshow_title(&identity.title, &self.doc_name),
+                )
+            });
+            if managed != hwnd {
+                self.ctx.managed_hwnd.store(hwnd, Ordering::SeqCst);
+                self.emit_for(
+                    self.sid,
+                    PptEvent::WindowChanged {
+                        old: managed,
+                        hwnd,
+                    },
+                );
+                crate::jlog!(
+                    "[PptRuntime] PPT_HWND_REPLACED gen={} old_hwnd={managed:#x} hwnd={hwnd:#x} source={source}",
+                    self.sid
+                );
+            }
+            if let Some((class, title, title_ok)) = title_diag {
+                if class == "PPTFrameClass" && !title_ok {
+                    crate::jlog!(
+                        "[OperatorRuntime] OPERATOR_WINDOW_TITLE_DIAGNOSTIC gen={gen} hwnd={hwnd:#x} source={source} doc={} title={title:?}",
+                        self.doc_name
+                    );
+                }
+            }
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_WINDOW_IDENTITY_SOURCE gen={gen} hwnd={hwnd:#x} source={source} com={com_hwnd:#x} managed={managed:#x} pid={pid}"
+            );
             let created = self.ctx.pid_created.load(Ordering::SeqCst);
             let identity = super::OperatorWindowIdentity {
                 hwnd,
                 generation: gen,
                 pid,
                 created,
-                managed_hwnd: managed,
+                managed_hwnd: hwnd,
             };
             let result = if visible {
                 super::show_operator_slideshow(identity, &self.doc_name, foreground, gen)
@@ -4536,7 +4680,7 @@ mod bridge {
                 let (click_index, click_count) = Self::click_state(&view);
                 if slide > 0 {
                     self.last_click = Some((slide, click_index, click_count));
-                    self.emit_telemetry();
+                    self.emit_telemetry(slide, self.total, click_index, click_count);
                     self.emit(PptEvent::Click {
                         slide,
                         click_index,
@@ -5521,15 +5665,15 @@ mod bridge {
             // GotoSlide адресуется SlideIndex, а не позицией в пользовательском показе.
             let cur = view.obj("Slide")?.int("SlideIndex")?.max(0) as usize;
             // Ответ на опрос обычно тот же — без изменений GUI не будим.
+            let (click_index, click_count) = Self::click_state(&view);
             if self.last_pos != Some((cur, self.total)) {
                 self.last_pos = Some((cur, self.total));
-                self.emit_telemetry();
+                self.emit_telemetry(cur, self.total, click_index, click_count);
                 self.emit(PptEvent::Pos(cur, self.total));
             }
-            let (click_index, click_count) = Self::click_state(&view);
             if self.last_click != Some((cur, click_index, click_count)) {
                 self.last_click = Some((cur, click_index, click_count));
-                self.emit_telemetry();
+                self.emit_telemetry(cur, self.total, click_index, click_count);
                 self.emit(PptEvent::Click {
                     slide: cur,
                     click_index,
