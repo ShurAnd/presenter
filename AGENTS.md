@@ -72,6 +72,7 @@ PowerPoint по командам Controller.
 | Режим председателя (7.CHAIR.1–7.CHAIR.2) | `src/show_coordinator.rs`, `src/agent_show.rs`, `src/fleet/protocol.rs`, `src/fleet/agent.rs`, `src/fleet/controller.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs`, `src/ui.rs` |
 | Восстановление Controller после аварии (7.4) | `src/fleet/recovery.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/main.rs` |
 | Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
+| Операторский оконный runtime (FIX №6.4) | `src/operator_runtime.rs`, `src/ppt.rs`, `src/pdf_preview.rs`, `src/video.rs`, `src/show_coordinator.rs` |
 | Native PowerPoint: окно/полный экран (Classic, Agent) | `src/ppt.rs`, `src/commands.rs`, `src/agent_show.rs`, `src/main.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
@@ -260,9 +261,28 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №6 FIX №6.4 добавляет независимый оконный runtime оператора:
+  `src/operator_runtime.rs`, опция «Запускать материал у оператора» (по
+  умолчанию выключена), одна кнопка Hide/Show, PPTX через существующий COM-мост
+  в оконном режиме, PDF через `PdfPreview`, изображения через существующий
+  декодер, видео через libmpv/MFPlay. Runtime не является участником Fleet, не
+  входит в N/N, retired, ошибки и передачу. Agent получил ограниченную очередь
+  последовательных шагов (32) и не перескакивает анимации при смене слайда;
+  `GotoCompleted` проверяется по отдельному request_id. Повторное обнаружение
+  HWND принимает новый `screenClass` только из COM SlideShowWindow. Recovery не
+  открывает операторское окно автоматически; Restore не раскрывает намеренно
+  скрытое. Реальная визуальная приёмка окон, DPI, нескольких мониторов,
+  скрытого PowerPoint/видео и физических Agent — **SKIP**. Целевые проверки:
+  **822 PASS, 24 ignored, 0 FAIL** без полного прогона. Release:
+  **81 349 120 байт**, SHA-256
+  `3844482FFDC42D56FDB2E925211B9B736DE7C0309ED5CD2FF6A91D437500000B`,
+  дата 2026-12-06 16:27:00. Version 3.2.0, Protocol 4, `.fleet` 2 и
+  `.presentatorpack` v1 сохранены. Подробности —
+  `docs/design/STAGE8_11_FIX6_PROGRESS.md`.
 - Пакет №6 FIX №6.3 завершает независимую групповую навигацию: Controller
   хранит только цель группы, Native Agent сообщают фактический слайд,
-  ClickIndex и ClickCount. Удалены `OperatorRuntime`, локальные ветки
+  ClickIndex и ClickCount. Удалён прежний обязательный `OperatorRuntime`,
+  локальные ветки
   `NavigationPlan`, локальные навигационные/медиа/Restore-подтверждения и
   создание локального участника; `LOCAL_TARGET` остаётся только маркером
   совместимости старых мероприятий. Agent сохраняет конечную цель

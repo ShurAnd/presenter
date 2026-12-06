@@ -93,6 +93,9 @@
   Recovery и Restore. FIX №6.3: независимая групповая навигация,
   последовательные анимации без потери конечной цели, защита от устаревших
   событий, удаление OperatorRuntime и безопасное обновление managed HWND.
+  FIX №6.4: ограниченная очередь шагов между слайдами, HWND только по COM,
+  независимый оконный runtime оператора для PPTX/PDF/изображений/видео,
+  единая опция и Hide/Show без завершения группы.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
