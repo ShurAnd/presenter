@@ -1,5 +1,6 @@
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
 use fleet::protocol::{
@@ -452,6 +453,18 @@ pub(crate) struct AgentShow {
     pending_scene_ack: Option<PendingSceneAck>,
     /// Локально закрытая фоновая сцена, о которой нужно сообщить Controller.
     scene_closed_notice: Option<(u64, SceneState)>,
+    /// Локальная карта анимаций, построенная по собственному проверенному
+    /// PPTX Agent. Не передаётся как телеметрия и не заменяет ClickCount.
+    animation_analysis: Option<std::sync::Arc<crate::pptx_analysis::PptxAnalysis>>,
+    animation_analysis_rx: Option<Receiver<(String, Result<crate::pptx_analysis::PptxAnalysis, String>)>>,
+    animation_analysis_sha: Option<String>,
+    /// Независимое COM-уточнение соседних слайдов (source=com_metadata).
+    animation_com: BTreeMap<u32, ppt::PptAnimationMetadata>,
+    animation_com_requested: std::collections::BTreeSet<u32>,
+    animation_com_inflight: Option<(u64, u32)>,
+    animation_com_seq: u64,
+    /// Последняя ревизия синхронизации для диагностики окна ±3.
+    animation_window_sha: Option<String>,
     /// Удалённый Close/сцена оставляют фон; локальный Escape возвращает
     /// управляющее окно Agent.
     keep_stage_after_close: bool,
@@ -1003,6 +1016,14 @@ impl AgentShow {
             scene_revision: 0,
             pending_scene_ack: None,
             scene_closed_notice: None,
+            animation_analysis: None,
+            animation_analysis_rx: None,
+            animation_analysis_sha: None,
+            animation_com: BTreeMap::new(),
+            animation_com_requested: std::collections::BTreeSet::new(),
+            animation_com_inflight: None,
+            animation_com_seq: 0,
+            animation_window_sha: None,
             keep_stage_after_close: false,
         }
     }
@@ -2819,6 +2840,7 @@ impl AgentShow {
             }
         }
         self.poll_resolve();
+        self.poll_animation_analysis();
         self.poll_media_status();
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -3468,13 +3490,15 @@ impl AgentShow {
             return;
         }
         let Some(path) = current.path.clone() else { return };
+        let sha256 = current.file.sha256.clone();
         let monitor = display::target("").map(|m| m.device).unwrap_or_default();
-        match self.host.open(gen, &path, false, &monitor, None, 0) {
+        match self.host.open_identified(gen, &path, false, &monitor, None, 0, &sha256) {
             Ok(()) => {
                 current.open_started = true;
                 current.phase = PptPhase::PreparingPowerPoint;
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
+                self.start_animation_analysis(&sha256, &path);
                 jlog!("[AgentShow] COM_OPEN show={gen}");
             }
             Err(error) => self.fail_current(format!("PowerPoint не запущен: {error}")),
@@ -3528,6 +3552,14 @@ impl AgentShow {
             }
             ppt::PptEvent::GotoCompleted { request_id, result } => {
                 self.goto_completed(gen, request_id, result);
+                return;
+            }
+            ppt::PptEvent::AnimationMetadata {
+                request_id,
+                slide,
+                result,
+            } => {
+                self.on_animation_metadata(gen, request_id, slide, result);
                 return;
             }
             _ => {}
@@ -3697,6 +3729,7 @@ impl AgentShow {
             | ppt::PptEvent::ActivateCompleted { .. }
             | ppt::PptEvent::VisibilityConfirmed { .. }
             | ppt::PptEvent::GotoCompleted { .. }
+            | ppt::PptEvent::AnimationMetadata { .. }
             | ppt::PptEvent::PreviewOpened { .. }
             | ppt::PptEvent::PreviewExported { .. }
             | ppt::PptEvent::PreviewClosed { .. } => {}
@@ -3780,9 +3813,192 @@ impl AgentShow {
             );
         }
         self.observe_chairman_position(self.status.current_slide);
+        self.schedule_agent_animation_prefetch();
         if self.goto_in_flight.is_none() {
             self.pump_sequence();
         }
+    }
+
+    /// Запустить одноразовый безопасный XML-анализ собственного проверенного
+    /// PPTX Agent. Тяжёлая работа выполняется в отдельном потоке и не задерживает
+    /// подтверждение передачи или открытие показа.
+    fn start_animation_analysis(&mut self, sha256: &str, path: &Path) {
+        if self.animation_analysis_sha.as_deref() == Some(sha256) {
+            jlog!(
+                "[AgentShow] AGENT_ANIMATION_ANALYSIS_CACHE_HIT sha={}",
+                &sha256[..sha256.len().min(12)]
+            );
+            return;
+        }
+        let sha = sha256.to_ascii_lowercase();
+        let path = path.to_path_buf();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let result = crate::pptx_analysis::analyze_pptx(&path);
+            let _ = tx.send((sha, result));
+        });
+        self.animation_analysis = None;
+        self.animation_analysis_sha = Some(sha256.to_ascii_lowercase());
+        self.animation_analysis_rx = Some(rx);
+        self.animation_com.clear();
+        self.animation_com_requested.clear();
+        self.animation_com_inflight = None;
+        self.animation_window_sha = None;
+        jlog!(
+            "[AgentShow] AGENT_ANIMATION_ANALYSIS_STARTED sha={}",
+            &sha256[..sha256.len().min(12)]
+        );
+    }
+
+    fn poll_animation_analysis(&mut self) {
+        let Some(rx) = self.animation_analysis_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((sha, result)) => {
+                self.animation_analysis_rx = None;
+                let current_sha = self
+                    .current
+                    .as_ref()
+                    .map(|current| current.file.sha256.to_ascii_lowercase());
+                if current_sha.as_deref() != Some(sha.as_str())
+                    && self.animation_analysis_sha.as_deref() != Some(sha.as_str())
+                {
+                    jlog!(
+                        "[AgentShow] AGENT_ANIMATION_ANALYSIS_STALE sha={}",
+                        &sha[..sha.len().min(12)]
+                    );
+                    return;
+                }
+                match result {
+                    Ok(analysis) => {
+                        jlog!(
+                            "[AgentShow] AGENT_ANIMATION_ANALYSIS_READY sha={} slides={} animations={}",
+                            &sha[..sha.len().min(12)],
+                            analysis.slide_count,
+                            analysis.animation_slides.len()
+                        );
+                        self.animation_analysis =
+                            Some(std::sync::Arc::new(analysis));
+                        self.schedule_agent_animation_prefetch();
+                    }
+                    Err(error) => {
+                        jlog!(
+                            "[AgentShow] AGENT_ANIMATION_ANALYSIS_UNAVAILABLE sha={} error={error}",
+                            &sha[..sha.len().min(12)]
+                        );
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.animation_analysis_rx = None;
+                jlog!("[AgentShow] AGENT_ANIMATION_ANALYSIS_WORKER_DOWN");
+            }
+        }
+    }
+
+    /// Один низкоприоритетный COM-запрос из окна ±3 через существующий worker.
+    /// Полноэкранный режим, Z-order и текущий слайд не меняются.
+    fn schedule_agent_animation_prefetch(&mut self) {
+        if self.animation_com_inflight.is_some() {
+            return;
+        }
+        let Some(current) = self.current.as_ref() else { return };
+        if current.kind != MaterialKind::PowerPoint
+            || current.display_mode != DisplayMode::Native
+            || current.closing
+            || current.com_gen == 0
+        {
+            return;
+        }
+        let Some(slide) = self.status.current_slide else { return };
+        let total = self
+            .status
+            .total_slides
+            .or_else(|| self.animation_analysis.as_ref().map(|map| map.slide_count as u32))
+            .unwrap_or(slide);
+        if total == 0 {
+            return;
+        }
+        let first = slide.saturating_sub(3).max(1);
+        let last = slide.saturating_add(3).min(total);
+        let mut window: Vec<u32> = (first..=last).collect();
+        window.sort_by_key(|candidate| candidate.abs_diff(slide));
+        let Some(candidate) = window
+            .into_iter()
+            .find(|candidate| !self.animation_com_requested.contains(candidate))
+        else {
+            return;
+        };
+        let request_id = self.animation_com_seq.saturating_add(1);
+        match self
+            .host
+            .animation_metadata(current.com_gen, request_id, candidate)
+        {
+            Ok(()) => {
+                self.animation_com_seq = request_id;
+                self.animation_com_requested.insert(candidate);
+                self.animation_com_inflight = Some((request_id, candidate));
+                jlog!(
+                    "[AgentShow] AGENT_ANIMATION_PREFETCH_STARTED slide={candidate} current={slide} source=com_metadata request={request_id}"
+                );
+            }
+            Err(error) => {
+                self.animation_com_requested.insert(candidate);
+                jlog!(
+                    "[AgentShow] AGENT_ANIMATION_PREFETCH_UNAVAILABLE slide={candidate} source=com_metadata error={error}"
+                );
+            }
+        }
+    }
+
+    fn on_animation_metadata(
+        &mut self,
+        gen: u64,
+        request_id: u64,
+        slide: u32,
+        result: Result<ppt::PptAnimationMetadata, String>,
+    ) {
+        if self.animation_com_inflight != Some((request_id, slide))
+            || self
+                .current
+                .as_ref()
+                .is_none_or(|current| current.com_gen != gen)
+        {
+            jlog!(
+                "[AgentShow] AGENT_ANIMATION_PREFETCH_STALE gen={gen} request={request_id} slide={slide}"
+            );
+            return;
+        }
+        self.animation_com_inflight = None;
+        match result {
+            Ok(metadata) => {
+                let com_steps = metadata.estimated_navigation_steps();
+                let xml_steps = self
+                    .animation_analysis
+                    .as_ref()
+                    .and_then(|analysis| analysis.slide_animation(slide))
+                    .and_then(|info| info.navigation_steps());
+                if let (Some(xml), Some(com)) = (xml_steps, com_steps) {
+                    if xml != com {
+                        jlog!(
+                            "[AgentShow] AGENT_ANIMATION_METADATA_CONFLICT slide={slide} xml={xml} com_metadata={com} action=keep_runtime_final"
+                        );
+                    }
+                }
+                self.animation_com.insert(slide, metadata);
+                jlog!(
+                    "[AgentShow] AGENT_ANIMATION_PREFETCH_COMPLETED slide={slide} source=com_metadata steps={com_steps:?}"
+                );
+            }
+            Err(error) => {
+                jlog!(
+                    "[AgentShow] AGENT_ANIMATION_PREFETCH_UNAVAILABLE slide={slide} source=com_metadata error={error}"
+                );
+            }
+        }
+        self.schedule_agent_animation_prefetch();
     }
 
     fn media_protocol_list(media: &[ppt::Media]) -> Vec<MediaObjectStatus> {
@@ -4601,6 +4817,48 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = tx.send(Ok(PathBuf::from("C:\\agent-cache\\deck.pptx")));
         rx
+    }
+
+    #[test]
+    fn agent_animation_analysis_is_bound_to_verified_sha() {
+        let mut show = empty_show();
+        let file = file("agent-map.pptx", 'a');
+        let sha = file.sha256.clone();
+        show.current = Some(AgentPresentation::new(
+            1,
+            10,
+            1,
+            MaterialKind::PowerPoint,
+            file,
+            false,
+        ));
+        show.animation_analysis_sha = Some(sha.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        show.animation_analysis_rx = Some(rx);
+        let analysis = crate::pptx_analysis::PptxAnalysis {
+            slide_count: 4,
+            animation_slides: [2u32].into_iter().collect(),
+            ..Default::default()
+        };
+        tx.send((sha.clone(), Ok(analysis))).unwrap();
+        show.poll_animation_analysis();
+        let ready = show.animation_analysis.as_ref().expect("карта принята");
+        assert_eq!(ready.slide_count, 4);
+        assert!(ready.animation_slides.contains(&2));
+
+        // Запоздавший анализ другого SHA не заменяет текущую карту.
+        let (tx, rx) = std::sync::mpsc::channel();
+        show.animation_analysis_rx = Some(rx);
+        tx.send((
+            "b".repeat(64),
+            Ok(crate::pptx_analysis::PptxAnalysis {
+                slide_count: 99,
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+        show.poll_animation_analysis();
+        assert_eq!(show.animation_analysis.as_ref().unwrap().slide_count, 4);
     }
 
     fn test_open(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {

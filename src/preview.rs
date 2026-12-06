@@ -296,6 +296,9 @@ pub enum PreviewAction {
         generation: u64,
         request_id: u64,
         path: PathBuf,
+        /// Подтверждённый SHA-256 материала: идентичность содержимого, а не
+        /// только путь временного снимка или оригинала.
+        sha256: String,
     },
     /// Экспортировать слайд через COM в временный файл выбранного формата.
     Export {
@@ -873,6 +876,24 @@ impl PreviewEngine {
         self.material.as_ref()
     }
 
+    /// Локальный показ того же материала закрыл собственный документ
+    /// предпросмотра в COM-мосте. Материал, диск и GPU-текстуры сохраняются;
+    /// меняется только поколение физического документа, чтобы следующий Open
+    /// заимствовал активный показ и не публиковал запоздавшие результаты.
+    pub fn rebind_document_for_active_show(&mut self) -> bool {
+        if self.material.is_none() {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.document = None;
+        self.open = OpenState::Idle;
+        self.export_inflight = None;
+        self.close_error = None;
+        self.defer_optional_exports = false;
+        self.defer_logged = false;
+        true
+    }
+
     pub fn target_slide(&self) -> Option<u32> {
         self.material.as_ref().map(|_| self.target_slide)
     }
@@ -1421,9 +1442,17 @@ impl PreviewEngine {
                     self.open = OpenState::Unavailable(error.clone());
                     self.last_error = Some(error.clone());
                     if let Some(key) = self.key_for(self.target_slide, LARGE_SIZE) {
-                        self.states.insert(key, PreviewState::Unavailable(error.clone()));
+                        if !matches!(self.states.get(&key), Some(PreviewState::Ready)) {
+                            self.states.insert(key, PreviewState::Unavailable(error.clone()));
+                        }
                     }
                     for key in self.requests.keys() {
+                        // Временная ошибка Open не должна уничтожать уже
+                        // готовые миниатюры и их GPU-текстуры. Недоступным
+                        // помечается только незавершённый запрос.
+                        if matches!(self.states.get(key), Some(PreviewState::Ready)) {
+                            continue;
+                        }
                         self.states
                             .insert(key.clone(), PreviewState::Unavailable(error.clone()));
                     }
@@ -2137,10 +2166,14 @@ impl PreviewEngine {
             }
             let generation = self.generation;
             let request_id = self.next_request_id();
-            let path = self.material.as_ref().map(|m| m.path.clone()).unwrap_or_default();
+            let (path, sha256) = self
+                .material
+                .as_ref()
+                .map(|material| (material.path.clone(), material.sha256.clone()))
+                .unwrap_or_default();
             self.document = Some(PreviewDocument::Opening { generation, request_id, sent_at: now });
             self.open = OpenState::Queued;
-            actions.push(PreviewAction::Open { generation, request_id, path });
+            actions.push(PreviewAction::Open { generation, request_id, path, sha256 });
             return actions;
         }
 
@@ -3686,6 +3719,27 @@ mod tests {
     }
 
     #[test]
+    fn active_show_rebind_keeps_material_states_and_textures() {
+        let mut engine = test_engine("rebind");
+        let generation = open(&mut engine, &sha('a'), 10);
+        let key = engine.current_key().unwrap();
+        let ctx = Context::default();
+        assert!(engine.insert_texture(&ctx, key.clone(), image()));
+        engine.states.insert(key.clone(), PreviewState::Ready);
+        let material = engine.material().cloned().unwrap();
+        assert!(engine.rebind_document_for_active_show());
+        assert_eq!(engine.material(), Some(&material), "материал и SHA не меняются");
+        assert_ne!(engine.generation, generation, "поколение документа обновлено");
+        assert!(engine.document.is_none());
+        assert!(engine.textures.contains_key(&key), "GPU-текстура сохраняется");
+        assert_eq!(engine.state(&key), PreviewState::Ready, "готовая миниатюра сохраняется");
+        assert!(matches!(
+            engine.tick().into_iter().next(),
+            Some(PreviewAction::Open { .. })
+        ));
+    }
+
+    #[test]
     fn changed_material_sha_creates_a_new_key_and_export() {
         let mut engine = test_engine("sha");
         let ctx = Context::default();
@@ -3886,6 +3940,40 @@ mod tests {
             matches!(next, PreviewAction::Export { .. }),
             "ошибка одного слайда не останавливает очередь"
         );
+    }
+
+    #[test]
+    fn temporary_open_error_keeps_ready_thumbnails_and_textures() {
+        let mut engine = test_engine("open-error-retains");
+        let generation = open(&mut engine, &sha('a'), 10);
+        let key = engine.current_key().unwrap();
+        let ctx = Context::default();
+        assert!(engine.insert_texture(&ctx, key.clone(), image()));
+        engine.states.insert(key.clone(), PreviewState::Ready);
+        engine.requests.insert(
+            key.clone(),
+            RequestMeta {
+                priority: PreviewPriority::Thumbnail,
+                seq: 0,
+            },
+        );
+        let request_id = engine.next_request_id();
+        engine.document = Some(PreviewDocument::Opening {
+            generation,
+            request_id,
+            sent_at: Instant::now(),
+        });
+        engine.on_open(
+            generation,
+            request_id,
+            Err("временная занятость COM".into()),
+        );
+        assert_eq!(
+            engine.state(&key),
+            PreviewState::Ready,
+            "готовая миниатюра не переводится в Unavailable"
+        );
+        assert!(engine.textures.contains_key(&key), "текстура сохраняется");
     }
 
     #[test]

@@ -1786,6 +1786,7 @@ impl App {
                                 | ppt::PptEvent::ActivateCompleted { .. }
                                 | ppt::PptEvent::VisibilityConfirmed { .. }
                                 | ppt::PptEvent::GotoCompleted { .. }
+                                | ppt::PptEvent::AnimationMetadata { .. }
                         );
                         match ev {
                             ppt::PptEvent::Telemetry { .. } => {}
@@ -2005,6 +2006,15 @@ impl App {
                                     jlog!("[PptRuntime] REATTACH_BLOCKED gen={gen} event=GotoCompleted request={request_id}");
                                     continue;
                                 }
+                            }
+                            ppt::PptEvent::AnimationMetadata {
+                                request_id,
+                                slide,
+                                result,
+                            } => {
+                                self.operator_runtime_on_animation_metadata(
+                                    gen, request_id, slide, result,
+                                );
                             }
                             ppt::PptEvent::Closed => {
                                 jlog!("[PptLaunch] gen={gen} CloseCompleted");

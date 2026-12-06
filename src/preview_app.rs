@@ -435,7 +435,7 @@ impl App {
     pub(crate) fn preview_dispatch(&mut self, ctx: &egui::Context, actions: Vec<PreviewAction>) {
         for action in actions {
             match action {
-                PreviewAction::Open { generation, request_id, path } => {
+                PreviewAction::Open { generation, request_id, path, sha256 } => {
                     let kind = self
                         .preview
                         .material()
@@ -458,7 +458,10 @@ impl App {
                         Some(crate::material::MaterialKind::Pdf) => {
                             self.pdf_preview.open(generation, request_id, path)
                         }
-                        _ => self.ppt.host.preview_open(generation, request_id, &path),
+                        _ => self
+                            .ppt
+                            .host
+                            .preview_open(generation, request_id, &path, &sha256),
                     };
                     if let Err(error) = result {
                         self.preview.on_open(generation, request_id, Err(error));
@@ -614,6 +617,35 @@ impl App {
             return;
         }
         let (name, path) = (item.name.clone(), item.src.clone());
+        // Запуск уже подготовленного материала не является сменой источника:
+        // сохраняем PreviewEngine, диск/GPU-текстуры и готовые миниатюры.
+        let reuse_verified = self.preview_verified.as_ref().is_some_and(|verified| {
+            verified.source_path == path
+                && preview_material_fingerprint(&path) == verified.source_fingerprint
+                && preview_material_fingerprint(&verified.path) == Some(verified.fingerprint)
+                && self.preview.material().is_some_and(|material| {
+                    material.sha256.eq_ignore_ascii_case(&verified.sha256)
+                        && material.path == verified.path
+                })
+        });
+        if reuse_verified {
+            self.preview_selected = Some(id);
+            self.preview_material_error = None;
+            if let Some(target) = self
+                .show_control
+                .active()
+                .and_then(|active| active.target_slide.index())
+            {
+                self.preview.set_target(target);
+            }
+            crate::jlog!(
+                "[Preview] PREVIEW_REUSED_ON_LAUNCH item={id} sha={}",
+                self.preview_verified
+                    .as_ref()
+                    .map_or("", |verified| verified.sha256.as_str())
+            );
+            return;
+        }
         self.preview_selected = Some(id);
         self.preview_material_error = None;
         if self.show_control.active().is_none() {
@@ -1432,6 +1464,32 @@ mod tests {
         assert!(!app.preview_invalidate_changed_material());
         assert!(app.preview.material().is_some_and(|m| m.path == snapshot));
         assert!(app.show_control.active().is_some());
+    }
+
+    #[test]
+    fn launching_verified_material_reuses_snapshot_and_textures() {
+        let path = temp_file("relaunch.pptx", b"same content");
+        let sha = sha_of(&path);
+        let snapshot = make_snapshot(&path, "relaunch");
+        let fingerprint = preview_material_fingerprint(&snapshot).unwrap();
+        let source_fingerprint = preview_material_fingerprint(&path);
+        let (mut app, id) = app_with_item("relaunch.pptx", &path);
+        app.preview_selected = Some(id);
+        app.preview_snapshot = Some(snapshot.clone());
+        app.preview_verified = Some(PreviewVerified {
+            sha256: sha.clone(),
+            source_path: path.clone(),
+            path: snapshot.clone(),
+            fingerprint,
+            source_fingerprint,
+        });
+        app.preview.select_material(&sha, "relaunch.pptx", &snapshot);
+        // Запуск уже выбранного материала не создаёт новую проверку/снимок.
+        app.preview_select_item(id);
+        assert!(app.preview_hash.is_none(), "повторный снимок не создаётся");
+        assert_eq!(app.preview.material().map(|m| m.path.clone()), Some(snapshot));
+        assert_eq!(app.preview.material().map(|m| m.sha256.clone()), Some(sha));
+        assert_eq!(app.preview_selected, Some(id));
     }
 
     #[test]

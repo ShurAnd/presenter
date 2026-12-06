@@ -299,7 +299,7 @@ fn run_preview_case(
     use std::sync::atomic::AtomicBool;
     let before = crate::fleet::transfer::sha256_file_cancellable(fixture, &AtomicBool::new(false))
         .expect("source hash before preview");
-    host.preview_open(generation, open_request, fixture)
+    host.preview_open(generation, open_request, fixture, &before)
         .expect("preview open must be posted");
     let mut opened = None;
     let until = Instant::now() + Duration::from_secs(30);
@@ -405,7 +405,7 @@ fn stage5_2_native_preview_waits_for_active_local_show() {
     host.open(SHOW, &fixture, true, "", None, 480).expect("show open");
     await_event(&rx, SHOW, "local Ready(3)", |event| matches!(event, PptEvent::Ready(3, _)));
 
-    host.preview_open(5211, 1, &fixture).expect("preview request");
+    host.preview_open(5211, 1, &fixture, "").expect("preview request");
     let mut deferred = false;
     let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until && !deferred {
@@ -485,6 +485,7 @@ fn event_label(event: &PptEvent) -> &'static str {
         PptEvent::ActivateCompleted { .. } => "ActivateCompleted",
         PptEvent::VisibilityConfirmed { .. } => "VisibilityConfirmed",
         PptEvent::GotoCompleted { .. } => "GotoCompleted",
+        PptEvent::AnimationMetadata { .. } => "AnimationMetadata",
         PptEvent::PreviewOpened { .. } => "PreviewOpened",
         PptEvent::PreviewExported { .. } => "PreviewExported",
         PptEvent::PreviewClosed { .. } => "PreviewClosed",
@@ -731,8 +732,8 @@ fn drive_preview_until_ready(
         }
         for action in actions {
             match action {
-                PreviewAction::Open { generation: gen, request_id, path } => {
-                    host.preview_open(gen, request_id, &path).unwrap();
+                PreviewAction::Open { generation: gen, request_id, path, sha256 } => {
+                    host.preview_open(gen, request_id, &path, &sha256).unwrap();
                     let event = wait_preview_event(rx, gen, "PreviewOpened");
                     match event {
                         PptEvent::PreviewOpened { request_id: actual, result } => {
@@ -859,7 +860,7 @@ fn stage5_2_native_preview_attaches_user_document_without_closing_it() {
     let (tx, rx) = mpsc::channel();
     let host = Host::new(move |sid, event| { let _ = tx.send((sid, event)); });
     const GEN: u64 = 5301;
-    host.preview_open(GEN, 1, &fixture).expect("preview attach must be posted");
+    host.preview_open(GEN, 1, &fixture, "").expect("preview attach must be posted");
     let mut opened = false;
     let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until && !opened {
@@ -930,7 +931,7 @@ fn stage5_2_native_preview_rapid_a_b_a() {
     for (round, fixture, slides) in [(1u64, &a, 3usize), (2, &b, 5), (3, &a, 3)] {
         let open_request = request;
         request += 1;
-        host.preview_open(round, open_request, fixture).expect("preview open");
+        host.preview_open(round, open_request, fixture, "").expect("preview open");
         let mut opened = false;
         let until = Instant::now() + Duration::from_secs(30);
         while Instant::now() < until && !opened {
@@ -989,7 +990,7 @@ fn stage5_2_native_preview_shutdown_with_active_document() {
     let (tx, rx) = mpsc::channel();
     let host = Host::new(move |sid, event| { let _ = tx.send((sid, event)); });
     const GEN: u64 = 5401;
-    host.preview_open(GEN, 1, &fixture).expect("preview open");
+    host.preview_open(GEN, 1, &fixture, "").expect("preview open");
     let mut opened = false;
     let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until && !opened {
@@ -1026,7 +1027,7 @@ fn stage5_2_native_preview_large_deck_navigation() {
         "presentator_stage5_2_large_nav_{}_{}", std::process::id(), now_ms()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    host.preview_open(GEN, 1, &path).expect("open");
+    host.preview_open(GEN, 1, &path, "").expect("open");
     let mut request = 2u64;
     let mut opened = false;
     let until = Instant::now() + Duration::from_secs(30);

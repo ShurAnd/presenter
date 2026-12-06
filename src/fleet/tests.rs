@@ -2625,8 +2625,8 @@ fn drive_raster_native_actions(
     use crate::preview::PreviewAction;
     for action in engine.tick() {
         match action {
-            PreviewAction::Open { generation, request_id, path } => {
-                host.preview_open(generation, request_id, &path).unwrap();
+            PreviewAction::Open { generation, request_id, path, sha256 } => {
+                host.preview_open(generation, request_id, &path, &sha256).unwrap();
                 match wait_raster_native_event(rx, generation) {
                     PptEvent::PreviewOpened { request_id: actual, result } => {
                         assert_eq!(actual, request_id);

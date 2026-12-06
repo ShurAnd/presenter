@@ -10,6 +10,36 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+/// Метаданные анимаций слайда, прочитанные через объектную модель уже
+/// открытого управляемого документа. Это отдельный источник (`com_metadata`),
+/// а не повторное чтение XML и не подтверждённая телеметрия показа.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PptAnimationMetadata {
+    pub slide: u32,
+    /// `Slide.TimeLine.MainSequence.Count` — число эффектов, не шагов Next.
+    pub main_sequence_count: Option<u32>,
+    /// `Slide.TimeLine.InteractiveSequences.Count`.
+    pub interactive_sequence_count: Option<u32>,
+    /// Эффекты с `Timing.TriggerType = 1` (по щелчку на странице).
+    pub on_page_click: Option<u32>,
+    /// Эффекты с `TriggerType = 2` (с предыдущим).
+    pub with_previous: Option<u32>,
+    /// Эффекты с `TriggerType = 3` (после предыдущего).
+    pub after_previous: Option<u32>,
+    /// Эффекты с `TriggerType = 4` (по щелчку на фигуре).
+    pub shape_click: Option<u32>,
+    /// Суммарная длительность эффектов (мс), если COM её сообщил.
+    pub duration_ms: Option<u64>,
+}
+
+impl PptAnimationMetadata {
+    /// Оценка числа пользовательских шагов Next. Не является подтверждённым
+    /// ClickCount: MainSequence.Count считает эффекты, а не клики.
+    pub fn estimated_navigation_steps(&self) -> Option<u32> {
+        self.on_page_click
+    }
+}
+
 pub enum PptEvent {
     /// Показ запущен; число слайдов и дескриптор окна слайд-шоу (0 — неизвестен).
     Ready(usize, isize),
@@ -67,6 +97,13 @@ pub enum PptEvent {
     },
     /// Вызов COM GotoSlide завершился; только после этого ожидание снимается.
     GotoCompleted { request_id: u64, result: Result<(), String> },
+    /// Независимое уточнение анимационных метаданных соседнего слайда через
+    /// объектную модель PowerPoint. Не меняет текущий слайд и видимость.
+    AnimationMetadata {
+        request_id: u64,
+        slide: u32,
+        result: Result<PptAnimationMetadata, String>
+    },
     /// Документ открыт без слайд-шоу для предпросмотра оператора.
     /// `(слайдов, ширина в пунктах, высота в пунктах)`.
     PreviewOpened { request_id: u64, result: Result<(usize, f64, f64), String> },
@@ -347,6 +384,9 @@ enum Req {
         /// Только операторский standalone/group runtime разрешает скрывать
         /// служебные рамки принадлежащего нам PowerPoint.
         operator_auxiliary: bool,
+        operator_cursor: bool,
+        /// Подтверждённый SHA-256 открываемого материала.
+        sha256: String,
     },
     Next,
     Prev,
@@ -383,7 +423,13 @@ enum Req {
     /// Сохранить слайд крупной картинкой: слайд, ширина, файл.
     Zoom(usize, u32, PathBuf),
     /// Открыть документ для предпросмотра без запуска слайд-шоу.
-    PreviewOpen { generation: u64, request_id: u64, path: PathBuf },
+    PreviewOpen {
+        generation: u64,
+        request_id: u64,
+        path: PathBuf,
+        /// Подтверждённый SHA-256 запрошенного материала.
+        sha256: String,
+    },
     /// Экспортировать слайд предпросмотра в файл; поколение проверяется мостом.
     PreviewExport {
         generation: u64,
@@ -403,6 +449,9 @@ enum Req {
     /// Периодический опрос фактического состояния медиа текущего слайда.
     MediaPoll,
     Close(u64),
+    /// Низкоприоритетное чтение метаданных анимаций соседнего слайда через
+    /// уже открытый управляемый документ. Текущий слайд не меняется.
+    AnimationMetadata { gen: u64, request_id: u64, slide: u32 },
     /// Ограниченное восстановление после неизвестного состояния документа:
     /// повторно найти управляемый документ по пути и безопасно отпустить runtime.
     Recover { gen: u64, path: PathBuf },
@@ -1022,7 +1071,10 @@ fn pick_unique_candidate(
         _ if prefer_visible => {
             let visible: Vec<&&WindowSnapshot> =
                 candidates.iter().filter(|candidate| candidate.visible).collect();
-            (visible.len() == 1).then_some(visible[0].hwnd)
+            match visible.as_slice() {
+                [only] => Some(only.hwnd),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -1387,29 +1439,32 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn preview_borrow_requires_same_document_path() {
+    fn operator_cursor_policy_does_not_hide_pointer() {
+        use super::cursor_pointer_type;
+        assert_eq!(cursor_pointer_type(true, false), 4, "оператор всегда видит курсор");
+        assert_eq!(cursor_pointer_type(true, true), 4);
+        assert_eq!(cursor_pointer_type(false, true), 4, "Classic настройка сохранена");
+        assert_eq!(cursor_pointer_type(false, false), 3, "Agent/Classic скрывают по настройке");
+    }
+
+    #[test]
+    fn preview_borrow_requires_matching_verified_sha_not_path() {
         use super::preview_can_borrow_active;
-        use std::path::{Path, PathBuf};
-        let active = PathBuf::from("C:\\materials\\A.pptx");
-        assert!(preview_can_borrow_active(
-            Some(&active),
-            Path::new("C:\\materials\\A.pptx")
-        ));
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        // Оригинал и проверенная временная копия: разные пути, одно содержимое.
+        assert!(preview_can_borrow_active(Some(&a), &a));
         assert!(
-            !preview_can_borrow_active(
-                Some(&active),
-                Path::new("C:\\materials\\B.pptx")
-            ),
+            !preview_can_borrow_active(Some(&a), &b),
             "другой материал не заимствует активный COM-документ"
         );
         assert!(
-            !preview_can_borrow_active(
-                Some(&active),
-                Path::new("D:\\other\\A.pptx")
-            ),
-            "одинаковое имя в другом каталоге не доказательство"
+            !preview_can_borrow_active(Some(&a), ""),
+            "без подтверждённого SHA-256 путь не является доказательством"
         );
-        assert!(!preview_can_borrow_active(None, Path::new("A.pptx")));
+        assert!(!preview_can_borrow_active(None, &a));
+        // Разные файлы с одним именем/путём различаются по SHA-256.
+        assert!(!preview_can_borrow_active(Some(&b), &a));
     }
 
     #[test]
@@ -1545,6 +1600,27 @@ mod slideshow_handle_tests {
             pick_unique_candidate(&tie, true),
             None,
             "равные видимые кандидаты не угадываются"
+        );
+        // Пустой список и список без видимых окон не должны индексироваться.
+        assert_eq!(pick_unique_candidate(&[], true), None, "пустой список безопасен");
+        let d = snapshot(33, "screenClass", "", false, 33, (0, 0, 320, 180));
+        let hidden = vec![&b, &d];
+        assert_eq!(
+            pick_unique_candidate(&hidden, true),
+            None,
+            "несколько скрытых кандидатов недостаточны"
+        );
+        let duplicate_visible = vec![&a, &c, &b];
+        assert_eq!(
+            pick_unique_candidate(&duplicate_visible, true),
+            None,
+            "несколько видимых кандидатов остаются неоднозначными"
+        );
+        let one_visible = vec![&a, &b, &d];
+        assert_eq!(
+            pick_unique_candidate(&one_visible, true),
+            Some(30),
+            "единственное видимое окно среди проверенных кандидатов допустимо"
         );
     }
 
@@ -2376,6 +2452,9 @@ pub struct Host {
     on_event: Callback,
     /// Курсор в слайд-шоу виден при движении («Показать курсор»).
     cursor: AtomicBool,
+    /// Активен операторский показ: его указатель всегда видим независимо от
+    /// демонстрационной настройки Classic/Agent.
+    operator_mode: Arc<AtomicBool>,
     pid: Arc<AtomicU32>,
     pid_created: Arc<AtomicU64>,
     pid_owned: Arc<AtomicBool>,
@@ -2766,10 +2845,22 @@ fn preview_close_matches_request(request_gen: u64, doc_gen: u64, has_doc: bool) 
 /// Предпросмотр может заимствовать активный COM-документ только если запрошен
 /// тот же материал. Имя файла и число слайдов сами по себе не доказательство.
 #[cfg(any(windows, test))]
-fn preview_can_borrow_active(active: Option<&Path>, requested: &Path) -> bool {
-    active
-        .and_then(Path::to_str)
-        .is_some_and(|active| same_presentation_path(active, requested))
+/// Фактический PointerType: 4 — видимый указатель, 3 — всегда скрыт.
+/// Операторское окно всегда использует видимый указатель и не наследует
+/// демонстрационную настройку Classic/Agent.
+fn cursor_pointer_type(operator_mode: bool, configured_visible: bool) -> i32 {
+    if operator_mode || configured_visible { 4 } else { 3 }
+}
+
+fn preview_can_borrow_active(active_sha256: Option<&str>, requested_sha256: &str) -> bool {    // Путь оригинала и проверенной временной копии может различаться. Общая
+    // идентичность содержимого — подтверждённый SHA-256, а не имя файла.
+    // Без SHA-256 заимствование запрещено: путь сам по себе не доказывает,
+    // что открыт именно запрошенный материал.
+    !requested_sha256.is_empty()
+        && active_sha256.is_some_and(|active| {
+            active.len() == requested_sha256.len()
+                && active.eq_ignore_ascii_case(requested_sha256)
+        })
 }
 
 fn same_presentation_path(left: &str, right: &Path) -> bool {
@@ -3163,6 +3254,7 @@ impl Host {
             epoch: AtomicU64::new(0),
             on_event,
             cursor: AtomicBool::new(false),
+            operator_mode: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(AtomicU32::new(0)),
             pid_created: Arc::new(AtomicU64::new(0)),
             pid_owned: Arc::new(AtomicBool::new(false)),
@@ -3321,10 +3413,21 @@ impl Host {
     /// `monitor` — системное имя монитора для показа (пусто — как настроено в PowerPoint).
     /// `slides` — папка, куда во время показа сохранить слайды картинками шириной `width` (превью).
     pub fn open(&self, sid: u64, src: &Path, windowed: bool, monitor: &str, slides: Option<&Path>, width: u32) -> Result<(), String> {
+        self.open_identified(sid, src, windowed, monitor, slides, width, "")
+    }
+
+    /// Открыть показ с подтверждённой идентичностью содержимого. SHA-256
+    /// используется только для проверки заимствования документа предпросмотром;
+    /// пустое значение сохраняет совместимость старых вызовов.
+    pub fn open_identified(&self, sid: u64, src: &Path, windowed: bool, monitor: &str, slides: Option<&Path>, width: u32, sha256: &str) -> Result<(), String> {
         self.ensure()?;
+        self.operator_mode.store(false, Ordering::SeqCst);
         self.current.store(sid, Ordering::SeqCst);
         // Мост мог перезапуститься — режим указателя напоминаем перед каждым показом.
-        self.post(Req::Cursor(if self.cursor.load(Ordering::SeqCst) { 4 } else { 3 }));
+        self.post(Req::Cursor(cursor_pointer_type(
+            self.operator_mode.load(Ordering::SeqCst),
+            self.cursor.load(Ordering::SeqCst),
+        )));
         self.post_priority(Req::Open {
             sid,
             path: src.to_path_buf(),
@@ -3333,6 +3436,8 @@ impl Host {
             slides: slides.map(Path::to_path_buf),
             width,
             operator_auxiliary: false,
+            operator_cursor: false,
+            sha256: sha256.to_string(),
         });
         Ok(())
     }
@@ -3347,10 +3452,12 @@ impl Host {
         monitor: &str,
         slides: Option<&Path>,
         width: u32,
+        sha256: &str,
     ) -> Result<(), String> {
         self.ensure()?;
+        self.operator_mode.store(true, Ordering::SeqCst);
         self.current.store(sid, Ordering::SeqCst);
-        self.post(Req::Cursor(if self.cursor.load(Ordering::SeqCst) { 4 } else { 3 }));
+        self.post(Req::Cursor(4));
         self.post_priority(Req::Open {
             sid,
             path: src.to_path_buf(),
@@ -3359,6 +3466,8 @@ impl Host {
             slides: slides.map(Path::to_path_buf),
             width,
             operator_auxiliary: true,
+            operator_cursor: true,
+            sha256: sha256.to_string(),
         });
         Ok(())
     }
@@ -3442,11 +3551,27 @@ impl Host {
         })
     }
 
+    /// Запросить метаданные анимаций слайда через существующий COM worker.
+    /// Запрос не переходит на слайд, не показывает и не активирует PowerPoint.
+    pub fn animation_metadata(&self, gen: u64, request_id: u64, slide: u32) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже заменён или закрыт".into());
+        }
+        self.post_checked(Req::AnimationMetadata { gen, request_id, slide })
+            .map_err(|e| format!("{e} (request {request_id})"))
+    }
+
     /// Курсор в слайд-шоу: `true` — стрелка при движении мыши (PowerPoint прячет её сам),
     /// `false` — всегда скрыт. Действует сразу и на следующие показы.
     pub fn set_cursor(&self, on: bool) {
         self.cursor.store(on, Ordering::SeqCst);
-        self.post(Req::Cursor(if on { 4 } else { 3 }));
+        // Операторский показ не скрывает указатель общей демонстрационной
+        // настройкой: она остаётся сохранённой для Classic/Agent.
+        let pointer = cursor_pointer_type(
+            self.operator_mode.load(Ordering::SeqCst),
+            on,
+        );
+        self.post(Req::Cursor(pointer));
     }
 
     /// Видео на слайде: `action` — `play`, `pause` или `stop`; `id` — номер фигуры (`Media::id`).
@@ -3489,9 +3614,14 @@ impl Host {
     /// Открыть документ для предпросмотра оператора без запуска слайд-шоу.
     /// Документ открывается только для чтения и без окна; готовность —
     /// `PptEvent::PreviewOpened` с тем же `request_id` (его выдаёт движок).
-    pub fn preview_open(&self, generation: u64, request_id: u64, path: &Path) -> Result<(), String> {
+    pub fn preview_open(&self, generation: u64, request_id: u64, path: &Path, sha256: &str) -> Result<(), String> {
         self.ensure()?;
-        self.post_checked(Req::PreviewOpen { generation, request_id, path: path.to_path_buf() })
+        self.post_checked(Req::PreviewOpen {
+            generation,
+            request_id,
+            path: path.to_path_buf(),
+            sha256: sha256.to_string(),
+        })
             .map_err(|e| format!("{e} (request {request_id})"))
     }
 
@@ -4255,6 +4385,8 @@ mod bridge {
         /// Полный путь управляемого документа: по нему документ ищется заново
         /// после потери COM-ссылки, без захвата чужих презентаций.
         doc_path: Option<PathBuf>,
+        /// Подтверждённый SHA-256 содержимого управляемого документа.
+        doc_sha256: Option<String>,
         doc_name: String,
         poll_failures: u8,
         poll_state: PollState,
@@ -4284,6 +4416,8 @@ mod bridge {
         /// Разрешение скрывать служебные рамки PowerPoint только для текущего
         /// операторского показа, а не для Agent/Classic.
         operator_auxiliary: bool,
+        /// Операторский показ всегда использует видимый указатель.
+        operator_cursor: bool,
         /// Документ предпросмотра оператора: отдельно от показа (`pres`/`win`).
         preview: Option<Disp>,
         preview_generation: u64,
@@ -4314,6 +4448,7 @@ mod bridge {
                 pres: None,
                 win: None,
                 doc_path: None,
+                doc_sha256: None,
                 doc_name: String::new(),
                 poll_failures: 0,
                 poll_state: PollState::Healthy,
@@ -4334,6 +4469,7 @@ mod bridge {
                 telemetry_seq: 0,
                 pre_run_windows: Vec::new(),
                 operator_auxiliary: false,
+                operator_cursor: false,
                 preview: None,
                 preview_generation: 0,
                 preview_total: 0,
@@ -4740,6 +4876,128 @@ mod bridge {
             );
         }
 
+        /// Чтение метаданных анимаций соседнего слайда через объектную модель
+        /// уже открытого документа. Никаких `GotoSlide`, `Run`, `Activate` или
+        /// изменения видимости; используется существующий COM worker.
+        fn animation_metadata(&mut self, gen: u64, request_id: u64, slide: u32) {
+            let received = Instant::now();
+            let host_current = self.ctx.current.load(Ordering::SeqCst);
+            let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
+                Err("устаревший запрос метаданных анимаций".to_string())
+            } else if self.win.is_none() {
+                Err("показ PowerPoint не активен".to_string())
+            } else {
+                self.read_animation_metadata(slide)
+            };
+            let source = if result.is_ok() { "com_metadata" } else { "unavailable" };
+            if result.is_ok() {
+                crate::jlog!(
+                    "[PptRuntime] PPT_ANIMATION_PREFETCH_COMPLETED gen={gen} slide={slide} source={source} request={request_id} elapsed_ms={}",
+                    received.elapsed().as_millis()
+                );
+            } else {
+                crate::jlog!(
+                    "[PptRuntime] PPT_ANIMATION_PREFETCH_UNAVAILABLE gen={gen} slide={slide} source={source} request={request_id} elapsed_ms={}",
+                    received.elapsed().as_millis()
+                );
+            }
+            self.emit_for(
+                gen,
+                PptEvent::AnimationMetadata { request_id, slide, result }
+            );
+        }
+
+        fn read_animation_metadata(&self, slide: u32) -> Result<super::PptAnimationMetadata, String> {
+            let pres = self
+                .pres
+                .as_ref()
+                .ok_or_else(|| "управляемый документ PowerPoint не найден".to_string())?;
+            if slide == 0 {
+                return Err("номер слайда для метаданных не задан".to_string());
+            }
+            let slide_obj = pres
+                .obj("Slides")
+                .and_then(|slides| slides.obj_at("Item", &[i(slide as i32)]))
+                .map_err(|e| format!("слайд {slide}: {e}"))?;
+            let timeline = slide_obj
+                .obj("TimeLine")
+                .map_err(|e| format!("TimeLine слайда {slide}: {e}"))?;
+            let mut metadata = super::PptAnimationMetadata {
+                slide,
+                ..super::PptAnimationMetadata::default()
+            };
+            let main = timeline.obj("MainSequence").ok();
+            if let Some(main) = main.as_ref() {
+                if let Ok(count) = main.int("Count") {
+                    let count = count.max(0) as u32;
+                    metadata.main_sequence_count = Some(count);
+                    let mut on_page = 0u32;
+                    let mut with_previous = 0u32;
+                    let mut after_previous = 0u32;
+                    let mut shape_click = 0u32;
+                    let mut duration_ms = 0u64;
+                    let mut trigger_read = false;
+                    let mut duration_read = false;
+                    for index in 1..=count {
+                        let Ok(effect) = main.obj_at("Item", &[i(index as i32)]) else {
+                            continue;
+                        };
+                        let Ok(timing) = effect.obj("Timing") else {
+                            continue;
+                        };
+                        if let Ok(trigger) = timing.int("TriggerType") {
+                            trigger_read = true;
+                            match trigger {
+                                1 => on_page = on_page.saturating_add(1),
+                                2 => with_previous = with_previous.saturating_add(1),
+                                3 => after_previous = after_previous.saturating_add(1),
+                                4 => shape_click = shape_click.saturating_add(1),
+                                _ => {}
+                            }
+                        }
+                        if let Ok(duration) = timing.num("Duration") {
+                            if duration.is_finite() && duration > 0.0 {
+                                duration_read = true;
+                                duration_ms = duration_ms
+                                    .saturating_add((duration * 1000.0).round() as u64);
+                            }
+                        }
+                    }
+                    if trigger_read {
+                        metadata.on_page_click = Some(on_page);
+                        metadata.with_previous = Some(with_previous);
+                        metadata.after_previous = Some(after_previous);
+                        metadata.shape_click = Some(shape_click);
+                    }
+                    if duration_read {
+                        metadata.duration_ms = Some(duration_ms);
+                    }
+                }
+            }
+            if let Ok(interactive) = timeline.obj("InteractiveSequences") {
+                if let Ok(count) = interactive.int("Count") {
+                    metadata.interactive_sequence_count = Some(count.max(0) as u32);
+                }
+            }
+            if metadata.main_sequence_count.is_none()
+                && metadata.interactive_sequence_count.is_none()
+            {
+                return Err(format!(
+                    "PowerPoint не предоставил метаданные анимаций слайда {slide}"
+                ));
+            }
+            crate::jlog!(
+                "[PptRuntime] PPT_ANIMATION_COM_METADATA slide={slide} main={:?} on_page={:?} with_prev={:?} after_prev={:?} shape_click={:?} interactive={:?}",
+                metadata.main_sequence_count,
+                metadata.on_page_click,
+                metadata.with_previous,
+                metadata.after_previous,
+                metadata.shape_click,
+                metadata.interactive_sequence_count
+            );
+            Ok(metadata)
+        }
+
         fn media_checked(
             &mut self,
             gen: u64,
@@ -4945,6 +5203,7 @@ mod bridge {
                     self.pres = None;
                     self.win = None;
                     self.doc_path = None;
+                    self.doc_sha256 = None;
                     self.doc_name.clear();
                     self.sid = 0;
                     self.release_borrowed_preview();
@@ -4971,12 +5230,15 @@ mod bridge {
                     slides,
                     width,
                     operator_auxiliary,
+                    operator_cursor,
+                    sha256,
                 } => {
                     if self.ctx.current.load(Ordering::SeqCst) != sid {
                         self.emit_for(sid, PptEvent::Error("показ уже заменён другой операцией".into()));
                         return;
                     }
                     self.operator_auxiliary = operator_auxiliary;
+                    self.operator_cursor = operator_cursor;
                     // Локальный показ главнее предпросмотра: освобождаем только
                     // собственный документ предпросмотра, не трогая `pres`.
                     // Если освобождение не подтверждено, локальный показ не
@@ -5026,6 +5288,7 @@ mod bridge {
                     self.last_pos = None;
                     self.last_click = None;
                     self.doc_path = Some(path.clone());
+                    self.doc_sha256 = (!sha256.is_empty()).then(|| sha256.to_ascii_lowercase());
                     self.doc_name = path
                         .file_name()
                         .and_then(|name| name.to_str())
@@ -5073,6 +5336,9 @@ mod bridge {
                     }
                 }
                 Req::Recover { gen, path } => self.recover_generation(gen, &path),
+                Req::AnimationMetadata { gen, request_id, slide } => {
+                    self.animation_metadata(gen, request_id, slide)
+                }
                 Req::Activate { gen, request_id } => self.activate(gen, request_id),
                 Req::OperatorVisibility {
                     gen,
@@ -5098,6 +5364,9 @@ mod bridge {
                 }
                 Req::Cursor(c) => {
                     self.cursor = c;
+                    // Операторский показ сохраняет указатель видимым даже при
+                    // общей демонстрационной настройке «скрыть курсор».
+                    let c = if self.operator_cursor { 4 } else { c };
                     // Показа ещё нет (напоминание перед открытием) — применится при открытии.
                     if let Some(v) = self.win.as_ref().and_then(|w| w.obj("View").ok()) {
                         Self::soft("не удалось поменять видимость курсора — курсор на показе может быть виден", v.put("PointerType", i(c)));
@@ -5111,7 +5380,8 @@ mod bridge {
                     generation,
                     request_id,
                     path,
-                } => self.preview_open(generation, request_id, &path),
+                    sha256,
+                } => self.preview_open(generation, request_id, &path, &sha256),
                 Req::PreviewExport {
                     generation,
                     request_id,
@@ -5294,9 +5564,11 @@ mod bridge {
             // Настройки показа выше меняют презентацию. Помечаем её сохранённой: иначе при закрытии
             // PowerPoint спросит о сохранении файла, открытого только для чтения.
             Self::soft("не удалось пометить презентацию сохранённой — при закрытии PowerPoint может спросить о сохранении", pres.put("Saved", i(-1)));
-            // Указатель мыши: скрыт или стрелка при движении — как выбрано в программе.
+            // Указатель мыши: операторский показ всегда оставляет видимый
+            // указатель, Classic/Agent сохраняют выбранную настройку.
+            let pointer = if self.operator_cursor { 4 } else { self.cursor };
             match win.obj("View") {
-                Ok(v) => Self::soft("не удалось настроить курсор слайд-шоу — курсор на показе может быть виден", v.put("PointerType", i(self.cursor))),
+                Ok(v) => Self::soft("не удалось настроить курсор слайд-шоу — курсор на показе может быть виден", v.put("PointerType", i(pointer))),
                 Err(e) => crate::jlog!("PowerPoint: нет вида показа для настройки курсора — курсор на показе может быть виден: {e}"),
             }
             Ok(())
@@ -5452,6 +5724,7 @@ mod bridge {
                     self.pres = None;
                     self.win = None;
                     self.doc_path = None;
+                    self.doc_sha256 = None;
                     self.doc_name.clear();
                     self.release_borrowed_preview();
                     self.set_local_show_released(true);
@@ -5602,6 +5875,7 @@ mod bridge {
                 DocumentState::Closed => {
                     self.pres = None;
                     self.doc_path = None;
+                    self.doc_sha256 = None;
                     self.doc_name.clear();
                     if self.operator_auxiliary {
                         let app_pid = self.ctx.pid.load(Ordering::SeqCst);
@@ -5682,6 +5956,7 @@ mod bridge {
             self.pres = None;
             self.win = None;
             self.doc_path = None;
+            self.doc_sha256 = None;
             self.doc_name.clear();
             self.sid = 0;
             self.exp = None;
@@ -6406,7 +6681,7 @@ mod bridge {
         /// Открыть документ предпросмотра без `SlideShowSettings.Run()`. Окно
         /// PowerPoint не создаётся (`WithWindow=0`), файл открывается только
         /// для чтения. Показ (`pres`/`win`) не затрагивается.
-        fn preview_open(&mut self, generation: u64, request_id: u64, path: &Path) {
+        fn preview_open(&mut self, generation: u64, request_id: u64, path: &Path, sha256: &str) {
             let started = Instant::now();
             let failed = |error: String| PptEvent::PreviewOpened {
                 request_id,
@@ -6444,12 +6719,14 @@ mod bridge {
                     }
                 }
                 let requested_matches_active =
-                    super::preview_can_borrow_active(self.doc_path.as_deref(), path);
+                    super::preview_can_borrow_active(self.doc_sha256.as_deref(), sha256);
                 if !requested_matches_active {
                     crate::jlog!(
-                        "[Preview] PREVIEW_BORROW_IDENTITY_REJECTED gen={generation} active={:?} requested={} reason=path_mismatch",
+                        "[Preview] PREVIEW_BORROW_IDENTITY_REJECTED gen={generation} active={:?} active_sha={:?} requested={} requested_sha={} reason=sha256_mismatch",
                         self.doc_path,
-                        path.display()
+                        self.doc_sha256,
+                        path.display(),
+                        sha256
                     );
                     self.emit_for(
                         generation,
@@ -6931,6 +7208,13 @@ mod bridge {
                 Req::GotoChecked { gen, request_id, .. } => {
                     (ctx.on_event)(gen, PptEvent::GotoCompleted {
                         request_id,
+                        result: Err("PowerPoint есть только в Windows".into()),
+                    });
+                }
+                Req::AnimationMetadata { gen, request_id, slide } => {
+                    (ctx.on_event)(gen, PptEvent::AnimationMetadata {
+                        request_id,
+                        slide,
                         result: Err("PowerPoint есть только в Windows".into()),
                     });
                 }
