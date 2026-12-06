@@ -131,7 +131,14 @@
   PPTX/PDF/видео/изображений, постоянный manifest и чтение диска без COM,
   жизненный цикл по списку материалов, отказ от дискового LRU Controller,
   подтверждение foreground операторского PowerPoint и исправление маршрутизации
-  AnimationMetadata.
+  AnimationMetadata. Физическая приёмка №6.5.7: PASS — видео/изображения,
+  повторный запуск, foreground, Hide/Show, анимации, сохранение и дубликат;
+  FAIL — отображение PPTX/PDF, после запуска PPTX, A→B→A, быстрое листание,
+  удаление; остальное — SKIP. FIX №6.5.8: cache-only Decode без открытого
+  документа, отсутствие циклического декодирования, ремонт повреждённого JPEG,
+  порядок JPEG → manifest, повторная очистка, осиротевшие JPEG без manifest,
+  защита standalone/workers и жизненный цикл постоянных карт анимаций без
+  дискового лимита 64.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
