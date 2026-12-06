@@ -126,7 +126,12 @@
   Hide/Show, видимый курсор оператора, безопасный пустой/неоднозначный выбор
   HWND, запрет перехода после timeout конфликта анимаций и независимое
   COM-уточнение ±3 с раздельными источниками; карта используется Native Agent
-  и ShowCoordinator без изменения Protocol 4.
+  и ShowCoordinator без изменения Protocol 4. FIX №6.5.7: единый SHA-256
+  содержимого и асинхронная проверка, предварительная подготовка всех миниатюр
+  PPTX/PDF/видео/изображений, постоянный manifest и чтение диска без COM,
+  жизненный цикл по списку материалов, отказ от дискового LRU Controller,
+  подтверждение foreground операторского PowerPoint и исправление маршрутизации
+  AnimationMetadata.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster

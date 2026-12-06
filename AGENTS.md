@@ -68,6 +68,7 @@ PowerPoint по командам Controller.
 | Vinteo | `src/vinteo/`, `src/ui_vinteo.rs` |
 | Профили и пути данных | `src/profile.rs`, `src/config.rs` |
 | Предпросмотр оператора (этап 5.2.1) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
+| Подготовка миниатюр и жизненный цикл (FIX №6.5.7) | `src/material_prep.rs`, `src/thumbnails.rs`, `src/preview.rs`, `src/preview_app.rs` |
 | Raster: подготовка, передача, показ, режимы и восстановление (7.IMG.2–7.IMG.5) | `src/raster.rs`, `src/fleet/raster.rs`, `src/fleet/sync.rs`, `src/fleet/transfer.rs`, `src/agent_raster.rs`, `src/agent_show.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs` |
 | Режим председателя (7.CHAIR.1–7.CHAIR.2) | `src/show_coordinator.rs`, `src/agent_show.rs`, `src/fleet/protocol.rs`, `src/fleet/agent.rs`, `src/fleet/controller.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs`, `src/ui.rs` |
 | Восстановление Controller после аварии (7.4) | `src/fleet/recovery.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/main.rs` |
@@ -261,6 +262,20 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №6 FIX №6.5.7 добавляет единый настоящий SHA-256 содержимого
+  (`MaterialIdentityBook`, асинхронный `PreviewWorker::Hash`), предварительную
+  подготовку всех миниатюр PPTX/PDF/видео/изображений, manifest в
+  `cache/thumbnails/v1`, чтение готовых миниатюр без COM (`cache_only`),
+  жизненный цикл по списку материалов и отказ от дискового LRU-вытеснения
+  Controller. `show_operator_slideshow` подтверждает фактический foreground и
+  Z-order без постоянного TopMost; `AnimationMetadata` доставляется в
+  операторский обработчик ровно один раз. Версия 3.2.0, Fleet Protocol 4,
+  `.fleet` 2 и `.presentatorpack` v1 сохранены. Физическая приёмка новых
+  сценариев — SKIP. Целевые прогоны: **844 PASS, 1 ignored, 0 FAIL**. Release:
+  **82 342 400 байт**, SHA-256
+  `D0C953145E5054CE9373EC422A0CCAAD1D6D60A65B4CA0E8EAADA8863FEA065E`,
+  дата 2026-12-07 00:11:51. Подробности —
+  `docs/design/STAGE8_11_FIX6_PROGRESS.md`.
 - Пакет №6 FIX №6.5.6 сохраняет готовые миниатюры при запуске уже выбранного
   PPTX: повторный `preview_select_item` не сбрасывает проверенный снимок,
   материал и GPU-текстуры, а `rebind_document_for_active_show` меняет только
