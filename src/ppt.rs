@@ -942,6 +942,38 @@ mod slideshow_handle_tests {
     }
 
     #[test]
+    fn operator_hide_show_requires_current_generation_and_managed_hwnd() {
+        use super::{operator_window_identity_error, OperatorWindowIdentity};
+        let stale = OperatorWindowIdentity {
+            hwnd: 10,
+            generation: 9,
+            pid: 42,
+            created: 7,
+            managed_hwnd: 10,
+        };
+        assert!(operator_window_identity_error(&stale, 10, "deck.pptx")
+            .is_some_and(|error| error.contains("поколение")));
+        let no_managed = OperatorWindowIdentity {
+            hwnd: 10,
+            generation: 10,
+            pid: 42,
+            created: 7,
+            managed_hwnd: 0,
+        };
+        assert!(operator_window_identity_error(&no_managed, 10, "deck.pptx")
+            .is_some_and(|error| error.contains("managed") || error.contains("HWND")));
+        let foreign = OperatorWindowIdentity {
+            hwnd: 10,
+            generation: 10,
+            pid: 42,
+            created: 7,
+            managed_hwnd: 11,
+        };
+        assert!(operator_window_identity_error(&foreign, 10, "deck.pptx")
+            .is_some_and(|error| error.contains("managed_hwnd")));
+    }
+
+    #[test]
     fn process_fallback_never_confirms_screen_class_or_windowed_show() {
         use super::{HwndEvidence, SlideshowIdentity};
         let screen = SlideshowIdentity {
@@ -1219,70 +1251,173 @@ pub fn hide_slideshow(slideshow: isize) {
     let _ = slideshow;
 }
 
-/// Скрыть именно операторское окно PowerPoint. Это не Close: документ и
-/// слайд-шоу остаются открытыми, следующие GoTo продолжают применяться.
-pub fn hide_operator_slideshow(slideshow: isize, expected_pid: u32) -> bool {
-    #[cfg(windows)]
-    unsafe {
-        if !operator_slideshow_identity_ok(slideshow, expected_pid) {
-            return false;
+/// Полная идентичность операторского окна PowerPoint. Недостаточно PID и
+/// screenClass: HWND обязан совпасть с подтверждённым managed_hwnd текущего
+/// поколения и процесса.
+#[derive(Clone, Copy, Debug)]
+pub struct OperatorWindowIdentity {
+    pub hwnd: isize,
+    pub generation: u64,
+    pub pid: u32,
+    pub created: u64,
+    pub managed_hwnd: isize,
+}
+
+impl OperatorWindowIdentity {
+    pub fn from_host(host: &Host, hwnd: isize, generation: u64) -> Self {
+        Self {
+            hwnd,
+            generation,
+            pid: host.powerpoint_pid(),
+            created: host.powerpoint_created(),
+            managed_hwnd: host.managed_hwnd(),
         }
-        const SW_HIDE: i32 = 0;
-        let _ = ShowWindow(slideshow, SW_HIDE);
-        crate::jlog!(
-            "[OperatorRuntime] OPERATOR_WINDOW_HIDDEN hwnd={slideshow:#x} visible={}",
-            IsWindowVisible(slideshow) != 0
-        );
-        IsWindowVisible(slideshow) == 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (slideshow, expected_pid);
-        false
     }
 }
 
-/// Перед ShowWindow/SetForegroundWindow проверяем, что HWND всё ещё
-/// принадлежит управляемому процессу PowerPoint и имеет класс показа.
 #[cfg(windows)]
-unsafe fn operator_slideshow_identity_ok(slideshow: isize, expected_pid: u32) -> bool {
-    if slideshow == 0 || IsWindow(slideshow) == 0 || expected_pid == 0 {
-        return false;
+fn operator_window_identity_error(
+    identity: &OperatorWindowIdentity,
+    current_generation: u64,
+    doc_name: &str,
+) -> Option<String> {
+    if identity.generation == 0 || identity.generation != current_generation {
+        return Some(format!(
+            "устаревшее поколение {} (текущее {current_generation})",
+            identity.generation
+        ));
     }
-    let mut owner = 0u32;
-    GetWindowThreadProcessId(slideshow, &mut owner);
-    if owner != expected_pid {
-        return false;
+    if identity.hwnd == 0 || identity.managed_hwnd == 0 {
+        return Some("HWND управляемого показа неизвестен".into());
     }
-    let mut class = [0u16; 64];
-    let n = GetClassNameW(slideshow, class.as_mut_ptr(), class.len() as i32);
-    let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
-    class == "screenClass" || class == "PPTFrameClass"
+    if identity.hwnd != identity.managed_hwnd {
+        return Some(format!(
+            "HWND {:#x} не совпадает с managed_hwnd {:#x}",
+            identity.hwnd, identity.managed_hwnd
+        ));
+    }
+    if identity.pid == 0 {
+        return Some("PID PowerPoint неизвестен".into());
+    }
+    unsafe {
+        if IsWindow(identity.hwnd) == 0 {
+            return Some("окно управляемого показа уже не существует".into());
+        }
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(identity.hwnd, &mut owner);
+        if owner != identity.pid {
+            return Some(format!(
+                "окно принадлежит другому процессу ({owner}, ожидался {})",
+                identity.pid
+            ));
+        }
+        let Some(created) = process_creation_time(identity.pid) else {
+            return Some("время создания процесса PowerPoint неизвестно".into());
+        };
+        if identity.created != 0 && created != identity.created {
+            return Some(format!(
+                "PID переиспользован или время создания процесса изменилось ({created} вместо {})",
+                identity.created
+            ));
+        }
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(identity.hwnd, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+        if class != "screenClass" && class != "PPTFrameClass" {
+            return Some(format!("неожиданный класс окна показа: {class}"));
+        }
+        if class == "PPTFrameClass"
+            && (doc_name.is_empty() || !windowed_slideshow_title(
+                &window_title(identity.hwnd),
+                doc_name,
+            ))
+        {
+            return Some("заголовок окна не соответствует управляемому документу".into());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+unsafe fn window_title(hwnd: isize) -> String {
+    let mut title = [0u16; 1024];
+    let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+    String::from_utf16_lossy(&title[..n])
+}
+
+/// Скрыть именно операторское окно PowerPoint. Это не Close: документ и
+/// слайд-шоу остаются открытыми, следующие GoTo продолжают применяться.
+pub fn hide_operator_slideshow(
+    identity: OperatorWindowIdentity,
+    doc_name: &str,
+    current_generation: u64,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        if let Some(error) = operator_window_identity_error(&identity, current_generation, doc_name) {
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_WINDOW_IDENTITY_REJECTED action=hide hwnd={:#x} gen={} reason={error}",
+                identity.hwnd,
+                identity.generation
+            );
+            return Err(error);
+        }
+        const SW_HIDE: i32 = 0;
+        let _ = ShowWindow(identity.hwnd, SW_HIDE);
+        crate::jlog!(
+            "[OperatorRuntime] OPERATOR_WINDOW_HIDDEN hwnd={:#x} visible={}",
+            identity.hwnd,
+            IsWindowVisible(identity.hwnd) != 0
+        );
+        if IsWindowVisible(identity.hwnd) != 0 {
+            return Err("окно осталось видимым после Hide".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (identity, doc_name, current_generation);
+        Err("Hide операторского окна доступен только в Windows".into())
+    }
 }
 
 /// Показать ранее скрытое окно PowerPoint без перезапуска показа.
 /// `foreground` используется только для явного открытия/кнопки «Показать».
-pub fn show_operator_slideshow(slideshow: isize, foreground: bool, expected_pid: u32) -> bool {
+pub fn show_operator_slideshow(
+    identity: OperatorWindowIdentity,
+    doc_name: &str,
+    foreground: bool,
+    current_generation: u64,
+) -> Result<(), String> {
     #[cfg(windows)]
     unsafe {
-        if !operator_slideshow_identity_ok(slideshow, expected_pid) {
-            return false;
+        if let Some(error) = operator_window_identity_error(&identity, current_generation, doc_name) {
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_WINDOW_IDENTITY_REJECTED action=show hwnd={:#x} gen={} reason={error}",
+                identity.hwnd,
+                identity.generation
+            );
+            return Err(error);
         }
         const SW_SHOW: i32 = 5;
-        let _ = ShowWindow(slideshow, SW_SHOW);
+        let _ = ShowWindow(identity.hwnd, SW_SHOW);
         if foreground {
-            let _ = SetForegroundWindow(slideshow);
+            let _ = SetForegroundWindow(identity.hwnd);
         }
         crate::jlog!(
-            "[OperatorRuntime] OPERATOR_WINDOW_SHOWN hwnd={slideshow:#x} foreground={foreground} visible={}",
-            IsWindowVisible(slideshow) != 0
+            "[OperatorRuntime] OPERATOR_WINDOW_SHOWN hwnd={:#x} foreground={foreground} visible={}",
+            identity.hwnd,
+            IsWindowVisible(identity.hwnd) != 0
         );
-        IsWindowVisible(slideshow) != 0
+        if IsWindowVisible(identity.hwnd) == 0 {
+            return Err("окно не стало видимым после Show".into());
+        }
+        Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = (slideshow, foreground, expected_pid);
-        false
+        let _ = (identity, doc_name, foreground, current_generation);
+        Err("Show операторского окна доступен только в Windows".into())
     }
 }
 
@@ -2489,12 +2624,21 @@ impl Host {
     }
 
     /// Ноль только после подтверждённого Closed, а не после команды закрытия из GUI.
-    #[cfg(test)]
     pub fn current_generation(&self) -> u64 {
         self.current.load(Ordering::SeqCst)
     }
 
-    /// Запустить мост (и с ним PowerPoint) заранее, чтобы первый показ открылся быстро.
+    /// Время создания управляемого процесса PowerPoint (FILETIME, 0 — неизвестно).
+    pub fn powerpoint_created(&self) -> u64 {
+        self.pid_created.load(Ordering::SeqCst)
+    }
+
+    /// Подтверждённый HWND управляемого SlideShowWindow (0 — неизвестен).
+    pub fn managed_hwnd(&self) -> isize {
+        self.managed_hwnd.load(Ordering::SeqCst)
+    }
+
+    /// Запустить мост (и с ним PowerPoint) заранее, чтобы первый показ открылся быстрее.
     pub fn prewarm(&self) {
         let _ = self.ensure();
     }

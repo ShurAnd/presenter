@@ -11,7 +11,11 @@ use crate::material::MaterialKind;
 use std::collections::VecDeque;
 
 const OPERATOR_OPEN_TIMEOUT: Duration = Duration::from_secs(25);
+const OPERATOR_RELEASE_TIMEOUT: Duration = Duration::from_secs(12);
 const OPERATOR_PPT_ECHO: Duration = Duration::from_millis(1200);
+const OPERATOR_PPT_RETRY_DELAY: Duration = Duration::from_millis(180);
+const OPERATOR_PPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const OPERATOR_PPT_MAX_NO_PROGRESS: u8 = 3;
 const OPERATOR_LOCAL_INTENT_STABLE: Duration = Duration::from_millis(600);
 const OPERATOR_UNKNOWN_CLICK_WAIT: Duration = Duration::from_secs(3);
 const OPERATOR_PDF_RENDER_VERSION: u32 = crate::preview::PREVIEW_CACHE_VERSION;
@@ -59,6 +63,44 @@ struct PptTarget {
     click: Option<i32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OperatorPptFlight {
+    request_id: u64,
+    target: PptTarget,
+    started_position: (Option<u32>, Option<i32>),
+    started_at: Instant,
+    deadline: Instant,
+    timed_out: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PptSuppression {
+    target: PptTarget,
+    reason: String,
+    since: Instant,
+}
+
+#[derive(Default)]
+struct PptPumpOutcome {
+    error: Option<String>,
+    notice: Option<String>,
+    suppressed: bool,
+    recovered: bool,
+    started: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingOperatorIntent {
+    group_id: u64,
+    sha256: String,
+    ppt_gen: u64,
+    /// Групповая цель на момент появления самостоятельного действия.
+    group_target: (u32, Option<i32>),
+    slide: u32,
+    click: i32,
+    click_count: Option<i32>,
+}
+
 struct OperatorPpt {
     gen: u64,
     hwnd: isize,
@@ -73,8 +115,15 @@ struct OperatorPpt {
     /// превращается в переход на следующий слайд.
     pending_unknown: Option<PptTarget>,
     unknown_since: Option<Instant>,
-    in_flight: Option<(u64, PptTarget)>,
+    in_flight: Option<OperatorPptFlight>,
     request_seq: u64,
+    /// Сколько подтверждённых GotoCompleted подряд не изменили позицию.
+    no_progress: u8,
+    retry_at: Option<Instant>,
+    suppressed: Option<PptSuppression>,
+    /// Документ и путь нужны для ограниченного восстановления release.
+    path: PathBuf,
+    doc_name: String,
     suppress_until: Instant,
     last_observed: Option<(u32, Option<i32>)>,
     observed_since: Instant,
@@ -118,6 +167,62 @@ struct OperatorVideo {
     muted_confirmed: Option<bool>,
 }
 
+struct OperatorClosing {
+    generation: u64,
+    kind: MaterialKind,
+    started: Instant,
+    deadline: Instant,
+    /// Подтверждение завершения PDF/video worker. Для PPT authoritative
+    /// является PptEvent::Closed/CloseFailed.
+    done: Option<Receiver<()>>,
+    wait_ppt: bool,
+    reason: String,
+    path: Option<PathBuf>,
+    doc_name: String,
+}
+
+struct PendingOpen {
+    material: OperatorMaterial,
+    visible: bool,
+    foreground: bool,
+    requested_at: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReleasePoll {
+    Pending,
+    Confirmed,
+    Failed(String),
+}
+
+fn operator_release_poll(
+    done: Option<&Receiver<()>>,
+    wait_ppt: bool,
+    deadline: Instant,
+    now: Instant,
+) -> ReleasePoll {
+    if let Some(done) = done {
+        match done.try_recv() {
+            Ok(()) => return ReleasePoll::Confirmed,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return ReleasePoll::Failed(
+                    "worker завершился без подтверждения освобождения".into(),
+                );
+            }
+        }
+    } else if !wait_ppt {
+        return ReleasePoll::Confirmed;
+    }
+    if now >= deadline {
+        return ReleasePoll::Failed(format!(
+            "не подтверждено освобождение операторского runtime за {} с",
+            OPERATOR_RELEASE_TIMEOUT.as_secs()
+        ));
+    }
+    ReleasePoll::Pending
+}
+
 pub(crate) struct OperatorRuntime {
     pub(crate) state: OperatorRuntimeState,
     /// Желаемая видимость окна. Не является состоянием Closed.
@@ -135,14 +240,21 @@ pub(crate) struct OperatorRuntime {
     opened_at: Instant,
     ppt: Option<OperatorPpt>,
     pdf: Option<OperatorPdf>,
-    pdf_done: Option<Receiver<()>>,
     image: Option<OperatorImage>,
     video: Option<OperatorVideo>,
-    video_done: Option<Receiver<()>>,
+    /// Предыдущий runtime, который ещё не подтвердил освобождение.
+    closing: Option<OperatorClosing>,
+    /// Только последнее ожидающее открытие; промежуточные материалы не
+    /// создают окон и не образуют неограниченную очередь.
+    pending_open: Option<PendingOpen>,
     viewport_open: bool,
     positioned: bool,
-    pending_intent: Option<(u32, i32, Option<i32>)>,
+    pending_intent: Option<PendingOperatorIntent>,
     last_group_target: Option<(u32, Option<i32>)>,
+    /// Операторское окно догоняет цель группы; самостоятельные намерения
+    /// в это время запрещены.
+    catch_up: bool,
+    catch_up_since: Instant,
     last_video_group: Option<(VideoPhase, Option<f64>)>,
 }
 
@@ -161,14 +273,16 @@ impl Default for OperatorRuntime {
             opened_at: Instant::now(),
             ppt: None,
             pdf: None,
-            pdf_done: None,
             image: None,
             video: None,
-            video_done: None,
+            closing: None,
+            pending_open: None,
             viewport_open: false,
             positioned: false,
             pending_intent: None,
             last_group_target: None,
+            catch_up: false,
+            catch_up_since: Instant::now(),
             last_video_group: None,
         }
     }
@@ -190,8 +304,15 @@ impl OperatorRuntime {
         self.ppt.is_some() || self.pdf.is_some() || self.image.is_some() || self.video.is_some()
     }
 
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.is_some()
+    }
+
     pub(crate) fn owns_ppt(&self, gen: u64) -> bool {
         self.ppt.as_ref().is_some_and(|ppt| ppt.gen == gen)
+            || self.closing.as_ref().is_some_and(|closing| {
+                closing.generation == gen && closing.wait_ppt
+            })
     }
 
     pub(crate) fn owns_video(&self, gen: u64) -> bool {
@@ -262,10 +383,13 @@ impl App {
             return;
         }
         self.cfg.operator_show_material = enabled;
-        self.save_cfg();
         if !enabled {
-            self.operator_runtime_close_material("option_disabled");
-            self.operator_runtime.state = OperatorRuntimeState::Disabled;
+            self.operator_runtime.pending_open = None;
+            if self.operator_runtime.has_backend() || self.operator_runtime.material.is_some() {
+                self.operator_runtime_close_material("option_disabled");
+            } else if self.operator_runtime.closing.is_none() {
+                self.operator_runtime.state = OperatorRuntimeState::Disabled;
+            }
         } else if self.show_control.active().is_some() {
             // Явное включение опции снова показывает материал.
             self.operator_runtime.visibility_policy_hidden = false;
@@ -281,6 +405,19 @@ impl App {
     }
 
     pub(crate) fn operator_runtime_toggle_visibility(&mut self) {
+        if self.show_control.active().is_none() {
+            if self.operator_runtime.closing.is_some()
+                || self.operator_runtime.has_backend()
+                || self.operator_runtime.material.is_some()
+            {
+                // Явное восстановление/очистка застрявшего локального runtime
+                // после завершения группы. Новый материал не открывается.
+                self.operator_runtime_restore_lost();
+            } else {
+                self.ui.status = "Нет активного материала для операторского окна".into();
+            }
+            return;
+        }
         if !self.cfg.operator_show_material && self.operator_runtime.material.is_none() {
             self.ui.status = "Сначала включите «Запускать материал у оператора»".into();
             return;
@@ -311,7 +448,11 @@ impl App {
             | OperatorRuntimeState::Idle
             | OperatorRuntimeState::Closing => {
                 if self.show_control.active().is_some() {
-                    self.operator_runtime_open_current(true);
+                    if self.operator_runtime.closing.is_some() {
+                        self.operator_runtime_restore_lost();
+                    } else {
+                        self.operator_runtime_open_current(true);
+                    }
                 } else {
                     self.ui.status = "Нет активного материала для операторского окна".into();
                 }
@@ -338,6 +479,7 @@ impl App {
         if self.operator_runtime.fits(&material)
             && self.operator_runtime.has_backend()
             && self.operator_runtime.state.is_open()
+            && self.operator_runtime.closing.is_none()
         {
             if foreground {
                 self.operator_runtime.visible = true;
@@ -350,35 +492,86 @@ impl App {
         let previous_hidden = self.operator_runtime.visibility_policy_hidden
             || self.operator_runtime.state == OperatorRuntimeState::Hidden
             || (!self.operator_runtime.visible && self.operator_runtime.has_material());
-        self.operator_runtime_close_material("material_change");
+        let visible = foreground || !previous_hidden;
+        let now = Instant::now();
+        if self.operator_runtime.has_backend()
+            || self.operator_runtime.material.is_some()
+            || self.operator_runtime.closing.is_some()
+        {
+            let superseded = self.operator_runtime.pending_open.is_some();
+            self.operator_runtime.pending_open = Some(PendingOpen {
+                material,
+                visible,
+                foreground,
+                requested_at: now,
+            });
+            jlog!(
+                "[OperatorRuntime] {} action=open",
+                if superseded {
+                    "OPERATOR_OPEN_SUPERSEDED"
+                } else {
+                    "OPERATOR_OPEN_DEFERRED"
+                }
+            );
+            if self.operator_runtime.closing.is_none() {
+                self.operator_runtime_begin_close("material_change", now);
+            }
+            return;
+        }
+        self.operator_runtime_open_material_now(material, visible, foreground);
+    }
+
+    /// Открыть материал немедленно. Вызывается только когда подтверждённое
+    /// освобождение предыдущего runtime уже получено (или его не было).
+    fn operator_runtime_open_material_now(
+        &mut self,
+        material: OperatorMaterial,
+        visible: bool,
+        _foreground: bool,
+    ) {
+        if self.operator_runtime.closing.is_some() {
+            self.operator_runtime.pending_open = Some(PendingOpen {
+                material,
+                visible,
+                foreground: _foreground,
+                requested_at: Instant::now(),
+            });
+            jlog!("[OperatorRuntime] OPERATOR_OPEN_DEFERRED reason=closing");
+            return;
+        }
         match std::fs::metadata(&material.path) {
             Ok(meta) if material.file.size == 0 || meta.len() == material.file.size => {}
             Ok(_) => {
+                self.operator_runtime.pending_open = None;
                 self.operator_runtime.state = OperatorRuntimeState::Failed;
                 self.operator_runtime.error =
                     Some("размер локального файла не совпадает с проверенным материалом".into());
                 return;
             }
             Err(error) => {
+                self.operator_runtime.pending_open = None;
                 self.operator_runtime.state = OperatorRuntimeState::Failed;
                 self.operator_runtime.error =
                     Some(format!("локальный материал недоступен: {error}"));
                 return;
             }
         }
+        self.operator_runtime.pending_open = None;
         let gen = self.operator_runtime.next_generation();
         self.operator_runtime.material = Some(material.clone());
         self.operator_runtime.error = None;
         self.operator_runtime.notice = None;
         self.operator_runtime.closed_by_user = false;
-        self.operator_runtime.visible = foreground || !previous_hidden;
-        self.operator_runtime.visibility_policy_hidden = !self.operator_runtime.visible;
+        self.operator_runtime.visible = visible;
+        self.operator_runtime.visibility_policy_hidden = !visible;
         self.operator_runtime.positioned = false;
         self.operator_runtime.viewport_open = false;
         self.operator_runtime.opened_at = Instant::now();
         self.operator_runtime.state = OperatorRuntimeState::Opening;
         self.operator_runtime.last_group_target = None;
         self.operator_runtime.last_video_group = None;
+        self.operator_runtime.catch_up = material.kind == MaterialKind::PowerPoint;
+        self.operator_runtime.catch_up_since = Instant::now();
         jlog!(
             "[OperatorRuntime] OPERATOR_RUNTIME_OPEN format={:?} group={} sha={} path={}",
             material.kind,
@@ -399,6 +592,150 @@ impl App {
             self.ui.status = format!("Операторское окно не открыто: {error}");
             jlog!("[OperatorRuntime] OPERATOR_RUNTIME_FAILED reason={error}");
         }
+    }
+
+    /// Начать неблокирующее закрытие текущего runtime. Старый backend
+    /// переносится в `closing`; новый материал не открывается до подтверждения.
+    fn operator_runtime_begin_close(&mut self, reason: &str, now: Instant) {
+        if self.operator_runtime.closing.is_some() {
+            return;
+        }
+        let had_material = self.operator_runtime.material.is_some();
+        let had_backend = self.operator_runtime.has_backend();
+        if !had_material && !had_backend {
+            self.operator_runtime.state = if self.cfg.operator_show_material {
+                OperatorRuntimeState::Idle
+            } else {
+                OperatorRuntimeState::Disabled
+            };
+            return;
+        }
+        let generation = self.operator_runtime.generation;
+        let kind = self
+            .operator_runtime
+            .material
+            .as_ref()
+            .map(|material| material.kind)
+            .unwrap_or(MaterialKind::PowerPoint);
+        let mut closing = OperatorClosing {
+            generation,
+            kind,
+            started: now,
+            deadline: now + OPERATOR_RELEASE_TIMEOUT,
+            done: None,
+            wait_ppt: false,
+            reason: reason.into(),
+            path: None,
+            doc_name: String::new(),
+        };
+        if let Some(ppt) = self.operator_runtime.ppt.take() {
+            closing.wait_ppt = true;
+            closing.path = Some(ppt.path.clone());
+            closing.doc_name = ppt.doc_name.clone();
+            if ppt.gen != 0 {
+                let _ = self.ppt.host.close_generation(ppt.gen);
+            }
+        }
+        if let Some(mut pdf) = self.operator_runtime.pdf.take() {
+            let request = pdf.request_seq.wrapping_add(1).max(1);
+            let _ = pdf.preview.close(pdf.gen, request);
+            closing.done = pdf.preview.stop_async();
+        }
+        self.operator_runtime.image = None;
+        if let Some(mut video) = self.operator_runtime.video.take() {
+            closing.done = video.player.stop_async();
+        }
+        if self.operator_runtime.viewport_open {
+            self.ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("operator_material"),
+                egui::ViewportCommand::Close,
+            );
+            self.operator_runtime.viewport_open = false;
+        }
+        self.operator_runtime.material = None;
+        self.operator_runtime.pending_intent = None;
+        self.operator_runtime.last_group_target = None;
+        self.operator_runtime.last_video_group = None;
+        self.operator_runtime.catch_up = false;
+        self.operator_runtime.closing = Some(closing);
+        self.operator_runtime.state = OperatorRuntimeState::Closing;
+        self.operator_runtime.visible = true;
+        jlog!(
+            "[OperatorRuntime] OPERATOR_RUNTIME_CLOSE_REQUESTED reason={reason} gen={generation} format={kind:?}"
+        );
+    }
+
+    /// Проверить подтверждение освобождения предыдущего runtime и, если оно
+    /// получено, открыть только последний ожидающий материал.
+    fn operator_runtime_poll_release(&mut self, now: Instant) {
+        let Some(closing) = self.operator_runtime.closing.as_ref() else { return };
+        let gen = closing.generation;
+        let wait_ppt = closing.wait_ppt;
+        let waited_ms = now.duration_since(closing.started).as_millis();
+        let close_reason = closing.reason.clone();
+        let poll = operator_release_poll(
+            closing.done.as_ref(),
+            wait_ppt,
+            closing.deadline,
+            now,
+        );
+        if poll == ReleasePoll::Confirmed {
+            self.operator_runtime.closing = None;
+            self.operator_runtime.state = if self.cfg.operator_show_material {
+                OperatorRuntimeState::Idle
+            } else {
+                OperatorRuntimeState::Disabled
+            };
+            jlog!(
+                "[OperatorRuntime] OPERATOR_RUNTIME_RELEASE_CONFIRMED gen={gen} waited_ms={waited_ms} reason={close_reason}"
+            );
+            self.operator_runtime_open_pending_after_release();
+            return;
+        }
+        if let ReleasePoll::Failed(reason) = poll {
+            let first = self.operator_runtime.state != OperatorRuntimeState::Failed;
+            self.operator_runtime.state = OperatorRuntimeState::Failed;
+            self.operator_runtime.error = Some(reason.clone());
+            if first {
+                jlog!(
+                    "[OperatorRuntime] OPERATOR_RUNTIME_RELEASE_TIMEOUT gen={gen} waited_ms={waited_ms} close_reason={close_reason} reason={reason}"
+                );
+            }
+        }
+    }
+
+    fn operator_runtime_open_pending_after_release(&mut self) {
+        let Some(pending) = self.operator_runtime.pending_open.take() else {
+            return;
+        };
+        if !self.cfg.operator_show_material {
+            self.operator_runtime.state = OperatorRuntimeState::Disabled;
+            return;
+        }
+        let Some(active) = self.show_control.active() else {
+            self.operator_runtime.state = OperatorRuntimeState::Idle;
+            return;
+        };
+        if self.operator_runtime.closing.is_some()
+            || pending.material.group_id != active.group_id
+            || !pending
+                .material
+                .file
+                .sha256
+                .eq_ignore_ascii_case(&active.material.sha256)
+        {
+            self.operator_runtime.state = OperatorRuntimeState::Idle;
+            return;
+        }
+        jlog!(
+            "[OperatorRuntime] OPERATOR_OPEN_RESUMED waited_ms={}",
+            pending.requested_at.elapsed().as_millis()
+        );
+        self.operator_runtime_open_material_now(
+            pending.material,
+            pending.visible,
+            pending.foreground,
+        );
     }
 
     fn operator_runtime_open_ppt(
@@ -443,6 +780,16 @@ impl App {
             unknown_since: None,
             in_flight: None,
             request_seq: 0,
+            no_progress: 0,
+            retry_at: None,
+            suppressed: None,
+            path: material.path.clone(),
+            doc_name: material
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string(),
             suppress_until: Instant::now(),
             last_observed: None,
             observed_since: Instant::now(),
@@ -536,42 +883,18 @@ impl App {
     }
 
     pub(crate) fn operator_runtime_close_material(&mut self, reason: &str) {
-        let had_material = self.operator_runtime.material.is_some();
-        let had_backend = self.operator_runtime.has_backend();
-        if !had_material && !had_backend {
-            return;
+        let now = Instant::now();
+        self.operator_runtime.pending_open = None;
+        if self.operator_runtime.has_backend() || self.operator_runtime.material.is_some() {
+            self.operator_runtime_begin_close(reason, now);
+        } else if self.operator_runtime.closing.is_none() {
+            self.operator_runtime.state = if self.cfg.operator_show_material {
+                OperatorRuntimeState::Idle
+            } else {
+                OperatorRuntimeState::Disabled
+            };
         }
-        let gen = self.operator_runtime.generation;
-        if let Some(ppt) = self.operator_runtime.ppt.take() {
-            if ppt.gen != 0 && ppt.gen == gen {
-                let _ = self.ppt.host.close_generation(ppt.gen);
-            }
-        }
-        if let Some(mut pdf) = self.operator_runtime.pdf.take() {
-            let request = pdf.request_seq.wrapping_add(1).max(1);
-            let _ = pdf.preview.close(pdf.gen, request);
-            if let Some(done) = pdf.preview.stop_async() {
-                self.operator_runtime.pdf_done = Some(done);
-            }
-        }
-        self.operator_runtime.image = None;
-        if let Some(mut video) = self.operator_runtime.video.take() {
-            self.operator_runtime.video_done = video.player.stop_async();
-        }
-        if self.operator_runtime.viewport_open {
-            self.ctx.send_viewport_cmd_to(
-                egui::ViewportId::from_hash_of("operator_material"),
-                egui::ViewportCommand::Close,
-            );
-            self.operator_runtime.viewport_open = false;
-        }
-        self.operator_runtime.material = None;
-        self.operator_runtime.desired_free();
-        self.operator_runtime.state = OperatorRuntimeState::Closing;
-        self.operator_runtime.visible = true;
-        self.operator_runtime.last_group_target = None;
-        self.operator_runtime.last_video_group = None;
-        jlog!("[OperatorRuntime] OPERATOR_RUNTIME_CLOSE reason={reason} gen={gen}");
+        // Освобождение уже начатого runtime не отменяется повторным Close.
     }
 
     /// Штатное завершение текущего материала группы или Force Finish.
@@ -582,7 +905,10 @@ impl App {
             .material
             .as_ref()
             .is_some_and(|material| material.group_id == group_id);
-        if belongs || self.show_control.active().is_none() {
+        if belongs
+            || self.show_control.active().is_none()
+            || self.operator_runtime.closing.is_some()
+        {
             self.operator_runtime_close_material("group_close");
         }
     }
@@ -600,18 +926,33 @@ impl App {
         let mut lost = None;
         if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
             if ppt.hwnd != 0 {
-                let pid = self.ppt.host.powerpoint_pid();
-                if visible {
-                    if !ppt::show_operator_slideshow(ppt.hwnd, foreground, pid) {
-                        lost = Some(ppt.gen);
-                    }
-                } else if !ppt::hide_operator_slideshow(ppt.hwnd, pid) {
-                    lost = Some(ppt.gen);
+                let identity =
+                    ppt::OperatorWindowIdentity::from_host(&self.ppt.host, ppt.hwnd, ppt.gen);
+                let current_generation = self.ppt.host.current_generation();
+                let result = if visible {
+                    ppt::show_operator_slideshow(
+                        identity,
+                        &ppt.doc_name,
+                        foreground,
+                        current_generation,
+                    )
+                } else {
+                    ppt::hide_operator_slideshow(
+                        identity,
+                        &ppt.doc_name,
+                        current_generation,
+                    )
+                };
+                if let Err(error) = result {
+                    lost = Some((ppt.gen, error));
                 }
             }
         }
-        if let Some(gen) = lost {
-            self.set_operator_window_lost(gen, "окно PowerPoint не найдено");
+        if let Some((gen, error)) = lost {
+            self.set_operator_window_lost(
+                gen,
+                &format!("окно PowerPoint не подтверждено: {error}"),
+            );
         }
         if let Some(video) = self.operator_runtime.video.as_ref() {
             video.player.set_visible(visible);
@@ -636,13 +977,14 @@ impl App {
 
     fn operator_runtime_check_lost_window(&mut self) {
         let gen = self.operator_runtime.generation;
-        let lost = self
-            .operator_runtime
-            .ppt
-            .as_ref()
-            .is_some_and(|ppt| ppt.hwnd == 0 || !ppt::slideshow_window_valid(ppt.hwnd));
+        let managed = self.ppt.host.managed_hwnd();
+        let lost = self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {
+            ppt.hwnd == 0
+                || ppt.hwnd != managed
+                || !ppt::slideshow_window_valid(ppt.hwnd)
+        });
         if lost {
-            self.set_operator_window_lost(gen, "окно PowerPoint потеряно");
+            self.set_operator_window_lost(gen, "окно PowerPoint потеряно или не совпадает с managed_hwnd");
         }
     }
 
@@ -661,38 +1003,99 @@ impl App {
     }
 
     pub(crate) fn operator_runtime_restore_lost(&mut self) {
-        if !self.cfg.operator_show_material || self.show_control.active().is_none() {
+        if !self.cfg.operator_show_material {
+            return;
+        }
+        if self.show_control.active().is_none() && self.operator_runtime.closing.is_none() {
             return;
         }
         if self.operator_runtime.state == OperatorRuntimeState::Hidden {
             // Намеренно скрытое окно не раскрываем восстановлением Agent.
             return;
         }
-        if self.operator_runtime.state == OperatorRuntimeState::Failed {
+        if let Some(closing) = self.operator_runtime.closing.as_ref() {
+            if closing.wait_ppt
+                && closing.path.is_some()
+                && self.operator_runtime.state == OperatorRuntimeState::Failed
+            {
+                let path = closing.path.clone().expect("checked");
+                let gen = closing.generation;
+                self.operator_runtime.state = OperatorRuntimeState::Closing;
+                self.operator_runtime.error = None;
+                if let Err(error) = self.ppt.host.recover_generation(gen, &path) {
+                    self.operator_runtime.state = OperatorRuntimeState::Failed;
+                    self.operator_runtime.error =
+                        Some(format!("восстановление PowerPoint не запущено: {error}"));
+                } else {
+                    jlog!("[OperatorRuntime] OPERATOR_RUNTIME_RELEASE_RETRY gen={gen}");
+                }
+                return;
+            }
+            if self.operator_runtime.state == OperatorRuntimeState::Failed {
+                // Явное действие оператора: PDF/video worker не подтвердил
+                // завершение. Не выдаём это за успех, но разрешаем новый
+                // runtime без бесконечного ожидания.
+                let gen = closing.generation;
+                self.operator_runtime.closing = None;
+                self.operator_runtime.error = None;
+                self.operator_runtime.notice =
+                    Some("Прежний операторский worker не подтвердил завершение; выполняется явное восстановление".into());
+                jlog!(
+                    "[OperatorRuntime] OPERATOR_RUNTIME_RELEASE_TIMEOUT gen={gen} action=explicit_restore"
+                );
+                if self.show_control.active().is_some() {
+                    self.operator_runtime_open_current(false);
+                } else {
+                    self.operator_runtime.state = OperatorRuntimeState::Idle;
+                }
+            }
+            return;
+        }
+        if self.operator_runtime.state == OperatorRuntimeState::Failed
+            && self.show_control.active().is_some()
+        {
             self.operator_runtime_open_current(false);
         }
     }
 
     pub(crate) fn operator_runtime_tick(&mut self, now: Instant) {
         if self.mode != fleet::AppMode::Controller {
-            if self.operator_runtime.has_material() {
+            if self.operator_runtime.has_backend()
+                || self.operator_runtime.material.is_some()
+                || self.operator_runtime.pending_open.is_some()
+            {
                 self.operator_runtime_close_material("agent_mode");
             }
-            self.operator_runtime.state = OperatorRuntimeState::Disabled;
+            self.operator_runtime_poll_release(now);
+            if self.operator_runtime.closing.is_none() {
+                self.operator_runtime.state = OperatorRuntimeState::Disabled;
+            }
             return;
         }
         if !self.cfg.operator_show_material {
-            if self.operator_runtime.has_material() {
+            if self.operator_runtime.has_backend()
+                || self.operator_runtime.material.is_some()
+                || self.operator_runtime.pending_open.is_some()
+            {
                 self.operator_runtime_close_material("option_disabled");
             }
-            self.operator_runtime.state = OperatorRuntimeState::Disabled;
+            self.operator_runtime.pending_open = None;
+            self.operator_runtime_poll_release(now);
+            if self.operator_runtime.closing.is_none() {
+                self.operator_runtime.state = OperatorRuntimeState::Disabled;
+            }
             return;
         }
         if self.operator_runtime.state == OperatorRuntimeState::Disabled {
             self.operator_runtime.state = OperatorRuntimeState::Idle;
         }
+        self.operator_runtime_poll_release(now);
         self.operator_runtime_poll_pdf();
         self.operator_runtime_poll_image();
+        if self.operator_runtime.closing.is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
         if self.operator_runtime.state == OperatorRuntimeState::Opening
             && now.duration_since(self.operator_runtime.opened_at) > OPERATOR_OPEN_TIMEOUT
         {
@@ -700,14 +1103,15 @@ impl App {
             self.operator_runtime.error = Some("операторское окно не подтвердило готовность".into());
             jlog!("[OperatorRuntime] OPERATOR_RUNTIME_FAILED reason=open_timeout");
         }
-        if self.operator_runtime.state == OperatorRuntimeState::Closing {
-            self.operator_runtime.state = OperatorRuntimeState::Idle;
-        }
         let Some(active) = self.show_control.active() else {
-            if self.operator_runtime.has_material() {
+            if self.operator_runtime.has_backend()
+                || self.operator_runtime.material.is_some()
+                || self.operator_runtime.pending_open.is_some()
+            {
                 self.operator_runtime_close_material("no_active_group");
             }
-            if self.operator_runtime.state != OperatorRuntimeState::Disabled {
+            self.operator_runtime_poll_release(now);
+            if self.operator_runtime.closing.is_none() {
                 self.operator_runtime.state = OperatorRuntimeState::Idle;
             }
             return;
@@ -721,9 +1125,10 @@ impl App {
         {
             self.operator_runtime_close_material("group_changed");
         }
-        if self.operator_runtime.material.is_none() {
+        if self.operator_runtime.closing.is_some() || self.operator_runtime.material.is_none() {
             return;
         }
+        self.operator_runtime_poll_ppt(now);
         self.operator_runtime_process_intent(now);
         self.operator_runtime_follow_group(now);
         self.operator_runtime_follow_video(now);
@@ -826,6 +1231,32 @@ impl App {
         }
     }
 
+    fn operator_runtime_poll_ppt(&mut self, now: Instant) {
+        if self.operator_runtime.closing.is_some() {
+            return;
+        }
+        let Some(ppt) = self.operator_runtime.ppt.as_mut() else { return };
+        if let Some((target, waited_ms)) = operator_ppt_take_timeout(ppt, now) {
+            self.operator_runtime.state = OperatorRuntimeState::Failed;
+            self.operator_runtime.error = Some(format!(
+                "операторский переход {}/{:?} не завершился за {} с; повтор подавлен",
+                target.slide,
+                target.click,
+                OPERATOR_PPT_REQUEST_TIMEOUT.as_secs()
+            ));
+            jlog!(
+                "[OperatorRuntime] OPERATOR_NAV_TIMEOUT gen={} slide={} click={:?} waited_ms={}",
+                ppt.gen,
+                target.slide,
+                target.click,
+                waited_ms
+            );
+            return;
+        }
+        let outcome = operator_ppt_pump(ppt, &self.ppt.host, now);
+        self.operator_runtime_apply_ppt_outcome(outcome);
+    }
+
     fn operator_runtime_follow_group(&mut self, now: Instant) {
         let Some(active) = self.show_control.active() else { return };
         let Some(slide) = active.target_slide.index() else { return };
@@ -840,6 +1271,12 @@ impl App {
             MaterialKind::PowerPoint => {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     operator_ppt_set_target(ppt, target, now);
+                    let reached = operator_ppt_matches(
+                        ppt,
+                        PptTarget { slide: target.0, click: target.1 }
+                    );
+                    self.operator_runtime.catch_up = !reached;
+                    self.operator_runtime.catch_up_since = now;
                 }
             }
             MaterialKind::Pdf => {
@@ -904,6 +1341,34 @@ impl App {
         if !self.operator_runtime.owns_ppt(gen) {
             return false;
         }
+        if self.operator_runtime.closing.as_ref().is_some_and(|closing| {
+            closing.generation == gen && closing.wait_ppt
+        }) {
+            match event {
+                ppt::PptEvent::Closed => {
+                    self.operator_runtime.closing = None;
+                    self.operator_runtime.state = if self.cfg.operator_show_material {
+                        OperatorRuntimeState::Idle
+                    } else {
+                        OperatorRuntimeState::Disabled
+                    };
+                    jlog!(
+                        "[OperatorRuntime] OPERATOR_RUNTIME_RELEASE_CONFIRMED gen={gen}"
+                    );
+                    self.operator_runtime_open_pending_after_release();
+                }
+                ppt::PptEvent::CloseFailed(error) => {
+                    self.operator_runtime.state = OperatorRuntimeState::Failed;
+                    self.operator_runtime.error =
+                        Some(format!("освобождение PowerPoint не подтверждено: {error}"));
+                    jlog!(
+                        "[OperatorRuntime] OPERATOR_RUNTIME_RELEASE_TIMEOUT gen={gen} reason={error}"
+                    );
+                }
+                _ => {}
+            }
+            return true;
+        }
         let now = Instant::now();
         match event {
             ppt::PptEvent::Ready(total, hwnd) => {
@@ -944,8 +1409,25 @@ impl App {
                         });
                     if let Some(target) = target {
                         operator_ppt_set_target(ppt, target, now);
+                        self.operator_runtime.catch_up = !operator_ppt_matches(ppt, PptTarget {
+                            slide: target.0,
+                            click: target.1,
+                        });
+                        self.operator_runtime.catch_up_since = now;
                     }
-                    operator_ppt_pump(ppt, &self.ppt.host, &mut self.operator_runtime.error);
+                    let pump = operator_ppt_pump(ppt, &self.ppt.host, now);
+                    if pump.suppressed {
+                        self.operator_runtime.state = OperatorRuntimeState::Failed;
+                    }
+                    if pump.error.is_some() {
+                        self.operator_runtime.state = OperatorRuntimeState::Failed;
+                    }
+                    if pump.error.is_some() {
+                        self.operator_runtime.error = pump.error;
+                    }
+                    if pump.notice.is_some() {
+                        self.operator_runtime.notice = pump.notice;
+                    }
                 }
                 jlog!(
                     "[OperatorRuntime] OPERATOR_RUNTIME_READY gen={gen} hwnd={hwnd:#x} total={total}"
@@ -958,13 +1440,19 @@ impl App {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     ppt.slide = slide;
                     ppt.total = Some(u32::try_from(*total).unwrap_or(u32::MAX).max(1));
-                    lost = ppt.hwnd != 0 && !ppt::slideshow_window_valid(ppt.hwnd);
+                    let managed = self.ppt.host.managed_hwnd();
+                    lost = ppt.hwnd != 0
+                        && (ppt.hwnd != managed || !ppt::slideshow_window_valid(ppt.hwnd));
                     let state = if visible {
                         OperatorRuntimeState::Visible
                     } else {
                         OperatorRuntimeState::Hidden
                     };
-                    if !lost && ppt.hwnd != 0 {
+                    if !lost
+                        && ppt.hwnd != 0
+                        && ppt.suppressed.is_none()
+                        && self.operator_runtime.state != OperatorRuntimeState::Failed
+                    {
                         self.operator_runtime.state = state;
                     }
                 }
@@ -990,33 +1478,30 @@ impl App {
                 request_id,
                 result,
             } => {
-                let Some(ppt) = self.operator_runtime.ppt.as_mut() else { return true };
-                let matched = ppt
-                    .in_flight
-                    .is_some_and(|(in_flight_id, _)| in_flight_id == *request_id);
-                if !matched {
-                    return true;
-                }
-                ppt.in_flight = None;
-                if let Err(error) = result {
-                    ppt.desired = None;
-                    ppt.queued.clear();
-                    self.operator_runtime.error = Some(format!("переход PowerPoint: {error}"));
-                    jlog!(
-                        "[OperatorRuntime] OPERATOR_POSITION_UPDATED gen={gen} result=error reason={error}"
-                    );
-                } else {
-                    operator_ppt_pump(
-                        ppt,
-                        &self.ppt.host,
-                        &mut self.operator_runtime.error,
-                    );
+                let outcome = {
+                    let Some(ppt) = self.operator_runtime.ppt.as_mut() else { return true };
+                    operator_ppt_completed(ppt, *request_id, result, now)
+                };
+                self.operator_runtime_apply_ppt_outcome(outcome);
+                if self.operator_runtime.state != OperatorRuntimeState::Failed
+                    && self.operator_runtime.closing.is_none()
+                {
+                    let pump = {
+                        let Some(ppt) = self.operator_runtime.ppt.as_mut() else {
+                            return true;
+                        };
+                        operator_ppt_pump(ppt, &self.ppt.host, now)
+                    };
+                    self.operator_runtime_apply_ppt_outcome(pump);
                 }
             }
             ppt::PptEvent::WindowChanged { old, hwnd } => {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     ppt.hwnd = *hwnd;
                     ppt.in_flight = None;
+                    ppt.suppressed = None;
+                    ppt.no_progress = 0;
+                    ppt.retry_at = None;
                 }
                 if *hwnd != 0 && self.operator_runtime.state == OperatorRuntimeState::Failed {
                     self.operator_runtime.state = if self.operator_runtime.visible {
@@ -1025,6 +1510,8 @@ impl App {
                         OperatorRuntimeState::Hidden
                     };
                     self.operator_runtime.error = None;
+                    self.operator_runtime.catch_up = true;
+                    self.operator_runtime.catch_up_since = now;
                 }
                 self.operator_runtime_apply_visibility(false);
                 jlog!(
@@ -1032,11 +1519,9 @@ impl App {
                 );
             }
             ppt::PptEvent::Ended => {
-                self.operator_runtime.state = OperatorRuntimeState::Idle;
-                self.operator_runtime.ppt = None;
-                // Управляемый документ этого поколения больше не нужен;
-                // чужие документы и процесс PowerPoint не затрагиваются.
-                let _ = self.ppt.host.close_generation(gen);
+                // Показ завершён, но документ может ещё освобождаться.
+                // Новый материал не открываем до подтверждённого Closed.
+                self.operator_runtime_begin_close("ppt_ended", now);
                 self.operator_runtime.notice =
                     Some("PowerPoint завершил показ; окно можно открыть повторно".into());
                 jlog!("[OperatorRuntime] OPERATOR_RUNTIME_CLOSED gen={gen} reason=ended");
@@ -1059,20 +1544,39 @@ impl App {
     }
 
     fn operator_runtime_after_ppt_position(&mut self, now: Instant) {
-        let group_target = self.show_control.active().and_then(|active| {
+        let active = self.show_control.active();
+        let group_target = active.and_then(|active| {
             active
                 .target_slide
                 .index()
                 .map(|slide| (slide, active.restore_click.or(active.target_click)))
+        });
+        let identity_ok = active.is_some_and(|active| {
+            self.operator_runtime
+                .material
+                .as_ref()
+                .is_some_and(|material| {
+                    material.group_id == active.group_id
+                        && material
+                            .file
+                            .sha256
+                            .eq_ignore_ascii_case(&active.material.sha256)
+                })
         });
         let chairman = self
             .show_control
             .control_source()
             != crate::show_coordinator::ControlSource::Operator;
         let follow_error = self.operator_runtime.error.is_some();
+        let state_allows_intent = matches!(
+            self.operator_runtime.state,
+            OperatorRuntimeState::Visible | OperatorRuntimeState::Hidden
+        );
         let mut intent = None;
         let mut blocked = false;
         let mut blocked_observed = None;
+        let mut pump_outcome = PptPumpOutcome::default();
+        let mut catch_up_resolved = false;
         if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
             if let Some(desired) = ppt.desired {
                 if operator_ppt_matches(ppt, desired) {
@@ -1102,18 +1606,22 @@ impl App {
                 }
                 _ => false,
             };
+            if !differs && observed.is_some() {
+                catch_up_resolved = true;
+            }
             if let Some(pending) = ppt.pending_unknown {
                 if ppt.click_count.is_some() {
                     ppt.pending_unknown = None;
                     ppt.unknown_since = None;
+                    operator_ppt_clear_suppression(ppt);
                     operator_ppt_set_target(ppt, (pending.slide, pending.click), now);
                 } else if ppt
                     .unknown_since
                     .is_some_and(|since| now.duration_since(since) >= OPERATOR_UNKNOWN_CLICK_WAIT)
                 {
-                    // Не угадываем и не перескакиваем. Ожидание остаётся
-                    // ограниченным по диагностике, но цель сохраняется до
-                    // подтверждения ClickCount.
+                    // Не угадываем и не перескакиваем. Цель сохраняется до
+                    // подтверждения ClickCount; самостоятельное намерение
+                    // заблокировано самим pending_unknown.
                     ppt.unknown_since = None;
                     self.operator_runtime.notice = Some(
                         "PowerPoint не подтвердил ClickCount; переход операторского окна отложен"
@@ -1126,27 +1634,41 @@ impl App {
                     );
                 }
             }
-            if differs
-                && ppt.ready
-                && !follow_error
-                && ppt.intent_sent_for != observed
-                && now >= ppt.suppress_until
-                && ppt.desired.is_none()
-                && ppt.in_flight.is_none()
-                && ppt.last_observed == observed
-                && now.duration_since(ppt.observed_since) >= OPERATOR_LOCAL_INTENT_STABLE
-            {
+            let catch_up = self.operator_runtime.catch_up && !catch_up_resolved;
+            let candidate = operator_ppt_intent_candidate(
+                ppt,
+                group_target,
+                catch_up,
+                identity_ok,
+                state_allows_intent,
+                follow_error,
+                now,
+            );
+            if let Some((slide, click)) = candidate {
                 if chairman {
                     blocked = true;
                     blocked_observed = observed;
-                } else if let Some((slide, click)) = observed.and_then(|(slide, click)| click.map(|click| (slide, click))) {
-                    intent = Some((slide, click, ppt.click_count));
+                } else {
+                    intent = Some(PendingOperatorIntent {
+                        group_id: active.map(|active| active.group_id).unwrap_or(0),
+                        sha256: active
+                            .map(|active| active.material.sha256.clone())
+                            .unwrap_or_default(),
+                        ppt_gen: ppt.gen,
+                        group_target: group_target.unwrap_or((0, None)),
+                        slide,
+                        click,
+                        click_count: ppt.click_count,
+                    });
                     ppt.intent_sent_for = observed;
                 }
             } else if !differs {
                 ppt.intent_sent_for = None;
             }
-            operator_ppt_pump(ppt, &self.ppt.host, &mut self.operator_runtime.error);
+            pump_outcome = operator_ppt_pump(ppt, &self.ppt.host, now);
+        }
+        if catch_up_resolved {
+            self.operator_runtime.catch_up = false;
         }
         if let Some(intent) = intent {
             self.operator_runtime.pending_intent = Some(intent);
@@ -1164,6 +1686,7 @@ impl App {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     ppt.blocked_notice_at = Some(now);
                     ppt.blocked_position = blocked_observed;
+                    operator_ppt_clear_suppression(ppt);
                     if let Some((target, target_click)) = group_target {
                         operator_ppt_set_target(ppt, (target, target_click), now);
                     }
@@ -1174,47 +1697,139 @@ impl App {
             // может быть исправлено один раз.
             ppt.blocked_position = None;
         }
+        self.operator_runtime_apply_ppt_outcome(pump_outcome);
+    }
+
+    fn operator_runtime_apply_ppt_outcome(&mut self, outcome: PptPumpOutcome) {
+        let window_ready = outcome.started
+            && self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {
+                ppt.ready && ppt.hwnd != 0 && ppt.suppressed.is_none()
+            });
+        if outcome.recovered || window_ready {
+            self.operator_runtime.error = None;
+            if self.operator_runtime.state != OperatorRuntimeState::Closing
+                && self.operator_runtime.closing.is_none()
+            {
+                self.operator_runtime.state = if self.operator_runtime.visible {
+                    OperatorRuntimeState::Visible
+                } else {
+                    OperatorRuntimeState::Hidden
+                };
+            }
+        } else if outcome.suppressed || outcome.error.is_some() {
+            self.operator_runtime.state = OperatorRuntimeState::Failed;
+        }
+        if outcome.error.is_some() {
+            self.operator_runtime.error = outcome.error;
+        }
+        if outcome.notice.is_some() {
+            self.operator_runtime.notice = outcome.notice;
+        }
     }
 
     fn operator_runtime_process_intent(&mut self, now: Instant) {
-        let Some((slide, click, count)) = self.operator_runtime.pending_intent.take() else { return };
+        let Some(intent) = self.operator_runtime.pending_intent.take() else { return };
+        let Some(active) = self.show_control.active() else {
+            self.operator_runtime.notice =
+                Some("Локальное действие отменено: группа уже завершена".into());
+            jlog!("[OperatorRuntime] OPERATOR_STALE_EVENT kind=nav_intent reason=no_group");
+            return;
+        };
+        let current_target = active
+            .target_slide
+            .index()
+            .map(|slide| (slide, active.restore_click.or(active.target_click)));
+        if active.group_id != intent.group_id
+            || !active
+                .material
+                .sha256
+                .eq_ignore_ascii_case(&intent.sha256)
+            || current_target != Some(intent.group_target)
+            || !self.operator_runtime.owns_ppt(intent.ppt_gen)
+            || self
+                .operator_runtime
+                .ppt
+                .as_ref()
+                .is_none_or(|ppt| ppt.gen != intent.ppt_gen || !ppt.ready)
+        {
+            self.operator_runtime.notice =
+                Some("Локальное действие отменено: материал или поколение изменились".into());
+            jlog!(
+                "[OperatorRuntime] OPERATOR_STALE_EVENT kind=nav_intent group={} gen={}",
+                intent.group_id,
+                intent.ppt_gen
+            );
+            return;
+        }
         if self.show_control.control_source() != crate::show_coordinator::ControlSource::Operator {
             self.operator_runtime.notice =
                 Some("Локальное действие оператора не распространено: управляет председатель".into());
-            jlog!("[OperatorRuntime] OPERATOR_NAV_BLOCKED_BY_CHAIRMAN slide={slide} click={click}");
+            jlog!(
+                "[OperatorRuntime] OPERATOR_NAV_BLOCKED_BY_CHAIRMAN slide={} click={}",
+                intent.slide,
+                intent.click
+            );
             if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
-                if let Some(active) = self.show_control.active() {
-                    if let Some(target) = active.target_slide.index() {
-                        operator_ppt_set_target(
-                            ppt,
-                            (target, active.restore_click.or(active.target_click)),
-                            now,
-                        );
-                    }
+                if let Some(target) = active.target_slide.index() {
+                    operator_ppt_set_target(
+                        ppt,
+                        (target, active.restore_click.or(active.target_click)),
+                        now,
+                    );
                 }
             }
             return;
         }
+        let occupied = self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {
+            ppt.pending_unknown.is_some()
+                || ppt.in_flight.is_some()
+                || !ppt.queued.is_empty()
+                || !matches!(
+                    self.operator_runtime.state,
+                    OperatorRuntimeState::Visible | OperatorRuntimeState::Hidden
+                )
+        });
+        if occupied {
+            self.operator_runtime.notice =
+                Some("Локальное действие отменено: операторское окно ещё занято".into());
+            jlog!(
+                "[OperatorRuntime] OPERATOR_NAV_INTENT_BLOCKED_PENDING slide={} click={}",
+                intent.slide,
+                intent.click
+            );
+            return;
+        }
         let mut next = || crate::ui_fleet::next_presentation_id();
-        match self
-            .show_control
-            .local_operator_click(slide, click, count, now, &mut next)
-        {
+        match self.show_control.local_operator_click(
+            intent.slide,
+            intent.click,
+            intent.click_count,
+            now,
+            &mut next,
+        ) {
             Ok(plan) => {
                 self.dispatch_navigation_plan(plan);
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     ppt.suppress_until = now + OPERATOR_PPT_ECHO;
+                    operator_ppt_clear_suppression(ppt);
                 }
-                self.operator_runtime.last_group_target = Some((slide, Some(click)));
+                self.operator_runtime.last_group_target = Some((intent.slide, Some(intent.click)));
+                self.operator_runtime.catch_up = false;
                 jlog!(
-                    "[OperatorRuntime] OPERATOR_NAV_INTENT slide={slide} click={click} count={count:?}"
+                    "[OperatorRuntime] OPERATOR_NAV_INTENT slide={} click={} count={:?}",
+                    intent.slide,
+                    intent.click,
+                    intent.click_count
                 );
             }
             Err(error) => {
                 self.operator_runtime.notice = Some(format!(
                     "Локальное действие не распространено: {error}"
                 ));
-                jlog!("[OperatorRuntime] OPERATOR_NAV_ECHO_SUPPRESSED slide={slide} reason={error}");
+                jlog!(
+                    "[OperatorRuntime] OPERATOR_NAV_ECHO_SUPPRESSED slide={} reason={error}",
+                    intent.slide
+                );
             }
         }
     }
@@ -1349,10 +1964,23 @@ impl App {
         if !self.cfg.operator_show_material && self.operator_runtime.material.is_none() {
             return None;
         }
+        if matches!(
+            self.operator_runtime.state,
+            OperatorRuntimeState::Idle | OperatorRuntimeState::Disabled
+        ) && self.operator_runtime.material.is_none()
+            && self.operator_runtime.closing.is_none()
+            && self.operator_runtime.error.is_none()
+            && self.operator_runtime.notice.is_none()
+        {
+            return None;
+        }
         let state = self.operator_runtime.state;
         let mut text = format!("окно оператора: {}", state.label());
         if let Some(material) = &self.operator_runtime.material {
             text.push_str(&format!(" · {}", material.file.name));
+        }
+        if let Some(closing) = &self.operator_runtime.closing {
+            text.push_str(&format!(" · {}", closing.reason));
         }
         if let Some(error) = &self.operator_runtime.error {
             text.push_str(&format!(" · {error}"));
@@ -1364,20 +1992,21 @@ impl App {
 
     pub(crate) fn operator_runtime_shutdown(&mut self) -> Vec<(&'static str, Receiver<()>)> {
         let mut done = Vec::new();
-        if let Some(pdf_done) = self
-            .operator_runtime
-            .pdf
-            .as_mut()
-            .and_then(|pdf| pdf.preview.stop_async())
-        {
-            done.push(("OperatorPdfRenderer", pdf_done));
+        if self.operator_runtime.has_backend() || self.operator_runtime.material.is_some() {
+            self.operator_runtime_begin_close("shutdown", Instant::now());
         }
-        self.operator_runtime_close_material("shutdown");
-        if let Some(pdf_done) = self.operator_runtime.pdf_done.take() {
-            done.push(("OperatorPdfRenderer", pdf_done));
-        }
-        if let Some(video_done) = self.operator_runtime.video_done.take() {
-            done.push(("OperatorVideo", video_done));
+        self.operator_runtime.pending_open = None;
+        if let Some(closing) = self.operator_runtime.closing.as_mut() {
+            if let Some(receiver) = closing.done.take() {
+                done.push((
+                    match closing.kind {
+                        MaterialKind::Pdf => "OperatorPdfRenderer",
+                        MaterialKind::Video => "OperatorVideo",
+                        _ => "OperatorRuntimeWorker",
+                    },
+                    receiver,
+                ));
+            }
         }
         self.operator_runtime.state = OperatorRuntimeState::Idle;
         done
@@ -1588,13 +2217,6 @@ impl App {
     }
 }
 
-impl OperatorRuntime {
-    fn desired_free(&mut self) {
-        self.pending_intent = None;
-        self.last_group_target = None;
-    }
-}
-
 fn fit_operator_size(available: egui::Vec2, aspect: f32) -> egui::Vec2 {
     let aspect = if aspect.is_finite() && aspect > 0.0 {
         aspect
@@ -1618,11 +2240,72 @@ fn operator_ppt_matches(ppt: &OperatorPpt, target: PptTarget) -> bool {
     }
 }
 
+fn operator_ppt_intent_candidate(
+    ppt: &OperatorPpt,
+    group_target: Option<(u32, Option<i32>)>,
+    catch_up: bool,
+    identity_ok: bool,
+    state_allows_intent: bool,
+    follow_error: bool,
+    now: Instant,
+) -> Option<(u32, i32)> {
+    let observed = ppt.slide.map(|slide| (slide, ppt.click));
+    let differs = match (observed, group_target) {
+        (Some((slide, click)), Some((target, target_click))) => {
+            slide != target
+                || target_click.is_some_and(|target_click| click != Some(target_click))
+        }
+        _ => false,
+    };
+    if !differs
+        || !identity_ok
+        || !state_allows_intent
+        || !ppt.ready
+        || catch_up
+        || ppt.pending_unknown.is_some()
+        || !ppt.queued.is_empty()
+        || ppt.desired.is_some()
+        || ppt.in_flight.is_some()
+        || ppt.suppressed.is_some()
+        || follow_error
+        || ppt.intent_sent_for == observed
+        || now < ppt.suppress_until
+        || ppt.last_observed != observed
+        || now.duration_since(ppt.observed_since) < OPERATOR_LOCAL_INTENT_STABLE
+    {
+        return None;
+    }
+    observed.and_then(|(slide, click)| click.map(|click| (slide, click)))
+}
+
+fn operator_ppt_clear_suppression(ppt: &mut OperatorPpt) {
+    ppt.suppressed = None;
+    ppt.no_progress = 0;
+    ppt.retry_at = None;
+}
+
 fn operator_ppt_set_target(ppt: &mut OperatorPpt, target: (u32, Option<i32>), now: Instant) {
     let target = PptTarget {
         slide: target.0,
         click: target.1,
     };
+    if let Some(suppressed) = &ppt.suppressed {
+        if suppressed.target != target {
+            operator_ppt_clear_suppression(ppt);
+        } else {
+            // Недостижимая цель не отправляется повторно без явного
+            // восстановления/нового намерения.
+            jlog!(
+                "[OperatorRuntime] OPERATOR_NAV_CORRECTION_SUPPRESSED gen={} slide={} click={:?} age_ms={} reason={}",
+                ppt.gen,
+                suppressed.target.slide,
+                suppressed.target.click,
+                now.duration_since(suppressed.since).as_millis(),
+                suppressed.reason
+            );
+            return;
+        }
+    }
     if ppt.desired == Some(target) || operator_ppt_matches(ppt, target) {
         return;
     }
@@ -1630,6 +2313,8 @@ fn operator_ppt_set_target(ppt: &mut OperatorPpt, target: (u32, Option<i32>), no
     ppt.queued.clear();
     ppt.pending_unknown = None;
     ppt.unknown_since = None;
+    ppt.retry_at = None;
+    ppt.no_progress = 0;
     ppt.suppress_until = now + OPERATOR_PPT_ECHO;
     // Неизвестный ClickCount не даёт права угадывать число шагов или
     // перескакивать на следующий слайд. Ждём подтверждения ограниченно.
@@ -1671,28 +2356,55 @@ fn operator_ppt_set_target(ppt: &mut OperatorPpt, target: (u32, Option<i32>), no
     }
 }
 
+fn operator_ppt_take_timeout(
+    ppt: &mut OperatorPpt,
+    now: Instant,
+) -> Option<(PptTarget, u128)> {
+    let flight = ppt.in_flight.as_mut()?;
+    if flight.timed_out || now < flight.deadline {
+        return None;
+    }
+    flight.timed_out = true;
+    ppt.desired = None;
+    ppt.queued.clear();
+    ppt.suppressed = Some(PptSuppression {
+        target: flight.target,
+        reason: "COM-переход не завершился за отведённое время".into(),
+        since: now,
+    });
+    Some((
+        flight.target,
+        now.duration_since(flight.started_at).as_millis(),
+    ))
+}
+
 fn operator_ppt_pump(
     ppt: &mut OperatorPpt,
     host: &ppt::Host,
-    error: &mut Option<String>,
-) {
-    if ppt.in_flight.is_some() {
-        return;
+    now: Instant,
+) -> PptPumpOutcome {
+    let mut outcome = PptPumpOutcome::default();
+    if ppt.in_flight.is_some() || ppt.suppressed.is_some() {
+        return outcome;
+    }
+    if ppt.retry_at.is_some_and(|retry| now < retry) {
+        return outcome;
     }
     if ppt.desired.is_some_and(|target| operator_ppt_matches(ppt, target)) {
         ppt.desired = None;
+        ppt.no_progress = 0;
     }
     if ppt.desired.is_none() {
         if let Some(next) = ppt.queued.pop_front() {
             ppt.desired = Some(next);
         }
     }
-    let Some(target) = ppt.desired else { return };
+    let Some(target) = ppt.desired else { return outcome };
     let request_id = ppt.request_seq.wrapping_add(1).max(1);
     ppt.request_seq = request_id;
     // Позиция, которую вернёт COM после этой команды, является эхом, а не
     // самостоятельным действием оператора.
-    ppt.suppress_until = Instant::now() + OPERATOR_PPT_ECHO;
+    ppt.suppress_until = now + OPERATOR_PPT_ECHO;
     let result = match target.click {
         Some(click) => host.goto_click_checked(
             ppt.gen,
@@ -1705,10 +2417,16 @@ fn operator_ppt_pump(
     };
     match result {
         Ok(()) => {
-            ppt.in_flight = Some((request_id, target));
-            // Цель остаётся до фактического совпадения: один COM-вызов
-            // выполняет один последовательный шаг.
-            *error = None;
+            ppt.retry_at = None;
+            outcome.started = true;
+            ppt.in_flight = Some(OperatorPptFlight {
+                request_id,
+                target,
+                started_position: (ppt.slide, ppt.click),
+                started_at: now,
+                deadline: now + OPERATOR_PPT_REQUEST_TIMEOUT,
+                timed_out: false,
+            });
             jlog!(
                 "[OperatorRuntime] OPERATOR_POSITION_UPDATED gen={} slide={} click={:?} request={request_id}",
                 ppt.gen,
@@ -1719,9 +2437,129 @@ fn operator_ppt_pump(
         Err(reason) => {
             ppt.desired = None;
             ppt.queued.clear();
-            *error = Some(format!("операторский переход: {reason}"));
+            ppt.suppressed = Some(PptSuppression {
+                target,
+                reason: reason.clone(),
+                since: now,
+            });
+            outcome.suppressed = true;
+            outcome.error = Some(format!("операторский переход: {reason}"));
+            outcome.notice = Some("Операторский переход подавлен после ошибки COM".into());
+            jlog!(
+                "[OperatorRuntime] OPERATOR_NAV_CORRECTION_SUPPRESSED gen={} slide={} click={:?} reason={reason}",
+                ppt.gen,
+                target.slide,
+                target.click
+            );
         }
     }
+    outcome
+}
+
+fn operator_ppt_completed(
+    ppt: &mut OperatorPpt,
+    request_id: u64,
+    result: &Result<(), String>,
+    now: Instant,
+) -> PptPumpOutcome {
+    let mut outcome = PptPumpOutcome::default();
+    let Some(flight) = ppt.in_flight.as_ref().filter(|flight| {
+        flight.request_id == request_id
+    }).copied() else {
+        return outcome;
+    };
+    ppt.in_flight = None;
+    if let Err(error) = result {
+        ppt.desired = None;
+        ppt.queued.clear();
+        ppt.retry_at = None;
+        ppt.suppressed = Some(PptSuppression {
+            target: flight.target,
+            reason: error.clone(),
+            since: now,
+        });
+        outcome.suppressed = true;
+        outcome.error = Some(format!("переход PowerPoint: {error}"));
+        outcome.notice = Some("Операторский переход подавлен после ошибки COM".into());
+        jlog!(
+            "[OperatorRuntime] OPERATOR_NAV_CORRECTION_SUPPRESSED gen={} slide={} click={:?} reason={error}",
+            ppt.gen,
+            flight.target.slide,
+            flight.target.click
+        );
+        return outcome;
+    }
+    let reached = operator_ppt_matches(ppt, flight.target);
+    let progressed = (ppt.slide, ppt.click) != flight.started_position;
+    if reached {
+        ppt.no_progress = 0;
+        ppt.retry_at = None;
+        if ppt
+            .suppressed
+            .as_ref()
+            .is_some_and(|suppressed| suppressed.target == flight.target)
+        {
+            operator_ppt_clear_suppression(ppt);
+            outcome.recovered = true;
+            jlog!(
+                "[OperatorRuntime] OPERATOR_NAV_RECOVERED gen={} slide={} click={:?}",
+                ppt.gen,
+                flight.target.slide,
+                flight.target.click
+            );
+        }
+        return outcome;
+    }
+    if progressed {
+        ppt.no_progress = 0;
+        ppt.retry_at = None;
+        return outcome;
+    }
+    if flight.timed_out {
+        // После timeout недостижимая команда не повторяется; подавление
+        // снимается только достижением цели или явным восстановлением.
+        return outcome;
+    }
+    // Успешный GotoCompleted сам по себе не доказывает достижение цели.
+    ppt.no_progress = ppt.no_progress.saturating_add(1);
+    if ppt.no_progress >= OPERATOR_PPT_MAX_NO_PROGRESS {
+        ppt.desired = None;
+        ppt.queued.clear();
+        ppt.retry_at = None;
+        ppt.suppressed = Some(PptSuppression {
+            target: flight.target,
+            reason: "нет фактического прогресса после COM-перехода".into(),
+            since: now,
+        });
+        outcome.suppressed = true;
+        outcome.error = Some(format!(
+            "операторский переход {}/{:?} не изменил позицию после {} попыток; повтор подавлен",
+            flight.target.slide,
+            flight.target.click,
+            OPERATOR_PPT_MAX_NO_PROGRESS
+        ));
+        outcome.notice =
+            Some("Операторское окно не достигло цели; повторные коррекции остановлены".into());
+        jlog!(
+            "[OperatorRuntime] OPERATOR_NAV_NO_PROGRESS gen={} slide={} click={:?} attempts={}",
+            ppt.gen,
+            flight.target.slide,
+            flight.target.click,
+            ppt.no_progress
+        );
+    } else {
+        // Ограниченная повторная сверка: не чаще, чем раз в RETRY_DELAY.
+        ppt.retry_at = Some(now + OPERATOR_PPT_RETRY_DELAY);
+        outcome.notice = Some("Позиция PowerPoint не подтвердила шаг; выполняется повторная сверка".into());
+        jlog!(
+            "[OperatorRuntime] OPERATOR_NAV_NO_PROGRESS_RETRY gen={} slide={} click={:?} attempt={}",
+            ppt.gen,
+            flight.target.slide,
+            flight.target.click,
+            ppt.no_progress
+        );
+    }
+    outcome
 }
 
 fn operator_video_control(video: &mut OperatorVideo, control: VideoControl) {
@@ -1754,6 +2592,11 @@ mod tests {
             unknown_since: None,
             in_flight: None,
             request_seq: 0,
+            no_progress: 0,
+            retry_at: None,
+            suppressed: None,
+            path: PathBuf::from("C:\\deck.pptx"),
+            doc_name: "deck.pptx".into(),
             suppress_until: Instant::now(),
             last_observed: Some((slide, Some(click))),
             observed_since: Instant::now(),
@@ -1771,11 +2614,18 @@ mod tests {
         assert!(!cfg.operator_auto_open);
         let old: Config = serde_json::from_str(r#"{"operator_auto_open":true}"#).unwrap();
         assert!(!old.operator_show_material, "старое окно оператора не включает материал");
-        let enabled: Config =
+        let ignored: Config =
             serde_json::from_str(r#"{"operator_show_material":true,"operator_local_muted":false}"#)
                 .unwrap();
-        assert!(enabled.operator_show_material);
-        assert!(!enabled.operator_local_muted);
+        assert!(
+            !ignored.operator_show_material,
+            "опция операторского материала не восстанавливается при новом запуске"
+        );
+        assert!(!ignored.operator_local_muted, "независимый звук сохраняется");
+        let mut session = Config::default();
+        session.operator_show_material = true;
+        let json = serde_json::to_string(&session).unwrap();
+        assert!(!json.contains("operator_show_material"));
     }
 
     #[test]
@@ -1916,6 +2766,394 @@ mod tests {
                     && agent_id != crate::show_coordinator::LOCAL_TARGET),
             "операторский runtime не является демонстрационным участником"
         );
+    }
+
+    #[test]
+    fn ppt_success_without_position_change_is_bounded_and_suppressed() {
+        let now = Instant::now();
+        let mut ppt = ppt_flow(5, 0, Some(4));
+        for attempt in 1..=OPERATOR_PPT_MAX_NO_PROGRESS {
+            let target = PptTarget { slide: 5, click: Some(attempt as i32) };
+            ppt.desired = Some(target);
+            ppt.in_flight = Some(OperatorPptFlight {
+                request_id: attempt as u64,
+                target,
+                started_position: (Some(5), Some(0)),
+                started_at: now,
+                deadline: now + OPERATOR_PPT_REQUEST_TIMEOUT,
+                timed_out: false,
+            });
+            let outcome = operator_ppt_completed(
+                &mut ppt,
+                attempt as u64,
+                &Ok(()),
+                now + Duration::from_millis(attempt as u64 * 10),
+            );
+            if attempt < OPERATOR_PPT_MAX_NO_PROGRESS {
+                assert!(!outcome.suppressed);
+                assert_eq!(ppt.no_progress, attempt);
+                assert!(ppt.retry_at.is_some());
+            } else {
+                assert!(outcome.suppressed);
+                assert!(outcome.error.is_some());
+                assert!(ppt.suppressed.is_some());
+                assert!(ppt.desired.is_none());
+                assert!(ppt.queued.is_empty());
+                assert!(ppt.retry_at.is_none());
+            }
+        }
+        assert_eq!(ppt.slide, Some(5), "позиция не была придумана");
+        assert_eq!(ppt.click, Some(0));
+    }
+
+    #[test]
+    fn ppt_partial_progress_does_not_count_as_no_progress() {
+        let now = Instant::now();
+        let mut ppt = ppt_flow(5, 0, Some(4));
+        ppt.desired = Some(PptTarget { slide: 5, click: Some(3) });
+        ppt.in_flight = Some(OperatorPptFlight {
+            request_id: 7,
+            target: PptTarget { slide: 5, click: Some(3) },
+            started_position: (Some(5), Some(0)),
+            started_at: now,
+            deadline: now + OPERATOR_PPT_REQUEST_TIMEOUT,
+            timed_out: false,
+        });
+        ppt.click = Some(2);
+        let outcome = operator_ppt_completed(&mut ppt, 7, &Ok(()), now);
+        assert!(!outcome.suppressed);
+        assert_eq!(ppt.no_progress, 0);
+        assert!(ppt.retry_at.is_none());
+        assert_eq!(ppt.desired, Some(PptTarget { slide: 5, click: Some(3) }));
+    }
+
+    #[test]
+    fn ppt_reaching_target_clears_suppression_and_recovers() {
+        let now = Instant::now();
+        let mut ppt = ppt_flow(5, 0, Some(4));
+        let target = PptTarget { slide: 5, click: Some(1) };
+        ppt.suppressed = Some(PptSuppression {
+            target,
+            reason: "timeout".into(),
+            since: now,
+        });
+        ppt.in_flight = Some(OperatorPptFlight {
+            request_id: 9,
+            target,
+            started_position: (Some(5), Some(0)),
+            started_at: now,
+            deadline: now + OPERATOR_PPT_REQUEST_TIMEOUT,
+            timed_out: true,
+        });
+        ppt.click = Some(1);
+        let outcome = operator_ppt_completed(&mut ppt, 9, &Ok(()), now);
+        assert!(outcome.recovered);
+        assert!(ppt.suppressed.is_none());
+        assert_eq!(ppt.no_progress, 0);
+    }
+
+    #[test]
+    fn stale_ppt_completion_is_ignored() {
+        let now = Instant::now();
+        let mut ppt = ppt_flow(5, 0, Some(4));
+        ppt.in_flight = Some(OperatorPptFlight {
+            request_id: 10,
+            target: PptTarget { slide: 5, click: Some(1) },
+            started_position: (Some(5), Some(0)),
+            started_at: now,
+            deadline: now + OPERATOR_PPT_REQUEST_TIMEOUT,
+            timed_out: false,
+        });
+        let outcome = operator_ppt_completed(&mut ppt, 99, &Ok(()), now);
+        assert!(!outcome.suppressed && !outcome.recovered);
+        assert!(ppt.in_flight.is_some(), "старое подтверждение не завершает новую операцию");
+        assert_eq!(ppt.no_progress, 0);
+    }
+
+    #[test]
+    fn ppt_timeout_suppresses_unreachable_target_and_keeps_explicit_recovery() {
+        let now = Instant::now();
+        let mut ppt = ppt_flow(5, 0, Some(4));
+        let target = PptTarget { slide: 5, click: Some(1) };
+        ppt.in_flight = Some(OperatorPptFlight {
+            request_id: 11,
+            target,
+            started_position: (Some(5), Some(0)),
+            started_at: now,
+            deadline: now + Duration::from_millis(1),
+            timed_out: false,
+        });
+        assert_eq!(
+            operator_ppt_take_timeout(&mut ppt, now + Duration::from_secs(5)),
+            Some((target, 5000))
+        );
+        assert!(ppt.suppressed.is_some());
+        assert!(ppt.desired.is_none());
+        assert!(operator_ppt_take_timeout(&mut ppt, now + Duration::from_secs(6)).is_none());
+        // Позднее завершение без прогресса не запускает новую серию.
+        let outcome = operator_ppt_completed(
+            &mut ppt,
+            11,
+            &Ok(()),
+            now + Duration::from_secs(7),
+        );
+        assert!(!outcome.suppressed);
+        assert!(ppt.suppressed.is_some());
+    }
+
+    #[test]
+    fn pending_unknown_and_catch_up_block_false_navigation_intent() {
+        let now = Instant::now();
+        let mut ppt = ppt_flow(5, 0, Some(4));
+        ppt.slide = Some(4);
+        ppt.click = Some(0);
+        ppt.pending_unknown = Some(PptTarget { slide: 6, click: Some(0) });
+        ppt.last_observed = Some((4, Some(0)));
+        ppt.observed_since = now - OPERATOR_LOCAL_INTENT_STABLE;
+        assert_eq!(
+            operator_ppt_intent_candidate(
+                &ppt,
+                Some((6, None)),
+                false,
+                true,
+                true,
+                false,
+                now,
+            ),
+            None,
+            "pending_unknown запрещает самостоятельное намерение"
+        );
+        ppt.pending_unknown = None;
+        assert_eq!(
+            operator_ppt_intent_candidate(
+                &ppt,
+                Some((6, None)),
+                true,
+                true,
+                true,
+                false,
+                now,
+            ),
+            None,
+            "догон групповой цели запрещает самостоятельное намерение"
+        );
+        ppt.suppressed = Some(PptSuppression {
+            target: PptTarget { slide: 6, click: None },
+            reason: "no progress".into(),
+            since: now,
+        });
+        assert_eq!(
+            operator_ppt_intent_candidate(
+                &ppt,
+                Some((6, None)),
+                false,
+                true,
+                true,
+                false,
+                now,
+            ),
+            None,
+            "подавленная цель не становится намерением"
+        );
+    }
+
+    #[test]
+    fn stable_operator_action_becomes_intent_only_after_catch_up() {
+        let now = Instant::now();
+        let mut ppt = ppt_flow(5, 0, Some(4));
+        ppt.slide = Some(6);
+        ppt.click = Some(0);
+        ppt.last_observed = Some((6, Some(0)));
+        ppt.observed_since = now - OPERATOR_LOCAL_INTENT_STABLE;
+        ppt.suppress_until = now - Duration::from_millis(1);
+        assert_eq!(
+            operator_ppt_intent_candidate(
+                &ppt,
+                Some((5, Some(2))),
+                false,
+                true,
+                true,
+                false,
+                now,
+            ),
+            Some((6, 0))
+        );
+        assert_eq!(
+            operator_ppt_intent_candidate(
+                &ppt,
+                Some((5, Some(2))),
+                false,
+                false,
+                true,
+                false,
+                now,
+            ),
+            None,
+            "чужой материал/поколение блокирует намерение"
+        );
+    }
+
+    fn closing_ppt(gen: u64) -> OperatorClosing {
+        OperatorClosing {
+            generation: gen,
+            kind: MaterialKind::PowerPoint,
+            started: Instant::now(),
+            deadline: Instant::now() + OPERATOR_RELEASE_TIMEOUT,
+            done: None,
+            wait_ppt: true,
+            reason: "test".into(),
+            path: Some(PathBuf::from("C:\\deck.pptx")),
+            doc_name: "deck.pptx".into(),
+        }
+    }
+
+    #[test]
+    fn repeated_pos_does_not_reset_suppressed_failed_state() {
+        let mut app = crate::commands::flow_tests::test_app();
+        app.cfg.operator_show_material = true;
+        let mut flow = ppt_flow(5, 0, Some(4));
+        flow.gen = 300;
+        flow.suppressed = Some(PptSuppression {
+            target: PptTarget { slide: 5, click: Some(1) },
+            reason: "no progress".into(),
+            since: Instant::now(),
+        });
+        app.operator_runtime.ppt = Some(flow);
+        app.operator_runtime.state = OperatorRuntimeState::Failed;
+        assert!(app.operator_runtime_on_ppt_event(300, &ppt::PptEvent::Pos(5, 10)));
+        assert_eq!(
+            app.operator_runtime.state,
+            OperatorRuntimeState::Failed,
+            "одинаковый Pos не снимает защиту от недостижимой цели"
+        );
+    }
+
+    #[test]
+    fn ppt_close_confirmation_releases_only_matching_generation() {
+        let mut app = crate::commands::flow_tests::test_app();
+        app.cfg.operator_show_material = true;
+        app.operator_runtime.closing = Some(closing_ppt(100));
+        assert!(app.operator_runtime_on_ppt_event(100, &ppt::PptEvent::Closed));
+        assert!(app.operator_runtime.closing.is_none());
+        assert_eq!(app.operator_runtime.state, OperatorRuntimeState::Idle);
+
+        app.operator_runtime.closing = Some(closing_ppt(200));
+        assert!(!app.operator_runtime_on_ppt_event(100, &ppt::PptEvent::Closed));
+        assert_eq!(
+            app.operator_runtime
+                .closing
+                .as_ref()
+                .map(|closing| closing.generation),
+            Some(200),
+            "старое CloseCompleted не закрывает новое поколение"
+        );
+    }
+
+    #[test]
+    fn fast_a_b_c_d_opens_only_latest_material_after_release() {
+        use crate::show_coordinator::ParticipantSeed;
+        let mut app = crate::commands::flow_tests::test_app();
+        app.cfg.operator_show_material = true;
+        let dir = std::env::temp_dir().join(format!(
+            "presentator_fix65_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = [
+            0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut items = Vec::new();
+        for (index, name) in ["a.png", "b.png", "c.png", "d.png"].iter().enumerate() {
+            let path = dir.join(name);
+            std::fs::write(&path, png).unwrap();
+            let item = Item {
+                id: 600 + index as u64,
+                name: (*name).into(),
+                kind: KIND_IMAGE.into(),
+                src: path,
+                pdf: None,
+                pages: 1,
+                status: Status::Ready,
+                slides: None,
+                repeat: false,
+                linked: Vec::new(),
+            };
+            items.push(item);
+        }
+        app.session.items = items;
+        for index in 0..4 {
+            let item = &app.session.items[index];
+            let file = FileMeta {
+                sha256: format!("{:064x}", index + 1),
+                size: png.len() as u64,
+                name: item.name.clone(),
+            };
+            app.recovery_material_item_id = Some(item.id);
+            app.show_control.start(
+                (index + 1) as u64,
+                file,
+                vec![ParticipantSeed {
+                    agent_id: format!("agent-{index}"),
+                    session_id: 1,
+                    show_id: (index + 1) as u64,
+                    slide_sync: true,
+                    chairman_control: false,
+                    raster_show: true,
+                    chairman_ack: false,
+                }],
+            );
+            app.operator_runtime_open_current(false);
+        }
+        // Пока A ещё Closing, B и C не должны открыться; ожидает только D.
+        assert_eq!(
+            app.operator_runtime
+                .pending_open
+                .as_ref()
+                .map(|pending| pending.material.file.name.as_str()),
+            Some("d.png")
+        );
+        assert!(app.operator_runtime.closing.is_some());
+        app.operator_runtime_tick(Instant::now());
+        assert!(app.operator_runtime.closing.is_none());
+        assert_eq!(
+            app.operator_runtime
+                .material
+                .as_ref()
+                .map(|material| material.file.name.as_str()),
+            Some("d.png"),
+            "промежуточные B/C не открываются"
+        );
+    }
+
+    #[test]
+    fn release_poll_distinguishes_confirmation_timeout_and_worker_loss() {
+        let now = Instant::now();
+        assert_eq!(
+            operator_release_poll(None, false, now + Duration::from_secs(1), now),
+            ReleasePoll::Confirmed,
+            "изображение не имеет отдельного worker"
+        );
+        assert_eq!(
+            operator_release_poll(None, true, now + Duration::from_secs(1), now),
+            ReleasePoll::Pending
+        );
+        assert!(matches!(
+            operator_release_poll(None, true, now, now + Duration::from_secs(1)),
+            ReleasePoll::Failed(_)
+        ));
+        let (tx, rx) = channel::<()>();
+        tx.send(()).unwrap();
+        assert_eq!(
+            operator_release_poll(Some(&rx), false, now, now),
+            ReleasePoll::Confirmed
+        );
+        let (tx, rx) = channel::<()>();
+        drop(tx);
+        assert!(matches!(
+            operator_release_poll(Some(&rx), false, now + Duration::from_secs(1), now),
+            ReleasePoll::Failed(_)
+        ));
     }
 }
 
