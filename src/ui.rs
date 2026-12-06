@@ -633,10 +633,12 @@ impl App {
             } else {
                 "Клавиатура выключена: клавиши в этом окне показом не управляют. Нажмите, чтобы включить."
             };
-            if keyboard_button(ui, self.cfg.keyboard, tip).clicked() {
+            let keyboard = keyboard_button(ui, self.cfg.keyboard, tip);
+            if keyboard.clicked() {
                 self.cfg.keyboard = !self.cfg.keyboard;
                 self.ui.goto_buf.clear();
                 self.save_cfg();
+                ui.memory_mut(|memory| memory.surrender_focus(keyboard.id));
             }
         });
 
@@ -1363,6 +1365,11 @@ impl App {
                         }
                         if resp.double_clicked() && it.ready {
                             self.launch_material_from_list(it.id);
+                        }
+                        if resp.clicked() || resp.double_clicked() {
+                            // Фокус обычной кнопки/строки не должен блокировать
+                            // последующие Left/Right.
+                            ui.memory_mut(|memory| memory.surrender_focus(resp.id));
                         }
                     }
                 });

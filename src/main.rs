@@ -1802,7 +1802,32 @@ impl eframe::App for App {
         self.help_window(ctx);
         self.fleet_recovery_window(ctx);
         self.offline_export_window(ctx);
-        egui::TopBottomPanel::bottom("bottom").frame(margin).show(ctx, |ui| self.bottom_bar(ui, &view));
+        let controller_workspace = self.mode == fleet::AppMode::Controller
+            && self.ui.tab == Tab::List;
+        if controller_workspace {
+            egui::TopBottomPanel::top("controller_controls")
+                .exact_height(64.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(ui_surface())
+                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                )
+                .show(ctx, |ui| self.controller_controls_bar(ui, &view));
+        }
+        if controller_workspace && self.session.show.is_none() {
+            egui::TopBottomPanel::bottom("controller_status")
+                .exact_height(36.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(ui_bg())
+                        .inner_margin(egui::Margin::symmetric(10, 2)),
+                )
+                .show(ctx, |ui| self.controller_status_bar(ui, &view));
+        } else {
+            egui::TopBottomPanel::bottom("bottom")
+                .frame(margin)
+                .show(ctx, |ui| self.bottom_bar(ui, &view));
+        }
         // Во время группового показа основной предпросмотр находится в центре
         // рабочего места; старая панель остаётся для независимого локального показа.
         if self.ui.tab == Tab::List

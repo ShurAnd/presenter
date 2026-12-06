@@ -16,6 +16,78 @@ use crate::show_coordinator::{SlideSyncState, LOCAL_TARGET};
 const OPERATOR_VIEWPORT: &str = "operator-window";
 pub(crate) const OPERATOR_WINDOW_TITLE: &str = "Presentator — режим оператора";
 
+/// FIX №6.5.2: критические органы управления Controller имеют постоянные
+/// размеры и порядок. Состояние меняет только enabled/подпись внутри слота.
+pub(crate) const CONTROLLER_CONTROL_HEIGHT: f32 = 26.0;
+pub(crate) const CONTROLLER_CONTROL_GAP: f32 = 5.0;
+pub(crate) const CONTROLLER_TIMER_WIDTH: f32 = 92.0;
+pub(crate) const CONTROLLER_COUNTER_WIDTH: f32 = 92.0;
+
+pub(crate) struct ControllerControlSpec {
+    pub(crate) label: &'static str,
+    pub(crate) width: f32,
+}
+
+/// Постоянная модель первой строки. Тесты проверяют её независимо от
+/// состояния показа; сама отрисовка использует эти же слоты.
+pub(crate) const CONTROLLER_PRIMARY_CONTROLS: [ControllerControlSpec; 7] = [
+    ControllerControlSpec { label: "Запустить", width: 92.0 },
+    ControllerControlSpec { label: "Закрыть показ", width: 124.0 },
+    ControllerControlSpec { label: "Фон", width: 56.0 },
+    ControllerControlSpec { label: "Часы", width: 60.0 },
+    ControllerControlSpec { label: "Таймер", width: 70.0 },
+    ControllerControlSpec { label: "Восстановить показ", width: 140.0 },
+    ControllerControlSpec { label: "Синхронизировать", width: 146.0 },
+];
+
+fn fixed_control(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: Color32,
+    width: f32,
+    enabled: bool,
+) -> egui::Response {
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized(
+                [width, CONTROLLER_CONTROL_HEIGHT],
+                cbutton(label, color),
+            )
+        })
+        .inner;
+    if response.clicked() {
+        // Нажатие кнопки не должно оставлять клавиатурный фокус на ней:
+        // следующая Left/Right обязана управлять показом.
+        ui.memory_mut(|memory| memory.surrender_focus(response.id));
+    }
+    response
+}
+
+/// Доступность стрелок не зависит от того, успел ли PowerPoint сообщить
+/// total: для самостоятельного PPTX/PDF навигация допустима сразу.
+fn operator_navigation_allowed(
+    group_kind: Option<crate::material::MaterialKind>,
+    group_closing: bool,
+    total: u32,
+    standalone_kind: Option<crate::material::MaterialKind>,
+) -> bool {
+    if group_kind.is_some() {
+        group_kind.is_some_and(crate::material::MaterialKind::supports_navigation)
+            && !group_closing
+    } else {
+        standalone_kind.is_some_and(crate::material::MaterialKind::supports_navigation)
+            || total > 0
+    }
+}
+
+fn fixed_control_slot(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, CONTROLLER_CONTROL_HEIGHT),
+        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+        |ui| add(ui),
+    );
+}
+
 fn offline_size_text(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -519,7 +591,6 @@ struct VideoCounts {
 struct ChairmanTransferView {
     candidate_name: String,
     phase: crate::show_coordinator::ChairmanTransferPhase,
-    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1113,7 +1184,6 @@ impl App {
             ChairmanTransferView {
                 candidate_name: name_of(&transfer.candidate),
                 phase: transfer.phase,
-                error: transfer.error.clone(),
             }
         });
         let video = (active.kind == Some(crate::material::MaterialKind::Video))
@@ -1149,8 +1219,236 @@ impl App {
         self.operator_panels(ui, view, false, &mut close);
     }
 
+    /// Нижняя информационная строка Controller. Высота задаётся панелью;
+    /// длинные значения обрезаются и доступны в подсказке.
+    pub(crate) fn controller_status_bar(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
+        let group = self.operator_group_view();
+        let local = self.operator_runtime_local_position();
+        let mode = if group.as_ref().is_some_and(|group| group.closing) {
+            "Завершение"
+        } else if group.is_some() {
+            "Группа"
+        } else if self.operator_runtime.standalone {
+            "Только оператор"
+        } else if view.active.is_some() {
+            "Локально"
+        } else {
+            "Нет показа"
+        };
+        let material = group
+            .as_ref()
+            .map(|group| group.material.clone())
+            .or_else(|| {
+                self.operator_runtime
+                    .material
+                    .as_ref()
+                    .map(|material| material.file.name.clone())
+            })
+            .or_else(|| {
+                view.active.and_then(|id| {
+                    view.items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .map(|item| item.name.clone())
+                })
+            })
+            .or_else(|| {
+                self.ui.selected.and_then(|id| {
+                    self.session
+                        .items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .map(|item| item.name.clone())
+                })
+            })
+            .unwrap_or_default();
+        let position = if let Some(group) = group.as_ref() {
+            match group.kind {
+                Some(crate::material::MaterialKind::Image) => "изображение".to_string(),
+                Some(crate::material::MaterialKind::Video) => "видео".to_string(),
+                _ => format!(
+                    "{} / {}",
+                    group.target,
+                    group
+                        .total
+                        .map_or_else(|| "?".into(), |total| total.to_string())
+                ),
+            }
+        } else if let Some(position) = local {
+            format!(
+                "{} / {}",
+                position.slide,
+                position
+                    .total
+                    .map_or_else(|| "?".into(), |total| total.to_string())
+            )
+        } else if view.active.is_some() {
+            format!("{} / {}", view.page + 1, view.pages)
+        } else {
+            "—".into()
+        };
+        let step = if let Some(group) = group.as_ref() {
+            if let Some(click) = group.restore_click {
+                format!("сохранён шаг {click}")
+            } else {
+                match (group.target_click, group.click_count) {
+                    (Some(-2), _) => "после анимаций".to_string(),
+                    (Some(click), Some(count)) if click > 0 || count > 0 => {
+                        format!("шаг {click} / {count}")
+                    }
+                    _ => "—".to_string(),
+                }
+            }
+        } else if let Some(position) = local {
+            match (position.click, position.click_count) {
+                (Some(-2), _) => "после анимаций".to_string(),
+                (Some(click), Some(count)) if click > 0 || count > 0 => {
+                    format!("шаг {click} / {count}")
+                }
+                _ => "—".to_string(),
+            }
+        } else {
+            "—".into()
+        };
+        let sync = group
+            .as_ref()
+            .and_then(|group| group.synced)
+            .map(|(synced, total)| format!("{synced} / {total}"))
+            .unwrap_or_else(|| "—".into());
+        let chairman = group
+            .as_ref()
+            .map(|group| {
+                group
+                    .chairman_name
+                    .clone()
+                    .or_else(|| {
+                        group
+                            .transfer
+                            .as_ref()
+                            .map(|transfer| transfer.candidate_name.clone())
+                    })
+                    .unwrap_or_else(|| "—".into())
+            })
+            .unwrap_or_else(|| "—".into());
+        let compact_group = self.show_control.compact_group_status();
+        let restore = group
+            .as_ref()
+            .and_then(|group| restore_summary(&group.participants));
+        let problem = self
+            .operator_runtime
+            .user_problem()
+            .map(str::to_owned)
+            .or_else(|| restore.clone())
+            .or_else(|| self.compact_status_text());
+        let mode_hover = compact_group.or(restore);
+        let problem_color = if self.operator_runtime.state
+            == crate::operator_runtime::OperatorRuntimeState::Failed
+        {
+            RED
+        } else {
+            warn_text_color()
+        };
+        let mut force_finish = false;
+        let mut capture = false;
+        let mut cancel_transfer = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            fixed_control_slot(ui, 96.0, |ui| {
+                let response =
+                    ui.label(RichText::new(mode).size(11.0).strong().color(ui_ink()));
+                if let Some(hover) = mode_hover.as_deref() {
+                    response.on_hover_text(hover);
+                }
+            });
+            fixed_control_slot(ui, 220.0, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&material).size(10.5).color(ui_muted()))
+                        .truncate(),
+                )
+                .on_hover_text(if material.is_empty() {
+                    "Материал не выбран".to_string()
+                } else {
+                    material.clone()
+                });
+            });
+            fixed_control_slot(ui, 100.0, |ui| {
+                ui.label(RichText::new(position).size(10.5).color(ui_ink()));
+            });
+            fixed_control_slot(ui, 112.0, |ui| {
+                ui.label(RichText::new(step).size(10.5).color(ui_accent()));
+            });
+            fixed_control_slot(ui, 80.0, |ui| {
+                ui.label(RichText::new(format!("Синхр. {sync}")).size(10.5).color(ui_muted()))
+                    .on_hover_text("Синхронизировано участников / всего в группе");
+            });
+            fixed_control_slot(ui, 150.0, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Председатель: {chairman}"))
+                            .size(10.5)
+                            .color(if chairman == "—" { ui_muted() } else { ui_accent() }),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(if chairman == "—" {
+                    "Председатель не назначен"
+                } else {
+                    "Действующий председатель"
+                });
+            });
+            if let Some(problem) = problem.as_deref() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(problem).size(10.5).color(problem_color),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(problem);
+            }
+            if let Some(group) = group.as_ref() {
+                if group.chairman_name.is_some() {
+                    if ui.add(cbutton("Забрать", GRAY)).clicked() {
+                        capture = true;
+                    }
+                } else if group.transfer.is_some() && ui.add(cbutton("Отменить", GRAY)).clicked() {
+                    cancel_transfer = true;
+                }
+                if group.closing && ui.add(cbutton("Аварийно", RED)).clicked() {
+                    force_finish = true;
+                }
+            }
+        });
+        if capture {
+            self.show_capture_control();
+        }
+        if cancel_transfer {
+            self.show_cancel_chairman();
+        }
+        if force_finish {
+            self.ui.force_finish_confirm = true;
+        }
+    }
+
+    fn compact_status_text(&self) -> Option<String> {
+        let status = self.ui.status.trim();
+        if status.is_empty() || status.len() > 140 || status_is_critical(status) {
+            return None;
+        }
+        let technical = [
+            "Some(", "None", "gen=", "request", "HRESULT", "COM", "SHA-256",
+            "подавлен", "операторский переход", "PowerPoint:", "\\",
+        ]
+        .iter()
+        .any(|marker| status.contains(marker));
+        (!technical).then(|| status.to_string())
+    }
+
     fn operator_panels(&mut self, ui: &mut egui::Ui, view: &StateMsg, detached: bool, close: &mut bool) {
-        let group = self.operator_top_controls(ui, detached, close);
+        let group = if detached {
+            self.operator_top_controls(ui, detached, close, Some(&view.background))
+        } else {
+            self.operator_group_view()
+        };
         if ui.available_width() < OPERATOR_WIDE_MIN_WIDTH {
             crate::ui_settings::section_tabs(ui, &mut self.operator.compact_page, &["Материалы", "Показ", "Устройства"]);
             match self.operator.compact_page {
@@ -1235,11 +1533,33 @@ impl App {
             .show_inside(ui, |ui| self.operator_center_column(ui, group.as_ref(), detached));
     }
 
+    /// Отдельное окно оператора сохраняет собственные фиксированные строки.
+    /// Встроенное рабочее место рисует их общим верхним TopBottomPanel.
     fn operator_top_controls(
         &mut self,
         ui: &mut egui::Ui,
-        detached: bool,
+        _detached: bool,
         close: &mut bool,
+        background: Option<&str>,
+    ) -> Option<GroupView> {
+        egui::Frame::new()
+            .fill(ui_surface())
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                self.operator_controls_fixed(ui, true, Some(close), background)
+            })
+            .inner
+    }
+
+    /// FIX №6.5.2: две постоянные строки управления Controller. Слоты
+    /// существуют всегда; динамический текст не вставляет и не удаляет
+    /// соседние элементы.
+    fn operator_controls_fixed(
+        &mut self,
+        ui: &mut egui::Ui,
+        detached: bool,
+        mut close_window: Option<&mut bool>,
+        background: Option<&str>,
     ) -> Option<GroupView> {
         let group = self.operator_group_view();
         let now = Instant::now();
@@ -1250,33 +1570,233 @@ impl App {
             .map(fmt_duration)
             .unwrap_or_else(|| "00:00:00".into());
         let timer_running = self.operator.timer.running();
-        let material_name = group
+        let launch_ready = self.operator_launch_selected_enabled();
+        let runtime_present = self.operator_runtime.material.is_some()
+            || self.operator_runtime.has_backend()
+            || self.operator_runtime.is_closing();
+        let can_close = group.is_some()
+            || self.show_control.retired().next().is_some()
+            || runtime_present
+            || self.session.show.is_some();
+        let can_restore = (group.as_ref().is_some_and(|group| !group.closing)
+            && !self.show_control.restore_running())
+            || (self.operator_runtime.standalone && self.operator_runtime.material.is_some());
+        let corrections = self.show_control.sync_correction_count();
+        let can_sync = group.as_ref().is_some_and(|group| {
+            !group.closing
+                && corrections > 0
+                && (group
+                    .kind
+                    .is_some_and(crate::material::MaterialKind::supports_navigation)
+                    || group.kind == Some(crate::material::MaterialKind::Image))
+        });
+        let video_local = group
             .as_ref()
-            .map(|group| group.material.clone())
-            .unwrap_or_else(|| self.operator.timer.material.clone());
-        let alert = self.operator_alert_text().map(str::to_owned);
-        let compact = ui.available_width() < 1180.0 || ui.available_height() < 720.0;
-        egui::TopBottomPanel::top("controller_workspace_header")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(ui_surface())
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            .is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Video))
+            || (self.operator_runtime.standalone
+                && self.operator_runtime.material.as_ref().is_some_and(|material| {
+                    material.kind == crate::material::MaterialKind::Video
+                }));
+        let mut show_material = self.cfg.operator_show_material;
+        let mut help = false;
+
+        ui.spacing_mut().item_spacing.x = CONTROLLER_CONTROL_GAP;
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            if fixed_control(
+                ui,
+                CONTROLLER_PRIMARY_CONTROLS[0].label,
+                GREEN,
+                CONTROLLER_PRIMARY_CONTROLS[0].width,
+                launch_ready,
             )
-            .show_inside(ui, |ui| {
-                self.operator_header(
-                    ui,
-                    group.as_ref(),
-                    close,
-                    &timer,
-                    timer_running,
-                    &material_name,
-                    alert.as_deref(),
-                    compact,
-                    detached,
+            .on_hover_text(
+                "Запустить на выбранных устройствах; без устройств — у оператора, если включена опция",
+            )
+            .clicked()
+            {
+                self.fleet_open_selected_presentation();
+            }
+            if fixed_control(
+                ui,
+                CONTROLLER_PRIMARY_CONTROLS[1].label,
+                RED,
+                CONTROLLER_PRIMARY_CONTROLS[1].width,
+                can_close,
+            )
+            .on_hover_text("Закрыть групповой или самостоятельный показ")
+            .clicked()
+            {
+                if group.is_some()
+                    || self.show_control.retired().next().is_some()
+                    || runtime_present
+                {
+                    self.fleet_close_presentations();
+                } else if self.session.show.is_some() {
+                    self.act(Cmd::Close);
+                }
+            }
+            let background_button = fixed_control(
+                ui,
+                CONTROLLER_PRIMARY_CONTROLS[2].label,
+                GRAY,
+                CONTROLLER_PRIMARY_CONTROLS[2].width,
+                true,
+            )
+            .on_hover_text("Закрыть показ и вывести фон. Правый щелчок — выбрать фон");
+            if background_button.clicked() {
+                self.scene_background();
+            }
+            if let Some(background) = background {
+                background_button.context_menu(|ui| self.background_menu(ui, background));
+            }
+            if fixed_control(
+                ui,
+                CONTROLLER_PRIMARY_CONTROLS[3].label,
+                GRAY,
+                CONTROLLER_PRIMARY_CONTROLS[3].width,
+                true,
+            )
+            .on_hover_text("Закрыть показ и вывести часы на экран устройств")
+            .clicked()
+            {
+                self.scene_clock();
+            }
+            if fixed_control(
+                ui,
+                CONTROLLER_PRIMARY_CONTROLS[4].label,
+                GRAY,
+                CONTROLLER_PRIMARY_CONTROLS[4].width,
+                true,
+            )
+            .on_hover_text("Закрыть показ и вывести таймер на экран устройств")
+            .clicked()
+            {
+                self.scene_timer();
+            }
+            if fixed_control(
+                ui,
+                CONTROLLER_PRIMARY_CONTROLS[5].label,
+                INSERT,
+                CONTROLLER_PRIMARY_CONTROLS[5].width,
+                can_restore,
+            )
+            .on_hover_text("Проверить и восстановить окно, позицию и материалы показа")
+            .clicked()
+            {
+                if group.as_ref().is_some_and(|group| !group.closing) {
+                    self.show_restore_all();
+                } else {
+                    self.operator_runtime_restore_lost();
+                }
+            }
+            if fixed_control(
+                ui,
+                CONTROLLER_PRIMARY_CONTROLS[6].label,
+                BLUE,
+                CONTROLLER_PRIMARY_CONTROLS[6].width,
+                can_sync,
+            )
+            .on_hover_text(if corrections > 0 {
+                format!("Синхронизировать отстающих участников: {corrections}")
+            } else {
+                "Все доступные участники уже на целевой позиции".into()
+            })
+            .clicked()
+            {
+                self.show_synchronize();
+            }
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    fixed_control_slot(ui, CONTROLLER_TIMER_WIDTH, |ui| {
+                        ui.label(
+                            RichText::new(&timer)
+                                .monospace()
+                                .size(16.0)
+                                .strong()
+                                .color(timer_color(timer_running)),
+                        )
+                        .on_hover_text("Таймер мероприятия");
+                    });
+                },
+            );
+        });
+        ui.horizontal(|ui| {
+            let option = ui
+                .checkbox(&mut show_material, "Запускать материал у оператора")
+                .on_hover_text(
+                    "Открыть текущий материал в обычном оконном runtime на этом компьютере; Controller не становится участником показа",
                 );
-            });
+            if option.changed() {
+                self.operator_runtime_set_option(show_material);
+                ui.memory_mut(|memory| memory.surrender_focus(option.id));
+            }
+            let runtime_label = self.operator_runtime.button_label();
+            let visibility = ui
+                .push_id("controller_operator_visibility", |ui| {
+                    fixed_control(
+                        ui,
+                        runtime_label,
+                        GRAY,
+                        132.0,
+                        self.cfg.operator_show_material
+                            && (group.is_some() || runtime_present),
+                    )
+                })
+                .inner
+                .on_hover_text(
+                    "Скрыть или показать операторское окно без завершения показа",
+                );
+            if visibility.clicked() {
+                self.operator_runtime_toggle_visibility();
+            }
+            let muted = self.cfg.operator_local_muted;
+            let audio = ui
+                .push_id("controller_operator_audio", |ui| {
+                    fixed_control(
+                        ui,
+                        if muted {
+                            "Звук оператора: выкл"
+                        } else {
+                            "Звук оператора: вкл"
+                        },
+                        if muted { GRAY } else { BLUE },
+                        158.0,
+                        video_local,
+                    )
+                })
+                .inner
+                .on_hover_text(
+                    "Независимый звук локального видео; Agent не меняются",
+                );
+            if audio.clicked() {
+                self.operator_runtime_toggle_local_mute();
+            }
+            if fixed_control(ui, "Окно оператора", GRAY, 132.0, true)
+                .on_hover_text("Отдельное рабочее окно оператора на втором мониторе")
+                .clicked()
+            {
+                self.operator_open();
+            }
+            if fixed_control(ui, "Справка", GRAY, 76.0, true).clicked() {
+                help = true;
+            }
+            if let Some(close) = close_window.as_deref_mut() {
+                if detached && fixed_control(ui, "Закрыть", GRAY, 76.0, true).clicked() {
+                    *close = true;
+                }
+            }
+        });
+        if help {
+            self.ui.help_open = !self.ui.help_open;
+        }
         group
+    }
+
+    /// Верхняя панель встроенного Controller.
+    pub(crate) fn controller_controls_bar(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
+        let _ = self.operator_controls_fixed(ui, false, None, Some(&view.background));
     }
 
     fn operator_center_column(
@@ -1490,22 +2010,18 @@ impl App {
         expected_sha: Option<&str>,
         active_group: bool,
     ) {
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("1 / 1")
-                    .size(13.0)
-                    .strong()
-                    .color(ui_ink()),
-            );
-            ui.label(
-                RichText::new(kind.label())
-                    .size(10.0)
-                    .color(ui_muted()),
-            );
+            fixed_control(ui, "◀", GRAY, 34.0, false)
+                .on_hover_text("Для изображения и видео постраничной навигации нет");
+            fixed_control_slot(ui, CONTROLLER_COUNTER_WIDTH, |ui| {
+                ui.label(RichText::new("1 / 1").size(13.0).strong().color(ui_ink()));
+            });
+            fixed_control(ui, "▶", GRAY, 34.0, false)
+                .on_hover_text("Для изображения и видео постраничной навигации нет");
+            ui.add_space(4.0);
+            ui.label(RichText::new(kind.label()).size(10.0).color(ui_muted()));
             ui.add(
-                egui::Label::new(RichText::new(name).size(10.5).color(ui_muted()))
-                    .truncate(),
+                egui::Label::new(RichText::new(name).size(10.5).color(ui_muted())).truncate(),
             )
             .on_hover_text(name);
         });
@@ -2942,326 +3458,6 @@ impl App {
     /// Компактная шапка: две строки вместо трёх. Технические идентификаторы и
     /// подробные служебные сообщения остаются в «Диагностике».
     #[allow(clippy::too_many_arguments)]
-    fn operator_header(
-        &mut self,
-        ui: &mut egui::Ui,
-        group: Option<&GroupView>,
-        close_window: &mut bool,
-        timer: &str,
-        timer_running: bool,
-        material_name: &str,
-        alert: Option<&str>,
-        compact: bool,
-        detached: bool,
-    ) {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-        ui.horizontal(|ui| {
-            let timer_w = if compact { 104.0 } else { 128.0 };
-            let title_w = (ui.available_width() - timer_w - 10.0).max(80.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(title_w, 26.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    let title = if material_name.is_empty() {
-                        "Режим оператора"
-                    } else {
-                        material_name
-                    };
-                    let badge_w = if group.is_some() { 76.0 } else { 0.0 };
-                    ui.scope(|ui| {
-                        ui.set_max_width((title_w - badge_w - 4.0).max(60.0));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(title)
-                                    .size(if compact { 17.0 } else { 19.0 })
-                                    .strong()
-                                    .color(ui_ink()),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(title);
-                    });
-                    if let Some(group) = group {
-                        if group.kind == Some(crate::material::MaterialKind::Image) {
-                            ui.label(RichText::new("изображение").size(13.0).strong().color(ui_accent()));
-                        } else if group.kind == Some(crate::material::MaterialKind::Video) {
-                            ui.label(RichText::new("видео").size(13.0).strong().color(ui_accent()));
-                        } else {
-                            let total = self
-                                .operator_total(group)
-                                .map_or_else(|| "?".into(), |total| total.to_string());
-                            let mut text = format!("{} / {}", group.target, total);
-                            let native_steps = group.kind
-                                == Some(crate::material::MaterialKind::PowerPoint)
-                                && group.participants.iter().any(|participant| {
-                                    participant.click_index.is_some()
-                                        || participant.click_count.is_some()
-                                });
-                            if native_steps {
-                                if let (Some(click), Some(count)) =
-                                    (group.target_click, group.click_count)
-                                {
-                                    if click >= 0 && (click > 0 || count > 0) {
-                                        text.push_str(&format!(" · шаг {click} / {count}"));
-                                    } else if click == -2 {
-                                        text.push_str(" · шаг: после всех");
-                                    }
-                                }
-                            }
-                            if let Some(click) = group.restore_click {
-                                text.push_str(&format!(
-                                    " · сохранён шаг {click} (не применён автоматически)"
-                                ));
-                            }
-                            ui.label(
-                                RichText::new(text)
-                                    .size(13.0)
-                                    .strong()
-                                    .color(ui_accent()),
-                            );
-                        }
-                    }
-                },
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(timer)
-                        .monospace()
-                        .size(if compact { 21.0 } else { 24.0 })
-                        .strong()
-                        .color(timer_color(timer_running)),
-                )
-                .on_hover_text(if timer_running {
-                    "Продолжительность группы с первого подтверждённого показа"
-                } else if self.operator.timer.frozen.is_some() {
-                    "Показ завершён; таймер остановлен"
-                } else {
-                    "Таймер начнётся с первого подтверждённого показа"
-                });
-            });
-        });
-        ui.horizontal_wrapped(|ui| {
-            let subtitle = if group.is_some_and(|group| group.closing) {
-                self.show_control
-                    .close_summary()
-                    .map(|summary| {
-                        format!(
-                            "Завершение: {}/{} · закрываются: {} · недоступны: {} · ошибки: {}",
-                            summary.confirmed,
-                            summary.total,
-                            summary.closing,
-                            summary.offline,
-                            summary.failed
-                        )
-                    })
-                    .unwrap_or_else(|| "Завершение показа".into())
-            } else if group.is_some() {
-                self.show_control
-                    .compact_group_status()
-                    .unwrap_or_else(|| "Показ идёт".into())
-            } else if self.operator_runtime.standalone
-                && self.operator_runtime.material.is_some()
-            {
-                "Только оператор: локальный показ".into()
-            } else if self.operator.timer.frozen.is_some() {
-                "Показ завершён".into()
-            } else {
-                "Показ не запущен".into()
-            };
-            ui.label(RichText::new(subtitle).size(10.5).color(ui_muted()));
-            let mut controls = |ui: &mut egui::Ui| {
-                if detached && ui.add(cbutton("Закрыть", GRAY)).clicked() {
-                    *close_window = true;
-                }
-                let launch_ready = self.operator_launch_selected_enabled();
-                if ui
-                    .add_enabled(launch_ready, cbutton("Запустить", GREEN))
-                    .on_hover_text(
-                        "Запустить на выбранных устройствах; без устройств — у оператора, если включена опция",
-                    )
-                    .clicked()
-                {
-                    self.fleet_open_selected_presentation();
-                }
-                let mut show_material = self.cfg.operator_show_material;
-                if ui
-                    .checkbox(&mut show_material, "Запускать материал у оператора")
-                    .on_hover_text(
-                        "Открыть текущий материал группы в обычном окне на этом компьютере; не делает Controller участником показа",
-                    )
-                    .changed()
-                {
-                    self.operator_runtime_set_option(show_material);
-                }
-                let runtime_present = self.operator_runtime.material.is_some()
-                    || self.operator_runtime.has_backend()
-                    || self.operator_runtime.is_closing();
-                if self.cfg.operator_show_material && (group.is_some() || runtime_present) {
-                    let label = self.operator_runtime.button_label();
-                    let can_toggle = self.operator_runtime.state
-                        != crate::operator_runtime::OperatorRuntimeState::Closing;
-                    if ui
-                        .add_enabled(can_toggle, cbutton(label, GRAY))
-                        .on_hover_text(
-                            "Скрыть или показать операторское окно без завершения группы",
-                        )
-                        .clicked()
-                    {
-                        self.operator_runtime_toggle_visibility();
-                    }
-                    if group.is_some_and(|group| {
-                        group.kind == Some(crate::material::MaterialKind::Video)
-                    }) {
-                        let muted = self.cfg.operator_local_muted;
-                        let label = if muted { "Звук оператора: выкл" } else { "Звук оператора: вкл" };
-                        if ui
-                            .add(cbutton(label, if muted { GRAY } else { BLUE }))
-                            .on_hover_text(
-                                "Независимый звук локального окна оператора; звук Agent не меняется",
-                            )
-                            .clicked()
-                        {
-                            self.operator_runtime_toggle_local_mute();
-                        }
-                    }
-                }
-                if group.is_none() {
-                    return;
-                }
-                let close_label = if group.is_some_and(|group| group.closing) {
-                    "Повторить закрытие"
-                } else {
-                    "Завершить показ"
-                };
-                if ui
-                    .add(cbutton(close_label, RED))
-                    .on_hover_text("Закрыть групповой показ; окно оператора останется открытым")
-                    .clicked()
-                {
-                    self.fleet_close_presentations();
-                }
-                if group.is_some_and(|group| group.closing)
-                    && ui
-                        .add(cbutton("Принудительно завершить", GRAY))
-                        .on_hover_text(
-                            "Освободить мероприятие, не дожидаясь зависших Agent; незакрытые окна останутся в списке для очистки",
-                        )
-                        .clicked()
-                {
-                    self.ui.force_finish_confirm = true;
-                }
-                let is_video = group.is_some_and(|group| {
-                    group.kind == Some(crate::material::MaterialKind::Video)
-                });
-                let can_restore = group.is_some_and(|group| !group.closing)
-                    && !self.show_control.restore_running();
-                if ui
-                    .add_enabled(
-                        can_restore,
-                        cbutton("Восстановить показ", INSERT),
-                    )
-                    .on_hover_text(if is_video {
-                        "Проверить видео, окно, звук и при необходимости подготовить runtime до Ready без запуска"
-                    } else {
-                        "Без завершения мероприятия: сначала окно и позиция, повторное открытие только при неисправном runtime"
-                    })
-                    .clicked()
-                {
-                    self.show_restore_all();
-                }
-                if !is_video {
-                    let corrections = self.show_control.sync_correction_count();
-                    let desync = corrections > 0
-                        || group.is_some_and(|group| {
-                            group
-                                .synced
-                                .is_none_or(|(synced, total)| synced != total)
-                                || group.participants.iter().any(|participant| {
-                                    matches!(
-                                        participant.sync,
-                                        SlideSyncState::Pending | SlideSyncState::OutOfSync
-                                    )
-                                })
-                        });
-                    let can_sync = group.is_some_and(|group| {
-                        !group.closing
-                            && corrections > 0
-                            && (group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
-                                || group.kind == Some(crate::material::MaterialKind::Image))
-                    });
-                    // «Синхронизировать» сохраняет существующий синий цвет;
-                    // оранжевый закреплён за восстановлением показа.
-                    let sync_color = BLUE;
-                    let sync_label = if corrections > 0 {
-                        format!("Синхронизировать ({corrections})")
-                    } else {
-                        "Синхронизировать".into()
-                    };
-                    let image = group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Image));
-                    let target_hint = if image {
-                        "активному изображению; отсутствующие показы будут восстановлены"
-                    } else if group.is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Pdf)) {
-                        "целевой странице; отсутствующие показы будут восстановлены"
-                    } else {
-                        "целевому слайду; отсутствующие показы будут восстановлены"
-                    };
-                    if ui
-                        .add_enabled(can_sync, cbutton(&sync_label, sync_color))
-                        .on_hover_text(if corrections > 0 {
-                            format!("Доступная коррекция нужна {corrections} участникам")
-                        } else if desync {
-                            "Недоступные или неподтверждённые участники не получают команду; используйте «Восстановить показ» при необходимости"
-                                .to_string()
-                        } else {
-                            format!("Все доступные участники уже выровнены по {target_hint}")
-                        })
-                        .clicked()
-                    {
-                        self.show_synchronize();
-                    }
-                    if let Some((synced, total)) = group.and_then(|group| group.synced) {
-                        ui.label(
-                            RichText::new(format!("{synced} из {total}"))
-                                .size(11.5)
-                                .color(if total == 0 { ui_muted() } else if synced == total {
-                                    ok_text_color()
-                                } else {
-                                    warn_text_color()
-                                }),
-                        )
-                        .on_hover_text("Синхронизировано участников / всего в группе");
-                    }
-                }
-            };
-            controls(ui);
-        });
-        if self.cfg.operator_show_material || self.operator_runtime.has_material() {
-            if let Some(status) = self.operator_runtime_status_text() {
-                ui.add(
-                    egui::Label::new(RichText::new(status).size(10.0).color(
-                        if self.operator_runtime.state == crate::operator_runtime::OperatorRuntimeState::Failed {
-                            RED
-                        } else {
-                            ui_muted()
-                        },
-                    ))
-                    .wrap(),
-                );
-            }
-        }
-        if let Some(summary) = group.and_then(|group| restore_summary(&group.participants)) {
-            ui.add(
-                egui::Label::new(RichText::new(summary).size(10.0).color(ui_muted())).wrap()
-            );
-        }
-        if let Some(alert) = alert {
-            ui.add(
-                egui::Label::new(RichText::new(alert).size(11.0).color(RED)).wrap(),
-            )
-            .on_hover_text(alert);
-        }
-    }
-
     fn operator_total(&self, group: &GroupView) -> Option<u32> {
         group.total.or_else(|| {
             self.preview
@@ -3281,11 +3477,6 @@ impl App {
                     .or_else(|| crate::material::MaterialKind::from_path(&item.src))
                     .is_some_and(crate::material::MaterialKind::has_remote_runtime)
         })
-    }
-
-    fn operator_alert_text(&self) -> Option<&str> {
-        let status = self.ui.status.trim();
-        status_is_critical(status).then_some(status)
     }
 
     fn operator_goto_from_buffer(&mut self, group: &GroupView) {
@@ -3374,6 +3565,14 @@ impl App {
                 if crate::profile::is_lab() {
                     ui.separator();
                     self.preview_diagnostic_panel(ui);
+                    if let Some(status) = self.operator_runtime_status_text() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("OperatorRuntime: {status}"))
+                                .size(9.5)
+                                .color(ui_muted()),
+                        );
+                    }
                 }
             });
     }
@@ -3844,56 +4043,15 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(6, 4)),
             )
             .show_inside(ui, |ui| {
-                if let Some(group) = group {
-                    if let Some(name) = &group.chairman_name {
-                        ui.horizontal_wrapped(|ui| {
-                            chairman_crown(ui);
-                            ui.label(
-                                RichText::new(format!("Председатель: {name}"))
-                                    .size(10.0)
-                                    .strong()
-                                    .color(ui_accent()),
-                            );
-                            if ui.add(cbutton("Забрать", GRAY)).clicked() {
-                                self.show_capture_control();
-                            }
-                        });
-                    } else if let Some(transfer) = &group.transfer {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Председатель: {} · {}",
-                                    transfer.candidate_name,
-                                    chairman_phase_label(transfer.phase)
-                                ))
-                                .size(9.5)
-                                .color(if transfer.phase
-                                    == crate::show_coordinator::ChairmanTransferPhase::Failed
-                                {
-                                    RED
-                                } else {
-                                    ui_accent()
-                                }),
-                            );
-                            if ui.add(cbutton("Отменить", GRAY)).clicked() {
-                                self.show_cancel_chairman();
-                            }
-                            if let Some(error) = &transfer.error {
-                                ui.label(RichText::new(error).size(9.0).color(RED));
-                            }
-                        });
-                    }
-                }
-
                 let single = group.is_some_and(|group| {
                     group.kind == Some(crate::material::MaterialKind::Image)
                 });
-                let navigable = group
-                    .map(|group| {
-                        group.kind.is_some_and(crate::material::MaterialKind::supports_navigation)
-                            && !group.closing
-                    })
-                    .unwrap_or(total > 0);
+                let navigable = operator_navigation_allowed(
+                    group.and_then(|group| group.kind),
+                    group.is_some_and(|group| group.closing),
+                    total,
+                    standalone.map(|position| position.kind),
+                );
                 let chairman_active = group.is_some_and(|group| group.chairman_name.is_some());
                 let (available_prev, available_next) = if group.is_some() {
                     let availability = self.show_control.navigation_availability();
@@ -3925,9 +4083,8 @@ impl App {
                     (false, false)
                 };
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if ui
-                        .add_enabled(prev_enabled, cbutton("◀", GRAY))
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if fixed_control(ui, "◀", GRAY, 34.0, prev_enabled)
                         .on_hover_text("Предыдущий слайд или страница")
                         .clicked()
                     {
@@ -3944,14 +4101,15 @@ impl App {
                     } else {
                         "?".into()
                     };
-                    ui.label(
-                        RichText::new(format!("{} / {}", target.max(1), total_text))
-                            .size(13.0)
-                            .strong()
-                            .color(ui_ink()),
-                    );
-                    if ui
-                        .add_enabled(next_enabled, cbutton("▶", GRAY))
+                    fixed_control_slot(ui, CONTROLLER_COUNTER_WIDTH, |ui| {
+                        ui.label(
+                            RichText::new(format!("{} / {}", target.max(1), total_text))
+                                .size(13.0)
+                                .strong()
+                                .color(ui_ink()),
+                        );
+                    });
+                    if fixed_control(ui, "▶", GRAY, 34.0, next_enabled)
                         .on_hover_text("Следующий слайд или страница")
                         .clicked()
                     {
@@ -3964,60 +4122,6 @@ impl App {
                         }
                     }
                 });
-                if single {
-                    ui.label(
-                        RichText::new("Одиночное изображение")
-                            .size(10.0)
-                            .color(ui_muted()),
-                    );
-                }
-                if let Some(group) = group {
-                    let (step, count) = self.show_control.display_animation_step();
-                    if let (Some(step), Some(count)) = (step, count) {
-                        if step >= 0 && (step > 0 || count > 0) {
-                            ui.label(
-                                RichText::new(format!("шаг {step} / {count}"))
-                                    .size(10.0)
-                                    .color(ui_accent()),
-                            );
-                        } else if step == -2 {
-                            ui.label(
-                                RichText::new("шаг: после всех анимаций")
-                                    .size(10.0)
-                                    .color(ui_accent()),
-                            );
-                        }
-                    }
-                    if group.restore_click.is_some() {
-                        ui.label(
-                            RichText::new("сохранён шаг восстановления")
-                                .size(9.5)
-                                .color(warn_text_color()),
-                        );
-                    }
-                } else if let Some(position) = standalone {
-                    ui.label(
-                        RichText::new("Только оператор · локальный показ")
-                            .size(10.0)
-                            .strong()
-                            .color(ui_accent()),
-                    );
-                    if let (Some(click), Some(count)) = (position.click, position.click_count) {
-                        if click >= 0 && (click > 0 || count > 0) {
-                            ui.label(
-                                RichText::new(format!("шаг {click} / {count}"))
-                                    .size(10.0)
-                                    .color(ui_accent()),
-                            );
-                        } else if click == -2 {
-                            ui.label(
-                                RichText::new("шаг: после всех анимаций")
-                                    .size(10.0)
-                                    .color(ui_accent()),
-                            );
-                        }
-                    }
-                }
                 if navigable && !single {
                     ui.horizontal(|ui| {
                         let response = ui.add(
@@ -4249,6 +4353,7 @@ impl App {
                 );
                 if response.clicked() {
                     clicked = Some(slide);
+                    ui.memory_mut(|memory| memory.surrender_focus(response.id));
                 }
             }
         });
@@ -5695,5 +5800,194 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(barrier.poll(), ShutdownStatus::Completed);
+    }
+
+    fn primary_control_rects(ctx: &egui::Context, enabled: [bool; 7]) -> Vec<egui::Rect> {
+        let mut rects = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = CONTROLLER_CONTROL_GAP;
+                ui.horizontal(|ui| {
+                    for (index, spec) in CONTROLLER_PRIMARY_CONTROLS.iter().enumerate() {
+                        rects.push(
+                            fixed_control(ui, spec.label, GRAY, spec.width, enabled[index]).rect,
+                        );
+                    }
+                });
+            });
+        });
+        rects
+    }
+
+    #[test]
+    fn primary_controller_controls_keep_rects_for_enabled_and_disabled_states() {
+        let ctx = egui::Context::default();
+        let all_enabled = primary_control_rects(&ctx, [true; 7]);
+        let all_disabled = primary_control_rects(&ctx, [false; 7]);
+        let mixed = primary_control_rects(&ctx, [true, false, true, true, false, false, true]);
+        assert_eq!(all_enabled, all_disabled);
+        assert_eq!(all_enabled, mixed);
+        assert_eq!(all_enabled.len(), CONTROLLER_PRIMARY_CONTROLS.len());
+        let mut x = all_enabled[0].min.x;
+        for rect in &all_enabled {
+            assert!((rect.min.x - x).abs() < 0.01, "слоты идут строго по порядку");
+            x = rect.max.x + CONTROLLER_CONTROL_GAP;
+        }
+    }
+
+    #[test]
+    fn dynamic_visibility_label_does_not_change_its_reserved_slot() {
+        let ctx = egui::Context::default();
+        let mut rects = Vec::new();
+        for label in ["Скрыть", "Показать", "Открыть у оператора", "Восстановить"] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        rect = fixed_control(ui, label, GRAY, 132.0, true).rect;
+                    });
+                });
+            });
+            rects.push(rect);
+        }
+        assert!(rects.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn technical_navigation_message_is_not_shown_in_status_bar() {
+        let mut app = app();
+        app.ui.status =
+            "окно оператора: ошибка · deck.pptx · операторский переход 5/Some(-2) не приблизился к цели; повтор подавлен"
+                .into();
+        assert!(app.compact_status_text().is_none());
+        app.ui.status = "Синхронизация выполнена".into();
+        assert_eq!(app.compact_status_text().as_deref(), Some("Синхронизация выполнена"));
+    }
+
+    #[test]
+    fn standalone_pdf_screen_and_keyboard_arrows_share_navigation_route() {
+        let mut app = app();
+        app.cfg.operator_show_material = true;
+        let id = app.session.next_id;
+        app.session.next_id += 1;
+        app.session.items.push(Item {
+            id,
+            name: "standalone.pdf".into(),
+            kind: "PDF".into(),
+            src: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/3.0/pdf_10_slides.pdf"),
+            pdf: None,
+            pages: 10,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        app.fleet_start_presentation(id);
+        assert!(app.operator_runtime.standalone);
+        assert_eq!(app.operator_runtime.pdf.as_ref().map(|pdf| pdf.page), Some(1));
+        app.presentation_next();
+        assert_eq!(
+            app.operator_runtime.pdf.as_ref().map(|pdf| pdf.page),
+            Some(2),
+            "экранная стрелка использует самостоятельный runtime"
+        );
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut handled = false;
+        let _ = ctx.run(input, |ctx| {
+            handled = app.handle_presentation_arrows(ctx);
+        });
+        assert!(handled, "Left/Right маршрутизируются в самостоятельный показ");
+        assert_eq!(
+            app.operator_runtime.pdf.as_ref().map(|pdf| pdf.page),
+            Some(3),
+            "клавиатурная стрелка использует тот же маршрут"
+        );
+        app.operator_runtime_close_material("test");
+        app.operator_runtime_tick(Instant::now());
+    }
+
+    #[test]
+    fn navigation_counter_width_is_fixed_for_9_99_and_100() {
+        let ctx = egui::Context::default();
+        let mut arrow_rects = Vec::new();
+        for (target, total) in [(9, 9), (99, 100), (100, 99)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut left = egui::Rect::NOTHING;
+            let mut right = egui::Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        left = fixed_control(ui, "◀", GRAY, 34.0, true).rect;
+                        fixed_control_slot(ui, CONTROLLER_COUNTER_WIDTH, |ui| {
+                            ui.label(format!("{target} / {total}"));
+                        });
+                        right = fixed_control(ui, "▶", GRAY, 34.0, true).rect;
+                    });
+                });
+            });
+            arrow_rects.push((left, right));
+        }
+        assert!(arrow_rects
+            .windows(2)
+            .all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn standalone_powerpoint_navigation_is_allowed_while_total_is_unknown() {
+        assert!(operator_navigation_allowed(
+            None,
+            false,
+            0,
+            Some(crate::material::MaterialKind::PowerPoint)
+        ));
+        assert!(operator_navigation_allowed(
+            None,
+            false,
+            0,
+            Some(crate::material::MaterialKind::Pdf)
+        ));
+        assert!(!operator_navigation_allowed(
+            None,
+            false,
+            0,
+            Some(crate::material::MaterialKind::Video)
+        ));
+        assert!(operator_navigation_allowed(
+            Some(crate::material::MaterialKind::Pdf),
+            false,
+            0,
+            None
+        ));
     }
 }
