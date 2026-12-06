@@ -433,6 +433,8 @@ extern "system" {
     fn SetFocus(hwnd: isize) -> isize;
     fn GetGUIThreadInfo(tid: u32, info: *mut GuiThreadInfo) -> i32;
     fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+    fn EnumChildWindows(hwnd: isize, callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+    fn GetParent(hwnd: isize) -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
     fn BringWindowToTop(hwnd: isize) -> i32;
@@ -658,6 +660,7 @@ fn unique_slideshow_window(pid: u32, filename: &str, windows: &[(isize, u32, Str
 /// Уникальное окно показа, появившееся после запуска конкретного показа.
 /// Окна, существовавшие до `Run`, исключаются: так единственное чужое окно
 /// другого документа того же процесса PowerPoint не принимается за наше.
+#[cfg(test)]
 fn unique_new_slideshow_window(
     pid: u32,
     filename: &str,
@@ -716,6 +719,7 @@ enum HwndEvidence {
     /// Поиск по процессу/классу/заголовку. Не доказывает принадлежность
     /// управляемому документу сам по себе: используется только для уникального
     /// окна, появившегося после Run, и требует совпадения имени документа.
+    #[allow(dead_code)] // используется детерминированными тестами политики
     ProcessFallback,
 }
 
@@ -816,96 +820,312 @@ impl SlideshowIdentity {
     }
 }
 
+/// Снимок окна процесса PowerPoint для диагностики и повторного обнаружения.
+/// Хранит не только HWND: переиспользованный редактор может изменить заголовок
+/// или видимость уже после Run.
 #[cfg(windows)]
-fn slideshow_windows_for_process(pid: u32) -> Vec<isize> {
-    if pid == 0 { return Vec::new(); }
-    struct Search { pid: u32, windows: Vec<(isize, u32, String, String)> }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowSnapshot {
+    hwnd: isize,
+    pid: u32,
+    tid: u32,
+    class: String,
+    title: String,
+    visible: bool,
+    parent: isize,
+    owner: isize,
+    root: isize,
+    style: u32,
+    exstyle: u32,
+    rect: (i32, i32, i32, i32),
+}
+
+#[cfg(windows)]
+fn snapshot_window(hwnd: isize) -> Option<WindowSnapshot> {
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return None;
+    }
+    let mut pid = 0u32;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return None;
+    }
+    let mut class = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    if n <= 0 {
+        return None;
+    }
+    let mut title = [0u16; 1024];
+    let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) }.max(0) as usize;
+    let mut rect = [0i32; 4];
+    unsafe {
+        let _ = GetWindowRect(hwnd, rect.as_mut_ptr());
+    }
+    let (parent, owner, root, style, exstyle) = unsafe {
+        (
+            GetParent(hwnd),
+            GetWindow(hwnd, 4), // GW_OWNER
+            GetAncestor(hwnd, 2), // GA_ROOT
+            GetWindowLongW(hwnd, -16) as u32, // GWL_STYLE
+            GetWindowLongW(hwnd, -20) as u32, // GWL_EXSTYLE
+        )
+    };
+    Some(WindowSnapshot {
+        hwnd,
+        pid,
+        tid,
+        class: String::from_utf16_lossy(&class[..n as usize]),
+        title: String::from_utf16_lossy(&title[..n]),
+        visible: unsafe { IsWindowVisible(hwnd) } != 0,
+        parent,
+        owner,
+        root,
+        style,
+        exstyle,
+        rect: (rect[0], rect[1], rect[2], rect[3]),
+    })
+}
+
+/// Все top-level и дочерние окна одного процесса PowerPoint. Полная
+/// инвентаризация выполняется только по явному запросу обнаружения, не каждый
+/// кадр, и никогда не сканирует чужие процессы.
+#[cfg(windows)]
+fn process_window_snapshots(pid: u32) -> Vec<WindowSnapshot> {
+    if pid == 0 {
+        return Vec::new();
+    }
+    struct Search {
+        pid: u32,
+        windows: Vec<WindowSnapshot>,
+        seen: std::collections::HashSet<isize>,
+    }
     unsafe extern "system" fn collect(hwnd: isize, data: isize) -> i32 {
         let search = &mut *(data as *mut Search);
-        let mut owner = 0;
-        if GetWindowThreadProcessId(hwnd, &mut owner) != 0 && owner == search.pid {
-            let mut class = [0u16; 128];
-            let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-            if n > 0 {
-                let class = String::from_utf16_lossy(&class[..n as usize]);
-                if class == "screenClass" || class == "PPTFrameClass" {
-                    let mut title = [0u16; 1024];
-                    let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
-                    search.windows.push((hwnd, owner, class, String::from_utf16_lossy(&title[..n])));
-                }
+        if let Some(snapshot) = snapshot_window(hwnd) {
+            if snapshot.pid == search.pid && search.seen.insert(hwnd) {
+                search.windows.push(snapshot);
             }
         }
         1
     }
-    let mut search = Search { pid, windows: Vec::new() };
+    let mut search = Search {
+        pid,
+        windows: Vec::new(),
+        seen: std::collections::HashSet::new(),
+    };
     unsafe {
-        if EnumWindows(collect, &mut search as *mut Search as isize) == 0 { return Vec::new(); }
+        let data = &mut search as *mut Search as isize;
+        if EnumWindows(collect, data) != 0 {
+            let roots: Vec<isize> = search.windows.iter().map(|window| window.hwnd).collect();
+            for root in roots {
+                let _ = EnumChildWindows(root, collect, data);
+            }
+        }
     }
-    search.windows.into_iter().map(|(hwnd, _, _, _)| hwnd).collect()
-}
-
-#[cfg(all(test, windows))]
-fn slideshow_window_for_process(pid: u32, filename: &str) -> isize {
-    slideshow_window_for_process_with_preexisting(pid, filename, &[])
+    search.windows
 }
 
 #[cfg(windows)]
-fn slideshow_window_for_process_with_preexisting(
+fn snapshot_changed(before: &WindowSnapshot, now: &WindowSnapshot) -> bool {
+    before.class != now.class
+        || before.title != now.title
+        || before.visible != now.visible
+        || before.parent != now.parent
+        || before.owner != now.owner
+        || before.root != now.root
+        || before.style != now.style
+        || before.exstyle != now.exstyle
+        || before.rect != now.rect
+}
+
+#[cfg(windows)]
+fn snapshot_area(snapshot: &WindowSnapshot) -> i64 {
+    let width = i64::from(snapshot.rect.2.saturating_sub(snapshot.rect.0));
+    let height = i64::from(snapshot.rect.3.saturating_sub(snapshot.rect.1));
+    width.max(0).saturating_mul(height.max(0))
+}
+
+#[cfg(windows)]
+fn snapshot_diag(snapshot: &WindowSnapshot, before: Option<&WindowSnapshot>) -> String {
+    let changed = before.is_some_and(|before| snapshot_changed(before, snapshot));
+    format!(
+        "hwnd={:#x} pid={} tid={} class={:?} title={:?} visible={} parent={:#x} owner={:#x} root={:#x} style={:#x} exstyle={:#x} rect={:?} preexisting={} changed={changed}",
+        snapshot.hwnd,
+        snapshot.pid,
+        snapshot.tid,
+        snapshot.class,
+        snapshot.title,
+        snapshot.visible,
+        snapshot.parent,
+        snapshot.owner,
+        snapshot.root,
+        snapshot.style,
+        snapshot.exstyle,
+        snapshot.rect,
+        before.is_some()
+    )
+}
+
+/// Классификация окна процесса PowerPoint без обращения к Win32. Отдельная
+/// функция позволяет детерминированно проверить переиспользованный редактор,
+/// новый screenClass и preexisting-окно.
+#[cfg(windows)]
+fn slideshow_candidate_flags(
+    window: &WindowSnapshot,
+    before: Option<&WindowSnapshot>,
+    filename: &str,
+) -> (bool, bool) {
+    let changed = before.is_some_and(|before| snapshot_changed(before, window));
+    let title_match =
+        window.class == "PPTFrameClass" && windowed_slideshow_title(&window.title, filename);
+    let top_level = window.root == window.hwnd;
+    let frame = title_match && top_level;
+    let screen = window.class == "screenClass"
+        && top_level
+        && (before.is_none() || changed);
+    (frame, screen)
+}
+
+/// Выбрать одно фактическое окно показа из кандидатов. При равенстве
+/// приоритетов не угадываем: возвращаем 0 и оставляем подробный журнал.
+#[cfg(windows)]
+fn pick_unique_candidate(
+    candidates: &[&WindowSnapshot],
+    prefer_visible: bool,
+) -> Option<isize> {
+    if candidates.len() == 1 {
+        return Some(candidates[0].hwnd);
+    }
+    let visible: Vec<&&WindowSnapshot> = candidates.iter().filter(|candidate| candidate.visible).collect();
+    if prefer_visible && visible.len() == 1 {
+        return Some(visible[0].hwnd);
+    }
+    let pool: Vec<&&WindowSnapshot> = if prefer_visible && !visible.is_empty() {
+        visible
+    } else {
+        candidates.iter().collect()
+    };
+    let mut best: Option<(&WindowSnapshot, i64)> = None;
+    let mut tie = false;
+    for candidate in pool {
+        let area = snapshot_area(candidate);
+        match best {
+            None => best = Some((candidate, area)),
+            Some((_, best_area)) if area > best_area => {
+                best = Some((candidate, area));
+                tie = false;
+            }
+            Some((_, best_area)) if area == best_area => tie = true,
+            _ => {}
+        }
+    }
+    if tie {
+        None
+    } else {
+        best.map(|(candidate, _)| candidate.hwnd)
+    }
+}
+
+/// Обнаружить управляемое окно оконного показа. Возвращает 0, если окно не
+/// подтверждено; решение и причины отклонения пишутся в журнал.
+#[cfg(windows)]
+fn discover_slideshow_window(
     pid: u32,
     filename: &str,
-    preexisting: &[isize],
+    pre_run: &[WindowSnapshot],
+    generation: u64,
+    verbose: bool,
 ) -> isize {
-    if pid == 0 { return 0; }
-    struct Search { pid: u32, windows: Vec<(isize, u32, String, String)> }
-    unsafe extern "system" fn collect(hwnd: isize, data: isize) -> i32 {
-        let search = &mut *(data as *mut Search);
-        let mut owner = 0;
-        if GetWindowThreadProcessId(hwnd, &mut owner) != 0 && owner == search.pid {
-            let mut class = [0u16; 128];
-            let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-            if n > 0 {
-                let class = String::from_utf16_lossy(&class[..n as usize]);
-                // Заголовки окон-помощников, которые не могут быть слайд-шоу, не читаем.
-                if class == "screenClass" || class == "PPTFrameClass" {
-                    let mut title = [0u16; 1024];
-                    let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
-                    search.windows.push((hwnd, owner, class, String::from_utf16_lossy(&title[..n])));
-                }
-            }
-        }
-        1
+    if pid == 0 {
+        return 0;
     }
-    let mut search = Search { pid, windows: Vec::new() };
-    unsafe {
-        if EnumWindows(collect, &mut search as *mut Search as isize) == 0 { return 0; }
-        let matching = search
-            .windows
-            .iter()
-            .filter(|(hwnd, owner, class, title)| {
-                *hwnd != 0
-                    && *owner == pid
-                    && !preexisting.contains(hwnd)
-                    && (class == "screenClass"
-                        || (class == "PPTFrameClass"
-                            && windowed_slideshow_title(title, filename)))
-            })
-            .count();
-        if matching > 1 {
+    let windows = process_window_snapshots(pid);
+    let before_by_hwnd: std::collections::HashMap<isize, &WindowSnapshot> =
+        pre_run.iter().map(|window| (window.hwnd, window)).collect();
+    if verbose {
+        crate::jlog!(
+            "[PptRuntime] PPT_HWND_DISCOVERY_STARTED gen={generation} pid={pid} file={filename} process_windows={} preexisting={}",
+            windows.len(),
+            pre_run.len()
+        );
+    }
+    let mut frame: Vec<&WindowSnapshot> = Vec::new();
+    let mut screen: Vec<&WindowSnapshot> = Vec::new();
+    for window in &windows {
+        let before = before_by_hwnd.get(&window.hwnd).copied();
+        let (frame_candidate, screen_candidate) =
+            slideshow_candidate_flags(window, before, filename);
+        let title_match = window.class == "PPTFrameClass"
+            && windowed_slideshow_title(&window.title, filename);
+        let top_level = window.root == window.hwnd;
+        if verbose
+            && (window.class == "screenClass"
+                || window.class == "PPTFrameClass"
+                || window.title.to_lowercase().contains("powerpoint"))
+        {
             crate::jlog!(
-                "[PptRuntime] PPT_WINDOW_IDENTITY_AMBIGUOUS pid={pid} file={filename} candidates={matching}"
+                "[PptRuntime] PPT_HWND_CANDIDATE gen={generation} {} frame={} screen={} top_level={top_level} title_match={title_match}",
+                snapshot_diag(window, before),
+                frame_candidate,
+                screen_candidate
             );
-            return 0;
         }
-        let hwnd = unique_new_slideshow_window(pid, filename, &search.windows, preexisting);
-        if hwnd != 0 && IsWindow(hwnd) != 0 {
+        if frame_candidate {
+            frame.push(window);
+        }
+        if screen_candidate {
+            screen.push(window);
+        }
+    }
+    // Оконный PPTFrameClass с точным заголовком показа — самый сильный
+    // Win32-признак; screenClass используется только при его отсутствии.
+    let selection = pick_unique_candidate(&frame, true)
+        .or_else(|| pick_unique_candidate(&screen, true));
+    match selection {
+        Some(hwnd) => {
+            let candidate = windows.iter().find(|window| window.hwnd == hwnd);
             crate::jlog!(
-                "[PptRuntime] PPT_WINDOW_IDENTITY_CONFIRMED pid={pid} hwnd={hwnd:#x} file={filename}"
+                "[PptRuntime] PPT_HWND_DISCOVERY_CONFIRMED gen={generation} hwnd={hwnd:#x} source={} candidates_frame={} candidates_screen={}",
+                if frame.iter().any(|window| window.hwnd == hwnd) { "frame" } else { "screen" },
+                frame.len(),
+                screen.len()
             );
-            hwnd
-        } else {
-            if matching == 1 {
+            if let Some(candidate) = candidate {
                 crate::jlog!(
-                    "[PptRuntime] PPT_WINDOW_IDENTITY_REJECTED pid={pid} file={filename} reason=invalid_hwnd"
+                    "[PptRuntime] PPT_HWND_CANDIDATE_ACCEPTED gen={generation} {}",
+                    snapshot_diag(candidate, before_by_hwnd.get(&hwnd).copied())
+                );
+            }
+            hwnd
+        }
+        None => {
+            if verbose {
+                for window in &windows {
+                    if window.class == "screenClass" || window.class == "PPTFrameClass" {
+                        let before = before_by_hwnd.get(&window.hwnd).copied();
+                        crate::jlog!(
+                            "[PptRuntime] PPT_HWND_CANDIDATE_REJECTED gen={generation} {} reason={}",
+                            snapshot_diag(window, before),
+                            if window.class == "screenClass" && window.root != window.hwnd {
+                                "child_window"
+                            } else if window.class == "PPTFrameClass"
+                                && !windowed_slideshow_title(&window.title, filename)
+                            {
+                                "title_not_slideshow"
+                            } else if before.is_some()
+                                && !before.is_some_and(|before| snapshot_changed(before, window))
+                            {
+                                "preexisting_unchanged"
+                            } else {
+                                "ambiguous_or_unconfirmed"
+                            }
+                        );
+                    }
+                }
+                crate::jlog!(
+                    "[PptRuntime] PPT_HWND_DISCOVERY_EXHAUSTED gen={generation} pid={pid} file={filename} frame_candidates={} screen_candidates={}",
+                    frame.len(),
+                    screen.len()
                 );
             }
             0
@@ -913,7 +1133,14 @@ fn slideshow_window_for_process_with_preexisting(
     }
 }
 
+
+
 // Только для явных нативных тестов, когда дескриптор показа не нашёлся.
+#[cfg(all(test, windows))]
+fn slideshow_window_for_process(pid: u32, filename: &str) -> isize {
+    discover_slideshow_window(pid, filename, &[], 0, true)
+}
+
 #[cfg(all(test, windows))]
 fn diagnose_slideshow_windows(expected_pid: u32) {
     struct Dump { expected_pid: u32, lines: Vec<String> }
@@ -1155,6 +1382,94 @@ mod slideshow_handle_tests {
         assert_eq!(unique_slideshow_window(42, "deck.pptx", &[
             show, window(31, 42, "PPTFrameClass", "Демонстрация PowerPoint - [deck.pptx] - PowerPoint")
         ]), 0);
+    }
+
+    #[test]
+    fn auxiliary_powerpoint_hiding_never_touches_foreign_process() {
+        assert_eq!(super::hide_owned_powerpoint_frames(0, true, 0), 0);
+        assert_eq!(
+            super::hide_owned_powerpoint_frames(12345, false, 0),
+            0,
+            "чужой PowerPoint не скрывается"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hwnd_discovery_reused_frame_and_new_screen_are_classified() {
+        use super::{pick_unique_candidate, slideshow_candidate_flags, WindowSnapshot};
+        let snapshot = |hwnd: isize,
+                        class: &str,
+                        title: &str,
+                        visible: bool,
+                        root: isize,
+                        rect: (i32, i32, i32, i32)| WindowSnapshot {
+            hwnd,
+            pid: 42,
+            tid: 7,
+            class: class.into(),
+            title: title.into(),
+            visible,
+            parent: 0,
+            owner: 0,
+            root,
+            style: 0,
+            exstyle: 0,
+            rect,
+        };
+        let before = snapshot(
+            10,
+            "PPTFrameClass",
+            "deck.pptx - PowerPoint",
+            true,
+            10,
+            (0, 0, 800, 600),
+        );
+        let reused = snapshot(
+            10,
+            "PPTFrameClass",
+            "PowerPoint Slide Show - [deck.pptx]",
+            true,
+            10,
+            (0, 0, 1280, 720),
+        );
+        assert_eq!(
+            slideshow_candidate_flags(&reused, Some(&before), "deck.pptx"),
+            (true, false),
+            "переиспользованный редактор с новым заголовком показа принимается"
+        );
+        let new_screen = snapshot(20, "screenClass", "", true, 20, (0, 0, 1280, 720));
+        assert_eq!(
+            slideshow_candidate_flags(&new_screen, None, "deck.pptx"),
+            (false, true),
+            "новый top-level screenClass допустим как резервный кандидат"
+        );
+        assert_eq!(
+            slideshow_candidate_flags(&new_screen, Some(&new_screen), "deck.pptx"),
+            (false, false),
+            "preexisting неизменившийся screenClass не принимается"
+        );
+        let child_screen = snapshot(21, "screenClass", "", true, 20, (0, 0, 100, 100));
+        assert_eq!(
+            slideshow_candidate_flags(&child_screen, None, "deck.pptx"),
+            (false, false),
+            "дочерний screenClass не скрывается как управляемое top-level окно"
+        );
+        let a = snapshot(30, "screenClass", "", true, 30, (0, 0, 640, 360));
+        let b = snapshot(31, "screenClass", "", false, 31, (0, 0, 1920, 1080));
+        let refs = vec![&a, &b];
+        assert_eq!(
+            pick_unique_candidate(&refs, true),
+            Some(30),
+            "единственный видимый кандидат предпочтителен"
+        );
+        let c = snapshot(32, "screenClass", "", true, 32, (0, 0, 640, 360));
+        let tie = vec![&a, &c];
+        assert_eq!(
+            pick_unique_candidate(&tie, true),
+            None,
+            "равные видимые кандидаты не угадываются"
+        );
     }
 
     #[test]
@@ -2270,6 +2585,71 @@ fn visible_powerpoint_documents(pid: u32) -> usize {
 
 #[cfg(not(windows))]
 fn visible_powerpoint_documents(_pid: u32) -> usize {
+    0
+}
+
+/// Скрыть служебные top-level окна PowerPoint, принадлежащие запущенному нами
+/// процессу. Нужно оператору: пустая рамка/редактор после закрытия показа не
+/// должна оставаться видимой подложкой. Показ (`exclude_hwnd`) не трогаем.
+/// Чужой PowerPoint (`owned == false`) не затрагивается.
+#[cfg(windows)]
+fn hide_owned_powerpoint_frames(pid: u32, owned: bool, exclude_hwnd: isize) -> usize {
+    if !owned || pid == 0 {
+        return 0;
+    }
+    struct Search {
+        pid: u32,
+        exclude: isize,
+        hidden: usize,
+    }
+    unsafe extern "system" fn collect(hwnd: isize, data: isize) -> i32 {
+        let search = &mut *(data as *mut Search);
+        if hwnd == search.exclude || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        // Не скрывать родителя/владельца управляемого показа: COM в редких
+        // версиях может вернуть дочерний screenClass.
+        let mut ancestor = search.exclude;
+        for _ in 0..16 {
+            if ancestor == 0 {
+                break;
+            }
+            if ancestor == hwnd {
+                return 1;
+            }
+            ancestor = GetParent(ancestor);
+        }
+        let mut owner = 0u32;
+        if GetWindowThreadProcessId(hwnd, &mut owner) == 0 || owner != search.pid {
+            return 1;
+        }
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        if n <= 0 || String::from_utf16_lossy(&class[..n as usize]) != "PPTFrameClass" {
+            return 1;
+        }
+        if ShowWindow(hwnd, 0) != 0 || IsWindowVisible(hwnd) == 0 {
+            search.hidden += 1;
+            crate::jlog!(
+                "[PptRuntime] OPERATOR_PPT_AUXILIARY_WINDOW hwnd={hwnd:#x} pid={} action=hide",
+                search.pid
+            );
+        }
+        1
+    }
+    let mut search = Search {
+        pid,
+        exclude: exclude_hwnd,
+        hidden: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(collect, (&mut search as *mut Search) as isize);
+    }
+    search.hidden
+}
+
+#[cfg(not(windows))]
+fn hide_owned_powerpoint_frames(_pid: u32, _owned: bool, _exclude_hwnd: isize) -> usize {
     0
 }
 
@@ -3662,7 +4042,7 @@ mod com {
 #[cfg(windows)]
 mod bridge {
     use super::com::{self, i, s, Disp, R};
-    use super::{now_ms, poll_confirms_end, process_creation_time, process_exit_code, process_state, slideshow_window_for_process_with_preexisting, document_state_from_flags, Ctx, DocumentState, HwndEvidence, IsWindow, Media, PptEvent, ProcessState, Req, SlideshowCloseState, SlideshowIdentity};
+    use super::{now_ms, poll_confirms_end, process_creation_time, process_exit_code, process_state, document_state_from_flags, Ctx, DocumentState, HwndEvidence, IsWindow, Media, PptEvent, ProcessState, Req, SlideshowCloseState, SlideshowIdentity, WindowSnapshot};
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -3751,9 +4131,10 @@ mod bridge {
         last_pos: Option<(usize, usize)>,
         last_click: Option<(usize, Option<i32>, Option<i32>)>,
         telemetry_seq: u64,
-        /// Окна показа, существовавшие до `Run` текущего документа. Нужны,
-        /// чтобы fallback не принял чужое окно того же процесса PowerPoint.
-        pre_run_windows: Vec<isize>,
+        /// Снимки окон процесса, существовавших до `Run` текущего документа.
+        /// Нужны, чтобы fallback отличал новое окно от переиспользованного и
+        /// не принимал чужое окно того же процесса PowerPoint.
+        pre_run_windows: Vec<WindowSnapshot>,
         /// Документ предпросмотра оператора: отдельно от показа (`pres`/`win`).
         preview: Option<Disp>,
         preview_generation: u64,
@@ -4074,14 +4455,21 @@ mod bridge {
                 // Ограниченная повторная проверка: только уникальное окно
                 // показа, появившееся после Run, с PID/классом/заголовком.
                 // Это не делает managed_hwnd доказательством.
-                let fallback = super::slideshow_window_for_process_with_preexisting(
+                let fallback = super::discover_slideshow_window(
                     pid,
                     &self.doc_name,
                     &self.pre_run_windows,
+                    gen,
+                    true,
                 );
                 if fallback != 0 {
+                    // discover_slideshow_window уже применил более строгий
+                    // отбор: новое/изменённое top-level окно либо уникальный
+                    // PPTFrameClass с заголовком показа и именем документа.
+                    // Здесь повторно проверяем PID/класс/жизнь окна, но не
+                    // требуем COM-доказательства, которого в fallback нет.
                     let valid = SlideshowIdentity::capture(fallback).is_some_and(|identity| {
-                        identity.matches_document(pid, &self.doc_name, HwndEvidence::ProcessFallback)
+                        identity.matches_document(pid, &self.doc_name, HwndEvidence::Com)
                     });
                     if valid {
                         hwnd = fallback;
@@ -4600,6 +4988,12 @@ mod bridge {
             let mut hwnd = match self.win.as_ref().map(|w| w.int("HWND")) {
                 Some(Ok(hwnd)) => hwnd as isize,
                 Some(Err(e)) => {
+                    crate::jlog!(
+                        "[PptRuntime] PPT_HWND_COM_UNAVAILABLE gen={} code={:#x} message={}",
+                        self.sid,
+                        e.code().0,
+                        e.message()
+                    );
                     crate::jlog!("PowerPoint HWND через COM недоступен: {}", e.message());
                     #[cfg(test)]
                     eprintln!("PPT HWND COM ERROR: {}", e.message());
@@ -4635,10 +5029,12 @@ mod bridge {
                 let pid = self.ctx.pid.load(Ordering::SeqCst);
                 // Run может вернуться раньше, чем Windows создаст окно слайд-шоу.
                 for attempt in 0..20 {
-                    hwnd = slideshow_window_for_process_with_preexisting(
+                    hwnd = super::discover_slideshow_window(
                         pid,
                         path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                         &self.pre_run_windows,
+                        self.sid,
+                        attempt == 0,
                     );
                     if hwnd != 0 { break; }
                     if attempt < 19 { std::thread::sleep(Duration::from_millis(50)); }
@@ -4669,6 +5065,11 @@ mod bridge {
             // Native/оконный показ не скрывается: он только опускается за
             // фоновую сцену до подтверждённого Reveal.
             super::hide_slideshow(hwnd);
+            if hwnd != 0 {
+                let app_pid = self.ctx.pid.load(Ordering::SeqCst);
+                let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
+                super::hide_owned_powerpoint_frames(app_pid, owned, hwnd);
+            }
             self.emit(PptEvent::Ready(self.total, hwnd));
             if let Some(view) = self.win.as_ref().and_then(|win| win.obj("View").ok()) {
                 let slide = view
@@ -4716,7 +5117,7 @@ mod bridge {
             Self::soft("не удалось выключить режим докладчика — на экране показа может появиться панель докладчика", ss.put("ShowPresenterView", i(0)));
             let run_started = Instant::now();
             let pid = self.ctx.pid.load(Ordering::SeqCst);
-            self.pre_run_windows = super::slideshow_windows_for_process(pid);
+            self.pre_run_windows = super::process_window_snapshots(pid);
             let win = ss.obj("Run")?;
             let mut run_hwnd = 0isize;
             // Run создаёт окно slideshow сразу; до готовности сцены Native
@@ -4895,6 +5296,9 @@ mod bridge {
                     self.doc_name.clear();
                     self.release_borrowed_preview();
                     self.set_local_show_released(true);
+                    let app_pid = self.ctx.pid.load(Ordering::SeqCst);
+                    let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
+                    let _ = super::hide_owned_powerpoint_frames(app_pid, owned, 0);
                     return Ok(());
                 }
             }
@@ -4910,10 +5314,12 @@ mod bridge {
                 // COM не всегда отдаёт HWND; ищем окно своего процесса по
                 // имени управляемого документа, не затрагивая чужие окна.
                 let pid = self.ctx.pid.load(Ordering::SeqCst);
-                hwnd = slideshow_window_for_process_with_preexisting(
+                hwnd = super::discover_slideshow_window(
                     pid,
                     &doc_name,
                     &self.pre_run_windows,
+                    self.sid,
+                    true,
                 );
             }
             let identity = SlideshowIdentity::capture(hwnd);
@@ -5036,6 +5442,13 @@ mod bridge {
                     self.pres = None;
                     self.doc_path = None;
                     self.doc_name.clear();
+                    let app_pid = self.ctx.pid.load(Ordering::SeqCst);
+                    let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
+                    let hidden = super::hide_owned_powerpoint_frames(app_pid, owned, 0);
+                    crate::jlog!(
+                        "[PptRuntime] PPT_AUXILIARY_WINDOWS_HIDDEN gen={} pid={app_pid} owned={owned} hidden={hidden}",
+                        self.sid
+                    );
                 }
                 DocumentState::Alive => errors.push("управляемый документ PowerPoint ещё открыт".into()),
                 DocumentState::Unknown => errors.push(
