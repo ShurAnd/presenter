@@ -390,6 +390,7 @@ struct GuiThreadInfo {
 extern "system" {
     fn AllowSetForegroundWindow(pid: u32) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    fn GetWindow(hwnd: isize, command: u32) -> isize;
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn IsWindow(hwnd: isize) -> i32;
@@ -1067,6 +1068,25 @@ fn unique_stage_window(pid: u32, windows: &[(isize, u32, String)]) -> isize {
     if matching.next().is_some() { 0 } else { first }
 }
 
+/// Решение по относительному Z-order пары «сцена — окно показа». Показ
+/// должен быть выше сцены, фон никогда не поднимается поверх показа.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZOrderFix {
+    None,
+    RaiseShow,
+    LowerStage,
+}
+
+fn z_order_fix(show_topmost: bool, stage_above_show: bool) -> ZOrderFix {
+    if !show_topmost {
+        ZOrderFix::RaiseShow
+    } else if stage_above_show {
+        ZOrderFix::LowerStage
+    } else {
+        ZOrderFix::None
+    }
+}
+
 /// Класс и процесс окна показа должны принадлежать управляемому PowerPoint.
 /// Проверка выполняется до ShowWindow/SetWindowPos, чтобы не показать чужое
 /// или устаревшее окно.
@@ -1080,6 +1100,26 @@ fn slideshow_identity_ok(class: &str, owner_pid: u32, expected_pid: u32) -> Resu
         ));
     }
     Ok(())
+}
+
+/// `candidate` находится выше `target` в фактическом Z-order. Обход ограничен:
+/// важен только порядок пары, а не все окна рабочего стола.
+#[cfg(windows)]
+unsafe fn window_above(target: isize, candidate: isize) -> bool {
+    const GW_HWNDPREV: u32 = 3;
+    if target == 0 || candidate == 0 || target == candidate {
+        return false;
+    }
+    let mut current = GetWindow(target, GW_HWNDPREV);
+    let mut guard = 0;
+    while current != 0 && guard < 128 {
+        if current == candidate {
+            return true;
+        }
+        current = GetWindow(current, GW_HWNDPREV);
+        guard += 1;
+    }
+    false
 }
 
 /// Удержать актуальное окно слайд-шоу поверх обычных окон. Проверяет
@@ -1107,9 +1147,28 @@ pub fn hold_slideshow_topmost(hwnd: isize, pid: u32) -> bool {
             // Исключение только для конкретного встроенного HWND.
             return true;
         }
-        if GetWindowLongW(hwnd, -20) & 0x8 == 0 {
-            // HWND_TOPMOST = -1; без изменения размера, позиции и активации.
-            SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200);
+        // Пару «сцена — показ» держим по фактическому порядку окон, а не
+        // только по WS_EX_TOPMOST: два TopMost-окна могут поменяться местами,
+        // и тогда фон закроет готовую презентацию.
+        let stage = own_stage_window();
+        let stage_above = stage != 0 && window_above(hwnd, stage);
+        let topmost = GetWindowLongW(hwnd, -20) & 0x8 != 0;
+        match z_order_fix(topmost, stage_above) {
+            ZOrderFix::None => {}
+            ZOrderFix::RaiseShow => {
+                // HWND_TOPMOST = -1; без изменения размера, позиции и активации.
+                SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200);
+                crate::jlog!(
+                    "[AgentShow] STAGE_PAIR_ZORDER action=show_topmost hwnd={hwnd:#x} stage={stage:#x} stage_above={stage_above}"
+                );
+            }
+            ZOrderFix::LowerStage => {
+                // Сцену — непосредственно под показ; ShowWindow не трогаем.
+                SetWindowPos(stage, hwnd, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                crate::jlog!(
+                    "[AgentShow] STAGE_PAIR_ZORDER action=stage_below_show hwnd={hwnd:#x} stage={stage:#x} stage_above={stage_above}"
+                );
+            }
         }
         true
     }
@@ -1866,6 +1925,15 @@ mod placement_tests {
         assert!(slideshow_identity_ok("screenClass", 42, 0).is_ok(), "PID неизвестен — проверяем класс");
         assert!(slideshow_identity_ok("screenClass", 7, 42).is_err(), "чужой процесс");
         assert!(slideshow_identity_ok("NotPowerPoint", 42, 42).is_err(), "чужой класс");
+    }
+
+    #[test]
+    fn z_order_fixes_only_actual_inversion() {
+        use super::{z_order_fix, ZOrderFix};
+        assert_eq!(z_order_fix(true, false), ZOrderFix::None);
+        assert_eq!(z_order_fix(true, true), ZOrderFix::LowerStage);
+        assert_eq!(z_order_fix(false, false), ZOrderFix::RaiseShow);
+        assert_eq!(z_order_fix(false, true), ZOrderFix::RaiseShow, "поднятие показа важнее");
     }
 
     #[test]
@@ -2649,17 +2717,33 @@ impl Host {
                     IsWindowVisible(slideshow) != 0
                 );
             }
-            // Видимость восстановлена; окно показа поднимаем над сценой.
-            // Фактический порядок пары дополнительно удерживает guard Agent.
-            if SetWindowPos(slideshow, -1, 0, 0, 0, 0, SWP) == 0 {
-                crate::jlog!(
-                    "[PptHost] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason=set_window_pos"
-                );
-                return Err("не удалось поднять окно показа (SetWindowPos)".into());
-            }
+            // Относительный порядок пары проверяем по фактическому Z-order.
+            // SetWindowPos — только при нарушении, без попеременного поднятия.
             let stage = own_stage_window();
-            if stage != 0 {
-                let _ = SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040);
+            let stage_above = stage != 0 && window_above(slideshow, stage);
+            let topmost = GetWindowLongW(slideshow, -20) & 0x8 != 0;
+            match z_order_fix(topmost, stage_above) {
+                ZOrderFix::None => {}
+                ZOrderFix::RaiseShow => {
+                    if SetWindowPos(slideshow, -1, 0, 0, 0, 0, SWP) == 0 {
+                        crate::jlog!(
+                            "[PptHost] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason=set_window_pos"
+                        );
+                        return Err("не удалось поднять окно показа (SetWindowPos)".into());
+                    }
+                    if stage != 0 {
+                        let _ = SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040);
+                    }
+                    crate::jlog!(
+                        "[PptHost] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=show_topmost stage={stage:#x}"
+                    );
+                }
+                ZOrderFix::LowerStage => {
+                    let _ = SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040);
+                    crate::jlog!(
+                        "[PptHost] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=stage_below_show stage={stage:#x}"
+                    );
+                }
             }
             match confirm_slideshow_window(slideshow, self.powerpoint_pid(), target) {
                 Ok(()) => {

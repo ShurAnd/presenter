@@ -32,6 +32,13 @@ const GOTO_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 const RASTER_GOTO_TIMEOUT: Duration = Duration::from_secs(30);
 const RASTER_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
+/// После неудачного запуска сцена остаётся только если она уже была показана
+/// (или её удерживает сцена/председатель). Иначе фон не выдумываем: основное
+/// окно Agent должно вернуться.
+fn keep_background_after_failure(keep_stage: bool, scene: bool, stage_ready: bool) -> bool {
+    keep_stage || scene || stage_ready
+}
+
 enum AgentShowEvent {
     Ppt(u64, ppt::PptEvent),
     Esc,
@@ -2549,7 +2556,16 @@ impl AgentShow {
             old.failure.clone(),
         );
         if self.current.is_none() {
-            if self.keep_stage_after_close || self.scene.is_some() {
+            // Неудачный запуск сохраняет уже показанный фон до подтверждённого
+            // освобождения runtime, иначе Agent останется на рабочем столе.
+            let failed_background = old.failure.is_some()
+                && self.stage_visible
+                && ppt::stage_window_ready();
+            if keep_background_after_failure(
+                self.keep_stage_after_close,
+                self.scene.is_some(),
+                failed_background,
+            ) {
                 self.clear_material_keep_stage();
             } else {
                 self.clear_stage();
@@ -2614,7 +2630,10 @@ impl AgentShow {
         let Some(mut current) = self.current.take() else { return };
         jlog!("[AgentShow] FAILED show={} reason={error}", current.show_id);
         self.resolving = None;
-        if self.keep_stage_after_close || self.scene.is_some() {
+        let stage_ready = self.stage_sent && ppt::stage_window_ready();
+        if keep_background_after_failure(self.keep_stage_after_close, self.scene.is_some(), stage_ready) {
+            // Ошибка открытия не выбрасывает Agent на рабочий стол:
+            // если сцена уже была показана, остаётся настроенный фон.
             self.clear_material_keep_stage();
         } else {
             self.clear_stage();
@@ -3201,7 +3220,21 @@ impl AgentShow {
                         self.request_activation(gen);
                     }
                     Err(error) => {
-                        self.fail_current(format!("окно показа не подтверждено: {error}"));
+                        let since = match phase {
+                            PptPhase::Revealing(since) | PptPhase::RestoreReveal(since) => Some(since),
+                            _ => None,
+                        };
+                        match since.and_then(|since| reveal_retry_delay(since.elapsed())) {
+                            Some(delay) => {
+                                jlog!(
+                                    "[AgentShow] REVEAL_RETRY show={gen} hwnd={hwnd:#x} reason={error}"
+                                );
+                                ctx.request_repaint_after(delay);
+                            }
+                            None => {
+                                self.fail_current(format!("окно показа не подтверждено: {error}"))
+                            }
+                        }
                     }
                 }
             }
@@ -4310,6 +4343,14 @@ mod tests {
     fn test_queue(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
         let kind = MaterialKind::from_name(&file.name).unwrap();
         show.queue_open(operation_id, show_id, kind, file, dummy_resolve(), false);
+    }
+
+    #[test]
+    fn failed_launch_keeps_only_already_shown_background() {
+        assert!(keep_background_after_failure(false, false, true));
+        assert!(!keep_background_after_failure(false, false, false), "сцену не выдумываем");
+        assert!(keep_background_after_failure(true, false, false));
+        assert!(keep_background_after_failure(false, true, false));
     }
 
     #[test]

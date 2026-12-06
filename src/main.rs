@@ -92,6 +92,10 @@ const STAGE_READY_TIMEOUT: Duration = Duration::from_secs(2);
 const MINIMIZE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Сколько ждём готовности окна slideshow после `Ready` от COM.
 const SLIDESHOW_PREPARE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Временная невидимость окна показа после Run — не ошибка. Повторяем
+/// подтверждение ограниченно, не дольше этого срока и с этим интервалом.
+const REVEAL_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1200);
+const REVEAL_RETRY: Duration = Duration::from_millis(50);
 /// Отдельный срок ожидания фактического завершения COM `Activate`. Таймаут не
 /// означает, что вызов завершён: Win32-активацию в этот момент не запускаем.
 const COM_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -590,6 +594,12 @@ struct LaunchInput {
     focus_ok: bool,
     /// Минимальная выдержка фона после открытия, чтобы не было быстрой вспышки.
     background_hold_ok: bool,
+}
+
+/// Ограниченный повтор подтверждения Reveal: временно скрытое окно не
+/// считается потерянным, но бесконечного ожидания нет.
+fn reveal_retry_delay(elapsed: Duration) -> Option<Duration> {
+    (elapsed < REVEAL_CONFIRM_TIMEOUT).then_some(REVEAL_RETRY)
 }
 
 /// Разрешён ровно один следующий шаг; предыдущий уже подтверждён вызывающим.

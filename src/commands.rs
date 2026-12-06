@@ -1001,6 +1001,19 @@ impl App {
                 let target = if embedded { None } else { display::target(&self.cfg.monitor).map(|m| m.rect) };
                 // Финальный порядок окон — один раз, без активации клавиатуры.
                 if let Err(error) = self.ppt.host.reveal_windows(gen, hwnd, target) {
+                    let since = match phase {
+                        PptPhase::Revealing(since) | PptPhase::RestoreReveal(since) => Some(since),
+                        _ => None,
+                    };
+                    if let Some(delay) = since.and_then(|since| reveal_retry_delay(since.elapsed())) {
+                        // Временно невидимое окно не считаем потерянным:
+                        // ограниченная серия повторов, затем обычная ошибка.
+                        jlog!(
+                            "[PptLaunch] gen={gen} RevealRetry hwnd={hwnd:#x} reason={error}"
+                        );
+                        ctx.request_repaint_after(delay);
+                        return;
+                    }
                     self.ppt_fail(gen, "Reveal", &format!("окно показа не подтверждено: {error}"));
                     return;
                 }

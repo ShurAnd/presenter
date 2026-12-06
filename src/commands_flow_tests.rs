@@ -3897,6 +3897,17 @@ fn ppt_launch_pipeline_is_strictly_ordered() {
 }
 
 #[test]
+fn reveal_retry_is_bounded_and_keeps_transient_window_alive() {
+    assert_eq!(reveal_retry_delay(Duration::ZERO), Some(REVEAL_RETRY));
+    assert_eq!(
+        reveal_retry_delay(REVEAL_CONFIRM_TIMEOUT - Duration::from_millis(1)),
+        Some(REVEAL_RETRY)
+    );
+    assert_eq!(reveal_retry_delay(REVEAL_CONFIRM_TIMEOUT), None);
+    assert_eq!(reveal_retry_delay(Duration::from_secs(5)), None);
+}
+
+#[test]
 fn fix4_closing_blocks_new_open_and_keeps_runtime_identity() {
     let mut a = test_app();
     stage8_ppt(&mut a, 7);
