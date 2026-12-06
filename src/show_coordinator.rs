@@ -6315,15 +6315,21 @@ impl ShowCoordinator {
         click_index: Option<i32>,
         click_count: Option<i32>
     ) -> bool {
+        // Идентичность события проверяется до любой нормализации цели:
+        // запоздавший Pos не должен менять target_click/target_click_count.
+        {
+            let Some(active) = self.active.as_ref() else { return false };
+            let Some(runtime) = active.operator_runtime.as_ref() else { return false };
+            if runtime.show_id != show_id
+                || !runtime.material.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                || runtime.material.size != active.material.size
+            {
+                return false;
+            }
+        }
         self.normalize_active_animation_target(slide, click_count);
         let Some(active) = self.active.as_mut() else { return false };
         let Some(runtime) = active.operator_runtime.as_mut() else { return false };
-        if runtime.show_id != show_id
-            || !runtime.material.sha256.eq_ignore_ascii_case(&active.material.sha256)
-            || runtime.material.size != active.material.size
-        {
-            return false;
-        }
         let previous = (runtime.current_slide, runtime.current_click);
         let observed = (slide.filter(|slide| *slide > 0), click_index);
         if previous != observed {
@@ -7109,15 +7115,20 @@ impl ShowCoordinator {
         click_count: Option<i32>,
         now: Instant
     ) {
-        self.normalize_active_animation_target(current_position, click_count);
-        let Some(active) = self.active.as_mut() else { return;
-        };
-        let material = active.material.clone();
-        let Some(local) = active.participants.get_mut(LOCAL_TARGET) else { return;
-        };
-        if local.show_id != show_id || active.closing {
-            return;
+        // Сначала подтверждаем принадлежность события локальному runtime;
+        // только затем нормализуем цель. Иначе устаревший show_id мог изменить
+        // target_click_count активной группы до отклонения события.
+        {
+            let Some(active) = self.active.as_ref() else { return };
+            let Some(local) = active.participants.get(LOCAL_TARGET) else { return };
+            if local.show_id != show_id || active.closing {
+                return;
+            }
         }
+        self.normalize_active_animation_target(current_position, click_count);
+        let Some(active) = self.active.as_mut() else { return };
+        let material = active.material.clone();
+        let Some(local) = active.participants.get_mut(LOCAL_TARGET) else { return };
         local.phase = phase;
         local.actual_display_mode = (phase != PresentationPhase::Idle).then_some(DisplayMode::Native);
         local.actual_show_id = (phase != PresentationPhase::Idle).then_some(show_id);
@@ -14901,5 +14912,64 @@ mod tests {
         assert_eq!(new_action.commands.len(), 2);
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
         assert_eq!(c.control_source(), ControlSource::Operator);
+    }
+
+    #[test]
+    fn stale_operator_position_does_not_change_animation_target() {
+        let mut c = ShowCoordinator::default();
+        c.start(1, file(), vec![seed("a", 10)]);
+        {
+            let active = c.active.as_mut().unwrap();
+            active.target_slide = ShowPosition::Indexed(1);
+            active.target_click = Some(2);
+            active.target_click_count = None;
+        }
+        assert!(!c.on_operator_position(
+            999,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(0),
+            Some(0)
+        ));
+        let active = c.active().unwrap();
+        assert_eq!(active.target_click, Some(2));
+        assert_eq!(active.target_click_count, None);
+    }
+
+    #[test]
+    fn stale_local_position_does_not_change_animation_target() {
+        let mut c = ShowCoordinator::default();
+        c.start(
+            1,
+            file(),
+            vec![ParticipantSeed {
+                agent_id: LOCAL_TARGET.into(),
+                session_id: 0,
+                show_id: 30,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            }],
+        );
+        {
+            let active = c.active.as_mut().unwrap();
+            active.target_slide = ShowPosition::Indexed(1);
+            active.target_click = Some(2);
+            active.target_click_count = None;
+        }
+        c.on_local_position_clicked(
+            999,
+            PresentationPhase::Shown,
+            Some(1),
+            Some(10),
+            Some(0),
+            Some(0),
+            Instant::now(),
+        );
+        let active = c.active().unwrap();
+        assert_eq!(active.target_click, Some(2));
+        assert_eq!(active.target_click_count, None);
     }
 }
