@@ -212,6 +212,23 @@ fn thumbnail_worker(
     latest: Arc<AtomicU64>,
     tx: Sender<VideoThumbResult>,
 ) {
+    thumbnail_worker_with(slot, latest, tx, extract_first_frame)
+}
+
+/// Единственный worker. Извлечение вынесено в замыкание, чтобы детерминированно
+/// проверить зависший backend и поздний/устаревший результат без второго
+/// декодирующего потока.
+fn thumbnail_worker_with(
+    slot: Arc<(Mutex<Slot>, Condvar)>,
+    latest: Arc<AtomicU64>,
+    tx: Sender<VideoThumbResult>,
+    mut extract: impl FnMut(
+        &VideoThumbIdentity,
+        &AtomicU64,
+        u64,
+        Instant,
+    ) -> Result<VideoThumb, String>,
+) {
     loop {
         let job = {
             let (lock, wake) = &*slot;
@@ -233,7 +250,12 @@ fn thumbnail_worker(
             continue;
         }
         let started = Instant::now();
-        let result = extract_first_frame(&job.identity, &latest, job.request_id, started);
+        // Синхронный ReadSample нельзя безопасно прервать из другого потока.
+        // Worker остаётся единственным; после возврата из зависшего вызова
+        // устаревший результат отбрасывается по latest, а следующий запрос
+        // (slot.job) уже ждёт обработки. GUI не блокируется и показывает
+        // placeholder, пока worker не освободится.
+        let result = extract(&job.identity, &latest, job.request_id, started);
         if latest.load(Ordering::SeqCst) != job.request_id {
             crate::jlog!(
                 "[MediaThumbnail] MEDIA_THUMBNAIL_CANCELLED request={} reason=stale_result",
@@ -534,6 +556,93 @@ mod tests {
         assert_eq!(thumb.rgba.len(), thumb.width as usize * thumb.height as usize * 4);
         assert!(thumb.width <= THUMB_MAX_W && thumb.height <= THUMB_MAX_H);
         let _ = thumbs.stop_async();
+    }
+
+    #[test]
+    fn hung_backend_keeps_one_worker_and_applies_only_latest_intent() {
+        let slot = Arc::new((
+            Mutex::new(Slot {
+                job: None,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let latest = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel();
+        let (calls_tx, calls_rx) = mpsc::channel::<u64>();
+        let released = Arc::new((Mutex::new(Vec::<u64>::new()), Condvar::new()));
+        let released_worker = released.clone();
+        let slot_worker = slot.clone();
+        let latest_worker = latest.clone();
+        let worker = std::thread::spawn(move || {
+            thumbnail_worker_with(slot_worker, latest_worker, tx, move |_, _, request_id, _| {
+                let _ = calls_tx.send(request_id);
+                let (lock, wake) = &*released_worker;
+                let mut done = lock.lock().unwrap_or_else(|error| error.into_inner());
+                while !done.contains(&request_id) {
+                    done = wake.wait(done).unwrap_or_else(|error| error.into_inner());
+                }
+                Ok(VideoThumb {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 0, 0, 255],
+                })
+            });
+        });
+
+        let identity = |len: u64| VideoThumbIdentity {
+            path: PathBuf::from("C:\\test.mp4"),
+            len,
+            modified_ms: 0,
+        };
+        latest.store(1, Ordering::SeqCst);
+        slot.0.lock().unwrap().job = Some(Job {
+            request_id: 1,
+            identity: identity(1),
+        });
+        slot.1.notify_one();
+        assert_eq!(calls_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        // Новый запрос приходит, пока backend завис. Второй worker не
+        // создаётся, но последнее намерение сохраняется в slot/latest.
+        latest.store(2, Ordering::SeqCst);
+        slot.0.lock().unwrap().job = Some(Job {
+            request_id: 2,
+            identity: identity(2),
+        });
+        slot.1.notify_one();
+        assert_eq!(latest.load(Ordering::SeqCst), 2);
+        assert!(
+            calls_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "второй декодирующий вызов не начинается поверх зависшего"
+        );
+
+        {
+            let (lock, wake) = &*released;
+            lock.lock().unwrap().push(1);
+            wake.notify_all();
+        }
+        assert_eq!(
+            calls_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            2,
+            "после освобождения worker берёт последнее намерение"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "устаревший результат первого запроса не отправлен"
+        );
+        {
+            let (lock, wake) = &*released;
+            lock.lock().unwrap().push(2);
+            wake.notify_all();
+        }
+        let result = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result.request_id, 2);
+        assert!(rx.try_recv().is_err(), "второй worker/результат не появился");
+
+        slot.0.lock().unwrap().stop = true;
+        slot.1.notify_all();
+        worker.join().unwrap();
     }
 
     #[test]
