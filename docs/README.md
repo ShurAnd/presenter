@@ -116,7 +116,11 @@
   фактическое обнаружение окна PowerPoint при недоступном COM HWND,
   подтверждаемые Hide/Show с backoff, скрытие служебной рамки PowerPoint у
   оператора, Left/Right в PDF viewport, самостоятельное видеоуправление,
-  Space из окна видео и контекстные сообщения standalone.
+  Space из окна видео и контекстные сообщения standalone. FIX №6.5.5:
+  корректное чтение class/title HWND, безопасный выбор без площади, стабильная
+  подпись Hide/Show, ограниченное скрытие служебных рамок, перемотка Left/Right,
+  проверка идентичности COM-документа предпросмотра, карта анимаций PPTX и
+  предзагрузка ±3 слайдов с защитой от преждевременного Next.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
