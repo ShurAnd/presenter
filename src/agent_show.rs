@@ -377,6 +377,9 @@ pub(crate) struct AgentShow {
     /// Ограниченная очередь последовательных Next/Previous. Абсолютный
     /// переход, смена материала и Close очищают её целиком.
     goto_sequence: GotoSequence,
+    /// Авторизованная сессия последней принятой команды. Смена сессии
+    /// отбрасывает старые последовательные намерения до reconnect.
+    last_command_session: u64,
     /// Raster не использует COM-переход: ожидание проверяется по фактически
     /// показанному кадру и ограниченному таймеру повторных resolve.
     raster_wait_slide: Option<u32>,
@@ -951,6 +954,7 @@ impl AgentShow {
             desired_goto: None,
             goto_in_flight: None,
             goto_sequence: GotoSequence::default(),
+            last_command_session: 0,
             raster_wait_slide: None,
             raster_retry_at: Instant::now(),
             raster_wait_deadline: Instant::now(),
@@ -1086,6 +1090,7 @@ impl AgentShow {
             );
             return;
         }
+        self.observe_command_session(session_id);
         match command {
             PresentationCommand::Open { operation_id, show_id, file } => {
                 self.open(operation_id, show_id, file, agent);
@@ -2675,6 +2680,19 @@ impl AgentShow {
         self.goto_sequence.clear();
     }
 
+    fn observe_command_session(&mut self, session_id: u64) {
+        if self.last_command_session != 0 && self.last_command_session != session_id {
+            // Reconnect не должен доигрывать очередь прежней сессии. Новая
+            // команда Controller снова задаст актуальную цель.
+            self.reset_goto();
+            jlog!(
+                "[AgentShow] GROUP_SEQUENCE_CANCELLED session={session_id} previous={} reason=session_changed",
+                self.last_command_session
+            );
+        }
+        self.last_command_session = session_id;
+    }
+
     /// Принять цель перехода, сохранив обязательные последовательные шаги.
     /// Вызывается после проверки show/slide/click; здесь только порядок.
     fn accept_goto_request(&mut self, request: GotoRequest) -> GotoAccept {
@@ -2698,6 +2716,14 @@ impl AgentShow {
             return GotoAccept::Accepted;
         }
         if self.goto_sequence.push(request) {
+            jlog!(
+                "[AgentShow] GROUP_SEQUENCE_QUEUED show={} operation={} slide={} click={:?} depth={}",
+                request.show_id,
+                request.operation_id,
+                request.slide,
+                request.click,
+                self.goto_sequence.len()
+            );
             GotoAccept::Accepted
         } else {
             // Переполнение не превращается в абсолютный переход. Принятые
@@ -3938,7 +3964,10 @@ impl AgentShow {
                 );
             }
             self.goto_sequence.clear();
-        } else {
+        } else if succeeded && matches {
+            // Только подтверждённая фактическая позиция открывает следующий
+            // обязательный шаг. При отставании Pos/Click очередь подхватится
+            // в update_position/update_click.
             self.pump_sequence();
         }
         self.dirty = true;
@@ -5725,6 +5754,30 @@ mod tests {
             0,
             "явный переход отменяет незавершённую последовательность"
         );
+    }
+
+    #[test]
+    fn reconnect_session_clears_unconfirmed_sequence_without_replay() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(5);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(4);
+        show.observe_command_session(1);
+        let first = GotoRequest { operation_id: 1, show_id: 10, slide: 5, click: Some(1), absolute: false };
+        let second = GotoRequest { operation_id: 2, show_id: 10, slide: 5, click: Some(2), absolute: false };
+        assert_eq!(show.accept_goto_request(first), GotoAccept::Accepted);
+        assert_eq!(show.accept_goto_request(second), GotoAccept::Accepted);
+        assert!(show.desired_goto.is_some());
+        assert_eq!(show.goto_sequence.len(), 1);
+        show.observe_command_session(2);
+        assert_eq!(show.desired_goto, None);
+        assert_eq!(show.goto_sequence.len(), 0, "старая очередь не повторяется после reconnect");
+        assert_eq!(show.last_command_session, 2);
     }
 
     #[test]
