@@ -168,8 +168,8 @@ pub(crate) struct OperatorPdf {
     gen: u64,
     request_seq: u64,
     preview: pdf_preview::PdfPreview,
-    total: Option<u32>,
-    page: u32,
+    pub(crate) total: Option<u32>,
+    pub(crate) page: u32,
     page_size: Option<(f64, f64)>,
     rendered: Option<(u32, egui::ColorImage)>,
     texture: Option<(u32, egui::TextureHandle)>,
@@ -295,6 +295,18 @@ pub(crate) struct OperatorRuntime {
     pub(crate) standalone: bool,
     local_target: (u32, Option<i32>),
     local_total: Option<u32>,
+    /// Последняя явно запрошенная цель самостоятельной последовательности.
+    /// Не сбрасывается фактической позицией, пока очередь ещё выполняется.
+    standalone_intent: Option<(u32, Option<i32>)>,
+    /// Ожидание подтверждённого ClickCount для Next/Previous. None не равно
+    /// нулю: переход на следующий слайд не угадывается.
+    standalone_wait: Option<(i32, Instant)>,
+    /// Номер последнего COM-события Pos/Click для отбрасывания устаревших
+    /// событий независимо от направления перехода (10 → 3 допустим).
+    pending_telemetry_seq: Option<u64>,
+    last_pos_telemetry_seq: u64,
+    /// Компактная пользовательская причина, не содержащая COM/request/gen.
+    pub(crate) nav_problem: Option<&'static str>,
     visibility_seq: u64,
     visibility_pending: Option<(u64, bool)>,
     pub(crate) visibility_confirmed: Option<bool>,
@@ -329,6 +341,11 @@ impl Default for OperatorRuntime {
             standalone: false,
             local_target: (1, Some(0)),
             local_total: None,
+            standalone_intent: None,
+            standalone_wait: None,
+            pending_telemetry_seq: None,
+            last_pos_telemetry_seq: 0,
+            nav_problem: None,
             visibility_seq: 0,
             visibility_pending: None,
             visibility_confirmed: None,
@@ -387,6 +404,19 @@ impl OperatorRuntime {
         // иначе чужое событие COM/видео будет принято за своё.
         self.generation = crate::ui_fleet::next_presentation_id();
         self.generation
+    }
+
+    /// Короткая причина для нижней статусной строки. Технические детали
+    /// (COM, request_id, generation, Some/None) остаются в журнале и
+    /// диагностической панели.
+    pub(crate) fn user_problem(&self) -> Option<&'static str> {
+        match self.state {
+            OperatorRuntimeState::Failed => Some("Окно оператора недоступно"),
+            OperatorRuntimeState::Closing if self.error.is_some() => {
+                Some("Завершение оператора не подтверждено")
+            }
+            _ => self.nav_problem,
+        }
     }
 
     fn fits(&self, material: &OperatorMaterial) -> bool {
@@ -756,6 +786,11 @@ impl App {
         self.operator_runtime.local_total = material.total_hint.or_else(|| {
             matches!(material.kind, MaterialKind::Image | MaterialKind::Video).then_some(1)
         });
+        self.operator_runtime.standalone_intent = None;
+        self.operator_runtime.standalone_wait = None;
+        self.operator_runtime.nav_problem = None;
+        self.operator_runtime.pending_telemetry_seq = None;
+        self.operator_runtime.last_pos_telemetry_seq = 0;
         self.operator_runtime.visibility_pending = None;
         self.operator_runtime.visibility_confirmed = None;
         jlog!(
@@ -775,7 +810,7 @@ impl App {
         if let Err(error) = result {
             self.operator_runtime.state = OperatorRuntimeState::Failed;
             self.operator_runtime.error = Some(error.clone());
-            self.ui.status = format!("Операторское окно не открыто: {error}");
+            self.ui.status = "Операторское окно не открылось".into();
             jlog!("[OperatorRuntime] OPERATOR_RUNTIME_FAILED reason={error}");
         }
     }
@@ -849,6 +884,9 @@ impl App {
         self.operator_runtime.last_video_group = None;
         self.operator_runtime.catch_up = false;
         self.operator_runtime.standalone = false;
+        self.operator_runtime.standalone_intent = None;
+        self.operator_runtime.standalone_wait = None;
+        self.operator_runtime.nav_problem = None;
         self.operator_runtime.closing = Some(closing);
         self.operator_runtime.state = OperatorRuntimeState::Closing;
         self.operator_runtime.visible = true;
@@ -1412,9 +1450,12 @@ impl App {
 
     /// Поддерживает локальные поля самостоятельного показа по фактическим
     /// данным backend. Групповые цели и намерения здесь не участвуют.
-    fn operator_runtime_standalone_refresh(&mut self, _now: Instant) {
-        let Some(material) = self.operator_runtime.material.as_ref() else { return };
-        match material.kind {
+    fn operator_runtime_standalone_refresh(&mut self, now: Instant) {
+        let Some(kind) = self.operator_runtime.material.as_ref().map(|material| material.kind)
+        else {
+            return;
+        };
+        match kind {
             MaterialKind::PowerPoint => {
                 if let Some(ppt) = self.operator_runtime.ppt.as_ref() {
                     if let Some(slide) = ppt.slide {
@@ -1422,6 +1463,37 @@ impl App {
                     }
                     if let Some(total) = ppt.total {
                         self.operator_runtime.local_total = Some(total);
+                    }
+                    if let Some(intent) = self.operator_runtime.standalone_intent {
+                        if ppt.slide == Some(intent.0)
+                            && operator_ppt_click(ppt) == intent.1
+                        {
+                            self.operator_runtime.standalone_intent = None;
+                        } else if ppt.desired.is_none()
+                            && ppt.in_flight.is_none()
+                            && ppt.queued.is_empty()
+                        {
+                            // Пользователь перешёл в самом PowerPoint либо
+                            // последовательность завершилась в другой позиции.
+                            self.operator_runtime.standalone_intent = None;
+                        }
+                    }
+                }
+                if let Some((direction, since)) = self.operator_runtime.standalone_wait {
+                    let known = self
+                        .operator_runtime
+                        .ppt
+                        .as_ref()
+                        .is_some_and(|ppt| operator_ppt_click_count(ppt).is_some());
+                    if known {
+                        self.operator_runtime.standalone_wait = None;
+                        self.operator_runtime_standalone_nav(direction);
+                    } else if now.saturating_duration_since(since) >= OPERATOR_UNKNOWN_CLICK_WAIT {
+                        self.operator_runtime.standalone_wait = None;
+                        self.operator_runtime.nav_problem = Some("Переход не выполнен");
+                        jlog!(
+                            "[OperatorRuntime] OPERATOR_NAV_TIMEOUT reason=unknown_click_count"
+                        );
                     }
                 }
             }
@@ -1485,29 +1557,83 @@ impl App {
         match position.kind {
             MaterialKind::PowerPoint => {
                 let Some(ppt) = self.operator_runtime.ppt.as_mut() else { return false };
-                let current_slide = ppt.slide.unwrap_or(position.slide).max(1);
-                let current_click = ppt.click.filter(|_| ppt.animation_slide == ppt.slide);
-                let count = ppt
-                    .click_count
-                    .filter(|_| ppt.animation_slide == ppt.slide);
+                let actual_slide = ppt.slide.unwrap_or(position.slide).max(1);
+                let actual_click = operator_ppt_click(ppt);
+                let actual = (actual_slide, actual_click);
+                let mut base = self
+                    .operator_runtime
+                    .standalone_intent
+                    .unwrap_or(actual);
+                if base == actual {
+                    self.operator_runtime.standalone_intent = None;
+                    base = actual;
+                }
+                let same_slide = base.0 == actual_slide;
+                let count = if same_slide {
+                    operator_ppt_click_count(ppt)
+                } else {
+                    None
+                };
+                if direction > 0 && !same_slide {
+                    // Предыдущая цель ещё не достигнута. Не пропускаем её
+                    // анимации повторным пересчётом от устаревшей позиции.
+                    return true;
+                }
                 let target = if direction > 0 {
-                    match (current_click, count) {
+                    match (base.1, count) {
                         (Some(click), Some(count)) if click >= 0 && click < count => {
-                            (current_slide, Some(click + 1))
+                            (base.0, Some(click + 1))
                         }
-                        _ if ppt.total.is_none_or(|total| current_slide < total) => {
-                            (current_slide + 1, Some(0))
+                        (Some(_), Some(_)) if ppt.total.is_none_or(|total| base.0 < total) => {
+                            (base.0 + 1, Some(0))
+                        }
+                        (Some(_), None) => {
+                            // ClickCount ещё не подтверждён. Не угадываем и не
+                            // перескакиваем слайд; ждём ограниченное время.
+                            self.operator_runtime.standalone_wait = Some((direction, now));
+                            self.operator_runtime.nav_problem = None;
+                            jlog!(
+                                "[OperatorRuntime] OPERATOR_NAV_INTENT_BLOCKED_PENDING reason=unknown_click_count"
+                            );
+                            return true;
+                        }
+                        (None, _) => {
+                            self.operator_runtime.standalone_wait = Some((direction, now));
+                            self.operator_runtime.nav_problem = None;
+                            jlog!(
+                                "[OperatorRuntime] OPERATOR_NAV_INTENT_BLOCKED_PENDING reason=unknown_click_state"
+                            );
+                            return true;
                         }
                         _ => return false,
                     }
-                } else if current_click.is_some_and(|click| click > 0) {
-                    (current_slide, Some(current_click.unwrap_or(0) - 1))
-                } else if current_slide > 1 {
-                    (current_slide - 1, Some(-2))
+                } else if base.1.is_some_and(|click| click > 0) {
+                    (base.0, Some(base.1.unwrap_or(0) - 1))
+                } else if base.0 > 1 {
+                    (base.0 - 1, Some(-2))
                 } else {
                     return false;
                 };
-                operator_ppt_set_target(ppt, target, now);
+                // Явное нажатие снимает прежнее подавление и начинает новую
+                // корректно идентифицированную операцию.
+                operator_ppt_clear_suppression(ppt);
+                self.operator_runtime.error = None;
+                self.operator_runtime.nav_problem = None;
+                if self.operator_runtime.state == OperatorRuntimeState::Failed
+                    && ppt.ready
+                    && ppt.hwnd != 0
+                {
+                    self.operator_runtime.state = if self.operator_runtime.visible {
+                        OperatorRuntimeState::Visible
+                    } else {
+                        OperatorRuntimeState::Hidden
+                    };
+                }
+                if !operator_ppt_queue_target(ppt, target, now) {
+                    return false;
+                }
+                self.operator_runtime.standalone_intent = Some(target);
+                self.operator_runtime.standalone_wait = None;
                 self.operator_runtime.local_target = target;
                 self.operator_runtime.catch_up = false;
                 jlog!(
@@ -1560,8 +1686,23 @@ impl App {
         match position.kind {
             MaterialKind::PowerPoint => {
                 let Some(ppt) = self.operator_runtime.ppt.as_mut() else { return false };
+                operator_ppt_clear_suppression(ppt);
                 operator_ppt_set_target(ppt, (slide, Some(0)), now);
+                self.operator_runtime.standalone_intent = Some((slide, Some(0)));
+                self.operator_runtime.standalone_wait = None;
                 self.operator_runtime.local_target = (slide, Some(0));
+                self.operator_runtime.error = None;
+                self.operator_runtime.nav_problem = None;
+                if self.operator_runtime.state == OperatorRuntimeState::Failed
+                    && ppt.ready
+                    && ppt.hwnd != 0
+                {
+                    self.operator_runtime.state = if self.operator_runtime.visible {
+                        OperatorRuntimeState::Visible
+                    } else {
+                        OperatorRuntimeState::Hidden
+                    };
+                }
                 self.operator_runtime.catch_up = false;
                 true
             }
@@ -1676,7 +1817,9 @@ impl App {
         }
         let Some(ppt) = self.operator_runtime.ppt.as_mut() else { return };
         if let Some((target, waited_ms)) = operator_ppt_take_timeout(ppt, now) {
-            self.operator_runtime.state = OperatorRuntimeState::Failed;
+            // Тайм-аут навигации не означает недоступность окна. Подробности
+            // остаются в журнале, пользователь видит короткую причину.
+            self.operator_runtime.nav_problem = Some("Переход не выполнен");
             self.operator_runtime.error = Some(format!(
                 "операторский переход {}/{:?} не завершился за {} с; повтор подавлен",
                 target.slide,
@@ -1714,6 +1857,17 @@ impl App {
                         ppt,
                         PptTarget { slide: target.0, click: target.1 }
                     );
+                    if ppt.ready && ppt.hwnd != 0 && ppt.suppressed.is_none() {
+                        self.operator_runtime.error = None;
+                        self.operator_runtime.nav_problem = None;
+                        if self.operator_runtime.state == OperatorRuntimeState::Failed {
+                            self.operator_runtime.state = if self.operator_runtime.visible {
+                                OperatorRuntimeState::Visible
+                            } else {
+                                OperatorRuntimeState::Hidden
+                            };
+                        }
+                    }
                     self.operator_runtime.catch_up = !reached;
                     self.operator_runtime.catch_up_since = now;
                 }
@@ -1810,6 +1964,9 @@ impl App {
         }
         let now = Instant::now();
         match event {
+            ppt::PptEvent::Telemetry(seq) => {
+                self.operator_runtime.pending_telemetry_seq = Some(*seq);
+            }
             ppt::PptEvent::Ready(total, hwnd) => {
                 let visible = self.operator_runtime.visible;
                 let state = if visible {
@@ -1831,6 +1988,9 @@ impl App {
                 if self.operator_runtime.standalone {
                     self.operator_runtime.local_target = (1, Some(0));
                     self.operator_runtime.local_total = Some((*total).max(1) as u32);
+                    self.operator_runtime.standalone_intent = None;
+                    self.operator_runtime.standalone_wait = None;
+                    self.operator_runtime.nav_problem = None;
                 }
                 if *hwnd == 0 {
                     self.operator_runtime.state = OperatorRuntimeState::Failed;
@@ -1862,14 +2022,11 @@ impl App {
                         self.operator_runtime.catch_up_since = now;
                     }
                     let pump = operator_ppt_pump(ppt, &self.ppt.host, now);
-                    if pump.suppressed {
-                        self.operator_runtime.state = OperatorRuntimeState::Failed;
+                    if pump.suppressed || pump.error.is_some() {
+                        self.operator_runtime.nav_problem = Some("Переход не выполнен");
                     }
-                    if pump.error.is_some() {
-                        self.operator_runtime.state = OperatorRuntimeState::Failed;
-                    }
-                    if pump.error.is_some() {
-                        self.operator_runtime.error = pump.error;
+                    if let Some(error) = pump.error {
+                        self.operator_runtime.error = Some(error);
                     }
                     if pump.notice.is_some() {
                         self.operator_runtime.notice = pump.notice;
@@ -1881,6 +2038,9 @@ impl App {
             }
             ppt::PptEvent::Pos(slide, total) => {
                 let slide = u32::try_from(*slide).ok().filter(|slide| *slide > 0);
+                if let Some(seq) = self.operator_runtime.pending_telemetry_seq.take() {
+                    self.operator_runtime.last_pos_telemetry_seq = seq;
+                }
                 let visible = self.operator_runtime.visible;
                 let mut lost = false;
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
@@ -1927,6 +2087,14 @@ impl App {
                     }
                     self.operator_runtime.local_total =
                         Some(u32::try_from(*total).unwrap_or(u32::MAX).max(1));
+                    if self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {
+                        ppt.desired.is_none()
+                            && ppt.in_flight.is_none()
+                            && ppt.queued.is_empty()
+                    }) {
+                        self.operator_runtime.standalone_intent = None;
+                    }
+                    self.operator_runtime.nav_problem = None;
                 }
                 if lost {
                     self.set_operator_window_lost(gen, "окно PowerPoint потеряно");
@@ -1940,18 +2108,26 @@ impl App {
                 click_count,
             } => {
                 let slide = u32::try_from(*slide).ok().filter(|slide| *slide > 0);
-                let mut stale_click = false;
+                let click_seq = self.operator_runtime.pending_telemetry_seq.take();
+                let stale_seq = click_seq.is_some_and(|seq| {
+                    self.operator_runtime.last_pos_telemetry_seq > 0
+                        && seq < self.operator_runtime.last_pos_telemetry_seq
+                });
+                let mut stale_click = stale_seq;
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
-                    if ppt.slide != slide
-                        && ppt.slide.is_some_and(|current| {
-                            slide.is_some_and(|slide| slide < current)
-                        })
+                    // Без телеметрии (старые/тестовые источники) используем
+                    // прежнюю защиту только для непосредственного предыдущего
+                    // слайда. Номер слайда сам по себе не является порядком:
+                    // переход 10 → 3 законен.
+                    if click_seq.is_none()
+                        && ppt.slide != slide
+                        && ppt.previous_slide == slide
                     {
-                        // Запоздавший Click уже покинутого слайда не меняет
-                        // телеметрию нового и не создаёт обратное намерение.
                         stale_click = true;
+                    }
+                    if stale_click {
                         jlog!(
-                            "[OperatorRuntime] OPERATOR_ANIMATION_STATE_INVALIDATED gen={} slide={:?} reason=late_click_previous current={:?}",
+                            "[OperatorRuntime] OPERATOR_ANIMATION_STATE_INVALIDATED gen={} slide={:?} reason=late_click_sequence current={:?}",
                             ppt.gen,
                             slide,
                             ppt.slide
@@ -1978,6 +2154,14 @@ impl App {
                     if let Some(slide) = slide {
                         self.operator_runtime.local_target = (slide, *click_index);
                     }
+                    if self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {
+                        ppt.desired.is_none()
+                            && ppt.in_flight.is_none()
+                            && ppt.queued.is_empty()
+                    }) {
+                        self.operator_runtime.standalone_intent = None;
+                    }
+                    self.operator_runtime.nav_problem = None;
                 } else {
                     self.operator_runtime_after_ppt_position(now);
                 }
@@ -2082,9 +2266,20 @@ impl App {
                 jlog!("[OperatorRuntime] OPERATOR_RUNTIME_CLOSED gen={gen} reason=closed");
             }
             ppt::PptEvent::Error(error) => {
-                self.operator_runtime.state = OperatorRuntimeState::Failed;
                 self.operator_runtime.error = Some(format!("PowerPoint: {error}"));
-                jlog!("[OperatorRuntime] OPERATOR_RUNTIME_FAILED gen={gen} reason={error}");
+                if self
+                    .operator_runtime
+                    .ppt
+                    .as_ref()
+                    .is_some_and(|ppt| ppt.ready && ppt.hwnd != 0)
+                {
+                    // Ошибка отдельной команды не делает исправное окно
+                    // недоступным. Подробности — в журнале.
+                    self.operator_runtime.nav_problem = Some("Переход не выполнен");
+                } else {
+                    self.operator_runtime.state = OperatorRuntimeState::Failed;
+                    jlog!("[OperatorRuntime] OPERATOR_RUNTIME_FAILED gen={gen} reason={error}");
+                }
             }
             _ => {}
         }
@@ -2253,8 +2448,9 @@ impl App {
             && self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {
                 ppt.ready && ppt.hwnd != 0 && ppt.suppressed.is_none()
             });
-        if outcome.recovered || window_ready {
+        if outcome.recovered || window_ready || outcome.started {
             self.operator_runtime.error = None;
+            self.operator_runtime.nav_problem = None;
             if self.operator_runtime.state != OperatorRuntimeState::Closing
                 && self.operator_runtime.closing.is_none()
             {
@@ -2265,7 +2461,9 @@ impl App {
                 };
             }
         } else if outcome.suppressed || outcome.error.is_some() {
-            self.operator_runtime.state = OperatorRuntimeState::Failed;
+            // Ошибка/подавление навигации не означает, что окно PowerPoint
+            // недоступно. Показываем короткую причину, подробности — в журнале.
+            self.operator_runtime.nav_problem = Some("Переход не выполнен");
         }
         if outcome.error.is_some() {
             self.operator_runtime.error = outcome.error;
@@ -2844,6 +3042,13 @@ fn operator_ppt_matches(ppt: &OperatorPpt, target: PptTarget) -> bool {
     }
     match target.click {
         None => true,
+        // -2 — служебное «после всех анимаций». PowerPoint не возвращает
+        // отрицательный ClickIndex, поэтому успех определяется достижением
+        // подтверждённого ClickCount, а не буквальным равенством -2.
+        Some(-2) => match (operator_ppt_click(ppt), operator_ppt_click_count(ppt)) {
+            (Some(click), Some(count)) => click >= count,
+            _ => false,
+        },
         Some(click) => operator_ppt_click(ppt) == Some(click),
     }
 }
@@ -2897,6 +3102,11 @@ fn operator_ppt_clear_suppression(ppt: &mut OperatorPpt) {
 }
 
 fn operator_ppt_set_target(ppt: &mut OperatorPpt, target: (u32, Option<i32>), now: Instant) {
+    if ppt.in_flight.as_ref().is_some_and(|flight| flight.timed_out) {
+        // Explicit intent after timeout starts a new operation. Поздний
+        // GotoCompleted старого request_id будет проигнорирован.
+        ppt.in_flight = None;
+    }
     let target = PptTarget {
         slide: target.0,
         click: target.1,
@@ -2995,6 +3205,44 @@ fn operator_ppt_set_target(ppt: &mut OperatorPpt, target: (u32, Option<i32>), no
     if ppt.desired.is_none() {
         ppt.desired = ppt.queued.pop_front();
     }
+}
+
+/// Добавить последовательную цель, не очищая уже принятую очередь. Нужно для
+/// быстрых Next самостоятельного показа: A→B→C не должны терять B.
+fn operator_ppt_queue_target(ppt: &mut OperatorPpt, target: (u32, Option<i32>), now: Instant) -> bool {
+    if ppt.in_flight.as_ref().is_some_and(|flight| flight.timed_out) {
+        ppt.in_flight = None;
+    }
+    let target = PptTarget {
+        slide: target.0,
+        click: target.1,
+    };
+    if operator_ppt_matches(ppt, target)
+        || ppt.desired == Some(target)
+        || ppt
+            .in_flight
+            .as_ref()
+            .is_some_and(|flight| flight.target == target)
+        || ppt.queued.iter().any(|queued| *queued == target)
+    {
+        return true;
+    }
+    if ppt.queued.len() >= OPERATOR_MAX_SEQUENCE {
+        jlog!(
+            "[OperatorRuntime] OPERATOR_NAV_SEQUENCE_OVERFLOW gen={} limit={} target={}/{:?}",
+            ppt.gen,
+            OPERATOR_MAX_SEQUENCE,
+            target.slide,
+            target.click
+        );
+        return false;
+    }
+    ppt.suppress_until = now + OPERATOR_PPT_ECHO;
+    ppt.queued.push_back(target);
+    if ppt.desired.is_none() {
+        ppt.desired = ppt.queued.pop_front();
+    }
+    true
 }
 
 fn operator_ppt_take_timeout(
@@ -3552,6 +3800,48 @@ mod tests {
     }
 
     #[test]
+    fn navigation_suppression_keeps_window_usable_and_shows_short_problem() {
+        let mut app = standalone_ppt_app(1, 0, Some(4), 10);
+        app.operator_runtime_apply_ppt_outcome(PptPumpOutcome {
+            suppressed: true,
+            error: Some("COM technical detail".into()),
+            notice: Some("internal notice Some(-2)".into()),
+            recovered: false,
+            started: false,
+        });
+        assert_eq!(app.operator_runtime.state, OperatorRuntimeState::Visible);
+        assert_eq!(
+            app.operator_runtime.user_problem(),
+            Some("Переход не выполнен")
+        );
+        assert_eq!(
+            app.operator_runtime.error.as_deref(),
+            Some("COM technical detail"),
+            "подробности остаются для журнала/диагностики"
+        );
+    }
+
+    #[test]
+    fn previous_slide_after_all_animations_is_reached_at_click_count() {
+        let now = Instant::now();
+        let mut ppt = ppt_flow(5, 3, Some(3));
+        let target = PptTarget { slide: 5, click: Some(-2) };
+        ppt.in_flight = Some(OperatorPptFlight {
+            request_id: 70,
+            target,
+            started_position: (Some(5), Some(0)),
+            started_at: now,
+            deadline: now + OPERATOR_PPT_REQUEST_TIMEOUT,
+            timed_out: false,
+        });
+        let outcome = operator_ppt_completed(&mut ppt, 70, &Ok(()), now);
+        assert!(!outcome.suppressed);
+        assert!(ppt.suppressed.is_none());
+        assert_eq!(ppt.no_progress, 0);
+        assert!(operator_ppt_matches(&ppt, target));
+    }
+
+    #[test]
     fn ppt_partial_progress_does_not_count_as_no_progress() {
         let now = Instant::now();
         let mut ppt = ppt_flow(5, 0, Some(4));
@@ -4092,6 +4382,132 @@ mod tests {
         ));
         assert_eq!(app.operator_runtime.state, OperatorRuntimeState::Hidden);
         assert_eq!(app.operator_runtime.visibility_confirmed, Some(false));
+    }
+
+    fn standalone_ppt_app(slide: u32, click: i32, count: Option<i32>, total: u32) -> App {
+        let mut app = crate::commands::flow_tests::test_app();
+        app.cfg.operator_show_material = true;
+        app.operator_runtime.standalone = true;
+        app.operator_runtime.material = Some(OperatorMaterial {
+            group_id: 0,
+            standalone: true,
+            kind: MaterialKind::PowerPoint,
+            file: FileMeta {
+                sha256: "a".repeat(64),
+                size: 1,
+                name: "standalone.pptx".into(),
+            },
+            path: PathBuf::from("C:\\standalone.pptx"),
+            total_hint: Some(total),
+        });
+        app.operator_runtime.ppt = Some(ppt_flow(slide, click, count));
+        app.operator_runtime.ppt.as_mut().unwrap().gen = 40;
+        app.operator_runtime.ppt.as_mut().unwrap().total = Some(total);
+        app.operator_runtime.ppt.as_mut().unwrap().hwnd = 0x1234;
+        app.operator_runtime.state = OperatorRuntimeState::Visible;
+        app.operator_runtime.local_total = Some(total);
+        app
+    }
+
+    #[test]
+    fn five_fast_next_keep_all_animation_steps_and_reach_next_slide() {
+        let mut app = standalone_ppt_app(1, 0, Some(4), 10);
+        for _ in 0..5 {
+            assert!(app.operator_runtime_standalone_nav(1));
+        }
+        let ppt = app.operator_runtime.ppt.as_ref().unwrap();
+        let mut targets = Vec::new();
+        if let Some(target) = ppt.desired {
+            targets.push((target.slide, target.click));
+        }
+        targets.extend(ppt.queued.iter().map(|target| (target.slide, target.click)));
+        assert_eq!(
+            targets,
+            vec![
+                (1, Some(1)),
+                (1, Some(2)),
+                (1, Some(3)),
+                (1, Some(4)),
+                (2, Some(0)),
+            ],
+            "быстрые Next не теряют принятые шаги"
+        );
+    }
+
+    #[test]
+    fn explicit_next_after_suppression_starts_new_operation() {
+        let mut app = standalone_ppt_app(1, 0, Some(4), 10);
+        {
+            let ppt = app.operator_runtime.ppt.as_mut().unwrap();
+            ppt.suppressed = Some(PptSuppression {
+                target: PptTarget { slide: 1, click: Some(1) },
+                reason: "no progress".into(),
+                since: Instant::now(),
+            });
+            ppt.corrections = OPERATOR_PPT_MAX_CORRECTIONS;
+        }
+        app.operator_runtime.state = OperatorRuntimeState::Failed;
+        assert!(app.operator_runtime_standalone_nav(1));
+        let ppt = app.operator_runtime.ppt.as_ref().unwrap();
+        assert!(ppt.suppressed.is_none());
+        assert_eq!(ppt.corrections, 0);
+        assert_eq!(
+            ppt.desired,
+            Some(PptTarget { slide: 1, click: Some(1) })
+        );
+        assert_eq!(app.operator_runtime.state, OperatorRuntimeState::Visible);
+    }
+
+    #[test]
+    fn unknown_click_count_waits_and_does_not_jump_to_next_slide() {
+        let mut app = standalone_ppt_app(1, 0, None, 10);
+        assert!(app.operator_runtime_standalone_nav(1));
+        let ppt = app.operator_runtime.ppt.as_ref().unwrap();
+        assert!(ppt.desired.is_none() && ppt.queued.is_empty());
+        assert_eq!(ppt.slide, Some(1));
+        {
+            let ppt = app.operator_runtime.ppt.as_mut().unwrap();
+            ppt.click_count = Some(0);
+            ppt.animation_slide = Some(1);
+        }
+        app.operator_runtime_tick(Instant::now());
+        let ppt = app.operator_runtime.ppt.as_ref().unwrap();
+        assert!(ppt.desired.is_some());
+        let target = ppt.desired.unwrap();
+        assert_eq!(target.slide, 2, "после подтверждения ClickCount");
+        assert_eq!(target.click, Some(0));
+    }
+
+    #[test]
+    fn telemetry_order_allows_10_to_3_and_rejects_late_click_10() {
+        let mut app = standalone_ppt_app(10, 0, Some(0), 10);
+        app.operator_runtime.ppt.as_mut().unwrap().animation_slide = Some(10);
+        assert!(app.operator_runtime_on_ppt_event(40, &ppt::PptEvent::Telemetry(100)));
+        assert!(app.operator_runtime_on_ppt_event(40, &ppt::PptEvent::Click {
+            slide: 10,
+            click_index: Some(0),
+            click_count: Some(0),
+        }));
+        assert!(app.operator_runtime_on_ppt_event(40, &ppt::PptEvent::Telemetry(200)));
+        assert!(app.operator_runtime_on_ppt_event(40, &ppt::PptEvent::Pos(3, 10)));
+        assert!(app.operator_runtime_on_ppt_event(40, &ppt::PptEvent::Telemetry(201)));
+        assert!(app.operator_runtime_on_ppt_event(40, &ppt::PptEvent::Click {
+            slide: 3,
+            click_index: Some(0),
+            click_count: Some(0),
+        }));
+        assert_eq!(app.operator_runtime.ppt.as_ref().unwrap().slide, Some(3));
+        // Поздний Click слайда 10 имеет старый номер события, хотя номер
+        // слайда больше текущего.
+        assert!(app.operator_runtime_on_ppt_event(40, &ppt::PptEvent::Telemetry(150)));
+        assert!(app.operator_runtime_on_ppt_event(40, &ppt::PptEvent::Click {
+            slide: 10,
+            click_index: Some(2),
+            click_count: Some(2),
+        }));
+        let ppt = app.operator_runtime.ppt.as_ref().unwrap();
+        assert_eq!(ppt.slide, Some(3));
+        assert_eq!(ppt.click, Some(0));
     }
 
     #[test]

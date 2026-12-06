@@ -16,6 +16,10 @@ pub enum PptEvent {
     /// Управляемый PowerPoint заменил окно показа. Runtime должен обновить
     /// сохранённый HWND, но это не новый показ и не повторный Reveal.
     WindowChanged { old: isize, hwnd: isize },
+    /// Внутренний монотонный номер COM-телеметрии. Идёт непосредственно перед
+    /// Pos/Click и позволяет отбросить устаревшее событие независимо от номера
+    /// слайда (законный переход 10 → 3 не считается устаревшим).
+    Telemetry(u64),
     /// Текущий слайд (с единицы) и всего слайдов.
     Pos(usize, usize),
     /// 6.7.2: текущий шаг обычных анимаций и их количество на слайде.
@@ -3688,6 +3692,7 @@ mod bridge {
         sdir: Option<PathBuf>,
         last_pos: Option<(usize, usize)>,
         last_click: Option<(usize, Option<i32>, Option<i32>)>,
+        telemetry_seq: u64,
         /// Окна показа, существовавшие до `Run` текущего документа. Нужны,
         /// чтобы fallback не принял чужое окно того же процесса PowerPoint.
         pre_run_windows: Vec<isize>,
@@ -3738,6 +3743,7 @@ mod bridge {
                 sdir: None,
                 last_pos: None,
                 last_click: None,
+                telemetry_seq: 0,
                 pre_run_windows: Vec::new(),
                 preview: None,
                 preview_generation: 0,
@@ -3873,6 +3879,13 @@ mod bridge {
         /// подтверждение должно нести исходный `gen`, чтобы координатор его отбросил.
         fn emit_for(&self, gen: u64, ev: PptEvent) {
             (self.ctx.on_event)(gen, ev);
+        }
+
+        /// Номер события телеметрии. Идёт перед Pos/Click в той же очереди.
+        fn emit_telemetry(&mut self) {
+            self.telemetry_seq = self.telemetry_seq.wrapping_add(1).max(1);
+            let seq = self.telemetry_seq;
+            self.emit_for(self.sid, PptEvent::Telemetry(seq));
         }
 
         /// Только активное поколение моста имеет право менять общие флаги.
@@ -4523,6 +4536,7 @@ mod bridge {
                 let (click_index, click_count) = Self::click_state(&view);
                 if slide > 0 {
                     self.last_click = Some((slide, click_index, click_count));
+                    self.emit_telemetry();
                     self.emit(PptEvent::Click {
                         slide,
                         click_index,
@@ -5509,11 +5523,13 @@ mod bridge {
             // Ответ на опрос обычно тот же — без изменений GUI не будим.
             if self.last_pos != Some((cur, self.total)) {
                 self.last_pos = Some((cur, self.total));
+                self.emit_telemetry();
                 self.emit(PptEvent::Pos(cur, self.total));
             }
             let (click_index, click_count) = Self::click_state(&view);
             if self.last_click != Some((cur, click_index, click_count)) {
                 self.last_click = Some((cur, click_index, click_count));
+                self.emit_telemetry();
                 self.emit(PptEvent::Click {
                     slide: cur,
                     click_index,

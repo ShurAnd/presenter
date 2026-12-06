@@ -468,6 +468,7 @@ fn visible_powerpoint_windows(pid: u32) -> Vec<String> {
 
 fn event_label(event: &PptEvent) -> &'static str {
     match event {
+        PptEvent::Telemetry(_) => "Telemetry",
         PptEvent::Ready(..) => "Ready",
         PptEvent::WindowChanged { .. } => "WindowChanged",
         PptEvent::Pos(..) => "Pos",
