@@ -623,6 +623,44 @@ fn video_participant_state(participant: &ParticipantView) -> Option<VideoPhase> 
         .or_else(|| (participant.phase == PresentationPhase::Preparing).then_some(VideoPhase::Preparing))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoRoute {
+    LocalOperator,
+    Fleet,
+}
+
+fn video_route(group_active: bool, standalone: bool, has_operator_video: bool) -> VideoRoute {
+    if !group_active && standalone && has_operator_video {
+        VideoRoute::LocalOperator
+    } else {
+        VideoRoute::Fleet
+    }
+}
+
+fn video_space_control(phase: VideoPhase) -> Option<VideoControl> {
+    match phase {
+        VideoPhase::Preparing
+        | VideoPhase::Ready
+        | VideoPhase::Stopped
+        | VideoPhase::Ended => Some(VideoControl::Start),
+        VideoPhase::Playing => Some(VideoControl::Pause),
+        VideoPhase::Paused => Some(VideoControl::Resume),
+        VideoPhase::Closing | VideoPhase::Closed | VideoPhase::Failed => None,
+    }
+}
+
+fn video_control_label(control: VideoControl) -> &'static str {
+    match control {
+        VideoControl::Start => "Start",
+        VideoControl::Pause => "Pause",
+        VideoControl::Resume => "Resume",
+        VideoControl::Stop => "Stop",
+        VideoControl::Restart => "Restart",
+        VideoControl::SetMuted(true) => "Mute",
+        VideoControl::SetMuted(false) => "Unmute",
+    }
+}
+
 fn video_phase_label(state: VideoPhase) -> &'static str {
     match state {
         VideoPhase::Preparing => "Подготовка",
@@ -1741,7 +1779,8 @@ impl App {
                         GRAY,
                         132.0,
                         self.cfg.operator_show_material
-                            && (group.is_some() || runtime_present),
+                            && (group.is_some() || runtime_present)
+                            && !self.operator_runtime.visibility_busy(),
                     )
                 })
                 .inner
@@ -1942,7 +1981,13 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             if ui
                 .add_enabled(
-                    matches!(phase, VideoPhase::Ready | VideoPhase::Stopped | VideoPhase::Ended),
+                    matches!(
+                        phase,
+                        VideoPhase::Preparing
+                            | VideoPhase::Ready
+                            | VideoPhase::Stopped
+                            | VideoPhase::Ended
+                    ),
                     cbutton("Старт", GREEN),
                 )
                 .clicked()
@@ -3577,14 +3622,61 @@ impl App {
             });
     }
 
-    fn operator_video_control(
+    pub(crate) fn operator_video_control(
         &mut self,
         control: VideoControl,
         agent_id: Option<&str>
     ) {
+        // C. Самостоятельный показ: Fleet не требуется и не должен быть
+        // обязательным предварительным условием локальной команды.
+        if agent_id.is_none()
+            && video_route(
+                self.show_control.active().is_some(),
+                self.operator_runtime.standalone,
+                self.operator_runtime.video.is_some(),
+            ) == VideoRoute::LocalOperator
+        {
+            self.operator_runtime_video_control(control);
+            self.ui.status = format!("Видео оператора: {}", video_control_label(control));
+            jlog!(
+                "[OperatorRuntime] OPERATOR_VIDEO_INTENT_ROUTED context=standalone source=controls command={:?}",
+                control
+            );
+            return;
+        }
+        // A/B. Активная группа: Agent и, при наличии, операторский runtime.
         if let Err(error) = self.fleet_video_control(control, agent_id) {
             self.ui.status = error;
         }
+    }
+
+    /// Одно намерение Space из активного окна/главного Controller. Возвращает
+    /// false, если видео ещё не готово или состояние не допускает команду.
+    pub(crate) fn operator_video_space_intent(&mut self, source: &str) -> bool {
+        let Some(phase) = self.operator_runtime.video.as_ref().map(|video| video.phase) else {
+            return false;
+        };
+        let Some(control) = video_space_control(phase) else {
+            return false;
+        };
+        if phase == VideoPhase::Preparing {
+            // Существующий pending_control сохранит намерение до Ready.
+            self.operator_video_control(control, None);
+            jlog!(
+                "[OperatorRuntime] OPERATOR_VIDEO_KEY_SPACE source={source} phase=preparing command=start pending"
+            );
+            return true;
+        }
+        let context = if self.show_control.active().is_some() {
+            "group"
+        } else {
+            "standalone"
+        };
+        jlog!(
+            "[OperatorRuntime] OPERATOR_VIDEO_KEY_SPACE source={source} context={context} phase={phase:?} command={control:?}"
+        );
+        self.operator_video_control(control, None);
+        true
     }
 
     fn operator_video_compact(
@@ -5663,6 +5755,27 @@ mod tests {
             participant.video.as_ref().unwrap().mute_error.as_deref(),
             Some("engine mute failed")
         );
+    }
+
+    #[test]
+    fn standalone_video_routes_locally_without_fleet() {
+        assert_eq!(video_route(false, true, true), VideoRoute::LocalOperator);
+        assert_eq!(video_route(false, true, false), VideoRoute::Fleet);
+        assert_eq!(video_route(true, true, true), VideoRoute::Fleet);
+        assert_eq!(video_route(true, false, false), VideoRoute::Fleet);
+    }
+
+    #[test]
+    fn video_space_maps_ready_playing_paused_and_edges() {
+        assert_eq!(video_space_control(VideoPhase::Preparing), Some(VideoControl::Start));
+        assert_eq!(video_space_control(VideoPhase::Ready), Some(VideoControl::Start));
+        assert_eq!(video_space_control(VideoPhase::Playing), Some(VideoControl::Pause));
+        assert_eq!(video_space_control(VideoPhase::Paused), Some(VideoControl::Resume));
+        assert_eq!(video_space_control(VideoPhase::Stopped), Some(VideoControl::Start));
+        assert_eq!(video_space_control(VideoPhase::Ended), Some(VideoControl::Start));
+        for phase in [VideoPhase::Closing, VideoPhase::Closed, VideoPhase::Failed] {
+            assert_eq!(video_space_control(phase), None, "{phase:?}");
+        }
     }
 
     #[test]

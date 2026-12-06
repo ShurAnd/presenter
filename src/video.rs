@@ -35,6 +35,8 @@ pub enum VideoEvent {
     Stopped,
     /// Подтверждение фактического состояния звука после SetMuted.
     Mute { desired: bool, confirmed: Option<bool>, error: Option<String> },
+    /// Одно физическое нажатие Space в активном операторском окне видео.
+    KeySpace,
     /// Worker действительно освободил окно, движок и файловые ресурсы.
     Closed,
     Error(String),
@@ -814,10 +816,26 @@ mod win {
     /// Окно операторского видео. Оно не участвует в паре «сцена — показ» и
     /// ведёт себя как обычное оконное приложение.
     static OPERATOR_VIDEO_HWND: AtomicIsize = AtomicIsize::new(0);
+    const WM_VIDEO_SPACE: u32 = WM_APP + 0x51;
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         let operator = OPERATOR_VIDEO_HWND.load(Ordering::SeqCst) == hwnd.0 as isize;
         match msg {
+            // Одно физическое нажатие; autorepeat Windows (бит 30 lParam) и
+            // key-up игнорируются. Состояние плеера здесь не меняется.
+            WM_KEYDOWN
+                if operator
+                    && w.0 == 0x20
+                    && (l.0 & (1 << 30)) == 0 =>
+            {
+                let _ = PostThreadMessageW(
+                    GetCurrentThreadId(),
+                    WM_VIDEO_SPACE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                LRESULT(0)
+            }
             // В показе курсор над видео не показываем; в операторском окне
             // курсор обычный, чтобы окном можно было пользоваться.
             WM_SETCURSOR if !operator => {
@@ -1063,6 +1081,10 @@ mod win {
         let mut ticks = 0u32;
         let mut msg = MSG::default();
         'outer: while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.is_invalid() && msg.message == WM_VIDEO_SPACE {
+                on_event(VideoEvent::KeySpace);
+                continue;
+            }
             if msg.hwnd.is_invalid() && msg.message == WM_APP {
                 while let Ok(c) = rx.try_recv() {
                     match c {

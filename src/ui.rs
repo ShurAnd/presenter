@@ -1461,6 +1461,13 @@ impl App {
                     active.kind.is_some_and(material::MaterialKind::supports_navigation)
                 });
             self.handle_presentation_arrows(ctx);
+            if self.show_control.active().is_none()
+                && self.operator_runtime.standalone
+                && self.operator_runtime.video.is_some()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+            {
+                self.operator_video_space_intent("controller");
+            }
             for cmd in nav_keys(ctx, view, group_active) {
                 match cmd {
                     Cmd::Open { id } if self.mode == crate::fleet::AppMode::Controller => {

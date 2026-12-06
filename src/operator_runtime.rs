@@ -20,9 +20,33 @@ const OPERATOR_PPT_MAX_CORRECTIONS: u32 = 12;
 const OPERATOR_PPT_CORRECTION_BUDGET: Duration = Duration::from_secs(12);
 const OPERATOR_MAX_SEQUENCE: usize = 32;
 const OPERATOR_VISIBILITY_RETRY: Duration = Duration::from_millis(400);
+const OPERATOR_VISIBILITY_MAX_BACKOFF: Duration = Duration::from_secs(8);
+const OPERATOR_VISIBILITY_MAX_FAILURES: u32 = 6;
 const OPERATOR_VISIBILITY_RECHECK: Duration = Duration::from_millis(650);
 const OPERATOR_LOCAL_INTENT_STABLE: Duration = Duration::from_millis(600);
 const OPERATOR_UNKNOWN_CLICK_WAIT: Duration = Duration::from_secs(3);
+
+fn pdf_page_step(page: u32, total: Option<u32>, direction: i32) -> Option<u32> {
+    if direction > 0 {
+        let next = page.saturating_add(1);
+        if total.is_some_and(|total| next > total) {
+            None
+        } else {
+            Some(next)
+        }
+    } else if page > 1 {
+        Some(page - 1)
+    } else {
+        None
+    }
+}
+
+fn visibility_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(5);
+    OPERATOR_VISIBILITY_RETRY
+        .saturating_mul(1u32 << shift)
+        .min(OPERATOR_VISIBILITY_MAX_BACKOFF)
+}
 const OPERATOR_PDF_RENDER_VERSION: u32 = crate::preview::PREVIEW_CACHE_VERSION;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,8 +339,14 @@ pub(crate) struct OperatorRuntime {
     pub(crate) nav_problem: Option<&'static str>,
     visibility_seq: u64,
     visibility_pending: Option<(u64, bool)>,
+    visibility_pending_since: Option<Instant>,
     visibility_retry_at: Option<Instant>,
     last_visibility_reassert: Option<Instant>,
+    /// Последнее запрошенное направление видимости. При ошибке оно остаётся
+    /// намерением для повтора, а не превращается в противоположное действие.
+    visibility_target: Option<bool>,
+    visibility_failures: u32,
+    visibility_exhausted: bool,
     pub(crate) visibility_confirmed: Option<bool>,
 }
 
@@ -357,8 +387,12 @@ impl Default for OperatorRuntime {
             nav_problem: None,
             visibility_seq: 0,
             visibility_pending: None,
+            visibility_pending_since: None,
             visibility_retry_at: None,
             last_visibility_reassert: None,
+            visibility_target: None,
+            visibility_failures: 0,
+            visibility_exhausted: false,
             visibility_confirmed: None,
         }
     }
@@ -399,11 +433,31 @@ impl OperatorRuntime {
                 .is_some_and(|closing| closing.video.as_ref().is_some_and(|video| video.gen == gen))
     }
 
+    pub(crate) fn visibility_busy(&self) -> bool {
+        self.visibility_pending.is_some()
+    }
+
     pub(crate) fn button_label(&self) -> &'static str {
+        if self.state == OperatorRuntimeState::Failed {
+            return "Восстановить";
+        }
+        if self.ppt.is_some() {
+            // Для PowerPoint подпись отражает последнее подтверждённое
+            // фактическое состояние. Ошибка Hide не должна выдаваться за
+            // успешное скрытие и превращать кнопку в «Показать».
+            if let Some((_, target)) = self.visibility_pending {
+                return if target { "Показать…" } else { "Скрыть…" };
+            }
+            if let Some(confirmed) = self.visibility_confirmed {
+                return if confirmed { "Скрыть" } else { "Показать" };
+            }
+            if let Some(target) = self.visibility_target {
+                return if target { "Показать" } else { "Скрыть" };
+            }
+        }
         match self.state {
             OperatorRuntimeState::Hidden => "Показать",
             OperatorRuntimeState::Visible | OperatorRuntimeState::Opening => "Скрыть",
-            OperatorRuntimeState::Failed => "Восстановить",
             _ if self.closed_by_user => "Открыть у оператора",
             _ => "Открыть у оператора",
         }
@@ -602,6 +656,55 @@ impl App {
         );
     }
 
+    /// Следующее явное намерение видимости. Для PowerPoint основа — последнее
+    /// подтверждённое состояние; при ошибке повторяется то же направление, а не
+    /// противоположное. Для PDF/видео/изображения используется политика/state.
+    fn operator_runtime_next_visibility_target(&self) -> bool {
+        if self.operator_runtime.ppt.is_some() {
+            if let Some(confirmed) = self.operator_runtime.visibility_confirmed {
+                return !confirmed;
+            }
+            if let Some(target) = self.operator_runtime.visibility_target {
+                return target;
+            }
+        }
+        self.operator_runtime.state == OperatorRuntimeState::Hidden
+    }
+
+    fn operator_runtime_request_visibility(&mut self, visible: bool, source: &str) {
+        self.operator_runtime.visible = visible;
+        self.operator_runtime.visibility_policy_hidden = !visible;
+        self.operator_runtime.visibility_target = Some(visible);
+        self.operator_runtime.visibility_pending = None;
+        self.operator_runtime.visibility_pending_since = None;
+        self.operator_runtime.visibility_retry_at = None;
+        self.operator_runtime.visibility_failures = 0;
+        self.operator_runtime.visibility_exhausted = false;
+        self.operator_runtime.last_visibility_reassert = None;
+        self.operator_runtime.state = if visible {
+            if self.operator_runtime.has_backend() {
+                OperatorRuntimeState::Visible
+            } else {
+                OperatorRuntimeState::Opening
+            }
+        } else {
+            OperatorRuntimeState::Hidden
+        };
+        self.operator_runtime_apply_visibility(visible);
+        // Постановка в очередь не подтверждает результат; подпись успеха
+        // появится только после VisibilityConfirmed.
+        self.ui.status = if visible {
+            "Показ окна оператора…".into()
+        } else {
+            "Скрытие окна оператора…".into()
+        };
+        jlog!(
+            "[OperatorRuntime] OPERATOR_VISIBILITY_REQUESTED gen={} visible={} source={source}",
+            self.operator_runtime.generation,
+            visible
+        );
+    }
+
     pub(crate) fn operator_runtime_toggle_visibility(&mut self) {
         if self.show_control.active().is_none()
             && self.operator_runtime.standalone
@@ -612,25 +715,8 @@ impl App {
                     | OperatorRuntimeState::Hidden
             )
         {
-            let visible = self.operator_runtime.state == OperatorRuntimeState::Hidden;
-            self.operator_runtime.visible = visible;
-            self.operator_runtime.visibility_policy_hidden = !visible;
-            self.operator_runtime.state = if visible {
-                OperatorRuntimeState::Visible
-            } else {
-                OperatorRuntimeState::Hidden
-            };
-            self.operator_runtime.visibility_pending = None;
-            self.operator_runtime.visibility_retry_at = None;
-            self.operator_runtime.last_visibility_reassert = None;
-            self.operator_runtime_apply_visibility(visible);
-            // Пока VisibilityConfirmed не получен, это только запрошенное
-            // намерение, а не подтверждённое состояние окна.
-            self.ui.status = if visible {
-                "Показ окна оператора…".into()
-            } else {
-                "Скрытие окна оператора…".into()
-            };
+            let visible = self.operator_runtime_next_visibility_target();
+            self.operator_runtime_request_visibility(visible, "standalone_button");
             return;
         }
         if self.show_control.active().is_none() {
@@ -651,32 +737,12 @@ impl App {
             return;
         }
         match self.operator_runtime.state {
-            OperatorRuntimeState::Visible | OperatorRuntimeState::Opening => {
-                self.operator_runtime.visible = false;
-                self.operator_runtime.visibility_policy_hidden = true;
-                self.operator_runtime.state = OperatorRuntimeState::Hidden;
-                self.operator_runtime.visibility_pending = None;
-                self.operator_runtime.visibility_retry_at = None;
-                self.operator_runtime.last_visibility_reassert = None;
-                self.operator_runtime_apply_visibility(false);
-                self.ui.status = "Скрытие окна оператора…".into();
-                jlog!("[OperatorRuntime] OPERATOR_WINDOW_HIDDEN source=button");
-            }
-            OperatorRuntimeState::Hidden => {
-                self.operator_runtime.visible = true;
-                self.operator_runtime.visibility_policy_hidden = false;
-                self.operator_runtime.state = if self.operator_runtime.has_backend() {
-                    OperatorRuntimeState::Visible
-                } else {
-                    OperatorRuntimeState::Opening
-                };
-                self.operator_runtime.visibility_pending = None;
-                self.operator_runtime.visibility_retry_at = None;
-                self.operator_runtime.last_visibility_reassert = None;
-                self.operator_runtime_apply_visibility(true);
-                self.operator_runtime_check_lost_window();
-                self.ui.status = "Показ окна оператора…".into();
-                jlog!("[OperatorRuntime] OPERATOR_WINDOW_SHOWN source=button");
+            OperatorRuntimeState::Visible | OperatorRuntimeState::Opening | OperatorRuntimeState::Hidden => {
+                let visible = self.operator_runtime_next_visibility_target();
+                self.operator_runtime_request_visibility(visible, "group_button");
+                if visible {
+                    self.operator_runtime_check_lost_window();
+                }
             }
             OperatorRuntimeState::Failed
             | OperatorRuntimeState::Idle
@@ -819,8 +885,12 @@ impl App {
         self.operator_runtime.last_telemetry_seq = 0;
         self.operator_runtime.telemetry_seen = false;
         self.operator_runtime.visibility_pending = None;
+        self.operator_runtime.visibility_pending_since = None;
         self.operator_runtime.visibility_retry_at = None;
         self.operator_runtime.last_visibility_reassert = None;
+        self.operator_runtime.visibility_target = None;
+        self.operator_runtime.visibility_failures = 0;
+        self.operator_runtime.visibility_exhausted = false;
         self.operator_runtime.visibility_confirmed = None;
         jlog!(
             "[OperatorRuntime] OPERATOR_RUNTIME_OPEN format={:?} group={} sha={} path={}",
@@ -1219,7 +1289,13 @@ impl App {
             // операцию; повторная сверка выполнится после подтверждения.
             return;
         }
+        if self.operator_runtime.visibility_exhausted {
+            // Серия безрезультатных обнаружений исчерпана. Ждём явного
+            // действия, WindowChanged/Ready или нового поколения.
+            return;
+        }
         let visible = self.operator_runtime.visible;
+        self.operator_runtime.visibility_target = Some(visible);
         let mut lost = None;
         let mut requested = None;
         if let Some(ppt) = self.operator_runtime.ppt.as_ref() {
@@ -1244,6 +1320,7 @@ impl App {
         }
         if let Some(request) = requested {
             self.operator_runtime.visibility_pending = Some(request);
+            self.operator_runtime.visibility_pending_since = Some(Instant::now());
         }
         if let Some((gen, error)) = lost {
             // Неподтверждённая операция видимости сама по себе не доказывает
@@ -1259,15 +1336,29 @@ impl App {
                     &format!("окно PowerPoint действительно потеряно: {error}"),
                 );
             } else {
+                self.operator_runtime.visibility_failures =
+                    self.operator_runtime.visibility_failures.saturating_add(1);
+                let failures = self.operator_runtime.visibility_failures;
+                let backoff = visibility_backoff(failures);
                 self.operator_runtime.error =
                     Some(format!("операция видимости не подтверждена: {error}"));
-                self.operator_runtime.visibility_retry_at =
-                    Some(Instant::now() + OPERATOR_VISIBILITY_RETRY);
-                jlog!(
-                    "[OperatorRuntime] OPERATOR_VISIBILITY_DEFERRED gen={gen} hwnd={:#x} desired={} reason={error}",
-                    self.operator_runtime.ppt.as_ref().map_or(0, |ppt| ppt.hwnd),
-                    visible
-                );
+                self.operator_runtime.visibility_retry_at = Some(Instant::now() + backoff);
+                self.operator_runtime.visibility_confirmed = None;
+                if failures >= OPERATOR_VISIBILITY_MAX_FAILURES {
+                    self.operator_runtime.visibility_exhausted = true;
+                    jlog!(
+                        "[OperatorRuntime] OPERATOR_VISIBILITY_EXHAUSTED gen={gen} hwnd={:#x} desired={} failures={failures} reason={error}",
+                        self.operator_runtime.ppt.as_ref().map_or(0, |ppt| ppt.hwnd),
+                        visible
+                    );
+                } else {
+                    jlog!(
+                        "[OperatorRuntime] OPERATOR_VISIBILITY_UNCONFIRMED gen={gen} hwnd={:#x} desired={} failures={failures} backoff_ms={} reason={error}",
+                        self.operator_runtime.ppt.as_ref().map_or(0, |ppt| ppt.hwnd),
+                        visible,
+                        backoff.as_millis()
+                    );
+                }
             }
         }
         if let Some(video) = self.operator_runtime.video.as_ref() {
@@ -1308,9 +1399,48 @@ impl App {
             if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                 ppt.hwnd = hwnd;
             }
+            self.operator_runtime.visibility_pending = None;
+            self.operator_runtime.visibility_pending_since = None;
+            self.operator_runtime.visibility_failures = 0;
+            self.operator_runtime.visibility_exhausted = false;
+            self.operator_runtime.visibility_retry_at = None;
+            self.operator_runtime.visibility_confirmed = None;
         }
         if lost {
             self.set_operator_window_lost(gen, "окно PowerPoint действительно потеряно");
+        }
+    }
+
+    /// Незавершённая операция видимости не должна навсегда блокировать
+    /// кнопку. Timeout не считается успехом: это такая же неподтверждённая
+    /// попытка с ограниченным backoff.
+    fn operator_runtime_poll_visibility(&mut self, now: Instant) {
+        let Some(since) = self.operator_runtime.visibility_pending_since else {
+            return;
+        };
+        if now.saturating_duration_since(since) < OPERATOR_PPT_REQUEST_TIMEOUT {
+            return;
+        }
+        self.operator_runtime.visibility_pending = None;
+        self.operator_runtime.visibility_pending_since = None;
+        self.operator_runtime.visibility_confirmed = None;
+        self.operator_runtime.visibility_failures =
+            self.operator_runtime.visibility_failures.saturating_add(1);
+        let failures = self.operator_runtime.visibility_failures;
+        let backoff = visibility_backoff(failures);
+        self.operator_runtime.visibility_retry_at = Some(now + backoff);
+        if failures >= OPERATOR_VISIBILITY_MAX_FAILURES {
+            self.operator_runtime.visibility_exhausted = true;
+            jlog!(
+                "[OperatorRuntime] OPERATOR_VISIBILITY_EXHAUSTED gen={} reason=timeout failures={failures}",
+                self.operator_runtime.generation
+            );
+        } else {
+            jlog!(
+                "[OperatorRuntime] OPERATOR_VISIBILITY_UNCONFIRMED gen={} reason=timeout failures={failures} backoff_ms={}",
+                self.operator_runtime.generation,
+                backoff.as_millis()
+            );
         }
     }
 
@@ -1326,6 +1456,7 @@ impl App {
                 | OperatorRuntimeState::Opening
         ) || self.operator_runtime.ppt.is_none()
             || self.operator_runtime.visibility_pending.is_some()
+            || self.operator_runtime.visibility_exhausted
         {
             return;
         }
@@ -1494,6 +1625,7 @@ impl App {
             self.ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
+        self.operator_runtime_poll_visibility(now);
         self.operator_runtime_visibility_guard(now);
         if self.operator_runtime.state == OperatorRuntimeState::Opening
             && now.duration_since(self.operator_runtime.opened_at) > OPERATOR_OPEN_TIMEOUT
@@ -1842,18 +1974,8 @@ impl App {
             }
             MaterialKind::Pdf => {
                 let Some(pdf) = self.operator_runtime.pdf.as_mut() else { return false };
-                let total = pdf.total;
-                let next = if direction > 0 {
-                    let next = pdf.page.saturating_add(1);
-                    if total.is_some_and(|total| next > total) {
-                        return false;
-                    }
-                    next
-                } else {
-                    if pdf.page <= 1 {
-                        return false;
-                    }
-                    pdf.page - 1
+                let Some(next) = pdf_page_step(pdf.page, pdf.total, direction) else {
+                    return false;
                 };
                 pdf.page = next;
                 pdf.requested = None;
@@ -2187,6 +2309,12 @@ impl App {
             if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                 ppt.hwnd = hwnd;
             }
+            self.operator_runtime.visibility_pending = None;
+            self.operator_runtime.visibility_pending_since = None;
+            self.operator_runtime.visibility_failures = 0;
+            self.operator_runtime.visibility_exhausted = false;
+            self.operator_runtime.visibility_retry_at = None;
+            self.operator_runtime.visibility_confirmed = None;
         }
         if self.operator_runtime.standalone {
             if let Some(slide) = slide {
@@ -2274,6 +2402,11 @@ impl App {
             ppt::PptEvent::Ready(total, hwnd) => {
                 self.operator_runtime.last_telemetry_seq = 0;
                 self.operator_runtime.telemetry_seen = false;
+                self.operator_runtime.visibility_pending = None;
+                self.operator_runtime.visibility_pending_since = None;
+                self.operator_runtime.visibility_failures = 0;
+                self.operator_runtime.visibility_exhausted = false;
+                self.operator_runtime.visibility_retry_at = None;
                 let visible = self.operator_runtime.visible;
                 let state = if visible {
                     OperatorRuntimeState::Visible
@@ -2404,6 +2537,12 @@ impl App {
                     if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                         ppt.hwnd = hwnd;
                     }
+                    self.operator_runtime.visibility_pending = None;
+                    self.operator_runtime.visibility_pending_since = None;
+                    self.operator_runtime.visibility_failures = 0;
+                    self.operator_runtime.visibility_exhausted = false;
+                    self.operator_runtime.visibility_retry_at = None;
+                    self.operator_runtime.visibility_confirmed = None;
                 }
                 if self.operator_runtime.standalone {
                     if let Some(slide) = slide {
@@ -2530,9 +2669,13 @@ impl App {
                     return true;
                 }
                 self.operator_runtime.visibility_pending = None;
+                self.operator_runtime.visibility_pending_since = None;
                 match result {
                     Ok(()) => {
                         self.operator_runtime.visibility_confirmed = Some(*visible);
+                        self.operator_runtime.visibility_target = Some(*visible);
+                        self.operator_runtime.visibility_failures = 0;
+                        self.operator_runtime.visibility_exhausted = false;
                         self.operator_runtime.visibility_retry_at = None;
                         self.operator_runtime.last_visibility_reassert = Some(now);
                         if self.operator_runtime.state != OperatorRuntimeState::Closing
@@ -2561,14 +2704,25 @@ impl App {
                         self.operator_runtime.error = Some(format!(
                             "видимость операторского окна не подтверждена: {error}"
                         ));
-                        self.operator_runtime.visibility_retry_at =
-                            Some(now + OPERATOR_VISIBILITY_RETRY);
+                        self.operator_runtime.visibility_failures =
+                            self.operator_runtime.visibility_failures.saturating_add(1);
+                        let failures = self.operator_runtime.visibility_failures;
+                        let backoff = visibility_backoff(failures);
+                        self.operator_runtime.visibility_retry_at = Some(now + backoff);
                         self.operator_runtime.visibility_confirmed = None;
-                        jlog!(
-                            "[OperatorRuntime] OPERATOR_VISIBILITY_RETRY gen={gen} request={request_id} desired={} actual={:?} error={error}",
-                            self.operator_runtime.visible,
-                            self.operator_runtime.visibility_confirmed
-                        );
+                        if failures >= OPERATOR_VISIBILITY_MAX_FAILURES {
+                            self.operator_runtime.visibility_exhausted = true;
+                            jlog!(
+                                "[OperatorRuntime] OPERATOR_VISIBILITY_EXHAUSTED gen={gen} request={request_id} desired={} failures={failures} error={error}",
+                                self.operator_runtime.visible
+                            );
+                        } else {
+                            jlog!(
+                                "[OperatorRuntime] OPERATOR_VISIBILITY_UNCONFIRMED gen={gen} request={request_id} desired={} failures={failures} backoff_ms={} error={error}",
+                                self.operator_runtime.visible,
+                                backoff.as_millis()
+                            );
+                        }
                     }
                 }
                 jlog!(
@@ -2582,6 +2736,12 @@ impl App {
                     // COM-операцию и принятую очередь.
                     ppt.hwnd = *hwnd;
                 }
+                self.operator_runtime.visibility_pending = None;
+                self.operator_runtime.visibility_pending_since = None;
+                self.operator_runtime.visibility_failures = 0;
+                self.operator_runtime.visibility_exhausted = false;
+                self.operator_runtime.visibility_retry_at = None;
+                self.operator_runtime.visibility_confirmed = None;
                 if *hwnd != 0
                     && matches!(
                         self.operator_runtime.state,
@@ -2965,6 +3125,7 @@ impl App {
         let mut closed = None;
         let mut failed = None;
         let mut mute_error = None;
+        let mut space_intent = false;
         match event {
             video::VideoEvent::Window(hwnd) => {
                 video.hwnd = (*hwnd != 0).then_some(*hwnd);
@@ -3016,6 +3177,9 @@ impl App {
                     mute_error = Some(format!("локальный звук: {error}"));
                 }
             }
+            video::VideoEvent::KeySpace => {
+                space_intent = true;
+            }
             video::VideoEvent::Closed => {
                 closed = Some("video_closed");
             }
@@ -3033,6 +3197,9 @@ impl App {
             };
             self.operator_runtime.error = None;
         }
+        if space_intent && failed.is_none() && closed.is_none() {
+            self.operator_video_space_intent("video_window");
+        }
         if let Some(error) = mute_error {
             self.operator_runtime.error = Some(error);
         }
@@ -3042,14 +3209,20 @@ impl App {
             self.operator_runtime.video = None;
             jlog!("[OperatorRuntime] OPERATOR_RUNTIME_FAILED gen={gen} reason={error}");
         } else if let Some(reason) = closed {
+            let standalone = self.operator_runtime.standalone;
             self.operator_runtime.video = None;
             self.operator_runtime.state = OperatorRuntimeState::Idle;
             self.operator_runtime.closed_by_user = true;
             self.operator_runtime.material = None;
             self.operator_runtime.standalone = false;
-            self.operator_runtime.notice =
-                Some("Окно видео закрыто; группа продолжает работу".into());
-            jlog!("[OperatorRuntime] OPERATOR_RUNTIME_CLOSED gen={gen} reason={reason}");
+            self.operator_runtime.notice = Some(if standalone {
+                "Самостоятельный видеопоказ завершён".into()
+            } else {
+                "Окно видео закрыто; группа продолжает работу".into()
+            });
+            jlog!(
+                "[OperatorRuntime] OPERATOR_RUNTIME_CLOSED gen={gen} reason={reason} standalone={standalone}"
+            );
         }
         true
     }
@@ -3185,6 +3358,31 @@ impl App {
                     user_close = true;
                     return;
                 }
+                // Клавиши приходят непосредственно в активный дочерний viewport.
+                // Двойной обработки нет: главное окно получает только свои события.
+                if self.cfg.keyboard {
+                    if let Some(direction) = crate::ui::consume_presentation_arrow(ctx) {
+                        let standalone = self.operator_runtime.standalone;
+                        let before = self
+                            .operator_runtime
+                            .pdf
+                            .as_ref()
+                            .map_or(1, |pdf| pdf.page.max(1));
+                        if direction < 0 {
+                            self.presentation_prev();
+                        } else {
+                            self.presentation_next();
+                        }
+                        let page = self
+                            .operator_runtime
+                            .pdf
+                            .as_ref()
+                            .map_or(before, |pdf| pdf.page.max(1));
+                        jlog!(
+                            "[OperatorRuntime] OPERATOR_PDF_KEY_NAV source=viewport direction={direction} standalone={standalone} page={page}"
+                        );
+                    }
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(egui::Color32::BLACK))
                     .show(ctx, |ui| match material.kind {
@@ -3197,6 +3395,7 @@ impl App {
         self.operator_runtime.positioned = true;
         self.operator_runtime.viewport_open = true;
         if user_close {
+            let standalone = self.operator_runtime.standalone;
             if let Some(mut pdf) = self.operator_runtime.pdf.take() {
                 let request = pdf.request_seq.wrapping_add(1).max(1);
                 let _ = pdf.preview.close(pdf.gen, request);
@@ -3207,8 +3406,14 @@ impl App {
             self.operator_runtime.material = None;
             self.operator_runtime.standalone = false;
             self.operator_runtime.viewport_open = false;
-            self.ui.status = "Окно оператора закрыто; групповой показ продолжается".into();
-            jlog!("[OperatorRuntime] OPERATOR_RUNTIME_CLOSED reason=user_close format=pdf_image");
+            if standalone {
+                self.ui.status = "Самостоятельный показ завершён".into();
+            } else {
+                self.ui.status = "Окно оператора закрыто; групповой показ продолжается".into();
+            }
+            jlog!(
+                "[OperatorRuntime] OPERATOR_RUNTIME_CLOSED reason=user_close format=pdf_image standalone={standalone}"
+            );
         }
     }
 
@@ -4029,6 +4234,73 @@ mod tests {
         assert_eq!(runtime.button_label(), "Открыть у оператора");
         runtime.state = OperatorRuntimeState::Failed;
         assert_eq!(runtime.button_label(), "Восстановить");
+    }
+
+    #[test]
+    fn pdf_page_step_respects_both_edges_and_unknown_total() {
+        assert_eq!(pdf_page_step(1, Some(3), -1), None);
+        assert_eq!(pdf_page_step(1, Some(3), 1), Some(2));
+        assert_eq!(pdf_page_step(3, Some(3), 1), None);
+        assert_eq!(pdf_page_step(3, Some(3), -1), Some(2));
+        assert_eq!(pdf_page_step(2, None, 1), Some(3));
+        assert_eq!(pdf_page_step(2, None, -1), Some(1));
+    }
+
+    #[test]
+    fn visibility_button_uses_confirmed_state_and_backoff_is_bounded() {
+        let mut runtime = OperatorRuntime::default();
+        runtime.ppt = Some(ppt_flow(1, 0, Some(2)));
+        assert_eq!(visibility_backoff(1), Duration::from_millis(400));
+        assert_eq!(visibility_backoff(2), Duration::from_millis(800));
+        assert_eq!(visibility_backoff(8), OPERATOR_VISIBILITY_MAX_BACKOFF);
+        runtime.visibility_confirmed = Some(true);
+        assert_eq!(runtime.button_label(), "Скрыть");
+        runtime.visibility_confirmed = Some(false);
+        assert_eq!(runtime.button_label(), "Показать");
+        runtime.visibility_confirmed = None;
+        runtime.visibility_target = Some(false);
+        assert_eq!(
+            runtime.button_label(),
+            "Скрыть",
+            "ошибка Hide не превращает кнопку в Показать"
+        );
+        runtime.visibility_pending = Some((3, false));
+        assert_eq!(runtime.button_label(), "Скрыть…");
+        runtime.visibility_pending = Some((4, true));
+        assert_eq!(runtime.button_label(), "Показать…");
+    }
+
+    #[test]
+    fn repeated_visibility_failures_exhaust_without_fake_button_state() {
+        let mut app = standalone_ppt_app(1, 0, Some(2), 10);
+        app.operator_runtime.visible = false;
+        app.operator_runtime.visibility_policy_hidden = true;
+        app.operator_runtime.visibility_target = Some(false);
+        app.operator_runtime.state = OperatorRuntimeState::Hidden;
+        for request in 1..=OPERATOR_VISIBILITY_MAX_FAILURES {
+            app.operator_runtime.visibility_pending = Some((u64::from(request), false));
+            assert!(app.operator_runtime_on_ppt_event(
+                40,
+                &ppt::PptEvent::VisibilityConfirmed {
+                    request_id: u64::from(request),
+                    generation: 40,
+                    visible: false,
+                    result: Err("HWND не подтверждён".into()),
+                }
+            ));
+        }
+        assert!(app.operator_runtime.visibility_exhausted);
+        assert_eq!(
+            app.operator_runtime.button_label(),
+            "Скрыть",
+            "подпись не подтверждает несостоявшееся скрытие"
+        );
+        assert_ne!(app.operator_runtime.state, OperatorRuntimeState::Failed);
+        assert!(app.operator_runtime.ppt.is_some(), "runtime сохранён");
+        assert!(
+            app.operator_runtime.visibility_retry_at.is_some(),
+            "отложенная сверка не теряется"
+        );
     }
 
     #[test]
