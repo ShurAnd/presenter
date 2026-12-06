@@ -261,6 +261,38 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №6 FIX №6.5.4 устраняет физически подтверждённые дефекты
+  самостоятельного операторского показа. Причина недоступности HWND
+  подтверждена журналом: `SlideShowSettings.Run` не отдаёт `HWND` через
+  IDispatch (`DISP_E_MEMBERNOTFOUND`), а прежний fallback исключал
+  переиспользованные/pre-Run окна. Добавлен ограниченный обзор только окон
+  процесса PowerPoint (top-level и дочерних) со снимками PID/TID/класса/
+  заголовка/видимости/parent/owner/root/styles/rect, сравнением pre-Run и
+  post-Run, диагностикой `PPT_HWND_*` и выбором уникального окна. Оконный
+  `PPTFrameClass` с заголовком показа принимается и при переиспользованном
+  HWND; новый/изменившийся top-level `screenClass` — резервный кандидат;
+  preexisting неизменившийся/дочерний `screenClass`, чужой PID и равные
+  кандидаты не принимаются. COM-свойство HWND больше не обязательно.
+  Hide/Show подтверждается только `VisibilityConfirmed`; ошибка Hide не
+  переводит кнопку в «Показать», pending блокирует её на время подтверждения,
+  timeout 4 с и backoff 400 мс…8 с (6 попыток) ограничивают повторные
+  `OperatorVisibility`; runtime/позиция/очередь сохраняются. Принадлежащие
+  запущенному нами PowerPoint top-level `PPTFrameClass` (предварительный
+  запуск/редактор) скрываются после подтверждённого открытия/закрытия, кроме
+  show HWND и его родителей; Agent-сцена и Classic сохранены, чужой PowerPoint
+  не затрагивается. Left/Right обрабатываются непосредственно в активном PDF
+  viewport через общий маршрут; standalone-видео Start/Pause/Resume/Stop/
+  Restart идёт напрямую в `operator_runtime` без Fleet/фиктивной группы, Start
+  в Preparing сохраняется; Space из активного окна видео маршрутизируется в
+  общую видеокоманду (autorepeat игнорируется) без глобальных hooks. Сообщения
+  standalone PDF/изображения/видео больше не говорят о продолжающейся группе.
+  Unit-тесты пишут журнал в `%TEMP%\presentator-tests`, рабочий журнал не
+  смешивается. Версия 3.2.0, Fleet Protocol 4, `.fleet` 2 и
+  `.presentatorpack` v1 сохранены. Целевые проверки: **923 PASS, 25 ignored,
+  0 FAIL** без полного прогона. Release: **81 577 984 байт**, SHA-256
+  `FAC68DC3A72D8BD9764BCAA3D13D6C5C5B45038F6EE1FEB246C814653F62CFC6`,
+  дата 2026-12-06 20:24:12. Физическая приёмка — **SKIP**.
+  Подробности — `docs/design/STAGE8_11_FIX6_PROGRESS.md`.
 - Пакет №6 FIX №6.5.3 устраняет ложное «Окно оператора недоступно» и
   стабилизирует операторский PowerPoint: COM-идентичность едина для
   Open/Ready/Visibility/WindowChanged/Pos/Restore/Close/Recover, оконный

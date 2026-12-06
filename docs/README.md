@@ -112,7 +112,11 @@
   fallback managed HWND, последовательные намерения Next/Previous, атомарный
   снимок телеметрии Pos/Click, закрепление нижней панели Controller, очистка
   временных превью после подтверждённого shutdown, защита reparse points и
-  ограниченная политика зависшего Media Foundation ReadSample.
+  ограниченная политика зависшего Media Foundation ReadSample. FIX №6.5.4:
+  фактическое обнаружение окна PowerPoint при недоступном COM HWND,
+  подтверждаемые Hide/Show с backoff, скрытие служебной рамки PowerPoint у
+  оператора, Left/Right в PDF viewport, самостоятельное видеоуправление,
+  Space из окна видео и контекстные сообщения standalone.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
