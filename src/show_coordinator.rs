@@ -16,7 +16,9 @@ pub const LOCAL_TARGET: &str = "controller-local";
 /// намеренно не входит в participants.
 const OPERATOR_RUNTIME_ID: &str = "controller-operator-runtime";
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
-/// Операторская COM-команда не может ждать подтверждения бесконечно.
+/// Операторская команда ждёт GotoCompleted не бесконечно; timeout только
+/// диагностируется и не продвигает очередь.
+#[allow(dead_code)]
 const OPERATOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// После GotoCompleted запоздавший Pos на пути команды не считается вводом.
 const OPERATOR_COMPLETED_GRACE: Duration = Duration::from_millis(1_000);
@@ -824,6 +826,7 @@ fn normalize_animation_click(click: Option<i32>, count: Option<i32>) -> Option<i
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // модель операторского runtime сохранена для FIX №6.4; Controller её не создаёт
 pub struct OperatorRuntime {
     pub group_id: u64,
     pub show_id: u64,
@@ -2786,23 +2789,6 @@ impl ShowCoordinator {
         }
     }
 
-    /// Обновить идентификатор локального runtime перед восстановленным Open.
-    /// Новый runtime не должен совпасть с уже использованным поколением.
-    pub fn set_local_show_id(&mut self, show_id: u64) {
-        let Some(active) = self.active.as_mut() else { return };
-        if let Some(local) = active.participants.get_mut(LOCAL_TARGET) {
-            local.show_id = show_id;
-            local.actual_show_id = None;
-            local.current_position = None;
-            local.current_click = None;
-            local.current_click_count = None;
-            local.total_slides = None;
-            local.phase = PresentationPhase::Preparing;
-            local.pending = None;
-            local.inflight = None;
-        }
-    }
-
     pub fn request_display_mode(
         &mut self,
         agent_id: &str,
@@ -3827,22 +3813,6 @@ impl ShowCoordinator {
             operation.result = RestoreResult { outcome, detail: detail.clone() };
             jlog!("[ShowCoordinator] RESTORE_88 agent={agent_id} result={outcome:?} detail={detail}");
         }
-    }
-
-    pub fn note_restore(&mut self, agent_id: &str, detail: String) {
-        if let Some(operation) = self.restore_operations.get_mut(agent_id) {
-            if operation.result.outcome == RestoreOutcome::InProgress {
-                operation.result.detail = detail;
-            }
-        }
-    }
-
-    pub fn cancel_local_restore(&mut self, detail: String) {
-        if let Some(local) = self.active.as_mut().and_then(|active| active.participants.get_mut(LOCAL_TARGET)) {
-            local.pending = None;
-            local.inflight = None;
-        }
-        self.fail_restore(LOCAL_TARGET, RestoreOutcome::Impossible, detail);
     }
 
     pub fn restore_tick(&mut self, now: Instant) {
@@ -6260,6 +6230,7 @@ impl ShowCoordinator {
     /// установки базовой позиции, без обратного Goto локальному Controller.
     /// 8.10 FIX: операторский PowerPoint связан с активной группой, но не
     /// является её участником. Идентичность проверяется по group_id/show_id/SHA.
+    #[allow(dead_code)]
     pub fn note_operator_runtime(
         &mut self,
         group_id: u64,
@@ -6334,6 +6305,7 @@ impl ShowCoordinator {
         }
     }
 
+    #[allow(dead_code)]
     pub fn on_operator_position(
         &mut self,
         show_id: u64,
@@ -6470,6 +6442,7 @@ impl ShowCoordinator {
 
     /// Забрать отложенную команду операторскому runtime после поздней
     /// готовности. Уже отправленная команда ожидает подтверждения в expected.
+    #[allow(dead_code)]
     pub fn take_operator_command(&mut self, show_id: u64) -> Option<OperatorCommand> {
         let active = self.active.as_mut()?;
         let runtime = active.operator_runtime.as_mut()?;
@@ -6484,22 +6457,7 @@ impl ShowCoordinator {
         runtime.pending.take()
     }
 
-    /// Достиг ли операторский runtime текущей цели группы. Используется
-    /// подтверждением Restore, чтобы не выдавать открытие за готовую позицию.
-    pub fn operator_target_reached(&self, show_id: u64) -> bool {
-        let Some(active) = self.active.as_ref() else { return false };
-        let Some(runtime) = active.operator_runtime.as_ref() else { return false };
-        let Some(target) = active.target_slide.index() else { return false };
-        runtime.show_id == show_id
-            && runtime.phase == PresentationPhase::Shown
-            && runtime.current_slide == Some(target)
-            && operator_click_matches(
-                active.target_click,
-                runtime.current_click,
-                runtime.current_click_count,
-            )
-    }
-
+    #[allow(dead_code)]
     pub fn operator_has_expected(&self, show_id: u64) -> bool {
         self.active
             .as_ref()
@@ -6509,6 +6467,7 @@ impl ShowCoordinator {
 
     /// Подтвердить факт постановки команды в COM; expected отделяет её от
     /// запоздавших сообщений о старой позиции.
+    #[allow(dead_code)]
     pub fn operator_command_sent(&mut self, show_id: u64, command: &OperatorCommand) {
         let Some(active) = self.active.as_mut() else { return };
         let Some(runtime) = active.operator_runtime.as_mut() else { return };
@@ -6554,6 +6513,7 @@ impl ShowCoordinator {
         );
     }
 
+    #[allow(dead_code)]
     pub fn operator_command_failed(&mut self, show_id: u64, operation_id: u64) {
         let Some(active) = self.active.as_mut() else { return };
         let Some(runtime) = active.operator_runtime.as_mut() else { return };
@@ -6583,6 +6543,7 @@ impl ShowCoordinator {
     /// Асинхронный результат COM-перехода операторского runtime. Успешный
     /// GotoCompleted освобождает именно эту операцию: ждать Pos больше не нужно,
     /// а следующая команда не попадёт поверх незавершённой.
+    #[allow(dead_code)]
     pub fn on_operator_goto_result(
         &mut self,
         show_id: u64,
@@ -6736,6 +6697,7 @@ impl ShowCoordinator {
     /// timeout не считается подтверждением COM, но и не блокирует навигацию
     /// навсегда. Работающий COM-вызов не прерывается, а новая цель остаётся
     /// одной pending-командой.
+    #[allow(dead_code)]
     pub fn operator_command_timeout(&mut self, show_id: u64, now: Instant) -> Option<u64> {
         let active = self.active.as_mut()?;
         let runtime = active.operator_runtime.as_mut()?;
@@ -6757,6 +6719,7 @@ impl ShowCoordinator {
 
     /// Идёт ли операторская навигация: optional preview exports должны
     /// уступить COM-навигации, пока очередь не успокоилась.
+    #[allow(dead_code)]
     pub fn operator_navigation_busy(&self) -> bool {
         self.active
             .as_ref()
@@ -6772,6 +6735,7 @@ impl ShowCoordinator {
 
     /// Догнать актуальную цель группы после поздней готовности/Recovery.
     /// Не создаёт команду, если уже есть pending/expected или позиция совпала.
+    #[allow(dead_code)]
     pub fn ensure_operator_target(
         &mut self,
         show_id: u64,
@@ -6853,6 +6817,7 @@ impl ShowCoordinator {
     /// 8.10 FIX: навигация операторского runtime без участия Controller.
     /// Источник не получает обратную команду; удалённые участники получают
     /// только необходимое изменение цели.
+    #[allow(dead_code)]
     pub fn on_operator_navigation(
         &mut self,
         event: &LocalNavigationEvent,
@@ -7114,6 +7079,7 @@ impl ShowCoordinator {
         plan
     }
 
+    #[allow(dead_code)]
     pub fn on_local_position(
         &mut self,
         show_id: u64,

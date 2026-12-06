@@ -1605,6 +1605,30 @@ impl App {
             .iter()
             .filter(|participant| participant.agent_id != show_coordinator::LOCAL_TARGET)
             .collect();
+        let saved_retired: Vec<_> = saved
+            .retired
+            .iter()
+            .filter(|retired| retired.agent_id != show_coordinator::LOCAL_TARGET)
+            .collect();
+        if saved_participants.is_empty() && saved_retired.is_empty() {
+            // Старое мероприятие содержало только локальный показ Controller.
+            // Не подменяем его показом на всех подключённых Agent и не
+            // открываем локальное слайд-шоу: оператор запускает материал заново.
+            self.recovery_prompt = None;
+            self.recovery_load_error = None;
+            self.recovery_enabled = true;
+            self.recovery_finish_pending = false;
+            self.active_show_store.cancel_pending();
+            self.ui.status =
+                "В сохранённом мероприятии не было удалённых устройств; локальный показ не восстанавливается. Выберите Agent и запустите материал заново"
+                    .into();
+            jlog!(
+                "[FleetRecovery] LOCAL_ONLY_SKIPPED group={} material={}",
+                saved.group_id,
+                saved.material.name
+            );
+            return;
+        }
         let mut seeds = Vec::with_capacity(saved_participants.len());
         let mut modes = std::collections::BTreeMap::new();
         for participant in &saved_participants {
@@ -1650,11 +1674,7 @@ impl App {
                 );
             }
         }
-        for retired in saved
-            .retired
-            .iter()
-            .filter(|retired| retired.agent_id != show_coordinator::LOCAL_TARGET)
-        {
+        for retired in saved_retired {
             self.show_control.restore_retired_show(
                 &retired.agent_id,
                 retired.show_id,
@@ -1981,6 +2001,11 @@ impl App {
         let raster_total = u32::try_from(item.pages).unwrap_or(0).max(1);
         if !kind.has_remote_runtime() {
             self.ui.status = format!("Удалённый показ формата «{}» пока не реализован", kind.label());
+            return;
+        }
+        if self.show_control.selected_targets().is_empty() {
+            jlog!("[FleetController] LAUNCH_REJECTED reason=no_devices item={id}");
+            self.ui.status = "Выберите устройства на панели «Цели показа»".into();
             return;
         }
         let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else {
@@ -2618,14 +2643,6 @@ impl App {
         } else if self.show_control.has_retired_local(show_id) {
             self.show_control.confirm_local_closed(show_id);
         }
-    }
-
-    /// Поколение локального участника группы независимо от текущего показа.
-    pub(crate) fn local_group_participant_gen(&self) -> Option<u64> {
-        self.show_control
-            .active()
-            .and_then(|active| active.participants.get(show_coordinator::LOCAL_TARGET))
-            .map(|local| local.show_id)
     }
 
     /// Команда клавиатуры управляет группой, только если локальный показ не

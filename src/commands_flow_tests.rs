@@ -2060,15 +2060,23 @@ fn local_image_and_standalone_video_do_not_offer_arrows() {
 }
 
 #[test]
-fn list_double_click_uses_local_show_without_selected_remote_targets() {
+fn list_double_click_without_selected_devices_does_not_open_local_show() {
     let mut app = test_app();
     let mut agent = fleet::registry::AgentRecord::new("agent-a", "Agent A");
     agent.state = fleet::registry::AgentConnectionState::Online;
     app.fleet.registry.upsert(agent);
     app.session.items.push(pdf_item(41, 5));
     app.launch_material_from_list(41);
-    assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(41));
+    assert!(
+        app.session.show.is_none(),
+        "Controller не открывает локальный показ без выбранных устройств"
+    );
     assert!(app.show_control.active().is_none());
+    assert!(
+        app.ui.status.contains("Выберите устройства"),
+        "оператор получает понятное сообщение: {}",
+        app.ui.status
+    );
 }
 
 #[test]

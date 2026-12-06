@@ -72,7 +72,7 @@ PowerPoint по командам Controller.
 | Режим председателя (7.CHAIR.1–7.CHAIR.2) | `src/show_coordinator.rs`, `src/agent_show.rs`, `src/fleet/protocol.rs`, `src/fleet/agent.rs`, `src/fleet/controller.rs`, `src/ui_fleet.rs`, `src/ui_fleet_agent.rs`, `src/ui_operator.rs`, `src/ui.rs` |
 | Восстановление Controller после аварии (7.4) | `src/fleet/recovery.rs`, `src/show_coordinator.rs`, `src/ui_fleet.rs`, `src/main.rs` |
 | Встроенное рабочее место и отдельное окно оператора (5.2.2–7.GUI) | `src/ui_operator.rs`, `src/ui.rs`, `src/theme.rs`, `src/commands_flow_tests.rs` |
-| Интерактивный PowerPoint в окне оператора (8.10) | `src/ppt_host.rs`, `src/ppt.rs`, `src/ui_operator.rs`, `src/main.rs`, `src/config.rs` |
+| Native PowerPoint: окно/полный экран (Classic, Agent) | `src/ppt.rs`, `src/commands.rs`, `src/agent_show.rs`, `src/main.rs` |
 | Безопасные снимки и поколения COM (5.2.3) | `src/preview.rs`, `src/preview_app.rs`, `src/ppt.rs` |
 | Локальный стенд | `src/fleet/lab.rs`, `scripts/start_fleet_lab.ps1` |
 
@@ -212,9 +212,9 @@ PowerPoint по командам Controller.
   принудительная ручная синхронизация PowerPoint после чёрного экрана (8.2),
   клавиатурный фокус локального/удалённого показа (8.3), освобождение ресурсов
   (8.7), комплексное восстановление активного показа (8.8), проверки и ограничения.
-- `docs/design/STAGE8_10_PROGRESS.md` — экспериментальный Win32 host PowerPoint
-  через SetParent, интеграция в окно оператора, группа/председатель, жизненный
-  цикл, TopMost/DPI и честный список SKIP.
+- `docs/design/STAGE8_10_PROGRESS.md` — исторический экспериментальный Win32
+  host PowerPoint через SetParent (удалён в FIX №6.2), интеграция в окно
+  оператора, группа/председатель, жизненный цикл, TopMost/DPI и SKIP.
 - `docs/design/STAGE8_11_PROGRESS.md` — управление сценой Agent (фон, таймер,
   часы, Close), capability `scene_control`, статическое превью и остаточные
   исправления GUI 8.10.7.
@@ -237,7 +237,10 @@ PowerPoint по командам Controller.
 - `docs/design/STAGE8_11_FIX6_PROGRESS.md` — FIX №6.1: раздельные политики
   видимости Native/встроенного slideshow, восстановление видимости и
   идентичности в Reveal, ограниченные повторы, фактический Z-order пары
-  «сцена — показ» и возврат фона после ошибки запуска Agent.
+  «сцена — показ» и возврат фона после ошибки запуска Agent. FIX №6.2:
+  подтверждение относительного Z-order и идентичности HWND, удаление
+  SetParent/PptHost/Mixed DPI, исключение Controller из демонстрационной
+  группы и совместимость настроек/Recovery/Restore.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
   передача и manifest 7.IMG.2, RasterRuntime и протокол 7.IMG.3, индивидуальные
   режимы и переходы 7.IMG.4, проверки и точки интеграции 7.IMG.5.
@@ -254,20 +257,22 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
-- Пакет №6 FIX №6.1 восстанавливает запуск Native PowerPoint на Agent:
-  `hide_slideshow` больше не скрывает окно Native/полноэкранного/Classic
-  показа, `SW_HIDE` остаётся только у встраиваемого Controller. Reveal
-  проверяет поколение, HWND/PID/класс до ShowWindow/SetWindowPos, восстанавливает
-  видимость `SW_SHOWNOACTIVATE` и повторяется ограниченно 1200/50 мс.
-  Относительный Z-order пары «сцена — показ» проверяется через
-  `GetWindow(GW_HWNDPREV)` и исправляется только при инверсии. Ошибка запуска
-  Agent сохраняет уже показанный фон до подтверждённого освобождения runtime.
-  Гипотеза регрессии FIX №5 прослежена по коду, но физический журнал не
-  предоставлен: визуальная приёмка — **SKIP**. FIX №6.2 не начат, SetParent/
-  PptHost/Mixed DPI сохранены. Protocol 4, `.fleet` 2 и `.presentatorpack` v1
-  сохранены. Release: **81 260 544 байт**, SHA-256
-  `EA80332D55C8A6A49A00F9727026CC40337473074B7B15D69369520E113A6ED6`,
-  дата 2026-12-06 11:15:28.
+- Пакет №6 FIX №6.2 удаляет настоящее межпроцессное встраивание PowerPoint:
+  модуль `ppt_host`, SetParent/Mixed DPI Hosting, PptEmbedder, attach/detach,
+  host-геометрия и интерактивное встроенное превью удалены. Native PowerPoint
+  на Agent и Classic остаются обычным оконным/полноэкранным COM-показом.
+  Controller больше не является демонстрационным участником: «Этот компьютер»
+  удалён, группа состоит только из выбранных Agent, локальный фон/часы/таймер
+  не создаются, при отсутствии устройств выводится сообщение. Recovery
+  игнорирует старую локальную запись, Restore не ждёт отсутствующий runtime.
+  FIX №6.1 замечания закрыты: Reveal повторно проверяет фактический Z-order и
+  не подтверждает Shown при перекрытии фоном; HWND управляемого показа
+  проверяется по COM/уникальному Win32-поиску, неоднозначные окна отклоняются.
+  Реальная визуальная/физическая приёмка FIX №6.1 и №6.2 — **SKIP**.
+  Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены. Release:
+  **81 179 136 байт**, SHA-256
+  `BBC58DB06D60E01F2EF74D59F4CA7FD8555A78FFCEF387DD7078CC67E94E3516`,
+  дата 2026-12-06 14:19:36.
 - Пакет №6 FIX №5 устраняет бесконечные абсолютные коррекции `1/0` и ложное
   подтверждение недостигнутого шага, выполняет анимационные Next/Previous по
   одному шагу за COM-вызов, различает Busy/Unknown/Exited процесса и
@@ -726,6 +731,8 @@ PowerPoint по командам Controller.
 
 ### COM, показ и ShutdownBarrier
 
+- Не возвращать межпроцессное встраивание PowerPoint (`SetParent`, `PptHost`,
+  Mixed DPI) и не делать Controller демонстрационным участником Fleet.
 - PptLaunch, COM-активацию, автофокус, TopMost, PDFium/Hayro, Vinteo не ломать
   без прямой необходимости.
 - Действия показа — через `Cmd` и существующий `App::act`/`apply`.

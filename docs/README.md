@@ -88,6 +88,9 @@
   FIX №6.1: раздельные политики видимости Native/встроенного slideshow,
   восстановление видимости и идентичности в Reveal, ограниченные повторы,
   фактический Z-order фона и возврат сцены после ошибки запуска Agent.
+  FIX №6.2: удаление SetParent/PptHost/Mixed DPI и локального демонстрационного
+  участника Controller, подтверждение Z-order/HWND, совместимость настроек,
+  Recovery и Restore.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster

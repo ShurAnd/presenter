@@ -836,8 +836,8 @@ struct PptClickState {
     count: Option<i32>
 }
 
-/// Явное состояние завершения встроенного PowerPoint. Пока оно активно,
-/// повторный attach, Restore, автофокус и геометрия запрещены.
+/// Явное состояние подтверждаемого завершения локального PowerPoint. Пока оно
+/// активно, повторный Open, Restore и автофокус запрещены.
 #[derive(Clone, Debug)]
 pub(crate) struct PptClosing {
     pub gen: u64,

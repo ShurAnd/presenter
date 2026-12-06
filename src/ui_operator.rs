@@ -867,15 +867,11 @@ impl App {
             .and_then(|key| sync_snapshot.as_ref()?.files.get(key));
         let mut participants = Vec::new();
         for participant in active.participants.values() {
-            let name = if participant.agent_id == LOCAL_TARGET {
-                "Этот компьютер".into()
-            } else {
-                self.fleet
-                    .registry
-                    .get(&participant.agent_id)
-                    .map(|record| record.name.clone())
-                    .unwrap_or_else(|| participant.agent_id.clone())
-            };
+            let name = self.fleet
+                .registry
+                .get(&participant.agent_id)
+                .map(|record| record.name.clone())
+                .unwrap_or_else(|| participant.agent_id.clone());
             let error = participant
                 .pending
                 .as_ref()
@@ -934,15 +930,11 @@ impl App {
             .retired()
             .map(|retired| {
                 let p = &retired.participant;
-                let name = if p.agent_id == LOCAL_TARGET {
-                    "Этот компьютер".into()
-                } else {
-                    self.fleet
-                        .registry
-                        .get(&p.agent_id)
-                        .map(|record| record.name.clone())
-                        .unwrap_or_else(|| p.agent_id.clone())
-                };
+                let name = self.fleet
+                    .registry
+                    .get(&p.agent_id)
+                    .map(|record| record.name.clone())
+                    .unwrap_or_else(|| p.agent_id.clone());
                 ParticipantView {
                     agent_id: p.agent_id.clone(),
                     name,
