@@ -196,6 +196,10 @@ pub(crate) fn test_app() -> App {
         preview_lab_auto: false,
         preview_hash_seq: 0,
         preview_cache_error: None,
+        preview_temp: None,
+        video_thumbs: video_thumb::VideoThumbnailer::default(),
+        video_thumb_texture: None,
+        video_thumb_error: None,
         local_video_closing: Vec::new(),
     }
 }

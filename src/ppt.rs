@@ -46,6 +46,14 @@ pub enum PptEvent {
     MediaCompleted { request_id: u64, result: Result<(), String> },
     /// Ответ на `Host::activate`: COM `Activate` действительно завершился (успех или ошибка).
     ActivateCompleted { request_id: u64, result: Result<(), String> },
+    /// FIX №6.5.1: фактическая видимость управляемого окна подтверждена или
+    /// отклонена COM worker. Устаревший request не меняет новое поколение.
+    VisibilityConfirmed {
+        request_id: u64,
+        generation: u64,
+        visible: bool,
+        result: Result<(), String>
+    },
     /// Вызов COM GotoSlide завершился; только после этого ожидание снимается.
     GotoCompleted { request_id: u64, result: Result<(), String> },
     /// Документ открыт без слайд-шоу для предпросмотра оператора.
@@ -343,6 +351,14 @@ enum Req {
     /// Подтверждаемая активация окна показа: ответ придёт событием `ActivateCompleted`
     /// с тем же `request_id` (и поколением показа `gen`).
     Activate { gen: u64, request_id: u64 },
+    /// FIX №6.5.1: Hide/Show операторского окна внутри COM worker. Проверка
+    /// актуального SlideShowWindow и ShowWindow выполняются одной операцией.
+    OperatorVisibility {
+        gen: u64,
+        request_id: u64,
+        visible: bool,
+        foreground: bool
+    },
     /// Сохранить слайд крупной картинкой: слайд, ширина, файл.
     Zoom(usize, u32, PathBuf),
     /// Открыть документ для предпросмотра без запуска слайд-шоу.
@@ -1261,18 +1277,6 @@ pub struct OperatorWindowIdentity {
     pub pid: u32,
     pub created: u64,
     pub managed_hwnd: isize,
-}
-
-impl OperatorWindowIdentity {
-    pub fn from_host(host: &Host, hwnd: isize, generation: u64) -> Self {
-        Self {
-            hwnd,
-            generation,
-            pid: host.powerpoint_pid(),
-            created: host.powerpoint_created(),
-            managed_hwnd: host.managed_hwnd(),
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -2624,13 +2628,9 @@ impl Host {
     }
 
     /// Ноль только после подтверждённого Closed, а не после команды закрытия из GUI.
+    #[allow(dead_code)] // используется тестами жизненного цикла
     pub fn current_generation(&self) -> u64 {
         self.current.load(Ordering::SeqCst)
-    }
-
-    /// Время создания управляемого процесса PowerPoint (FILETIME, 0 — неизвестно).
-    pub fn powerpoint_created(&self) -> u64 {
-        self.pid_created.load(Ordering::SeqCst)
     }
 
     /// Подтверждённый HWND управляемого SlideShowWindow (0 — неизвестен).
@@ -2792,6 +2792,27 @@ impl Host {
             return Err("показ уже закрыт или заменён".into());
         }
         self.post_priority_checked(Req::Activate { gen, request_id })
+    }
+
+    /// FIX №6.5.1: подтверждаемая видимость операторского окна. Проверка
+    /// SlideShowWindow/HWND и ShowWindow выполняются в COM worker без гонки с
+    /// GUI-потоком.
+    pub fn operator_visibility(
+        &self,
+        gen: u64,
+        request_id: u64,
+        visible: bool,
+        foreground: bool,
+    ) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже закрыт или заменён".into());
+        }
+        self.post_priority_checked(Req::OperatorVisibility {
+            gen,
+            request_id,
+            visible,
+            foreground,
+        })
     }
 
     /// Перейти к слайду `n` (с единицы).
@@ -3916,6 +3937,93 @@ mod bridge {
             self.emit_for(gen, PptEvent::ActivateCompleted { request_id, result });
         }
 
+        /// FIX №6.5.1: единая операция проверки и изменения видимости. Работает
+        /// только с текущим `sid` и текущим COM SlideShowWindow; сохранённый
+        /// GUI-потоком HWND не используется как доказательство.
+        fn operator_visibility(
+            &mut self,
+            gen: u64,
+            request_id: u64,
+            visible: bool,
+            foreground: bool,
+        ) {
+            let now = Instant::now();
+            if gen == 0 || self.sid != gen || self.ctx.current.load(Ordering::SeqCst) != gen {
+                self.emit_for(
+                    gen,
+                    PptEvent::VisibilityConfirmed {
+                        request_id,
+                        generation: gen,
+                        visible,
+                        result: Err("устаревшее поколение операторского окна".into()),
+                    },
+                );
+                return;
+            }
+            let pid = self.ctx.pid.load(Ordering::SeqCst);
+            let mut managed = self.ctx.managed_hwnd.load(Ordering::SeqCst);
+            let mut hwnd = self
+                .win
+                .as_ref()
+                .and_then(|win| win.int("HWND").ok())
+                .map_or(0, |hwnd| hwnd as isize);
+            if hwnd == 0 {
+                hwnd = managed;
+            }
+            // COM уже вернул SlideShowWindow. Принимаем его только после
+            // проверки принадлежности управляемому документу; иначе используем
+            // ранее подтверждённый managed_hwnd.
+            if hwnd != 0 {
+                let valid = SlideshowIdentity::capture(hwnd).is_some_and(|identity| {
+                    identity.matches_document(pid, &self.doc_name, HwndEvidence::Com)
+                });
+                if !valid {
+                    hwnd = managed;
+                } else if managed != hwnd {
+                    self.ctx.managed_hwnd.store(hwnd, Ordering::SeqCst);
+                    self.emit_for(
+                        self.sid,
+                        PptEvent::WindowChanged {
+                            old: managed,
+                            hwnd,
+                        },
+                    );
+                    crate::jlog!(
+                        "[PptRuntime] PPT_HWND_REPLACED gen={} old_hwnd={managed:#x} hwnd={hwnd:#x} source=com_visibility",
+                        self.sid
+                    );
+                    managed = hwnd;
+                }
+            }
+            let created = self.ctx.pid_created.load(Ordering::SeqCst);
+            let identity = super::OperatorWindowIdentity {
+                hwnd,
+                generation: gen,
+                pid,
+                created,
+                managed_hwnd: managed,
+            };
+            let result = if visible {
+                super::show_operator_slideshow(identity, &self.doc_name, foreground, gen)
+            } else {
+                super::hide_operator_slideshow(identity, &self.doc_name, gen)
+            };
+            let ok = result.is_ok();
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_VISIBILITY_CONFIRMED gen={gen} request={request_id} visible={visible} ok={ok} hwnd={hwnd:#x} elapsed_ms={}",
+                now.elapsed().as_millis()
+            );
+            self.emit_for(
+                gen,
+                PptEvent::VisibilityConfirmed {
+                    request_id,
+                    generation: gen,
+                    visible,
+                    result,
+                },
+            );
+        }
+
         fn goto_checked(&mut self, gen: u64, request_id: u64, slide: usize) {
             let received = Instant::now();
             let host_current = self.ctx.current.load(Ordering::SeqCst);
@@ -4262,6 +4370,12 @@ mod bridge {
                 }
                 Req::Recover { gen, path } => self.recover_generation(gen, &path),
                 Req::Activate { gen, request_id } => self.activate(gen, request_id),
+                Req::OperatorVisibility {
+                    gen,
+                    request_id,
+                    visible,
+                    foreground,
+                } => self.operator_visibility(gen, request_id, visible, foreground),
                 Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
                 Req::GotoClickChecked { gen, request_id, slide, click, absolute } => {
                     self.goto_click_checked(gen, request_id, slide, click, absolute)

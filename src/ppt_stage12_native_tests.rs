@@ -482,6 +482,7 @@ fn event_label(event: &PptEvent) -> &'static str {
         PptEvent::MediaError(..) => "MediaError",
         PptEvent::MediaCompleted { .. } => "MediaCompleted",
         PptEvent::ActivateCompleted { .. } => "ActivateCompleted",
+        PptEvent::VisibilityConfirmed { .. } => "VisibilityConfirmed",
         PptEvent::GotoCompleted { .. } => "GotoCompleted",
         PptEvent::PreviewOpened { .. } => "PreviewOpened",
         PptEvent::PreviewExported { .. } => "PreviewExported",

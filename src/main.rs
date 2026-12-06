@@ -27,6 +27,7 @@ mod pptx_analysis;
 mod pptx_analysis_app;
 mod preview;
 mod preview_app;
+mod preview_temp;
 mod profile;
 mod raster;
 mod registry;
@@ -51,6 +52,7 @@ mod ui_fleet_agent;
 mod ui_settings;
 mod ui_vinteo;
 mod video;
+mod video_thumb;
 mod vinteo;
 mod watchdog;
 
@@ -421,6 +423,7 @@ fn config_path() -> PathBuf {
     profile::data_dir().join(CONFIG_FILE)
 }
 
+#[derive(Clone)]
 enum Status {
     Preparing,
     Ready,
@@ -1078,6 +1081,14 @@ struct App {
     preview_hash_seq: u64,
     /// Ошибка открытия дискового кэша предпросмотра.
     preview_cache_error: Option<String>,
+    /// FIX №6.5.1: принадлежащая этому экземпляру временная область
+    /// предпросмотра. Снимки не создаются рядом с исходными материалами.
+    preview_temp: Option<preview_temp::PreviewTemp>,
+    /// Ограниченный фоновый декодер первого кадра видео и его текстура.
+    video_thumbs: video_thumb::VideoThumbnailer,
+    video_thumb_texture:
+        Option<(u64, video_thumb::VideoThumbIdentity, egui::TextureHandle)>,
+    video_thumb_error: Option<(video_thumb::VideoThumbIdentity, String)>,
     /// Локальные видео-проигрыватели, ожидающие фактического `Closed` после Close.
     /// HWND сохраняется, чтобы сцена не перекрыла ещё живое окно; для группового
     /// участника элемент также удерживает подтверждение завершения группы.
@@ -1239,6 +1250,17 @@ impl App {
         let preview_worker = {
             let ctx = ctx.clone();
             preview::PreviewWorker::new(out_tx.clone(), move || ctx.request_repaint())
+        };
+        let preview_temp = if mode == fleet::AppMode::Controller {
+            match preview_temp::PreviewTemp::open() {
+                Ok(temp) => Some(temp),
+                Err(error) => {
+                    jlog!("[Preview] временная область предпросмотра недоступна: {error}");
+                    None
+                }
+            }
+        } else {
+            None
         };
         let mut app = Self {
             cfg,
@@ -1411,6 +1433,10 @@ impl App {
             preview_lab_auto: false,
             preview_hash_seq: 0,
             preview_cache_error,
+            preview_temp,
+            video_thumbs: video_thumb::VideoThumbnailer::default(),
+            video_thumb_texture: None,
+            video_thumb_error: None,
             local_video_closing: Vec::new(),
         };
         // Постоянная TLS-идентичность и реестр доверия нужны только Controller.
@@ -1544,6 +1570,9 @@ impl App {
         if let Some(done) = self.preview_worker.stop_async() {
             barrier.add_done("PreviewWorker", done);
         }
+        if let Some(done) = self.video_thumbs.stop_async() {
+            barrier.add_done("MediaThumbnail", done);
+        }
         if let Some(done) = self.pdf_preview.stop_async() {
             barrier.add_done("PreviewPdfRenderer", done);
         }
@@ -1641,6 +1670,10 @@ impl App {
         let preview_ctx = self.ctx.clone();
         self.preview_dispatch(&preview_ctx, preview_actions);
         self.preview_worker.stop();
+        if let Some(done) = self.video_thumbs.stop_async() {
+            // Синхронная ветка выхода: worker не должен пережить приложение.
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
         if let Some(job) = &self.offline.job {
             job.cancel.store(true, Ordering::SeqCst);
         }
@@ -1652,6 +1685,7 @@ impl App {
         let _ = self.operator_runtime_shutdown();
         self.ppt.host.shutdown();
         self.preview_cleanup_all_snapshots();
+        self.preview_temp_finish();
         // Vinteo: только локальный исполнитель; разговор на физическом кодеке не трогаем.
         self.vinteo_stop();
         self.fleet.controller.lab_spawn_cancel.store(true, Ordering::SeqCst);
@@ -1721,6 +1755,7 @@ impl eframe::App for App {
         // Предпросмотр оператора: целевой слайд берётся из ShowCoordinator,
         // экспорт идёт через тот же COM-мост без запуска показа.
         self.preview_tick(ctx);
+        self.media_thumbnail_tick(ctx);
         // ВКС: события исполнителя разбираем всегда (не только на вкладке), старт и
         // остановка — по роли окна и настройкам.
         self.poll_vinteo(ctx);
@@ -1822,6 +1857,7 @@ impl eframe::App for App {
         // При асинхронном ShutdownBarrier синхронная ветка могла уже выйти
         // по shutdown_begun; собственные снимки всё равно убираем best-effort.
         self.preview_cleanup_all_snapshots();
+        self.preview_temp_finish();
     }
 }
 

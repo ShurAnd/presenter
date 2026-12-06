@@ -1885,9 +1885,14 @@ impl PreviewEngine {
             let priority = self.raster_priority_for(&key);
             self.queue_key(key, priority);
         }
-        // Одиночному изображению миниатюры не нужны: только его собственный
-        // полноразмерный кадр.
-        if !self.material_is_image() {
+        if self.material_is_image() {
+            // FIX №6.5.1: в Controller изображение показывается одной ячейкой
+            // вертикальной ленты. Классический полноразмерный кадр нужен только
+            // вне thumbnail-only.
+            if self.thumbnail_only {
+                self.queue_request(1, THUMB_SIZE, PreviewPriority::Thumbnail);
+            }
+        } else {
             for slide in thumb_from..=thumb_to {
                 self.queue_request(slide, THUMB_SIZE, PreviewPriority::Thumbnail);
             }
@@ -2554,7 +2559,7 @@ impl PreviewWorker {
                                 normal.store(true, Ordering::SeqCst);
                                 break;
                             }
-                            let image = decode_preview_image(&path);
+                            let image = decode_preview_image(&path, key.size);
                             let _ = out.send(crate::render::Out::PreviewDecoded {
                                 generation,
                                 request_id,
@@ -2958,7 +2963,7 @@ pub(crate) fn snapshot_is_regular_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
 }
 
-fn decode_preview_image(path: &Path) -> Result<ColorImage, String> {
+fn decode_preview_image(path: &Path, bounds: PreviewSize) -> Result<ColorImage, String> {
     let (width, height) =
         image::image_dimensions(path).map_err(|e| format!("не удалось прочитать изображение: {e}"))?;
     if !preview_dimensions_allowed(width, height) {
@@ -2970,12 +2975,22 @@ fn decode_preview_image(path: &Path) -> Result<ColorImage, String> {
     let image = image::open(path).map_err(|e| format!("не удалось прочитать изображение: {e}"))?;
     let mut rgba = image.to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
+    // Фактический кадр ограничиваем не только общим лимитом текстуры, но и
+    // запрошенной рамкой: миниатюра ленты не должна декодироваться/занимать
+    // память как полноразмерное превью. Увеличение не выполняется.
     let max_texels = (MAX_TEXTURE_BYTES / 4) as u64;
     let pixels = u64::from(width) * u64::from(height);
-    if pixels > max_texels || width > 4096 || height > 4096 {
+    let fits_bounds = width <= bounds.width.max(1) && height <= bounds.height.max(1);
+    if pixels > max_texels || width > 4096 || height > 4096 || !fits_bounds {
         let by_pixels = (max_texels as f64 / pixels as f64).sqrt();
         let by_side = 4096.0 / f64::from(width.max(height));
-        let scale = by_pixels.min(by_side).min(1.0);
+        let by_width = f64::from(bounds.width.max(1)) / f64::from(width);
+        let by_height = f64::from(bounds.height.max(1)) / f64::from(height);
+        let scale = by_pixels
+            .min(by_side)
+            .min(by_width)
+            .min(by_height)
+            .min(1.0);
         let new_width = ((f64::from(width) * scale).round() as u32).max(1);
         let new_height = ((f64::from(height) * scale).round() as u32).max(1);
         rgba = image::imageops::resize(
@@ -3891,6 +3906,29 @@ mod tests {
             engine.tick().into_iter().next(),
             Some(PreviewAction::Open { .. })
         ));
+    }
+
+    #[test]
+    fn thumbnail_only_image_requests_one_thumbnail_not_large_preview() {
+        let mut engine = test_engine("image-thumb");
+        engine.set_thumbnail_only(true);
+        engine.select_material(&sha('i'), "photo.png", "photo.png");
+        let actions = engine.tick_at(Instant::now());
+        let decode = actions
+            .iter()
+            .find_map(|action| match action {
+                PreviewAction::Decode { key, .. } => Some(key),
+                _ => None,
+            })
+            .expect("изображение декодируется без COM");
+        assert_eq!(decode.size, THUMB_SIZE);
+        assert!(
+            engine
+                .requests
+                .keys()
+                .all(|key| key.size != LARGE_SIZE),
+            "полноразмерный кадр Controller не запрашивается"
+        );
     }
 
     #[test]

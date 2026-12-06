@@ -2022,8 +2022,23 @@ impl App {
             return;
         }
         if self.show_control.selected_targets().is_empty() {
+            if self.show_control.active().is_some() {
+                jlog!(
+                    "[FleetController] LAUNCH_REJECTED reason=active_group_without_selection item={id}"
+                );
+                self.ui.status =
+                    "Активная группа уже идёт; выберите устройства или завершите показ".into();
+                return;
+            }
+            if self.cfg.operator_show_material {
+                // Самостоятельный оконный показ без Agent и Fleet-сервера.
+                self.operator_runtime_open_standalone(id);
+                return;
+            }
             jlog!("[FleetController] LAUNCH_REJECTED reason=no_devices item={id}");
-            self.ui.status = "Выберите устройства на панели «Цели показа»".into();
+            self.ui.status =
+                "Выберите устройства на панели «Цели показа» или включите «Запускать материал у оператора»"
+                    .into();
             return;
         }
         let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else {
@@ -2431,7 +2446,16 @@ impl App {
 
     pub(crate) fn fleet_close_presentations(&mut self) -> bool {
         if self.show_control.active().is_none() && self.show_control.retired().next().is_none() {
-            self.ui.status = "Нет активной группы показа".into();
+            if self.operator_runtime.has_backend()
+                || self.operator_runtime.material.is_some()
+                || self.operator_runtime.is_closing()
+            {
+                self.operator_runtime_close_material("standalone_close");
+                self.ui.status = "Самостоятельный показ у оператора закрывается".into();
+                jlog!("[OperatorRuntime] OPERATOR_STANDALONE_CLOSE");
+            } else {
+                self.ui.status = "Нет активной группы показа".into();
+            }
             return true;
         }
         let scene_scope = self.scene_scope();
@@ -3631,6 +3655,8 @@ impl App {
     pub(crate) fn presentation_prev(&mut self) {
         if self.show_control.active().is_some() {
             self.show_prev();
+        } else if self.operator_runtime.standalone {
+            self.operator_runtime_standalone_nav(-1);
         } else if self.session.show.is_some() {
             self.act(Cmd::Prev);
         }
@@ -3640,6 +3666,8 @@ impl App {
     pub(crate) fn presentation_next(&mut self) {
         if self.show_control.active().is_some() {
             self.show_next();
+        } else if self.operator_runtime.standalone {
+            self.operator_runtime_standalone_nav(1);
         } else if self.session.show.is_some() {
             self.act(Cmd::Next);
         }
@@ -3681,6 +3709,12 @@ impl App {
     }
 
     pub(crate) fn show_go_to(&mut self, number: u32) {
+        if self.show_control.active().is_none() && self.operator_runtime.standalone {
+            if !self.operator_runtime_standalone_go_to(number) {
+                self.ui.status = "Переход вне доступного диапазона".into();
+            }
+            return;
+        }
         if self.ppt.closing.is_some() {
             self.ui.status = "PowerPoint оператора закрывается".into();
             return;
@@ -3699,6 +3733,12 @@ impl App {
     /// End: последний слайд известного размера группы. При неизвестном
     /// количестве слайдов переход не выдумывается.
     pub(crate) fn show_go_to_last(&mut self) {
+        if self.show_control.active().is_none() && self.operator_runtime.standalone {
+            if let Some(total) = self.operator_runtime_local_position().and_then(|p| p.total) {
+                self.operator_runtime_standalone_go_to(total);
+            }
+            return;
+        }
         if self.ppt.closing.is_some() {
             self.ui.status = "PowerPoint оператора закрывается".into();
             return;

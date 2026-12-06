@@ -3694,6 +3694,7 @@ impl AgentShow {
             | ppt::PptEvent::Zoom(_)
             | ppt::PptEvent::ZoomFailed(_)
             | ppt::PptEvent::ActivateCompleted { .. }
+            | ppt::PptEvent::VisibilityConfirmed { .. }
             | ppt::PptEvent::GotoCompleted { .. }
             | ppt::PptEvent::PreviewOpened { .. }
             | ppt::PptEvent::PreviewExported { .. }

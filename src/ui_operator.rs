@@ -771,10 +771,129 @@ impl App {
         }
     }
 
+    /// FIX №6.5.1: первый кадр выбранного/демонстрируемого видео. Запрос
+    /// ставится только при смене идентичности файла; старые результаты
+    /// отбрасываются, окно и звук не создаются.
+    pub(crate) fn media_thumbnail_tick(&mut self, ctx: &egui::Context) {
+        if self.shutdown_begun {
+            return;
+        }
+        let desired = self.media_thumbnail_identity();
+        if let Some(identity) = desired.as_ref() {
+            let failed_same = self
+                .video_thumb_error
+                .as_ref()
+                .is_some_and(|(failed, _)| failed == identity);
+            let pending_same = self
+                .video_thumbs
+                .requested()
+                .is_some_and(|(_, pending)| pending == identity);
+            let texture_same = self
+                .video_thumb_texture
+                .as_ref()
+                .is_some_and(|(_, ready, _)| ready == identity);
+            if !failed_same && !pending_same && !texture_same {
+                self.video_thumbs.request(identity.clone());
+            }
+        } else if self.video_thumbs.requested().is_some() {
+            self.video_thumbs.cancel_all();
+        }
+        for result in self.video_thumbs.poll() {
+            if !self
+                .video_thumbs
+                .is_current(result.request_id, &result.identity)
+            {
+                continue;
+            }
+            match result.result {
+                Ok(thumb) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [thumb.width as usize, thumb.height as usize],
+                        &thumb.rgba,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("video-thumb-{}", result.request_id),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.video_thumb_texture =
+                        Some((result.request_id, result.identity, texture));
+                    self.video_thumb_error = None;
+                }
+                Err(error) => {
+                    self.video_thumb_error = Some((result.identity, error));
+                }
+            }
+        }
+        if let Some((_, identity)) = self.video_thumbs.requested() {
+            if !self.video_thumbs.is_alive()
+                && !self
+                    .video_thumb_error
+                    .as_ref()
+                    .is_some_and(|(failed, _)| failed == identity)
+                && !self
+                    .video_thumb_texture
+                    .as_ref()
+                    .is_some_and(|(_, ready, _)| ready == identity)
+            {
+                self.video_thumb_error = Some((
+                    identity.clone(),
+                    "фоновый декодер миниатюр не запущен".into(),
+                ));
+            }
+        }
+        let pending = self
+            .video_thumbs
+            .requested()
+            .is_some_and(|(_, identity)| {
+                self.video_thumbs.is_alive()
+                    && !self
+                        .video_thumb_error
+                        .as_ref()
+                        .is_some_and(|(failed, _)| failed == identity)
+                    && !self
+                        .video_thumb_texture
+                        .as_ref()
+                        .is_some_and(|(_, ready, _)| ready == identity)
+            });
+        if pending {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn media_thumbnail_identity(&self) -> Option<crate::video_thumb::VideoThumbIdentity> {
+        if let Some(active) = self.show_control.active() {
+            if active.kind == Some(crate::material::MaterialKind::Video) {
+                let material = self.operator_runtime_material_key()?;
+                return crate::video_thumb::VideoThumbIdentity::from_path(&material.path);
+            }
+            // Активная группа другого формата имеет приоритет над выбором.
+            return None;
+        }
+        let item = self
+            .ui
+            .selected
+            .and_then(|id| self.session.items.iter().find(|item| item.id == id))?;
+        if crate::material::MaterialKind::from_name(&item.name)
+            != Some(crate::material::MaterialKind::Video)
+        {
+            return None;
+        }
+        crate::video_thumb::VideoThumbIdentity::from_path(&item.src)
+    }
+
     pub(crate) fn operator_tick(&mut self, now: Instant) {
         self.operator.timer.tick(&self.show_control, now);
         self.ppt_close_tick(now);
-        let target = self.show_control.active().and_then(|active| active.target_slide.index());
+        let target = self
+            .show_control
+            .active()
+            .and_then(|active| active.target_slide.index())
+            .or_else(|| {
+                self.operator_runtime_local_position()
+                    .filter(|position| position.kind.supports_navigation())
+                    .map(|position| position.slide)
+            });
         if target != self.operator.last_target {
             self.operator.last_target = target;
             self.operator.scroll_target = target;
@@ -806,6 +925,19 @@ impl App {
                     });
                 if supported && self.preview_selected != Some(id) {
                     self.preview_select_item(id);
+                    self.operator.scroll_target = Some(1);
+                } else if !supported
+                    && self
+                        .session
+                        .items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
+                        == Some(crate::material::MaterialKind::Video)
+                {
+                    // Видео не использует PreviewEngine: старые миниатюры
+                    // PPTX/PDF не должны оставаться под новым материалом.
+                    self.preview_clear_selection();
                     self.operator.scroll_target = Some(1);
                 }
             }
@@ -1169,30 +1301,44 @@ impl App {
                     })
             });
             if let Some((_id, name, kind)) = selected {
-                if kind.is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        crate::material::MaterialKind::PowerPoint
-                            | crate::material::MaterialKind::Pdf
-                    )
-                }) {
-                    self.operator_slide_column(ui, None, Some(&name), true);
-                } else {
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(name)
-                                .size(15.0)
-                                .strong()
-                                .color(ui_ink()),
-                        )
-                        .truncate(),
-                    );
-                    ui.label(
-                        RichText::new(kind.map_or("материал", |kind| kind.label()))
-                            .size(11.0)
-                            .color(ui_muted()),
-                    );
+                match kind {
+                    Some(crate::material::MaterialKind::PowerPoint)
+                    | Some(crate::material::MaterialKind::Pdf) => {
+                        self.operator_slide_column(ui, None, Some(&name), true);
+                    }
+                    Some(crate::material::MaterialKind::Image)
+                    | Some(crate::material::MaterialKind::Video) => {
+                        self.operator_single_media_column(
+                            ui,
+                            kind.expect("checked"),
+                            &name,
+                            None,
+                            false,
+                        );
+                        if kind == Some(crate::material::MaterialKind::Video)
+                            && self.operator_runtime.standalone
+                        {
+                            ui.separator();
+                            self.operator_standalone_video_controls(ui);
+                        }
+                    }
+                    _ => {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(name)
+                                    .size(15.0)
+                                    .strong()
+                                    .color(ui_ink()),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            RichText::new(kind.map_or("материал", |kind| kind.label()))
+                                .size(11.0)
+                                .color(ui_muted()),
+                        );
+                    }
                 }
             } else {
                 ui.centered_and_justified(|ui| {
@@ -1213,6 +1359,14 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt("operator_video_compact_scroll")
                     .show(ui, |ui| {
+                        self.operator_single_media_column(
+                            ui,
+                            crate::material::MaterialKind::Video,
+                            &group.material,
+                            Some(&group.sha256),
+                            true,
+                        );
+                        ui.separator();
                         self.operator_video_compact(ui, group, true);
                     });
             }
@@ -1221,17 +1375,12 @@ impl App {
                 self.operator_slide_column(ui, Some(group), None, true);
             }
             Some(crate::material::MaterialKind::Image) => {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(&group.material)
-                        .size(14.0)
-                        .strong()
-                        .color(ui_ink()),
-                );
-                ui.label(
-                    RichText::new("Одиночное изображение · управление на устройствах")
-                        .size(10.5)
-                        .color(ui_muted()),
+                self.operator_single_media_column(
+                    ui,
+                    crate::material::MaterialKind::Image,
+                    &group.material,
+                    Some(&group.sha256),
+                    true,
                 );
                 if let Some(name) = &group.chairman_name {
                     chairman_crown(ui);
@@ -1253,6 +1402,232 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Компактное управление самостоятельным видео. Не создаёт групповых
+    /// команд и не затрагивает Agent.
+    fn operator_standalone_video_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(video) = self.operator_runtime.video.as_ref() else {
+            ui.label(
+                RichText::new("Видео ещё не подтвердило готовность")
+                    .size(10.0)
+                    .color(ui_muted()),
+            );
+            return;
+        };
+        use crate::fleet::protocol::VideoPhase;
+        let phase = video.phase;
+        let mut command = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .add_enabled(
+                    matches!(phase, VideoPhase::Ready | VideoPhase::Stopped | VideoPhase::Ended),
+                    cbutton("Старт", GREEN),
+                )
+                .clicked()
+            {
+                command = Some(crate::fleet::protocol::VideoControl::Start);
+            }
+            if ui
+                .add_enabled(phase == VideoPhase::Playing, cbutton("Пауза", BLUE))
+                .clicked()
+            {
+                command = Some(crate::fleet::protocol::VideoControl::Pause);
+            }
+            if ui
+                .add_enabled(
+                    matches!(phase, VideoPhase::Paused | VideoPhase::Stopped),
+                    cbutton("Продолжить", BLUE),
+                )
+                .clicked()
+            {
+                command = Some(crate::fleet::protocol::VideoControl::Resume);
+            }
+            if ui
+                .add_enabled(
+                    matches!(phase, VideoPhase::Playing | VideoPhase::Paused),
+                    cbutton("Стоп", GRAY),
+                )
+                .clicked()
+            {
+                command = Some(crate::fleet::protocol::VideoControl::Stop);
+            }
+            if ui
+                .add_enabled(!matches!(phase, VideoPhase::Preparing), cbutton("С начала", GRAY))
+                .clicked()
+            {
+                command = Some(crate::fleet::protocol::VideoControl::Restart);
+            }
+        });
+        if let Some(command) = command {
+            self.operator_video_control(command, None);
+        }
+        let muted = self.cfg.operator_local_muted;
+        if ui
+            .add(cbutton(
+                if muted {
+                    "Звук оператора: выкл"
+                } else {
+                    "Звук оператора: вкл"
+                },
+                if muted { GRAY } else { BLUE },
+            ))
+            .on_hover_text("Независимый звук локального видео; Agent не меняются")
+            .clicked()
+        {
+            self.operator_runtime_toggle_local_mute();
+        }
+    }
+
+    /// Одна ячейка ленты для изображения или первого кадра видео. Нажатие не
+    /// запускает и не перематывает видео: видеоуправление остаётся отдельным.
+    fn operator_single_media_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        kind: crate::material::MaterialKind,
+        name: &str,
+        expected_sha: Option<&str>,
+        active_group: bool,
+    ) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("1 / 1")
+                    .size(13.0)
+                    .strong()
+                    .color(ui_ink()),
+            );
+            ui.label(
+                RichText::new(kind.label())
+                    .size(10.0)
+                    .color(ui_muted()),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(name).size(10.5).color(ui_muted()))
+                    .truncate(),
+            )
+            .on_hover_text(name);
+        });
+        let (cell_w, image_h, cell_h) = operator_thumb_cell(ui.available_width());
+        let cell_w = cell_w.min(ui.available_width()).max(1.0);
+        let mut texture = None;
+        let mut placeholder = "Миниатюра готовится…".to_string();
+        let mut failed = false;
+        let mut hover_reason: Option<String> = None;
+        if kind == crate::material::MaterialKind::Image {
+            let key = self.preview.thumbnail_key(1);
+            let material = self.preview.material().cloned();
+            let matches = material.as_ref().is_some_and(|material| {
+                expected_sha.is_none_or(|sha| material.sha256.eq_ignore_ascii_case(sha))
+                    && (expected_sha.is_some() || material.name == name)
+            });
+            if matches {
+                if let Some(key) = key {
+                    let state = self.preview.state(&key);
+                    if let Some(handle) = self.preview.texture(&key) {
+                        texture = Some((handle.id(), handle.size_vec2()));
+                    } else {
+                        placeholder = match state {
+                            PreviewState::Failed(error) | PreviewState::Unavailable(error) => {
+                                failed = true;
+                                hover_reason = Some(error);
+                                "Изображение недоступно".into()
+                            }
+                            _ => "Изображение готовится…".into(),
+                        };
+                    }
+                }
+            } else {
+                placeholder = "Ожидание проверки изображения…".into();
+            }
+        } else {
+            let identity = self.media_thumbnail_identity();
+            if let Some(identity) = identity.as_ref() {
+                if let Some((_, _ready, handle)) = self
+                    .video_thumb_texture
+                    .as_ref()
+                    .filter(|(_, ready, _)| ready == identity)
+                {
+                    texture = Some((handle.id(), handle.size_vec2()));
+                } else if let Some((_, error)) = self
+                    .video_thumb_error
+                    .as_ref()
+                    .filter(|(failed, _)| failed == identity)
+                {
+                    failed = true;
+                    placeholder = "Кадр недоступен".into();
+                    hover_reason = Some(format!("Первый кадр видео: {error}"));
+                } else {
+                    placeholder = "Первый кадр видео готовится…".into();
+                }
+            } else {
+                placeholder = "Видеофайл недоступен".into();
+            }
+        }
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(cell_w, cell_h),
+                egui::Sense::hover(),
+            );
+            if let Some(reason) = hover_reason.as_deref() {
+                response.clone().on_hover_text(reason);
+            }
+            let image_rect =
+                egui::Rect::from_min_size(rect.min, egui::vec2(cell_w, image_h));
+            let painter = ui.painter();
+            painter.rect_filled(image_rect, 3.0, ui_bg());
+            if let Some((id, size)) = texture {
+                let fitted = fit_rect(image_rect, size);
+                painter.image(
+                    id,
+                    fitted,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                painter.rect_stroke(
+                    fitted,
+                    2.0,
+                    egui::Stroke::new(1.0_f32, ui_line()),
+                    egui::StrokeKind::Outside,
+                );
+            } else {
+                painter.text(
+                    image_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    placeholder,
+                    egui::FontId::proportional(9.5),
+                    if failed { RED } else { ui_muted() },
+                );
+            }
+            if active_group {
+                painter.rect_stroke(
+                    image_rect,
+                    3.0,
+                    egui::Stroke::new(2.5_f32, ok_text_color()),
+                    egui::StrokeKind::Outside,
+                );
+            } else if response.hovered() {
+                painter.rect_stroke(
+                    image_rect,
+                    3.0,
+                    egui::Stroke::new(1.0_f32, ui_accent()),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            painter.text(
+                egui::pos2(rect.center().x, rect.bottom() - 7.0),
+                egui::Align2::CENTER_CENTER,
+                "1",
+                egui::FontId::proportional(10.0),
+                if active_group {
+                    ok_text_color()
+                } else {
+                    ui_muted()
+                },
+            );
+        });
     }
 
     pub(crate) fn offline_export_open(&mut self, _view: &StateMsg) {
@@ -1713,6 +2088,17 @@ impl App {
                     });
                 if supported && self.show_control.active().is_none() {
                     self.preview_select_item(id);
+                    self.operator.scroll_target = Some(1);
+                } else if self.show_control.active().is_none()
+                    && self
+                        .session
+                        .items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
+                        == Some(crate::material::MaterialKind::Video)
+                {
+                    self.preview_clear_selection();
                     self.operator.scroll_target = Some(1);
                 }
             }
@@ -2673,6 +3059,10 @@ impl App {
                 self.show_control
                     .compact_group_status()
                     .unwrap_or_else(|| "Показ идёт".into())
+            } else if self.operator_runtime.standalone
+                && self.operator_runtime.material.is_some()
+            {
+                "Только оператор: локальный показ".into()
             } else if self.operator.timer.frozen.is_some() {
                 "Показ завершён".into()
             } else {
@@ -2686,7 +3076,9 @@ impl App {
                 let launch_ready = self.operator_launch_selected_enabled();
                 if ui
                     .add_enabled(launch_ready, cbutton("Запустить", GREEN))
-                    .on_hover_text("Запустить выбранный материал на выбранных устройствах")
+                    .on_hover_text(
+                        "Запустить на выбранных устройствах; без устройств — у оператора, если включена опция",
+                    )
                     .clicked()
                 {
                     self.fleet_open_selected_presentation();
@@ -3410,6 +3802,7 @@ impl App {
         let no_group_preview_ready = self
             .preview_selected
             .is_some_and(|id| Some(id) == selected_id);
+        let standalone = group.is_none().then(|| self.operator_runtime_local_position()).flatten();
         let (expected_sha, total, target, material_name, thumbnails_ready) = if let Some(group) = group {
             (
                 Some(group.sha256.clone()),
@@ -3427,14 +3820,17 @@ impl App {
                 .then(|| self.preview.material())
                 .flatten()
                 .filter(|material| material.name == name);
-            let total = verified
-                .and_then(|_| self.preview.total_slides())
+            let total = standalone
+                .and_then(|position| position.total)
+                .or_else(|| verified.and_then(|_| self.preview.total_slides()))
                 .or_else(|| selected_item.as_ref().and_then(|(_, pages)| u32::try_from(*pages).ok()))
                 .unwrap_or(0);
             (
                 verified.map(|material| material.sha256.clone()),
                 total,
-                self.preview.target_slide().unwrap_or(1),
+                standalone
+                    .map(|position| position.slide)
+                    .unwrap_or_else(|| self.preview.target_slide().unwrap_or(1)),
                 name,
                 verified.is_some(),
             )
@@ -3499,8 +3895,26 @@ impl App {
                     })
                     .unwrap_or(total > 0);
                 let chairman_active = group.is_some_and(|group| group.chairman_name.is_some());
-                let (available_prev, available_next) = if let Some(_group) = group {
+                let (available_prev, available_next) = if group.is_some() {
                     let availability = self.show_control.navigation_availability();
+                    (availability.prev, availability.next)
+                } else if let Some(position) = standalone {
+                    let step = match position.click {
+                        Some(index) => crate::material::NavStep::At {
+                            index,
+                            count: position.click_count,
+                        },
+                        None if position.kind == crate::material::MaterialKind::Pdf => {
+                            crate::material::NavStep::Unsupported
+                        }
+                        None => crate::material::NavStep::Unknown,
+                    };
+                    let availability = crate::material::navigation_availability(
+                        Some(position.kind),
+                        position.slide,
+                        position.total.filter(|total| *total > 0),
+                        step,
+                    );
                     (availability.prev, availability.next)
                 } else {
                     (target > 1 && total > 0, total > 0 && target < total)
@@ -3517,7 +3931,7 @@ impl App {
                         .on_hover_text("Предыдущий слайд или страница")
                         .clicked()
                     {
-                        if group.is_some() {
+                        if group.is_some() || self.operator_runtime.standalone {
                             self.presentation_prev();
                         } else {
                             let next = target.saturating_sub(1).max(1);
@@ -3541,7 +3955,7 @@ impl App {
                         .on_hover_text("Следующий слайд или страница")
                         .clicked()
                     {
-                        if group.is_some() {
+                        if group.is_some() || self.operator_runtime.standalone {
                             self.presentation_next();
                         } else {
                             let next = target.saturating_add(1);
@@ -3581,6 +3995,28 @@ impl App {
                                 .color(warn_text_color()),
                         );
                     }
+                } else if let Some(position) = standalone {
+                    ui.label(
+                        RichText::new("Только оператор · локальный показ")
+                            .size(10.0)
+                            .strong()
+                            .color(ui_accent()),
+                    );
+                    if let (Some(click), Some(count)) = (position.click, position.click_count) {
+                        if click >= 0 && (click > 0 || count > 0) {
+                            ui.label(
+                                RichText::new(format!("шаг {click} / {count}"))
+                                    .size(10.0)
+                                    .color(ui_accent()),
+                            );
+                        } else if click == -2 {
+                            ui.label(
+                                RichText::new("шаг: после всех анимаций")
+                                    .size(10.0)
+                                    .color(ui_accent()),
+                            );
+                        }
+                    }
                 }
                 if navigable && !single {
                     ui.horizontal(|ui| {
@@ -3607,7 +4043,11 @@ impl App {
                             } else if let Ok(number) = self.operator.goto_buf.trim().parse::<u32>() {
                                 self.operator.goto_buf.clear();
                                 if number >= 1 && (total == 0 || number <= total) {
-                                    self.preview.set_target(number);
+                                    if self.operator_runtime.standalone {
+                                        self.operator_runtime_standalone_go_to(number);
+                                    } else {
+                                        self.preview.set_target(number);
+                                    }
                                     self.operator.scroll_target = Some(number);
                                 }
                             }
@@ -3817,6 +4257,8 @@ impl App {
                 if !group.closing && group.chairman_name.is_none() {
                     self.show_go_to(slide);
                 }
+            } else if self.operator_runtime.standalone {
+                self.show_go_to(slide);
             } else {
                 self.preview.set_target(slide);
             }

@@ -1410,7 +1410,10 @@ impl App {
     /// Общая обработка Left/Right для всех окон: одна клавиша — одна команда.
     /// Текстовый ввод, модификаторы и автоповтор не перехватываются.
     pub(crate) fn handle_presentation_arrows(&mut self, ctx: &egui::Context) -> bool {
-        if self.show_control.active().is_none() && self.session.show.is_none() {
+        if self.show_control.active().is_none()
+            && self.session.show.is_none()
+            && !self.operator_runtime.standalone
+        {
             return false;
         }
         let Some(direction) = consume_presentation_arrow(ctx) else { return false };

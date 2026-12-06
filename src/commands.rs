@@ -1782,6 +1782,7 @@ impl App {
                                 | ppt::PptEvent::Click { .. }
                                 | ppt::PptEvent::Slide(_)
                                 | ppt::PptEvent::ActivateCompleted { .. }
+                                | ppt::PptEvent::VisibilityConfirmed { .. }
                                 | ppt::PptEvent::GotoCompleted { .. }
                         );
                         match ev {
@@ -1926,6 +1927,7 @@ impl App {
                                 }
                                 self.ui.status = format!("PowerPoint: не удалось увеличить слайд: {e}");
                             }
+                            ppt::PptEvent::VisibilityConfirmed { .. } => {}
                             ppt::PptEvent::ActivateCompleted { request_id, result } => {
                                 if self.ppt.closing.as_ref().is_some_and(|closing| closing.gen == gen) {
                                     self.ppt.activation_in_flight = None;

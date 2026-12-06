@@ -377,7 +377,19 @@ impl App {
         self.preview_hash_seq = self.preview_hash_seq.saturating_add(1);
         let request_id = self.preview_hash_seq;
         let namespace = self.preview_snapshot_namespace();
+        let root = self.preview_snapshot_root();
+        if let Some(temp) = &self.preview_temp {
+            if let Err(error) = temp.ensure_session_dir() {
+                self.preview_material_error = Some(error);
+                return;
+            }
+        } else if let Err(error) = std::fs::create_dir_all(&root) {
+            self.preview_material_error =
+                Some(format!("не удалось создать каталог снимков: {error}"));
+            return;
+        }
         let dest = preview_snapshot_path(
+            &root,
             &source,
             expected.as_deref(),
             &purpose,
@@ -587,7 +599,17 @@ impl App {
     pub(crate) fn preview_select_item(&mut self, id: u64) {
         crate::jlog!("[Preview] select item id={id}");
         let Some(item) = self.session.items.iter().find(|item| item.id == id) else { return };
-        if !matches!(item.kind.as_str(), "PPTX" | "PDF" | KIND_IMAGE) {
+        let supported = crate::material::MaterialKind::from_name(&item.name)
+            .or_else(|| crate::material::MaterialKind::from_path(&item.src))
+            .is_some_and(|kind| {
+                matches!(
+                    kind,
+                    crate::material::MaterialKind::PowerPoint
+                        | crate::material::MaterialKind::Pdf
+                        | crate::material::MaterialKind::Image
+                )
+            });
+        if !supported {
             self.ui.status = "Предпросмотр оператора поддерживает PowerPoint, PDF и изображения".into();
             return;
         }
@@ -884,6 +906,16 @@ impl App {
     /// Уникальное пространство имён снимков: профиль (каталог дискового кэша)
     /// плюс одноразовый идентификатор процесса. Два экземпляра и два профиля
     /// не используют одинаковые имена файлов.
+    /// Каталог снимков текущего экземпляра. В обычном Controller это
+    /// служебная область профиля; тесты без `PreviewTemp` получают отдельный
+    /// подкаталог дискового кэша, но никогда не исходную папку материала.
+    fn preview_snapshot_root(&self) -> PathBuf {
+        self.preview_temp
+            .as_ref()
+            .map(|temp| temp.session_dir().to_path_buf())
+            .unwrap_or_else(|| self.preview.cache().root().join("preview-temp"))
+    }
+
     fn preview_snapshot_namespace(&self) -> String {
         static PROCESS_NONCE: OnceLock<String> = OnceLock::new();
         let nonce = PROCESS_NONCE.get_or_init(|| {
@@ -962,6 +994,16 @@ impl App {
         // Убираем из учёта только пути, которых уже нет; оставшиеся файлы
         // сохраняем и не удаляем при следующем запуске автоматически.
         self.preview_created_snapshots.retain(|path, _| path.exists());
+    }
+
+    /// FIX №6.5.1: удалить временную область текущего экземпляра после
+    /// освобождения документов предпросмотра. Занятый файл не ждём бесконечно:
+    /// каталог останется, а следующий запуск удалит его по освобождённому mutex.
+    pub(crate) fn preview_temp_finish(&mut self) {
+        let Some(temp) = self.preview_temp.take() else { return };
+        if let Err(error) = temp.finish() {
+            crate::jlog!("[Preview] PREVIEW_TEMP_CLEANUP_DEFERRED reason={error}");
+        }
     }
 
     /// Временная диагностическая панель этапа 5.2.1.
@@ -1140,6 +1182,7 @@ impl App {
 /// и повторные подготовки не сталкиваются между собой. Существующий файл по
 /// этому пути никогда не удаляется и не перезаписывается.
 fn preview_snapshot_path(
+    root: &Path,
     source: &Path,
     expected: Option<&str>,
     purpose: &PreviewHashPurpose,
@@ -1165,17 +1208,17 @@ fn preview_snapshot_path(
             PreviewHashPurpose::Diagnostic { item_id } => format!("diag-{item_id}"),
             PreviewHashPurpose::Group { .. } => "group".to_string(),
         });
-    let parent = source.parent().unwrap_or_else(|| Path::new("."));
-    let long = parent.join(format!(
+    // Снимок всегда живёт в служебном каталоге экземпляра, а не рядом с
+    // исходным материалом. Имя по-прежнему уникально для профиля, запроса и
+    // процесса, поэтому два экземпляра не сталкиваются.
+    let long = root.join(format!(
         "{}{namespace}-{request_id}-{tag}-{stem}.{extension}",
         crate::preview::SNAPSHOT_PREFIX
     ));
     if long.as_os_str().len() <= 240 {
         long
     } else {
-        // Длинный путь рядом с исходником не помещается в типичный MAX_PATH:
-        // сохраняем ту же папку, но сокращаем имя до уникального префикса.
-        parent.join(format!(
+        root.join(format!(
             "{}{namespace}-{request_id}-{tag}.{extension}",
             crate::preview::SNAPSHOT_PREFIX
         ))
@@ -1479,14 +1522,21 @@ mod tests {
             sha256: sha.clone(),
             name: "deck.pptx".into(),
         };
-        let a = preview_snapshot_path(&source, Some(&sha), &group, 1, "instance-a");
-        let b = preview_snapshot_path(&source, Some(&sha), &group, 2, "instance-a");
-        let c = preview_snapshot_path(&source, Some(&sha), &group, 1, "instance-b");
+        let root = std::env::temp_dir().join("presentator_preview_snapshot_root");
+        std::fs::create_dir_all(&root).unwrap();
+        let a = preview_snapshot_path(&root, &source, Some(&sha), &group, 1, "instance-a");
+        let b = preview_snapshot_path(&root, &source, Some(&sha), &group, 2, "instance-a");
+        let c = preview_snapshot_path(&root, &source, Some(&sha), &group, 1, "instance-b");
         assert_ne!(a, b, "повторная подготовка получает новое имя");
         assert_ne!(a, c, "два экземпляра/профиля не используют одно имя");
         let name = a.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with(".presentator-preview-instance-a-1-"), "{name}");
-        assert_eq!(a.parent(), source.parent(), "снимок остаётся рядом с исходником");
+        assert_eq!(a.parent(), Some(root.as_path()), "снимок живёт в служебной папке");
+        assert_ne!(
+            a.parent(),
+            source.parent(),
+            "снимок не создаётся рядом с исходной презентацией"
+        );
     }
 
     #[test]
@@ -1572,7 +1622,9 @@ mod tests {
         app.preview_hash_seq = 0;
         let purpose = PreviewHashPurpose::Diagnostic { item_id: id };
         let namespace = app.preview_snapshot_namespace();
-        let dest = preview_snapshot_path(&path, None, &purpose, 1, &namespace);
+        let root = app.preview_snapshot_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = preview_snapshot_path(&root, &path, None, &purpose, 1, &namespace);
         std::fs::write(&dest, b"user file").unwrap();
 
         app.start_preview_snapshot(path.clone(), None, purpose);
