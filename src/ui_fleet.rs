@@ -1534,9 +1534,6 @@ impl App {
         self.recovery_load_error = None;
         self.recovery_enabled = true;
         self.recovery_finish_pending = false;
-        self.recovery_local_pending = None;
-        self.recovery_local_hold = false;
-        self.recovery_local_seek = None;
         self.recovery_source_error = None;
         self.recovery_chairman_hint = None;
         self.recovery_material_source = None;
@@ -1568,9 +1565,6 @@ impl App {
         self.recovery_material_source = None;
         self.recovery_material_item_id = None;
         self.recovery_chairman_hint = None;
-        self.recovery_local_hold = false;
-        self.recovery_local_pending = None;
-        self.recovery_local_seek = None;
         self.ui.status = format!(
             "Мероприятие завершено; закрытие прежних показов: {pending} (ожидается подтверждение)"
         );
@@ -1604,21 +1598,16 @@ impl App {
                 u32::try_from(item.pages).ok().filter(|pages| *pages > 0)
             )
         });
-        let local_saved = saved
+        // Controller не является демонстрационным участником. Старая запись
+        // LOCAL_TARGET безопасно игнорируется: реальные Agent сохраняются.
+        let saved_participants: Vec<_> = saved
             .participants
             .iter()
-            .find(|participant| participant.agent_id == show_coordinator::LOCAL_TARGET)
-            .cloned();
-        let local_show_id = local_saved.as_ref().map(|_| next_presentation_id());
-        let mut seeds = Vec::with_capacity(saved.participants.len());
+            .filter(|participant| participant.agent_id != show_coordinator::LOCAL_TARGET)
+            .collect();
+        let mut seeds = Vec::with_capacity(saved_participants.len());
         let mut modes = std::collections::BTreeMap::new();
-        for participant in &saved.participants {
-            let local = participant.agent_id == show_coordinator::LOCAL_TARGET;
-            let show_id = if local {
-                local_show_id.unwrap_or(participant.show_id)
-            } else {
-                participant.show_id
-            };
+        for participant in &saved_participants {
             let capabilities = self
                 .fleet
                 .registry
@@ -1627,7 +1616,7 @@ impl App {
             seeds.push(show_coordinator::ParticipantSeed {
                 agent_id: participant.agent_id.clone(),
                 session_id: 0,
-                show_id,
+                show_id: participant.show_id,
                 slide_sync: capabilities
                     .as_ref()
                     .is_none_or(|capabilities| capabilities.slide_sync),
@@ -1639,9 +1628,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|capabilities| capabilities.supports_chairman_ack())
             });
-            if !local {
-                modes.insert(participant.agent_id.clone(), participant.display_mode);
-            }
+            modes.insert(participant.agent_id.clone(), participant.display_mode);
         }
         let closing = finish || saved.is_closing();
         self.show_control.start_with_modes(
@@ -1650,16 +1637,10 @@ impl App {
             seeds,
             &modes
         );
-        for participant in &saved.participants {
-            let local = participant.agent_id == show_coordinator::LOCAL_TARGET;
-            let show_id = if local {
-                local_show_id.unwrap_or(participant.show_id)
-            } else {
-                participant.show_id
-            };
+        for participant in &saved_participants {
             self.show_control.restore_participant(
                 &participant.agent_id,
-                show_id,
+                participant.show_id,
                 participant.locally_closed
             );
             if saved.material.kind == crate::material::MaterialKind::Video {
@@ -1669,7 +1650,11 @@ impl App {
                 );
             }
         }
-        for retired in &saved.retired {
+        for retired in saved
+            .retired
+            .iter()
+            .filter(|retired| retired.agent_id != show_coordinator::LOCAL_TARGET)
+        {
             self.show_control.restore_retired_show(
                 &retired.agent_id,
                 retired.show_id,
@@ -1700,45 +1685,6 @@ impl App {
         self.recovery_material_item_id = saved.material.item_id;
         self.recovery_finish_pending = closing;
         self.recovery_source_error = None;
-        self.recovery_local_hold = false;
-        self.recovery_local_pending = None;
-        self.recovery_local_seek = None;
-        if let (Some(local), Some((item_id, path, _))) = (&local_saved, &item_info) {
-            if !local.locally_closed && !closing {
-                let size_ok = std::fs::metadata(path)
-                    .is_ok_and(|meta| meta.len() == saved.material.size);
-                if !size_ok {
-                    self.recovery_local_hold = true;
-                    self.recovery_source_error = Some(format!(
-                        "Локальный источник материала изменён или отсутствует ({}). \
-                         Удалённые показы продолжаются, локальный не открывается.",
-                        saved.material.name
-                    ));
-                } else {
-                    self.recovery_local_hold = true;
-                    self.recovery_local_pending = Some(RecoveryLocalOpen {
-                        item_id: *item_id,
-                        show_id: local_show_id.unwrap_or(local.show_id),
-                        sha256: saved.material.sha256.clone(),
-                        target: saved.position.unwrap_or(1).max(1)
-                    });
-                    self.recovery_local_seek =
-                        (saved.position.unwrap_or(1) > 1).then_some(saved.position.unwrap_or(1));
-                }
-            }
-        }
-        if local_saved
-            .as_ref()
-            .is_some_and(|local| !local.locally_closed)
-            && !closing
-            && item_info.is_none()
-        {
-            self.recovery_local_hold = true;
-            self.recovery_source_error = Some(format!(
-                "Локальный материал «{}» не найден в списке; удалённые показы продолжаются, локальный не открывается.",
-                saved.material.name
-            ));
-        }
         if let Some((item_id, path, _)) = &item_info {
             self.recovery_material_item_id = Some(*item_id);
             self.recovery_material_source = Some(path.to_string_lossy().into_owned());
@@ -1801,21 +1747,6 @@ impl App {
             }
         }
         let save_error = self.fleet_recovery_save_critical(closing).err();
-        if save_error.is_none()
-            && !closing
-            && local_saved.is_none()
-            && !saved.participants.is_empty()
-            && saved.material.kind == crate::material::MaterialKind::PowerPoint
-        {
-            if let Some((item_id, _, _)) = &item_info {
-                // 8.10 FIX: Controller не был participant, но операторский
-                // runtime является частью восстановленного мероприятия.
-                self.operator_ppt_group = Some(saved.group_id);
-                self.operator_ppt_item = Some(*item_id);
-                self.operator_ppt_runtime_windowed = None;
-                self.act(Cmd::Open { id: *item_id });
-            }
-        }
         let suffix = save_error
             .as_ref()
             .map(|error| format!("; ошибка сохранения: {error}"))
@@ -1828,137 +1759,16 @@ impl App {
             format!("Мероприятие восстановлено; запустите Fleet-сервер для согласования{suffix}")
         };
         jlog!(
-            "[FleetRecovery] RESTORED group={} material={} participants={} closing={closing} local={}",
+            "[FleetRecovery] RESTORED group={} material={} participants={} closing={closing}",
             saved.group_id,
             saved.material.name,
-            saved.participants.len(),
-            local_saved.is_some()
+            saved.participants.len()
         );
-    }
-
-    fn fleet_recovery_try_local(&mut self, pending: &RecoveryLocalOpen, now: Instant) -> bool {
-        if let Some(show) = &self.session.show {
-            if show.id != pending.item_id || show.gen != pending.show_id {
-                self.recovery_source_error = Some(
-                    "Локальный показ занят другим материалом; восстановление локального участия пропущено"
-                        .into()
-                );
-                self.recovery_local_pending = None;
-                self.recovery_local_hold = false;
-                return true;
-            }
-            self.recovery_local_pending = None;
-            self.recovery_local_hold = false;
-            return true;
-        }
-        let Some(path) = self
-            .session
-            .items
-            .iter()
-            .find(|item| item.id == pending.item_id)
-            .map(|item| item.src.clone())
-        else {
-            self.recovery_source_error =
-                Some("Локальный материал исчез из списка; показ не открывается".into());
-            self.recovery_local_pending = None;
-            self.recovery_local_hold = false;
-            return true;
-        };
-        let video_restore = self
-            .show_control
-            .active()
-            .and_then(|active| active.kind)
-            == Some(crate::material::MaterialKind::Video);
-        if video_restore {
-            let hash = crate::fleet::transfer::sha256_file_cancellable(
-                &path,
-                &std::sync::atomic::AtomicBool::new(false)
-            );
-            if !hash.is_ok_and(|hash| hash.eq_ignore_ascii_case(&pending.sha256)) {
-                self.recovery_source_error = Some(
-                    "SHA-256 видеофайла изменился; локальный показ не открывается, удалённые показы сохранены"
-                        .into()
-                );
-                self.recovery_local_pending = None;
-                self.recovery_local_hold = true;
-                return true;
-            }
-        } else if let Some(verified) = &self.preview_verified {
-            if verified.source_path != path {
-                return false;
-            }
-            if !verified.sha256.eq_ignore_ascii_case(&pending.sha256) {
-                self.recovery_source_error = Some(
-                    "SHA-256 источника изменился; локальный показ не открывается, удалённые показы сохранены"
-                        .into()
-                );
-                self.recovery_local_pending = None;
-                self.recovery_local_hold = true;
-                return true;
-            }
-        } else {
-            if let Some(error) = self.preview_material_error.as_deref() {
-                self.recovery_source_error =
-                    Some(format!("Не удалось проверить локальный источник: {error}"));
-                self.recovery_local_pending = None;
-                self.recovery_local_hold = true;
-                return true;
-            }
-            return false;
-        }
-        if !self
-            .session
-            .items
-            .iter()
-            .find(|item| item.id == pending.item_id)
-            .is_some_and(|item| matches!(item.status, Status::Ready))
-        {
-            return false;
-        }
-        let show_id = if pending.show_id > self.session.show_gen {
-            pending.show_id
-        } else {
-            next_presentation_id()
-        };
-        if show_id != pending.show_id {
-            self.show_control.set_local_show_id(show_id);
-        }
-        self.session.show_gen = show_id.saturating_sub(1);
-        self.act(Cmd::Open { id: pending.item_id });
-        if self.session.show.as_ref().is_some_and(|show| show.gen == show_id) {
-            let pages = self
-                .session
-                .items
-                .iter()
-                .find(|item| item.id == pending.item_id)
-                .map(|item| item.pages.max(1) as u32);
-            self.show_control.on_local_position(
-                show_id,
-                fleet::protocol::PresentationPhase::Preparing,
-                None,
-                pages,
-                now
-            );
-            self.recovery_local_pending = None;
-            self.recovery_local_hold = false;
-            if pending.target > 1 {
-                self.recovery_local_seek = Some(pending.target);
-            }
-            self.ui.status = "Локальный показ восстанавливается".into();
-        } else {
-            self.recovery_source_error =
-                Some("Не удалось открыть локальный показ после восстановления".into());
-            self.recovery_local_pending = None;
-            self.recovery_local_hold = false;
-        }
-        true
     }
 
     pub(crate) fn fleet_recovery_state_tick(&mut self, now: Instant) {
         self.active_show_store.tick(now);
-        let stage88_local = self.show_control.restore_result(show_coordinator::LOCAL_TARGET)
-            .is_some_and(|result| result.outcome == show_coordinator::RestoreOutcome::InProgress);
-        if (!self.recovery_enabled && !stage88_local)
+        if !self.recovery_enabled
             || self.recovery_prompt.is_some()
             || self.recovery_load_error.is_some()
         {
@@ -1967,30 +1777,6 @@ impl App {
         if self.recovery_finish_pending && self.fleet.controller.handle.is_some() {
             if self.fleet_close_presentations() {
                 self.recovery_finish_pending = false;
-            }
-        }
-        if let Some(pending) = self.recovery_local_pending.clone() {
-            let _ = self.fleet_recovery_try_local(&pending, now);
-        }
-        if let Some(target) = self.recovery_local_seek {
-            let local = self.show_control.active().and_then(|active| {
-                active
-                    .participants
-                    .get(show_coordinator::LOCAL_TARGET)
-                    .map(|local| {
-                        (
-                            local.phase == fleet::protocol::PresentationPhase::Shown,
-                            local.current_position
-                        )
-                    })
-            });
-            if let Some((shown, current)) = local {
-                if shown {
-                    self.recovery_local_seek = None;
-                    if current != Some(crate::material::ShowPosition::Indexed(target)) {
-                        self.show_go_to(target);
-                    }
-                }
             }
         }
         if now.duration_since(self.recovery_snapshot_at) < Duration::from_millis(250) {
@@ -2294,25 +2080,12 @@ impl App {
             });
             modes.insert(agent.agent_id.clone(), mode);
         }
-        let local = self.show_control.local_selected();
-        if local {
-            seeds.push(show_coordinator::ParticipantSeed {
-                agent_id: show_coordinator::LOCAL_TARGET.into(),
-                session_id: 0,
-                show_id: self.session.show_gen.saturating_add(1),
-                slide_sync: true,
-                chairman_control: false,
-                raster_show: false,
-                chairman_ack: false,
-            });
-        }
         if seeds.is_empty() {
             jlog!(
-                "[FleetController] LAUNCH_REJECTED reason=no_ready_agents selected={} local={} raster={any_raster}",
-                selected.len(),
-                local
+                "[FleetController] LAUNCH_REJECTED reason=no_ready_agents selected={} raster={any_raster}",
+                selected.len()
             );
-            self.ui.status = if selected.is_empty() && !local {
+            self.ui.status = if selected.is_empty() {
                 "Выберите устройства на панели «Цели показа»".into()
             } else if video_unsupported > 0 {
                 "Ни одно выбранное устройство не поддерживает удалённое видео".into()
@@ -2323,22 +2096,17 @@ impl App {
             };
             return;
         }
-        let remote_count = seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET).count();
+        let remote_count = seeds.len();
         if remote_count > 0 && self.fleet.controller.handle.is_none() {
             self.ui.status = "Fleet-сервер не запущен".into();
             return;
         }
-        // 8.10 FIX: операторский runtime прежнего мероприятия не должен
-        // пережить смену материала/новый запуск.
-        if self.operator_group_runtime_gen().is_some() {
+        // Операторский/локальный runtime прежнего мероприятия не должен
+        // пережить смену материала или новый запуск.
+        if self.session.show.is_some() {
             self.close_show();
         }
-        self.operator_ppt_group = None;
-        self.operator_ppt_item = None;
         let group_id = next_presentation_id();
-        // Прежний локальный показ закрывается только если это действительно
-        // участник прежней группы, а не независимый материал.
-        let old_local_group = self.local_group_runtime_gen();
         let previous_control = self.show_control.clone();
         let previous_chairman_hint = self.recovery_chairman_hint.clone();
         let previous_material_source = self.recovery_material_source.clone();
@@ -2392,16 +2160,6 @@ impl App {
             jlog!("[FleetController] LAUNCH_ABORTED reason=state_save {error}");
             return;
         }
-        let operator_local = kind == crate::material::MaterialKind::PowerPoint
-            && !local
-            && remote_count > 0;
-        self.operator_ppt_group = operator_local.then_some(group_id);
-        self.operator_ppt_item = operator_local.then_some(id);
-        self.operator_ppt_restore = None;
-        self.operator_ppt_restore_result = None;
-        if operator_local {
-            self.operator_ppt_runtime_windowed = None;
-        }
         if kind == crate::material::MaterialKind::PowerPoint
             && self.show_control.active().is_some_and(|active| {
                 active
@@ -2414,9 +2172,8 @@ impl App {
             self.preview_select_item(id);
         }
         jlog!(
-            "[FleetController] GROUP_START group={group_id} seeds={} remote={} local={local} raster={}",
+            "[FleetController] GROUP_START group={group_id} seeds={} raster={}",
             seeds.len(),
-            seeds.iter().filter(|seed| seed.agent_id != show_coordinator::LOCAL_TARGET).count(),
             modes.values().filter(|mode| **mode == crate::material::DisplayMode::Raster).count()
         );
         for seed in &seeds {
@@ -2441,11 +2198,6 @@ impl App {
             });
             self.preview_material_error = None;
             self.preview_selected = None;
-        }
-        if plan.close_local
-            && old_local_group.is_some_and(|gen| self.session.show.as_ref().is_some_and(|show| show.gen == gen))
-        {
-            self.close_show();
         }
         let now = Instant::now();
         let close_dispatch = self.dispatch_close_targets(plan.close, now);
@@ -2517,32 +2269,9 @@ impl App {
                 }
             }
         }
-        if local {
-            self.act(Cmd::Open { id });
-            if let Some(show) = &self.session.show {
-                self.show_control.on_local_position(
-                    show.gen,
-                    fleet::protocol::PresentationPhase::Preparing,
-                    None,
-                    Some(show.pages.max(1) as u32),
-                    now,
-                );
-            }
-        } else if operator_local {
-            // Операторский PowerPoint — не участник группы. Он открывается
-            // локально и после Shown становится источником навигации.
-            self.act(Cmd::Open { id });
-        }
         self.ui.status = if skipped == 0 && close_failed == 0 {
             format!(
-                "Группа {group_id}: запуск отправлен на {sent} Agent; локальный показ: {}; прежние закрытия: {close_sent}",
-                if local {
-                    "участник"
-                } else if operator_local {
-                    "операторский"
-                } else {
-                    "нет"
-                }
+                "Группа {group_id}: запуск отправлен на {sent} Agent; прежние закрытия: {close_sent}"
             )
         } else if video_unsupported > 0 {
             format!(
@@ -2562,7 +2291,7 @@ impl App {
         } else {
             format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
         };
-        self.operator_auto_open_after_start(sent > 0 || local || operator_local);
+        self.operator_auto_open_after_start(sent > 0);
     }
 
     pub(crate) fn apply_local_video_control(&mut self, control: fleet::protocol::VideoControl) {
@@ -2702,9 +2431,6 @@ impl App {
             return false;
         }
         self.recovery_chairman_hint = None;
-        self.recovery_local_pending = None;
-        self.recovery_local_hold = false;
-        self.recovery_local_seek = None;
         self.apply_group_local_close(plan.close_local, local_group);
         let now = Instant::now();
         let dispatch = self.dispatch_close_targets(plan.close, now);
@@ -2762,9 +2488,6 @@ impl App {
             return false;
         }
         self.recovery_chairman_hint = None;
-        self.recovery_local_pending = None;
-        self.recovery_local_hold = false;
-        self.recovery_local_seek = None;
         self.apply_group_local_close(plan.close_local, local_group);
         let now = Instant::now();
         let dispatch = self.dispatch_close_targets(plan.close, now);
@@ -2908,16 +2631,7 @@ impl App {
     /// Команда клавиатуры управляет группой, только если локальный показ не
     /// является независимым посторонним материалом.
     pub(crate) fn fleet_group_takes_input(&self) -> bool {
-        if self.show_control.active().is_none() {
-            return false;
-        }
-        match self.session.show.as_ref() {
-            Some(show) => {
-                self.local_group_runtime_gen() == Some(show.gen)
-                    || self.operator_group_runtime_gen() == Some(show.gen)
-            }
-            None => true,
-        }
+        self.show_control.active().is_some() && self.session.show.is_none()
     }
 
     /// Закрытие локального участника подтверждено COM-событием.
@@ -3058,58 +2772,6 @@ impl App {
         };
     }
 
-    fn send_operator_runtime_command(
-        &mut self,
-        gen: u64,
-        command: &show_coordinator::OperatorCommand,
-    ) -> bool {
-        if self.ppt.closing.is_some() {
-            return false;
-        }
-        if self.show_control.operator_has_expected(gen) {
-            // Одна COM-команда уже выполняется; последняя цель остаётся
-            // в pending и будет отправлена после подтверждения.
-            return false;
-        }
-        let result = match command.click {
-            Some(click) => self.ppt.host.goto_click_checked(
-                gen,
-                command.operation_id,
-                command.slide as usize,
-                click,
-                command.absolute,
-            ),
-            None => self.ppt.host.goto_checked(
-                gen,
-                command.operation_id,
-                command.slide as usize,
-            ),
-        };
-        match result {
-            Ok(()) => {
-                self.show_control.operator_command_sent(gen, command);
-                jlog!(
-                    "[FleetController] OPERATOR_NAV operation={} gen={} slide={} click={:?} absolute={}",
-                    command.operation_id,
-                    gen,
-                    command.slide,
-                    command.click,
-                    command.absolute
-                );
-                true
-            }
-            Err(error) => {
-                self.show_control.operator_command_failed(gen, command.operation_id);
-                self.ui.status = format!("Локальный PowerPoint: {error}");
-                jlog!(
-                    "[FleetController] OPERATOR_NAV_FAILED operation={} gen={} reason={error}",
-                    command.operation_id,
-                    gen
-                );
-                false
-            }
-        }
-    }
 
     fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
         if self.ppt.closing.is_some() {
@@ -3226,25 +2888,6 @@ impl App {
         if let Some(control) = plan.local_video {
             self.apply_local_video_control(control);
         }
-        if let Some((operation_id, slide, shape_id, control)) = plan.operator_media {
-            let media_present = self.session.show.as_ref().is_some_and(|show| {
-                matches!(&show.kind, ShowKind::Ppt(ppt) if ppt.media.0 == slide as usize && ppt.media.1.iter().any(|item| item.id == shape_id))
-            });
-            let gen = self.operator_group_runtime_gen();
-            if media_present && gen.is_some() {
-                if let Some(gen) = gen {
-                    match self.ppt.host.media_checked(gen, operation_id, slide as usize, shape_id, control) {
-                        Ok(()) => jlog!(
-                            "[FleetController] OPERATOR_MEDIA operation={operation_id} gen={gen} slide={slide} shape={shape_id} action={control:?}"
-                        ),
-                        Err(error) => {
-                            failed += 1;
-                            self.ui.status = format!("Локальный PowerPoint: {error}");
-                        }
-                    }
-                }
-            }
-        }
         for command in plan.commands {
             let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
             if current != Some(command.session_id) {
@@ -3315,20 +2958,11 @@ impl App {
             }
         }
         if let Some(command) = plan.operator {
-            let ready = self.operator_group_runtime_gen().is_some_and(|gen| {
-                self.session.show.as_ref().is_some_and(|show| {
-                    show.gen == gen
-                        && matches!(&show.kind, ShowKind::Ppt(ppt) if ppt.phase == PptPhase::Shown)
-                })
-            });
-            if ready {
-                if let Some(gen) = self.operator_group_runtime_gen() {
-                    self.send_operator_runtime_command(gen, &command);
-                }
-            }
-        }
-        if plan.local_target.is_some() {
-            self.pump_local_goto();
+            jlog!(
+                "[FleetController] OPERATOR_COMMAND_IGNORED operation={} slide={} reason=no_local_runtime",
+                command.operation_id,
+                command.slide
+            );
         }
         if failed > 0 {
             self.ui.status = format!("Не удалось отправить переход {failed} устройствам");
@@ -3722,9 +3356,7 @@ impl App {
                     (participant.agent_id.clone(), session)
                 })
                 .collect();
-            let local = active
-                .participants
-                .contains_key(show_coordinator::LOCAL_TARGET);
+            let local = false;
             return (targets, local);
         }
         let targets = self
@@ -3740,9 +3372,7 @@ impl App {
                 (agent_id.clone(), session)
             })
             .collect();
-        let local = self.show_control.local_selected()
-            || self.show_control.selected_targets().is_empty();
-        (targets, local)
+        (targets, false)
     }
 
     pub(crate) fn remote_scene_kind(&self) -> Option<SceneKind> {
@@ -4365,253 +3995,22 @@ impl App {
     }
 
     pub(crate) fn show_restore_all(&mut self) {
-        if self.ppt.closing.is_some() {
-            // Restore — явное действие оператора: даём застрявшему Closing
-            // ещё одну ограниченную попытку безопасно найти и отпустить
-            // управляемый документ, не завершая чужие процессы. Операторский
-            // runtime продолжит восстановление после подтверждения Closed.
-            if self.operator_ppt_group.is_some() {
-                self.show_restore_operator_runtime(Instant::now());
-            } else if !self.request_ppt_runtime_recovery(true) {
-                self.ui.status = "PowerPoint оператора закрывается".into();
-            }
-            return;
-        }
         self.show_restore_targets(None);
     }
 
     pub(crate) fn show_restore_agent(&mut self, agent_id: &str) {
-        if self.ppt.closing.is_some() {
-            self.ui.status = "PowerPoint оператора закрывается".into();
-            return;
-        }
         self.show_restore_targets(Some(agent_id));
-    }
-
-    /// BUG-810-19: операторский PowerPoint исправен, даже если он не выбран
-    /// участником группы. Проверяется именно его show_id/материал/окно.
-    pub(crate) fn operator_ppt_show_healthy(&self) -> bool {
-        let Some(group_id) = self.operator_ppt_group else { return false };
-        let Some(item_id) = self.operator_ppt_item else { return false };
-        let Some(active) = self.show_control.active() else { return false };
-        if active.group_id != group_id || active.closing {
-            return false;
-        }
-        let Some(show) = self.session.show.as_ref() else { return false };
-        if show.id != item_id {
-            return false;
-        }
-        matches!(
-            &show.kind,
-            ShowKind::Ppt(ppt)
-                if ppt.phase == PptPhase::Shown
-                    && ppt.hwnd != 0
-                    && crate::ppt::slideshow_window_valid(ppt.hwnd)
-        )
-    }
-
-    /// Запустить отдельное восстановление операторского PowerPoint. Не
-    /// изменяет цель группы и не создаёт второго участника.
-    fn show_restore_operator_runtime(&mut self, now: Instant) {
-        let Some(active) = self.show_control.active() else { return };
-        if active.closing || active.kind != Some(crate::material::MaterialKind::PowerPoint) {
-            return;
-        }
-        let Some(group_id) = self.operator_ppt_group else { return };
-        if active.group_id != group_id {
-            return;
-        }
-        let item_id = self
-            .active_material_item_id()
-            .or(self.operator_ppt_item)
-            .or(self.recovery_material_item_id);
-        let Some(item_id) = item_id else {
-            self.operator_ppt_restore = None;
-            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                outcome: show_coordinator::RestoreOutcome::Impossible,
-                detail: "Операторский PowerPoint: материал группы не найден в списке".into(),
-            });
-            return;
-        };
-        if self.operator_ppt_show_healthy() {
-            self.operator_ppt_restore = None;
-            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                outcome: show_coordinator::RestoreOutcome::AlreadyHealthy,
-                detail: "PowerPoint оператора уже работает; повторный запуск не нужен".into(),
-            });
-            return;
-        }
-        self.operator_ppt_restore = Some(crate::OperatorPptRestore {
-            group_id,
-            item_id,
-            sha256: active.material.sha256.clone(),
-            started: now,
-            attempts: 0,
-            last_request_at: None,
-        });
-        self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-            outcome: show_coordinator::RestoreOutcome::InProgress,
-            detail: "PowerPoint оператора восстанавливается; Agent не перезапускаются".into(),
-        });
-        if self.ppt.closing.is_some() {
-            self.request_ppt_runtime_recovery(true);
-            return;
-        }
-        self.operator_ppt_restore_tick(now);
-    }
-
-    pub(crate) fn operator_ppt_restore_tick(&mut self, now: Instant) {
-        let Some(mut pending) = self.operator_ppt_restore.clone() else { return };
-        let Some(active) = self.show_control.active() else {
-            self.operator_ppt_restore = None;
-            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                outcome: show_coordinator::RestoreOutcome::Unavailable,
-                detail: "Групповой показ завершился; восстановление PowerPoint оператора отменено"
-                    .into(),
-            });
-            return;
-        };
-        if active.group_id != pending.group_id
-            || active.closing
-            || active.kind != Some(crate::material::MaterialKind::PowerPoint)
-            || !active.material.sha256.eq_ignore_ascii_case(&pending.sha256)
-        {
-            self.operator_ppt_restore = None;
-            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                outcome: show_coordinator::RestoreOutcome::Unavailable,
-                detail: "Группа завершается или материал сменился; восстановление отменено".into(),
-            });
-            return;
-        }
-        if self.operator_ppt_show_healthy() {
-            let position_ready = self
-                .operator_group_runtime_gen()
-                .is_some_and(|gen| self.show_control.operator_target_reached(gen));
-            if !position_ready {
-                if pending.started.elapsed() > Duration::from_secs(15) {
-                    self.operator_ppt_restore = None;
-                    self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                        outcome: show_coordinator::RestoreOutcome::Unconfirmed,
-                        detail: "PowerPoint оператора открыт, но позиция группы не подтверждена"
-                            .into(),
-                    });
-                } else {
-                    self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                        outcome: show_coordinator::RestoreOutcome::InProgress,
-                        detail: "PowerPoint оператора готов; позиция группы догоняется".into(),
-                    });
-                }
-                return;
-            }
-            self.operator_ppt_restore = None;
-            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                outcome: show_coordinator::RestoreOutcome::Restored,
-                detail: "PowerPoint оператора восстановлен на актуальной позиции".into(),
-            });
-            return;
-        }
-        if self.ppt.closing.is_some() {
-            self.request_ppt_runtime_recovery(false);
-            return;
-        }
-        if let Some(show) = self.session.show.as_ref() {
-            if show.id != pending.item_id {
-                self.operator_ppt_restore = None;
-                self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                    outcome: show_coordinator::RestoreOutcome::Impossible,
-                    detail: "Локальный показ занят независимым материалом; он не заменён".into(),
-                });
-                return;
-            }
-            if matches!(&show.kind, ShowKind::Ppt(ppt) if ppt.phase != PptPhase::Shown) {
-                if pending.started.elapsed() > Duration::from_secs(15) {
-                    self.operator_ppt_restore = None;
-                    self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                        outcome: show_coordinator::RestoreOutcome::Unconfirmed,
-                        detail: "PowerPoint оператора не подтвердил готовность за 15 с".into(),
-                    });
-                }
-                return;
-            }
-        }
-        if pending.started.elapsed() > Duration::from_secs(15) || pending.attempts >= 2 {
-            self.operator_ppt_restore = None;
-            self.operator_ppt_restore_result = Some(show_coordinator::RestoreResult {
-                outcome: show_coordinator::RestoreOutcome::Unconfirmed,
-                detail: "PowerPoint оператора не удалось открыть; нужна повторная попытка".into(),
-            });
-            return;
-        }
-        if pending
-            .last_request_at
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
-        {
-            return;
-        }
-        pending.attempts = pending.attempts.saturating_add(1);
-        pending.last_request_at = Some(now);
-        let item_id = pending.item_id;
-        self.operator_ppt_restore = Some(pending);
-        self.act(Cmd::Open { id: item_id });
     }
 
     fn show_restore_targets(&mut self, agent_id: Option<&str>) {
         let now = Instant::now();
-        if agent_id.is_none() {
-            self.show_restore_operator_runtime(now);
-        }
-        let local_requested = self.show_control.active().is_some_and(|active| {
-            active.participants.contains_key(show_coordinator::LOCAL_TARGET)
-                && agent_id.is_none_or(|agent_id| agent_id == show_coordinator::LOCAL_TARGET)
-        });
-        let local_matches = self.stage88_local_show_matches();
-        let local_conflict = local_requested && self.session.show.is_some() && !local_matches;
-        let local_missing = local_requested && self.session.show.is_none();
         let mut next = || next_presentation_id();
         let result = match agent_id {
             Some(agent_id) => self.show_control.restore_agent_at(agent_id, now, &mut next),
             None => self.show_control.restore_all(now, &mut next)
         };
         match result {
-            Ok(mut plan) => {
-                if local_conflict {
-                    plan.local_target = None;
-                    self.show_control.cancel_local_restore(
-                        "Локальный показ занят независимым материалом; он не закрыт и не заменён".into()
-                    );
-                } else if local_missing {
-                    let local_gen = self.local_group_participant_gen();
-                    let release_unconfirmed = local_gen.is_some_and(|gen| {
-                        self.ppt.opened_gens.contains(&gen) && !self.ppt.closed_gens.contains(&gen)
-                    });
-                    if release_unconfirmed {
-                        plan.local_target = None;
-                        self.show_control.fail_restore(
-                            show_coordinator::LOCAL_TARGET,
-                            show_coordinator::RestoreOutcome::Unconfirmed,
-                            "Прежний локальный runtime ещё не подтвердил освобождение; новый не создан".into()
-                        );
-                    } else if let Err(error) = self.stage88_schedule_local_restore() {
-                        plan.local_target = None;
-                        self.show_control.fail_restore(
-                            show_coordinator::LOCAL_TARGET,
-                            show_coordinator::RestoreOutcome::Impossible,
-                            error
-                        );
-                    }
-                } else if local_requested && local_matches {
-                    self.recovery_source_error = None;
-                    let video = self
-                        .show_control
-                        .active()
-                        .is_some_and(|active| {
-                            active.kind == Some(crate::material::MaterialKind::Video)
-                        });
-                    if !video {
-                        self.show_control.on_local_focus(fleet::protocol::PresentationFocus::Unknown);
-                        self.act(Cmd::RestoreFocus);
-                    }
-                }
+            Ok(plan) => {
                 self.dispatch_navigation_plan(plan);
                 self.ui.status = "Комплексное восстановление запрошено; итоги показаны по каждому устройству".into();
                 self.fleet_recovery_tick();
@@ -4621,102 +4020,8 @@ impl App {
         }
     }
 
-    fn stage88_local_show_matches(&self) -> bool {
-        let Some(show) = self.session.show.as_ref() else { return false };
-        let Some(active) = self.show_control.active() else { return false };
-        let Some(local) = active.participants.get(show_coordinator::LOCAL_TARGET) else { return false };
-        if local.show_id != show.gen {
-            return false;
-        }
-        if let Some(item_id) = self.recovery_material_item_id {
-            if item_id != show.id {
-                return false;
-            }
-        }
-        self.fleet.controller.sync.as_ref().is_none_or(|sync| {
-            let snapshot = sync.snapshot();
-            snapshot.materials.get(&format!("i:{}", show.id)).and_then(|material| material.file.as_ref())
-                .is_none_or(|file| {
-                    file.sha256.eq_ignore_ascii_case(&active.material.sha256)
-                        && file.size == active.material.size
-                })
-        })
-    }
-
-    fn stage88_schedule_local_restore(&mut self) -> Result<(), String> {
-        let (show_id, target, sha256, kind) = {
-            let active = self.show_control.active().ok_or("нет активной группы показа")?;
-            let local = active.participants.get(show_coordinator::LOCAL_TARGET)
-                .ok_or("локальный Controller не участвует в активном показе")?;
-            (
-                local.show_id,
-                active.target_slide.index().unwrap_or(1),
-                active.material.sha256.clone(),
-                active.kind
-            )
-        };
-        let item_id = self.active_material_item_id().or(self.recovery_material_item_id)
-            .filter(|item_id| self.session.items.iter().any(|item| item.id == *item_id))
-            .ok_or("Локальный материал не найден в списке; повторное открытие невозможно")?;
-        self.recovery_source_error = None;
-        self.recovery_local_hold = true;
-        self.recovery_local_seek = None;
-        self.recovery_local_pending = Some(RecoveryLocalOpen {
-            item_id,
-            show_id,
-            sha256,
-            target
-        });
-        if kind == Some(crate::material::MaterialKind::Video) {
-            self.show_control.note_restore(
-                show_coordinator::LOCAL_TARGET,
-                "Локальный видеопроигрыватель будет подготовлен без запуска и без seek".into()
-            );
-        } else {
-            self.preview_select_item(item_id);
-        }
-        Ok(())
-    }
-
-    fn stage88_pump_local_restore(&mut self) {
-        if self.session.show.is_some() || self.recovery_local_hold {
-            return;
-        }
-        if !self.show_control.restore_result(show_coordinator::LOCAL_TARGET)
-            .is_some_and(|result| result.outcome == show_coordinator::RestoreOutcome::InProgress)
-        {
-            return;
-        }
-        let local_idle = self.show_control.active().is_some_and(|active| {
-            active.participants.get(show_coordinator::LOCAL_TARGET).is_some_and(|local| {
-                matches!(local.phase, fleet::protocol::PresentationPhase::Idle | fleet::protocol::PresentationPhase::Failed)
-            })
-        });
-        if !local_idle {
-            return;
-        }
-        let local_gen = self.local_group_participant_gen();
-        let release_unconfirmed = local_gen.is_some_and(|gen| {
-            self.ppt.opened_gens.contains(&gen) && !self.ppt.closed_gens.contains(&gen)
-        });
-        if release_unconfirmed {
-            self.show_control.fail_restore(
-                show_coordinator::LOCAL_TARGET,
-                show_coordinator::RestoreOutcome::Unconfirmed,
-                "Прежний локальный runtime ещё не подтвердил освобождение; новый не создан".into()
-            );
-        } else if let Err(error) = self.stage88_schedule_local_restore() {
-            self.show_control.fail_restore(
-                show_coordinator::LOCAL_TARGET,
-                show_coordinator::RestoreOutcome::Impossible,
-                error
-            );
-        }
-    }
-
     pub(crate) fn show_control_tick(&mut self) {
         let now = Instant::now();
-        self.operator_ppt_restore_tick(now);
         self.show_control.expire(now);
         self.show_control.expire_transitions(now);
         let local_focus = match &self.ppt.focus {
@@ -4739,7 +4044,6 @@ impl App {
             }
         }
         self.show_control.restore_tick(now);
-        self.stage88_pump_local_restore();
         if let Some(reason) = self.show_control.validate_chairman() {
             self.ui.status = format!("Управление возвращено оператору: {reason}");
         }
@@ -4747,7 +4051,6 @@ impl App {
         let transition_nav = self.show_control.sync_transition_targets(now, &mut next);
         self.dispatch_navigation_plan(transition_nav);
         self.fleet_display_transition_tick();
-        let active_closing = self.show_control.active().is_some_and(|active| active.closing);
         if let Some(gen) = self.local_group_video_gen() {
             let material_sha = self
                 .show_control
@@ -4914,129 +4217,9 @@ impl App {
             if let Some(slide) = current {
                 self.show_control.on_local_media(gen, slide, media);
             }
-        } else if let Some(gen) = self.operator_group_runtime_gen() {
-            let Some((group_id, material)) = self.show_control.active().map(|active| {
-                (active.group_id, active.material.clone())
-            }) else {
-                return;
-            };
-            if !self
-                .show_control
-                .note_operator_runtime(group_id, gen, material.clone())
-            {
-                return;
-            }
-            let (phase, pages) = self.session.show.as_ref().map_or(
-                (fleet::protocol::PresentationPhase::Preparing, 1),
-                |show| {
-                    let phase = match &show.kind {
-                        ShowKind::Ppt(ppt) if ppt.phase == PptPhase::Shown => {
-                            fleet::protocol::PresentationPhase::Shown
-                        }
-                        _ => fleet::protocol::PresentationPhase::Preparing,
-                    };
-                    (phase, show.pages.max(1))
-                },
-            );
-            let current = if phase == fleet::protocol::PresentationPhase::Shown {
-                self.ppt.pos.and_then(|(pos_gen, current, _)| {
-                    (pos_gen == gen && current > 0).then_some(current)
-                })
-            } else {
-                None
-            };
-            let total = self
-                .ppt
-                .pos
-                .filter(|(pos_gen, _, total)| *pos_gen == gen && *total > 0)
-                .map(|(_, _, total)| total)
-                .or_else(|| u32::try_from(pages).ok());
-            let (click_index, click_count) = self
-                .ppt
-                .click
-                .filter(|click| click.gen == gen && Some(click.slide) == current)
-                .map(|click| (click.index, click.count))
-                .unwrap_or((None, None));
-            let position_changed = self
-                .show_control
-                .on_operator_position(
-                    gen,
-                    phase,
-                    current,
-                    total,
-                    click_index,
-                    click_count,
-                );
-            if phase == fleet::protocol::PresentationPhase::Shown && position_changed {
-                if let Some(slide) = current {
-                    let event = show_coordinator::LocalNavigationEvent {
-                        show_id: gen,
-                        presentation_sha256: material.sha256.clone(),
-                        slide,
-                        click_index,
-                        click_count,
-                        authority_epoch: self.show_control.authority_epoch(),
-                    };
-                    let navigation = {
-                        let mut next = || next_presentation_id();
-                        self.show_control.on_operator_navigation(
-                            &event,
-                            total,
-                            now,
-                            &mut next,
-                        )
-                    };
-                    self.dispatch_navigation_plan(navigation);
-                }
-            }
-            if phase == fleet::protocol::PresentationPhase::Shown {
-                if let Some(operation) =
-                    self.show_control.operator_command_timeout(gen, now)
-                {
-                    // Не ждём потерянное GotoCompleted бесконечно. Снимаем
-                    // только ожидание подтверждения; фактическая позиция
-                    // сверяется ниже, а новая команда остаётся одной
-                    // последней целью в pending. Работающий COM-вызов не
-                    // прерывается.
-                    self.show_control.operator_command_failed(gen, operation);
-                    self.ui.status = format!(
-                        "Локальный PowerPoint: переход {operation} не подтверждён; выполняется сверка позиции"
-                    );
-                    jlog!(
-                        "[FleetController] OPERATOR_NAV_TIMEOUT_CLEARED gen={} operation={operation}",
-                        gen
-                    );
-                }
-                let mut next = || next_presentation_id();
-                let _ = self.show_control.ensure_operator_target(gen, &mut next);
-                if let Some(command) = self.show_control.take_operator_command(gen) {
-                    self.send_operator_runtime_command(gen, &command);
-                }
-            }
-            if self.ppt.media_polled.elapsed() >= std::time::Duration::from_millis(500) {
-                self.ppt.media_polled = now;
-                self.ppt.host.media_poll();
-            }
         } else if self.session.show.is_some() {
-            // Независимый материал заменил локального участника группы:
-            // группа продолжает удалённый показ и не закрывает новый материал.
+            // Независимый материал не является участником группы.
             self.show_control.local_replaced();
-        } else if let Some(gen) = self.local_group_participant_gen() {
-            if self.recovery_local_hold {
-                // Локальный runtime ещё не открыт после восстановления; не
-                // выдаём это за намеренный Escape.
-                self.pump_local_goto();
-                return;
-            }
-            let no_live_document = self.ppt.closed_gens.contains(&gen)
-                || !self.ppt.opened_gens.contains(&gen);
-            if no_live_document {
-                if active_closing {
-                    self.show_control.confirm_local_closed(gen);
-                } else {
-                    self.show_control.local_ended(gen);
-                }
-            }
         }
         self.pump_local_goto();
     }
@@ -7872,10 +7055,14 @@ mod tests {
             701,
             "существующий runtime сохраняет show_id"
         );
-        assert!(active.participants.contains_key(show_coordinator::LOCAL_TARGET));
+        assert!(
+            !active
+                .participants
+                .contains_key(show_coordinator::LOCAL_TARGET),
+            "старый локальный участник исключён при восстановлении"
+        );
         assert!(app.show_control.started_elapsed(Instant::now()).unwrap()
             >= Duration::from_secs(120));
-        assert!(app.recovery_local_pending.is_some());
         assert!(app.fleet.controller.handle.is_none());
         assert!(app.show_control.active().is_some(), "до сервера команды не отправляются");
         let _ = std::fs::remove_file(&path);

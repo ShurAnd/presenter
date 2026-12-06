@@ -73,12 +73,11 @@ fn execute(app: &mut App, line: &str) -> String {
             if ids.is_empty() {
                 return "selected=0".into();
             }
-            app.show_control.set_local_selected(false);
             app.show_control.select_all(ids.iter().cloned(), true);
             format!("selected={}", ids.len())
         }
         "clear_agents" => {
-            app.show_control.set_local_selected(false);
+            app.show_control.select_all(std::iter::empty::<String>(), false);
             app.show_control.select_all(
                 app.fleet.registry.agents().iter().map(|record| record.agent_id.clone()),
                 false

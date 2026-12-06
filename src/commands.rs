@@ -1227,7 +1227,6 @@ impl App {
         let slides = item.and_then(|i| i.slides.clone());
         let name = item.map(|i| i.name.clone()).unwrap_or_default();
         let windowed = self.local_ppt_windowed();
-        self.operator_ppt_runtime_windowed = Some((gen, windowed));
         let monitor = if self.cfg.monitor.is_empty() || windowed {
             String::new()
         } else {

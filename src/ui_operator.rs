@@ -813,44 +813,9 @@ impl App {
         }
     }
 
-    /// Обновлять таймер независимо от того, открыто ли окно.
-    /// 8.10 FIX: операторский runtime не является participant, но должен
-    /// закрываться вместе со своим мероприятием.
-    pub(crate) fn operator_runtime_tick(&mut self) {
-        // Closing уже владеет runtime: не очищаем идентичность и не позволяем
-        // операторскому пути снова начать attach/Restore.
-        if self.ppt.closing.is_some() {
-            return;
-        }
-        let Some(group_id) = self.operator_ppt_group else { return };
-        let group_active = self
-            .show_control
-            .active()
-            .is_some_and(|active| active.group_id == group_id && !active.closing);
-        if group_active {
-            return;
-        }
-        let item_id = self.operator_ppt_item;
-        let owns_show = self
-            .session
-            .show
-            .as_ref()
-            .is_some_and(|show| Some(show.id) == item_id);
-        if owns_show {
-            if !self.close_show() || self.ppt.closing.is_some() {
-                return;
-            }
-        }
-        self.operator_ppt_group = None;
-        self.operator_ppt_item = None;
-        self.operator_ppt_restore = None;
-        self.operator_ppt_restore_result = None;
-    }
-
     pub(crate) fn operator_tick(&mut self, now: Instant) {
         self.operator.timer.tick(&self.show_control, now);
         self.ppt_close_tick(now);
-        self.operator_runtime_tick();
         let target = self.show_control.active().and_then(|active| active.target_slide.index());
         if target != self.operator.last_target {
             self.operator.last_target = target;
@@ -1706,10 +1671,6 @@ impl App {
                 .color(ui_muted()),
         );
         ui.horizontal_wrapped(|ui| {
-            let mut local = self.show_control.local_selected();
-            if ui.checkbox(&mut local, "Этот компьютер").changed() {
-                self.show_control.set_local_selected(local);
-            }
             let all = !records.is_empty()
                 && records.iter().all(|record| self.show_control.selected_targets().contains(&record.agent_id));
             let mut select_all = all;
@@ -1749,40 +1710,6 @@ impl App {
             .max_height(devices_h)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let local_participant = group.as_ref().and_then(|group| {
-                    group.participants.iter().find(|participant| participant.agent_id == LOCAL_TARGET)
-                });
-                let local_selected = self.show_control.local_selected();
-                if dashboard::matches_name("Этот компьютер", &query)
-                    && (!self.operator.problems_only || local_participant.is_some_and(participant_problem)) {
-                    ui.horizontal(|ui| {
-                        let mut selected = local_selected;
-                        if ui.checkbox(&mut selected, "").changed() { self.show_control.set_local_selected(selected); }
-                        if ui.selectable_label(self.operator.device_details.as_deref() == Some(LOCAL_TARGET), "Этот компьютер").clicked() {
-                            toggle_details(&mut self.operator.device_details, LOCAL_TARGET);
-                        }
-                    });
-                    if self.operator.device_details.as_deref() == Some(LOCAL_TARGET) {
-                        let readiness = match selected_item {
-                            Some((_, false)) => "материал ещё обрабатывается",
-                            Some((Some(crate::material::MaterialKind::Video), true))
-                                if local_selected =>
-                            {
-                                "локальный файл; проигрыватель подготовится при запуске"
-                            }
-                            Some((_, true)) if local_selected => "готов локально",
-                            Some((_, true)) => "не выбран для запуска",
-                            None => "материал не выбран",
-                        };
-                        ui.label(RichText::new(readiness).size(10.0).color(ui_muted()));
-                        if let Some(participant) = local_participant {
-                            self.operator_device_participant(ui, participant, group.as_ref());
-                        }
-                        if let Some(error) = local_participant.and_then(|participant| participant.error.as_deref()) {
-                            ui.label(RichText::new(error).size(9.5).color(RED));
-                        }
-                    }
-                }
                 if records.is_empty() {
                     ui.label(
                         RichText::new("Нет зарегистрированных Agent. Регистрация — на вкладке «Агенты».")
@@ -2773,20 +2700,6 @@ impl App {
                 egui::Label::new(RichText::new(summary).size(10.0).color(ui_muted())).wrap()
             );
         }
-        if let Some(result) = &self.operator_ppt_restore_result {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!(
-                        "PowerPoint оператора: {}",
-                        restore_label(result.outcome)
-                    ))
-                    .size(10.0)
-                    .color(restore_color(result.outcome)),
-                )
-                .wrap(),
-            )
-            .on_hover_text(&result.detail);
-        }
         if let Some(alert) = alert {
             ui.add(
                 egui::Label::new(RichText::new(alert).size(11.0).color(RED)).wrap(),
@@ -2800,20 +2713,6 @@ impl App {
         let Some(group) = group else {
             return PreviewUiState::NoGroup;
         };
-        if group.kind == Some(crate::material::MaterialKind::PowerPoint)
-            && self.operator_ppt_group.is_some()
-            && !self.operator_ppt_show_healthy()
-        {
-            // Не выдавать отсутствие COM-документа за бесконечную подготовку.
-            // Если готовый кэш есть, ниже он будет показан; иначе — конкретное
-            // состояние ошибки/восстановления.
-            if self
-                .operator_current_key(group)
-                .is_none_or(|key| self.preview.state(&key) != PreviewState::Ready)
-            {
-                return PreviewUiState::Unavailable;
-            }
-        }
         if !matches!(
             group.kind,
             Some(crate::material::MaterialKind::Pdf | crate::material::MaterialKind::Image)
@@ -3582,20 +3481,6 @@ impl App {
         true
     }
 
-    pub(crate) fn operator_group_runtime_gen(&self) -> Option<u64> {
-        let group_id = self.operator_ppt_group?;
-        let item_id = self.operator_ppt_item?;
-        let active = self.show_control.active()?;
-        if active.group_id != group_id {
-            return None;
-        }
-        let show = self.session.show.as_ref()?;
-        if show.id != item_id || show.gen == 0 {
-            return None;
-        }
-        Some(show.gen)
-    }
-
     fn operator_current(
         &mut self,
         ui: &mut egui::Ui,
@@ -3762,7 +3647,6 @@ impl App {
         let mut cache_fallback = false;
         if texture.is_none()
             && group.kind == Some(crate::material::MaterialKind::PowerPoint)
-            && !self.operator_ppt_show_healthy()
         {
             // При недоступном интерактивном PowerPoint допускается увеличенная
             // миниатюра того же материала; чужой/предыдущий материал не берём.
@@ -3866,10 +3750,6 @@ impl App {
         let Some(kind) = kind.filter(|kind| kind.has_remote_runtime()) else {
             return Some(result);
         };
-        if self.show_control.local_selected() {
-            result.total += 1;
-            result.ready += 1;
-        }
         if self.show_control.selected_targets().is_empty() {
             return Some(result);
         }
@@ -4932,124 +4812,6 @@ mod tests {
         assert!(app.operator.open, "окно оператора остаётся открытым");
     }
 
-    #[test]
-    fn restore_without_local_participant_reopens_operator_powerpoint() {
-        let mut app = app();
-        app.session.items.push(Item {
-            id: 530,
-            name: "operator-group.pptx".into(),
-            kind: "PPTX".into(),
-            src: std::env::temp_dir().join("operator-group.pptx"),
-            pdf: None,
-            pages: 10,
-            status: Status::Ready,
-            slides: None,
-            repeat: false,
-            linked: Vec::new(),
-        });
-        let handles = start_group(&mut app, &["agent-a", "agent-b"]);
-        let now = Instant::now();
-        shown(&mut app, &handles, 5, 10, now);
-        let mut id = 9_000;
-        let mut next = || {
-            id += 1;
-            id
-        };
-        app.show_control.go_to(5, now, &mut next).unwrap();
-        app.show_control.set_local_selected(false);
-        app.operator_ppt_group = Some(7);
-        app.operator_ppt_item = Some(530);
-
-        app.show_restore_all();
-
-        assert!(
-            !app.show_control
-                .active()
-                .unwrap()
-                .participants
-                .contains_key(LOCAL_TARGET),
-            "операторский runtime не становится участником"
-        );
-        assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(530));
-        assert!(
-            app.fleet_group_takes_input(),
-            "операторский runtime относится к группе, а не к независимому показу"
-        );
-        assert_eq!(
-            app.show_control.active().unwrap().target_slide,
-            crate::material::ShowPosition::Indexed(5),
-            "повторное открытие не сбрасывает цель группы на первый слайд"
-        );
-        assert!(app.operator_ppt_restore.is_some());
-        assert!(
-            app.local_ppt_windowed(),
-            "операторский runtime всегда идёт через встроенный оконный режим"
-        );
-        assert_eq!(
-            app.operator_ppt_restore_result.as_ref().unwrap().outcome,
-            show_coordinator::RestoreOutcome::InProgress
-        );
-        assert_eq!(
-            app.show_control
-                .restore_result("agent-a")
-                .unwrap()
-                .outcome,
-            show_coordinator::RestoreOutcome::AlreadyHealthy,
-            "исправный Agent не перезапускается"
-        );
-    }
-
-    #[test]
-    fn operator_restore_is_cancelled_when_group_material_changes() {
-        let mut app = app();
-        app.session.items.push(Item {
-            id: 531,
-            name: "operator-group.pptx".into(),
-            kind: "PPTX".into(),
-            src: std::env::temp_dir().join("operator-group.pptx"),
-            pdf: None,
-            pages: 10,
-            status: Status::Ready,
-            slides: None,
-            repeat: false,
-            linked: Vec::new(),
-        });
-        let handles = start_group(&mut app, &["agent-a"]);
-        shown(&mut app, &handles, 1, 10, Instant::now());
-        app.operator_ppt_group = Some(7);
-        app.operator_ppt_item = Some(531);
-        app.operator_ppt_restore = Some(crate::OperatorPptRestore {
-            group_id: 7,
-            item_id: 531,
-            sha256: SHA.into(),
-            started: Instant::now(),
-            attempts: 0,
-            last_request_at: None,
-        });
-        app.show_control.start(
-            8,
-            FileMeta {
-                sha256: "b".repeat(64),
-                size: 2,
-                name: "other.pptx".into(),
-            },
-            vec![ParticipantSeed {
-                agent_id: "agent-a".into(),
-                session_id: 1,
-                show_id: 900,
-                slide_sync: true,
-                chairman_control: false,
-                raster_show: false,
-                chairman_ack: false,
-            }],
-        );
-        app.operator_ppt_restore_tick(Instant::now());
-        assert!(app.operator_ppt_restore.is_none());
-        assert_eq!(
-            app.operator_ppt_restore_result.as_ref().unwrap().outcome,
-            show_coordinator::RestoreOutcome::Unavailable
-        );
-    }
 
     #[test]
     fn independent_local_material_survives_operator_close_and_group_close() {
@@ -5085,63 +4847,6 @@ mod tests {
             app.session.show.as_ref().map(|show| show.gen),
             Some(local_gen),
             "закрытие группы не закрывает независимый локальный материал"
-        );
-    }
-
-    fn stage88_local_app() -> App {
-        let mut app = app();
-        app.session.items.push(Item {
-            id: 77,
-            name: "deck.pptx".into(),
-            kind: "PPTX".into(),
-            src: std::env::temp_dir().join("stage88-local.pptx"),
-            pdf: None,
-            pages: 10,
-            status: Status::Ready,
-            slides: None,
-            repeat: false,
-            linked: Vec::new(),
-        });
-        app.recovery_material_item_id = Some(77);
-        app.show_control.start(
-            1,
-            meta(SHA),
-            vec![ParticipantSeed {
-                agent_id: LOCAL_TARGET.into(),
-                session_id: 0,
-                show_id: 30,
-                slide_sync: true,
-                chairman_control: false,
-                raster_show: false,
-                chairman_ack: false,
-            }],
-        );
-        app
-    }
-
-    #[test]
-    fn stage88_local_reopen_waits_for_source_verification() {
-        let mut app = stage88_local_app();
-        app.show_restore_agent(LOCAL_TARGET);
-        assert!(app.recovery_local_pending.is_some());
-        assert!(app.recovery_local_hold);
-        assert!(app.session.show.is_none(), "до SHA-256 новый runtime не создан");
-        assert_eq!(
-            app.show_control.restore_result(LOCAL_TARGET).unwrap().outcome,
-            crate::show_coordinator::RestoreOutcome::InProgress
-        );
-    }
-
-    #[test]
-    fn stage88_local_unconfirmed_release_blocks_reopen() {
-        let mut app = stage88_local_app();
-        app.ppt.opened_gens.insert(30);
-        app.show_restore_agent(LOCAL_TARGET);
-        assert!(app.recovery_local_pending.is_none());
-        assert!(app.session.show.is_none());
-        assert_eq!(
-            app.show_control.restore_result(LOCAL_TARGET).unwrap().outcome,
-            crate::show_coordinator::RestoreOutcome::Unconfirmed
         );
     }
 
@@ -5369,7 +5074,6 @@ mod tests {
     #[test]
     fn unimplemented_audio_is_listed_but_never_ready_or_started() {
         let mut app = app();
-        app.show_control.set_local_selected(true);
         for (index, (name, kind)) in [
             ("sound.mp3", "АУДИО"),
         ]
@@ -5410,7 +5114,6 @@ mod tests {
             &[crate::pptx_analysis::fixtures::TestSlide::new("ppt/slides/slide1.xml")],
         );
         let mut app = app();
-        app.show_control.set_local_selected(true);
         app.show_control
             .set_next_display_mode(show_coordinator::LOCAL_TARGET, material::DisplayMode::Raster);
         app.session.items.push(Item {
@@ -5446,7 +5149,6 @@ mod tests {
     #[test]
     fn image_is_ready_without_powerpoint_and_has_no_position_navigation() {
         let mut app = app();
-        app.show_control.set_local_selected(true);
         app.session.items.push(Item {
             id: 510,
             name: "photo.png".into(),
@@ -5461,8 +5163,8 @@ mod tests {
         });
         let readiness = app.operator_material_readiness(510).unwrap();
         assert_eq!(readiness.kind, Some(crate::material::MaterialKind::Image));
-        assert_eq!(readiness.ready, 1);
-        assert_eq!(readiness.total, 1);
+        assert_eq!(readiness.ready, 0);
+        assert_eq!(readiness.total, 0);
         let mut next = 1;
         let plan = app.show_control.start(
             600,
@@ -5860,7 +5562,6 @@ mod tests {
             repeat: false,
             linked: Vec::new(),
         });
-        app.show_control.set_local_selected(false);
         app.show_control.set_target_selected("agent-a", true);
         let mut record = fleet::registry::AgentRecord::new("agent-a", "Agent A");
         record.state = AgentConnectionState::Online;

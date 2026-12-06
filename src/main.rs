@@ -1040,12 +1040,6 @@ struct App {
     recovery_enabled: bool,
     /// Нужно ли после запуска сервера продолжить закрытие восстановленного показа.
     recovery_finish_pending: bool,
-    /// Локальный показ, ожидающий подтверждения SHA-256 источника.
-    recovery_local_pending: Option<RecoveryLocalOpen>,
-    /// Не помечать локальный показ намеренно закрытым, пока идёт восстановление.
-    recovery_local_hold: bool,
-    /// Позиция, на которую нужно перейти после открытия локального показа.
-    recovery_local_seek: Option<u32>,
     /// Ошибка источника/локального восстановления для интерфейса.
     recovery_source_error: Option<String>,
     /// Информационное прежнее назначение председателя (не полномочия).
@@ -1058,19 +1052,8 @@ struct App {
     recovery_snapshot_at: Instant,
     /// Окно оператора (один immediate viewport общего App).
     operator: ui_operator::OperatorState,
-    /// 8.10 FIX: активный операторский PowerPoint, запущенный для группы без
-    /// Controller. Он не входит в participants и не учитывается в счётчиках.
-    operator_ppt_group: Option<u64>,
-    operator_ppt_item: Option<u64>,
-    /// Фактический режим текущего локального runtime фиксируется при запуске:
-    /// изменение Fullscreen не переоткрывает и не отсоединяет его.
-    operator_ppt_runtime_windowed: Option<(u64, bool)>,
     /// 8.11: целевая сцена с привязкой к конкретным Agent и их сессиям.
     remote_scene: Option<crate::ui_fleet::RemoteScene>,
-    /// BUG-810-19: отдельное восстановление операторского PowerPoint,
-    /// который не является участником группы.
-    operator_ppt_restore: Option<OperatorPptRestore>,
-    operator_ppt_restore_result: Option<show_coordinator::RestoreResult>,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
     /// Последний опубликованный набор материалов Fleet (этап 3).
@@ -1158,28 +1141,6 @@ pub(crate) struct PreviewGroupSource {
     sha256: String,
     name: String,
     path: PathBuf,
-}
-
-/// Локальный показ, который нужно открыть после решения продолжить
-/// восстановленное мероприятие, когда SHA-256 источника подтверждён.
-#[derive(Clone, Debug)]
-struct RecoveryLocalOpen {
-    item_id: u64,
-    show_id: u64,
-    sha256: String,
-    target: u32,
-}
-
-/// BUG-810-19: восстановление встроенного PowerPoint оператора. Это не
-/// участник группы, поэтому состояние и итог Restore хранятся отдельно.
-#[derive(Clone, Debug)]
-pub(crate) struct OperatorPptRestore {
-    pub group_id: u64,
-    pub item_id: u64,
-    pub sha256: String,
-    pub started: Instant,
-    pub attempts: u8,
-    pub last_request_at: Option<Instant>,
 }
 
 impl App {
@@ -1437,21 +1398,13 @@ impl App {
             recovery_load_error: None,
             recovery_enabled: false,
             recovery_finish_pending: false,
-            recovery_local_pending: None,
-            recovery_local_hold: false,
-            recovery_local_seek: None,
             recovery_source_error: None,
             recovery_chairman_hint: None,
             recovery_material_source: None,
             recovery_material_item_id: None,
             recovery_snapshot_at: Instant::now(),
             operator: ui_operator::OperatorState::default(),
-            operator_ppt_group: None,
-            operator_ppt_item: None,
-            operator_ppt_runtime_windowed: None,
             remote_scene: None,
-            operator_ppt_restore: None,
-            operator_ppt_restore_result: None,
             shutdown_begun: false,
             fleet_last_materials: Vec::new(),
             preview,

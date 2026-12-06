@@ -169,21 +169,13 @@ pub(crate) fn test_app() -> App {
         recovery_load_error: None,
         recovery_enabled: false,
         recovery_finish_pending: false,
-        recovery_local_pending: None,
-        recovery_local_hold: false,
-        recovery_local_seek: None,
         recovery_source_error: None,
         recovery_chairman_hint: None,
         recovery_material_source: None,
         recovery_material_item_id: None,
         recovery_snapshot_at: Instant::now(),
         operator: ui_operator::OperatorState::default(),
-        operator_ppt_group: None,
-        operator_ppt_item: None,
-        operator_ppt_runtime_windowed: None,
         remote_scene: None,
-        operator_ppt_restore: None,
-        operator_ppt_restore_result: None,
         shutdown_begun: false,
         fleet_last_materials: Vec::new(),
         preview,
@@ -4339,7 +4331,6 @@ fn auto_focus_policy_matrix() {
 
 fn mark_controller_selected_for_fullscreen(app: &mut App) {
     app.cfg.windowed = false;
-    app.show_control.set_local_selected(true);
     app.show_control.start(
         9000,
         fleet::protocol::FileMeta {

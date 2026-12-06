@@ -885,7 +885,6 @@ pub struct CloseSummary {
 #[derive(Clone, Debug, Default)]
 pub struct ShowCoordinator {
     selected_targets: HashSet<String>,
-    local_selected: bool,
     active: Option<ActiveShow>,
     retired: BTreeMap<(String, u64), RetiredShow>,
     /// Отправленный автоматический Close retired-показа. Повтор в той же
@@ -917,14 +916,6 @@ pub struct ShowCoordinator {
 impl ShowCoordinator {
     pub fn selected_targets(&self) -> &HashSet<String> {
         &self.selected_targets
-    }
-
-    pub fn local_selected(&self) -> bool {
-        self.local_selected
-    }
-
-    pub fn set_local_selected(&mut self, selected: bool) {
-        self.local_selected = selected;
     }
 
     pub fn control_source(&self) -> ControlSource {
@@ -9335,7 +9326,6 @@ mod tests {
     fn mass_selection_uses_agent_ids_and_does_not_mutate_active_group() {
         let mut c = coordinator(false);
         c.select_all(["a".to_string(), "b".to_string(), "c".to_string()], true);
-        c.set_local_selected(true);
         assert_eq!(c.selected_targets().len(), 3);
         c.set_target_selected("b", false);
         assert!(c.selected_targets().contains("a"));
@@ -9345,7 +9335,6 @@ mod tests {
         assert!(!c.active().unwrap().participants.contains_key("new-agent"));
         c.select_all(["a".to_string(), "b".to_string(), "c".to_string(), "new-agent".to_string()], false);
         assert!(c.selected_targets().is_empty());
-        assert!(c.local_selected(), "массовый выбор Agent не меняет локальный компьютер");
     }
 
     #[test]
