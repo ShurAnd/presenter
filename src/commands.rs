@@ -1820,6 +1820,7 @@ impl App {
                                 | ppt::PptEvent::ActivateCompleted { .. }
                                 | ppt::PptEvent::VisibilityConfirmed { .. }
                                 | ppt::PptEvent::GotoCompleted { .. }
+                                | ppt::PptEvent::NextCompleted { .. }
                                 | ppt::PptEvent::AnimationMetadata { .. }
                         );
                         match ev {
@@ -2040,6 +2041,11 @@ impl App {
                                     jlog!("[PptRuntime] REATTACH_BLOCKED gen={gen} event=GotoCompleted request={request_id}");
                                     continue;
                                 }
+                            }
+                            ppt::PptEvent::NextCompleted { request_id, result: _ } => {
+                                jlog!(
+                                    "[PptRuntime] PPT_NAV_NEXT_STALE gen={gen} request={request_id} reason=no_operator_runtime"
+                                );
                             }
                             ppt::PptEvent::AnimationMetadata {
                                 request_id,

@@ -3729,6 +3729,7 @@ impl AgentShow {
             | ppt::PptEvent::ActivateCompleted { .. }
             | ppt::PptEvent::VisibilityConfirmed { .. }
             | ppt::PptEvent::GotoCompleted { .. }
+            | ppt::PptEvent::NextCompleted { .. }
             | ppt::PptEvent::AnimationMetadata { .. }
             | ppt::PptEvent::PreviewOpened { .. }
             | ppt::PptEvent::PreviewExported { .. }
@@ -3987,9 +3988,26 @@ impl AgentShow {
                         );
                     }
                 }
-                self.animation_com.insert(slide, metadata);
+                let previous_complete = self
+                    .animation_com
+                    .get(&slide)
+                    .and_then(|metadata| metadata.estimated_navigation_steps())
+                    .is_some();
+                if com_steps.is_none() && previous_complete {
+                    jlog!(
+                        "[AgentShow] AGENT_ANIMATION_METADATA_KEPT slide={slide} reason=incomplete_com read={}/{} unread={} action=keep_previous",
+                        metadata.effects_read,
+                        metadata.effects_total,
+                        metadata.effects_unread
+                    );
+                } else {
+                    self.animation_com.insert(slide, metadata.clone());
+                }
                 jlog!(
-                    "[AgentShow] AGENT_ANIMATION_PREFETCH_COMPLETED slide={slide} source=com_metadata steps={com_steps:?}"
+                    "[AgentShow] AGENT_ANIMATION_PREFETCH_COMPLETED slide={slide} source=com_metadata steps={com_steps:?} read={}/{} complete={}",
+                    metadata.effects_read,
+                    metadata.effects_total,
+                    metadata.classification_complete
                 );
             }
             Err(error) => {

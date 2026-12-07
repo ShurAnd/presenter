@@ -86,6 +86,19 @@ fn host_checked_goto_carries_generation_operation_and_slide() {
 }
 
 #[test]
+fn host_next_checked_carries_request_and_expected_steps() {
+    let (host, rx) = fake_host();
+    host.current.store(7, Ordering::SeqCst);
+    assert!(host.next_checked(7, 88, 2).is_ok());
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Req::NextChecked { gen: 7, request_id: 88, expected_steps: 2 }
+    ));
+    assert!(host.next_checked(6, 89, 2).is_err());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn host_sends_media_cursor_and_zoom_parameters_unmodified() {
     let (host, rx) = fake_host();
     host.set_cursor(true);

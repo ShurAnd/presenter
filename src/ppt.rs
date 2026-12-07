@@ -30,13 +30,66 @@ pub struct PptAnimationMetadata {
     pub shape_click: Option<u32>,
     /// Суммарная длительность эффектов (мс), если COM её сообщил.
     pub duration_ms: Option<u64>,
+    /// Сколько эффектов MainSequence удалось прочитать полностью.
+    pub effects_read: u32,
+    /// Сколько эффектов заявлено в MainSequence.Count.
+    pub effects_total: u32,
+    /// Ошибки Item/Timing/TriggerType, из-за которых классификация неполна.
+    /// Ошибки Duration на классификацию шагов не влияют.
+    pub effects_unread: u32,
+    /// Полная классификация MainSequence. Только такой результат может
+    /// уточнять XML и подтверждать отсутствие последовательных шагов.
+    pub classification_complete: bool,
 }
 
 impl PptAnimationMetadata {
     /// Оценка числа пользовательских шагов Next. Не является подтверждённым
-    /// ClickCount: MainSequence.Count считает эффекты, а не клики.
+    /// ClickCount: MainSequence.Count считает эффекты, а не клики. Неполный
+    /// COM-результат не выдаётся за ноль/количество шагов.
     pub fn estimated_navigation_steps(&self) -> Option<u32> {
-        self.on_page_click
+        if self.classification_complete {
+            self.on_page_click
+        } else {
+            None
+        }
+    }
+}
+
+/// Решение по одному резервному Next. На последнем слайде обычный Next после
+/// завершённых анимаций закрывает показ, поэтому без достаточных данных шаг
+/// удерживается. Временный `ClickCount=0` при известных ожидаемых шагах
+/// допускает ровно один последовательный шаг: его выполнение подтверждает
+/// не канал, а `NextCompleted`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextStepDecision {
+    Execute,
+    Hold,
+}
+
+pub(crate) fn next_step_decision(
+    last_slide: bool,
+    click_index: Option<i32>,
+    click_count: Option<i32>,
+    expected_steps: u32,
+) -> NextStepDecision {
+    if !last_slide {
+        return NextStepDecision::Execute;
+    }
+    if let (Some(index), Some(count)) = (click_index, click_count) {
+        if index < count {
+            return NextStepDecision::Execute;
+        }
+    }
+    // Временный ноль при известной XML/COM-оценке шагов. Это ровно тот случай,
+    // когда старый `a >= b` блокировал анимации последнего слайда.
+    let transient_zero = matches!(
+        (click_index, click_count),
+        (Some(0), Some(0)) | (None, Some(0)) | (Some(0), None) | (None, None)
+    );
+    if expected_steps > 0 && transient_zero {
+        NextStepDecision::Execute
+    } else {
+        NextStepDecision::Hold
     }
 }
 
@@ -97,6 +150,9 @@ pub enum PptEvent {
     },
     /// Вызов COM GotoSlide завершился; только после этого ожидание снимается.
     GotoCompleted { request_id: u64, result: Result<(), String> },
+    /// Резервный `SlideShowView.Next` действительно завершился в COM-потоке.
+    /// Успешная постановка в канал не является подтверждением навигации.
+    NextCompleted { request_id: u64, result: Result<(), String> },
     /// Независимое уточнение анимационных метаданных соседнего слайда через
     /// объектную модель PowerPoint. Не меняет текущий слайд и видимость.
     AnimationMetadata {
@@ -390,7 +446,9 @@ enum Req {
     },
     Next,
     /// Безопасный последовательный Next только для актуального поколения.
-    NextChecked { gen: u64 },
+    /// `expected_steps > 0` разрешает один шаг на последнем слайде при
+    /// временном ClickCount=0, не снимая защиту от выхода из показа.
+    NextChecked { gen: u64, request_id: u64, expected_steps: u32 },
     Prev,
     /// Перейти к слайду (с единицы).
     Goto(usize),
@@ -2997,6 +3055,101 @@ mod placement_tests {
     use super::placement_matches;
 
     #[test]
+    fn last_slide_next_decision_keeps_exit_guard_and_temporary_zero() {
+        use super::{next_step_decision, NextStepDecision};
+        assert_eq!(
+            next_step_decision(false, Some(0), Some(0), 0),
+            NextStepDecision::Execute,
+            "обычный слайд не ограничен"
+        );
+        assert_eq!(
+            next_step_decision(true, Some(0), Some(1), 0),
+            NextStepDecision::Execute,
+            "незавершённая известная анимация"
+        );
+        assert_eq!(
+            next_step_decision(true, Some(0), Some(0), 2),
+            NextStepDecision::Execute,
+            "временный ноль при известных ожидаемых шагах"
+        );
+        assert_eq!(
+            next_step_decision(true, None, None, 2),
+            NextStepDecision::Execute,
+            "неизвестный ClickCount при ожидаемых шагах"
+        );
+        assert_eq!(
+            next_step_decision(true, Some(0), Some(0), 0),
+            NextStepDecision::Hold,
+            "последний слайд без подтверждённых анимаций не закрывается"
+        );
+        assert_eq!(
+            next_step_decision(true, Some(1), Some(1), 2),
+            NextStepDecision::Hold,
+            "завершённые анимации последнего слайда"
+        );
+        assert_eq!(
+            next_step_decision(true, Some(2), Some(2), 2),
+            NextStepDecision::Hold,
+            "повторный Next после завершения"
+        );
+        assert_eq!(
+            next_step_decision(true, Some(2), Some(1), 2),
+            NextStepDecision::Hold,
+            "недостоверное состояние не разрешает выход"
+        );
+    }
+
+    #[test]
+    fn animation_metadata_requires_complete_classification_for_steps() {
+        use super::PptAnimationMetadata;
+        let complete = PptAnimationMetadata {
+            slide: 1,
+            main_sequence_count: Some(0),
+            on_page_click: Some(0),
+            classification_complete: true,
+            ..Default::default()
+        };
+        assert_eq!(complete.estimated_navigation_steps(), Some(0));
+        let partial = PptAnimationMetadata {
+            slide: 1,
+            main_sequence_count: Some(3),
+            effects_total: 3,
+            effects_read: 1,
+            effects_unread: 2,
+            classification_complete: false,
+            on_page_click: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(partial.estimated_navigation_steps(), None);
+        let automatic = PptAnimationMetadata {
+            slide: 1,
+            main_sequence_count: Some(4),
+            on_page_click: Some(1),
+            with_previous: Some(2),
+            after_previous: Some(1),
+            shape_click: Some(4),
+            classification_complete: true,
+            effects_total: 4,
+            effects_read: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            automatic.estimated_navigation_steps(),
+            Some(1),
+            "With/After Previous и триггеры фигур не добавляют шагов Next"
+        );
+        let interactive = PptAnimationMetadata {
+            slide: 1,
+            main_sequence_count: Some(0),
+            on_page_click: Some(0),
+            interactive_sequence_count: Some(3),
+            classification_complete: true,
+            ..Default::default()
+        };
+        assert_eq!(interactive.estimated_navigation_steps(), Some(0));
+    }
+
+    #[test]
     fn reveal_restores_hidden_native_window() {
         use super::reveal_needs_show;
         assert!(reveal_needs_show(false), "скрытое окно должно быть показано");
@@ -3530,8 +3683,9 @@ impl Host {
 
     /// Последовательный Next с проверкой поколения. Используется только как
     /// безопасный резерв, когда метаданные анимаций противоречивы, но показ
-    /// ещё активен. Результат подтверждается обычной телеметрией Pos/Click.
-    pub fn next_checked(&self, gen: u64) -> Result<(), String> {
+    /// ещё активен. `Ok(())` здесь — только факт постановки в priority-канал;
+    /// фактическое выполнение подтверждается событием `NextCompleted`.
+    pub fn next_checked(&self, gen: u64, request_id: u64, expected_steps: u32) -> Result<(), String> {
         if self.current.load(Ordering::SeqCst) != gen {
             return Err("показ уже закрыт или заменён".into());
         }
@@ -3539,7 +3693,7 @@ impl Host {
         if self.test_next_checked_ok.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.post_priority_checked(Req::NextChecked { gen })
+        self.post_priority_checked(Req::NextChecked { gen, request_id, expected_steps })
     }
 
     #[cfg(test)]
@@ -4952,6 +5106,35 @@ mod bridge {
             );
         }
 
+        /// Резервный Next: фактическое выполнение подтверждается только после
+        /// возврата `command_inner` событием `NextCompleted`. Успешная отправка
+        /// в канал не считается навигацией.
+        fn next_checked_command(&mut self, gen: u64, request_id: u64, expected_steps: u32) {
+            let received = Instant::now();
+            let host_current = self.ctx.current.load(Ordering::SeqCst);
+            let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
+                crate::jlog!(
+                    "[PptRuntime] PPT_NAV_NEXT_STALE gen={gen} request={request_id} sid={} current={host_current}",
+                    self.sid
+                );
+                Err("устаревший запрос последовательного Next".to_string())
+            } else if let Some(win) = self.win.clone() {
+                self.command_inner(
+                    &win,
+                    Some(Req::NextChecked { gen, request_id, expected_steps }),
+                )
+                .map_err(|error| error.message())
+            } else {
+                Err("показ PowerPoint не активен".to_string())
+            };
+            let ok = result.is_ok();
+            self.emit_for(gen, PptEvent::NextCompleted { request_id, result });
+            crate::jlog!(
+                "[PptRuntime] PPT_NAV_NEXT_COMPLETED gen={gen} request={request_id} expected={expected_steps} ok={ok} elapsed_ms={}",
+                received.elapsed().as_millis()
+            );
+        }
+
         /// Чтение метаданных анимаций соседнего слайда через объектную модель
         /// уже открытого документа. Никаких `GotoSlide`, `Run`, `Activate` или
         /// изменения видимости; используется существующий COM worker.
@@ -4965,11 +5148,19 @@ mod bridge {
             } else {
                 self.read_animation_metadata(slide)
             };
-            let source = if result.is_ok() { "com_metadata" } else { "unavailable" };
-            if result.is_ok() {
+            let source = match &result {
+                Ok(metadata) if metadata.classification_complete => "com_metadata",
+                Ok(_) => "com_metadata_incomplete",
+                Err(_) => "unavailable",
+            };
+            if let Ok(metadata) = &result {
                 crate::jlog!(
-                    "[PptRuntime] PPT_ANIMATION_PREFETCH_COMPLETED gen={gen} slide={slide} source={source} request={request_id} elapsed_ms={}",
-                    received.elapsed().as_millis()
+                    "[PptRuntime] PPT_ANIMATION_PREFETCH_COMPLETED gen={gen} slide={slide} source={source} request={request_id} elapsed_ms={} read={}/{} unread={} complete={}",
+                    received.elapsed().as_millis(),
+                    metadata.effects_read,
+                    metadata.effects_total,
+                    metadata.effects_unread,
+                    metadata.classification_complete
                 );
             } else {
                 crate::jlog!(
@@ -5004,25 +5195,32 @@ mod bridge {
             };
             let main = timeline.obj("MainSequence").ok();
             if let Some(main) = main.as_ref() {
-                if let Ok(count) = main.int("Count") {
-                    let count = count.max(0) as u32;
-                    metadata.main_sequence_count = Some(count);
-                    let mut on_page = 0u32;
-                    let mut with_previous = 0u32;
-                    let mut after_previous = 0u32;
-                    let mut shape_click = 0u32;
-                    let mut duration_ms = 0u64;
-                    let mut trigger_read = false;
-                    let mut duration_read = false;
-                    for index in 1..=count {
-                        let Ok(effect) = main.obj_at("Item", &[i(index as i32)]) else {
-                            continue;
-                        };
-                        let Ok(timing) = effect.obj("Timing") else {
-                            continue;
-                        };
-                        if let Ok(trigger) = timing.int("TriggerType") {
-                            trigger_read = true;
+                if let Ok(raw_count) = main.int("Count") {
+                    if let Ok(count) = u32::try_from(raw_count) {
+                        metadata.main_sequence_count = Some(count);
+                        metadata.effects_total = count;
+                        let mut on_page = 0u32;
+                        let mut with_previous = 0u32;
+                        let mut after_previous = 0u32;
+                        let mut shape_click = 0u32;
+                        let mut duration_ms = 0u64;
+                        let mut effects_read = 0u32;
+                        let mut effects_unread = 0u32;
+                        let mut duration_read = false;
+                        for index in 1..=count {
+                            let Ok(effect) = main.obj_at("Item", &[i(index as i32)]) else {
+                                effects_unread = effects_unread.saturating_add(1);
+                                continue;
+                            };
+                            let Ok(timing) = effect.obj("Timing") else {
+                                effects_unread = effects_unread.saturating_add(1);
+                                continue;
+                            };
+                            let Ok(trigger) = timing.int("TriggerType") else {
+                                effects_unread = effects_unread.saturating_add(1);
+                                continue;
+                            };
+                            effects_read = effects_read.saturating_add(1);
                             match trigger {
                                 1 => on_page = on_page.saturating_add(1),
                                 2 => with_previous = with_previous.saturating_add(1),
@@ -5030,23 +5228,35 @@ mod bridge {
                                 4 => shape_click = shape_click.saturating_add(1),
                                 _ => {}
                             }
-                        }
-                        if let Ok(duration) = timing.num("Duration") {
-                            if duration.is_finite() && duration > 0.0 {
-                                duration_read = true;
-                                duration_ms = duration_ms
-                                    .saturating_add((duration * 1000.0).round() as u64);
+                            if let Ok(duration) = timing.num("Duration") {
+                                if duration.is_finite() && duration > 0.0 {
+                                    duration_read = true;
+                                    duration_ms = duration_ms
+                                        .saturating_add((duration * 1000.0).round() as u64);
+                                }
                             }
                         }
-                    }
-                    if trigger_read {
-                        metadata.on_page_click = Some(on_page);
-                        metadata.with_previous = Some(with_previous);
-                        metadata.after_previous = Some(after_previous);
-                        metadata.shape_click = Some(shape_click);
-                    }
-                    if duration_read {
-                        metadata.duration_ms = Some(duration_ms);
+                        metadata.effects_read = effects_read;
+                        metadata.effects_unread = effects_unread;
+                        // Ошибки Duration не влияют на классификацию шагов.
+                        // Ошибки Item/Timing/TriggerType делают результат частичным.
+                        metadata.classification_complete = effects_unread == 0;
+                        if metadata.classification_complete {
+                            metadata.on_page_click = Some(on_page);
+                            metadata.with_previous = Some(with_previous);
+                            metadata.after_previous = Some(after_previous);
+                            metadata.shape_click = Some(shape_click);
+                        }
+                        if duration_read {
+                            metadata.duration_ms = Some(duration_ms);
+                        }
+                    } else {
+                        // Отрицательное/некорректное Count не превращается в
+                        // подтверждённый ноль.
+                        crate::jlog!(
+                            "[PptRuntime] PPT_ANIMATION_COM_METADATA_INVALID slide={slide} main_count={raw_count} action=keep_previous"
+                        );
+                        metadata.classification_complete = false;
                     }
                 }
             }
@@ -5063,13 +5273,17 @@ mod bridge {
                 ));
             }
             crate::jlog!(
-                "[PptRuntime] PPT_ANIMATION_COM_METADATA slide={slide} main={:?} on_page={:?} with_prev={:?} after_prev={:?} shape_click={:?} interactive={:?}",
+                "[PptRuntime] PPT_ANIMATION_COM_METADATA slide={slide} main={:?} on_page={:?} with_prev={:?} after_prev={:?} shape_click={:?} interactive={:?} read={}/{} unread={} complete={}",
                 metadata.main_sequence_count,
                 metadata.on_page_click,
                 metadata.with_previous,
                 metadata.after_previous,
                 metadata.shape_click,
-                metadata.interactive_sequence_count
+                metadata.interactive_sequence_count,
+                metadata.effects_read,
+                metadata.effects_total,
+                metadata.effects_unread,
+                metadata.classification_complete
             );
             Ok(metadata)
         }
@@ -5422,23 +5636,8 @@ mod bridge {
                     visible,
                     foreground,
                 } => self.operator_visibility(gen, request_id, visible, foreground),
-                Req::NextChecked { gen } => {
-                    let host_current = self.ctx.current.load(Ordering::SeqCst);
-                    if !super::activation_request_is_current(gen, self.sid, host_current) {
-                        crate::jlog!(
-                            "[PptRuntime] PPT_NEXT_STALE gen={gen} sid={} current={host_current}",
-                            self.sid
-                        );
-                    } else if let Some(win) = self.win.clone() {
-                        if let Err(error) = self.command_inner(&win, Some(Req::Next)) {
-                            crate::jlog!(
-                                "[PptRuntime] PPT_NEXT_FAILED gen={gen} error={}",
-                                error.message()
-                            );
-                        }
-                    } else {
-                        crate::jlog!("[PptRuntime] PPT_NEXT_NO_VIEW gen={gen}");
-                    }
+                Req::NextChecked { gen, request_id, expected_steps } => {
+                    self.next_checked_command(gen, request_id, expected_steps)
                 }
                 Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
                 Req::GotoClickChecked { gen, request_id, slide, click, absolute } => {
@@ -6505,6 +6704,39 @@ mod bridge {
             );
         }
 
+        /// Один последовательный Next. На последнем слайде защита от выхода
+        /// сохраняется; известные ожидаемые шаги разрешают только временный
+        /// `ClickCount=0`, а не завершённую последовательность.
+        fn next_sequential(&self, view: &Disp, expected_steps: u32) -> R<()> {
+            let cur = view.int("CurrentShowPosition")?.max(0) as usize;
+            let last_slide = cur >= self.total;
+            let click_index = view
+                .int("GetClickIndex")
+                .ok()
+                .and_then(|value| i32::try_from(value).ok());
+            let click_count = view
+                .int("GetClickCount")
+                .ok()
+                .and_then(|value| i32::try_from(value).ok());
+            let decision = super::next_step_decision(
+                last_slide,
+                click_index,
+                click_count,
+                expected_steps,
+            );
+            if last_slide {
+                crate::jlog!(
+                    "[PptRuntime] PPT_NAV_LAST_SLIDE_NEXT slide={cur} total={} click={click_index:?}/{click_count:?} expected={expected_steps} action={}",
+                    self.total,
+                    if decision == super::NextStepDecision::Execute { "execute" } else { "hold" }
+                );
+            }
+            if decision == super::NextStepDecision::Execute {
+                view.call("Next", &[])?;
+            }
+            Ok(())
+        }
+
         fn command_inner(&mut self, win: &Disp, req: Option<Req>) -> R<()> {
             let view = win.obj("View")?;
             let kind = match &req {
@@ -6523,17 +6755,11 @@ mod bridge {
             );
             let transition_started = Instant::now();
             match &req {
-                Some(Req::Next) | Some(Req::NextChecked { .. }) => {
-                    // На последнем шаге последнего слайда не идём дальше, иначе показ закроется.
-                    let cur = view.int("CurrentShowPosition")?.max(0) as usize;
-                    let last = cur >= self.total
-                        && match (view.int("GetClickIndex"), view.int("GetClickCount")) {
-                            (Ok(a), Ok(b)) => a >= b,
-                            _ => true,
-                        };
-                    if !last {
-                        view.call("Next", &[])?;
-                    }
+                Some(Req::Next) => {
+                    self.next_sequential(&view, 0)?;
+                }
+                Some(Req::NextChecked { expected_steps, .. }) => {
+                    self.next_sequential(&view, *expected_steps)?;
                 }
                 Some(Req::Prev) => {
                     view.call("Previous", &[])?;

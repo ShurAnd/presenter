@@ -485,6 +485,7 @@ fn event_label(event: &PptEvent) -> &'static str {
         PptEvent::ActivateCompleted { .. } => "ActivateCompleted",
         PptEvent::VisibilityConfirmed { .. } => "VisibilityConfirmed",
         PptEvent::GotoCompleted { .. } => "GotoCompleted",
+PptEvent::NextCompleted { .. } => "NextCompleted",
         PptEvent::AnimationMetadata { .. } => "AnimationMetadata",
         PptEvent::PreviewOpened { .. } => "PreviewOpened",
         PptEvent::PreviewExported { .. } => "PreviewExported",

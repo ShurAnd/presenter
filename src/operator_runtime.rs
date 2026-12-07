@@ -132,6 +132,18 @@ struct OperatorPptFlight {
     timed_out: bool,
 }
 
+/// Резервный `SlideShowView.Next`, отправленный в COM worker. Нажатие не
+/// считается выполненным, пока не пришёл `NextCompleted` с этим request_id.
+#[derive(Clone, Copy, Debug)]
+struct OperatorNextFallback {
+    request_id: u64,
+    slide: u32,
+    click_before: Option<i32>,
+    click_count_before: Option<i32>,
+    telemetry_seq_before: u64,
+    started_at: Instant,
+}
+
 #[derive(Clone, Debug)]
 struct PptSuppression {
     target: PptTarget,
@@ -373,6 +385,9 @@ pub(crate) struct OperatorRuntime {
     animation_settled: bool,
     animation_wait_slide: Option<u32>,
     animation_conflict_logged: Option<u32>,
+    /// Резервный Next ожидает фактического завершения COM-вызова.
+    animation_fallback: Option<OperatorNextFallback>,
+    animation_next_seq: u64,
     /// Компактная пользовательская причина, не содержащая COM/request/gen.
     pub(crate) nav_problem: Option<&'static str>,
     visibility_seq: u64,
@@ -438,6 +453,8 @@ impl Default for OperatorRuntime {
             animation_settled: false,
             animation_wait_slide: None,
             animation_conflict_logged: None,
+            animation_fallback: None,
+            animation_next_seq: 0,
             nav_problem: None,
             visibility_seq: 0,
             visibility_pending: None,
@@ -1017,6 +1034,8 @@ impl App {
         self.operator_runtime.animation_settled = true;
         self.operator_runtime.animation_wait_slide = None;
         self.operator_runtime.animation_conflict_logged = None;
+        self.operator_runtime.animation_fallback = None;
+        self.operator_runtime.animation_next_seq = 0;
         self.operator_runtime.visibility_pending = None;
         self.operator_runtime.visibility_pending_since = None;
         self.operator_runtime.visibility_retry_at = None;
@@ -1072,6 +1091,7 @@ impl App {
         self.operator_runtime.standalone_intent = None;
         self.operator_runtime.animation_wait_slide = None;
         self.operator_runtime.animation_settle_at = None;
+        self.operator_runtime.animation_fallback = None;
         let kind = self
             .operator_runtime
             .material
@@ -1128,8 +1148,8 @@ impl App {
         self.operator_runtime.standalone_pending.clear();
         self.operator_runtime.standalone_wait_since = None;
         self.operator_runtime.nav_problem = None;
-        self.operator_runtime.closing = Some(closing);
-        self.operator_runtime.state = OperatorRuntimeState::Closing;
+        self.operator_runtime.animation_fallback = None;
+        self.operator_runtime.closing = Some(closing);        self.operator_runtime.state = OperatorRuntimeState::Closing;
         self.operator_runtime.visible = true;
         jlog!(
             "[OperatorRuntime] OPERATOR_RUNTIME_CLOSE_REQUESTED reason={reason} gen={generation} format={kind:?}"
@@ -1993,6 +2013,7 @@ impl App {
                 self.operator_runtime.animation_settled = false;
                 self.operator_runtime.animation_settle_at = None;
                 self.operator_runtime.animation_wait_slide = None;
+                self.operator_runtime.animation_fallback = None;
                 jlog!(
                     "[OperatorRuntime] PPT_ANIMATION_ANALYSIS_CACHE_HIT sha={} available={}",
                     &sha[..sha.len().min(12)],
@@ -2083,6 +2104,8 @@ impl App {
                     self.operator_runtime.generation
                 );
             }
+            // Фактический прогресс снимает прежний запрет повторной попытки.
+            self.operator_runtime.animation_conflict_logged = None;
         } else {
             self.operator_runtime.animation_settled = false;
             if self.operator_runtime.animation_settle_at.is_none() {
@@ -2103,6 +2126,9 @@ impl App {
                 if steps > 0 {
                     self.operator_runtime.animation_settled = false;
                     self.operator_runtime.animation_settle_at = Some(now);
+                    // Поздняя XML-карта после неизвестного результата даёт
+                    // одну новую обоснованную попытку.
+                    self.operator_runtime.animation_conflict_logged = None;
                 } else {
                     self.operator_runtime.animation_settled = true;
                     self.operator_runtime.animation_wait_slide = None;
@@ -2188,24 +2214,15 @@ impl App {
         match result {
             Ok(metadata) => {
                 let com_steps = metadata.estimated_navigation_steps();
-                self.operator_runtime
+                let was_known = self.operator_runtime.animation_metadata_known;
+                let previous_complete = self
+                    .operator_runtime
                     .animation_com
-                    .insert(slide, metadata.clone());
-                self.operator_runtime.animation_prefetched.insert(slide);
-                if let Some(steps) = com_steps {
-                    jlog!(
-                        "[OperatorRuntime] PPT_ANIMATION_PREFETCH_COMPLETED slide={slide} source=com_metadata steps={} main={:?}",
-                        steps,
-                        metadata.main_sequence_count
-                    );
-                } else {
-                    jlog!(
-                        "[OperatorRuntime] PPT_ANIMATION_PREFETCH_COMPLETED slide={slide} source=com_metadata steps=unknown main={:?}",
-                        metadata.main_sequence_count
-                    );
-                }
-                // Если XML-оценка расходится с объектной моделью, фиксируем
-                // конфликт источников. Runtime-подтверждение остаётся главным.
+                    .get(&slide)
+                    .and_then(|metadata| metadata.estimated_navigation_steps())
+                    .is_some();
+                // Если XML-оценка расходится с полной объектной моделью,
+                // фиксируем конфликт источников. Неполный COM не участвует.
                 let xml_steps = self
                     .operator_runtime
                     .animation_map
@@ -2218,6 +2235,40 @@ impl App {
                             "[OperatorRuntime] PPT_ANIMATION_METADATA_CONFLICT slide={slide} xml={xml} com_metadata={com} action=keep_runtime_final"
                         );
                     }
+                }
+                if com_steps.is_none() && previous_complete {
+                    // Более достоверный полный результат не перезаписывается
+                    // частичным/ошибочным нулём.
+                    jlog!(
+                        "[OperatorRuntime] PPT_ANIMATION_METADATA_KEPT slide={slide} reason=incomplete_com read={}/{} unread={} action=keep_previous",
+                        metadata.effects_read,
+                        metadata.effects_total,
+                        metadata.effects_unread
+                    );
+                } else {
+                    self.operator_runtime
+                        .animation_com
+                        .insert(slide, metadata.clone());
+                    if com_steps.is_some() {
+                        self.operator_runtime.animation_prefetched.insert(slide);
+                    }
+                }
+                if let Some(steps) = com_steps {
+                    jlog!(
+                        "[OperatorRuntime] PPT_ANIMATION_PREFETCH_COMPLETED slide={slide} source=com_metadata steps={} main={:?} read={}/{}",
+                        steps,
+                        metadata.main_sequence_count,
+                        metadata.effects_read,
+                        metadata.effects_total
+                    );
+                } else {
+                    jlog!(
+                        "[OperatorRuntime] PPT_ANIMATION_COM_INCOMPLETE slide={slide} source=com_metadata main={:?} read={}/{} unread={} action=keep_xml_or_unknown",
+                        metadata.main_sequence_count,
+                        metadata.effects_read,
+                        metadata.effects_total,
+                        metadata.effects_unread
+                    );
                 }
                 let current = self
                     .operator_runtime
@@ -2245,6 +2296,11 @@ impl App {
                         self.operator_runtime.animation_settle_at = Some(Instant::now());
                         if confirmed {
                             self.operator_runtime.animation_wait_slide = None;
+                        }
+                        // Поздняя достоверная карта снимает запрет повторной
+                        // попытки после неизвестного результата.
+                        if !was_known && steps > 0 {
+                            self.operator_runtime.animation_conflict_logged = None;
                         }
                         jlog!(
                             "[OperatorRuntime] PPT_ANIMATION_METADATA_APPLIED slide={slide} steps={steps} expected={steps} actual_click={:?} actual_count={:?} settled={confirmed} gen={} source=com_metadata",
@@ -2285,6 +2341,32 @@ impl App {
     /// для которого XML-карта ожидает анимационные шаги. Ноль, полученный сразу
     /// после перехода, не считается окончательным до повторной телеметрии.
     fn operator_runtime_animation_settle_pending(&mut self, now: Instant) -> bool {
+        if self.operator_runtime.animation_fallback.is_some() {
+            let expired = self.operator_runtime.animation_fallback.is_some_and(|fallback| {
+                now.saturating_duration_since(fallback.started_at)
+                    >= OPERATOR_PPT_REQUEST_TIMEOUT
+            });
+            if expired {
+                if let Some(fallback) = self.operator_runtime.animation_fallback.take() {
+                    self.operator_runtime.animation_wait_slide = None;
+                    self.operator_runtime.standalone_pending.clear();
+                    self.operator_runtime.standalone_wait_since = None;
+                    self.operator_runtime.standalone_intent = None;
+                    self.operator_runtime.animation_conflict_logged = Some(fallback.slide);
+                    self.operator_runtime.nav_problem = Some("Результат шага не подтверждён");
+                    jlog!(
+                        "[OperatorRuntime] PPT_NAV_NEXT_TIMEOUT gen={} request={} slide={} elapsed_ms={} action=no_retry",
+                        self.operator_runtime.generation,
+                        fallback.request_id,
+                        fallback.slide,
+                        now.saturating_duration_since(fallback.started_at).as_millis()
+                    );
+                }
+            }
+            // Пока COM-вызов не завершён, следующее нажатие не пересчитывается
+            // от устаревшей телеметрии.
+            return true;
+        }
         let Some(slide) = self.operator_runtime.animation_wait_slide else {
             return false;
         };
@@ -2301,6 +2383,10 @@ impl App {
             .animation_settle_at
             .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(900))
         {
+            if self.operator_runtime.standalone_pending.front() != Some(&1) {
+                self.operator_runtime.animation_wait_slide = None;
+                return false;
+            }
             let actual = self
                 .operator_runtime
                 .ppt
@@ -2312,30 +2398,49 @@ impl App {
             if unresolved {
                 // Истёкшее ожидание не доказывает отсутствие анимаций. Вместо
                 // угадывания ClickCount используем штатный последовательный
-                // Next PowerPoint: он сам воспроизведёт следующий шаг либо
-                // перейдёт к следующему слайду, если шагов нет.
+                // Next PowerPoint. Нажатие снимается только после фактического
+                // `NextCompleted`, а не после постановки команды в канал.
                 let fallback = self.operator_runtime.ppt.as_ref().and_then(|ppt| {
                     (ppt.ready && ppt.hwnd != 0).then_some(ppt.gen)
                 });
                 if let Some(gen) = fallback {
-                    match self.ppt.host.next_checked(gen) {
+                    let request_id = self.operator_runtime.animation_next_seq.saturating_add(1);
+                    let expected_for_next = if self.operator_runtime.animation_metadata_known {
+                        expected
+                    } else {
+                        0
+                    };
+                    match self.ppt.host.next_checked(gen, request_id, expected_for_next) {
                         Ok(()) => {
-                            let consumed = self.operator_runtime.standalone_pending.pop_front().is_some();
+                            self.operator_runtime.animation_next_seq = request_id;
+                            self.operator_runtime.animation_fallback = Some(OperatorNextFallback {
+                                request_id,
+                                slide,
+                                click_before: self
+                                    .operator_runtime
+                                    .ppt
+                                    .as_ref()
+                                    .and_then(operator_ppt_click),
+                                click_count_before: actual,
+                                telemetry_seq_before: self.operator_runtime.last_telemetry_seq,
+                                started_at: now,
+                            });
                             self.operator_runtime.standalone_wait_since = None;
                             self.operator_runtime.standalone_intent = None;
                             self.operator_runtime.nav_problem = None;
                             jlog!(
-                                "[OperatorRuntime] PPT_NAV_SEQUENTIAL_FALLBACK gen={} slide={slide} expected={:?} actual={:?} consumed={consumed} pending_left={} action=SlideShowView.Next",
+                                "[OperatorRuntime] PPT_NAV_SEQUENTIAL_FALLBACK_QUEUED gen={} request={request_id} slide={slide} expected={:?} actual={:?} trusted={} pending_left={} action=SlideShowView.Next",
                                 self.operator_runtime.generation,
                                 expected,
                                 actual,
+                                self.operator_runtime.animation_metadata_known,
                                 self.operator_runtime.standalone_pending.len()
                             );
-                            return false;
+                            return true;
                         }
                         Err(error) => {
                             jlog!(
-                                "[OperatorRuntime] PPT_NAV_SEQUENTIAL_FALLBACK_FAILED gen={} slide={slide} error={error}",
+                                "[OperatorRuntime] PPT_NAV_SEQUENTIAL_FALLBACK_FAILED gen={} request={request_id} slide={slide} error={error}",
                                 self.operator_runtime.generation
                             );
                         }
@@ -2374,10 +2479,10 @@ impl App {
     }
 
     fn operator_runtime_process_standalone_pending(&mut self, now: Instant) {
-        if self.operator_runtime.standalone_pending.is_empty() {
+        if self.operator_runtime_animation_settle_pending(now) {
             return;
         }
-        if self.operator_runtime_animation_settle_pending(now) {
+        if self.operator_runtime.standalone_pending.is_empty() {
             return;
         }
         let Some(position) = self.operator_runtime_local_position() else {
@@ -2457,6 +2562,11 @@ impl App {
             return false;
         };
         let now = Instant::now();
+        if self.operator_runtime.animation_fallback.is_some() {
+            // Предыдущий резервный Next ещё не подтверждён. Сохраняем порядок
+            // нажатий, но не строим новую цель по устаревшей телеметрии.
+            return self.operator_runtime_enqueue_standalone(direction);
+        }
         match position.kind {
             MaterialKind::PowerPoint => {
                 let Some(ppt) = self.operator_runtime.ppt.as_mut() else { return false };
@@ -2638,6 +2748,9 @@ impl App {
             MaterialKind::PowerPoint => {
                 let Some(ppt) = self.operator_runtime.ppt.as_mut() else { return false };
                 operator_ppt_clear_suppression(ppt);
+                // Явный абсолютный переход отменяет ожидание резервного Next;
+                // поздний ответ не должен снимать новое намерение.
+                self.operator_runtime.animation_fallback = None;
                 operator_ppt_set_target(ppt, (slide, Some(0)), now);
                 self.operator_runtime.standalone_intent = Some((slide, Some(0)));
                 self.operator_runtime.standalone_pending.clear();
@@ -3067,6 +3180,7 @@ impl App {
                     self.operator_runtime.standalone_intent = None;
                     self.operator_runtime.standalone_pending.clear();
                     self.operator_runtime.standalone_wait_since = None;
+                    self.operator_runtime.animation_fallback = None;
                     self.operator_runtime.nav_problem = None;
                 }
                 if *hwnd == 0 {
@@ -3263,6 +3377,100 @@ impl App {
                     self.operator_runtime.nav_problem = None;
                 } else {
                     self.operator_runtime_after_ppt_position(now);
+                }
+            }
+            ppt::PptEvent::NextCompleted {
+                request_id,
+                result,
+            } => {
+                let Some(fallback) = self
+                    .operator_runtime
+                    .animation_fallback
+                    .filter(|fallback| fallback.request_id == *request_id)
+                else {
+                    jlog!(
+                        "[OperatorRuntime] PPT_NAV_NEXT_STALE_RESULT gen={} request={request_id}",
+                        self.operator_runtime.generation
+                    );
+                    return true;
+                };
+                self.operator_runtime.animation_fallback = None;
+                self.operator_runtime.animation_wait_slide = None;
+                self.operator_runtime.standalone_wait_since = None;
+                self.operator_runtime.standalone_intent = None;
+                match result {
+                    Ok(()) => {
+                        let consumed = if self.operator_runtime.standalone_pending.front() == Some(&1)
+                        {
+                            self.operator_runtime.standalone_pending.pop_front().is_some()
+                        } else {
+                            false
+                        };
+                        let slide_after = self
+                            .operator_runtime
+                            .ppt
+                            .as_ref()
+                            .and_then(|ppt| ppt.slide);
+                        let click_after = self
+                            .operator_runtime
+                            .ppt
+                            .as_ref()
+                            .and_then(operator_ppt_click);
+                        let count_after = self
+                            .operator_runtime
+                            .ppt
+                            .as_ref()
+                            .and_then(operator_ppt_click_count);
+                        // Признак наблюдаемого прогресса. Успешный COM-вызов
+                        // сам по себе не доказывает, что позиция изменилась, но
+                        // для следующего автоматического шага нужна свежая
+                        // телеметрия, а не повторное использование старой.
+                        let changed = slide_after != Some(fallback.slide)
+                            || click_after != fallback.click_before
+                            || count_after != fallback.click_count_before
+                            || self.operator_runtime.last_telemetry_seq
+                                > fallback.telemetry_seq_before;
+                        if changed {
+                            self.operator_runtime.animation_conflict_logged = None;
+                            self.operator_runtime.nav_problem = None;
+                        } else {
+                            // Шаг выполнен, но PowerPoint не дал наблюдаемого
+                            // прогресса. Повторять Next вслепую нельзя: на
+                            // последнем слайде это закрыло бы показ, на других —
+                            // могло бы пропустить анимации.
+                            self.operator_runtime.animation_conflict_logged =
+                                Some(fallback.slide);
+                            self.operator_runtime.animation_settled = false;
+                            self.operator_runtime.standalone_pending.clear();
+                            self.operator_runtime.nav_problem =
+                                Some("Шаг анимации не подтверждён");
+                        }
+                        jlog!(
+                            "[OperatorRuntime] PPT_NAV_NEXT_RESULT_APPLIED gen={} request={} slide={} consumed={consumed} changed={changed} click={:?}/{:?} pending_left={}",
+                            self.operator_runtime.generation,
+                            fallback.request_id,
+                            fallback.slide,
+                            click_after,
+                            count_after,
+                            self.operator_runtime.standalone_pending.len()
+                        );
+                    }
+                    Err(error) => {
+                        // Ошибка уже выполненной/невыполненной команды не
+                        // повторяется автоматически: неизвестно, успел ли
+                        // PowerPoint сдвинуть шаг до ошибки.
+                        self.operator_runtime.animation_conflict_logged =
+                            Some(fallback.slide);
+                        self.operator_runtime.animation_settled = false;
+                        self.operator_runtime.standalone_pending.clear();
+                        self.operator_runtime.nav_problem = Some("Переход не выполнен");
+                        jlog!(
+                            "[OperatorRuntime] PPT_NAV_NEXT_COMPLETED_ERROR gen={} request={} slide={} error={error} action=no_retry",
+                            self.operator_runtime.generation,
+                            fallback.request_id,
+                            fallback.slide
+                        );
+                    }
                 }
             }
             ppt::PptEvent::GotoCompleted {
@@ -5810,6 +6018,40 @@ mod tests {
         app.refresh_animation_metadata_for_test(slide);
     }
 
+    fn complete_com(slide: u32, steps: u32) -> ppt::PptAnimationMetadata {
+        ppt::PptAnimationMetadata {
+            slide,
+            main_sequence_count: Some(steps),
+            on_page_click: Some(steps),
+            effects_read: steps,
+            effects_total: steps,
+            classification_complete: true,
+            ..Default::default()
+        }
+    }
+
+    fn partial_com(slide: u32, total: u32, read: u32) -> ppt::PptAnimationMetadata {
+        ppt::PptAnimationMetadata {
+            slide,
+            main_sequence_count: Some(total),
+            effects_read: read,
+            effects_total: total,
+            effects_unread: total.saturating_sub(read),
+            classification_complete: false,
+            ..Default::default()
+        }
+    }
+
+    fn inject_com(
+        app: &mut App,
+        request_id: u64,
+        slide: u32,
+        result: Result<ppt::PptAnimationMetadata, String>,
+    ) -> bool {
+        app.operator_runtime.animation_com_inflight = Some((request_id, slide));
+        app.operator_runtime_on_animation_metadata(40, request_id, slide, result)
+    }
+
     fn standalone_ppt_app(slide: u32, click: i32, count: Option<i32>, total: u32) -> App {
         let mut app = crate::commands::flow_tests::test_app();
         app.cfg.operator_show_material = true;
@@ -5963,6 +6205,182 @@ mod tests {
     }
 
     #[test]
+    fn xml_steps_survive_partial_com_zero() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        set_animation_steps(&mut app, 5, 2, 10);
+        assert!(inject_com(
+            &mut app,
+            1,
+            5,
+            Ok(partial_com(5, 3, 1))
+        ));
+        assert_eq!(app.operator_runtime.animation_expected_steps, Some(2));
+        assert!(app.operator_runtime.animation_metadata_known);
+        assert_eq!(
+            app.operator_runtime
+                .animation_com
+                .get(&5)
+                .and_then(|metadata| metadata.estimated_navigation_steps()),
+            None,
+            "частичный COM-результат не выдаётся за подтверждённый ноль"
+        );
+    }
+
+    #[test]
+    fn complete_com_steps_refine_xml_steps() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        set_animation_steps(&mut app, 5, 2, 10);
+        assert!(inject_com(
+            &mut app,
+            1,
+            5,
+            Ok(complete_com(5, 3))
+        ));
+        assert_eq!(app.operator_runtime.animation_expected_steps, Some(3));
+        assert!(app.operator_runtime.animation_metadata_known);
+    }
+
+    #[test]
+    fn complete_com_zero_refines_xml_steps() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        set_animation_steps(&mut app, 5, 2, 10);
+        assert!(inject_com(
+            &mut app,
+            1,
+            5,
+            Ok(complete_com(5, 0))
+        ));
+        assert_eq!(app.operator_runtime.animation_expected_steps, Some(0));
+        assert!(app.operator_runtime.animation_settled);
+        assert_eq!(
+            app.operator_runtime
+                .animation_com
+                .get(&5)
+                .and_then(|metadata| metadata.estimated_navigation_steps()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn incomplete_com_does_not_overwrite_complete_cache() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        app.operator_runtime.animation_com.insert(5, complete_com(5, 3));
+        assert!(inject_com(
+            &mut app,
+            1,
+            5,
+            Ok(partial_com(5, 2, 1))
+        ));
+        assert_eq!(
+            app.operator_runtime
+                .animation_com
+                .get(&5)
+                .and_then(|metadata| metadata.estimated_navigation_steps()),
+            Some(3),
+            "полный результат сохраняется"
+        );
+    }
+
+    #[test]
+    fn complete_com_replaces_incomplete_result() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        app.operator_runtime.animation_com.insert(5, partial_com(5, 3, 1));
+        assert!(inject_com(
+            &mut app,
+            1,
+            5,
+            Ok(complete_com(5, 4))
+        ));
+        assert_eq!(
+            app.operator_runtime
+                .animation_com
+                .get(&5)
+                .and_then(|metadata| metadata.estimated_navigation_steps()),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn partial_com_without_xml_keeps_metadata_unknown() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        app.operator_runtime.animation_slide = None;
+        app.refresh_animation_metadata_for_test(5);
+        assert!(!app.operator_runtime.animation_metadata_known);
+        assert_eq!(app.operator_runtime.animation_expected_steps, Some(1));
+        assert!(inject_com(
+            &mut app,
+            1,
+            5,
+            Ok(partial_com(5, 3, 1))
+        ));
+        assert!(!app.operator_runtime.animation_metadata_known);
+        assert_eq!(
+            app.operator_runtime.animation_expected_steps,
+            Some(1),
+            "неполный COM не превращается в подтверждённый ноль"
+        );
+    }
+
+    #[test]
+    fn com_error_keeps_xml_metadata() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        set_animation_steps(&mut app, 5, 2, 10);
+        assert!(inject_com(
+            &mut app,
+            1,
+            5,
+            Err("COM unavailable".into())
+        ));
+        assert_eq!(app.operator_runtime.animation_expected_steps, Some(2));
+        assert!(app.operator_runtime.animation_com.is_empty());
+    }
+
+    #[test]
+    fn com_error_without_xml_keeps_unknown_state() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        app.operator_runtime.animation_slide = None;
+        app.refresh_animation_metadata_for_test(5);
+        assert!(inject_com(
+            &mut app,
+            1,
+            5,
+            Err("COM unavailable".into())
+        ));
+        assert!(!app.operator_runtime.animation_metadata_known);
+        assert_eq!(app.operator_runtime.animation_expected_steps, Some(1));
+        assert!(app.operator_runtime.animation_com.is_empty());
+    }
+
+    #[test]
+    fn metadata_for_other_slide_does_not_change_current_expectation() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        app.operator_runtime.generation = 40;
+        set_animation_steps(&mut app, 5, 2, 10);
+        assert!(inject_com(
+            &mut app,
+            1,
+            6,
+            Ok(complete_com(6, 9))
+        ));
+        assert_eq!(app.operator_runtime.animation_expected_steps, Some(2));
+        assert_eq!(
+            app.operator_runtime
+                .animation_com
+                .get(&6)
+                .and_then(|metadata| metadata.estimated_navigation_steps()),
+            Some(9)
+        );
+    }
+
+    #[test]
     fn animation_metadata_routed_through_operator_event_schedules_next_window_slide() {
         let mut app = standalone_ppt_app(5, 0, Some(0), 10);
         app.operator_runtime.generation = 40;
@@ -5976,6 +6394,9 @@ mod tests {
                 slide: 5,
                 main_sequence_count: Some(4),
                 on_page_click: Some(4),
+                effects_read: 4,
+                effects_total: 4,
+                classification_complete: true,
                 ..Default::default()
             }),
         };
@@ -6063,12 +6484,7 @@ mod tests {
         set_animation_steps(&mut app, 5, 1, 10);
         app.operator_runtime.animation_com.insert(
             5,
-            ppt::PptAnimationMetadata {
-                slide: 5,
-                main_sequence_count: Some(3),
-                on_page_click: Some(3),
-                ..Default::default()
-            },
+            complete_com(5, 3),
         );
         app.operator_runtime.animation_slide = None;
         app.operator_runtime.animation_expected_steps = None;
@@ -6126,12 +6542,35 @@ mod tests {
             before.elapsed() < Duration::from_millis(100),
             "обработка ожидания не должна зацикливаться"
         );
+        let fallback = app
+            .operator_runtime
+            .animation_fallback
+            .expect("резервный Next отправлен и ждёт подтверждения");
+        assert_eq!(
+            app.operator_runtime.standalone_pending.len(),
+            1,
+            "постановка в канал ещё не потребляет нажатие"
+        );
+        assert_eq!(app.operator_runtime.animation_wait_slide, None);
+        {
+            let ppt = app.operator_runtime.ppt.as_mut().unwrap();
+            ppt.click = Some(1);
+            ppt.click_count = Some(2);
+            ppt.animation_slide = Some(5);
+        }
+        app.operator_runtime.last_telemetry_seq += 1;
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                result: Ok(()),
+            }
+        ));
         assert_eq!(
             app.operator_runtime.standalone_pending.len(),
             0,
-            "один безопасный Next потребляет одно ожидающее нажатие"
+            "фактическое завершение COM потребляет одно нажатие"
         );
-        assert_eq!(app.operator_runtime.animation_wait_slide, None);
         assert_eq!(app.operator_runtime.nav_problem, None);
     }
 
@@ -6159,7 +6598,282 @@ mod tests {
             app.operator_runtime.ppt.as_ref().unwrap().desired.is_none(),
             "безопасный резерв использует последовательный Next"
         );
+        let fallback = app
+            .operator_runtime
+            .animation_fallback
+            .expect("неизвестные метаданные дают один безопасный Next");
+        assert_eq!(app.operator_runtime.standalone_pending.len(), 1);
+        {
+            let ppt = app.operator_runtime.ppt.as_mut().unwrap();
+            ppt.click = Some(1);
+            ppt.animation_slide = Some(5);
+        }
+        app.operator_runtime.last_telemetry_seq += 1;
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                result: Ok(()),
+            }
+        ));
         assert!(app.operator_runtime.standalone_pending.is_empty());
+    }
+
+    #[test]
+    fn next_channel_acceptance_is_not_completion() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        app.operator_runtime_process_standalone_pending(Instant::now());
+        assert_eq!(
+            app.operator_runtime.standalone_pending.len(),
+            1,
+            "успешная отправка в канал не потребляет нажатие"
+        );
+        assert!(
+            app.operator_runtime.animation_fallback.is_some(),
+            "ожидается фактический NextCompleted"
+        );
+    }
+
+    #[test]
+    fn next_completed_error_never_consumes_or_retries() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        let now = Instant::now();
+        app.operator_runtime_process_standalone_pending(now);
+        let fallback = app.operator_runtime.animation_fallback.unwrap();
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                result: Err("COM failure".into()),
+            }
+        ));
+        assert!(app.operator_runtime.animation_fallback.is_none());
+        assert!(app.operator_runtime.standalone_pending.is_empty());
+        assert_eq!(app.operator_runtime.animation_conflict_logged, Some(5));
+        assert_eq!(app.operator_runtime.nav_problem, Some("Переход не выполнен"));
+        app.operator_runtime_process_standalone_pending(now + Duration::from_secs(1));
+        assert!(
+            app.operator_runtime.animation_fallback.is_none(),
+            "ошибка не порождает автоматический повтор"
+        );
+    }
+
+    #[test]
+    fn next_completed_without_progress_holds_instead_of_repeating() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        let now = Instant::now();
+        app.operator_runtime_process_standalone_pending(now);
+        let fallback = app.operator_runtime.animation_fallback.unwrap();
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                result: Ok(()),
+            }
+        ));
+        assert!(app.operator_runtime.standalone_pending.is_empty());
+        assert_eq!(app.operator_runtime.animation_conflict_logged, Some(5));
+        assert_eq!(
+            app.operator_runtime.nav_problem,
+            Some("Шаг анимации не подтверждён")
+        );
+        app.operator_runtime_process_standalone_pending(now + Duration::from_secs(1));
+        assert!(
+            app.operator_runtime.animation_fallback.is_none(),
+            "без наблюдаемого прогресса следующий Next автоматически не отправляется"
+        );
+    }
+
+    #[test]
+    fn stale_next_completed_does_not_change_current_request() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        app.operator_runtime_process_standalone_pending(Instant::now());
+        let fallback = app.operator_runtime.animation_fallback.unwrap();
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id + 1,
+                result: Ok(()),
+            }
+        ));
+        assert_eq!(
+            app.operator_runtime.animation_fallback.map(|f| f.request_id),
+            Some(fallback.request_id),
+            "запоздавший ответ другого запроса не снимает ожидание"
+        );
+        assert_eq!(app.operator_runtime.standalone_pending.len(), 1);
+    }
+
+    #[test]
+    fn next_fallback_timeout_does_not_resend() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        let now = Instant::now();
+        app.operator_runtime_process_standalone_pending(now);
+        assert!(app.operator_runtime.animation_fallback.is_some());
+        app.operator_runtime_process_standalone_pending(
+            now + OPERATOR_PPT_REQUEST_TIMEOUT + Duration::from_millis(1),
+        );
+        assert!(app.operator_runtime.animation_fallback.is_none());
+        assert!(app.operator_runtime.standalone_pending.is_empty());
+        assert_eq!(
+            app.operator_runtime.nav_problem,
+            Some("Результат шага не подтверждён")
+        );
+        app.operator_runtime_process_standalone_pending(
+            now + OPERATOR_PPT_REQUEST_TIMEOUT + Duration::from_secs(1),
+        );
+        assert!(
+            app.operator_runtime.animation_fallback.is_none(),
+            "timeout не повторяет потенциально выполненный Next"
+        );
+    }
+
+    #[test]
+    fn last_slide_animation_step_is_not_blocked_by_temporary_zero() {
+        let mut app = standalone_ppt_app(10, 0, Some(0), 10);
+        set_animation_steps(&mut app, 10, 2, 10);
+        assert!(app.operator_runtime_standalone_nav(1));
+        assert_eq!(app.operator_runtime.animation_wait_slide, Some(10));
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        let now = Instant::now();
+        app.operator_runtime_process_standalone_pending(now + Duration::from_millis(1000));
+        let fallback = app.operator_runtime.animation_fallback.unwrap();
+        assert_eq!(fallback.slide, 10);
+        {
+            let ppt = app.operator_runtime.ppt.as_mut().unwrap();
+            ppt.click = Some(1);
+            ppt.click_count = Some(2);
+            ppt.animation_slide = Some(10);
+        }
+        app.operator_runtime.last_telemetry_seq += 1;
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                result: Ok(()),
+            }
+        ));
+        assert_eq!(app.operator_runtime.standalone_pending.len(), 0);
+        assert_eq!(app.operator_runtime.nav_problem, None);
+        // Второй шаг идёт через обычную абсолютную цель, а после последнего
+        // шага Next не отправляется и показ не закрывается.
+        assert!(app.operator_runtime_standalone_nav(1));
+        let calls = drain_backend_calls(&mut app, now);
+        assert_eq!(calls, vec![(10, Some(2))]);
+        {
+            let ppt = app.operator_runtime.ppt.as_mut().unwrap();
+            ppt.click = Some(2);
+            ppt.click_count = Some(2);
+        }
+        assert!(
+            !app.operator_runtime_standalone_nav(1),
+            "после завершённых анимаций последнего слайда показ не закрывается"
+        );
+    }
+
+
+    #[test]
+    fn delayed_telemetry_after_next_completion_reopens_control() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        let now = Instant::now();
+        app.operator_runtime_process_standalone_pending(now);
+        let fallback = app.operator_runtime.animation_fallback.unwrap();
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                result: Ok(()),
+            }
+        ));
+        assert_eq!(app.operator_runtime.animation_conflict_logged, Some(5));
+        let seq = app.operator_runtime.last_telemetry_seq + 1;
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::Telemetry {
+                seq,
+                slide: 5,
+                total: 10,
+                click_index: Some(1),
+                click_count: Some(2),
+            }
+        ));
+        assert_eq!(app.operator_runtime.animation_conflict_logged, None);
+        assert!(app.operator_runtime.animation_settled);
+        assert!(
+            app.operator_runtime_standalone_nav(1),
+            "после запоздавшей телеметрии управление продолжается"
+        );
+    }
+
+    #[test]
+    fn next_completed_from_previous_generation_is_ignored() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        app.operator_runtime_process_standalone_pending(Instant::now());
+        let fallback = app.operator_runtime.animation_fallback.unwrap();
+        app.operator_runtime.ppt.as_mut().unwrap().gen = 41;
+        assert!(!app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                result: Ok(()),
+            }
+        ));
+        assert!(
+            app.operator_runtime.animation_fallback.is_some(),
+            "ответ старой сессии не меняет новое поколение"
+        );
+        app.operator_runtime_begin_close("test", Instant::now());
+        assert!(app.operator_runtime.animation_fallback.is_none());
     }
 
     #[test]
