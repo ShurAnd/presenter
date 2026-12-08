@@ -2091,6 +2091,32 @@ impl ShowCoordinator {
                     unsupported.join(", ")
                 ));
             }
+            let not_ready: Vec<&str> = selected
+                .iter()
+                .filter(|participant| {
+                    participant.phase == PresentationPhase::Idle
+                        || participant.video.status.as_ref().is_none_or(|status| {
+                            !matches!(
+                                status.state,
+                                crate::fleet::protocol::VideoPhase::Ready
+                                    | crate::fleet::protocol::VideoPhase::Playing
+                                    | crate::fleet::protocol::VideoPhase::Paused
+                                    | crate::fleet::protocol::VideoPhase::Stopped
+                                    | crate::fleet::protocol::VideoPhase::Ended
+                            ) || (!status.material_sha256.is_empty()
+                                && !status
+                                    .material_sha256
+                                    .eq_ignore_ascii_case(&active.material.sha256))
+                        })
+                })
+                .map(|participant| participant.agent_id.as_str())
+                .collect();
+            if !not_ready.is_empty() {
+                return Err(format!(
+                    "групповая перемотка недоступна: видео не готово: {}",
+                    not_ready.join(", ")
+                ));
+            }
             if let Some(too_long) = selected.iter().find(|participant| {
                 participant
                     .video
@@ -11620,6 +11646,46 @@ mod tests {
         c.on_offline("b", 1);
         let plan = c.video_control_all(VideoControl::Seek(5.0), &mut next).unwrap();
         assert_eq!(plan.video.len(), 1, "offline Agent не блокирует онлайн-цель");
+    }
+
+    #[test]
+    fn stage661_video_seek_waits_for_all_online_agents() {
+        use crate::fleet::protocol::{VideoControl, VideoPhase};
+        for bad_state in [
+            VideoPhase::Preparing,
+            VideoPhase::Closing,
+            VideoPhase::Failed,
+        ] {
+            let mut c = ShowCoordinator::default();
+            let now = Instant::now();
+            c.start(6100, video_file(), vec![seed("a", 10), seed("b", 20)]);
+            c.update_video_seek_capability("a", true);
+            c.update_video_seek_capability("b", true);
+            c.on_status("a", &video_status(10, VideoPhase::Ready, 1), now);
+            c.on_status("b", &video_status(20, bad_state, 1), now);
+            let mut id = 9200;
+            let mut next = || { id += 1; id };
+            assert!(
+                c.video_control_all(VideoControl::Seek(5.0), &mut next).is_err(),
+                "{bad_state:?}"
+            );
+            assert!(c.active().unwrap().participants.values().all(|p| p.video.last_operation == 0));
+        }
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(6101, video_file(), vec![seed("a", 10), seed("b", 20)]);
+        c.update_video_seek_capability("a", true);
+        c.update_video_seek_capability("b", true);
+        c.on_status("a", &video_status(10, VideoPhase::Ready, 1), now);
+        let mut other = video_status(20, VideoPhase::Ready, 1);
+        other.video.as_mut().unwrap().material_sha256 = "b".repeat(64);
+        c.on_status("b", &other, now);
+        let mut id = 9300;
+        let mut next = || { id += 1; id };
+        assert!(c.video_control_all(VideoControl::Seek(5.0), &mut next).is_err());
+        c.on_status("b", &video_status(20, VideoPhase::Ready, 2), now);
+        let plan = c.video_control_all(VideoControl::Seek(5.0), &mut next).unwrap();
+        assert_eq!(plan.video.len(), 2);
     }
 
     #[test]
