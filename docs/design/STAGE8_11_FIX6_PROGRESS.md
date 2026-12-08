@@ -2123,9 +2123,9 @@ group/slide/click/display mode/Fullscreen/monitor/TopMost и запрет
 `slide_goto_and_actual_position_use_current_session`: **20/20 PASS** (не
 объявляется доказательством устранения исходной нестабильности).
 `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS.
-Release: **82 293 248 байт**, SHA-256
-`BF054EA320BD8D77D92F5E053A0811B6ECA9B1687B38373A623FEF96ED0A3C50`,
-дата 2026-12-08 08:28:12.
+Release: **82 296 832 байт**, SHA-256
+`9FE2956470AB8FAA7FB12CCC11AC83A8F15F39DBC5B144D5535520C8672AD64D`,
+дата 2026-12-08 08:35:05.
 
 Физическая приёмка групп A–D — **PENDING**:
 `docs/testing/STAGE8_11_FIX6_ACCEPTANCE.md`.

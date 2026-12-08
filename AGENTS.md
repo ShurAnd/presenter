@@ -282,9 +282,9 @@ PowerPoint по командам Controller.
   Добавлена диагностика `MATERIAL_PREPARATION_QUEUED`. Версия 3.2.0, Fleet
   Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены. Полный `cargo test`:
   **1647 PASS, 47 ignored, 0 FAIL**; Clippy — 123 существующих warning, 0
-  error; cargo-audit недоступен. Release: **82 293 248 байт**, SHA-256
-  `BF054EA320BD8D77D92F5E053A0811B6ECA9B1687B38373A623FEF96ED0A3C50`,
-  дата 2026-12-08 08:28:12. Физическая приёмка групп A–D — **PENDING**:
+  error; cargo-audit недоступен. Release: **82 296 832 байт**, SHA-256
+  `9FE2956470AB8FAA7FB12CCC11AC83A8F15F39DBC5B144D5535520C8672AD64D`,
+  дата 2026-12-08 08:35:05. Физическая приёмка групп A–D — **PENDING**:
   `docs/testing/STAGE8_11_FIX6_ACCEPTANCE.md`.
 - Пакет №6 FIX №6.5.10 устраняет три риска FIX №6.5.9: успешная постановка
   `Req::NextChecked` в канал больше не считается выполнением (COM worker

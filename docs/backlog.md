@@ -727,7 +727,7 @@ P2: клиент создаётся в рабочем потоке, повтор
 | O6FIX66-07 | Видеоминиатюры | **Ограничение подтверждено:** синхронный MF `ReadSample` не отменяется; один worker/latest intent/placeholder/ShutdownBarrier сохранены |
 | O6FIX66-08 | Recovery/Restore | **Аудит:** второй механизм не создавался; SHA/generation/session/group/slide/click/display mode/Fullscreen/monitor/TopMost проверяются |
 | O6FIX66-09 | Controller/Agent | **Аудит:** Native/Raster/Chairman/группа/Reconnect/Restore/Close/Force Finish; локальный runtime не участник Fleet |
-| O6FIX66-10 | Тесты/Release | **1647 PASS, 47 ignored, 0 FAIL**; `slide_goto_and_actual_position_use_current_session` 20/20 PASS; `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS; Clippy 123 существующих warning, 0 error; cargo-audit недоступен. Release **82 293 248 байт**, SHA-256 `BF054EA320BD8D77D92F5E053A0811B6ECA9B1687B38373A623FEF96ED0A3C50`, 2026-12-08 08:28:12 |
+| O6FIX66-10 | Тесты/Release | **1647 PASS, 47 ignored, 0 FAIL**; `slide_goto_and_actual_position_use_current_session` 20/20 PASS; `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS; Clippy 123 существующих warning, 0 error; cargo-audit недоступен. Release **82 296 832 байт**, SHA-256 `9FE2956470AB8FAA7FB12CCC11AC83A8F15F39DBC5B144D5535520C8672AD64D`, 2026-12-08 08:35:05 |
 | O6FIX66-11 | Физическая приёмка A–D | **PENDING:** единый сценарий `docs/testing/STAGE8_11_FIX6_ACCEPTANCE.md`; реальный PowerPoint, окна/DPI, длительная нагрузка и физические Agent не автоматизировались |
 
 ### Перенесено в backlog после FIX №6.6
