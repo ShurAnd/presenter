@@ -252,7 +252,9 @@ PowerPoint по командам Controller.
   итоговая физическая приёмка. FIX №6.6.1: независимый предпросмотр при
   активной группе, manifest total в cache_only, разделение PPTX COM и безопасной
   подготовки, tick отложенного намерения, групповая перемотка Seek с capability
-  и защита очереди Next после Previous.
+  и защита очереди Next после Previous. FIX №6.6.2: COM busy по фактическому
+  runtime, обход заблокированного PPTX, готовность всех участников Seek,
+  pending target ползунка и позиционное подтверждение/ timeout.
 - `docs/design/STAGE7_IMG_PROGRESS.md` — полноразмерный PNG-экспорт 7.IMG.1,
   передача и manifest 7.IMG.2, RasterRuntime и протокол 7.IMG.3, индивидуальные
   режимы и переходы 7.IMG.4, проверки и точки интеграции 7.IMG.5.
@@ -271,6 +273,24 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №6 FIX №6.6.2 стабилизирует COM-подготовку и групповой Seek.
+  `ppt_com_busy` определяется по фактическому runtime (`ppt`, PPTX material,
+  pending_open, незавершённое closing, локальный session.show), а не по
+  standalone-позиции; скрытый/групповой PowerPoint защищает COM, фоновая очередь
+  обходит заблокированный PPTX и готовит PDF/video/image, возобновляясь после
+  подтверждённого освобождения. Групповой Seek требует готовности всех выбранных
+  онлайн-участников, иначе весь план отклоняется без локальной перемотки.
+  Ползунок сохраняет pending target до позиционного подтверждения/4-с timeout,
+  не откатываясь от старой телеметрии; Play/Pause/Mute сохраняются. Версия 3.2.0,
+  Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены. Полный
+  `cargo test`: **1659 PASS, 47 ignored, 0 FAIL** (первый прогон дал известный
+  flaky PDFium FAIL; изолированно 5/5 и повторный полный прогон PASS).
+  `slide_goto_and_actual_position_use_current_session` 20/20 PASS;
+  `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS;
+  Clippy 74/125 warning, 0 error; cargo-audit недоступен. Release:
+  **82 418 176 байт**, SHA-256
+  `B17D9D62E17AE492811803ED8D63627D9C84960E9E42B980E6FBC10902AD5E4B`,
+  дата 2026-12-08 12:51:45. Физическая приёмка — **PENDING**.
 - Пакет №6 FIX №6.6.1 стабилизирует совместную работу операторского runtime,
   предпросмотра и Fleet. Выбор материала в списке больше не блокируется активной
   группой; снимок группы использует известный из manifest total и cache_only.
