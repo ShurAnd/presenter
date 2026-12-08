@@ -87,59 +87,45 @@ impl App {
             )
         });
 
-        // Желаемый материал: выбранный в списке материал с готовым постоянным
-        // комплектом имеет приоритет для ленты, даже если сейчас демонстрируется
-        // другой материал A. Это не меняет группу и её цель.
+        // 6.6.4: при активном показе источник предпросмотра всегда определяется
+        // демонстрируемым материалом. Выбор другой строки списка меняет только
+        // сохранённый выбор для времени после закрытия показа.
         let mut desired: Option<(String, String, PathBuf, Option<u32>, bool)> = None;
-        let selected_cache = self.preview_selected.and_then(|id| {
-            let item = self.session.items.iter().find(|item| item.id == id)?;
-            let identity = self.material_identity.get(id, &item.src)?;
-            let manifest = self
-                .thumbnail_store
-                .as_ref()
-                .and_then(|store| store.load(&identity.sha256))
-                .filter(|manifest| manifest.expected > 0)?;
-            Some((item.name.clone(), item.src.clone(), identity, manifest))
-        });
-        if let Some((name, path, identity, manifest)) = selected_cache {
-            let same = self.preview.material().is_some_and(|material| {
-                material.sha256.eq_ignore_ascii_case(&identity.sha256)
-                    && self.preview.total_slides() == Some(manifest.expected)
+        if active.is_none() {
+            let selected_cache = self.preview_selected.and_then(|id| {
+                let item = self.session.items.iter().find(|item| item.id == id)?;
+                let identity = self.material_identity.get(id, &item.src)?;
+                let manifest = self
+                    .thumbnail_store
+                    .as_ref()
+                    .and_then(|store| store.load(&identity.sha256))
+                    .filter(|manifest| manifest.expected > 0)?;
+                Some((item.name.clone(), item.src.clone(), identity, manifest))
             });
-            if !same {
-                self.preview.select_material_with_total(
-                    &identity.sha256,
-                    &name,
-                    path.clone(),
-                    manifest.expected,
-                );
+            if let Some((name, path, identity, manifest)) = selected_cache {
+                let same = self.preview.material().is_some_and(|material| {
+                    material.sha256.eq_ignore_ascii_case(&identity.sha256)
+                        && self.preview.total_slides() == Some(manifest.expected)
+                });
+                if !same {
+                    self.preview.select_material_with_total(
+                        &identity.sha256,
+                        &name,
+                        path.clone(),
+                        manifest.expected,
+                    );
+                }
+                self.preview.set_cache_only(true);
+                let selected_standalone = self
+                    .operator_runtime_showing_material_sha()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&identity.sha256));
+                let target = if selected_standalone {
+                    self.operator_runtime_local_position().map(|position| position.slide)
+                } else {
+                    None
+                };
+                desired = Some((identity.sha256, name, path, target, false));
             }
-            self.preview.set_cache_only(true);
-            // Цель ленты — фактическая позиция, только если выбранный
-            // материал действительно демонстрируется. Выбор B во время показа A
-            // не должен переносить слайд A на миниатюры B.
-            let selected_in_group = active
-                .as_ref()
-                .is_some_and(|(sha, ..)| sha.eq_ignore_ascii_case(&identity.sha256));
-            let selected_standalone = self
-                .operator_runtime_showing_material_sha()
-                .is_some_and(|sha| sha.eq_ignore_ascii_case(&identity.sha256));
-            let target = if selected_in_group {
-                active.as_ref().and_then(|(_, _, _, target, closing)| {
-                    (!*closing).then(|| target.index()).flatten()
-                })
-            } else if selected_standalone {
-                self.operator_runtime_local_position().map(|position| position.slide)
-            } else {
-                None
-            };
-            desired = Some((
-                identity.sha256,
-                name,
-                path,
-                target,
-                selected_in_group,
-            ));
         }
         if desired.is_none() {
             if let Some((sha, name, kind, target, closing)) = active {
@@ -731,6 +717,31 @@ impl App {
             return;
         }
         let (name, path) = (item.name.clone(), item.src.clone());
+        // 6.6.4: активный показ фиксирует источник предпросмотра. Выбор другой
+        // строки сохраняется только как будущий выбор и не подменяет центральную
+        // область, ленту и зелёную рамку.
+        let active_source = self.show_control.active().map(|active| {
+            (active.material.sha256.clone(), active.material.name.clone())
+        });
+        if let Some((active_sha, active_name)) = active_source {
+            let active_path = self.preview_source_for_sha(&active_sha);
+            let same_material = active_path.as_ref().is_some_and(|active_path| *active_path == path)
+                || (active_path.is_none() && active_name == name);
+            if !same_material {
+                self.preview_selected = Some(id);
+                self.preview_material_error = None;
+                crate::jlog!(
+                    "[Preview] ACTIVE_SOURCE_LOCKED item={id} active_sha={} selected_sha={}",
+                    &active_sha[..active_sha.len().min(12)],
+                    self.material_identity
+                        .get(id, &path)
+                        .map_or("unknown".into(), |identity| {
+                            identity.sha256[..identity.sha256.len().min(12)].to_string()
+                        })
+                );
+                return;
+            }
+        }
         // Запуск уже подготовленного материала не является сменой источника:
         // сохраняем PreviewEngine, диск/GPU-текстуры и готовые миниатюры.
         let reuse_verified = self.preview_verified.as_ref().is_some_and(|verified| {
@@ -1799,17 +1810,23 @@ mod tests {
         app.preview_tick(&ctx);
         assert_eq!(
             app.preview.material().map(|material| material.sha256.clone()),
-            Some(sha_b.clone())
+            Some(sha_a.clone()),
+            "выбор B не меняет источник активного предпросмотра A"
         );
         assert_eq!(
             app.preview.target_slide(),
-            Some(1),
-            "чужой материал B не наследует слайд 3 демонстрируемого A"
+            Some(3),
+            "зелёная рамка остаётся на активном материале A"
         );
 
-        app.preview_select_item(id_a);
+        app.show_control = crate::show_coordinator::ShowCoordinator::default();
         app.preview_tick(&ctx);
-        assert_eq!(app.preview.target_slide(), Some(3));
+        assert_eq!(
+            app.preview.material().map(|material| material.sha256.clone()),
+            Some(sha_b.clone()),
+            "после закрытия показа предпросмотр возвращается к выбранному B"
+        );
+        assert_eq!(app.preview.target_slide(), Some(1));
         let _ = std::fs::remove_dir_all(dir);
     }
 
