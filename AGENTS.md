@@ -273,6 +273,24 @@ PowerPoint по командам Controller.
 
 ## Текущее состояние
 
+- Пакет №6 FIX №6.6.3 восстанавливает последовательный маршрут Native-анимаций
+  при локальном шаге оператора: `local_operator_click` больше не включает
+  абсолютный `GotoClick`, а `force` управляет только отправкой команды. Телеметрия
+  видео публикует позицию Playing не чаще 350 мс, сохраняя события состояния и
+  команды сразу. Групповой Seek подтверждается всеми обязательными получателями
+  по `operation_id`/`seek_operation_id`, `show_id`, generation и сессии; допуск
+  фиксированный 1.0 с, старая телеметрия и естественное воспроизведение не
+  подтверждают перемотку. Ранние видеокоманды до готовности `VideoRuntime`
+  ожидают ограниченно; активное видео исключено из слайдового `PreviewEngine`.
+  Версия 3.2.0, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены.
+  Полный `cargo test`: **1666 PASS, 47 ignored, 0 FAIL**; PDFium flaky 5/5,
+  `slide_goto_and_actual_position_use_current_session` 20/20;
+  `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS.
+  Release:
+  **82 483 200 байт**, SHA-256
+  `E3BA2B99D723525A6B1655E0E4106F8F82F25D99A48E1F89CE258C2B536EBDF9`,
+  дата 2026-12-08 15:56:58. Физическая приёмка визуальных анимаций и двух Agent —
+  **PENDING**.
 - Пакет №6 FIX №6.6.2 стабилизирует COM-подготовку и групповой Seek.
   `ppt_com_busy` определяется по фактическому runtime (`ppt`, PPTX material,
   pending_open, незавершённое closing, локальный session.show), а не по

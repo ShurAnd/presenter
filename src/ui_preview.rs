@@ -98,7 +98,11 @@ impl App {
         let nav = self.preview_navigation_availability(view);
         const GAP: f32 = 8.0;
         // Увеличение — у PDF и картинок (их рисуем сами); панель справа от миниатюр.
-        let kind = view.items.iter().find(|i| i.id == id).map(|i| i.kind.as_str()).unwrap_or("");
+        let item = view.items.iter().find(|i| i.id == id);
+        let kind = item.map(|i| i.kind.as_str()).unwrap_or("");
+        let is_video = item
+            .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
+            == Some(crate::material::MaterialKind::Video);
         let zoomable = kind == "PDF" || kind == KIND_IMAGE || kind == "PPTX";
         let panel = if zoomable { ZOOM_PANEL_W + GAP } else { 0.0 };
         // Три миниатюры 16:9 по ширине окна, но не выше 112 точек.
@@ -145,6 +149,21 @@ impl App {
             })
             .inner
         };
+        if is_video {
+            // 6.6.3: у отдельного видео нет слайдов, total и слайдовых
+            // миниатюр. Показываем один placeholder; первый кадр рисует
+            // существующий video_thumb в рабочем месте оператора.
+            ui.horizontal_top(|ui| {
+                slot(ui, "Видео".into(), None, "видео без слайдов", true);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Для видео используйте видеопульт оператора")
+                        .size(10.5)
+                        .color(ui_muted()),
+                );
+            });
+            return;
+        }
         ui.horizontal_top(|ui| {
             let page = view.page;
             if kind == KIND_IMAGE {

@@ -157,7 +157,11 @@
   `video_seek` и устранение повторов CACHE_HIT. FIX №6.6.2: COM busy по
   фактическому runtime и незавершённому closing, обход заблокированного PPTX в
   фоновой очереди, полная готовность участников группового Seek, pending target
-  ползунка и позиционное подтверждение/ timeout.
+  ползунка и позиционное подтверждение/ timeout. FIX №6.6.3: последовательный
+  маршрут Native-анимаций из локального шага оператора, телеметрия видео 350 мс,
+  подтверждение Seek всеми получателями по operation/show/generation/session,
+  фиксированный допуск, ожидание ранних видеокоманд и исключение видео из
+  слайдового PreviewEngine.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster

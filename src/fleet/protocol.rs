@@ -694,6 +694,20 @@ impl VideoPhase {
 pub struct VideoStatus {
     #[serde(default)]
     pub generation: u64,
+    /// 6.6.3: последняя команда VideoControl, фактически применённая этим
+    /// runtime. Старые Agent не присылают поле; Controller тогда не выдаёт
+    /// перемотку за подтверждённую.
+    #[serde(default)]
+    pub operation_id: u64,
+    /// 6.6.3: последняя именно применённая команда Seek. Остаётся неизменной
+    /// при Pause/Resume/Mute и позволяет подтверждать перемотку по её
+    /// собственному operation_id.
+    #[serde(default)]
+    pub seek_operation_id: u64,
+    /// 6.6.3: show_id, к которому относится команда/позиция. Старые сообщения
+    /// проверяются по внешнему PresentationStatus.
+    #[serde(default)]
+    pub show_id: u64,
     /// SHA-256 материала, к которому относится runtime (6.4.3). Старые
     /// сообщения не содержат поле и проверяются по внешнему статусу.
     #[serde(default)]
@@ -1620,6 +1634,9 @@ mod raster_protocol_tests {
         status.phase = PresentationPhase::Shown;
         status.video = Some(VideoStatus {
             generation: 3,
+            operation_id: 71,
+            seek_operation_id: 71,
+            show_id: 9,
             material_sha256: "b".repeat(64),
             state: VideoPhase::Playing,
             duration: Some(120.0),
@@ -1639,6 +1656,18 @@ mod raster_protocol_tests {
         let AgentToController::PresentationState { status } = legacy else { panic!("PresentationState expected") };
         assert!(status.video.is_none());
         assert_eq!(status.display_mode, DisplayMode::Native);
+
+        let legacy_video = decode_agent::<AgentToController>(
+            r#"{"t":"PresentationState","status":{"session_id":1,"operation_id":2,"show_id":3,"phase":"shown","file":null,"error":null,"focus":"not_applicable","video":{"generation":4,"state":"playing","duration":120.0,"position":12.5}}}"#
+        ).unwrap();
+        let AgentToController::PresentationState { status } = legacy_video else {
+            panic!("PresentationState expected")
+        };
+        let video = status.video.unwrap();
+        assert_eq!(video.operation_id, 0, "старый Agent не подтверждает Seek");
+        assert_eq!(video.seek_operation_id, 0);
+        assert_eq!(video.show_id, 0);
+        assert_eq!(video.generation, 4);
     }
 
     #[test]

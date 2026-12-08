@@ -29,6 +29,12 @@ pub(crate) fn video_space_action(
 }
 
 const GOTO_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+/// Ранняя видеокоманда ждёт создания/готовности VideoRuntime ограниченное
+/// время. Она не выполняется вслепую и не теряет номер операции.
+const VIDEO_COMMAND_WAIT: Duration = Duration::from_secs(8);
+/// Позиция воспроизведения публикуется не чаще этого интервала. События
+/// состояния и Seek публикуются сразу.
+const VIDEO_POSITION_PUBLISH_INTERVAL: Duration = Duration::from_millis(350);
 /// Передача PNG может быть заметно дольше COM-перехода. Ожидание не считается
 /// завершённым переходом, а по истечении срока остаётся ручная синхронизация.
 const RASTER_GOTO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,6 +76,12 @@ struct AgentPresentation {
     video_release: Option<Receiver<()>>,
     /// Монотонная защита сетевых VideoControl от повторов и старых операций.
     video_last_operation: u64,
+    /// Последняя команда, фактически переданная VideoRuntime. Показывает
+    /// Controller, что Seek/Start принят движком, а не только очередью.
+    video_applied_operation: u64,
+    /// Последняя именно перемотка. Pause/Resume/Mute её не перезаписывают,
+    /// поэтому подтверждение Seek не теряется из-за соседней команды.
+    video_seek_operation: u64,
     /// Ошибка открытия/закрытия. Показ с ошибкой не освобождает файл до
     /// подтверждённого `Closed`.
     failure: Option<String>,
@@ -110,6 +122,8 @@ impl AgentPresentation {
             raster_release: None,
             video_release: None,
             video_last_operation: 0,
+            video_applied_operation: 0,
+            video_seek_operation: 0,
             failure: None,
         }
     }
@@ -358,12 +372,27 @@ struct PendingSceneAck {
     scene: SceneState,
 }
 
+#[derive(Clone, Debug)]
+struct PendingVideoCommand {
+    operation_id: u64,
+    show_id: u64,
+    control: crate::fleet::protocol::VideoControl,
+    deadline: Instant,
+}
+
 pub(crate) struct AgentShow {
     host: ppt::Host,
     pdf: Option<agent_pdf::PdfRuntime>,
     image: Option<agent_image::ImageRuntime>,
     raster: Option<agent_raster::RasterRuntime>,
     video: Option<agent_video::VideoRuntime>,
+    /// 6.6.3: команда видео, пришедшая до готовности VideoRuntime. Хранится
+    /// только последнее намерение и только ограниченное время.
+    pending_video_command: Option<PendingVideoCommand>,
+    /// Последняя опубликованная позиция и время публикации. Нужны для
+    /// ограниченной телеметрии без спама сетью.
+    video_position_published: Option<f64>,
+    video_position_published_at: Instant,
     rx: Receiver<AgentShowEvent>,
     cache: Option<fleet::transfer::SharedCache>,
     current: Option<AgentPresentation>,
@@ -958,6 +987,9 @@ impl AgentShow {
             image: None,
             raster: None,
             video: None,
+            pending_video_command: None,
+            video_position_published: None,
+            video_position_published_at: Instant::now(),
             rx,
             cache,
             current: None,
@@ -1312,24 +1344,85 @@ impl AgentShow {
             );
             return;
         }
+        // Более новая команда отменяет не применённое раннее намерение.
+        if self
+            .pending_video_command
+            .as_ref()
+            .is_some_and(|pending| pending.operation_id < operation_id)
+        {
+            self.pending_video_command = None;
+        }
+        let runtime_state = self.video.as_ref().map(|video| video.status().state);
+        let unavailable = runtime_state.is_some_and(|state| {
+            matches!(
+                state,
+                agent_video::VideoRuntimeState::Closing
+                    | agent_video::VideoRuntimeState::Closed
+                    | agent_video::VideoRuntimeState::Failed
+            )
+        });
+        if unavailable {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "VideoRuntime уже закрывается или завершился ошибкой".into(),
+            );
+            return;
+        }
+        // Команда может прийти сразу после Open, пока VideoRuntime ещё
+        // создаётся/готовится. Не терять номер операции и не выполнять команду
+        // вслепую: сохраняется одно последнее ограниченное намерение.
+        if runtime_state.is_none() || runtime_state == Some(agent_video::VideoRuntimeState::Preparing) {
+            self.current.as_mut().expect("current checked").video_last_operation = operation_id;
+            self.pending_video_command = Some(PendingVideoCommand {
+                operation_id,
+                show_id,
+                control,
+                deadline: Instant::now() + VIDEO_COMMAND_WAIT,
+            });
+            self.status.operation_id = operation_id;
+            self.status.show_id = show_id;
+            self.status.error = None;
+            self.dirty = true;
+            jlog!(
+                "[AgentShow] VIDEO_COMMAND_PENDING operation={operation_id} show={show_id} control={control:?} state={runtime_state:?}"
+            );
+            return;
+        }
         self.current.as_mut().expect("current checked").video_last_operation = operation_id;
-        let command = match control {
-            crate::fleet::protocol::VideoControl::Start => agent_video::VideoCommand::Start,
-            crate::fleet::protocol::VideoControl::Pause => agent_video::VideoCommand::Pause,
-            crate::fleet::protocol::VideoControl::Resume => agent_video::VideoCommand::Resume,
-            crate::fleet::protocol::VideoControl::Stop => agent_video::VideoCommand::Stop,
-            crate::fleet::protocol::VideoControl::Restart => {
-                agent_video::VideoCommand::Restart { operation_id }
+        let command = Self::map_video_command(control, operation_id);
+        match self.video_command(command) {
+            Ok(()) => {
+                if let Some(current) = self.current.as_mut() {
+                    current.video_applied_operation = operation_id;
+                    if matches!(control, crate::fleet::protocol::VideoControl::Seek(_)) {
+                        current.video_seek_operation = operation_id;
+                    }
+                }
+                let seek_operation_id = self
+                    .current
+                    .as_ref()
+                    .map_or(0, |current| current.video_seek_operation);
+                self.status.operation_id = operation_id;
+                self.status.show_id = show_id;
+                self.status.error = None;
+                if let Some(video) = self.video.as_ref() {
+                    self.status.video = Some(Self::video_protocol_status(
+                        video.status(),
+                        operation_id,
+                        seek_operation_id,
+                        show_id,
+                    ));
+                }
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] VIDEO_COMMAND_APPLIED operation={operation_id} show={show_id} control={control:?} source=runtime"
+                );
             }
-            crate::fleet::protocol::VideoControl::SetMuted(muted) => {
-                agent_video::VideoCommand::SetMuted(muted)
+            Err(error) => {
+                agent.reject_presentation(session_id, operation_id, show_id, error);
             }
-            crate::fleet::protocol::VideoControl::Seek(position) => {
-                agent_video::VideoCommand::Seek { operation_id, position }
-            }
-        };
-        if let Err(error) = self.video_command(command) {
-            agent.reject_presentation(session_id, operation_id, show_id, error);
         }
     }
 
@@ -1544,8 +1637,10 @@ impl AgentShow {
 
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
         // Новый материал не наследует незавершённую последовательность
-        // предыдущего показа.
+        // предыдущего показа и ранние команды прежнего видео.
         self.reset_sequence();
+        self.pending_video_command = None;
+        self.video_position_published = None;
         // Материал заменяет сцену Agent; фон/таймер/часы больше не являются
         // актуальной целью.
         self.scene = None;
@@ -1605,6 +1700,8 @@ impl AgentShow {
         self.pending_scene_ack = None;
         self.scene_closed_notice = None;
         self.esc_at = None;
+        self.pending_video_command = None;
+        self.video_position_published = None;
         self.keep_stage_after_close = false;
         self.stage_visible = true;
         if MaterialKind::from_name(&file.name) != Some(MaterialKind::PowerPoint) {
@@ -2263,6 +2360,9 @@ impl AgentShow {
         let open_started = current.open_started;
         let kind = current.kind;
         let display_mode = current.display_mode;
+        if kind == MaterialKind::Video {
+            self.pending_video_command = None;
+        }
         let need_post = open_started && !current.close_posted;
         if need_post {
             current.close_posted = true;
@@ -2276,6 +2376,9 @@ impl AgentShow {
         if kind == MaterialKind::Video {
             let video = self.status.video.get_or_insert_with(|| crate::fleet::protocol::VideoStatus {
                 generation: current.com_gen,
+                operation_id: current.video_applied_operation,
+                seek_operation_id: current.video_seek_operation,
+                show_id: current.show_id,
                 material_sha256: current.file.sha256.clone(),
                 state: crate::fleet::protocol::VideoPhase::Closing,
                 duration: None,
@@ -2598,6 +2701,8 @@ impl AgentShow {
         let Some(old) = self.current.take() else { return };
         if old.kind == MaterialKind::Video {
             self.video = None;
+            self.pending_video_command = None;
+            self.video_position_published = None;
         }
         self.resolving = None;
         self.unpin_file(&old.file, old.pinned);
@@ -2800,6 +2905,8 @@ impl AgentShow {
 
     fn fail_current(&mut self, error: String) {
         let Some(mut current) = self.current.take() else { return };
+        self.pending_video_command = None;
+        self.video_position_published = None;
         jlog!("[AgentShow] FAILED show={} reason={error}", current.show_id);
         self.resolving = None;
         let stage_ready = self.stage_sent && ppt::stage_window_ready();
@@ -3088,11 +3195,19 @@ impl AgentShow {
         }
     }
 
-    fn video_protocol_status(status: &agent_video::VideoRuntimeStatus) -> crate::fleet::protocol::VideoStatus {
+    fn video_protocol_status(
+        status: &agent_video::VideoRuntimeStatus,
+        operation_id: u64,
+        seek_operation_id: u64,
+        show_id: u64
+    ) -> crate::fleet::protocol::VideoStatus {
         use agent_video::VideoRuntimeState as S;
         use crate::fleet::protocol::VideoPhase as P;
         crate::fleet::protocol::VideoStatus {
             generation: status.generation,
+            operation_id,
+            seek_operation_id,
+            show_id,
             material_sha256: status.material_sha256.clone(),
             state: match status.state {
                 S::Preparing => P::Preparing,
@@ -3130,8 +3245,18 @@ impl AgentShow {
         ) {
             Ok(runtime) => {
                 current.open_started = true;
-                self.status.video = Some(Self::video_protocol_status(runtime.status()));
+                let operation_id = current.video_applied_operation;
+                let seek_operation_id = current.video_seek_operation;
+                let show_id = current.show_id;
+                self.status.video = Some(Self::video_protocol_status(
+                    runtime.status(),
+                    operation_id,
+                    seek_operation_id,
+                    show_id,
+                ));
                 self.video = Some(runtime);
+                self.video_position_published = None;
+                self.video_position_published_at = Instant::now();
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
                 jlog!("[AgentShow] VIDEO_OPEN show={gen}");
@@ -3159,15 +3284,35 @@ impl AgentShow {
     fn poll_video(&mut self) {
         let Some(gen) = self.current.as_ref().filter(|current| current.kind == MaterialKind::Video)
             .map(|current| current.com_gen) else { return };
-        let Some(mut runtime) = self.video.take() else { return };
+        let Some(mut runtime) = self.video.take() else {
+            self.expire_pending_video_command();
+            return;
+        };
         let events = runtime.poll();
         let runtime_status = runtime.status().clone();
+        let (applied_operation, seek_operation_id, show_id) = self
+            .current
+            .as_ref()
+            .filter(|current| current.kind == MaterialKind::Video && current.com_gen == gen)
+            .map(|current| {
+                (
+                    current.video_applied_operation,
+                    current.video_seek_operation,
+                    current.show_id,
+                )
+            })
+            .unwrap_or((0, 0, 0));
         if let Some(current) = self.current.as_mut().filter(|current| {
             current.kind == MaterialKind::Video && current.com_gen == gen
         }) {
             current.hwnd = runtime_status.hwnd.unwrap_or(0);
         }
-        self.status.video = Some(Self::video_protocol_status(&runtime_status));
+        self.status.video = Some(Self::video_protocol_status(
+            &runtime_status,
+            applied_operation,
+            seek_operation_id,
+            show_id,
+        ));
         self.video = Some(runtime);
         for event in events {
             match event {
@@ -3239,6 +3384,144 @@ impl AgentShow {
                     }
                     return;
                 }
+            }
+        }
+        self.publish_video_position_if_due();
+        self.expire_pending_video_command();
+        self.apply_pending_video_command();
+    }
+
+    /// Ограниченная публикация текущей позиции. Состояния и принятые команды
+    /// помечают статус dirty сразу; обычное воспроизведение — не чаще 350 мс.
+    fn publish_video_position_if_due(&mut self) {
+        let Some(video) = self.video.as_ref() else { return };
+        let status = video.status();
+        let Some(position) = status.position.filter(|position| position.is_finite()) else {
+            return;
+        };
+        let now = Instant::now();
+        let changed = self
+            .video_position_published
+            .is_none_or(|published| (published - position).abs() > 0.05);
+        let playing = status.state == agent_video::VideoRuntimeState::Playing;
+        let due = now.saturating_duration_since(self.video_position_published_at)
+            >= VIDEO_POSITION_PUBLISH_INTERVAL;
+        if changed && (!playing || due) || playing && due {
+            self.video_position_published = Some(position);
+            self.video_position_published_at = now;
+            self.dirty = true;
+        }
+    }
+
+    /// Применить одну раннюю команду после готовности VideoRuntime. Команда
+    /// проверяется тем же движком; ошибка публикуется как состояние, а не
+    /// выдаётся за выполненную.
+    fn apply_pending_video_command(&mut self) {
+        let Some(pending) = self.pending_video_command.as_ref().cloned() else {
+            return;
+        };
+        let Some(current) = self
+            .current
+            .as_ref()
+            .filter(|current| current.kind == MaterialKind::Video && current.show_id == pending.show_id)
+        else {
+            self.pending_video_command = None;
+            return;
+        };
+        let Some(state) = self.video.as_ref().map(|video| video.status().state) else {
+            return;
+        };
+        if state == agent_video::VideoRuntimeState::Preparing {
+            return;
+        }
+        self.pending_video_command = None;
+        let command = Self::map_video_command(pending.control, pending.operation_id);
+        let show_id = current.show_id;
+        match self.video_command(command) {
+            Ok(()) => {
+                if let Some(current) = self.current.as_mut() {
+                    current.video_applied_operation = pending.operation_id;
+                    if matches!(
+                        pending.control,
+                        crate::fleet::protocol::VideoControl::Seek(_)
+                    ) {
+                        current.video_seek_operation = pending.operation_id;
+                    }
+                }
+                let seek_operation_id = self
+                    .current
+                    .as_ref()
+                    .map_or(0, |current| current.video_seek_operation);
+                self.status.operation_id = pending.operation_id;
+                self.status.show_id = show_id;
+                self.status.error = None;
+                if let Some(video) = self.video.as_ref() {
+                    self.status.video = Some(Self::video_protocol_status(
+                        video.status(),
+                        pending.operation_id,
+                        seek_operation_id,
+                        show_id,
+                    ));
+                }
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] VIDEO_COMMAND_APPLIED operation={} show={} control={:?} source=pending",
+                    pending.operation_id,
+                    show_id,
+                    pending.control
+                );
+            }
+            Err(error) => {
+                self.status.operation_id = pending.operation_id;
+                self.status.error = Some(format!("видео: {error}"));
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] VIDEO_COMMAND_FAILED operation={} show={} control={:?} reason={error}",
+                    pending.operation_id,
+                    show_id,
+                    pending.control
+                );
+            }
+        }
+    }
+
+    fn expire_pending_video_command(&mut self) {
+        let Some(pending) = self.pending_video_command.as_ref() else {
+            return;
+        };
+        if Instant::now() < pending.deadline {
+            return;
+        }
+        let operation_id = pending.operation_id;
+        let control = pending.control;
+        self.pending_video_command = None;
+        self.status.operation_id = operation_id;
+        self.status.error = Some(format!(
+            "видео не успело подготовиться для команды {control:?}"
+        ));
+        self.dirty = true;
+        jlog!(
+            "[AgentShow] VIDEO_COMMAND_PENDING_TIMEOUT operation={operation_id} control={control:?}"
+        );
+    }
+
+    fn map_video_command(
+        control: crate::fleet::protocol::VideoControl,
+        operation_id: u64
+    ) -> agent_video::VideoCommand {
+        match control {
+            crate::fleet::protocol::VideoControl::Start => agent_video::VideoCommand::Start,
+            crate::fleet::protocol::VideoControl::Pause => agent_video::VideoCommand::Pause,
+            crate::fleet::protocol::VideoControl::Resume => agent_video::VideoCommand::Resume,
+            crate::fleet::protocol::VideoControl::Stop => agent_video::VideoCommand::Stop,
+            crate::fleet::protocol::VideoControl::Restart => {
+                agent_video::VideoCommand::Restart { operation_id }
+            }
+            crate::fleet::protocol::VideoControl::SetMuted(muted) => {
+                agent_video::VideoCommand::SetMuted(muted)
+            }
+            crate::fleet::protocol::VideoControl::Seek(position) => {
+                agent_video::VideoCommand::Seek { operation_id, position }
             }
         }
     }
@@ -5313,6 +5596,118 @@ mod tests {
             vec!["start", "pause"],
             "команда другого show_id отклоняется"
         );
+        show.video_control(1, 8, 10, crate::fleet::protocol::VideoControl::Seek(5.0), &agent);
+        assert_eq!(
+            commands.lock().unwrap().clone(),
+            vec!["start", "pause", "seek"],
+            "Seek проходит до видеодвижка"
+        );
+        assert_eq!(
+            show.status.video.as_ref().map(|video| video.operation_id),
+            Some(8),
+            "Agent публикует operation_id применённой перемотки"
+        );
+        assert_eq!(
+            show.status.video.as_ref().map(|video| video.seek_operation_id),
+            Some(8)
+        );
+        show.video_control(1, 9, 10, crate::fleet::protocol::VideoControl::Pause, &agent);
+        assert_eq!(
+            show.status.video.as_ref().map(|video| video.operation_id),
+            Some(9)
+        );
+        assert_eq!(
+            show.status.video.as_ref().map(|video| video.seek_operation_id),
+            Some(8),
+            "Pause после Seek не стирает идентичность перемотки"
+        );
+    }
+
+    #[test]
+    fn early_video_command_waits_for_runtime_and_applies_once() {
+        let (events_tx, _events_rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events_tx,
+            Arc::new(|| {}),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        let mut current = current(1, 10, file("clip.mp4", 'a'));
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Preparing;
+        show.video_control(
+            1,
+            7,
+            10,
+            crate::fleet::protocol::VideoControl::Start,
+            &agent,
+        );
+        let pending = show.pending_video_command.as_ref().expect("ранняя команда сохранена");
+        assert_eq!(pending.operation_id, 7);
+        assert_eq!(show.status.video, None, "до runtime команда не выдана за применённую");
+
+        let (runtime, events, commands) = agent_video::test_runtime(10, &"a".repeat(64), false);
+        show.video = Some(runtime);
+        events.send(video::VideoEvent::Ready(10.0)).unwrap();
+        show.poll_video();
+        assert_eq!(commands.lock().unwrap().clone(), vec!["start"]);
+        assert!(show.pending_video_command.is_none());
+        let video = show.status.video.as_ref().expect("статус видео");
+        assert_eq!(video.operation_id, 7);
+        assert_eq!(video.state, crate::fleet::protocol::VideoPhase::Ready);
+        assert_eq!(video.show_id, 10);
+
+        // Повторная доставка той же операции не запускает видео второй раз.
+        events.send(video::VideoEvent::Pos { pos: 1.0, dur: 10.0, playing: true }).unwrap();
+        show.poll_video();
+        show.video_control(
+            1,
+            7,
+            10,
+            crate::fleet::protocol::VideoControl::Start,
+            &agent,
+        );
+        assert_eq!(commands.lock().unwrap().clone(), vec!["start"]);
+    }
+
+    #[test]
+    fn video_playing_position_is_published_only_after_interval() {
+        let mut show = empty_show();
+        let mut current = current(1, 10, file("clip.mp4", 'a'));
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        let (runtime, events, _commands) = agent_video::test_runtime(10, &"a".repeat(64), false);
+        show.video = Some(runtime);
+        events.send(video::VideoEvent::Ready(10.0)).unwrap();
+        events.send(video::VideoEvent::Pos { pos: 2.0, dur: 10.0, playing: true }).unwrap();
+        show.poll_video();
+        assert_eq!(
+            show.video_status().unwrap().state,
+            agent_video::VideoRuntimeState::Playing
+        );
+
+        show.dirty = false;
+        show.video_position_published = Some(2.0);
+        show.video_position_published_at = Instant::now();
+        events.send(video::VideoEvent::Pos { pos: 3.0, dur: 10.0, playing: true }).unwrap();
+        show.poll_video();
+        assert!(
+            !show.dirty,
+            "в пределах интервала позиция не публикуется повторно"
+        );
+
+        show.dirty = false;
+        show.video_position_published_at =
+            Instant::now() - VIDEO_POSITION_PUBLISH_INTERVAL - Duration::from_millis(5);
+        show.poll_video();
+        assert!(show.dirty, "по истечении интервала позиция обновляется");
+        assert_eq!(show.video_position_published, Some(3.0));
     }
 
     #[test]
@@ -6297,6 +6692,9 @@ mod tests {
         show.status.phase = PresentationPhase::Shown;
         show.status.video = Some(VideoStatus {
             generation: 10,
+            operation_id: 0,
+            seek_operation_id: 0,
+            show_id: 10,
             material_sha256: file.sha256.clone(),
             state: VideoPhase::Ready,
             duration: Some(10.0),

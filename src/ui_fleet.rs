@@ -2425,11 +2425,29 @@ impl App {
             Some(agent_id) => self.show_control.video_control_agent(agent_id, control, &mut next)?,
             None => self.show_control.video_control_all(control, &mut next)?,
         };
-        let sent = plan.video.len();
-        self.dispatch_navigation_plan(plan);
-        self.ui.status = format!("Видео: перемотка на {position:.1} с; отправлено {sent} Agent");
+        let planned = plan.video.len();
+        let failed = self.dispatch_navigation_plan(plan);
+        let sent = planned.saturating_sub(failed);
+        if planned == 0 || sent == 0 {
+            let error = if planned == 0 {
+                "Видео: перемотка недоступна: нет получателей".to_string()
+            } else {
+                format!(
+                    "Видео: перемотка не отправлена ни одному Agent (ошибок: {failed})"
+                )
+            };
+            self.ui.status = error.clone();
+            jlog!(
+                "[FleetController] VIDEO_SEEK_FAILED position={position:.3} planned={planned} failed={failed} individual={}",
+                agent_id.is_some()
+            );
+            return Err(error);
+        }
+        self.ui.status = format!(
+            "Видео: перемотка на {position:.1} с; принято к отправке {sent} Agent"
+        );
         jlog!(
-            "[FleetController] VIDEO_SEEK position={position:.3} sent={sent} individual={}",
+            "[FleetController] VIDEO_SEEK position={position:.3} planned={planned} sent={sent} failed={failed} individual={}",
             agent_id.is_some()
         );
         Ok(())
@@ -2733,12 +2751,16 @@ impl App {
     }
 
 
-    pub(crate) fn dispatch_navigation_plan(&mut self, plan: show_coordinator::NavigationPlan) {
+    pub(crate) fn dispatch_navigation_plan(
+        &mut self,
+        plan: show_coordinator::NavigationPlan
+    ) -> usize {
         if self.ppt.closing.is_some() {
+            let blocked = plan.video.len();
             if let Some(notice) = plan.notice {
                 self.ui.status = notice;
             }
-            return;
+            return blocked;
         }
         let mut failed = 0usize;
         let now = Instant::now();
@@ -2778,8 +2800,9 @@ impl App {
             let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
             if current != Some(command.session_id) {
                 failed += 1;
-                self.show_control.video_command_failed(
+                self.show_control.video_command_failed_at(
                     &command.agent_id,
+                    command.operation_id,
                     "сессия Agent изменилась до отправки видео-команды".into()
                 );
                 jlog!(
@@ -2800,7 +2823,11 @@ impl App {
             );
             if let Err(error) = result {
                 failed += 1;
-                self.show_control.video_command_failed(&command.agent_id, error.clone());
+                self.show_control.video_command_failed_at(
+                    &command.agent_id,
+                    command.operation_id,
+                    error.clone()
+                );
                 jlog!(
                     "[FleetController] VIDEO_COMMAND_FAILED agent={} operation={} reason={error}",
                     command.agent_id,
@@ -2880,6 +2907,7 @@ impl App {
         if failed > 0 {
             self.ui.status = format!("Не удалось отправить переход {failed} устройствам");
         }
+        failed
     }
 
     fn dispatch_recovery_open(&mut self, command: show_coordinator::OpenCommand, now: Instant) {
@@ -3695,7 +3723,15 @@ impl App {
     /// существующим dispatch, поэтому команда отправляется только для
     /// отдельного operator runtime.
     pub(crate) fn presentation_prev(&mut self) {
-        if self.show_control.active().is_some() {
+        if self
+            .show_control
+            .active()
+            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Video))
+        {
+            if !self.operator_video_seek_intent(-10, "controller") {
+                self.ui.status = "Видео: перемотка пока недоступна".into();
+            }
+        } else if self.show_control.active().is_some() {
             self.show_prev();
         } else if self.operator_runtime.standalone {
             self.operator_runtime_standalone_nav(-1);
@@ -3706,7 +3742,15 @@ impl App {
 
     /// Единая маршрутизация шага вперёд для кнопок и клавиатуры.
     pub(crate) fn presentation_next(&mut self) {
-        if self.show_control.active().is_some() {
+        if self
+            .show_control
+            .active()
+            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Video))
+        {
+            if !self.operator_video_seek_intent(10, "controller") {
+                self.ui.status = "Видео: перемотка пока недоступна".into();
+            }
+        } else if self.show_control.active().is_some() {
             self.show_next();
         } else if self.operator_runtime.standalone {
             self.operator_runtime_standalone_nav(1);

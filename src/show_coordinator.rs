@@ -30,6 +30,11 @@ const CHAIRMAN_AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
 const CHAIRMAN_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_CHAIRMAN_ATTEMPTS: u8 = 3;
 const RESTORE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(150);
+/// 6.6.3: групповая перемотка подтверждается только всеми обязательными
+/// получателями. Допуск фиксированный: он не расширяется со временем, иначе
+/// обычное воспроизведение выдавалось бы за выполненный Seek.
+pub(crate) const VIDEO_SEEK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const VIDEO_SEEK_POSITION_TOLERANCE: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreOutcome {
@@ -682,6 +687,110 @@ pub struct VideoParticipantState {
     pub last_operation: u64
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoSeekPhase {
+    Pending,
+    Confirmed,
+    Failed
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoSeekRecipient {
+    pub operation_id: u64,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub generation: u64,
+    pub confirmed: bool,
+    pub position: Option<f64>,
+    pub observed_operation: Option<u64>,
+    pub error: Option<String>
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoSeekState {
+    pub target: f64,
+    pub phase: VideoSeekPhase,
+    pub deadline: Instant,
+    pub recipients: BTreeMap<String, VideoSeekRecipient>,
+    pub error: Option<String>
+}
+
+impl VideoSeekState {
+    pub fn confirmed_count(&self) -> usize {
+        self.recipients
+            .values()
+            .filter(|recipient| recipient.confirmed)
+            .count()
+    }
+
+    pub fn required_count(&self) -> usize {
+        self.recipients.len()
+    }
+
+    pub fn diagnostic(&self) -> String {
+        if let Some(error) = self.error.as_deref() {
+            return error.to_string();
+        }
+        match self.phase {
+            VideoSeekPhase::Pending => format!(
+                "перемотка на {:.1} с: подтверждено {}/{}",
+                self.target,
+                self.confirmed_count(),
+                self.required_count()
+            ),
+            VideoSeekPhase::Confirmed => {
+                format!("перемотка на {:.1} с подтверждена всеми участниками", self.target)
+            }
+            VideoSeekPhase::Failed => format!("перемотка на {:.1} с не подтверждена", self.target)
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.phase != VideoSeekPhase::Pending || now < self.deadline {
+            return;
+        }
+        self.phase = VideoSeekPhase::Failed;
+        let pending: Vec<String> = self
+            .recipients
+            .iter()
+            .filter(|(_, recipient)| !recipient.confirmed)
+            .map(|(agent_id, recipient)| {
+                let observed = recipient
+                    .position
+                    .map(|position| format!("{position:.1} с"))
+                    .unwrap_or_else(|| "позиция неизвестна".into());
+                format!("{agent_id}: {observed}")
+            })
+            .collect();
+        self.error = Some(format!(
+            "перемотка не подтверждена всеми участниками ({}/{}): {}",
+            self.confirmed_count(),
+            self.required_count(),
+            if pending.is_empty() {
+                "нет данных".into()
+            } else {
+                pending.join(", ")
+            }
+        ));
+    }
+
+    fn mark_failed(&mut self, error: impl Into<String>) {
+        if self.phase != VideoSeekPhase::Confirmed {
+            self.phase = VideoSeekPhase::Failed;
+            self.error = Some(error.into());
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VideoSeekView {
+    pub target: f64,
+    pub phase: Option<VideoSeekPhase>,
+    pub confirmed: usize,
+    pub required: usize,
+    pub diagnostic: String
+}
+
 #[derive(Clone, Debug)]
 pub struct MediaGroupCommand {
     pub agent_id: String,
@@ -749,7 +858,11 @@ pub struct ActiveShow {
     pub started_at: Option<Instant>,
     pub closing: bool,
     /// Поколение последнего намерения оператора, а не фактического статуса Agent.
-    pub intent_seq: u64
+    pub intent_seq: u64,
+    /// 6.6.3: последняя групповая/индивидуальная перемотка видео. Состояние
+    /// хранится до следующего Seek или смены показа, чтобы UI мог отличить
+    /// подтверждение от простого отсутствия ожидания.
+    pub video_seek: Option<VideoSeekState>
 }
 
 /// Прогнозируемый target_click не может быть больше подтверждённого
@@ -2021,7 +2134,8 @@ impl ShowCoordinator {
             total_slides: None,
             started_at: None,
             closing: false,
-            intent_seq: group_id
+            intent_seq: group_id,
+            video_seek: None
         });
         if let Some(agent_id) = preserve {
             let kind = self
@@ -2206,8 +2320,52 @@ impl ShowCoordinator {
                 control
             });
         }
-        if matches!(control, crate::fleet::protocol::VideoControl::Seek(_)) && plan.video.is_empty() {
-            return Err("видео ещё не готово для групповой перемотки".into());
+        if let crate::fleet::protocol::VideoControl::Seek(target) = control {
+            if plan.video.is_empty() {
+                return Err("видео ещё не готово для групповой перемотки".into());
+            }
+            // Одна и та же абсолютная цель для всех выбранных участников.
+            // Подтверждение хранится вместе с operation_id/show_id/generation/
+            // сессией каждого получателя и не выводится из позиции одного Agent.
+            let now = Instant::now();
+            let mut recipients = BTreeMap::new();
+            for command in &plan.video {
+                let Some(participant) = active.participants.get(&command.agent_id) else {
+                    continue;
+                };
+                recipients.insert(
+                    command.agent_id.clone(),
+                    VideoSeekRecipient {
+                        operation_id: command.operation_id,
+                        session_id: command.session_id,
+                        show_id: command.show_id,
+                        generation: participant
+                            .video
+                            .status
+                            .as_ref()
+                            .map_or(0, |status| status.generation),
+                        confirmed: false,
+                        position: participant
+                            .video
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.position),
+                        observed_operation: participant
+                            .video
+                            .status
+                            .as_ref()
+                            .map(|status| status.seek_operation_id),
+                        error: None
+                    }
+                );
+            }
+            active.video_seek = Some(VideoSeekState {
+                target,
+                phase: VideoSeekPhase::Pending,
+                deadline: now + VIDEO_SEEK_CONFIRM_TIMEOUT,
+                recipients,
+                error: None
+            });
         }
         Ok(plan)
     }
@@ -2268,6 +2426,21 @@ impl ShowCoordinator {
             .as_ref()
     }
 
+    pub fn video_seek_state(&self) -> Option<&VideoSeekState> {
+        self.active.as_ref()?.video_seek.as_ref()
+    }
+
+    pub fn video_seek_view(&self) -> Option<VideoSeekView> {
+        let seek = self.video_seek_state()?;
+        Some(VideoSeekView {
+            target: seek.target,
+            phase: Some(seek.phase),
+            confirmed: seek.confirmed_count(),
+            required: seek.required_count(),
+            diagnostic: seek.diagnostic()
+        })
+    }
+
     #[allow(dead_code)]
     pub fn video_desired_muted(&self, agent_id: &str) -> Option<bool> {
         self.active
@@ -2279,30 +2452,56 @@ impl ShowCoordinator {
 
     #[allow(dead_code)]
     pub fn video_command_failed(&mut self, agent_id: &str, error: String) {
-        if let Some(participant) = self
+        let operation_id = self
             .active
-            .as_mut()
-            .and_then(|active| active.participants.get_mut(agent_id))
-        {
+            .as_ref()
+            .and_then(|active| active.participants.get(agent_id))
+            .map_or(0, |participant| participant.video.last_operation);
+        self.video_command_failed_at(agent_id, operation_id, error);
+    }
+
+    pub fn video_command_failed_at(
+        &mut self,
+        agent_id: &str,
+        operation_id: u64,
+        error: String
+    ) {
+        let Some(active) = self.active.as_mut() else { return };
+        if let Some(participant) = active.participants.get_mut(agent_id) {
             participant.error = Some(error.clone());
             participant.video.muted_pending = None;
-            jlog!("[ShowCoordinator] VIDEO_COMMAND_FAILED agent={agent_id} reason={error}");
         }
+        if operation_id != 0 {
+            if let Some(seek) = active.video_seek.as_mut() {
+                if let Some(recipient) = seek.recipients.get_mut(agent_id) {
+                    if recipient.operation_id == operation_id {
+                        recipient.error = Some(error.clone());
+                        seek.mark_failed(format!("{agent_id}: {error}"));
+                    }
+                }
+            }
+        }
+        jlog!("[ShowCoordinator] VIDEO_COMMAND_FAILED agent={agent_id} operation={operation_id} reason={error}");
     }
 
     #[allow(dead_code)]
     pub fn video_command_rejected(&mut self, agent_id: &str, operation_id: u64, error: String) {
-        if let Some(participant) = self
-            .active
-            .as_mut()
-            .and_then(|active| active.participants.get_mut(agent_id))
-        {
+        let Some(active) = self.active.as_mut() else { return };
+        if let Some(participant) = active.participants.get_mut(agent_id) {
             if participant.video.last_operation == operation_id {
                 participant.error = Some(error.clone());
                 participant.video.muted_pending = None;
-                jlog!("[ShowCoordinator] VIDEO_COMMAND_REJECTED agent={agent_id} operation={operation_id} reason={error}");
             }
         }
+        if let Some(seek) = active.video_seek.as_mut() {
+            if let Some(recipient) = seek.recipients.get_mut(agent_id) {
+                if recipient.operation_id == operation_id {
+                    recipient.error = Some(error.clone());
+                    seek.mark_failed(format!("{agent_id}: {error}"));
+                }
+            }
+        }
+        jlog!("[ShowCoordinator] VIDEO_COMMAND_REJECTED agent={agent_id} operation={operation_id} reason={error}");
     }
 
     #[allow(dead_code)]
@@ -2535,6 +2734,12 @@ impl ShowCoordinator {
                 operation_id,
                 control: crate::fleet::protocol::VideoControl::SetMuted(participant.video.desired_muted)
             });
+        }
+        // 6.6.3: обновление общего результата Seek выполняется после того, как
+        // mutable-заимствование участника закончилось. Один подтверждённый
+        // участник не завершает групповую перемотку.
+        if let Some(seek) = active.video_seek.as_mut() {
+            update_video_seek_status(seek, agent_id, status, now);
         }
         self.finish_active_if_closed();
         plan
@@ -3535,6 +3740,7 @@ impl ShowCoordinator {
                 click_count,
                 true,
                 true,
+                true,
                 now,
                 next_operation,
                 None,
@@ -4411,6 +4617,7 @@ impl ShowCoordinator {
             click_count,
             false,
             false,
+            false,
             now,
             next_operation,
             None
@@ -4435,9 +4642,12 @@ impl ShowCoordinator {
     }
 
     /// Явное локальное действие в операторском PowerPoint, достоверно
-    /// наблюдённое по фактическому SlideIndex/ClickIndex. Это абсолютное
-    /// намерение: оно отменяет незавершённую последовательность Agent и не
-    /// отправляется обратно источнику. Полномочия председателя имеют приоритет.
+    /// наблюдённое по фактическому SlideIndex/ClickIndex. Как и обычный шаг
+    /// оператора, оно распространяется последовательным Native-путём
+    /// (`Next`/`Previous`), чтобы Agent визуально воспроизвёл те же эффекты.
+    /// Абсолютный `GotoClick` здесь не используется: он оставлен для
+    /// синхронизации, recovery и восстановления после рассинхронизации.
+    /// Полномочия председателя имеют приоритет.
     pub fn local_operator_click(
         &mut self,
         number: u32,
@@ -4476,6 +4686,7 @@ impl ShowCoordinator {
             click_count,
             false,
             true,
+            false,
             now,
             next_operation,
             None
@@ -4751,6 +4962,7 @@ impl ShowCoordinator {
             None,
             only_out_of_sync,
             force,
+            false,
             now,
             next_operation,
             exclude_agent,
@@ -4766,6 +4978,7 @@ impl ShowCoordinator {
         click_count: Option<i32>,
         only_out_of_sync: bool,
         force: bool,
+        absolute: bool,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
         exclude_agent: Option<&str>
@@ -4776,6 +4989,7 @@ impl ShowCoordinator {
             click_count,
             only_out_of_sync,
             force,
+            absolute,
             now,
             next_operation,
             exclude_agent,
@@ -4791,6 +5005,7 @@ impl ShowCoordinator {
         click_count: Option<i32>,
         only_out_of_sync: bool,
         force: bool,
+        absolute: bool,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
         exclude_agent: Option<&str>,
@@ -4899,7 +5114,7 @@ impl ShowCoordinator {
                 operation_id,
                 target_slide: number,
                 target_click: participant_click,
-                absolute_click: force && participant_click.is_some() && participant.absolute_click,
+                absolute_click: absolute && participant_click.is_some() && participant.absolute_click,
                 sent: false,
                 accepted: false,
                 deadline: now + timeout,
@@ -4916,7 +5131,7 @@ impl ShowCoordinator {
                         operation_id,
                         position: ShowPosition::Indexed(number),
                         click_index: participant_click,
-                        absolute_click: force
+                        absolute_click: absolute
                             && participant_click.is_some()
                             && participant.absolute_click,
                     });
@@ -5181,6 +5396,7 @@ impl ShowCoordinator {
                 slide,
                 click,
                 event.click_count,
+                false,
                 false,
                 false,
                 now,
@@ -6303,6 +6519,17 @@ impl ShowCoordinator {
                     }
                 }
             }
+            // 6.6.3: уход обязательного получателя делает групповой Seek
+            // недоказуемым сразу, не дожидаясь общего timeout.
+            if let Some(seek) = active.video_seek.as_mut() {
+                if let Some(recipient) = seek.recipients.get(agent_id) {
+                    if recipient.session_id == session_id && !recipient.confirmed {
+                        seek.mark_failed(format!(
+                            "{agent_id}: соединение прервано до подтверждения перемотки"
+                        ));
+                    }
+                }
+            }
         }
         for retired in self.retired.values_mut() {
             if retired.participant.agent_id == agent_id && retired.participant.session_id == session_id {
@@ -6331,6 +6558,9 @@ impl ShowCoordinator {
                     }
                 }
             }
+        }
+        if let Some(seek) = active.video_seek.as_mut() {
+            seek.expire(now);
         }
     }
 
@@ -6398,6 +6628,101 @@ impl ShowCoordinator {
             text.push_str(&format!(" · Недоступно: {offline}"));
         }
         Some(text)
+    }
+}
+
+fn update_video_seek_status(
+    seek: &mut VideoSeekState,
+    agent_id: &str,
+    status: &PresentationStatus,
+    now: Instant
+) {
+    if seek.phase != VideoSeekPhase::Pending {
+        return;
+    }
+    if now >= seek.deadline {
+        seek.expire(now);
+        return;
+    }
+    let target = seek.target;
+    let fail = {
+        let Some(recipient) = seek.recipients.get_mut(agent_id) else {
+            return;
+        };
+        if status.session_id != recipient.session_id || status.show_id != recipient.show_id {
+            let error = "сессия или show_id изменились до подтверждения перемотки".to_string();
+            recipient.error = Some(error.clone());
+            Some(error)
+        } else if matches!(
+            status.phase,
+            PresentationPhase::Failed | PresentationPhase::Closing | PresentationPhase::Idle
+        ) {
+            let error = status.error.clone().unwrap_or_else(|| {
+                format!("показ видео перешёл в {:?} до подтверждения перемотки", status.phase)
+            });
+            recipient.error = Some(error.clone());
+            Some(error)
+        } else if let Some(video) = status.video.as_ref() {
+            if video.show_id != 0 && video.show_id != recipient.show_id {
+                let error = format!(
+                    "show_id видео изменился: {} -> {}",
+                    recipient.show_id, video.show_id
+                );
+                recipient.error = Some(error.clone());
+                Some(error)
+            } else if video.generation != recipient.generation {
+                let error = format!(
+                    "поколение VideoRuntime изменилось: {} -> {}",
+                    recipient.generation, video.generation
+                );
+                recipient.error = Some(error.clone());
+                Some(error)
+            } else if status.operation_id == recipient.operation_id
+                && video.seek_operation_id != recipient.operation_id
+                && status.error.is_some()
+            {
+                let error = status.error.clone().unwrap_or_default();
+                recipient.error = Some(error.clone());
+                Some(error)
+            } else {
+                recipient.observed_operation = Some(video.seek_operation_id);
+                if video.seek_operation_id > recipient.operation_id {
+                    let error = format!(
+                        "перемотка {} заменена более новой командой {}",
+                        recipient.operation_id, video.seek_operation_id
+                    );
+                    recipient.error = Some(error.clone());
+                    Some(error)
+                } else {
+                    if video.seek_operation_id == recipient.operation_id {
+                        if let Some(position) =
+                            video.position.filter(|position| position.is_finite())
+                        {
+                            recipient.position = Some(position);
+                            if (position - target).abs() <= VIDEO_SEEK_POSITION_TOLERANCE {
+                                recipient.confirmed = true;
+                            }
+                        }
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(error) = fail {
+        seek.mark_failed(error);
+    } else if seek.recipients.values().all(|recipient| recipient.confirmed) {
+        seek.phase = VideoSeekPhase::Confirmed;
+        seek.error = None;
+        jlog!(
+            "[ShowCoordinator] VIDEO_SEEK_CONFIRMED target={:.3} recipients={}",
+            seek.target,
+            seek.recipients.len()
+        );
+    } else if now >= seek.deadline {
+        seek.expire(now);
     }
 }
 
@@ -7622,7 +7947,7 @@ mod tests {
     }
 
     #[test]
-    fn local_operator_click_is_absolute_and_never_returns_to_source() {
+    fn local_operator_click_is_sequential_and_never_returns_to_source() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.update_slide_animation_capability("a", true);
@@ -7641,8 +7966,8 @@ mod tests {
         assert_eq!(plan.commands[0].position, ShowPosition::Indexed(3));
         assert_eq!(plan.commands[0].click_index, Some(2));
         assert!(
-            plan.commands[0].absolute_click,
-            "явное локальное действие не является последовательным Next"
+            !plan.commands[0].absolute_click,
+            "обычный локальный шаг должен идти последовательным Native-путём, а не абсолютным GotoClick"
         );
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
         assert_eq!(c.active().unwrap().target_click, Some(2));
@@ -11610,6 +11935,9 @@ mod tests {
         status.state_seq = seq;
         status.video = Some(crate::fleet::protocol::VideoStatus {
             generation: 1,
+            operation_id: 0,
+            seek_operation_id: 0,
+            show_id,
             material_sha256: video_file().sha256,
             state,
             duration: Some(10.0),
@@ -11620,6 +11948,142 @@ mod tests {
             playback_error: None
         });
         status
+    }
+
+    fn video_status_op(
+        show_id: u64,
+        state: crate::fleet::protocol::VideoPhase,
+        seq: u64,
+        operation_id: u64,
+        position: f64,
+    ) -> PresentationStatus {
+        let mut status = video_status(show_id, state, seq);
+        status.operation_id = operation_id;
+        if let Some(video) = status.video.as_mut() {
+            video.operation_id = operation_id;
+            video.seek_operation_id = operation_id;
+            video.position = Some(position);
+        }
+        status
+    }
+
+    #[test]
+    fn stage663_video_seek_requires_every_recipient_operation_and_session() {
+        use crate::fleet::protocol::{VideoControl, VideoPhase};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(6200, video_file(), vec![seed("a", 10), seed("b", 20)]);
+        c.update_video_seek_capability("a", true);
+        c.update_video_seek_capability("b", true);
+        c.on_status("a", &video_status(10, VideoPhase::Playing, 1), now);
+        c.on_status("b", &video_status(20, VideoPhase::Playing, 1), now);
+        let mut id = 9400;
+        let mut next = || { id += 1; id };
+        let plan = c.video_control_all(VideoControl::Seek(5.0), &mut next).unwrap();
+        let op_a = plan
+            .video
+            .iter()
+            .find(|command| command.agent_id == "a")
+            .unwrap()
+            .operation_id;
+        let op_b = plan
+            .video
+            .iter()
+            .find(|command| command.agent_id == "b")
+            .unwrap()
+            .operation_id;
+        assert_eq!(c.video_seek_view().unwrap().required, 2);
+
+        // Позиция одного Agent и старая телеметрия без operation_id не
+        // подтверждают Seek.
+        c.on_status("a", &video_status_op(10, VideoPhase::Playing, 2, 0, 5.0), now);
+        let state = c.video_seek_state().unwrap();
+        assert_eq!(state.phase, VideoSeekPhase::Pending);
+        assert_eq!(state.confirmed_count(), 0);
+
+        c.on_status("a", &video_status_op(10, VideoPhase::Playing, 3, op_a, 5.2), now);
+        let state = c.video_seek_state().unwrap();
+        assert_eq!(state.phase, VideoSeekPhase::Pending);
+        assert_eq!(state.confirmed_count(), 1);
+        assert!(
+            !state.recipients["b"].confirmed,
+            "позиция одного Agent не подтверждает всю группу"
+        );
+
+        let mut wrong_session = video_status_op(20, VideoPhase::Playing, 3, op_b, 4.9);
+        wrong_session.session_id = 9;
+        c.on_status("b", &wrong_session, now);
+        assert_eq!(
+            c.video_seek_state().unwrap().phase,
+            VideoSeekPhase::Failed,
+            "чужая сессия не подтверждает Seek"
+        );
+    }
+
+    #[test]
+    fn stage663_video_seek_confirms_only_after_all_recipients_report_target() {
+        use crate::fleet::protocol::{VideoControl, VideoPhase};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(6300, video_file(), vec![seed("a", 10), seed("b", 20)]);
+        c.update_video_seek_capability("a", true);
+        c.update_video_seek_capability("b", true);
+        c.on_status("a", &video_status(10, VideoPhase::Paused, 1), now);
+        c.on_status("b", &video_status(20, VideoPhase::Paused, 1), now);
+        let mut id = 9500;
+        let mut next = || { id += 1; id };
+        let plan = c.video_control_all(VideoControl::Seek(8.0), &mut next).unwrap();
+        let op_a = plan
+            .video
+            .iter()
+            .find(|command| command.agent_id == "a")
+            .unwrap()
+            .operation_id;
+        let op_b = plan
+            .video
+            .iter()
+            .find(|command| command.agent_id == "b")
+            .unwrap()
+            .operation_id;
+
+        c.on_status("a", &video_status_op(10, VideoPhase::Paused, 2, op_a, 8.4), now);
+        assert_eq!(c.video_seek_state().unwrap().phase, VideoSeekPhase::Pending);
+        c.on_status("b", &video_status_op(20, VideoPhase::Paused, 2, op_b, 7.7), now);
+        let state = c.video_seek_state().unwrap();
+        assert_eq!(state.phase, VideoSeekPhase::Confirmed);
+        assert_eq!(state.confirmed_count(), 2);
+
+        // Фиксированный допуск: позиция 10.5 с не подтверждает цель 7.0 с.
+        let plan = c.video_control_all(VideoControl::Seek(7.0), &mut next).unwrap();
+        let op_a = plan
+            .video
+            .iter()
+            .find(|command| command.agent_id == "a")
+            .unwrap()
+            .operation_id;
+        let op_b = plan
+            .video
+            .iter()
+            .find(|command| command.agent_id == "b")
+            .unwrap()
+            .operation_id;
+        c.on_status("a", &video_status_op(10, VideoPhase::Paused, 3, op_a, 10.5), now);
+        c.on_status("b", &video_status_op(20, VideoPhase::Paused, 3, op_b, 7.4), now);
+        assert_eq!(c.video_seek_state().unwrap().phase, VideoSeekPhase::Pending);
+        c.expire(Instant::now() + VIDEO_SEEK_CONFIRM_TIMEOUT + Duration::from_millis(1));
+        assert_eq!(c.video_seek_state().unwrap().phase, VideoSeekPhase::Failed);
+        c.video_control_all(VideoControl::Seek(9.0), &mut next)
+            .expect("после timeout допустима новая перемотка");
+        assert_eq!(
+            c.video_seek_state().map(|seek| (seek.target, seek.phase)),
+            Some((9.0, VideoSeekPhase::Pending))
+        );
+        c.on_offline("a", 1);
+        assert_eq!(
+            c.video_seek_state().unwrap().phase,
+            VideoSeekPhase::Failed,
+            "уход обязательного получателя не подтверждает Seek"
+        );
     }
 
     #[test]

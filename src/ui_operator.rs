@@ -161,7 +161,8 @@ struct VideoSeekPending {
     since: Instant,
 }
 
-const VIDEO_SEEK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+const VIDEO_SEEK_CONFIRM_TIMEOUT: Duration =
+    crate::show_coordinator::VIDEO_SEEK_CONFIRM_TIMEOUT;
 
 pub(crate) struct OperatorState {
     pub(crate) open: bool,    pub(crate) material_details: Option<u64>,
@@ -684,6 +685,7 @@ struct GroupView {
     chairman_name: Option<String>,
     transfer: Option<ChairmanTransferView>,
     video: Option<VideoCounts>,
+    video_seek: Option<crate::show_coordinator::VideoSeekView>,
 }
 
 fn video_participant_state(participant: &ParticipantView) -> Option<VideoPhase> {
@@ -750,9 +752,12 @@ fn video_seek_confirmed(
     if (target - from).abs() > 0.05 && (actual - from).abs() <= 0.05 {
         return false;
     }
-    let tolerance = 2.0 + elapsed.as_secs_f64() * 1.5;
+    // Допуск фиксированный и не растёт со временем: иначе обычное
+    // воспроизведение рано или поздно «подтверждало» бы невыполненный Seek.
+    // Параметр elapsed сохранён для совместимости сигнатуры и диагностики.
+    let _ = elapsed;
     let target = target.clamp(0.0, duration);
-    (actual - target).abs() <= tolerance
+    (actual - target).abs() <= crate::show_coordinator::VIDEO_SEEK_POSITION_TOLERANCE
 }
 
 fn video_space_control(phase: VideoPhase) -> Option<VideoControl> {
@@ -1130,10 +1135,24 @@ impl App {
         let active_video = self
             .show_control
             .active()
-            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Video));
-        if active_video {
-            let material = self.operator_runtime_material_key()?;
-            return crate::video_thumb::VideoThumbIdentity::from_path(&material.path);
+            .filter(|active| active.kind == Some(crate::material::MaterialKind::Video))
+            .map(|active| (active.material.sha256.clone(), active.material.name.clone()));
+        if let Some((sha, name)) = active_video {
+            // Сначала используем фактический путь операторского runtime, затем
+            // локальный исходник группы. Видео не проходит через PreviewEngine,
+            // но его первый кадр остаётся доступен существующему video_thumb.
+            let path = self
+                .operator_runtime_material_key()
+                .map(|material| material.path)
+                .or_else(|| self.preview_source_for_sha(&sha))
+                .or_else(|| {
+                    self.session
+                        .items
+                        .iter()
+                        .find(|item| item.name == name)
+                        .map(|item| item.src.clone())
+                })?;
+            return crate::video_thumb::VideoThumbIdentity::from_path(&path);
         }
         if self.show_control.active().is_some() {
             // Активная группа другого формата имеет приоритет над выбором.
@@ -1411,6 +1430,7 @@ impl App {
             chairman_name,
             transfer,
             video,
+            video_seek: self.show_control.video_seek_view(),
         })
     }
 
@@ -3930,6 +3950,80 @@ impl App {
         let Some(pending) = self.operator.video_seek_pending.clone() else {
             return;
         };
+        // Групповой Seek подтверждается только общим состоянием координатора:
+        // операция, show_id, поколение и сессия каждого получателя. Позиция
+        // одного участника (как и локального плеера) недостаточна.
+        if self.show_control.active().is_some() {
+            let Some(group) = self.operator_group_view() else {
+                self.operator.video_seek_pending = None;
+                return;
+            };
+            if !group.sha256.eq_ignore_ascii_case(&pending.sha256) {
+                self.operator.video_seek_pending = None;
+                self.ui.status = "Видео: материал сменился во время перемотки".into();
+                return;
+            }
+            let elapsed = now.saturating_duration_since(pending.since);
+            let result = group
+                .video_seek
+                .as_ref()
+                .filter(|seek| (seek.target - pending.target).abs() <= 0.01);
+            match result.and_then(|seek| seek.phase) {
+                Some(crate::show_coordinator::VideoSeekPhase::Confirmed) => {
+                    self.operator.video_seek_pending = None;
+                }
+                Some(crate::show_coordinator::VideoSeekPhase::Failed) => {
+                    self.operator.video_seek_pending = None;
+                    let (diagnostic, confirmed, required) = result.map_or_else(
+                        || ("перемотка не подтверждена".to_string(), 0, 0),
+                        |seek| {
+                            (
+                                seek.diagnostic.clone(),
+                                seek.confirmed,
+                                seek.required,
+                            )
+                        },
+                    );
+                    self.ui.status =
+                        format!("Видео: {diagnostic} ({confirmed}/{required})");
+                    jlog!(
+                        "[OperatorRuntime] OPERATOR_VIDEO_SEEK_UNCONFIRMED target={:.3} elapsed_ms={} confirmed={confirmed}/{required} reason={diagnostic}",
+                        pending.target,
+                        elapsed.as_millis()
+                    );
+                }
+                Some(crate::show_coordinator::VideoSeekPhase::Pending) => {
+                    if elapsed >= VIDEO_SEEK_CONFIRM_TIMEOUT {
+                        self.operator.video_seek_pending = None;
+                        let diagnostic = result
+                            .map(|seek| seek.diagnostic.clone())
+                            .unwrap_or_else(|| "нет данных о ходе операции".into());
+                        self.ui.status = format!(
+                            "Видео: перемотка не подтверждена; {diagnostic}"
+                        );
+                        jlog!(
+                            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_TIMEOUT target={:.3} elapsed_ms={} reason={diagnostic}",
+                            pending.target,
+                            elapsed.as_millis()
+                        );
+                    }
+                }
+                None => {
+                    if elapsed >= VIDEO_SEEK_CONFIRM_TIMEOUT {
+                        self.operator.video_seek_pending = None;
+                        self.ui.status = "Видео: перемотка не подтверждена".into();
+                        jlog!(
+                            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_UNCONFIRMED target={:.3} reason=no_seek_state elapsed_ms={}",
+                            pending.target,
+                            elapsed.as_millis()
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        // Самостоятельный локальный показ не имеет сетевых operation_id:
+        // подтверждением служит фактическая позиция единственного плеера.
         let Some((actual, duration, sha256)) = self.operator_video_seek_reference() else {
             self.operator.video_seek_pending = None;
             return;
@@ -5110,6 +5204,38 @@ mod tests {
         send_video_status_custom(app, agent, show, seq, state, muted_confirmed, None, None);
     }
 
+    fn send_video_seek_status(
+        app: &mut App,
+        agent: &str,
+        show: u64,
+        seq: u64,
+        operation_id: u64,
+        position: f64,
+    ) {
+        let mut status = PresentationStatus::idle();
+        status.session_id = 1;
+        status.show_id = show;
+        status.phase = PresentationPhase::Shown;
+        status.file = Some(video_meta());
+        status.state_seq = seq;
+        status.operation_id = operation_id;
+        status.video = Some(VideoStatus {
+            generation: show,
+            operation_id,
+            seek_operation_id: operation_id,
+            show_id: show,
+            material_sha256: SHA.into(),
+            state: VideoPhase::Playing,
+            duration: Some(10.0),
+            position: Some(position),
+            muted_desired: false,
+            muted_confirmed: Some(false),
+            mute_error: None,
+            playback_error: None,
+        });
+        app.show_control.on_status(agent, &status, Instant::now());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_video_status_custom(
         app: &mut App,
@@ -5139,6 +5265,9 @@ mod tests {
         status.state_seq = seq;
         status.video = Some(VideoStatus {
             generation: show,
+            operation_id: 0,
+            seek_operation_id: 0,
+            show_id: show,
             material_sha256: SHA.into(),
             state,
             duration: Some(10.0),
@@ -6336,10 +6465,20 @@ mod tests {
             Duration::from_millis(100),
             200.0
         ));
+        assert!(
+            !video_seek_confirmed(
+                90.0,
+                20.0,
+                95.0,
+                Duration::from_secs(4),
+                200.0
+            ),
+            "допуск не расширяется со временем: естественное воспроизведение не подтверждает Seek"
+        );
         assert!(video_seek_confirmed(
             90.0,
             20.0,
-            95.0,
+            90.8,
             Duration::from_secs(4),
             200.0
         ));
@@ -6373,12 +6512,20 @@ mod tests {
         let group = app.operator_group_view().unwrap();
         assert!(video_can_seek(&group));
         assert_eq!(video_seek_reference(&group), Some((2.0, 10.0)));
-        assert!(app.operator_video_seek_absolute(7.5, None));
-        assert_eq!(
-            app.operator.video_seek_pending.as_ref().map(|pending| pending.target),
-            Some(7.5),
-            "ползунок сохраняет ожидающую цель"
-        );
+        let mut id = 4000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let plan = app
+            .show_control
+            .video_control_all(VideoControl::Seek(7.5), &mut next)
+            .expect("Seek формирует единую цель");
+        assert_eq!(plan.video.len(), 2);
+        assert!(plan
+            .video
+            .iter()
+            .all(|command| command.control == VideoControl::Seek(7.5)));
         for (agent, _) in &handles {
             assert!(
                 app.show_control
@@ -6389,6 +6536,24 @@ mod tests {
                 "Seek отправлен {agent}"
             );
         }
+        app.operator.video_seek_pending = Some(VideoSeekPending {
+            target: 7.5,
+            from: 2.0,
+            sha256: SHA.into(),
+            since: Instant::now(),
+        });
+        let (agent, show) = handles.first().unwrap();
+        let operation = app
+            .show_control
+            .active()
+            .and_then(|active| active.participants.get(agent.as_str()))
+            .map_or(0, |participant| participant.video.last_operation);
+        send_video_seek_status(&mut app, agent, *show, 2, operation, 7.4);
+        app.operator_video_seek_pending_tick(Instant::now());
+        assert!(
+            app.operator.video_seek_pending.is_some(),
+            "позиция одного Agent не подтверждает групповой Seek"
+        );
         app.operator_video_seek_pending_tick(
             Instant::now() + VIDEO_SEEK_CONFIRM_TIMEOUT + Duration::from_millis(1),
         );
@@ -6397,6 +6562,43 @@ mod tests {
             "timeout завершает неподтверждённое ожидание"
         );
         assert!(app.ui.status.contains("не подтверждена"));
+    }
+
+    #[test]
+    fn operator_video_seek_without_fleet_server_reports_concrete_failure() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 1, VideoPhase::Playing, Some(false));
+            app.show_control.update_video_seek_capability(agent, true);
+        }
+        assert!(!app.operator_video_seek_absolute(7.5, None));
+        assert!(app.operator.video_seek_pending.is_none());
+        assert!(
+            app.ui.status.contains("не отправлена") || app.ui.status.contains("Fleet"),
+            "диагностика должна называть причину: {}",
+            app.ui.status
+        );
+    }
+
+    #[test]
+    fn presentation_arrows_route_group_video_to_seek_not_slide_navigation() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a"]);
+        let (agent, show) = &handles[0];
+        send_video_status(&mut app, agent, *show, 1, VideoPhase::Playing, Some(false));
+        app.show_control.update_video_seek_capability(agent, true);
+        app.presentation_next();
+        assert!(
+            app.ui.status.contains("Видео") || app.ui.status.contains("Fleet"),
+            "стрелка должна идти в видеоперемотку, а не в слайдовую навигацию: {}",
+            app.ui.status
+        );
+        assert!(
+            !app.ui.status.contains("не поддерживает навигацию по слайдам"),
+            "слайдовая ошибка для видео не создаётся: {}",
+            app.ui.status
+        );
     }
 
     #[test]

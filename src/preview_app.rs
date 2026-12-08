@@ -143,39 +143,55 @@ impl App {
         }
         if desired.is_none() {
             if let Some((sha, name, kind, target, closing)) = active {
-                if self
-                    .preview_group_source
-                    .as_ref()
-                    .is_none_or(|source| !source.sha256.eq_ignore_ascii_case(&sha))
-                {
-                    if let Some(path) = self.preview_source_for_sha(&sha) {
-                        self.preview_group_source = Some(PreviewGroupSource { sha256: sha.clone(), name: name.clone(), path });
-                        self.preview_material_error = None;
-                    } else {
-                        self.preview_group_source = None;
-                        if self.preview.material().is_some_and(|m| m.sha256 != sha) {
-                            self.preview.clear_material();
-                        }
-                        self.preview_material_error =
-                            Some("локальный исходник активной группы недоступен; предпросмотр недоступен".into());
+                // 6.6.3: активное видео не является слайдовым материалом.
+                // Оно не должно создавать снимок, total, COM-экспорт или
+                // миниатюры PPTX/PDF; для видео используется отдельный
+                // video_thumb/одиночный placeholder.
+                if kind == Some(crate::material::MaterialKind::Video) {
+                    self.preview_group_source = None;
+                    self.preview_material_error = None;
+                    if self
+                        .preview
+                        .material()
+                        .is_some_and(|material| material.sha256.eq_ignore_ascii_case(&sha))
+                    {
+                        self.preview.clear_material();
                     }
-                }
-                if let Some(source) = self.preview_group_source.clone() {
-                    desired = Some((
-                        sha,
-                        source.name,
-                        source.path,
-                        if !closing {
-                            if kind == Some(crate::material::MaterialKind::Image) {
-                                Some(1)
-                            } else {
-                                target.index()
-                            }
+                } else {
+                    if self
+                        .preview_group_source
+                        .as_ref()
+                        .is_none_or(|source| !source.sha256.eq_ignore_ascii_case(&sha))
+                    {
+                        if let Some(path) = self.preview_source_for_sha(&sha) {
+                            self.preview_group_source = Some(PreviewGroupSource { sha256: sha.clone(), name: name.clone(), path });
+                            self.preview_material_error = None;
                         } else {
-                            None
-                        },
-                        true,
-                    ));
+                            self.preview_group_source = None;
+                            if self.preview.material().is_some_and(|m| m.sha256 != sha) {
+                                self.preview.clear_material();
+                            }
+                            self.preview_material_error =
+                                Some("локальный исходник активной группы недоступен; предпросмотр недоступен".into());
+                        }
+                    }
+                    if let Some(source) = self.preview_group_source.clone() {
+                        desired = Some((
+                            sha,
+                            source.name,
+                            source.path,
+                            if !closing {
+                                if kind == Some(crate::material::MaterialKind::Image) {
+                                    Some(1)
+                                } else {
+                                    target.index()
+                                }
+                            } else {
+                                None
+                            },
+                            true,
+                        ));
+                    }
                 }
             } else {
                 self.preview_group_source = None;
@@ -678,7 +694,7 @@ impl App {
 
     /// Найти локальный исходник материала по SHA-256. Список презентаций —
     /// единственный источник истины; кэш предпросмотра им не является.
-    fn preview_source_for_sha(&mut self, sha: &str) -> Option<PathBuf> {
+    pub(crate) fn preview_source_for_sha(&mut self, sha: &str) -> Option<PathBuf> {
         let Some(sync) = &self.fleet.controller.sync else { return None };
         let snapshot = sync.snapshot();
         for item in &self.session.items {
@@ -1795,6 +1811,50 @@ mod tests {
         app.preview_tick(&ctx);
         assert_eq!(app.preview.target_slide(), Some(3));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn active_video_never_becomes_slide_preview_material() {
+        let path = temp_file("clip.mp4", b"not-a-real-video");
+        let sha = sha_of(&path);
+        let mut app = crate::commands::flow_tests::test_app();
+        app.show_control.start(
+            8,
+            FileMeta {
+                sha256: sha.clone(),
+                size: 1,
+                name: "clip.mp4".into(),
+            },
+            vec![ParticipantSeed {
+                agent_id: "agent-1".into(),
+                session_id: 1,
+                show_id: 12,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            }],
+        );
+        app.preview_group_source = Some(PreviewGroupSource {
+            sha256: sha,
+            name: "clip.mp4".into(),
+            path,
+        });
+        let ctx = egui::Context::default();
+        app.preview_tick(&ctx);
+        assert!(
+            app.preview_group_source.is_none(),
+            "активное видео не является источником слайдового предпросмотра"
+        );
+        assert!(
+            app.preview.material().is_none(),
+            "старые слайдовые миниатюры не остаются под видео"
+        );
+        assert!(
+            app.preview_hash.is_none(),
+            "снимок/total видео не запускаются"
+        );
+        assert_eq!(app.preview.total_slides(), None);
     }
 
     #[test]
