@@ -1,0 +1,297 @@
+# 11. Уточнённый Roadmap Architecture v2
+
+## 1. Общие правила и последовательность
+
+Согласованные 22 пакета сохранены. Существенной смены стратегических целей нет.
+Уточнение: в №3 выполняется только доказанная очистка; глубокое удаление wrappers и
+legacy ждёт переноса регрессий в №4 и извлечения Application API. Для каждого
+компонента сначала переносится тестовый контракт, затем удаляется старая реализация.
+
+Все работы ведутся в `v3.2`. Версия 3.2.0, Protocol 4, `.fleet` 2 и pack v1 не
+меняются без отдельного согласования. Полный прогон тестов временно отключён
+решением владельца; этот Roadmap не включает его самовольно. В рабочих пакетах
+запускаются только согласованные целевые проверки; финальный полный прогон требует
+отдельного решения владельца.
+
+## 2. Пакеты
+
+### 1. Полный архитектурный аудит
+
+- **Объём:** фактическая карта 30 подсистем, inventory, GUI/PowerPoint/тесты/
+  зависимости, Workspace/API/engines/platform design, риски и документация.
+- **Зависимости:** нет. **Компоненты:** весь репозиторий без изменения рабочего кода.
+- **Риски:** принять отсутствие текстовых ссылок за доказательство мёртвости;
+  смешать operator PowerPoint и Native Agent.
+- **Готово:** созданы документы 01–12, исходный/итоговый HEAD зафиксирован,
+  `git diff --check` и status проверены, код/тесты не изменены и не запускались.
+- **Внутренний порядок:** baseline → metrics → call/state map → audits → design →
+  docs consistency → один документационный commit → компактный review archive.
+
+### 2. Проверка OOXML и WebView2
+
+- **Объём:** закрепить OOXML commit/packages/license; offline PPTX corpus; React
+  viewer prototype; Tauri 2 + WebView2 check; совместная линковка с egui;
+  Controller→Agent→Controller и shutdown; работа Agent без WebView2.
+- **Зависимости:** №1. **Компоненты:** только spike/prototype, `apps/*` design,
+  fixtures; не удалять текущий operator.
+- **Риски:** PowerPoint fidelity, две event loops, размер/один EXE, offline assets,
+  WebView2 у Agent, неподдерживаемые анимации/медиа.
+- **Готово:** письменная матрица возможностей PASS/FAIL и go/no-go; доказано или
+  опровергнуто одно-EXE сочетание; нет обязательных Node/Bun/server на пользователе.
+- **Порядок:** сначала отдельный OOXML render/control spike, затем Tauri shell,
+  затем совместный lifecycle. Не начинать миграцию при FAIL базового PPTX.
+
+### 3. Очистка лишних файлов и кода
+
+- **Объём:** `ui_net`, точные старые preview snapshots, согласованные local artifacts;
+  ручной base64 и доказанные wrappers после переноса вызовов; реестр остальных
+  `dead_code` с доказательствами.
+- **Зависимости:** №1; OOXML для A-кода не требуется, потому что A не удаляется.
+- **Компоненты:** legacy UI, config helpers, scripts/artifacts; не Fleet protocol.
+- **Риски:** потеря Classic DTO, старой конфигурации, native fixtures или истории.
+- **Готово:** только SAFE_DELETE удалены; каждая запись имеет call evidence;
+  соответствующие целевые проверки PASS; нет секретов/пользовательских материалов.
+- **Порядок:** artifacts → неиспользуемый UI → маленькие helpers → INVESTIGATE;
+  старый transport и operator A остаются.
+
+### 4. Реорганизация тестов
+
+- **Объём:** test_support, thematic suites, table-driven reconnect/navigation/
+  transfer/preview, native-windows runner, явные stress/bench/hardware suites.
+- **Зависимости:** №1, безопасная часть №3. **Компоненты:** все test-only и inline tests.
+- **Риски:** удалить уникальный boundary assertion, выдать no-panic за visual PASS,
+  потерять Protocol compatibility.
+- **Готово:** каждый исходный тест сопоставлен KEEP/MERGE/PARAMETERIZE/REWRITE/
+  DEFER/MANUAL; уникальные assertions учтены; нет цели по количеству.
+- **Порядок:** protocol/core safety net → Fleet/cache → ShowCoordinator → engines →
+  App/GUI → native runners. Текущие тесты не удаляются до появления эквивалента.
+
+### 5. Отделение основной логики от GUI
+
+- **Объём:** убрать `egui::Context`/Ui из Fleet dispatch, recovery, preview,
+  offline, Vinteo, Agent application; ввести независимый scheduler и state owners.
+- **Зависимости:** №4. **Компоненты:** `ui_fleet`, `ui_operator`, `commands`,
+  `preview_app`, `ui_fleet_agent`, `operator_runtime`, `vinteo/mod`.
+- **Риски:** изменение latest-intent semantics, dropped control results, остановка
+  recovery без repaint, двойное владение ShowCoordinator.
+- **Готово:** перечисленные application workflows работают headless с fake UI;
+  `ShowCoordinator` остаётся единственным; GUI лишь вызывает use cases.
+- **Порядок:** ShowCoordinator boundaries → Fleet dispatcher → application ticks →
+  preview/offline/Vinteo → Agent → Classic/local runtime.
+
+### 6. Реорганизация модулей и папок
+
+- **Объём:** разделить гигантские файлы по документу 07, заменить `use super::*`,
+  отделить DTO/RGBA от GPU, storage от scheduler.
+- **Зависимости:** №5. **Компоненты:** src modules, tests, include paths.
+- **Риски:** скрытые crate-root зависимости, serde rename, include_bytes path,
+  изменение приватности как скрытый рефакторинг.
+- **Готово:** каждый модуль имеет одну зону ответственности; нет изменений wire/data;
+  затронутые целевые проверки PASS.
+- **Порядок:** core DTO → storage/materials → engines → application → UI → tests.
+
+### 7. Cargo Workspace
+
+- **Объём:** ввести Workspace, переносить crates по одному, общие dependency versions,
+  apps/desktop composition, сохранить существующий EXE/packaging.
+- **Зависимости:** №6. **Компоненты:** Cargo.toml/lock, crates, apps, build scripts.
+- **Риски:** циклы crates, дублирование версий Tokio/rustls/windows, размер binary,
+  потеря build.rs resources.
+- **Готово:** разрешённый dependency graph соблюдён; все выбранные targets собираются;
+  CLI Classic/Controller/Agent работают; lock изменяется только осознанно.
+- **Порядок:** core → diagnostics/storage → fleet/vinteo → materials/engines →
+  application/api → UI/apps. Не делать Workspace одновременно с OOXML.
+
+### 8. Кроссплатформенное ядро и платформенные адаптеры
+
+- **Объём:** SecretProtector, Window/Monitor/Process/Health/FileSafety ports;
+  изолировать COM/HWND/DPAPI/MF/Jobs/registry; core без windows crate.
+- **Зависимости:** №7. **Компоненты:** platform-windows, engines, storage, fleet.
+- **Риски:** сломать владение процессами, reparse safety, DPAPI trust, TopMost/focus.
+- **Готово:** core/protocol/analysis не зависят от Windows; unit tests используют
+  in-memory ports; Windows native acceptance сохранена. Android не реализуется.
+- **Порядок:** secrets/config → files/locks → monitors/windows → COM/media →
+  process/health. Не проектировать Android UI/keystore заранее.
+
+### 9. Application API
+
+- **Объём:** AppCommand/Event/Snapshot, CommandResult, operation ids, progress,
+  cancellation, revisions, reconnect/gap, headless ApplicationHandle.
+- **Зависимости:** №5–8. **Компоненты:** api/application, legacy UI adapter.
+- **Риски:** Accepted принят за Completed, telemetry порождает команды, потеря
+  terminal events, snapshot содержит секреты/GPU handles.
+- **Готово:** headless navigation/open/close/transfer/recovery; repaint не нужен;
+  legacy UI работает как API client; late/stale events изолированы.
+- **Порядок:** read-only snapshot → commands → operation tracking → events/resources →
+  cancellation/recovery → legacy adapter.
+
+### 10. Оболочка Tauri 2
+
+- **Объём:** offline Tauri shell, WebView2 detection, invoke/event bridge, React asset
+  packaging, composition с Agent/Classic по результатам №2.
+- **Зависимости:** №2 и №9. **Компоненты:** apps/desktop/controller-ui, build.
+- **Риски:** event loops, shutdown/mode switch, WebView2 dependency у Agent,
+  случайный HTTP/Node runtime, большие binary payloads.
+- **Готово:** read-only shell и базовые команды работают offline; Agent не требует
+  WebView2; CLI/lab/shutdown сохранены; выбран доказанный one-EXE или согласован fallback.
+- **Порядок:** launcher → snapshots/events → resources → commands → packaging.
+
+### 11. Новый операторский GUI
+
+- **Объём:** React layout, light/dark, compact lists/icons, большой current slide,
+  нижние thumbnails/navigation, materials/devices, общий local/group controls.
+- **Зависимости:** №10. **Компоненты:** controller-ui, Application API resources.
+- **Риски:** выбор B меняет preview A, длинные технические статусы, optimistic Shown,
+  потеря горячих клавиш/DPI.
+- **Готово:** визуальная матрица размеров/DPI, active preview pin, keyboard/focus,
+  ошибки/progress; нет прямого Fleet/COM из React.
+- **Порядок:** read-only layout → preview resources → navigation → targets/devices →
+  operations/errors → accessibility/theme.
+
+### 12. Интеграция OOXML
+
+- **Объём:** TypeScript adapter, resource loading, Open/Close/state/basic navigation,
+  actual capabilities, cancellation и late event identity.
+- **Зависимости:** №2, №9–11. **Компоненты:** controller-ui OOXML adapter, desktop IPC,
+  application local engine registry.
+- **Риски:** неточный render, viewer callback loops, неподтверждённый Shown,
+  большой документ в IPC, незавершённый load.
+- **Готово:** базовый corpus и lifecycle PASS, A→B→A/source replacement/shutdown;
+  старый operator PowerPoint ещё сохранён как fallback до завершения №16.
+- **Порядок:** Open/render → state → Next/Previous/GoTo → close/cancel → Fleet source
+  intent. Не включать unsupported operations фиктивно.
+
+### 13. Навигация, анимации и Fleet
+
+- **Объём:** OOXML steps/animations при фактической поддержке, Native/Raster group,
+  latest intent, chairman, sync/restore/reconnect, mixed capabilities.
+- **Зависимости:** №12. **Компоненты:** ShowCoordinator, Fleet adapter, OOXML/Native/
+  Raster engines.
+- **Риски:** skipped/double steps, Raster получает click, stale session/show, reverse
+  commands источнику, два Native Agent с общим PowerPoint на одной машине.
+- **Готово:** contract tests + физические два Agent, quick series/boundaries/chairman/
+  recovery PASS; Protocol 4 сохранён.
+- **Порядок:** slides → animations → mixed group → chairman → reconnect/Restore.
+
+### 14. Гиперссылки, триггеры и мультимедиа PPTX
+
+- **Объём:** только реально поддерживаемые OOXML operations, embedded media controls,
+  Shape.Id mapping, external dependency warnings, Native fallback policy.
+- **Зависимости:** №12–13. **Компоненты:** OOXML adapter, PPTX analysis, Native Agent.
+- **Риски:** автозапуск не гарантирован, сложные trigger semantics, внешние абсолютные
+  ресурсы, звук/окно/codec differences.
+- **Готово:** capability truthful, corpus media/hyperlink/trigger visual PASS;
+  unsupported явно показан и не считается выполненным.
+- **Порядок:** hyperlinks → triggers → media state → embedded commands → limitations.
+
+### 15. Интеграция PDF, видео и изображений
+
+- **Объём:** PDFium/Hayro, video libmpv/MFPlay, image/Raster resources в новый GUI;
+  preview thumbnails, local/group controls, Seek/Mute/Restore.
+- **Зависимости:** №11; engine boundaries №8–9. **Компоненты:** engines/materials/
+  application/controller-ui.
+- **Риски:** большие binary frames, GPU/CPU memory, hung MF ReadSample, audio route,
+  неверный actual page/frame.
+- **Готово:** существующие форматы и fixture matrix работают локально и на Agent;
+  A→B→format→A, close/recovery/shutdown PASS.
+- **Порядок:** PDF → image → Raster → video thumbnails/playback → group Seek/recovery.
+
+### 16. Перенос остальных функций оператора
+
+- **Объём:** Classic, Vinteo, offline packs, fleet/security settings, lab, scene
+  background/timer/clock, Force Finish, selective sync, multi-monitor controls.
+- **Зависимости:** №11–15. **Компоненты:** остальные application use cases и React UI.
+- **Риски:** потеря редких CLI/security/recovery сценариев, изменение pack/config,
+  отсутствие старого функционала без предупреждения.
+- **Готово:** checklist сохранения функциональности полностью покрыт; реальные Vinteo
+  и физические Agent приняты; форматы/CLI/lab совместимы.
+- **Порядок:** inventory gap analysis → settings/security → offline/scene → Vinteo →
+  Classic/lab → recovery/Force Finish.
+
+### 17. Удаление старого GUI и операторского PowerPoint
+
+- **Объём:** удалить legacy Controller/React-заменённые панели и A-код operator PPT;
+  оставить egui Agent/Classic по согласованному составу, Native B и COM C.
+- **Зависимости:** №12–16 полностью приняты. **Компоненты:** legacy-ui, operator A,
+  старые тесты/dependencies/features.
+- **Риски:** удалить Native Agent/Classic, preview export, универсальную навигацию;
+  скрытый regress после удаления fallback.
+- **Готово:** B/C/D работают отдельно, целевые regression и физическая приёмка PASS;
+  нет старого operator PowerPoint; удалённые зависимости доказаны неиспользуемыми.
+- **Порядок:** freeze feature parity → сохранить B/C/D tests → удалить A → удалить
+  legacy Controller → dependency/script cleanup.
+
+### 18. Интеграция PPTX Merger
+
+- **Объём:** отдельный use case Merger поверх core/materials/API, без изменения
+  показа/Protocol; требования и входной/выходной формат согласовать отдельно.
+- **Зависимости:** №6–9 и стабильный новый material pipeline; не блокирует OOXML.
+- **Компоненты:** materials/application/controller-ui.
+- **Риски:** внешние связи/SHA/анимации/медиа, повреждение исходников, новый формат
+  без миграционной политики.
+- **Готово:** исходники не меняются, результат получает новую SHA identity, анализ/
+  preview/Fleet работают, cancellation/atomic publish подтверждены.
+- **Порядок:** контракт Merger → pure core → preview/analysis → UI → Fleet.
+
+### 19. Стабильность окон демонстрации
+
+- **Объём:** Agent/Classic Native/video/PDF/image scene, TopMost/z-order/focus/
+  multi-monitor/DPI, restore после black/white screen, ShutdownBarrier.
+- **Зависимости:** №15–17. **Компоненты:** platform-windows, engines, agent-ui.
+- **Риски:** чужие процессы/окна, foreground denial, mixed DPI, зависшие workers.
+- **Готово:** физическая матрица мониторов/DPI/форматов/переходов PASS; timeout не
+  считается Closed; фокус и локальный Escape проверены.
+- **Порядок:** pure policy tests → isolated native desktop → один Agent → несколько
+  Agent → мониторы/DPI/soak.
+
+### 20. Диагностика
+
+- **Объём:** structured codes/context, public diagnostics без секретов, logs, health,
+  operation timeline, support bundle без материалов/keys, честные SKIP/FAIL.
+- **Зависимости:** стабильный Application API; усиливается раньше при необходимости.
+- **Компоненты:** diagnostics/application/UI/support scripts.
+- **Риски:** секреты/HMAC/DPAPI/user paths в support bundle, технические сообщения
+  перегружают рабочий GUI.
+- **Готово:** по operation id прослеживается маршрут Controller→Agent→engine;
+  короткий GUI status и подробный журнал разделены; secrets scan PASS.
+- **Порядок:** event ids → structured errors → journal → health → support export.
+
+### 21. Оптимизация производительности
+
+- **Объём:** измерение startup, preview cache, thumbnails, PPTX analysis, Fleet
+  parallel/rate, UI resources, memory/GPU, large decks и 24 simulated/physical Agent.
+- **Зависимости:** №11–20. **Компоненты:** только подтверждённые hotspots.
+- **Риски:** оптимизация меняет identity/cancellation/ordering, cache показывает
+  чужой материал, бесконечные workers.
+- **Готово:** baseline/after задокументированы; нет regression correctness;
+  bounded memory/queues; холодный/тёплый cache и shutdown PASS.
+- **Порядок:** профилирование → один hotspot → regression → следующий; без
+  преждевременной оптимизации core.
+
+### 22. Финальная стабилизация и Release
+
+- **Объём:** полный функциональный/физический чек-лист, исправления только по
+  подтверждённым дефектам, packaging, licenses, hashes, документация и известные limits.
+- **Зависимости:** №1–21. **Компоненты:** весь продукт.
+- **Риски:** выдать старые результаты за текущие, скрыть flaky/native failure,
+  непроверенный one-EXE/WebView2/Agent.
+- **Готово:** согласованный владельцем полный test suite, Clippy/audit по политике,
+  Release и физическая приёмка выполнены; все SKIP явны; release SHA зафиксирован.
+- **Порядок:** freeze → checks → hardware acceptance → Release → clean-machine offline
+  Controller/Agent/Classic → документы/итог. Полный прогон включается отдельным
+  решением владельца, а не этим документом автоматически.
+
+## 3. Ключевые зависимости между этапами
+
+```text
+1 → 2 ────────────────────────────────────────────┐
+1 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12 → 13 → 14
+                                      │       └→ 15 → 16 → 17
+                                      └──────────→ 15
+17 → 19 → 20 → 21 → 22
+9 + materials pipeline → 18 → 22
+```
+
+OOXML proof идёт параллельно ранней очистке, но production удаление начинается
+только после функционального паритета. Application API предшествует Tauri, чтобы
+React не стал вторым владельцем бизнес-логики.

@@ -3,7 +3,25 @@
 Актуальная документация — в [`../PROJECT.md`](../PROJECT.md). Здесь — релизы,
 отчёты о тестировании, дизайн-заметки и архив этапов разработки.
 
-## Текущее состояние: 3.2.0, этапы 5–5.2.3 реализованы
+## Architecture v2
+
+- [`architecture-v2/README.md`](architecture-v2/README.md) — входная точка нового
+  Roadmap и результаты полного архитектурного аудита.
+- [`architecture-v2/11_ROADMAP.md`](architecture-v2/11_ROADMAP.md) — 22 пакета,
+  зависимости, риски и критерии завершения.
+- [`architecture-v2/01_CURRENT_ARCHITECTURE.md`](architecture-v2/01_CURRENT_ARCHITECTURE.md) —
+  фактическая карта подсистем, GUI-связанность и границы старого operator PowerPoint.
+- [`architecture-v2/06_TARGET_ARCHITECTURE.md`](architecture-v2/06_TARGET_ARCHITECTURE.md) —
+  целевой Cargo Workspace; [`architecture-v2/08_APPLICATION_API.md`](architecture-v2/08_APPLICATION_API.md) —
+  независимый контракт GUI/Rust.
+
+Выбранный стек Controller — Tauri 2 + React + TypeScript + WebView2; ChristopherVR/ooxml
+предполагается как новый операторский PPTX-движок. Развитие отдельного operator
+PowerPoint прекращено, но его общий COM/Native Agent/Classic/Preview код не удаляется
+до доказанной миграции. Полный прогон тестов временно отключён владельцем; результаты
+прошлых этапов ниже являются историческими, а не проверками Architecture v2.
+
+## История: 3.2.0, этапы 5–5.2.3 реализованы
 
 Ветка `v3.2`. Режимы Controller/Agent, WSS/TLS, индивидуальное доверие,
 автоматическая передача материалов, локальный кэш и удалённый PowerPoint

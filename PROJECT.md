@@ -1,5 +1,28 @@
 # Presentator (Rust) — сводка проекта
 
+## Architecture v2 — архитектурная переработка начата
+
+Пакет №1 выполняет исключительно исследовательский аудит и проектирование; рабочий
+код, зависимости, тесты и форматы не изменяются. Принято стратегическое решение
+прекратить развитие отдельного операторского окна Microsoft PowerPoint и после
+проверки заменить операторский PPTX-проигрыватель ChristopherVR/ooxml. Целевой стек
+Controller: Cargo Workspace, Rust Application API, Tauri 2, React + TypeScript и
+WebView2. Microsoft PowerPoint остаётся Native-движком Agent и локальной
+демонстрации; egui/eframe сохраняются для Agent и Classic на переходный период;
+Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохраняются.
+
+Roadmap из 22 пакетов, границы удаляемого/сохраняемого PowerPoint, инвентаризация,
+аудит тестов/зависимостей, Workspace, Application API, engines и Windows isolation:
+[`docs/architecture-v2/README.md`](docs/architecture-v2/README.md). Возможность
+одного EXE с Tauri и egui и пригодность OOXML не считаются доказанными до пакета №2.
+
+По решению владельца полный прогон тестов временно отключён. В исследовательском
+пакете не запускаются полный/целевой `cargo test`, Clippy, audit, Release или smoke;
+ранее заявленные результаты ниже относятся к своим историческим этапам, а не к
+Architecture v2. Следующий шаг — только пакет №2 после отдельного задания.
+
+## История до Architecture v2
+
 **Ветка `v3.2`, пакет №6 FIX №6.6.4: прямые Native-действия PowerPoint и стабилизация операторского режима.** Обычный Next/Previous Native PowerPoint передаётся как отдельное управляющее действие `NativeAction` с capability `native_action`, а не как заранее вычисленный `GotoClick`: Agent и локальный операторский PowerPoint выполняют штатный `SlideShowView.Next/Previous` независимо, без ожидания ClickIndex и 600-мс стабилизации на явном пути. Для физических Left/Right в окне операторского PowerPoint используется пассивное чтение состояния клавиш только при подтверждённом HWND/фокусе, без hook, SendInput и смены фокуса; клики, Space, гиперссылки и триггеры остаются на существующем fallback. XML/COM-анализ, Restore, recovery и абсолютные переходы сохранены как контрольный контур; Raster переключается только после подтверждённой смены слайда. Предпросмотр зафиксирован на активном материале, активное видео не входит в слайдовый PreviewEngine; перемотка видео в конец использует Stop, ранние Mute и Start не вытесняют друг друга. Версия 3.2.0, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены. Полный `cargo test`: **1674 PASS, 47 ignored, 0 FAIL**; первый прогон дал известный flaky PDFium FAIL, изолированно 5/5. Clippy: 73/124 warning, 0 error; cargo-audit недоступен. Release: **82 465 280 байт**, SHA-256 `3372983C7DE497337F00DCEF51D1A52B4EE80C3087C286E6CE99643D29122A7F`, дата 2026-12-08 18:10:00. Физическая приёмка Controller + двух Agent — **PENDING**: [STAGE8_11_FIX6_ACCEPTANCE](docs/testing/STAGE8_11_FIX6_ACCEPTANCE.md). Подробности: [STAGE8_11_FIX6_PROGRESS](docs/design/STAGE8_11_FIX6_PROGRESS.md), [backlog](docs/backlog.md).
 
 **Ветка `v3.2`, пакет №6 FIX №6.6.3: Native-анимации, телеметрия и подтверждение Seek.** Локальный шаг оператора больше не отправляет группе абсолютный `GotoClick`: обычные анимации идут последовательным Native-путём `Next`/`Previous`, а абсолютный режим сохранён для синхронизации, Restore, recovery и reconnect. Agent публикует позицию Playing не чаще 350 мс; состояния и принятые команды публикуются сразу. Групповой Seek хранит по каждому обязательному получателю `operation_id`/`seek_operation_id`, `show_id`, generation и сессию, подтверждается только всеми получателями и использует фиксированный допуск 1.0 с без расширения по времени. Старая телеметрия не подтверждает перемотку, Pause/Resume/Mute не стирают `seek_operation_id`, ранние видеокоманды до готовности `VideoRuntime` ожидают ограниченно. Активное видео исключено из слайдового `PreviewEngine` и не создаёт total/снимок/миниатюры; используется `video_thumb` или один placeholder. Версия 3.2.0, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены. Полный `cargo test`: **1666 PASS, 47 ignored, 0 FAIL**; PDFium flaky 5/5, `slide_goto_and_actual_position_use_current_session` 20/20; `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS. Release: **82 483 200 байт**, SHA-256 `E3BA2B99D723525A6B1655E0E4106F8F82F25D99A48E1F89CE258C2B536EBDF9`, дата 2026-12-08 15:56:58. Физическая приёмка Controller + двух Agent — **PENDING**: [STAGE8_11_FIX6_ACCEPTANCE](docs/testing/STAGE8_11_FIX6_ACCEPTANCE.md). Подробности: [STAGE8_11_FIX6_PROGRESS](docs/design/STAGE8_11_FIX6_PROGRESS.md), [backlog](docs/backlog.md).
