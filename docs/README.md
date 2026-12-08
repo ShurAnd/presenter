@@ -161,7 +161,11 @@
   маршрут Native-анимаций из локального шага оператора, телеметрия видео 350 мс,
   подтверждение Seek всеми получателями по operation/show/generation/session,
   фиксированный допуск, ожидание ранних видеокоманд и исключение видео из
-  слайдового PreviewEngine.
+  слайдового PreviewEngine. FIX №6.6.4: прямое Native-действие Next/Previous
+  без предварительного ClickIndex и 600-мс ожидания, COM `SlideShowView.Next/
+  Previous` и capability `native_action`, пассивное распознавание физических
+  Left/Right в окне PowerPoint, фиксация предпросмотра на активном материале,
+  Stop при перемотке видео в конец и независимые ранние Mute/Start.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
