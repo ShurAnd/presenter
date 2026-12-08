@@ -711,6 +711,38 @@ P2: клиент создаётся в рабочем потоке, повтор
 | O6FIX6510-06 | Тесты/Release | **1644 PASS, 47 ignored, 0 FAIL** полного `cargo test`; `slide_goto_and_actual_position_use_current_session` 20/20 PASS; `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS. Release **82 212 352 байт**, SHA-256 `B2884A75103415D8DFB2770A87C0766FB77EFB2BD88AC0310B500DDD1E5C6F95`, 2026-12-07 08:24:29 |
 | O6FIX6510-07 | Физическая приёмка | **PENDING:** анимации последнего слайда, быстрые Next/Previous, отсутствие случайного закрытия, реальный COM `NextCompleted`, PPTX/PDF, Agent/DPI/сеть; hook-тесты не заменяют PowerPoint |
 
+## FIX №6.6 — итоговая комплексная стабилизация
+
+Решение владельца: отдельный FIX №6.5.11 не выполняется; его замечания включены
+сюда.
+
+| ID | Тема | Статус/ограничение |
+|---|---|---|
+| O6FIX66-01 | Выполненный/заблокированный Next | **Исправлено:** `NextCompleted.executed`; hold не считается выполнением, не ждёт прогресса, не создаёт ложную ошибку, очищает зависшие Next; Previous/GoTo/Restore/Close сохраняются |
+| O6FIX66-02 | ShutdownBarrier | **Аудит:** запрос/сигнал/ожидание/факт/timeout разделены, канал без ack не успех, позднее подтверждение учитывается, повторный shutdown идемпотентен; новых дефектов нет |
+| O6FIX66-03 | Жизненный цикл материалов | **Аудит + регрессии:** закрытие в Preparing/Ready/Shown, ожидание NextCompleted, поздние события, generation/request_id, fallback очищается при закрытии |
+| O6FIX66-04 | Геометрия окна оператора | **Реализовано:** `Config::operator_window`, outer-позиция + inner-размер, fallback при отсутствии монитора, отрицательные координаты, DPI-приближение, защита от окна за экраном |
+| O6FIX66-05 | HWND/Hide/Show | **Аудит:** PID/класс/заголовок/уникальность/UTF-16/чужие окна/Visibility подтверждены; новых дефектов нет |
+| O6FIX66-06 | Кэш и очистка | **Аудит:** manifest/владельцы/SHA/дубликаты/изоляция тестов сохранены; причина повторной подготовки не доказана, добавлен `MATERIAL_PREPARATION_QUEUED` |
+| O6FIX66-07 | Видеоминиатюры | **Ограничение подтверждено:** синхронный MF `ReadSample` не отменяется; один worker/latest intent/placeholder/ShutdownBarrier сохранены |
+| O6FIX66-08 | Recovery/Restore | **Аудит:** второй механизм не создавался; SHA/generation/session/group/slide/click/display mode/Fullscreen/monitor/TopMost проверяются |
+| O6FIX66-09 | Controller/Agent | **Аудит:** Native/Raster/Chairman/группа/Reconnect/Restore/Close/Force Finish; локальный runtime не участник Fleet |
+| O6FIX66-10 | Тесты/Release | **1647 PASS, 47 ignored, 0 FAIL**; `slide_goto_and_actual_position_use_current_session` 20/20 PASS; `cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS; Clippy 123 существующих warning, 0 error; cargo-audit недоступен. Release **82 293 248 байт**, SHA-256 `BF054EA320BD8D77D92F5E053A0811B6ECA9B1687B38373A623FEF96ED0A3C50`, 2026-12-08 08:28:12 |
+| O6FIX66-11 | Физическая приёмка A–D | **PENDING:** единый сценарий `docs/testing/STAGE8_11_FIX6_ACCEPTANCE.md`; реальный PowerPoint, окна/DPI, длительная нагрузка и физические Agent не автоматизировались |
+
+### Перенесено в backlog после FIX №6.6
+
+1. Геометрия окна материала PDF/изображения и окон видео/PPTX — отдельная
+   физическая проверка; в FIX №6.6 сохраняется только окно оператора.
+2. Причина повторной подготовки всех миниатюр после запуска не доказана;
+   требуется физический журнал `MATERIAL_PREPARATION_QUEUED`/`THUMBNAIL_*`.
+3. Синхронный Media Foundation `ReadSample` остаётся неотменяемым; асинхронный
+   Source Reader или управляемый процесс — только после подтверждённой
+   физической проблемы.
+4. Эффекты PowerPoint без изменения ClickIndex могут приостанавливать
+   автоматическую серию после одного шага — ограничение безопасности.
+5. Физическая приёмка групп A–D и реальные Agent.
+
 ### Оставшиеся задачи после FIX №6.5.10
 
 1. Выполнить физическую приёмку последнего слайда и быстрых серий на реальном
@@ -718,7 +750,7 @@ P2: клиент создаётся в рабочем потоке, повтор
 2. Проверить реальный COM `NextCompleted`/`NextChecked` и закрытие с ожидающей
    командой; подтвердить отсутствие повторного Next.
 3. Проверить частичный COM-анализ на презентации с недоступными эффектами.
-4. FIX №6.6 — отдельным заданием.
+4. FIX №6.6 выполнен как итоговая стабилизация; см. раздел выше.
 
 ### Оставшиеся задачи после FIX №6.5.9
 

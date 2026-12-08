@@ -147,7 +147,11 @@
   выполнения `NextChecked` через `NextCompleted`, сохранение очереди до COM-
   результата, защита последнего слайда при временном нуле без разрешения выхода,
   полная/частичная классификация COM-метаданных без ложного нуля и приоритет
-  полного COM над XML.
+  полного COM над XML. FIX №6.6: различение выполненного и намеренно
+  заблокированного Next (`executed`), аудит ShutdownBarrier/жизненного
+  цикла/HWND/кэша/Recovery/Controller-Agent, сохранение геометрии окна
+  оператора, диагностика подготовки миниатюр и единый сценарий физической
+  приёмки групп A–D.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
@@ -161,6 +165,9 @@
   при аварии и точки интеграции 7.4.
 - [`testing/STAGE5_2_3.md`](testing/STAGE5_2_3.md) — стабилизация 5.2.3:
   UI/OPERATOR-FIX, реальные сценарии, скриншоты и SKIP.
+- [`testing/STAGE8_11_FIX6_ACCEPTANCE.md`](testing/STAGE8_11_FIX6_ACCEPTANCE.md) —
+  единая физическая приёмка серии FIX №6: Controller, нестандартные сценарии,
+  длительная работа и реальные Agent; все сценарии PENDING до прогона владельцем.
 - [`design/FLEET_INTEGRATION.md`](design/FLEET_INTEGRATION.md) — архитектура и
   протокол Fleet, синхронизация материалов, кэш, отмена передач.
 - [`design/FLEET_SECURITY.md`](design/FLEET_SECURITY.md) — TLS, доверие,
