@@ -396,6 +396,10 @@ impl App {
                         &rec.agent_id,
                         rec.capabilities.supports_slide_animations(),
                     );
+                    self.show_control.update_native_action_capability(
+                        &rec.agent_id,
+                        rec.capabilities.supports_native_action(),
+                    );
                     self.show_control.update_absolute_click_capability(
                         &rec.agent_id,
                         rec.capabilities.absolute_click,
@@ -1783,6 +1787,10 @@ impl App {
                     &record.agent_id,
                     record.capabilities.supports_slide_animations(),
                 );
+                self.show_control.update_native_action_capability(
+                    &record.agent_id,
+                    record.capabilities.supports_native_action(),
+                );
                 self.show_control.update_absolute_click_capability(
                     &record.agent_id,
                     record.capabilities.absolute_click,
@@ -2204,6 +2212,10 @@ impl App {
                     &seed.agent_id,
                     record.capabilities.supports_slide_animations(),
                 );
+                self.show_control.update_native_action_capability(
+                    &seed.agent_id,
+                    record.capabilities.supports_native_action(),
+                );
                 self.show_control.update_absolute_click_capability(
                     &seed.agent_id,
                     record.capabilities.absolute_click,
@@ -2417,14 +2429,41 @@ impl App {
         agent_id: Option<&str>,
     ) -> Result<(), String> {
         if !position.is_finite() || position < 0.0 || position > 86_400.0 {
+            jlog!(
+                "[FleetController] VIDEO_SEEK_PLAN_REJECTED position={position} reason=invalid_position individual={}",
+                agent_id.is_some()
+            );
             return Err("Видео: некорректная позиция перемотки".into());
         }
+        let context = self.show_control.active().map(|active| {
+            (
+                active.material.name.clone(),
+                active.material.sha256.clone(),
+                active.group_id,
+            )
+        });
         let control = fleet::protocol::VideoControl::Seek(position);
         let mut next = || next_presentation_id();
         let plan = match agent_id {
-            Some(agent_id) => self.show_control.video_control_agent(agent_id, control, &mut next)?,
-            None => self.show_control.video_control_all(control, &mut next)?,
-        };
+            Some(agent_id) => self.show_control.video_control_agent(agent_id, control, &mut next),
+            None => self.show_control.video_control_all(control, &mut next),
+        }
+        .map_err(|error| {
+            if let Some((material, sha, show)) = context.as_ref() {
+                jlog!(
+                    "[FleetController] VIDEO_SEEK_PLAN_REJECTED position={position:.3} material={material} sha={} show={show} individual={} reason={error}",
+                    &sha[..sha.len().min(12)],
+                    agent_id.is_some()
+                );
+            } else {
+                jlog!(
+                    "[FleetController] VIDEO_SEEK_PLAN_REJECTED position={position:.3} reason={error} individual={}",
+                    agent_id.is_some()
+                );
+            }
+            self.ui.status = error.clone();
+            error
+        })?;
         let planned = plan.video.len();
         let failed = self.dispatch_navigation_plan(plan);
         let sent = planned.saturating_sub(failed);
@@ -2793,6 +2832,50 @@ impl App {
                 );
                 if result.is_err() {
                     failed += 1;
+                }
+            }
+        }
+        for command in plan.native_actions {
+            let current = self.fleet.registry.get(&command.agent_id).map(|record| record.session_id);
+            if current != Some(command.session_id) {
+                failed += 1;
+                jlog!(
+                    "[FleetController] NATIVE_NAV_ACTION_STALE agent={} session={} current={current:?} operation={} show={}",
+                    command.agent_id,
+                    command.session_id,
+                    command.operation_id,
+                    command.show_id
+                );
+                continue;
+            }
+            let result = self.fleet.controller.handle.as_ref().map_or_else(
+                || Err("Fleet-сервер не запущен".to_string()),
+                |handle| handle.native_action(
+                    vec![(command.agent_id.clone(), command.session_id)],
+                    command.operation_id,
+                    command.show_id,
+                    command.action,
+                ),
+            );
+            match result {
+                Ok(()) => {
+                    jlog!(
+                        "[FleetController] NATIVE_NAV_ACTION_DISPATCHED agent={} operation={} show={} action={:?}",
+                        command.agent_id,
+                        command.operation_id,
+                        command.show_id,
+                        command.action
+                    );
+                }
+                Err(error) => {
+                    failed += 1;
+                    jlog!(
+                        "[FleetController] NATIVE_NAV_ACTION_FAILED agent={} operation={} show={} action={:?} reason={error}",
+                        command.agent_id,
+                        command.operation_id,
+                        command.show_id,
+                        command.action
+                    );
                 }
             }
         }
@@ -3684,6 +3767,48 @@ impl App {
         let _ = self.scene_command(self.scene_state(SceneKind::Background), scope);
     }
 
+    /// 6.6.4: прямое Native-действие. Возвращает true, если план действительно
+    /// содержал Native-команды (а не слайдовый fallback Raster/старых Agent).
+    pub(crate) fn show_native_action(
+        &mut self,
+        action: crate::fleet::protocol::NativeAction
+    ) -> bool {
+        if self.ppt.closing.is_some() {
+            self.ui.status = "PowerPoint оператора закрывается".into();
+            return false;
+        }
+        let now = Instant::now();
+        let mut next = || next_presentation_id();
+        jlog!(
+            "[FleetController] NATIVE_NAV_ACTION_REQUESTED action={action:?} source=controller"
+        );
+        match self.show_control.native_action(action, now, &mut next) {
+            Ok(plan) => {
+                let native = !plan.native_actions.is_empty();
+                if let Some(notice) = &plan.notice {
+                    self.ui.status = notice.clone();
+                } else {
+                    self.ui.status.clear();
+                }
+                let failed = self.dispatch_navigation_plan(plan);
+                if failed > 0 {
+                    self.ui.status = format!(
+                        "Native-действие: не отправлено {failed} получателям"
+                    );
+                }
+                jlog!(
+                    "[FleetController] NATIVE_NAV_ACTION_ROUTED action={action:?} native={native} failed={failed} elapsed_us={}",
+                    now.elapsed().as_micros()
+                );
+                native
+            }
+            Err(error) => {
+                self.ui.status = error;
+                false
+            }
+        }
+    }
+
     pub(crate) fn show_next(&mut self) {
         if self.ppt.closing.is_some() {
             self.ui.status = "PowerPoint оператора закрывается".into();
@@ -3731,9 +3856,26 @@ impl App {
             if !self.operator_video_seek_intent(-10, "controller") {
                 self.ui.status = "Видео: перемотка пока недоступна".into();
             }
+        } else if self
+            .show_control
+            .active()
+            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::PowerPoint))
+        {
+            if self.show_native_action(crate::fleet::protocol::NativeAction::Previous) {
+                self.operator_runtime_native_action(crate::ppt::NavAction::Previous);
+            }
         } else if self.show_control.active().is_some() {
             self.show_prev();
         } else if self.operator_runtime.standalone {
+            if self
+                .operator_runtime
+                .material
+                .as_ref()
+                .is_some_and(|material| material.kind == crate::material::MaterialKind::PowerPoint)
+                && self.operator_runtime_native_action(crate::ppt::NavAction::Previous)
+            {
+                return;
+            }
             self.operator_runtime_standalone_nav(-1);
         } else if self.session.show.is_some() {
             self.act(Cmd::Prev);
@@ -3750,9 +3892,26 @@ impl App {
             if !self.operator_video_seek_intent(10, "controller") {
                 self.ui.status = "Видео: перемотка пока недоступна".into();
             }
+        } else if self
+            .show_control
+            .active()
+            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::PowerPoint))
+        {
+            if self.show_native_action(crate::fleet::protocol::NativeAction::Next) {
+                self.operator_runtime_native_action(crate::ppt::NavAction::Next);
+            }
         } else if self.show_control.active().is_some() {
             self.show_next();
         } else if self.operator_runtime.standalone {
+            if self
+                .operator_runtime
+                .material
+                .as_ref()
+                .is_some_and(|material| material.kind == crate::material::MaterialKind::PowerPoint)
+                && self.operator_runtime_native_action(crate::ppt::NavAction::Next)
+            {
+                return;
+            }
             self.operator_runtime_standalone_nav(1);
         } else if self.session.show.is_some() {
             self.act(Cmd::Next);

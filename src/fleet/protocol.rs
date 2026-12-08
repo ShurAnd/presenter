@@ -106,6 +106,10 @@ pub struct AgentCapabilities {
     /// 7.6.4.4: Agent понимает абсолютный GoToClick без серии Next.
     #[serde(default)]
     pub absolute_click: bool,
+    /// 6.6.4: Agent принимает прямое последовательное действие Native
+    /// PowerPoint без предварительного ClickIndex.
+    #[serde(default)]
+    pub native_action: bool,
     /// 8.11: удалённое управление демонстрационной сценой Agent без
     /// открытого show_id (фон, таймер, часы).
     #[serde(default)]
@@ -151,6 +155,14 @@ impl AgentCapabilities {
     /// слайдов и собственной capability 6.7.2.
     pub fn supports_slide_animations(&self) -> bool {
         self.slide_animations
+            && self.slide_sync
+            && self.supports_remote_show(MaterialKind::PowerPoint)
+    }
+
+    /// 6.6.4: прямое действие Native PowerPoint не зависит от предварительного
+    /// ClickIndex, но требует Native PowerPoint и базовой синхронизации.
+    pub fn supports_native_action(&self) -> bool {
+        self.native_action
             && self.slide_sync
             && self.supports_remote_show(MaterialKind::PowerPoint)
     }
@@ -801,6 +813,13 @@ pub enum MediaControl {
     Restart
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeAction {
+    Next,
+    Previous
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "c")]
 pub enum PresentationCommand {
@@ -831,6 +850,14 @@ pub enum PresentationCommand {
         /// игнорирует поле и использует безопасный последовательный fallback.
         #[serde(default)]
         absolute: bool
+    },
+    /// 6.6.4: прямое последовательное действие Native PowerPoint. Agent
+    /// выполняет ровно один `Next`/`Previous`; ClickIndex не передаётся и не
+    /// требуется до отправки. Старый Agent получает понятный отказ Controller.
+    NativeAction {
+        operation_id: u64,
+        show_id: u64,
+        action: NativeAction
     },
     /// 6.7.3: абсолютное управление встроенным медиа по Shape.Id текущего
     /// слайда Native PowerPoint. SHA-256 и слайд проверяются Agent.
@@ -869,6 +896,7 @@ impl PresentationCommand {
             | PresentationCommand::Close { operation_id, .. }
             | PresentationCommand::GoToSlide { operation_id, .. }
             | PresentationCommand::GoToClick { operation_id, .. }
+            | PresentationCommand::NativeAction { operation_id, .. }
             | PresentationCommand::MediaControl { operation_id, .. }
             | PresentationCommand::OpenRaster { operation_id, .. }
             | PresentationCommand::VideoControl { operation_id, .. } => *operation_id
@@ -881,6 +909,7 @@ impl PresentationCommand {
             | PresentationCommand::Close { show_id, .. }
             | PresentationCommand::GoToSlide { show_id, .. }
             | PresentationCommand::GoToClick { show_id, .. }
+            | PresentationCommand::NativeAction { show_id, .. }
             | PresentationCommand::MediaControl { show_id, .. }
             | PresentationCommand::OpenRaster { show_id, .. }
             | PresentationCommand::VideoControl { show_id, .. } => *show_id
@@ -1390,6 +1419,18 @@ mod tests {
             command: PresentationCommand::GoToSlide { operation_id: 81, show_id: 9, slide_number: 7 }
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&command).unwrap()).unwrap(), command);
+        let native = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: PresentationCommand::NativeAction {
+                operation_id: 82,
+                show_id: 9,
+                action: NativeAction::Previous
+            }
+        };
+        assert_eq!(
+            decode_controller::<ControllerToAgent>(&encode(&native).unwrap()).unwrap(),
+            native
+        );
         let mut status = PresentationStatus::idle();
         status.session_id = 4;
         status.show_id = 9;
@@ -1411,6 +1452,20 @@ mod tests {
         )
         .unwrap();
         assert!(!caps.slide_sync);
+        assert!(!caps.native_action);
+        assert!(!caps.supports_native_action());
+        let with_native: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"detected","pdf":true,"video":true,"image":true,"remote_show":true,"file_transfer":true,"slide_sync":true,"native_action":true}"#,
+        )
+        .unwrap();
+        assert!(with_native.supports_native_action());
+        let old_without_field = AgentCapabilities {
+            slide_sync: true,
+            slide_animations: true,
+            remote_show: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(!old_without_field.supports_native_action());
     }
 
     #[test]

@@ -2677,6 +2677,7 @@ fn capabilities() -> AgentCapabilities {
         chairman_video: true,
         resume_transfer: true,
         absolute_click: true,
+        native_action: true,
         scene_control: true,
         remote_show_materials: vec![
             crate::material::MaterialKind::PowerPoint,

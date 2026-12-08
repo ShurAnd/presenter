@@ -538,6 +538,24 @@ impl ControllerHandle {
         )
     }
 
+    /// 6.6.4: прямое действие Native PowerPoint без ClickIndex.
+    pub fn native_action(
+        &self,
+        targets: Vec<(String, u64)>,
+        operation_id: u64,
+        show_id: u64,
+        action: super::protocol::NativeAction
+    ) -> Result<(), String> {
+        self.send_presentation(
+            targets,
+            PresentationCommand::NativeAction {
+                operation_id,
+                show_id,
+                action
+            }
+        )
+    }
+
     pub fn video_control(
         &self,
         targets: Vec<(String, u64)>,
@@ -1618,6 +1636,7 @@ async fn run_server(
                             let current_session = session.map_or(0, |s| s.session_id);
                             let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
                             let needs_slide_animations = matches!(command, PresentationCommand::GoToClick { .. });
+                            let needs_native_action = matches!(command, PresentationCommand::NativeAction { .. });
                             let needs_embedded_media = matches!(command, PresentationCommand::MediaControl { .. });
                             let video_control = matches!(command, PresentationCommand::VideoControl { .. });
                             let video_seek = matches!(
@@ -1645,6 +1664,8 @@ async fn run_server(
                                         && (!needs_slide_sync || rec.capabilities.slide_sync)
                                         && (!needs_slide_animations
                                             || rec.capabilities.supports_slide_animations())
+                                        && (!needs_native_action
+                                            || rec.capabilities.supports_native_action())
                                         && (!needs_embedded_media
                                             || rec.capabilities.supports_embedded_media())
                                         && (!video_control || rec.capabilities.supports_video_show())
@@ -1666,6 +1687,8 @@ async fn run_server(
                                     "эта сборка Agent не поддерживает управление встроенным медиа".into()
                                 } else if video_seek {
                                     "эта сборка Agent не поддерживает групповую перемотку видео".into()
+                                } else if needs_native_action {
+                                    "эта сборка Agent не поддерживает прямое Native-действие PowerPoint".into()
                                 } else if needs_slide_animations {
                                     "эта сборка Agent не поддерживает синхронизацию шагов анимации".into()
                                 } else if needs_slide_sync {

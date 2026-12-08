@@ -26,6 +26,25 @@ const OPERATOR_VISIBILITY_RECHECK: Duration = Duration::from_millis(650);
 const OPERATOR_LOCAL_INTENT_STABLE: Duration = Duration::from_millis(600);
 const OPERATOR_UNKNOWN_CLICK_WAIT: Duration = Duration::from_secs(3);
 
+/// Пассивное чтение стрелок различает нажатие и удержание: автоповтор не
+/// создаёт новую групповую команду.
+fn physical_arrow_edge(
+    previous_down: bool,
+    next_down: bool,
+    last: (bool, bool),
+) -> (Option<ppt::NavAction>, (bool, bool)) {
+    let previous_edge = previous_down && !last.0;
+    let next_edge = next_down && !last.1;
+    let action = if next_edge {
+        Some(ppt::NavAction::Next)
+    } else if previous_edge {
+        Some(ppt::NavAction::Previous)
+    } else {
+        None
+    };
+    (action, (previous_down, next_down))
+}
+
 fn animation_prefetch_order(
     current: u32,
     total: u32,
@@ -217,6 +236,8 @@ struct OperatorPpt {
     /// Позиция, для которой уже отправлено локальное намерение. Повторные
     /// Click/Pos того же положения не создают циклическую групповую команду.
     intent_sent_for: Option<(u32, Option<i32>)>,
+    /// 6.6.4: подтверждение прямого Native-действия текущего runtime.
+    native_action_inflight: Option<(u64, ppt::NavAction)>,
 }
 
 pub(crate) struct OperatorPdf {
@@ -364,6 +385,15 @@ pub(crate) struct OperatorRuntime {
     /// игнорируются, пока источник передаёт такие снимки.
     last_telemetry_seq: u64,
     telemetry_seen: bool,
+    /// 6.6.4: после прямого действия ждём первую новую телеметрию, чтобы
+    /// обновить групповую цель без обратной команды.
+    native_action_wait_seq: Option<u64>,
+    native_action_wait_baseline: Option<(u32, Option<i32>)>,
+    native_action_wait_since: Option<Instant>,
+    /// 6.6.4: пассивное чтение физических стрелок в окне управляемого
+    /// PowerPoint. Не hook и не перехват: PowerPoint выполняет действие сам.
+    physical_arrow_down: (bool, bool),
+    physical_arrow_polled: Instant,
     /// XML-карта анимаций текущего материала и окно предзагрузки +/-3.
     animation_sha: Option<String>,
     animation_map: Option<std::sync::Arc<crate::pptx_analysis::PptxAnalysis>>,
@@ -438,6 +468,11 @@ impl Default for OperatorRuntime {
             standalone_wait_since: None,
             last_telemetry_seq: 0,
             telemetry_seen: false,
+            native_action_wait_seq: None,
+            native_action_wait_baseline: None,
+            native_action_wait_since: None,
+            physical_arrow_down: (false, false),
+            physical_arrow_polled: Instant::now(),
             animation_sha: None,
             animation_map: None,
             animation_slide: None,
@@ -1352,6 +1387,7 @@ impl App {
             blocked_notice_at: None,
             blocked_position: None,
             intent_sent_for: None,
+        native_action_inflight: None,
         });
         Ok(())
     }
@@ -1891,6 +1927,25 @@ impl App {
             return;
         }
         self.operator_runtime_poll_ppt(now);
+        if self
+            .operator_runtime
+            .native_action_wait_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(2500))
+        {
+            self.operator_runtime.native_action_wait_seq = None;
+            self.operator_runtime.native_action_wait_baseline = None;
+            self.operator_runtime.native_action_wait_since = None;
+            self.operator_runtime.pending_intent = None;
+            if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
+                ppt.intent_sent_for = ppt
+                    .slide
+                    .map(|slide| (slide, operator_ppt_click(ppt)));
+                ppt.suppress_until = now;
+            }
+            jlog!(
+                "[OperatorRuntime] NATIVE_NAV_ACTION_WAIT_EXPIRED reason=no_changed_telemetry"
+            );
+        }
         self.operator_runtime_process_intent(now);
         // Истечение стабильности локального действия не сопровождается новой
         // телеметрией PowerPoint. Перепроверяем намерение в существующем tick,
@@ -2598,6 +2653,183 @@ impl App {
         }
     }
 
+    /// 6.6.4: физическая стрелка в окне операторского PowerPoint. PowerPoint
+    /// обрабатывает её сам; Presentator только пассивно передаёт то же действие
+    /// Native Agent. Никакого hook, SendInput или смены фокуса.
+    pub(crate) fn operator_runtime_physical_arrow_tick(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.operator_runtime.physical_arrow_polled)
+            < Duration::from_millis(50)
+        {
+            return;
+        }
+        self.operator_runtime.physical_arrow_polled = now;
+        let Some(ppt) = self.operator_runtime.ppt.as_ref() else {
+            return;
+        };
+        if !ppt.ready || ppt.hwnd == 0 || !self.operator_runtime.state.is_open() {
+            return;
+        }
+        let previous_down = ppt::navigation_arrow_down(ppt::NavAction::Previous);
+        let next_down = ppt::navigation_arrow_down(ppt::NavAction::Next);
+        let (edge, state) = physical_arrow_edge(
+            previous_down,
+            next_down,
+            self.operator_runtime.physical_arrow_down,
+        );
+        self.operator_runtime.physical_arrow_down = state;
+        let Some(edge) = edge else {
+            return;
+        };
+        let Some(active) = self.show_control.active() else {
+            return;
+        };
+        if active.kind != Some(MaterialKind::PowerPoint)
+            || active.closing
+            || self.show_control.control_source()
+                != crate::show_coordinator::ControlSource::Operator
+            || self.operator_runtime.material.as_ref().is_none_or(|material| {
+                material.group_id != active.group_id
+                    || !material.file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+            })
+            || !active.participants.values().any(|participant| {
+                participant.online
+                    && participant.display_mode == crate::material::DisplayMode::Native
+                    && participant.slide_sync
+                    && participant.native_action
+            })
+        {
+            return;
+        }
+        if !matches!(
+            ppt::probe_focus(ppt.hwnd, false),
+            ppt::FocusProbe::Focused
+        ) {
+            return;
+        }
+        let telemetry_seq = self.operator_runtime.last_telemetry_seq;
+        let wait_baseline = ppt.slide.map(|slide| (slide, operator_ppt_click(ppt)));
+        if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
+            ppt.suppress_until = now + OPERATOR_PPT_ECHO;
+            ppt.intent_sent_for = None;
+        }
+        self.operator_runtime.native_action_wait_seq = Some(telemetry_seq);
+        self.operator_runtime.native_action_wait_baseline = wait_baseline;
+        self.operator_runtime.native_action_wait_since = Some(now);
+        self.operator_runtime.pending_intent = None;
+        let action = match edge {
+            ppt::NavAction::Next => crate::fleet::protocol::NativeAction::Next,
+            ppt::NavAction::Previous => crate::fleet::protocol::NativeAction::Previous,
+        };
+        let mut next = || crate::ui_fleet::next_presentation_id();
+        match self.show_control.native_action(action, now, &mut next) {
+            Ok(plan) => {
+                let sent = plan.native_actions.len();
+                self.dispatch_navigation_plan(plan);
+                jlog!(
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_REQUESTED source=physical_arrow action={action:?} recipients={sent}"
+                );
+            }
+            Err(error) => {
+                jlog!(
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED source=physical_arrow action={action:?} reason={error}"
+                );
+            }
+        }
+    }
+
+    /// 6.6.4: прямое действие в локальном операторском PowerPoint. Не строит
+    /// цель по ClickIndex и не ждёт телеметрии. Возвращает false, если runtime
+    /// отсутствует, не готов или показывает другой материал.
+    pub(crate) fn operator_runtime_native_action(&mut self, action: ppt::NavAction) -> bool {
+        let Some(material) = self.operator_runtime.material.as_ref() else {
+            return false;
+        };
+        if material.kind != MaterialKind::PowerPoint {
+            return false;
+        }
+        if let Some(active) = self.show_control.active() {
+            if material.group_id != active.group_id
+                || !material
+                    .file
+                    .sha256
+                    .eq_ignore_ascii_case(&active.material.sha256)
+                || self.show_control.control_source()
+                    != crate::show_coordinator::ControlSource::Operator
+            {
+                return false;
+            }
+        }
+        if !matches!(
+            self.operator_runtime.state,
+            OperatorRuntimeState::Visible | OperatorRuntimeState::Hidden
+        ) {
+            return false;
+        }
+        let telemetry_seq = self.operator_runtime.last_telemetry_seq;
+        let action_started = Instant::now();
+        let wait_baseline = self.operator_runtime.ppt.as_ref().and_then(|ppt| {
+            ppt.slide
+                .map(|slide| (slide, operator_ppt_click(ppt)))
+        });
+        let (gen, request_id) = {
+            let Some(ppt) = self.operator_runtime.ppt.as_mut() else {
+                return false;
+            };
+            if !ppt.ready {
+                return false;
+            }
+            let now = Instant::now();
+            let request_id = ppt.request_seq.wrapping_add(1).max(1);
+            ppt.request_seq = request_id;
+            // Новое явное действие отменяет ещё не начатую абсолютную очередь.
+            // Уже выполняемый COM-вызов не обрывается принудительно.
+            ppt.desired = None;
+            ppt.queued.clear();
+            ppt.pending_unknown = None;
+            ppt.unknown_since = None;
+            ppt.retry_at = None;
+            ppt.no_progress = 0;
+            ppt.correction_started = None;
+            ppt.last_forward_at = None;
+            ppt.best_distance = None;
+            ppt.corrections = 0;
+            ppt.suppressed = None;
+            ppt.suppress_until = now + OPERATOR_PPT_ECHO;
+            ppt.native_action_inflight = Some((request_id, action));
+            (ppt.gen, request_id)
+        };
+        self.operator_runtime.standalone_pending.clear();
+        self.operator_runtime.standalone_intent = None;
+        self.operator_runtime.standalone_wait_since = None;
+        self.operator_runtime.animation_fallback = None;
+        self.operator_runtime.catch_up = false;
+        self.operator_runtime.native_action_wait_seq = Some(telemetry_seq);
+        self.operator_runtime.native_action_wait_baseline = wait_baseline;
+        self.operator_runtime.native_action_wait_since = Some(action_started);
+        match self.ppt.host.native_action(gen, request_id, action) {
+            Ok(()) => {
+                jlog!(
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_REQUESTED gen={gen} request={request_id} action={action:?}"
+                );
+                self.operator_runtime.nav_problem = None;
+                true
+            }
+            Err(error) => {
+                if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
+                    ppt.native_action_inflight = None;
+                }
+                self.operator_runtime.native_action_wait_seq = None;
+                self.operator_runtime.native_action_wait_baseline = None;
+                self.operator_runtime.native_action_wait_since = None;
+                self.operator_runtime.nav_problem = Some("Прямое действие не отправлено");
+                jlog!(
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED gen={gen} request={request_id} action={action:?} reason={error}"
+                );
+                false
+            }
+        }
+    }
+
     /// Навигация самостоятельного показа. Возвращает false, если активного
     /// локального показа нет или формат не поддерживает направление.
     pub(crate) fn operator_runtime_standalone_nav(&mut self, direction: i32) -> bool {
@@ -3168,6 +3400,45 @@ impl App {
             return true;
         }
         let now = Instant::now();
+        if let ppt::PptEvent::NativeActionCompleted {
+            request_id,
+            action,
+            executed,
+            result,
+        } = event
+        {
+            let matches = self.operator_runtime.ppt.as_mut().is_some_and(|ppt| {
+                if ppt.native_action_inflight == Some((*request_id, *action)) {
+                    ppt.native_action_inflight = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if matches {
+                match result {
+                    Ok(()) if *executed => {
+                        jlog!(
+                            "[OperatorRuntime] NATIVE_NAV_ACTION_EXECUTED gen={gen} request={request_id} action={action:?}"
+                        );
+                        self.operator_runtime.nav_problem = None;
+                    }
+                    Ok(()) => {
+                        jlog!(
+                            "[OperatorRuntime] NATIVE_NAV_LAST_SLIDE_PROTECTED gen={gen} request={request_id} action={action:?}"
+                        );
+                    }
+                    Err(error) => {
+                        self.operator_runtime.nav_problem =
+                            Some("Прямое действие не выполнено");
+                        jlog!(
+                            "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED gen={gen} request={request_id} action={action:?} reason={error}"
+                        );
+                    }
+                }
+            }
+            return true;
+        }
         match event {
             ppt::PptEvent::Telemetry {
                 seq,
@@ -3191,6 +3462,26 @@ impl App {
                 );
                 let current = self.operator_runtime.ppt.as_ref().and_then(|ppt| ppt.slide);
                 self.operator_runtime_refresh_animation_metadata(current, now);
+                let observed = self.operator_runtime.ppt.as_ref().and_then(|ppt| {
+                    ppt.slide.map(|slide| (slide, operator_ppt_click(ppt)))
+                });
+                let baseline_changed = self
+                    .operator_runtime
+                    .native_action_wait_baseline
+                    .zip(observed)
+                    .is_some_and(|(baseline, observed)| baseline != observed);
+                let wait_expired = self
+                    .operator_runtime
+                    .native_action_wait_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(2500));
+                if self
+                    .operator_runtime
+                    .native_action_wait_seq
+                    .is_some_and(|seq| self.operator_runtime.last_telemetry_seq > seq)
+                    && (baseline_changed || wait_expired)
+                {
+                    self.operator_runtime_observe_native_action(now);
+                }
             }
             ppt::PptEvent::Ready(total, hwnd) => {
                 self.operator_runtime.last_telemetry_seq = 0;
@@ -3875,6 +4166,57 @@ impl App {
             ppt.blocked_position = None;
         }
         self.operator_runtime_apply_ppt_outcome(pump_outcome);
+    }
+
+    fn operator_runtime_observe_native_action(&mut self, now: Instant) {
+        self.operator_runtime.native_action_wait_seq = None;
+        self.operator_runtime.native_action_wait_baseline = None;
+        self.operator_runtime.native_action_wait_since = None;
+        let Some((slide, click, click_count)) = self.operator_runtime.ppt.as_ref().and_then(|ppt| {
+            ppt.slide.map(|slide| {
+                (
+                    slide,
+                    operator_ppt_click(ppt),
+                    operator_ppt_click_count(ppt),
+                )
+            })
+        }) else {
+            return;
+        };
+        let Some(active) = self.show_control.active() else {
+            return;
+        };
+        if active.kind != Some(MaterialKind::PowerPoint) {
+            return;
+        }
+        if self.operator_runtime.material.as_ref().is_none_or(|material| {
+            material.group_id != active.group_id
+                || !material.file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+        }) {
+            return;
+        }
+        let mut next = || crate::ui_fleet::next_presentation_id();
+        match self
+            .show_control
+            .observe_local_native_position(slide, click, click_count, now, &mut next)
+        {
+            Ok(plan) => {
+                self.operator_runtime.pending_intent = None;
+                self.dispatch_navigation_plan(plan);
+                if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
+                    ppt.intent_sent_for = Some((slide, click));
+                    ppt.suppress_until = now;
+                }
+                jlog!(
+                    "[OperatorRuntime] NATIVE_NAV_TELEMETRY_ECHO_SUPPRESSED slide={slide} click={click:?} count={click_count:?}"
+                );
+            }
+            Err(error) => {
+                jlog!(
+                    "[OperatorRuntime] NATIVE_NAV_ECHO_REJECTED slide={slide} reason={error}"
+                );
+            }
+        }
     }
 
     fn operator_runtime_apply_ppt_outcome(&mut self, outcome: PptPumpOutcome) {
@@ -5067,6 +5409,27 @@ fn operator_video_control(video: &mut OperatorVideo, control: VideoControl) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn physical_arrow_edge_ignores_hold_and_detects_new_press() {
+        assert_eq!(
+            physical_arrow_edge(false, true, (false, false)).0,
+            Some(ppt::NavAction::Next)
+        );
+        assert_eq!(
+            physical_arrow_edge(false, true, (false, true)).0,
+            None,
+            "удержание и автоповтор не создают новую команду"
+        );
+        assert_eq!(
+            physical_arrow_edge(true, false, (false, false)).0,
+            Some(ppt::NavAction::Previous)
+        );
+        assert_eq!(
+            physical_arrow_edge(false, true, (false, false)).1,
+            (false, true)
+        );
+    }
+
     fn ppt_flow(slide: u32, click: i32, count: Option<i32>) -> OperatorPpt {
         OperatorPpt {
             gen: 1,
@@ -5099,6 +5462,7 @@ mod tests {
             blocked_notice_at: None,
             blocked_position: None,
             intent_sent_for: None,
+        native_action_inflight: None,
         }
     }
 

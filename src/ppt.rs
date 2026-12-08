@@ -66,6 +66,13 @@ pub(crate) enum NextStepDecision {
     Hold,
 }
 
+/// 6.6.4: явное последовательное действие Native PowerPoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavAction {
+    Next,
+    Previous,
+}
+
 pub(crate) fn next_step_decision(
     last_slide: bool,
     click_index: Option<i32>,
@@ -156,6 +163,13 @@ pub enum PptEvent {
     /// это не ошибка COM и не выполненный шаг.
     NextCompleted {
         request_id: u64,
+        executed: bool,
+        result: Result<(), String>
+    },
+    /// 6.6.4: прямое действие Native PowerPoint завершилось в COM-потоке.
+    NativeActionCompleted {
+        request_id: u64,
+        action: NavAction,
         executed: bool,
         result: Result<(), String>
     },
@@ -455,6 +469,8 @@ enum Req {
     /// `expected_steps > 0` разрешает один шаг на последнем слайде при
     /// временном ClickCount=0, не снимая защиту от выхода из показа.
     NextChecked { gen: u64, request_id: u64, expected_steps: u32 },
+    /// 6.6.4: одно прямое действие Native PowerPoint без ClickIndex.
+    NativeAction { gen: u64, request_id: u64, action: NavAction },
     Prev,
     /// Перейти к слайду (с единицы).
     Goto(usize),
@@ -565,6 +581,25 @@ extern "system" {
     fn BringWindowToTop(hwnd: isize) -> i32;
     fn ShowWindow(hwnd: isize, command: i32) -> i32;
     fn SetActiveWindow(hwnd: isize) -> isize;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+}
+
+/// 6.6.4: минимальное чтение физической стрелки без hook и без перехвата.
+/// Вызывать только после подтверждения фокуса управляемого окна PowerPoint.
+pub fn navigation_arrow_down(action: NavAction) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let vk = match action {
+            NavAction::Next => 0x27,     // VK_RIGHT
+            NavAction::Previous => 0x25, // VK_LEFT
+        };
+        (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -2586,6 +2621,8 @@ pub struct Host {
     pub(crate) test_reveal_ok: AtomicBool,
     #[cfg(test)]
     pub(crate) test_next_checked_ok: AtomicBool,
+    #[cfg(test)]
+    pub(crate) test_native_action_ok: AtomicBool,
 }
 
 /// Состояние управляемого COM-документа. `Unknown` принципиально не считается
@@ -3476,6 +3513,8 @@ impl Host {
             test_reveal_ok: AtomicBool::new(false),
             #[cfg(test)]
             test_next_checked_ok: AtomicBool::new(false),
+            #[cfg(test)]
+            test_native_action_ok: AtomicBool::new(false),
         }
     }
 
@@ -3710,6 +3749,34 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn test_allow_next_checked(&self) {
         self.test_next_checked_ok.store(true, Ordering::SeqCst);
+    }
+
+    /// 6.6.4: направить одно последовательное действие конкретному показу.
+    /// `Ok(())` — только постановка в priority-канал; результат придёт событием
+    /// `NativeActionCompleted`.
+    pub fn native_action(
+        &self,
+        gen: u64,
+        request_id: u64,
+        action: NavAction
+    ) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже закрыт или заменён".into());
+        }
+        #[cfg(test)]
+        if self.test_native_action_ok.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.post_priority_checked(Req::NativeAction {
+            gen,
+            request_id,
+            action,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_allow_native_action(&self) {
+        self.test_native_action_ok.store(true, Ordering::SeqCst);
     }
 
     pub fn prev(&self) {
@@ -5155,6 +5222,57 @@ mod bridge {
             );
         }
 
+        /// 6.6.4: одно прямое действие Native PowerPoint. Для Next используется
+        /// существующая защита последнего слайда; ClickIndex не требуется.
+        fn native_action_command(
+            &mut self,
+            gen: u64,
+            request_id: u64,
+            action: super::NavAction
+        ) {
+            let received = Instant::now();
+            let host_current = self.ctx.current.load(Ordering::SeqCst);
+            self.last_next_executed = None;
+            let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
+                crate::jlog!(
+                    "[PptRuntime] PPT_NATIVE_ACTION_STALE gen={gen} request={request_id} sid={} current={host_current}",
+                    self.sid
+                );
+                Err("устаревший запрос Native-действия".to_string())
+            } else if let Some(win) = self.win.clone() {
+                self.command_inner(
+                    &win,
+                    Some(Req::NativeAction {
+                        gen,
+                        request_id,
+                        action,
+                    }),
+                )
+                .map_err(|error| error.message())
+            } else {
+                Err("показ PowerPoint не активен".to_string())
+            };
+            let executed = match action {
+                super::NavAction::Next => self.last_next_executed.unwrap_or(false),
+                super::NavAction::Previous => result.is_ok(),
+            };
+            self.last_next_executed = None;
+            let ok = result.is_ok();
+            self.emit_for(
+                gen,
+                PptEvent::NativeActionCompleted {
+                    request_id,
+                    action,
+                    executed,
+                    result,
+                },
+            );
+            crate::jlog!(
+                "[PptRuntime] PPT_NATIVE_ACTION_COMPLETED gen={gen} request={request_id} action={action:?} executed={executed} ok={ok} elapsed_ms={}",
+                received.elapsed().as_millis()
+            );
+        }
+
         /// Чтение метаданных анимаций соседнего слайда через объектную модель
         /// уже открытого документа. Никаких `GotoSlide`, `Run`, `Activate` или
         /// изменения видимости; используется существующий COM worker.
@@ -5659,6 +5777,11 @@ mod bridge {
                 Req::NextChecked { gen, request_id, expected_steps } => {
                     self.next_checked_command(gen, request_id, expected_steps)
                 }
+                Req::NativeAction {
+                    gen,
+                    request_id,
+                    action,
+                } => self.native_action_command(gen, request_id, action),
                 Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
                 Req::GotoClickChecked { gen, request_id, slide, click, absolute } => {
                     self.goto_click_checked(gen, request_id, slide, click, absolute)
@@ -6764,6 +6887,7 @@ mod bridge {
             let kind = match &req {
                 Some(Req::Next) => "next",
                 Some(Req::NextChecked { .. }) => "next_checked",
+                Some(Req::NativeAction { .. }) => "native_action",
                 Some(Req::Prev) => "prev",
                 Some(Req::Goto(_)) => "goto",
                 Some(Req::GotoClick { .. }) => "goto_click",
@@ -6773,7 +6897,13 @@ mod bridge {
             };
             let navigation = matches!(
                 kind,
-                "next" | "next_checked" | "prev" | "goto" | "goto_click" | "goto_click_absolute"
+                "next"
+                    | "next_checked"
+                    | "native_action"
+                    | "prev"
+                    | "goto"
+                    | "goto_click"
+                    | "goto_click_absolute"
             );
             let transition_started = Instant::now();
             match &req {
@@ -6783,6 +6913,12 @@ mod bridge {
                 Some(Req::NextChecked { expected_steps, .. }) => {
                     self.next_sequential(&view, *expected_steps)?;
                 }
+                Some(Req::NativeAction { action, .. }) => match action {
+                    super::NavAction::Next => self.next_sequential(&view, 0)?,
+                    super::NavAction::Previous => {
+                        view.call("Previous", &[])?;
+                    }
+                },
                 Some(Req::Prev) => {
                     view.call("Previous", &[])?;
                 }

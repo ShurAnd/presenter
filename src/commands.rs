@@ -1822,6 +1822,7 @@ impl App {
                                 | ppt::PptEvent::VisibilityConfirmed { .. }
                                 | ppt::PptEvent::GotoCompleted { .. }
                                 | ppt::PptEvent::NextCompleted { .. }
+                                | ppt::PptEvent::NativeActionCompleted { .. }
                                 | ppt::PptEvent::AnimationMetadata { .. }
                         );
                         match ev {
@@ -2046,6 +2047,11 @@ impl App {
                             ppt::PptEvent::NextCompleted { request_id, .. } => {
                                 jlog!(
                                     "[PptRuntime] PPT_NAV_NEXT_STALE gen={gen} request={request_id} reason=no_operator_runtime"
+                                );
+                            }
+                            ppt::PptEvent::NativeActionCompleted { request_id, action, .. } => {
+                                jlog!(
+                                    "[PptRuntime] NATIVE_NAV_ACTION_STALE gen={gen} request={request_id} action={action:?} reason=no_operator_runtime"
                                 );
                             }
                             ppt::PptEvent::AnimationMetadata {

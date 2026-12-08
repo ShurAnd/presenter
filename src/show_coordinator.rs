@@ -384,6 +384,8 @@ pub struct Participant {
     /// 7.6.4.4: Agent понимает абсолютный `GoToClick` без последовательных
     /// Next/Previous. Старые Agent получают безопасный последовательный fallback.
     pub absolute_click: bool,
+    /// 6.6.4: Agent принимает прямое Native-действие Next/Previous.
+    pub native_action: bool,
     /// 6.7.3: поддерживает управление встроенным медиа Native PowerPoint.
     pub embedded_media: bool,
     /// Подтверждённый список медиа текущего слайда; None — недоступен.
@@ -436,6 +438,7 @@ impl Participant {
             current_click_count: None,
             animation_sync: false,
             absolute_click: false,
+            native_action: false,
             embedded_media: false,
             current_media: None,
             total_slides: None,
@@ -670,6 +673,15 @@ pub struct OpenCommand {
 }
 
 #[derive(Clone, Debug)]
+pub struct NativeActionCommand {
+    pub agent_id: String,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub operation_id: u64,
+    pub action: crate::fleet::protocol::NativeAction
+}
+
+#[derive(Clone, Debug)]
 pub struct VideoGroupCommand {
     pub agent_id: String,
     pub session_id: u64,
@@ -792,6 +804,16 @@ pub struct VideoSeekView {
 }
 
 #[derive(Clone, Debug)]
+pub struct NativeActionTracking {
+    pub action: crate::fleet::protocol::NativeAction,
+    pub operation_id: u64,
+    pub authority_agent: String,
+    pub baseline_slide: Option<u32>,
+    pub baseline_click: Option<i32>,
+    pub since: Instant
+}
+
+#[derive(Clone, Debug)]
 pub struct MediaGroupCommand {
     pub agent_id: String,
     pub session_id: u64,
@@ -821,6 +843,8 @@ enum AnimationStepState {
 #[derive(Clone, Debug, Default)]
 pub struct NavigationPlan {
     pub commands: Vec<SlideCommand>,
+    /// 6.6.4: прямые действия Native PowerPoint без ClickIndex.
+    pub native_actions: Vec<NativeActionCommand>,
     /// 6.7.3: команды встроенному медиа Native-участников.
     pub media: Vec<MediaGroupCommand>,
     pub open: Vec<OpenCommand>,
@@ -862,7 +886,10 @@ pub struct ActiveShow {
     /// 6.6.3: последняя групповая/индивидуальная перемотка видео. Состояние
     /// хранится до следующего Seek или смены показа, чтобы UI мог отличить
     /// подтверждение от простого отсутствия ожидания.
-    pub video_seek: Option<VideoSeekState>
+    pub video_seek: Option<VideoSeekState>,
+    /// 6.6.4: последнее прямое действие и Native-участник, по фактической
+    /// позиции которого обновляется цель Raster/UI.
+    pub native_action: Option<NativeActionTracking>
 }
 
 /// Прогнозируемый target_click не может быть больше подтверждённого
@@ -2135,7 +2162,8 @@ impl ShowCoordinator {
             started_at: None,
             closing: false,
             intent_seq: group_id,
-            video_seek: None
+            video_seek: None,
+            native_action: None
         });
         if let Some(agent_id) = preserve {
             let kind = self
@@ -2319,6 +2347,11 @@ impl ShowCoordinator {
                 operation_id,
                 control
             });
+        }
+        if matches!(control, crate::fleet::protocol::VideoControl::Stop) {
+            // Stop завершает актуальное ожидание перемотки: поздний Seek не
+            // должен вернуть ползунок или видео в прежнее состояние.
+            active.video_seek = None;
         }
         if let crate::fleet::protocol::VideoControl::Seek(target) = control {
             if plan.video.is_empty() {
@@ -2952,6 +2985,17 @@ impl ShowCoordinator {
             .and_then(|active| active.participants.get_mut(agent_id))
         {
             participant.absolute_click = supported;
+        }
+    }
+
+    /// 6.6.4: Agent принимает прямое Native-действие без ClickIndex.
+    pub fn update_native_action_capability(&mut self, agent_id: &str, supported: bool) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            participant.native_action = supported;
         }
     }
 
@@ -4364,6 +4408,20 @@ impl ShowCoordinator {
         if active.kind == Some(MaterialKind::PowerPoint) && active.restore_click.is_some() {
             return NavigationAvailability { prev: true, next: true };
         }
+        // 6.6.4: при прямом Native-управлении ClickIndex не является условием
+        // доступности. Последний слайд защищает сам COM-worker, а не блокировка
+        // новой пользовательской команды.
+        if active.kind == Some(MaterialKind::PowerPoint)
+            && active.participants.values().any(|participant| {
+                participant.online
+                    && participant.display_mode == DisplayMode::Native
+                    && participant.slide_sync
+                    && participant.native_action
+                    && participant.phase == PresentationPhase::Shown
+            })
+        {
+            return NavigationAvailability { prev: true, next: true };
+        }
         let (slide, step) = match active.kind {
             Some(MaterialKind::PowerPoint) => match self.animation_step_state() {
                 // `next`/`prev` используют фактический слайд подтверждения,
@@ -4639,6 +4697,132 @@ impl ShowCoordinator {
             return Err(format!("номер {} вне допустимого диапазона", if active.kind == Some(MaterialKind::Pdf) { "страницы" } else { "слайда" }));
         }
         self.change_target(number, false, false, now, next_operation, None)
+    }
+
+    /// 6.6.4: прямое последовательное действие Native PowerPoint. Цель по
+    /// ClickIndex не вычисляется; Agent и локальный операторский PowerPoint
+    /// выполняют штатный Next/Previous самостоятельно.
+    pub fn native_action(
+        &mut self,
+        action: crate::fleet::protocol::NativeAction,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        if self.chairman.is_some() {
+            return Err("управление у председателя; действие не распространяется".into());
+        }
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
+        if active.kind != Some(MaterialKind::PowerPoint) {
+            return Err("прямое Native-действие доступно только PowerPoint".into());
+        }
+        let online_native: Vec<&Participant> = active
+            .participants
+            .values()
+            .filter(|participant| {
+                participant.agent_id != LOCAL_TARGET
+                    && participant.online
+                    && participant.display_mode == DisplayMode::Native
+                    && participant.slide_sync
+            })
+            .collect();
+        if online_native.is_empty()
+            || online_native
+                .iter()
+                .all(|participant| !participant.native_action)
+        {
+            // Группа только из Raster Agent или старых Native Agent: сохраняем
+            // прежний слайдовый маршрут и явно не выдаём его за новую модель.
+            return match action {
+                crate::fleet::protocol::NativeAction::Next => self.next(now, next_operation),
+                crate::fleet::protocol::NativeAction::Previous => self.prev(now, next_operation)
+            };
+        }
+
+        let material_sha = active.material.sha256.clone();
+        let authority = online_native
+            .iter()
+            .find(|participant| {
+                participant.native_action
+                    && participant.phase == PresentationPhase::Shown
+                    && participant.actual_show_id == Some(participant.show_id)
+                    && !participant.locally_closed
+                    && participant.actual_material.as_ref().is_some_and(|file| {
+                        file.sha256.eq_ignore_ascii_case(&material_sha)
+                    })
+            })
+            .map(|participant| {
+                (
+                    participant.agent_id.clone(),
+                    participant.current_position.and_then(ShowPosition::index),
+                    participant.current_click
+                )
+            });
+        let Some((authority_agent, baseline_slide, baseline_click)) = authority else {
+            return Err("Native Agent ещё не подтвердил готовность показа".into());
+        };
+
+        let active = self.active.as_mut().expect("active checked");
+        active.intent_seq = active.intent_seq.saturating_add(1);
+        let mut plan = NavigationPlan::default();
+        let mut skipped = 0usize;
+        for participant in active.participants.values_mut() {
+            if participant.agent_id == LOCAL_TARGET
+                || !participant.online
+                || participant.display_mode != DisplayMode::Native
+                || !participant.slide_sync
+            {
+                continue;
+            }
+            if !participant.native_action {
+                skipped += 1;
+                continue;
+            }
+            if participant.phase != PresentationPhase::Shown
+                || participant.locally_closed
+                || participant.actual_show_id != Some(participant.show_id)
+                || participant
+                    .actual_material
+                    .as_ref()
+                    .is_none_or(|file| !file.sha256.eq_ignore_ascii_case(&material_sha))
+            {
+                skipped += 1;
+                continue;
+            }
+            let operation_id = next_operation();
+            participant.error = None;
+            plan.native_actions.push(NativeActionCommand {
+                agent_id: participant.agent_id.clone(),
+                session_id: participant.session_id,
+                show_id: participant.show_id,
+                operation_id,
+                action
+            });
+        }
+        if plan.native_actions.is_empty() {
+            return Err("нет готовых Native Agent для прямого действия".into());
+        }
+        let authority_operation = plan
+            .native_actions
+            .iter()
+            .find(|command| command.agent_id == authority_agent)
+            .map_or(0, |command| command.operation_id);
+        active.native_action = Some(NativeActionTracking {
+            action,
+            operation_id: authority_operation,
+            authority_agent,
+            baseline_slide,
+            baseline_click,
+            since: now
+        });
+        if skipped > 0 {
+            plan.notice = Some(format!(
+                "Прямое Native-действие пропущено для {skipped} участников без подтверждённой готовности или capability"
+            ));
+        }
+        Ok(plan)
     }
 
     /// Явное локальное действие в операторском PowerPoint, достоверно
@@ -5418,7 +5602,89 @@ impl ShowCoordinator {
         self.on_status_reconciled(agent_id, status, now, &mut || 0)
     }
 
-    pub fn on_status_reconciled(
+    /// 6.6.4: телеметрия локального операторского PowerPoint после явного
+    /// действия обновляет цель группы без обратной команды Native-участникам.
+    /// Raster переключается только при фактической смене слайда.
+    pub fn observe_local_native_position(
+        &mut self,
+        slide: u32,
+        click: Option<i32>,
+        click_count: Option<i32>,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается".into());
+        }
+        if active.kind != Some(MaterialKind::PowerPoint) {
+            return Err("локальная телеметрия относится не к PowerPoint".into());
+        }
+        let old_slide = active.target_slide.index();
+        let changed = old_slide != Some(slide) || active.target_click != click;
+        active.target_slide = ShowPosition::Indexed(slide);
+        active.target_click = click;
+        active.target_click_count = click_count;
+        active.restore_click = None;
+        if changed {
+            active.intent_seq = active.intent_seq.saturating_add(1);
+        }
+        let mut plan = NavigationPlan::default();
+        let material_sha = active.material.sha256.clone();
+        for participant in active.participants.values_mut() {
+            if !participant.online
+                || participant.display_mode != DisplayMode::Raster
+                || participant.phase != PresentationPhase::Shown
+                || participant.actual_show_id != Some(participant.show_id)
+                || participant.locally_closed
+                || participant.current_position == Some(ShowPosition::Indexed(slide))
+                || participant.pending.as_ref().is_some_and(|pending| {
+                    pending.target_slide == slide && pending.error.is_none()
+                })
+            {
+                continue;
+            }
+            if participant
+                .actual_material
+                .as_ref()
+                .is_some_and(|file| !file.sha256.eq_ignore_ascii_case(&material_sha))
+            {
+                continue;
+            }
+            let operation_id = next_operation();
+            participant.pending = Some(PendingSlide {
+                operation_id,
+                target_slide: slide,
+                target_click: None,
+                absolute_click: false,
+                sent: false,
+                accepted: false,
+                deadline: now + RASTER_CONFIRM_TIMEOUT,
+                error: None,
+                force: false
+            });
+            mark_inflight(participant);
+            plan.commands.push(SlideCommand {
+                agent_id: participant.agent_id.clone(),
+                session_id: participant.session_id,
+                show_id: participant.show_id,
+                operation_id,
+                position: ShowPosition::Indexed(slide),
+                click_index: None,
+                absolute_click: false
+            });
+            jlog!(
+                "[ShowCoordinator] NATIVE_NAV_RECOVERY source=local raster={} slide={slide} operation={operation_id}",
+                participant.agent_id
+            );
+        }
+        Ok(plan)
+    }
+
+    /// 6.6.4: прямое действие не строит цель заранее. После подтверждённой
+    /// телеметрии авторитетного Native-участника обновляем цель группы и
+    /// переключаем Raster только при фактической смене слайда.
+    fn native_action_status(
         &mut self,
         agent_id: &str,
         status: &PresentationStatus,
@@ -5426,6 +5692,119 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64
     ) -> NavigationPlan {
         let mut plan = NavigationPlan::default();
+        if let Some(authorized) = self.authorized.get(agent_id) {
+            if *authorized != status.session_id {
+                return plan;
+            }
+        }
+        let Some(active) = self.active.as_mut() else { return plan };
+        if active.kind != Some(MaterialKind::PowerPoint) || active.closing {
+            return plan;
+        }
+        let Some(tracking) = active.native_action.as_ref() else { return plan };
+        if tracking.authority_agent != agent_id
+            || tracking.operation_id == 0
+            || status.operation_id != tracking.operation_id
+            || !status.confirmed
+            || status.phase != PresentationPhase::Shown
+        {
+            return plan;
+        }
+        let (tracking_action, baseline_slide, baseline_click, tracking_since) = (
+            tracking.action,
+            tracking.baseline_slide,
+            tracking.baseline_click,
+            tracking.since,
+        );
+        let Some(participant) = active.participants.get(agent_id) else { return plan };
+        if participant.session_id != status.session_id
+            || status.show_id != participant.show_id
+            || status.state_seq != 0 && participant.state_seq > status.state_seq
+        {
+            return plan;
+        }
+        let material_ok = status.file.as_ref().is_none_or(|file| {
+            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+        });
+        if !material_ok {
+            return plan;
+        }
+        let Some(slide) = status.current_slide else { return plan };
+        let click = status.click_index;
+        let target_changed = active.target_slide != ShowPosition::Indexed(slide)
+            || active.target_click != click;
+        if target_changed {
+            jlog!(
+                "[ShowCoordinator] NATIVE_NAV_TELEMETRY_ECHO authority={agent_id} action={tracking_action:?} baseline={baseline_slide:?}/{baseline_click:?} actual={slide}/{click:?} elapsed_ms={}",
+                now.saturating_duration_since(tracking_since).as_millis()
+            );
+            active.target_slide = ShowPosition::Indexed(slide);
+            active.target_click = click;
+            active.target_click_count = status.click_count;
+            active.restore_click = None;
+            active.intent_seq = active.intent_seq.saturating_add(1);
+        }
+        {
+            let material_sha = active.material.sha256.clone();
+            for participant in active.participants.values_mut() {
+                if !participant.online
+                    || participant.display_mode != DisplayMode::Raster
+                    || participant.phase != PresentationPhase::Shown
+                    || participant.actual_show_id != Some(participant.show_id)
+                    || participant.locally_closed
+                    || participant.current_position == Some(ShowPosition::Indexed(slide))
+                    || participant.pending.as_ref().is_some_and(|pending| {
+                        pending.target_slide == slide && pending.error.is_none()
+                    })
+                {
+                    continue;
+                }
+                if participant
+                    .actual_material
+                    .as_ref()
+                    .is_some_and(|file| !file.sha256.eq_ignore_ascii_case(&material_sha))
+                {
+                    continue;
+                }
+                let operation_id = next_operation();
+                participant.pending = Some(PendingSlide {
+                    operation_id,
+                    target_slide: slide,
+                    target_click: None,
+                    absolute_click: false,
+                    sent: false,
+                    accepted: false,
+                    deadline: now + RASTER_CONFIRM_TIMEOUT,
+                    error: None,
+                    force: false
+                });
+                mark_inflight(participant);
+                plan.commands.push(SlideCommand {
+                    agent_id: participant.agent_id.clone(),
+                    session_id: participant.session_id,
+                    show_id: participant.show_id,
+                    operation_id,
+                    position: ShowPosition::Indexed(slide),
+                    click_index: None,
+                    absolute_click: false
+                });
+                jlog!(
+                    "[ShowCoordinator] NATIVE_NAV_RECOVERY authority={agent_id} raster={} slide={slide} operation={operation_id}",
+                    participant.agent_id
+                );
+            }
+        }
+        plan
+    }
+
+    pub fn on_status_reconciled(
+        &mut self,
+        agent_id: &str,
+        status: &PresentationStatus,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> NavigationPlan {
+        let mut plan = self.native_action_status(agent_id, status, now, next_operation);
         // Статус принимается только от текущей авторизованной сессии. Это
         // отсекает запоздавшие сообщения прежнего соединения.
         if let Some(authorized) = self.authorized.get(agent_id) {
@@ -7922,6 +8301,137 @@ mod tests {
         assert_eq!(plan.close.len(), 1);
         assert_eq!(plan.close[0].agent_id, "b");
         assert!(c.retired().any(|old| old.participant.agent_id == "b"));
+    }
+
+    #[test]
+    fn stage664_native_action_is_not_a_click_target_and_updates_authority() {
+        use crate::fleet::protocol::NativeAction;
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.update_native_action_capability("a", true);
+        c.update_native_action_capability("b", true);
+        let mut shown_a = status(10, 1, 0, 1);
+        shown_a.click_index = Some(1);
+        shown_a.click_count = Some(3);
+        let mut shown_b = status(20, 1, 0, 1);
+        shown_b.click_index = Some(1);
+        shown_b.click_count = Some(3);
+        c.on_status("a", &shown_a, now);
+        c.on_status("b", &shown_b, now);
+        let mut id = 9600;
+        let mut next = || { id += 1; id };
+        let plan = c.native_action(NativeAction::Next, now, &mut next).unwrap();
+        assert_eq!(plan.native_actions.len(), 2);
+        assert!(plan.commands.is_empty(), "Native-действие не строит GotoClick");
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        assert_eq!(c.active().unwrap().target_click, None);
+        let op_a = plan
+            .native_actions
+            .iter()
+            .find(|command| command.agent_id == "a")
+            .unwrap()
+            .operation_id;
+        let op_b = plan
+            .native_actions
+            .iter()
+            .find(|command| command.agent_id == "b")
+            .unwrap()
+            .operation_id;
+        assert_ne!(op_a, op_b);
+
+        // Новое действие с тем же ClickIndex не становится Noop и снова
+        // формирует отдельные команды.
+        let second = c.native_action(NativeAction::Next, now, &mut next).unwrap();
+        assert_eq!(second.native_actions.len(), 2);
+        assert_ne!(second.native_actions[0].operation_id, op_a);
+        assert_ne!(second.native_actions[1].operation_id, op_b);
+
+        // Фактическая телеметрия авторитетного Native-участника обновляет
+        // групповую цель; это не является новой командой.
+        let mut actual = status(10, 2, op_b, 2);
+        actual.operation_id = second
+            .native_actions
+            .iter()
+            .find(|command| command.agent_id == "a")
+            .unwrap()
+            .operation_id;
+        actual.click_index = Some(0);
+        actual.click_count = Some(2);
+        c.on_status("a", &actual, now);
+        assert_eq!(
+            c.active().unwrap().target_slide,
+            ShowPosition::Indexed(2),
+            "цель обновлена по подтверждённой телеметрии"
+        );
+        assert_eq!(c.active().unwrap().target_click, Some(0));
+    }
+
+    #[test]
+    fn stage664_native_action_sequence_keeps_every_intent() {
+        use crate::fleet::protocol::NativeAction;
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        c.update_native_action_capability("a", true);
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        let mut id = 9800;
+        let mut next = || { id += 1; id };
+        let actions = [
+            NativeAction::Next,
+            NativeAction::Next,
+            NativeAction::Previous,
+            NativeAction::Next,
+        ];
+        let mut operations = Vec::new();
+        for action in actions {
+            let plan = c.native_action(action, now, &mut next).unwrap();
+            assert_eq!(plan.native_actions.len(), 1);
+            assert!(plan.commands.is_empty());
+            assert_eq!(plan.native_actions[0].action, action);
+            operations.push(plan.native_actions[0].operation_id);
+        }
+        assert_eq!(operations.len(), 4);
+        assert!(operations.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn stage664_native_action_syncs_raster_only_after_slide_change() {
+        use crate::fleet::protocol::NativeAction;
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(
+            7700,
+            file(),
+            vec![seed("native", 20), seed("raster", 30)]
+        );
+        c.active
+            .as_mut()
+            .unwrap()
+            .participants
+            .get_mut("raster")
+            .unwrap()
+            .display_mode = DisplayMode::Raster;
+        c.update_native_action_capability("native", true);
+        let mut native = status(20, 1, 0, 1);
+        native.click_index = Some(0);
+        native.click_count = Some(3);
+        let mut raster = status(30, 1, 0, 1);
+        raster.display_mode = DisplayMode::Raster;
+        c.on_status("native", &native, now);
+        c.on_status("raster", &raster, now);
+        let mut id = 9700;
+        let mut next = || { id += 1; id };
+        let plan = c.native_action(NativeAction::Next, now, &mut next).unwrap();
+        assert_eq!(plan.native_actions.len(), 1);
+        assert!(plan.commands.is_empty());
+        let op = plan.native_actions[0].operation_id;
+        let mut actual = status(20, 2, op, 2);
+        actual.operation_id = op;
+        actual.click_index = Some(0);
+        actual.click_count = Some(2);
+        let plan = c.on_status("native", &actual, now);
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].agent_id, "raster");
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(2));
     }
 
     #[test]

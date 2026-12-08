@@ -733,6 +733,15 @@ fn video_seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
     Some((position + delta).clamp(0.0, duration))
 }
 
+/// 6.6.4: перемотка, достигающая конца, выполняется существующей командой Stop,
+/// а не Seek в длительность файла.
+fn video_seek_reaches_end(target: f64, duration: f64) -> bool {
+    target.is_finite()
+        && duration.is_finite()
+        && duration > 0.0
+        && target >= duration
+}
+
 fn video_seek_confirmed(
     target: f64,
     from: f64,
@@ -1172,6 +1181,7 @@ impl App {
 
     pub(crate) fn operator_tick(&mut self, now: Instant) {
         self.operator.timer.tick(&self.show_control, now);
+        self.operator_runtime_physical_arrow_tick(now);
         self.operator_video_seek_pending_tick(now);
         self.ppt_close_tick(now);
         let target = self
@@ -3866,15 +3876,35 @@ impl App {
         if !position.is_finite() || position < 0.0 || position > 86_400.0 {
             self.ui.status = "Видео: некорректная позиция перемотки".into();
             self.operator.video_seek_pending = None;
+            jlog!(
+                "[OperatorRuntime] VIDEO_SEEK_PLAN_REJECTED position={position} reason=invalid_position individual={}",
+                agent_id.is_some()
+            );
             return false;
         }
         // Новое намерение заменяет предыдущее ожидание Seek.
         self.operator.video_seek_pending = None;
         let Some((from, duration, sha256)) = self.operator_video_seek_reference() else {
             self.ui.status = "Видео: длительность ещё неизвестна".into();
+            jlog!(
+                "[OperatorRuntime] VIDEO_SEEK_PLAN_REJECTED position={position:.3} reason=duration_or_material_unknown individual={}",
+                agent_id.is_some()
+            );
             return false;
         };
         let target = position.min(duration);
+        if video_seek_reaches_end(target, duration) {
+            // 6.6.4: Seek в длительность файла не создаётся. Используем
+            // существующий маршрут Stop и отменяем ожидание прежней перемотки.
+            self.operator.video_seek_pending = None;
+            let stop_agent = self.show_control.active().is_some().then_some(agent_id).flatten();
+            self.operator_video_control(VideoControl::Stop, stop_agent);
+            jlog!(
+                "[OperatorRuntime] VIDEO_SEEK_END_TO_STOP target={target:.3} duration={duration:.3} individual={}",
+                agent_id.is_some()
+            );
+            return true;
+        }
         if self.show_control.active().is_some() {
             let local_matches = self
                 .show_control
@@ -3919,6 +3949,10 @@ impl App {
             );
             true
         } else {
+            self.ui.status = "Видео: локальный плеер недоступен для перемотки".into();
+            jlog!(
+                "[OperatorRuntime] VIDEO_SEEK_PLAN_REJECTED target={target:.3} reason=local_runtime_unavailable individual=false"
+            );
             false
         }
     }
@@ -5080,8 +5114,8 @@ impl App {
             });
         }
         match action {
-            Some(OperatorNav::Prev) => self.show_prev(),
-            Some(OperatorNav::Next) => self.show_next(),
+            Some(OperatorNav::Prev) => self.presentation_prev(),
+            Some(OperatorNav::Next) => self.presentation_next(),
             Some(OperatorNav::First) => self.show_go_to(1),
             Some(OperatorNav::Last) => self.show_go_to_last(),
             None => {}
@@ -6444,6 +6478,11 @@ mod tests {
         assert_eq!(video_seek_target(95.0, 10.0, 100.0), Some(100.0));
         assert_eq!(video_seek_target(f64::NAN, 1.0, 100.0), None);
         assert_eq!(video_seek_target(1.0, 1.0, 0.0), None);
+        assert!(video_seek_reaches_end(80.0, 80.0));
+        assert!(video_seek_reaches_end(100.0, 80.0));
+        assert!(!video_seek_reaches_end(79.9, 80.0));
+        assert!(!video_seek_reaches_end(0.0, 80.0));
+        assert!(!video_seek_reaches_end(80.0, f64::NAN));
         assert!(video_seek_confirmed(
             90.0,
             20.0,
@@ -6578,6 +6617,58 @@ mod tests {
             app.ui.status.contains("не отправлена") || app.ui.status.contains("Fleet"),
             "диагностика должна называть причину: {}",
             app.ui.status
+        );
+    }
+
+    #[test]
+    fn presentation_next_uses_native_action_without_precomputing_click_target() {
+        let mut app = app();
+        let handles = start_group(&mut app, &["agent-a", "agent-b"]);
+        for (agent, show) in &handles {
+            send_status(
+                &mut app,
+                agent,
+                *show,
+                1,
+                PresentationPhase::Shown,
+                Some(1),
+                Some(10),
+                Instant::now(),
+            );
+            app.show_control.update_native_action_capability(agent, true);
+        }
+        let before = app.show_control.active().unwrap().target_slide;
+        app.presentation_next();
+        assert_eq!(
+            app.show_control.active().unwrap().target_slide,
+            before,
+            "прямое действие не меняет цель до фактической телеметрии"
+        );
+        assert!(
+            app.ui.status.contains("Native") || app.ui.status.contains("Fleet"),
+            "ошибка отправки относится к прямому действию: {}",
+            app.ui.status
+        );
+    }
+
+    #[test]
+    fn video_seek_to_end_uses_stop_route_and_cancels_pending_seek() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a"]);
+        let (agent, show) = &handles[0];
+        send_video_status(&mut app, agent, *show, 1, VideoPhase::Playing, Some(false));
+        app.show_control.update_video_seek_capability(agent, true);
+        app.operator.video_seek_pending = Some(VideoSeekPending {
+            target: 9.0,
+            from: 2.0,
+            sha256: SHA.into(),
+            since: Instant::now(),
+        });
+        assert!(app.operator_video_seek_absolute(10.0, None));
+        assert!(app.operator.video_seek_pending.is_none());
+        assert!(
+            app.show_control.video_seek_state().is_none(),
+            "Stop отменяет ожидание прежнего Seek"
         );
     }
 

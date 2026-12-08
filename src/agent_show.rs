@@ -82,6 +82,8 @@ struct AgentPresentation {
     /// Последняя именно перемотка. Pause/Resume/Mute её не перезаписывают,
     /// поэтому подтверждение Seek не теряется из-за соседней команды.
     video_seek_operation: u64,
+    /// 6.6.4: монотонная защита прямых Native-действий.
+    native_action_last_operation: u64,
     /// Ошибка открытия/закрытия. Показ с ошибкой не освобождает файл до
     /// подтверждённого `Closed`.
     failure: Option<String>,
@@ -124,6 +126,7 @@ impl AgentPresentation {
             video_last_operation: 0,
             video_applied_operation: 0,
             video_seek_operation: 0,
+            native_action_last_operation: 0,
             failure: None,
         }
     }
@@ -389,6 +392,9 @@ pub(crate) struct AgentShow {
     /// 6.6.3: команда видео, пришедшая до готовности VideoRuntime. Хранится
     /// только последнее намерение и только ограниченное время.
     pending_video_command: Option<PendingVideoCommand>,
+    /// 6.6.4: Mute хранится отдельно от Start/Seek, чтобы ранние независимые
+    /// намерения не заменяли друг друга.
+    pending_video_mute: Option<PendingVideoCommand>,
     /// Последняя опубликованная позиция и время публикации. Нужны для
     /// ограниченной телеметрии без спама сетью.
     video_position_published: Option<f64>,
@@ -422,6 +428,8 @@ pub(crate) struct AgentShow {
     /// Controller operation_id, чтобы поздний GotoCompleted одного шага не
     /// подтвердил следующий шаг последовательности.
     goto_request_seq: u64,
+    /// 6.6.4: подтверждение прямого Native-действия текущего поколения.
+    native_action_inflight: Option<(u64, u64)>,
     status: PresentationStatus,
     dirty: bool,
     stopping: bool,
@@ -988,6 +996,7 @@ impl AgentShow {
             raster: None,
             video: None,
             pending_video_command: None,
+            pending_video_mute: None,
             video_position_published: None,
             video_position_published_at: Instant::now(),
             rx,
@@ -1006,6 +1015,7 @@ impl AgentShow {
             releases: Vec::new(),
             com_seq: 0,
             goto_request_seq: 0,
+            native_action_inflight: None,
             status: PresentationStatus::idle(),
             dirty: true,
             stopping: false,
@@ -1187,6 +1197,11 @@ impl AgentShow {
                 absolute,
                 agent
             ),
+            PresentationCommand::NativeAction {
+                operation_id,
+                show_id,
+                action
+            } => self.native_action(session_id, operation_id, show_id, action, agent),
             PresentationCommand::MediaControl {
                 operation_id,
                 show_id,
@@ -1344,8 +1359,18 @@ impl AgentShow {
             );
             return;
         }
-        // Более новая команда отменяет не применённое раннее намерение.
-        if self
+        let is_mute = matches!(control, crate::fleet::protocol::VideoControl::SetMuted(_));
+        // Более новая команда отменяет не применённое раннее намерение того же
+        // вида. Mute и Start/Seek хранятся раздельно и не вытесняют друг друга.
+        if is_mute {
+            if self
+                .pending_video_mute
+                .as_ref()
+                .is_some_and(|pending| pending.operation_id < operation_id)
+            {
+                self.pending_video_mute = None;
+            }
+        } else if self
             .pending_video_command
             .as_ref()
             .is_some_and(|pending| pending.operation_id < operation_id)
@@ -1375,18 +1400,23 @@ impl AgentShow {
         // вслепую: сохраняется одно последнее ограниченное намерение.
         if runtime_state.is_none() || runtime_state == Some(agent_video::VideoRuntimeState::Preparing) {
             self.current.as_mut().expect("current checked").video_last_operation = operation_id;
-            self.pending_video_command = Some(PendingVideoCommand {
+            let pending = PendingVideoCommand {
                 operation_id,
                 show_id,
                 control,
                 deadline: Instant::now() + VIDEO_COMMAND_WAIT,
-            });
+            };
+            if is_mute {
+                self.pending_video_mute = Some(pending);
+            } else {
+                self.pending_video_command = Some(pending);
+            }
             self.status.operation_id = operation_id;
             self.status.show_id = show_id;
             self.status.error = None;
             self.dirty = true;
             jlog!(
-                "[AgentShow] VIDEO_COMMAND_PENDING operation={operation_id} show={show_id} control={control:?} state={runtime_state:?}"
+                "[AgentShow] VIDEO_COMMAND_PENDING operation={operation_id} show={show_id} control={control:?} state={runtime_state:?} independent_mute={is_mute}"
             );
             return;
         }
@@ -1559,6 +1589,73 @@ impl AgentShow {
         );
     }
 
+    /// 6.6.4: прямое последовательное действие Native PowerPoint. Не строится
+    /// цель по ClickIndex и не выполняется абсолютный переход.
+    fn native_action(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        action: crate::fleet::protocol::NativeAction,
+        agent: &AgentHandle
+    ) {
+        let Some(current) = self
+            .current
+            .as_ref()
+            .filter(|current| current.show_id == show_id && !current.closing)
+        else {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "команда не относится к активному показу".into()
+            );
+            return;
+        };
+        if current.kind != MaterialKind::PowerPoint
+            || current.display_mode != DisplayMode::Native
+        {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "прямое действие доступно только Native PowerPoint".into()
+            );
+            return;
+        }
+        if operation_id == 0 || operation_id <= current.native_action_last_operation {
+            jlog!(
+                "[AgentShow] NATIVE_NAV_DUPLICATE_IGNORED operation={operation_id} last={} show={show_id}",
+                current.native_action_last_operation
+            );
+            return;
+        }
+        let gen = current.com_gen;
+        let request_id = self.next_goto_request_id();
+        let nav = match action {
+            crate::fleet::protocol::NativeAction::Next => ppt::NavAction::Next,
+            crate::fleet::protocol::NativeAction::Previous => ppt::NavAction::Previous,
+        };
+        match self.host.native_action(gen, request_id, nav) {
+            Ok(()) => {
+                if let Some(current) = self.current.as_mut() {
+                    current.native_action_last_operation = operation_id;
+                }
+                self.native_action_inflight = Some((request_id, operation_id));
+                self.status.operation_id = operation_id;
+                self.status.show_id = show_id;
+                self.status.error = None;
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] NATIVE_NAV_ACTION_DISPATCHED operation={operation_id} show={show_id} gen={gen} request={request_id} action={action:?}"
+                );
+            }
+            Err(error) => {
+                agent.reject_presentation(session_id, operation_id, show_id, error);
+            }
+        }
+    }
+
     fn go_to_raster(
         &mut self,
         session_id: u64,
@@ -1639,7 +1736,9 @@ impl AgentShow {
         // Новый материал не наследует незавершённую последовательность
         // предыдущего показа и ранние команды прежнего видео.
         self.reset_sequence();
+        self.native_action_inflight = None;
         self.pending_video_command = None;
+        self.pending_video_mute = None;
         self.video_position_published = None;
         // Материал заменяет сцену Agent; фон/таймер/часы больше не являются
         // актуальной целью.
@@ -1700,7 +1799,9 @@ impl AgentShow {
         self.pending_scene_ack = None;
         self.scene_closed_notice = None;
         self.esc_at = None;
+        self.native_action_inflight = None;
         self.pending_video_command = None;
+        self.pending_video_mute = None;
         self.video_position_published = None;
         self.keep_stage_after_close = false;
         self.stage_visible = true;
@@ -2362,6 +2463,7 @@ impl AgentShow {
         let display_mode = current.display_mode;
         if kind == MaterialKind::Video {
             self.pending_video_command = None;
+        self.pending_video_mute = None;
         }
         let need_post = open_started && !current.close_posted;
         if need_post {
@@ -2702,6 +2804,7 @@ impl AgentShow {
         if old.kind == MaterialKind::Video {
             self.video = None;
             self.pending_video_command = None;
+        self.pending_video_mute = None;
             self.video_position_published = None;
         }
         self.resolving = None;
@@ -2906,6 +3009,7 @@ impl AgentShow {
     fn fail_current(&mut self, error: String) {
         let Some(mut current) = self.current.take() else { return };
         self.pending_video_command = None;
+        self.pending_video_mute = None;
         self.video_position_published = None;
         jlog!("[AgentShow] FAILED show={} reason={error}", current.show_id);
         self.resolving = None;
@@ -3286,6 +3390,7 @@ impl AgentShow {
             .map(|current| current.com_gen) else { return };
         let Some(mut runtime) = self.video.take() else {
             self.expire_pending_video_command();
+            self.expire_pending_video_mute();
             return;
         };
         let events = runtime.poll();
@@ -3388,6 +3493,8 @@ impl AgentShow {
         }
         self.publish_video_position_if_due();
         self.expire_pending_video_command();
+        self.expire_pending_video_mute();
+        self.apply_pending_video_mute();
         self.apply_pending_video_command();
     }
 
@@ -3485,6 +3592,69 @@ impl AgentShow {
         }
     }
 
+    /// Ранний Mute не заменяется ранним Start/Seek и применяется первым.
+    fn apply_pending_video_mute(&mut self) {
+        let Some(pending) = self.pending_video_mute.as_ref().cloned() else {
+            return;
+        };
+        let Some(current) = self
+            .current
+            .as_ref()
+            .filter(|current| current.kind == MaterialKind::Video && current.show_id == pending.show_id)
+        else {
+            self.pending_video_mute = None;
+            return;
+        };
+        let Some(state) = self.video.as_ref().map(|video| video.status().state) else {
+            return;
+        };
+        if state == agent_video::VideoRuntimeState::Preparing {
+            return;
+        }
+        self.pending_video_mute = None;
+        let show_id = current.show_id;
+        match self.video_command(Self::map_video_command(pending.control, pending.operation_id)) {
+            Ok(()) => {
+                if let Some(current) = self.current.as_mut() {
+                    current.video_applied_operation = pending.operation_id;
+                }
+                let seek_operation_id = self
+                    .current
+                    .as_ref()
+                    .map_or(0, |current| current.video_seek_operation);
+                self.status.operation_id = pending.operation_id;
+                self.status.show_id = show_id;
+                self.status.error = None;
+                if let Some(video) = self.video.as_ref() {
+                    self.status.video = Some(Self::video_protocol_status(
+                        video.status(),
+                        pending.operation_id,
+                        seek_operation_id,
+                        show_id,
+                    ));
+                }
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] VIDEO_COMMAND_APPLIED operation={} show={} control={:?} source=pending_mute",
+                    pending.operation_id,
+                    show_id,
+                    pending.control
+                );
+            }
+            Err(error) => {
+                self.status.operation_id = pending.operation_id;
+                self.status.error = Some(format!("видео: {error}"));
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] VIDEO_COMMAND_FAILED operation={} show={} control={:?} reason={error}",
+                    pending.operation_id,
+                    show_id,
+                    pending.control
+                );
+            }
+        }
+    }
+
     fn expire_pending_video_command(&mut self) {
         let Some(pending) = self.pending_video_command.as_ref() else {
             return;
@@ -3502,6 +3672,23 @@ impl AgentShow {
         self.dirty = true;
         jlog!(
             "[AgentShow] VIDEO_COMMAND_PENDING_TIMEOUT operation={operation_id} control={control:?}"
+        );
+    }
+
+    fn expire_pending_video_mute(&mut self) {
+        let Some(pending) = self.pending_video_mute.as_ref() else {
+            return;
+        };
+        if Instant::now() < pending.deadline {
+            return;
+        }
+        let operation_id = pending.operation_id;
+        self.pending_video_mute = None;
+        self.status.operation_id = operation_id;
+        self.status.error = Some("видео не успело подготовиться для команды Mute".into());
+        self.dirty = true;
+        jlog!(
+            "[AgentShow] VIDEO_COMMAND_PENDING_TIMEOUT operation={operation_id} control=SetMuted"
         );
     }
 
@@ -3843,6 +4030,15 @@ impl AgentShow {
                 self.goto_completed(gen, request_id, result);
                 return;
             }
+            ppt::PptEvent::NativeActionCompleted {
+                request_id,
+                action,
+                executed,
+                result,
+            } => {
+                self.native_action_completed(gen, request_id, action, executed, result);
+                return;
+            }
             ppt::PptEvent::AnimationMetadata {
                 request_id,
                 slide,
@@ -4019,6 +4215,7 @@ impl AgentShow {
             | ppt::PptEvent::VisibilityConfirmed { .. }
             | ppt::PptEvent::GotoCompleted { .. }
             | ppt::PptEvent::NextCompleted { .. }
+            | ppt::PptEvent::NativeActionCompleted { .. }
             | ppt::PptEvent::AnimationMetadata { .. }
             | ppt::PptEvent::PreviewOpened { .. }
             | ppt::PptEvent::PreviewExported { .. }
@@ -4365,6 +4562,49 @@ impl AgentShow {
     fn next_goto_request_id(&mut self) -> u64 {
         self.goto_request_seq = self.goto_request_seq.wrapping_add(1).max(1);
         self.goto_request_seq
+    }
+
+    fn native_action_completed(
+        &mut self,
+        gen: u64,
+        request_id: u64,
+        action: ppt::NavAction,
+        executed: bool,
+        result: Result<(), String>
+    ) {
+        let Some((pending_request, operation_id)) = self.native_action_inflight else {
+            return;
+        };
+        if pending_request != request_id
+            || self.current.as_ref().is_none_or(|current| current.com_gen != gen)
+        {
+            jlog!(
+                "[AgentShow] NATIVE_NAV_ACTION_COMPLETION_STALE gen={gen} request={request_id} action={action:?}"
+            );
+            return;
+        }
+        self.native_action_inflight = None;
+        match result {
+            Ok(()) if executed => {
+                jlog!(
+                    "[AgentShow] NATIVE_NAV_ACTION_EXECUTED operation={operation_id} gen={gen} request={request_id} action={action:?}"
+                );
+            }
+            Ok(()) => {
+                jlog!(
+                    "[AgentShow] NATIVE_NAV_LAST_SLIDE_PROTECTED operation={operation_id} gen={gen} request={request_id} action={action:?}"
+                );
+                self.status.error = None;
+                self.dirty = true;
+            }
+            Err(error) => {
+                self.status.error = Some(format!("Native-действие: {error}"));
+                self.dirty = true;
+                jlog!(
+                    "[AgentShow] NATIVE_NAV_ACTION_FAILED operation={operation_id} gen={gen} request={request_id} action={action:?} reason={error}"
+                );
+            }
+        }
     }
 
     fn goto_completed(&mut self, gen: u64, request_id: u64, result: Result<(), String>) {
@@ -5624,6 +5864,67 @@ mod tests {
     }
 
     #[test]
+    fn native_action_command_is_direct_and_deduplicated() {
+        let (events_tx, _events_rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events_tx,
+            Arc::new(|| {}),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("deck.pptx", 'a')));
+        show.current.as_mut().unwrap().phase = PptPhase::Shown;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.host.test_set_current_generation(10);
+        show.host.test_allow_native_action();
+
+        show.native_action(
+            1,
+            5,
+            10,
+            crate::fleet::protocol::NativeAction::Next,
+            &agent,
+        );
+        assert_eq!(show.status.operation_id, 5);
+        assert_eq!(
+            show.current
+                .as_ref()
+                .map(|current| current.native_action_last_operation),
+            Some(5)
+        );
+        assert!(show.native_action_inflight.is_some());
+
+        // Повтор operation_id не создаёт вторую команду.
+        let request = show.native_action_inflight;
+        show.native_action(
+            1,
+            5,
+            10,
+            crate::fleet::protocol::NativeAction::Next,
+            &agent,
+        );
+        assert_eq!(show.native_action_inflight, request);
+
+        show.native_action(
+            1,
+            6,
+            10,
+            crate::fleet::protocol::NativeAction::Previous,
+            &agent,
+        );
+        assert_eq!(show.status.operation_id, 6);
+        assert_eq!(
+            show.current
+                .as_ref()
+                .map(|current| current.native_action_last_operation),
+            Some(6)
+        );
+    }
+
+    #[test]
     fn early_video_command_waits_for_runtime_and_applies_once() {
         let (events_tx, _events_rx) = std::sync::mpsc::sync_channel(8);
         let agent = fleet::agent::start(
@@ -5672,6 +5973,56 @@ mod tests {
             &agent,
         );
         assert_eq!(commands.lock().unwrap().clone(), vec!["start"]);
+    }
+
+    #[test]
+    fn early_mute_and_start_are_independent_intents() {
+        let (events_tx, _events_rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events_tx,
+            Arc::new(|| {}),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        let mut current = current(1, 10, file("clip.mp4", 'a'));
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Preparing;
+        show.video_control(
+            1,
+            5,
+            10,
+            crate::fleet::protocol::VideoControl::SetMuted(true),
+            &agent,
+        );
+        show.video_control(
+            1,
+            6,
+            10,
+            crate::fleet::protocol::VideoControl::Start,
+            &agent,
+        );
+        assert!(show.pending_video_mute.is_some(), "Mute сохранён отдельно");
+        assert!(show.pending_video_command.is_some(), "Start сохранён отдельно");
+
+        let (runtime, events, commands) = agent_video::test_runtime(10, &"a".repeat(64), false);
+        show.video = Some(runtime);
+        events.send(video::VideoEvent::Ready(10.0)).unwrap();
+        show.poll_video();
+        assert_eq!(commands.lock().unwrap().clone(), vec!["mute", "start"]);
+        assert!(show.pending_video_mute.is_none());
+        assert!(show.pending_video_command.is_none());
+        assert_eq!(
+            show.status.video.as_ref().map(|video| video.operation_id),
+            Some(6)
+        );
+        assert_eq!(
+            show.status.video.as_ref().map(|video| video.muted_desired),
+            Some(true)
+        );
     }
 
     #[test]
