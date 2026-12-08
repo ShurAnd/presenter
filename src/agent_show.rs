@@ -1324,6 +1324,9 @@ impl AgentShow {
             crate::fleet::protocol::VideoControl::SetMuted(muted) => {
                 agent_video::VideoCommand::SetMuted(muted)
             }
+            crate::fleet::protocol::VideoControl::Seek(position) => {
+                agent_video::VideoCommand::Seek { operation_id, position }
+            }
         };
         if let Err(error) = self.video_command(command) {
             agent.reject_presentation(session_id, operation_id, show_id, error);
@@ -3254,6 +3257,9 @@ impl AgentShow {
             agent_video::VideoCommand::Stop => video.stop(),
             agent_video::VideoCommand::Restart { operation_id } => video.restart(operation_id),
             agent_video::VideoCommand::SetMuted(muted) => video.set_muted(muted),
+            agent_video::VideoCommand::Seek { operation_id, position } => {
+                video.seek(operation_id, position)
+            }
         }
     }
 

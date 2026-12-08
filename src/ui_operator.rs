@@ -174,6 +174,9 @@ pub(crate) struct OperatorState {
     /// Последняя нормальная геометрия окна оператора (точки egui).
     last_geometry: Option<[f32; 4]>,
     geometry_dirty: bool,
+    /// Ползунок групповой перемотки видео: значение, пока идёт drag.
+    video_seek_value: Option<f64>,
+    video_seek_active: bool,
     titlebar_dark: Option<bool>,
 }
 
@@ -197,6 +200,8 @@ impl Default for OperatorState {
             positioned: false,
             last_geometry: None,
             geometry_dirty: false,
+            video_seek_value: None,
+            video_seek_active: false,
             titlebar_dark: None,
         }
     }
@@ -611,6 +616,7 @@ struct ParticipantView {
     chairman: bool,
     chairman_capable: bool,
     video_chairman_capable: bool,
+    video_seek_capable: bool,
     chairman_candidate: bool,
     error: Option<String>,
     retired: bool,
@@ -691,16 +697,27 @@ fn video_route(group_active: bool, standalone: bool, has_operator_video: bool) -
     }
 }
 
-fn video_seek_allowed(group_active: bool, standalone: bool, phase: VideoPhase) -> bool {
-    !group_active
-        && standalone
-        && !matches!(
-            phase,
-            VideoPhase::Preparing
-                | VideoPhase::Closing
-                | VideoPhase::Closed
-                | VideoPhase::Failed
-        )
+fn video_seek_phase_allowed(phase: VideoPhase) -> bool {
+    matches!(
+        phase,
+        VideoPhase::Ready
+            | VideoPhase::Playing
+            | VideoPhase::Paused
+            | VideoPhase::Stopped
+            | VideoPhase::Ended
+    )
+}
+
+fn video_seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
+    if !position.is_finite()
+        || !delta.is_finite()
+        || !duration.is_finite()
+        || duration <= 0.0
+        || position < 0.0
+    {
+        return None;
+    }
+    Some((position + delta).clamp(0.0, duration))
 }
 
 fn video_space_control(phase: VideoPhase) -> Option<VideoControl> {
@@ -724,6 +741,7 @@ fn video_control_label(control: VideoControl) -> &'static str {
         VideoControl::Restart => "Restart",
         VideoControl::SetMuted(true) => "Mute",
         VideoControl::SetMuted(false) => "Unmute",
+        VideoControl::Seek(_) => "Seek",
     }
 }
 
@@ -805,8 +823,45 @@ fn video_can_stop(group: &GroupView) -> bool {
         })
 }
 
-fn video_can_restart(group: &GroupView) -> bool {
+fn video_can_seek(group: &GroupView) -> bool {
     !group.closing
+        && group
+            .participants
+            .iter()
+            .any(|participant| !participant.retired && participant.online)
+        && group
+            .participants
+            .iter()
+            .filter(|participant| !participant.retired && participant.online)
+            .all(|participant| participant.video_seek_capable)
+        && group.participants.iter().any(|participant| {
+            participant.online
+                && video_participant_state(participant).is_some_and(video_seek_phase_allowed)
+                && participant
+                    .video
+                    .as_ref()
+                    .and_then(|video| video.duration)
+                    .is_some_and(|duration| duration.is_finite() && duration > 0.0)
+        })
+}
+
+/// Опорная позиция/длительность для ползунка: первый онлайн-участник с
+/// известной длительностью. Точная синхронизация после Seek не обещается.
+fn video_seek_reference(group: &GroupView) -> Option<(f64, f64)> {
+    group
+        .participants
+        .iter()
+        .filter(|participant| !participant.retired && participant.online)
+        .filter_map(|participant| {
+            let video = participant.video.as_ref()?;
+            let duration = video.duration.filter(|value| value.is_finite() && *value > 0.0)?;
+            let position = video.position.unwrap_or(0.0).clamp(0.0, duration);
+            Some((position, duration))
+        })
+        .next()
+}
+
+fn video_can_restart(group: &GroupView) -> bool {    !group.closing
         && group.participants.iter().any(|participant| {
             participant.online
                 && matches!(
@@ -1084,41 +1139,40 @@ impl App {
         {
             self.ui.selected = None;
         }
-        // Без активной группы выбор в списке определяет только локальный
-        // просмотр миниатюр. Позиция действующей группы этим не меняется.
-        if self.show_control.active().is_none() {
-            if let Some(id) = self.ui.selected {
-                let supported = self
+        // Выбор в списке всегда определяет материал ленты. Активная группа
+        // задаёт только цель навигации и не должна блокировать просмотр
+        // миниатюр другого материала.
+        if let Some(id) = self.ui.selected {
+            let supported = self
+                .session
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
+                .is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        crate::material::MaterialKind::PowerPoint
+                            | crate::material::MaterialKind::Pdf
+                            | crate::material::MaterialKind::Image
+                    )
+                });
+            if supported && self.preview_selected != Some(id) {
+                self.preview_select_item(id);
+                self.operator.scroll_target = Some(1);
+            } else if !supported
+                && self
                     .session
                     .items
                     .iter()
                     .find(|item| item.id == id)
                     .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
-                    .is_some_and(|kind| {
-                        matches!(
-                            kind,
-                            crate::material::MaterialKind::PowerPoint
-                                | crate::material::MaterialKind::Pdf
-                                | crate::material::MaterialKind::Image
-                        )
-                    });
-                if supported && self.preview_selected != Some(id) {
-                    self.preview_select_item(id);
-                    self.operator.scroll_target = Some(1);
-                } else if !supported
-                    && self
-                        .session
-                        .items
-                        .iter()
-                        .find(|item| item.id == id)
-                        .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
-                        == Some(crate::material::MaterialKind::Video)
-                {
-                    // Видео не использует PreviewEngine: старые миниатюры
-                    // PPTX/PDF не должны оставаться под новым материалом.
-                    self.preview_clear_selection();
-                    self.operator.scroll_target = Some(1);
-                }
+                    == Some(crate::material::MaterialKind::Video)
+            {
+                // Видео не использует PreviewEngine: старые миниатюры
+                // PPTX/PDF не должны оставаться под новым материалом.
+                self.preview_clear_selection();
+                self.operator.scroll_target = Some(1);
             }
         }
     }
@@ -1199,6 +1253,7 @@ impl App {
                 chairman: chairman_id.as_deref() == Some(participant.agent_id.as_str()),
                 chairman_capable: participant.chairman_control,
                 video_chairman_capable: participant.chairman_video,
+                video_seek_capable: participant.video_seek,
                 chairman_candidate: candidate_id.as_deref()
                     == Some(participant.agent_id.as_str()),
                 error,
@@ -1251,6 +1306,7 @@ impl App {
                     chairman: false,
                     chairman_capable: p.chairman_control,
                     video_chairman_capable: p.chairman_video,
+                    video_seek_capable: p.video_seek,
                     chairman_candidate: false,
                     error: p
                         .pending
@@ -2717,17 +2773,19 @@ impl App {
                                 | crate::material::MaterialKind::Image
                         )
                     });
-                if supported && self.show_control.active().is_none() {
+                if supported {
+                    // Активная группа не мешает выбрать другой материал для
+                    // ленты миниатюр. Клик по миниатюре при этом не отправляет
+                    // группе слайд чужой презентации.
                     self.preview_select_item(id);
                     self.operator.scroll_target = Some(1);
-                } else if self.show_control.active().is_none()
-                    && self
-                        .session
-                        .items
-                        .iter()
-                        .find(|item| item.id == id)
-                        .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
-                        == Some(crate::material::MaterialKind::Video)
+                } else if self
+                    .session
+                    .items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
+                    == Some(crate::material::MaterialKind::Video)
                 {
                     self.preview_clear_selection();
                     self.operator.scroll_target = Some(1);
@@ -3742,12 +3800,49 @@ impl App {
             });
     }
 
+    /// Абсолютная перемотка: групповая цель одна для всех Agent, локальный
+    /// операторский плеер получает ту же позицию, если показывает этот материал.
+    pub(crate) fn operator_video_seek_absolute(
+        &mut self,
+        position: f64,
+        agent_id: Option<&str>,
+    ) -> bool {
+        if !position.is_finite() || position < 0.0 || position > 86_400.0 {
+            self.ui.status = "Видео: некорректная позиция перемотки".into();
+            return false;
+        }
+        if self.show_control.active().is_some() {
+            let local_matches = self
+                .show_control
+                .active()
+                .and_then(|active| {
+                    self.operator_runtime.material.as_ref().map(|material| {
+                        material.kind == crate::material::MaterialKind::Video
+                            && material
+                                .file
+                                .sha256
+                                .eq_ignore_ascii_case(&active.material.sha256)
+                    })
+                })
+                .unwrap_or(false);
+            if let Err(error) = self.fleet_video_seek(position, agent_id) {
+                self.ui.status = error;
+                return false;
+            }
+            if local_matches {
+                self.operator_runtime_video_seek_to(position);
+            }
+            true
+        } else {
+            self.operator_runtime_video_seek_to(position)
+        }
+    }
+
     pub(crate) fn operator_video_control(
         &mut self,
         control: VideoControl,
         agent_id: Option<&str>
-    ) {
-        // C. Самостоятельный показ: Fleet не требуется и не должен быть
+    ) {        // C. Самостоятельный показ: Fleet не требуется и не должен быть
         // обязательным предварительным условием локальной команды.
         if agent_id.is_none()
             && video_route(
@@ -3770,34 +3865,66 @@ impl App {
         }
     }
 
+    fn operator_runtime_video_seek_to(&mut self, position: f64) -> bool {
+        let Some(video) = self.operator_runtime.video.as_ref() else {
+            return false;
+        };
+        if !video_seek_phase_allowed(video.phase) {
+            return false;
+        }
+        let target = video
+            .duration
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+            .map_or(position, |duration| position.min(duration));
+        if !target.is_finite() || target < 0.0 {
+            return false;
+        }
+        video.player.seek_to(target);
+        jlog!(
+            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_TO position={target:.3} phase={:?}",
+            video.phase
+        );
+        true
+    }
+
     /// Одно намерение Space из активного окна/главного Controller. Возвращает
     /// false, если видео ещё не готово или состояние не допускает команду.
-    /// Перемотка standalone-видео на +/-10 с. Групповое видео не перематывается
-    /// локально, чтобы не расходиться с Agent.
+    /// Перемотка вычисляет единую абсолютную цель от текущей позиции и
+    /// отправляет её группе (или локальному standalone-плееру).
     pub(crate) fn operator_video_seek_intent(&mut self, delta: i32, source: &str) -> bool {
         if !self.cfg.keyboard {
             return false;
         }
-        let Some(video) = self.operator_runtime.video.as_ref() else {
+        let (base, duration) = if self.show_control.active().is_some() {
+            let Some(group) = self.operator_group_view() else {
+                return false;
+            };
+            let Some(reference) = video_seek_reference(&group) else {
+                return false;
+            };
+            reference
+        } else {
+            let Some(video) = self.operator_runtime.video.as_ref() else {
+                return false;
+            };
+            if !video_seek_phase_allowed(video.phase) {
+                return false;
+            }
+            let Some(duration) = video
+                .duration
+                .filter(|duration| duration.is_finite() && *duration > 0.0)
+            else {
+                return false;
+            };
+            (video.position.unwrap_or(0.0).clamp(0.0, duration), duration)
+        };
+        let Some(target) = video_seek_target(base, f64::from(delta), duration) else {
             return false;
         };
-        if !video_seek_allowed(
-            self.show_control.active().is_some(),
-            self.operator_runtime.standalone,
-            video.phase,
-        ) {
-            return false;
-        }
-        let position = video.position;
-        video.player.seek(f64::from(delta));
         jlog!(
-            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_REQUESTED source={source} delta={delta} position={position:?} phase={:?}",
-            video.phase
+            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_REQUESTED source={source} delta={delta} position={base:.3} target={target:.3} duration={duration:.3}"
         );
-        jlog!(
-            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_ROUTED context=standalone delta={delta}"
-        );
-        true
+        self.operator_video_seek_absolute(target, None)
     }
 
     pub(crate) fn operator_video_space_intent(&mut self, source: &str) -> bool {
@@ -3956,6 +4083,40 @@ impl App {
         });
         if let Some(control) = command {
             self.operator_video_control(control, None);
+        }
+        if let Some((position, duration)) = video_seek_reference(group) {
+            let enabled = video_can_seek(group);
+            let mut value = if self.operator.video_seek_active {
+                self.operator.video_seek_value.unwrap_or(position)
+            } else {
+                position
+            };
+            let mut seek_target = None;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Перемотка").size(9.5).color(ui_muted()));
+                let response = ui.add_enabled(
+                    enabled,
+                    egui::Slider::new(&mut value, 0.0..=duration)
+                        .show_value(true)
+                        .text("с"),
+                );
+                if response.drag_started() || response.dragged() {
+                    self.operator.video_seek_active = true;
+                    self.operator.video_seek_value = Some(value);
+                }
+                if response.drag_stopped() {
+                    seek_target = Some(value);
+                } else if response.changed() && !response.dragged() {
+                    seek_target = Some(value);
+                }
+            });
+            if let Some(target) = seek_target {
+                self.operator.video_seek_active = false;
+                self.operator.video_seek_value = None;
+                self.operator_video_seek_absolute(target, None);
+            } else if !self.operator.video_seek_active {
+                self.operator.video_seek_value = None;
+            }
         }
         ui.add_space(3.0);
         let all_muted = counts.total > 0 && counts.desired_muted == counts.total;
@@ -4647,8 +4808,16 @@ impl App {
         });
         if let Some(slide) = clicked {
             if let Some(group) = group {
-                if !group.closing && group.chairman_name.is_none() {
+                let preview_shows_other = self.preview.material().is_some_and(|material| {
+                    !material.sha256.eq_ignore_ascii_case(&group.sha256)
+                });
+                if !preview_shows_other && !group.closing && group.chairman_name.is_none() {
                     self.show_go_to(slide);
+                } else if preview_shows_other {
+                    // Лента показывает другой материал: клик меняет только
+                    // позицию его предпросмотра, а не слайд демонстрируемой
+                    // презентации A.
+                    self.preview.set_target(slide);
                 }
             } else if self.operator_runtime.standalone {
                 self.show_go_to(slide);
@@ -5129,6 +5298,11 @@ mod tests {
         app.ui.selected = Some(515);
         app.operator_tick(Instant::now());
         assert_eq!(app.ui.selected, Some(515));
+        assert_eq!(
+            app.preview_selected,
+            Some(515),
+            "выбор другого материала обновляет ленту при активной группе"
+        );
         assert_eq!(app.show_control.active().unwrap().group_id, 7);
         assert_eq!(app.show_control.active().unwrap().material.name, NAME);
         assert_eq!(app.show_control.active().unwrap().target_slide, 3);
@@ -5993,19 +6167,29 @@ mod tests {
     }
 
     #[test]
-    fn video_seek_is_standalone_only_and_not_during_preparation() {
-        assert!(video_seek_allowed(false, true, VideoPhase::Playing));
-        assert!(video_seek_allowed(false, true, VideoPhase::Paused));
-        assert!(!video_seek_allowed(true, true, VideoPhase::Playing));
-        assert!(!video_seek_allowed(false, false, VideoPhase::Playing));
+    fn video_seek_is_available_in_supported_phases_and_clamped() {
+        for phase in [
+            VideoPhase::Ready,
+            VideoPhase::Playing,
+            VideoPhase::Paused,
+            VideoPhase::Stopped,
+            VideoPhase::Ended,
+        ] {
+            assert!(video_seek_phase_allowed(phase), "{phase:?}");
+        }
         for phase in [
             VideoPhase::Preparing,
             VideoPhase::Closing,
             VideoPhase::Closed,
             VideoPhase::Failed,
         ] {
-            assert!(!video_seek_allowed(false, true, phase), "{phase:?}");
+            assert!(!video_seek_phase_allowed(phase), "{phase:?}");
         }
+        assert_eq!(video_seek_target(30.0, 60.0, 100.0), Some(90.0));
+        assert_eq!(video_seek_target(5.0, -10.0, 100.0), Some(0.0));
+        assert_eq!(video_seek_target(95.0, 10.0, 100.0), Some(100.0));
+        assert_eq!(video_seek_target(f64::NAN, 1.0, 100.0), None);
+        assert_eq!(video_seek_target(1.0, 1.0, 0.0), None);
     }
 
     #[test]
@@ -6018,6 +6202,34 @@ mod tests {
         assert_eq!(video_space_control(VideoPhase::Ended), Some(VideoControl::Start));
         for phase in [VideoPhase::Closing, VideoPhase::Closed, VideoPhase::Failed] {
             assert_eq!(video_space_control(phase), None, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn group_video_seek_routes_absolute_position_only_with_capability() {
+        let mut app = app();
+        let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
+        for (agent, show) in &handles {
+            send_video_status(&mut app, agent, *show, 1, VideoPhase::Playing, Some(false));
+        }
+        let group = app.operator_group_view().unwrap();
+        assert!(!video_can_seek(&group), "без capability Seek запрещён");
+        for (agent, _) in &handles {
+            app.show_control.update_video_seek_capability(agent, true);
+        }
+        let group = app.operator_group_view().unwrap();
+        assert!(video_can_seek(&group));
+        assert_eq!(video_seek_reference(&group), Some((2.0, 10.0)));
+        assert!(app.operator_video_seek_absolute(7.5, None));
+        for (agent, _) in &handles {
+            assert!(
+                app.show_control
+                    .active()
+                    .and_then(|active| active.participants.get(agent))
+                    .map(|participant| participant.video.last_operation)
+                    .is_some_and(|operation| operation > 0),
+                "Seek отправлен {agent}"
+            );
         }
     }
 

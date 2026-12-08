@@ -1620,6 +1620,13 @@ async fn run_server(
                             let needs_slide_animations = matches!(command, PresentationCommand::GoToClick { .. });
                             let needs_embedded_media = matches!(command, PresentationCommand::MediaControl { .. });
                             let video_control = matches!(command, PresentationCommand::VideoControl { .. });
+                            let video_seek = matches!(
+                                command,
+                                PresentationCommand::VideoControl {
+                                    control: super::protocol::VideoControl::Seek(_),
+                                    ..
+                                }
+                            );
                             let raster_open =
                                 command.display_mode() == crate::material::DisplayMode::Raster;
                             let open_kind = match &command {
@@ -1641,6 +1648,7 @@ async fn run_server(
                                         && (!needs_embedded_media
                                             || rec.capabilities.supports_embedded_media())
                                         && (!video_control || rec.capabilities.supports_video_show())
+                                        && (!video_seek || rec.capabilities.supports_video_seek())
                                         && rec.session_id == current_session
                                 });
                             let rejection = if bound_session == 0 || session.is_none() {
@@ -1656,6 +1664,8 @@ async fn run_server(
                                     "эта сборка Agent не поддерживает удалённый показ этого формата".into()
                                 } else if needs_embedded_media {
                                     "эта сборка Agent не поддерживает управление встроенным медиа".into()
+                                } else if video_seek {
+                                    "эта сборка Agent не поддерживает групповую перемотку видео".into()
                                 } else if needs_slide_animations {
                                     "эта сборка Agent не поддерживает синхронизацию шагов анимации".into()
                                 } else if needs_slide_sync {

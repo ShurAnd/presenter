@@ -56,14 +56,15 @@ pub(crate) enum VideoRuntimeEvent {
 }
 
 #[allow(dead_code)] // сетевой адаптер появится в 6.4.2
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum VideoCommand {
     Start,
     Pause,
     Resume,
     Stop,
     Restart { operation_id: u64 },
-    SetMuted(bool)
+    SetMuted(bool),
+    Seek { operation_id: u64, position: f64 }
 }
 
 /// Последнее абсолютное намерение оператора. Поздние события движка не
@@ -83,6 +84,7 @@ trait VideoBackend: Send {
     fn stop(&self);
     fn restart(&self);
     fn set_muted(&self, muted: bool);
+    fn seek_to(&self, position: f64);
     fn close(&self);
 }
 
@@ -93,6 +95,7 @@ impl VideoBackend for Video {
     fn stop(&self) { Video::stop(self); }
     fn restart(&self) { Video::restart(self); }
     fn set_muted(&self, muted: bool) { Video::set_muted(self, muted); }
+    fn seek_to(&self, position: f64) { Video::seek_to(self, position); }
     fn close(&self) { Video::close(self); }
 }
 
@@ -101,6 +104,7 @@ pub(crate) struct VideoRuntime {
     rx: Option<Receiver<VideoEvent>>,
     status: VideoRuntimeStatus,
     last_restart_operation: Option<u64>,
+    last_seek_operation: Option<u64>,
     muted_pending: Option<bool>,
     /// Последнее абсолютное намерение Start/Resume, Pause или Stop.
     intent: PlayIntent,
@@ -157,6 +161,7 @@ impl VideoRuntime {
                 hwnd: None
             },
             last_restart_operation: None,
+            last_seek_operation: None,
             muted_pending: None,
             intent: PlayIntent::Stop,
             play_pending: false,
@@ -440,8 +445,36 @@ impl VideoRuntime {
         Ok(())
     }
 
-    pub(crate) fn set_muted(&mut self, muted: bool) -> Result<(), String> {
+    /// Абсолютная перемотка. Сохраняет Play/Pause intent, не меняет mute.
+    /// Повтор operation_id не отправляется в движок.
+    pub(crate) fn seek(&mut self, operation_id: u64, position: f64) -> Result<(), String> {
         self.usable()?;
+        if !position.is_finite() || position < 0.0 || position > 86_400.0 {
+            return Err("некорректная позиция перемотки видео".into());
+        }
+        if self.status.state == VideoRuntimeState::Preparing {
+            return Err("видео ещё готовится".into());
+        }
+        if self.closed || self.status.state == VideoRuntimeState::Closing {
+            return Err("видео закрывается".into());
+        }
+        if operation_id != 0 && self.last_seek_operation == Some(operation_id) {
+            return Ok(());
+        }
+        let target = self
+            .status
+            .duration
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+            .map_or(position, |duration| position.min(duration));
+        if operation_id != 0 {
+            self.last_seek_operation = Some(operation_id);
+        }
+        self.correction_pending = false;
+        self.backend()?.seek_to(target);
+        Ok(())
+    }
+
+    pub(crate) fn set_muted(&mut self, muted: bool) -> Result<(), String> {        self.usable()?;
         if self.status.muted_desired == muted
             && (self.status.muted_confirmed == Some(muted) || self.muted_pending == Some(muted))
         {
@@ -507,6 +540,7 @@ impl VideoBackend for AgentTestBackend {
     fn stop(&self) { self.commands.lock().unwrap().push("stop"); }
     fn restart(&self) { self.commands.lock().unwrap().push("restart"); }
     fn set_muted(&self, _: bool) { self.commands.lock().unwrap().push("mute"); }
+    fn seek_to(&self, _: f64) { self.commands.lock().unwrap().push("seek"); }
     fn close(&self) { self.commands.lock().unwrap().push("close"); }
 }
 
@@ -533,7 +567,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq)]
     enum MockCommand {
         Start,
         Pause,
@@ -541,6 +575,7 @@ mod tests {
         Stop,
         Restart,
         SetMuted(bool),
+        Seek(f64),
         Close
     }
 
@@ -561,6 +596,7 @@ mod tests {
         fn stop(&self) { self.push(MockCommand::Stop); }
         fn restart(&self) { self.push(MockCommand::Restart); }
         fn set_muted(&self, muted: bool) { self.push(MockCommand::SetMuted(muted)); }
+        fn seek_to(&self, position: f64) { self.push(MockCommand::Seek(position)); }
         fn close(&self) { self.push(MockCommand::Close); }
     }
 
@@ -676,6 +712,23 @@ mod tests {
         t.runtime.poll();
         t.runtime.resume().unwrap();
         assert_eq!(commands(&t), vec![MockCommand::Start, MockCommand::Pause, MockCommand::Resume]);
+        assert_eq!(t.runtime.status().state, VideoRuntimeState::Playing);
+    }
+
+    #[test]
+    fn absolute_seek_is_clamped_and_duplicate_operation_is_not_reapplied() {
+        let mut t = runtime(false);
+        t.events.send(VideoEvent::Ready(10.0)).unwrap();
+        t.runtime.poll();
+        t.runtime.start().unwrap();
+        t.events.send(VideoEvent::Pos { pos: 2.0, dur: 10.0, playing: true }).unwrap();
+        t.runtime.poll();
+        t.runtime.seek(41, 999.0).unwrap();
+        assert_eq!(commands(&t).last(), Some(&MockCommand::Seek(10.0)));
+        let count = commands(&t).len();
+        t.runtime.seek(41, 5.0).unwrap();
+        assert_eq!(commands(&t).len(), count, "повтор operation_id не перематывает");
+        t.runtime.seek(42, -1.0).unwrap_err();
         assert_eq!(t.runtime.status().state, VideoRuntimeState::Playing);
     }
 

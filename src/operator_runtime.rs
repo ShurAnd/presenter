@@ -245,7 +245,7 @@ pub(crate) struct OperatorVideo {
     hwnd: Option<isize>,
     pub(crate) phase: VideoPhase,
     pub(crate) position: Option<f64>,
-    duration: Option<f64>,
+    pub(crate) duration: Option<f64>,
     desired_after_ready: Option<(VideoPhase, Option<f64>)>,
     pending_control: Option<VideoControl>,
     muted_desired: bool,
@@ -1879,6 +1879,20 @@ impl App {
         }
         self.operator_runtime_poll_ppt(now);
         self.operator_runtime_process_intent(now);
+        // Истечение стабильности локального действия не сопровождается новой
+        // телеметрией PowerPoint. Перепроверяем намерение в существующем tick,
+        // иначе отложенная команда никогда не дойдёт до группы.
+        let stable_due = self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {
+            let observed = ppt.slide.map(|slide| (slide, operator_ppt_click(ppt)));
+            observed.is_some()
+                && ppt.intent_sent_for != observed
+                && now.saturating_duration_since(ppt.observed_since)
+                    >= OPERATOR_LOCAL_INTENT_STABLE
+        });
+        if stable_due {
+            self.operator_runtime_after_ppt_position(now);
+            self.operator_runtime_process_intent(now);
+        }
         self.operator_runtime_follow_group(now);
         self.operator_runtime_follow_video(now);
         if self.operator_runtime.state.is_open() {
@@ -2332,6 +2346,18 @@ impl App {
         }
         self.operator_runtime.standalone_pending.push_back(direction);
         true
+    }
+
+    /// На достигнутой границе убираем только ведущие Next до первой
+    /// Previous/иной команды. Next после Previous может снова стать
+    /// применимым и не должен теряться.
+    fn drop_pending_next_boundary(&mut self) -> usize {
+        let mut removed = 0;
+        while self.operator_runtime.standalone_pending.front() == Some(&1) {
+            self.operator_runtime.standalone_pending.pop_front();
+            removed += 1;
+        }
+        removed
     }
 
     /// Выполнить принятые направления, когда фактическая позиция догнала
@@ -3401,14 +3427,9 @@ impl App {
                 self.operator_runtime.standalone_intent = None;
                 if result.is_ok() && !*executed {
                     // Штатная блокировка последнего слайда: COM Next не
-                    // вызывался. Это не ошибка и не повод ждать прогресс.
-                    // Снимаем только накопленные Next, сохраняя Previous:
-                    // пользователь не должен терять обратное нажатие.
-                    let before = self.operator_runtime.standalone_pending.len();
-                    self.operator_runtime
-                        .standalone_pending
-                        .retain(|direction| *direction != 1);
-                    let cleared = before - self.operator_runtime.standalone_pending.len();
+                    // вызывался. Снимаем только ведущие Next до Previous;
+                    // Next после Previous не удаляем.
+                    let cleared = self.drop_pending_next_boundary();
                     self.operator_runtime.nav_problem = None;
                     jlog!(
                         "[OperatorRuntime] PPT_NAV_NEXT_BLOCKED gen={} request={} slide={} cleared={cleared} executed=false action=hold_last_slide",
@@ -3441,15 +3462,11 @@ impl App {
                             .ppt
                             .as_ref()
                             .and_then(operator_ppt_click_count);
-                        // Признак наблюдаемого прогресса. Успешный COM-вызов
-                        // сам по себе не доказывает, что позиция изменилась, но
-                        // для следующего автоматического шага нужна свежая
-                        // телеметрия, а не повторное использование старой.
+                        // Наблюдаемый прогресс — только смена слайда или
+                        // ClickIndex. Новый seq/ClickCount сами по себе не
+                        // доказывают воспроизведение следующего эффекта.
                         let changed = slide_after != Some(fallback.slide)
-                            || click_after != fallback.click_before
-                            || count_after != fallback.click_count_before
-                            || self.operator_runtime.last_telemetry_seq
-                                > fallback.telemetry_seq_before;
+                            || click_after != fallback.click_before;
                         if changed {
                             self.operator_runtime.animation_conflict_logged = None;
                             self.operator_runtime.nav_problem = None;
@@ -3466,12 +3483,15 @@ impl App {
                                 Some("Шаг анимации не подтверждён");
                         }
                         jlog!(
-                            "[OperatorRuntime] PPT_NAV_NEXT_RESULT_APPLIED gen={} request={} slide={} consumed={consumed} changed={changed} click={:?}/{:?} pending_left={}",
+                            "[OperatorRuntime] PPT_NAV_NEXT_RESULT_APPLIED gen={} request={} slide={} consumed={consumed} changed={changed} before={:?}/{:?} after={:?}/{:?} seq_before={} pending_left={}",
                             self.operator_runtime.generation,
                             fallback.request_id,
                             fallback.slide,
+                            fallback.click_before,
+                            fallback.click_count_before,
                             click_after,
                             count_after,
+                            fallback.telemetry_seq_before,
                             self.operator_runtime.standalone_pending.len()
                         );
                     }
@@ -5022,6 +5042,7 @@ fn operator_video_control(video: &mut OperatorVideo, control: VideoControl) {
         VideoControl::Stop => video.player.stop(),
         VideoControl::Restart => video.player.restart(),
         VideoControl::SetMuted(_) => {}
+        VideoControl::Seek(position) => video.player.seek_to(position),
     }
 }
 
@@ -5553,6 +5574,61 @@ mod tests {
         );
         assert!(!outcome.suppressed);
         assert!(ppt.suppressed.is_some());
+    }
+
+    #[test]
+    fn stable_local_intent_is_processed_without_new_telemetry() {
+        use crate::show_coordinator::ParticipantSeed;
+        let mut app = crate::commands::flow_tests::test_app();
+        app.cfg.operator_show_material = true;
+        let file = FileMeta {
+            sha256: "a".repeat(64),
+            size: 1,
+            name: "deck.pptx".into(),
+        };
+        app.show_control.start(
+            7,
+            file.clone(),
+            vec![ParticipantSeed {
+                agent_id: "agent-a".into(),
+                session_id: 1,
+                show_id: 10,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            }],
+        );
+        let now = Instant::now();
+        let mut flow = ppt_flow(2, 0, Some(2));
+        flow.gen = 50;
+        flow.ready = true;
+        flow.last_observed = Some((2, Some(0)));
+        flow.observed_since = now - OPERATOR_LOCAL_INTENT_STABLE - Duration::from_millis(50);
+        flow.suppress_until = now - Duration::from_millis(1);
+        flow.intent_sent_for = None;
+        app.operator_runtime.material = Some(OperatorMaterial {
+            group_id: 7,
+            standalone: false,
+            kind: MaterialKind::PowerPoint,
+            file,
+            path: PathBuf::from("C:\\deck.pptx"),
+            total_hint: Some(10),
+        });
+        app.operator_runtime.ppt = Some(flow);
+        app.ppt.host.test_set_current_generation(50);
+        app.operator_runtime.state = OperatorRuntimeState::Visible;
+        app.operator_runtime.visibility_confirmed = Some(true);
+        app.operator_runtime.error = None;
+        app.operator_runtime.catch_up = false;
+        app.operator_runtime_tick(now);
+        assert_eq!(
+            app.show_control
+                .active()
+                .and_then(|active| active.target_slide.index()),
+            Some(2),
+            "истечение стабильности без нового Pos распространяет намерение"
+        );
     }
 
     #[test]
@@ -6878,6 +6954,69 @@ mod tests {
         app.operator_runtime_process_standalone_pending(now);
         let calls = drain_backend_calls(&mut app, now);
         assert_eq!(calls, vec![(4, Some(-2))]);
+    }
+
+    #[test]
+    fn blocked_next_drops_only_leading_next_before_previous() {
+        for (input, expected, removed) in [
+            (vec![1, 1, -1, 1], vec![-1, 1], 2),
+            (vec![1, -1, 1], vec![-1, 1], 1),
+            (vec![1, -1, -1, 1], vec![-1, -1, 1], 1),
+            (vec![-1, 1], vec![-1, 1], 0),
+            (vec![1, 1, 1], Vec::<i32>::new(), 3),
+            (Vec::<i32>::new(), Vec::<i32>::new(), 0),
+        ] {
+            let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+            for direction in input {
+                app.operator_runtime.standalone_pending.push_back(direction);
+            }
+            let actual_removed = app.drop_pending_next_boundary();
+            assert_eq!(actual_removed, removed);
+            assert_eq!(
+                app.operator_runtime
+                    .standalone_pending
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                expected,
+                "порядок Next после Previous сохраняется"
+            );
+        }
+    }
+
+    #[test]
+    fn new_telemetry_sequence_alone_is_not_animation_progress() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        let now = Instant::now();
+        app.operator_runtime_process_standalone_pending(now);
+        let fallback = app.operator_runtime.animation_fallback.unwrap();
+        app.operator_runtime.last_telemetry_seq += 1;
+        {
+            let ppt = app.operator_runtime.ppt.as_mut().unwrap();
+            ppt.click = fallback.click_before;
+            ppt.click_count = fallback.click_count_before;
+            ppt.slide = Some(fallback.slide);
+        }
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                executed: true,
+                result: Ok(()),
+            }
+        ));
+        assert_eq!(app.operator_runtime.animation_conflict_logged, Some(5));
+        assert_eq!(
+            app.operator_runtime.nav_problem,
+            Some("Шаг анимации не подтверждён")
+        );
     }
 
     #[test]

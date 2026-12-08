@@ -159,6 +159,21 @@ impl PptxAnalysisBook {
             }
     }
 
+    fn ready_entry_matches(
+        entry: &AnalysisEntry,
+        sha256: &str,
+        analysis: &Arc<PptxAnalysis>,
+    ) -> bool {
+        entry
+            .sha256
+            .as_deref()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(sha256))
+            && matches!(
+                &entry.status,
+                AnalysisStatus::Ready(current) if Arc::ptr_eq(current, analysis)
+            )
+    }
+
     fn prepare(&mut self, candidates: &[AnalysisCandidate]) -> Vec<AnalysisRequest> {
         let ids: HashSet<u64> = candidates.iter().map(|candidate| candidate.item_id).collect();
         self.entries.retain(|id, _| ids.contains(id));
@@ -198,6 +213,11 @@ impl PptxAnalysisBook {
                 if let Some(analysis) = cached {
                     if let Some(entry) = self.entries.get_mut(&candidate.item_id) {
                         if !matches!(entry.status, AnalysisStatus::Running) {
+                            if Self::ready_entry_matches(entry, sha256, &analysis) {
+                                // Тот же материал уже показывает эту карту:
+                                // повторный GUI-тик не является cache hit.
+                                continue;
+                            }
                             entry.sha256 = Some(sha256.clone());
                             entry.status = AnalysisStatus::Ready(analysis);
                             crate::jlog!(
@@ -826,6 +846,23 @@ mod tests {
 
     fn request(book: &mut PptxAnalysisBook, candidate: AnalysisCandidate) -> AnalysisRequest {
         book.prepare(&[candidate]).remove(0)
+    }
+
+    #[test]
+    fn repeated_cache_hit_for_same_analysis_is_not_new_state() {
+        let sha = "a".repeat(64);
+        let analysis = Arc::new(PptxAnalysis::default());
+        let entry = AnalysisEntry {
+            path: PathBuf::from("deck.pptx"),
+            sha256: Some(sha.clone()),
+            fingerprint: Some((1, SystemTime::UNIX_EPOCH)),
+            request_id: 1,
+            status: AnalysisStatus::Ready(analysis.clone()),
+        };
+        assert!(PptxAnalysisBook::ready_entry_matches(&entry, &sha, &analysis));
+        let other = Arc::new(PptxAnalysis::default());
+        assert!(!PptxAnalysisBook::ready_entry_matches(&entry, &sha, &other));
+        assert!(!PptxAnalysisBook::ready_entry_matches(&entry, &"b".repeat(64), &analysis));
     }
 
     #[test]

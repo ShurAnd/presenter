@@ -388,6 +388,10 @@ impl App {
                         &rec.agent_id,
                         rec.capabilities.supports_video_chairman(),
                     );
+                    self.show_control.update_video_seek_capability(
+                        &rec.agent_id,
+                        rec.capabilities.supports_video_seek(),
+                    );
                     self.show_control.update_slide_animation_capability(
                         &rec.agent_id,
                         rec.capabilities.supports_slide_animations(),
@@ -1771,6 +1775,10 @@ impl App {
                     &record.agent_id,
                     record.capabilities.supports_video_chairman(),
                 );
+                self.show_control.update_video_seek_capability(
+                    &record.agent_id,
+                    record.capabilities.supports_video_seek(),
+                );
                 self.show_control.update_slide_animation_capability(
                     &record.agent_id,
                     record.capabilities.supports_slide_animations(),
@@ -2188,6 +2196,10 @@ impl App {
                     &seed.agent_id,
                     record.capabilities.supports_video_chairman(),
                 );
+                self.show_control.update_video_seek_capability(
+                    &seed.agent_id,
+                    record.capabilities.supports_video_seek(),
+                );
                 self.show_control.update_slide_animation_capability(
                     &seed.agent_id,
                     record.capabilities.supports_slide_animations(),
@@ -2369,6 +2381,9 @@ impl App {
         control: fleet::protocol::VideoControl,
         agent_id: Option<&str>
     ) -> Result<(), String> {
+        if let fleet::protocol::VideoControl::Seek(position) = control {
+            return self.fleet_video_seek(position, agent_id);
+        }
         let mut next = || next_presentation_id();
         let plan = match agent_id {
             Some(agent_id) => self.show_control.video_control_agent(agent_id, control, &mut next)?,
@@ -2390,7 +2405,32 @@ impl App {
                 fleet::protocol::VideoControl::Restart => "Restart",
                 fleet::protocol::VideoControl::SetMuted(true) => "Mute",
                 fleet::protocol::VideoControl::SetMuted(false) => "Unmute",
+                fleet::protocol::VideoControl::Seek(_) => "Seek",
             }
+        );
+        Ok(())
+    }
+
+    pub(crate) fn fleet_video_seek(
+        &mut self,
+        position: f64,
+        agent_id: Option<&str>,
+    ) -> Result<(), String> {
+        if !position.is_finite() || position < 0.0 || position > 86_400.0 {
+            return Err("Видео: некорректная позиция перемотки".into());
+        }
+        let control = fleet::protocol::VideoControl::Seek(position);
+        let mut next = || next_presentation_id();
+        let plan = match agent_id {
+            Some(agent_id) => self.show_control.video_control_agent(agent_id, control, &mut next)?,
+            None => self.show_control.video_control_all(control, &mut next)?,
+        };
+        let sent = plan.video.len();
+        self.dispatch_navigation_plan(plan);
+        self.ui.status = format!("Видео: перемотка на {position:.1} с; отправлено {sent} Agent");
+        jlog!(
+            "[FleetController] VIDEO_SEEK position={position:.3} sent={sent} individual={}",
+            agent_id.is_some()
         );
         Ok(())
     }

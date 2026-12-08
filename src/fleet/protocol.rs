@@ -79,6 +79,10 @@ pub struct AgentCapabilities {
     /// локального `video`, чтобы старый Controller не начал удалённый показ.
     #[serde(default)]
     pub video_show: bool,
+    /// Agent принимает абсолютную групповую перемотку видео (`VideoControl::Seek`).
+    /// Отдельный признак, чтобы старые Agent не получали неизвестную команду.
+    #[serde(default)]
+    pub video_seek: bool,
     /// Форматы с реализованным удалённым runtime. Пустой список у старого Agent
     /// означает только его прежний PowerPoint, а не все локальные движки.
     #[serde(default)]
@@ -135,6 +139,12 @@ impl AgentCapabilities {
 
     pub fn supports_video_show(&self) -> bool {
         self.supports_remote_show(MaterialKind::Video)
+    }
+
+    /// Абсолютная групповая перемотка доступна только вместе с удалённым
+    /// видео и явной поддержкой Seek.
+    pub fn supports_video_seek(&self) -> bool {
+        self.supports_video_show() && self.video_seek
     }
 
     /// Пошаговые анимации Native PowerPoint требуют прежней синхронизации
@@ -754,14 +764,17 @@ pub fn is_release_of_other_show(
     })
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub enum VideoControl {
     Start,
     Pause,
     Resume,
     Stop,
     Restart,
-    SetMuted(bool)
+    SetMuted(bool),
+    /// Абсолютная позиция воспроизведения в секундах. Отправляется только
+    /// Agent с capability `video_seek`; старый Agent команду не получает.
+    Seek(f64)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1558,6 +1571,36 @@ mod raster_protocol_tests {
             slide_sync: true,
             ..AgentCapabilities::default()
         }.supports_raster_show());
+    }
+
+    #[test]
+    fn video_seek_is_optional_and_backward_compatible() {
+        let old: AgentCapabilities = serde_json::from_str(
+            r#"{"powerpoint":"unknown","pdf":true,"video":true,"image":true,"remote_show":true,"video_show":true}"#,
+        ).unwrap();
+        assert!(!old.supports_video_seek());
+        let new = AgentCapabilities {
+            powerpoint: Capability::Detected,
+            remote_show: true,
+            video: true,
+            video_show: true,
+            video_seek: true,
+            file_transfer: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(new.supports_video_seek());
+        let encoded = encode(&new).unwrap();
+        let decoded: AgentCapabilities = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.video_seek);
+        let command = ControllerToAgent::PresentationCommand {
+            session_id: 5,
+            command: PresentationCommand::VideoControl {
+                operation_id: 72,
+                show_id: 9,
+                control: VideoControl::Seek(42.5),
+            },
+        };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&command).unwrap()).unwrap(), command);
     }
 
     #[test]

@@ -359,6 +359,8 @@ pub struct Participant {
     pub chairman_ack: bool,
     /// Agent поддерживает полномочия председателя для группового видео.
     pub chairman_video: bool,
+    /// Agent принимает абсолютную групповую перемотку видео.
+    pub video_seek: bool,
     /// Способ показа, выбранный для этого участника. У локального Controller
     /// всегда Native; удалённые участники могут использовать Raster.
     pub display_mode: DisplayMode,
@@ -416,6 +418,7 @@ impl Participant {
             slide_sync: seed.slide_sync,
             chairman_control: seed.chairman_control,
             chairman_video: false,
+            video_seek: false,
             raster_show: seed.raster_show,
             chairman_ack: seed.chairman_ack,
             display_mode,
@@ -2063,13 +2066,59 @@ impl ShowCoordinator {
         if active.closing {
             return Err("группа показа закрывается".into());
         }
+        if let crate::fleet::protocol::VideoControl::Seek(position) = control {
+            if !position.is_finite() || position < 0.0 || position > 86_400.0 {
+                return Err("некорректная позиция перемотки видео".into());
+            }
+            let selected: Vec<&Participant> = active
+                .participants
+                .values()
+                .filter(|participant| {
+                    participant.online && only.is_none_or(|id| id == participant.agent_id)
+                })
+                .collect();
+            if selected.is_empty() {
+                return Err("нет онлайн Agent для перемотки видео".into());
+            }
+            let unsupported: Vec<&str> = selected
+                .iter()
+                .filter(|participant| !participant.video_seek)
+                .map(|participant| participant.agent_id.as_str())
+                .collect();
+            if !unsupported.is_empty() {
+                return Err(format!(
+                    "групповая перемотка недоступна: Agent без поддержки Seek: {}",
+                    unsupported.join(", ")
+                ));
+            }
+            if let Some(too_long) = selected.iter().find(|participant| {
+                participant
+                    .video
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.duration)
+                    .is_some_and(|duration| position > duration + 0.5)
+            }) {
+                return Err(format!(
+                    "позиция перемотки вне длительности видео Agent {}",
+                    too_long.agent_id
+                ));
+            }
+        }
         let group_show_id = active.group_id;
+        let group_material_sha = active.material.sha256.clone();
         let mut plan = NavigationPlan::default();
         for participant in active.participants.values_mut() {
             if only.is_some_and(|id| id != participant.agent_id) {
                 continue;
             }
             let video = participant.video.status.as_ref();
+            let video_matches = video.is_none_or(|status| {
+                status.material_sha256.is_empty()
+                    || status
+                        .material_sha256
+                        .eq_ignore_ascii_case(&group_material_sha)
+            });
             let mute_safe = !participant.video.desired_muted
                 || video.is_some_and(|status| status.muted_confirmed == Some(true));
             let eligible = match control {
@@ -2081,11 +2130,22 @@ impl ShowCoordinator {
                 }
                 _ => true,
             } && video.is_some()
+                && video_matches
                 && participant.phase != PresentationPhase::Idle
                 && match control {
                     crate::fleet::protocol::VideoControl::Start => {
                         video.is_some_and(|status| status.state.is_ready())
                     }
+                    crate::fleet::protocol::VideoControl::Seek(_) => video.is_some_and(|status| {
+                        matches!(
+                            status.state,
+                            crate::fleet::protocol::VideoPhase::Ready
+                                | crate::fleet::protocol::VideoPhase::Playing
+                                | crate::fleet::protocol::VideoPhase::Paused
+                                | crate::fleet::protocol::VideoPhase::Stopped
+                                | crate::fleet::protocol::VideoPhase::Ended
+                        )
+                    }),
                     _ => true,
                 };
             if !participant.online || !eligible {
@@ -2678,6 +2738,16 @@ impl ShowCoordinator {
             .and_then(|active| active.participants.get_mut(agent_id))
         {
             participant.chairman_video = supported;
+        }
+    }
+
+    pub fn update_video_seek_capability(&mut self, agent_id: &str, supported: bool) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            participant.video_seek = supported;
         }
     }
 
@@ -11521,6 +11591,32 @@ mod tests {
             playback_error: None
         });
         status
+    }
+
+    #[test]
+    fn stage661_video_seek_requires_all_online_agents_and_preserves_absolute_target() {
+        use crate::fleet::protocol::{VideoControl, VideoPhase};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(6000, video_file(), vec![seed("a", 10), seed("b", 20)]);
+        c.on_status("a", &video_status(10, VideoPhase::Ready, 1), now);
+        c.on_status("b", &video_status(20, VideoPhase::Paused, 1), now);
+        let mut id = 9100;
+        let mut next = || { id += 1; id };
+        assert!(c.video_control_all(VideoControl::Seek(5.0), &mut next).is_err());
+        c.update_video_seek_capability("a", true);
+        c.update_video_seek_capability("b", true);
+        let plan = c.video_control_all(VideoControl::Seek(5.0), &mut next).unwrap();
+        assert_eq!(plan.video.len(), 2);
+        assert!(plan
+            .video
+            .iter()
+            .all(|command| command.control == VideoControl::Seek(5.0)));
+        assert!(c.video_control_all(VideoControl::Seek(f64::NAN), &mut next).is_err());
+        assert!(c.video_control_all(VideoControl::Seek(11.0), &mut next).is_err());
+        c.on_offline("b", 1);
+        let plan = c.video_control_all(VideoControl::Seek(5.0), &mut next).unwrap();
+        assert_eq!(plan.video.len(), 1, "offline Agent не блокирует онлайн-цель");
     }
 
     #[test]

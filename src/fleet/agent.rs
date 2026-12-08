@@ -2671,6 +2671,7 @@ fn capabilities() -> AgentCapabilities {
         raster_slides: true,
         raster_show: true,
         video_show: true,
+        video_seek: true,
         chairman_control: true,
         chairman_ack: true,
         chairman_video: true,

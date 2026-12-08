@@ -194,6 +194,13 @@ impl ThumbnailPrep {
     }
 }
 
+/// Только PPTX-подготовка использует общий COM-мост и конфликтует с активным
+/// локальным/операторским PowerPoint. PDF/video/image имеют отдельные worker
+/// и могут готовиться при показе.
+fn thumbnail_prep_requires_ppt_com(kind: crate::material::MaterialKind) -> bool {
+    kind == crate::material::MaterialKind::PowerPoint
+}
+
 impl App {
     fn thumbnail_kind_name(kind: crate::material::MaterialKind) -> &'static str {
         match kind {
@@ -387,15 +394,24 @@ impl App {
             self.thumb_prep.sync_after = Some(now + std::time::Duration::from_millis(400));
         }
 
-        let busy = self.show_control.active().is_some()
-            || self.session.show.is_some()
-            || self.operator_runtime.has_backend()
-            || self.operator_runtime.material.is_some();
-        if busy {
+        let ppt_com_busy = self.session.show.as_ref().is_some_and(Show::is_ppt)
+            || self
+                .operator_runtime_local_position()
+                .is_some_and(|position| position.kind == crate::material::MaterialKind::PowerPoint);
+        let front_kind = self
+            .thumb_prep
+            .active
+            .as_ref()
+            .map(|active| active.task().kind)
+            .or_else(|| self.thumb_prep.queue.front().map(|task| task.kind));
+        let blocked = front_kind.is_some_and(|kind| {
+            thumbnail_prep_requires_ppt_com(kind) && ppt_com_busy
+        });
+        if blocked {
             if self.thumb_prep.active.is_some() {
-                self.thumbnail_prep_pause("show_active");
+                self.thumbnail_prep_pause("ppt_com_busy");
             }
-            self.thumbnail_prep_deferred_log("show_active");
+            self.thumbnail_prep_deferred_log("ppt_com_busy");
             return;
         }
 
@@ -1846,6 +1862,15 @@ mod tests {
         THUMBNAIL_CACHE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn only_pptx_background_preparation_needs_ppt_com() {
+        use crate::material::MaterialKind;
+        assert!(thumbnail_prep_requires_ppt_com(MaterialKind::PowerPoint));
+        for kind in [MaterialKind::Pdf, MaterialKind::Video, MaterialKind::Image, MaterialKind::Audio] {
+            assert!(!thumbnail_prep_requires_ppt_com(kind), "{kind:?}");
+        }
     }
 
     fn test_item(id: u64, name: &str, src: std::path::PathBuf) -> crate::Item {

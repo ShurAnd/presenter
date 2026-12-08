@@ -306,6 +306,14 @@ impl App {
         false
     }
 
+    fn preview_cached_total_for_sha(&self, sha256: &str) -> Option<u32> {
+        self.thumbnail_store
+            .as_ref()
+            .and_then(|store| store.load(sha256))
+            .map(|manifest| manifest.expected)
+            .filter(|expected| *expected > 0)
+    }
+
     fn preview_finish_tick(&mut self, ctx: &egui::Context) {
         // Пока идёт локальный PowerPoint, предпросмотр закрывает свой документ
         // и не начинает экспорт. Это не относится к удалённому показу.
@@ -920,7 +928,17 @@ impl App {
                             fingerprint,
                             source_fingerprint: prepared.source_fingerprint,
                         });
-                        self.preview.select_material(&actual, name, snapshot);
+                        if let Some(total) = self.preview_cached_total_for_sha(&actual) {
+                            self.preview.select_material_with_total(
+                                &actual,
+                                name,
+                                snapshot,
+                                total,
+                            );
+                        } else {
+                            self.preview.select_material(&actual, name, snapshot);
+                        }
+                        self.preview.set_cache_only(true);
                         if let Some(target) = self.show_control.active().and_then(|active| active.target_slide.index()) {
                             self.preview.set_target(target);
                         }
@@ -971,7 +989,16 @@ impl App {
                             fingerprint,
                             source_fingerprint: prepared.source_fingerprint,
                         });
-                        self.preview.select_material(&actual, &item_name, snapshot);
+                        if let Some(total) = self.preview_cached_total_for_sha(&actual) {
+                            self.preview.select_material_with_total(
+                                &actual,
+                                &item_name,
+                                snapshot,
+                                total,
+                            );
+                        } else {
+                            self.preview.select_material(&actual, &item_name, snapshot);
+                        }
                         self.preview_material_error = None;
                         self.ui.status = format!("Предпросмотр: «{item_name}»");
                         if let Ok(meta) = std::fs::metadata(&source_path) {
@@ -1539,6 +1566,23 @@ mod tests {
         let sha = sha_of(&path);
         let snapshot = make_snapshot(&path, "a");
         let (mut app, _) = app_with_item("group.pptx", &path);
+        let dir = std::env::temp_dir().join("presentator-tests").join(format!(
+            "preview-group-total-{}-{}",
+            std::process::id(),
+            app.preview_hash_seq
+        ));
+        let store = crate::thumbnails::ThumbnailStore::open_at(&dir).unwrap();
+        let mut manifest = crate::thumbnails::ThumbnailManifest::new(
+            &sha,
+            std::fs::metadata(&path).unwrap().len(),
+            "pptx",
+            &path,
+            4,
+        );
+        manifest.completed = 4;
+        manifest.complete = true;
+        store.save(&manifest).unwrap();
+        app.thumbnail_store = Some(store);
         start_group(&mut app, &sha, "group.pptx", &path);
         set_snapshot_job(
             &mut app,
@@ -1558,7 +1602,10 @@ mod tests {
             .preview
             .material()
             .is_some_and(|m| m.sha256 == sha && m.path == snapshot));
+        assert_eq!(app.preview.total_slides(), Some(4));
+        assert!(app.preview.cache_only());
         assert!(app.preview_material_error.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
