@@ -2042,7 +2042,7 @@ impl App {
                                     continue;
                                 }
                             }
-                            ppt::PptEvent::NextCompleted { request_id, result: _ } => {
+                            ppt::PptEvent::NextCompleted { request_id, .. } => {
                                 jlog!(
                                     "[PptRuntime] PPT_NAV_NEXT_STALE gen={gen} request={request_id} reason=no_operator_runtime"
                                 );

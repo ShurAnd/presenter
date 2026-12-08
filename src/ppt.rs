@@ -152,7 +152,13 @@ pub enum PptEvent {
     GotoCompleted { request_id: u64, result: Result<(), String> },
     /// Резервный `SlideShowView.Next` действительно завершился в COM-потоке.
     /// Успешная постановка в канал не является подтверждением навигации.
-    NextCompleted { request_id: u64, result: Result<(), String> },
+    /// `executed=false` — команда намеренно удержана защитой последнего слайда;
+    /// это не ошибка COM и не выполненный шаг.
+    NextCompleted {
+        request_id: u64,
+        executed: bool,
+        result: Result<(), String>
+    },
     /// Независимое уточнение анимационных метаданных соседнего слайда через
     /// объектную модель PowerPoint. Не меняет текущий слайд и видимость.
     AnimationMetadata {
@@ -4664,6 +4670,9 @@ mod bridge {
         nav_diagnostics_since: Instant,
         /// Необязательные экспорты, отложенные на время интенсивной навигации.
         deferred_preview: VecDeque<Req>,
+        /// `Some(true)` — последовательный Next реально вызвал COM;
+        /// `Some(false)` — шаг намеренно удержан защитой последнего слайда.
+        last_next_executed: Option<bool>,
     }
 
     pub fn run(rx: Receiver<Req>, priority_rx: Receiver<Req>, ctx: Ctx) {
@@ -4709,6 +4718,7 @@ mod bridge {
                 nav_diagnostics_due: false,
                 nav_diagnostics_since: Instant::now(),
                 deferred_preview: VecDeque::new(),
+                last_next_executed: None,
             };
             // PowerPoint запускаем сразу (скрыто) — к первому показу он уже готов.
             b.busy(|b| {
@@ -5112,6 +5122,7 @@ mod bridge {
         fn next_checked_command(&mut self, gen: u64, request_id: u64, expected_steps: u32) {
             let received = Instant::now();
             let host_current = self.ctx.current.load(Ordering::SeqCst);
+            self.last_next_executed = None;
             let result = if !super::activation_request_is_current(gen, self.sid, host_current) {
                 crate::jlog!(
                     "[PptRuntime] PPT_NAV_NEXT_STALE gen={gen} request={request_id} sid={} current={host_current}",
@@ -5127,10 +5138,19 @@ mod bridge {
             } else {
                 Err("показ PowerPoint не активен".to_string())
             };
+            let executed = self.last_next_executed.unwrap_or(false);
+            self.last_next_executed = None;
             let ok = result.is_ok();
-            self.emit_for(gen, PptEvent::NextCompleted { request_id, result });
+            self.emit_for(
+                gen,
+                PptEvent::NextCompleted {
+                    request_id,
+                    executed,
+                    result,
+                },
+            );
             crate::jlog!(
-                "[PptRuntime] PPT_NAV_NEXT_COMPLETED gen={gen} request={request_id} expected={expected_steps} ok={ok} elapsed_ms={}",
+                "[PptRuntime] PPT_NAV_NEXT_COMPLETED gen={gen} request={request_id} expected={expected_steps} executed={executed} ok={ok} elapsed_ms={}",
                 received.elapsed().as_millis()
             );
         }
@@ -6707,7 +6727,7 @@ mod bridge {
         /// Один последовательный Next. На последнем слайде защита от выхода
         /// сохраняется; известные ожидаемые шаги разрешают только временный
         /// `ClickCount=0`, а не завершённую последовательность.
-        fn next_sequential(&self, view: &Disp, expected_steps: u32) -> R<()> {
+        fn next_sequential(&mut self, view: &Disp, expected_steps: u32) -> R<()> {
             let cur = view.int("CurrentShowPosition")?.max(0) as usize;
             let last_slide = cur >= self.total;
             let click_index = view
@@ -6724,14 +6744,16 @@ mod bridge {
                 click_count,
                 expected_steps,
             );
+            let executed = decision == super::NextStepDecision::Execute;
+            self.last_next_executed = Some(executed);
             if last_slide {
                 crate::jlog!(
-                    "[PptRuntime] PPT_NAV_LAST_SLIDE_NEXT slide={cur} total={} click={click_index:?}/{click_count:?} expected={expected_steps} action={}",
+                    "[PptRuntime] PPT_NAV_LAST_SLIDE_NEXT slide={cur} total={} click={click_index:?}/{click_count:?} expected={expected_steps} executed={executed} action={}",
                     self.total,
-                    if decision == super::NextStepDecision::Execute { "execute" } else { "hold" }
+                    if executed { "execute" } else { "hold" }
                 );
             }
-            if decision == super::NextStepDecision::Execute {
+            if executed {
                 view.call("Next", &[])?;
             }
             Ok(())

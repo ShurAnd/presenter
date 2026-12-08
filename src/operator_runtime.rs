@@ -3381,6 +3381,7 @@ impl App {
             }
             ppt::PptEvent::NextCompleted {
                 request_id,
+                executed,
                 result,
             } => {
                 let Some(fallback) = self
@@ -3398,6 +3399,22 @@ impl App {
                 self.operator_runtime.animation_wait_slide = None;
                 self.operator_runtime.standalone_wait_since = None;
                 self.operator_runtime.standalone_intent = None;
+                if result.is_ok() && !*executed {
+                    // Штатная блокировка последнего слайда: COM Next не
+                    // вызывался. Это не ошибка и не повод ждать прогресс.
+                    // Снимаем все накопленные Next, чтобы не оставить
+                    // зависшее намерение и не повторять неопределённый шаг.
+                    let cleared = self.operator_runtime.standalone_pending.len();
+                    self.operator_runtime.standalone_pending.clear();
+                    self.operator_runtime.nav_problem = None;
+                    jlog!(
+                        "[OperatorRuntime] PPT_NAV_NEXT_BLOCKED gen={} request={} slide={} cleared={cleared} executed=false action=hold_last_slide",
+                        self.operator_runtime.generation,
+                        fallback.request_id,
+                        fallback.slide
+                    );
+                    return true;
+                }
                 match result {
                     Ok(()) => {
                         let consumed = if self.operator_runtime.standalone_pending.front() == Some(&1)
@@ -6517,10 +6534,19 @@ mod tests {
         app.operator_runtime.standalone_pending.push_back(1);
         app.operator_runtime.standalone_wait_since = Some(Instant::now());
         app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_fallback = Some(OperatorNextFallback {
+            request_id: 9,
+            slide: 5,
+            click_before: Some(0),
+            click_count_before: Some(0),
+            telemetry_seq_before: 0,
+            started_at: Instant::now(),
+        });
         app.operator_runtime_begin_close("test", Instant::now());
         assert!(app.operator_runtime.standalone_pending.is_empty());
         assert!(app.operator_runtime.standalone_wait_since.is_none());
         assert!(app.operator_runtime.animation_wait_slide.is_none());
+        assert!(app.operator_runtime.animation_fallback.is_none());
     }
 
     #[test]
@@ -6563,6 +6589,7 @@ mod tests {
             40,
             &ppt::PptEvent::NextCompleted {
                 request_id: fallback.request_id,
+                executed: true,
                 result: Ok(()),
             }
         ));
@@ -6613,6 +6640,7 @@ mod tests {
             40,
             &ppt::PptEvent::NextCompleted {
                 request_id: fallback.request_id,
+                executed: true,
                 result: Ok(()),
             }
         ));
@@ -6658,6 +6686,7 @@ mod tests {
             40,
             &ppt::PptEvent::NextCompleted {
                 request_id: fallback.request_id,
+                executed: true,
                 result: Err("COM failure".into()),
             }
         ));
@@ -6689,6 +6718,7 @@ mod tests {
             40,
             &ppt::PptEvent::NextCompleted {
                 request_id: fallback.request_id,
+                executed: true,
                 result: Ok(()),
             }
         ));
@@ -6721,6 +6751,7 @@ mod tests {
             40,
             &ppt::PptEvent::NextCompleted {
                 request_id: fallback.request_id + 1,
+                executed: true,
                 result: Ok(()),
             }
         ));
@@ -6786,6 +6817,7 @@ mod tests {
             40,
             &ppt::PptEvent::NextCompleted {
                 request_id: fallback.request_id,
+                executed: true,
                 result: Ok(()),
             }
         ));
@@ -6809,6 +6841,41 @@ mod tests {
 
 
     #[test]
+    fn blocked_next_is_not_reported_as_progress_or_error() {
+        let mut app = standalone_ppt_app(5, 0, Some(0), 10);
+        set_animation_steps(&mut app, 5, 2, 10);
+        app.operator_runtime.animation_wait_slide = Some(5);
+        app.operator_runtime.animation_settle_at =
+            Some(Instant::now() - Duration::from_millis(1000));
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.operator_runtime.standalone_pending.push_back(1);
+        app.ppt.host.test_set_current_generation(40);
+        app.ppt.host.test_allow_next_checked();
+        let now = Instant::now();
+        app.operator_runtime_process_standalone_pending(now);
+        let fallback = app.operator_runtime.animation_fallback.unwrap();
+        assert!(app.operator_runtime_on_ppt_event(
+            40,
+            &ppt::PptEvent::NextCompleted {
+                request_id: fallback.request_id,
+                executed: false,
+                result: Ok(()),
+            }
+        ));
+        assert!(app.operator_runtime.animation_fallback.is_none());
+        assert!(
+            app.operator_runtime.standalone_pending.is_empty(),
+            "заблокированный Next не оставляет зависших нажатий"
+        );
+        assert_eq!(app.operator_runtime.nav_problem, None);
+        assert_eq!(app.operator_runtime.animation_conflict_logged, None);
+        // Штатная блокировка не мешает предыдущему шагу.
+        assert!(app.operator_runtime_standalone_nav(-1));
+        let calls = drain_backend_calls(&mut app, now);
+        assert_eq!(calls, vec![(4, Some(-2))]);
+    }
+
+    #[test]
     fn delayed_telemetry_after_next_completion_reopens_control() {
         let mut app = standalone_ppt_app(5, 0, Some(0), 10);
         set_animation_steps(&mut app, 5, 2, 10);
@@ -6825,6 +6892,7 @@ mod tests {
             40,
             &ppt::PptEvent::NextCompleted {
                 request_id: fallback.request_id,
+                executed: true,
                 result: Ok(()),
             }
         ));
@@ -6865,6 +6933,7 @@ mod tests {
             40,
             &ppt::PptEvent::NextCompleted {
                 request_id: fallback.request_id,
+                executed: true,
                 result: Ok(()),
             }
         ));
