@@ -107,6 +107,12 @@ fn config_reads_null_servers_without_losing_other_settings() {
     // Старый файл без новых полей тоже читается.
     let c: Config = serde_json::from_str(r#"{"ip":"10.1.2.3","port":"14999","password":"x","windowed":false}"#).unwrap();
     assert!(c.servers.is_empty() && c.name.is_empty());
+    assert_eq!(c.operator_window, None);
+    let mut saved = Config::default();
+    saved.operator_window = Some([-1200.0, 40.0, 1280.0, 800.0]);
+    let json = serde_json::to_string(&saved).unwrap();
+    let decoded: Config = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.operator_window, Some([-1200.0, 40.0, 1280.0, 800.0]));
 }
 
 #[test]

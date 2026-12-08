@@ -350,13 +350,18 @@ impl App {
             }
             self.thumb_prep.queue.push_back(PrepTask {
                 item_id,
-                sha256: identity.sha256,
+                sha256: identity.sha256.clone(),
                 size: identity.size,
                 kind,
                 name,
                 path,
                 expected,
             });
+            crate::jlog!(
+                "[Thumbnails] MATERIAL_PREPARATION_QUEUED item={item_id} sha={} kind={:?} expected={expected} reason=manifest_missing_or_incomplete",
+                &identity.sha256[..identity.sha256.len().min(12)],
+                kind
+            );
         }
 
         // Удалить из очереди материалы, которых больше нет в списке.

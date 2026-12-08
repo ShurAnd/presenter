@@ -43,6 +43,9 @@ pub(crate) struct Config {
     /// Локальный звук операторского видеоплеера. По умолчанию выключен,
     /// чтобы не создавать второй звуковой тракт в зале. На Agent не влияет.
     pub(crate) operator_local_muted: bool,
+    /// Последняя нормальная геометрия отдельного окна оператора в точках egui:
+    /// `[x, y, width, height]`. `None` — использовать центрирование по умолчанию.
+    pub(crate) operator_window: Option<[f32; 4]>,
     /// Режим приложения: controller / agent (применяется после перезапуска).
     /// Устаревшее значение classic читается как controller.
     pub(crate) app_mode: String,
@@ -76,6 +79,7 @@ impl Default for Config {
             operator_auto_open: false,
             operator_show_material: false,
             operator_local_muted: true,
+            operator_window: None,
             app_mode: "controller".into(),
         }
     }

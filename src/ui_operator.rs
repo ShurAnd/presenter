@@ -16,6 +16,55 @@ use crate::show_coordinator::{SlideSyncState, LOCAL_TARGET};
 const OPERATOR_VIEWPORT: &str = "operator-window";
 pub(crate) const OPERATOR_WINDOW_TITLE: &str = "Presentator — режим оператора";
 
+/// Восстановить нормальную геометрию отдельного окна оператора. Координаты и
+/// размеры — в точках egui. Если сохранённый монитор отсутствует, окно
+/// возвращается в центр основного; размеры ограничиваются доступной областью.
+pub(crate) fn operator_window_geometry(
+    saved: Option<[f32; 4]>,
+    monitors: &[[f32; 4]],
+) -> (egui::Pos2, egui::Vec2) {
+    let primary = monitors.first().copied().unwrap_or([0.0, 0.0, 1920.0, 1080.0]);
+    let default_size = |monitor: [f32; 4]| {
+        egui::vec2(
+            (monitor[2] * 0.92).clamp(640.0, 1800.0).min(monitor[2].max(320.0)),
+            (monitor[3] * 0.90).clamp(430.0, 1000.0).min(monitor[3].max(240.0)),
+        )
+    };
+    let centered = |monitor: [f32; 4], size: egui::Vec2| {
+        egui::pos2(
+            monitor[0] + ((monitor[2] - size.x) * 0.5).max(0.0),
+            monitor[1] + ((monitor[3] - size.y) * 0.5).max(0.0),
+        )
+    };
+    let Some([x, y, w, h]) = saved.filter(|rect| {
+        rect.iter().all(|value| value.is_finite()) && rect[2] >= 200.0 && rect[3] >= 150.0
+    }) else {
+        let size = default_size(primary);
+        return (centered(primary, size), size);
+    };
+    let center = (x + w * 0.5, y + h * 0.5);
+    let Some(monitor) = monitors.iter().copied().find(|monitor| {
+        center.0 >= monitor[0]
+            && center.0 < monitor[0] + monitor[2]
+            && center.1 >= monitor[1]
+            && center.1 < monitor[1] + monitor[3]
+    }) else {
+        let size = default_size(primary);
+        return (centered(primary, size), size);
+    };
+    let max_w = monitor[2].max(320.0);
+    let max_h = monitor[3].max(240.0);
+    let size = egui::vec2(
+        w.clamp(640.0_f32.min(max_w), max_w),
+        h.clamp(430.0_f32.min(max_h), max_h),
+    );
+    let pos = egui::pos2(
+        x.clamp(monitor[0], monitor[0] + (max_w - size.x).max(0.0)),
+        y.clamp(monitor[1], monitor[1] + (max_h - size.y).max(0.0)),
+    );
+    (pos, size)
+}
+
 /// FIX №6.5.2: критические органы управления Controller имеют постоянные
 /// размеры и порядок. Состояние меняет только enabled/подпись внутри слота.
 pub(crate) const CONTROLLER_CONTROL_HEIGHT: f32 = 26.0;
@@ -122,6 +171,9 @@ pub(crate) struct OperatorState {
     /// Позиция задаётся один раз при открытии, чтобы окно не уезжало за
     /// нижний край экрана; затем пользователь может двигать его сам.
     positioned: bool,
+    /// Последняя нормальная геометрия окна оператора (точки egui).
+    last_geometry: Option<[f32; 4]>,
+    geometry_dirty: bool,
     titlebar_dark: Option<bool>,
 }
 
@@ -143,6 +195,8 @@ impl Default for OperatorState {
             scroll_target: None,
             last_target: None,
             positioned: false,
+            last_geometry: None,
+            geometry_dirty: false,
             titlebar_dark: None,
         }
     }
@@ -3437,19 +3491,33 @@ impl App {
             self.operator.open = false;
         }
         if !self.operator.open {
+            // Окно закрыто штатно или переключателем: сохраняем последнюю
+            // нормальную геометрию один раз, не на каждом кадре.
+            if self.operator.geometry_dirty {
+                self.cfg.operator_window = self.operator.last_geometry;
+                self.operator.geometry_dirty = false;
+                self.save_cfg();
+            }
             self.operator.titlebar_dark = None;
             crate::ppt::set_operator_focus(false);
             return;
         }
-        // Окно подстраивается под монитор в точках: при 1280x720 и масштабе
-        // Windows 125–150 % минимальный размер ещё помещается на экран.
-        let monitor = ctx
-            .input(|i| i.viewport().monitor_size)
-            .unwrap_or(egui::vec2(1600.0, 900.0));
-        let size = egui::vec2(
-            (monitor.x * 0.92).clamp(640.0, 1800.0),
-            (monitor.y * 0.90).clamp(430.0, 1000.0),
-        );
+        // Сохранённая геометрия — в точках egui. Физические прямоугольники
+        // мониторов переводим в точки текущего масштаба; при отсутствии
+        // сохранённого монитора окно возвращается в центр основного.
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let monitors: Vec<[f32; 4]> = crate::display::list()
+            .iter()
+            .map(|monitor| {
+                [
+                    monitor.rect.0 as f32 / ppp,
+                    monitor.rect.1 as f32 / ppp,
+                    monitor.rect.2 as f32 / ppp,
+                    monitor.rect.3 as f32 / ppp,
+                ]
+            })
+            .collect();
+        let (position, size) = operator_window_geometry(self.cfg.operator_window, &monitors);
         let mut builder = egui::ViewportBuilder::default()
             .with_title(OPERATOR_WINDOW_TITLE)
             .with_icon(app_icon())
@@ -3461,20 +3529,36 @@ impl App {
             // Размер и положение задаются только при создании окна: повторное
             // применение размера каждый кадр конфликтует с ручным изменением
             // размера и оставляет непрокрашенную область поверхности.
-            builder = builder.with_inner_size(size);
-            // Центрируем по монитору, чтобы окно не оказалось ниже панели
-            // задач; после первого показа пользователь может двигать его сам.
-            let position = egui::pos2(
-                ((monitor.x - size.x) * 0.5).max(0.0),
-                ((monitor.y - size.y) * 0.5).max(0.0),
-            );
-            builder = builder.with_position(position);
+            builder = builder.with_inner_size(size).with_position(position);
         }
         let mut close = false;
+        let mut captured_geometry = None;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of(OPERATOR_VIEWPORT),
             builder,
             |ctx, _| {
+                let viewport = ctx.input(|i| i.viewport().clone());
+                if viewport.maximized != Some(true)
+                    && viewport.minimized != Some(true)
+                    && viewport.fullscreen != Some(true)
+                {
+                    if let Some(outer) = viewport.outer_rect {
+                        // Позиция окна — outer, а размер — inner: иначе рамка
+                        // Windows добавлялась бы при каждом повторном открытии.
+                        let inner = viewport
+                            .inner_rect
+                            .map(|rect| rect.size())
+                            .unwrap_or_else(|| outer.size());
+                        if inner.x >= 200.0 && inner.y >= 150.0 {
+                            captured_geometry = Some([
+                                outer.min.x,
+                                outer.min.y,
+                                inner.x,
+                                inner.y,
+                            ]);
+                        }
+                    }
+                }
                 crate::ppt::set_operator_focus(
                     ctx.input(|i| i.viewport().focused.unwrap_or(false)),
                 );
@@ -3495,10 +3579,30 @@ impl App {
             },
         );
         self.operator.positioned = true;
+        if let Some(geometry) = captured_geometry {
+            let changed = self.operator.last_geometry.is_none_or(|old| {
+                (old[0] - geometry[0]).abs() > 0.5
+                    || (old[1] - geometry[1]).abs() > 0.5
+                    || (old[2] - geometry[2]).abs() > 0.5
+                    || (old[3] - geometry[3]).abs() > 0.5
+            });
+            if changed {
+                self.operator.last_geometry = Some(geometry);
+                self.operator.geometry_dirty = true;
+                // `begin_shutdown_controller` сохранит это значение, даже если
+                // приложение закроют без отдельного закрытия окна оператора.
+                self.cfg.operator_window = Some(geometry);
+            }
+        }
         if close {
             self.operator.open = false;
             self.operator.titlebar_dark = None;
             crate::ppt::set_operator_focus(false);
+            if self.operator.geometry_dirty {
+                self.cfg.operator_window = self.operator.last_geometry;
+                self.operator.geometry_dirty = false;
+                self.save_cfg();
+            }
             ctx.send_viewport_cmd_to(
                 egui::ViewportId::from_hash_of(OPERATOR_VIEWPORT),
                 egui::ViewportCommand::Close,
@@ -4620,6 +4724,37 @@ mod tests {
             size: 1,
             name: NAME.into(),
         }
+    }
+
+    #[test]
+    fn operator_geometry_restores_monitor_and_falls_back_when_missing() {
+        let monitors = [
+            [0.0, 0.0, 1920.0, 1040.0],
+            [-1920.0, -200.0, 1920.0, 1080.0],
+        ];
+        let (pos, size) = operator_window_geometry(Some([-1800.0, -100.0, 1400.0, 800.0]), &monitors);
+        assert_eq!(pos, egui::pos2(-1800.0, -100.0));
+        assert_eq!(size, egui::vec2(1400.0, 800.0));
+        let (fallback, size) = operator_window_geometry(
+            Some([5000.0, 5000.0, 1200.0, 700.0]),
+            &monitors,
+        );
+        assert!(fallback.x >= 0.0 && fallback.x < 1920.0);
+        assert!(fallback.y >= 0.0 && fallback.y < 1040.0);
+        assert!(size.x <= 1920.0 && size.y <= 1040.0);
+    }
+
+    #[test]
+    fn operator_geometry_clamps_offscreen_size_and_invalid_values() {
+        let monitors = [[0.0, 0.0, 1280.0, 720.0]];
+        let (pos, size) = operator_window_geometry(Some([-5000.0, -5000.0, 5000.0, 4000.0]), &monitors);
+        assert!(pos.x >= 0.0 && pos.y >= 0.0);
+        assert!(size.x <= 1280.0 && size.y <= 720.0);
+        let (fallback, _) = operator_window_geometry(Some([f32::NAN, 0.0, 800.0, 600.0]), &monitors);
+        assert!(fallback.x >= 0.0 && fallback.y >= 0.0);
+        let (default, default_size) = operator_window_geometry(None, &monitors);
+        assert!(default_size.x <= 1280.0 && default_size.y <= 720.0);
+        assert!(default.x >= 0.0 && default.y >= 0.0);
     }
 
     fn start_group(app: &mut App, agents: &[&str]) -> Vec<(String, u64)> {
