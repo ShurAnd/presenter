@@ -486,6 +486,18 @@ impl OperatorRuntime {
         self.ppt.is_some() || self.pdf.is_some() || self.image.is_some() || self.video.is_some()
     }
 
+    /// PowerPoint COM занят любым операторским runtime, включая групповой,
+    /// скрытый, Preparing и незавершённое подтверждённое закрытие. Наличие
+    /// текущей позиции standalone здесь намеренно не используется.
+    pub(crate) fn ppt_com_busy(&self) -> bool {
+        self.ppt.is_some()
+            || self.material.as_ref().is_some_and(|material| material.kind == MaterialKind::PowerPoint)
+            || self.pending_open.as_ref().is_some_and(|pending| pending.material.kind == MaterialKind::PowerPoint)
+            || self.closing.as_ref().is_some_and(|closing| {
+                closing.kind == MaterialKind::PowerPoint && !closing.confirmed
+            })
+    }
+
     pub(crate) fn is_closing(&self) -> bool {
         self.closing.is_some()
     }
@@ -1282,6 +1294,7 @@ impl App {
                 return Err("размер локального файла не совпадает с проверенным материалом".into());
             }
         }
+        self.thumbnail_prep_pause_ppt_for_main_show();
         self.ppt
             .host
             .open_operator(
@@ -1948,10 +1961,14 @@ impl App {
         }
     }
 
+    pub(crate) fn ppt_com_busy(&self) -> bool {
+        self.session.show.as_ref().is_some_and(Show::is_ppt)
+            || self.operator_runtime.ppt_com_busy()
+    }
+
     /// SHA материала, который фактически открыт самостоятельным операторским
     /// runtime. Нужен для различения выбранного и демонстрируемого материала.
-    pub(crate) fn operator_runtime_showing_material_sha(&self) -> Option<String> {
-        self.operator_runtime
+    pub(crate) fn operator_runtime_showing_material_sha(&self) -> Option<String> {        self.operator_runtime
             .material
             .as_ref()
             .map(|material| material.file.sha256.to_ascii_lowercase())
@@ -5363,6 +5380,60 @@ mod tests {
         let tall = fit_operator_size(egui::vec2(400.0, 200.0), 1.0 / 2.0);
         assert!((tall.x / tall.y - 0.5).abs() < 0.001);
         assert!(tall.x <= 400.0 && tall.y <= 200.0);
+    }
+
+    #[test]
+    fn ppt_com_busy_tracks_runtime_ownership_not_standalone_position() {
+        let mut runtime = OperatorRuntime::default();
+        assert!(!runtime.ppt_com_busy());
+        let file = FileMeta {
+            sha256: "a".repeat(64),
+            size: 1,
+            name: "deck.pptx".into(),
+        };
+        runtime.material = Some(OperatorMaterial {
+            group_id: 7,
+            standalone: false,
+            kind: MaterialKind::PowerPoint,
+            file: file.clone(),
+            path: PathBuf::from("C:\\deck.pptx"),
+            total_hint: Some(10),
+        });
+        runtime.standalone = false;
+        assert!(runtime.ppt_com_busy(), "групповой PPTX владеет COM");
+        runtime.material = None;
+        runtime.pending_open = Some(PendingOpen {
+            material: OperatorMaterial {
+                group_id: 7,
+                standalone: false,
+                kind: MaterialKind::PowerPoint,
+                file,
+                path: PathBuf::from("C:\\deck.pptx"),
+                total_hint: Some(10),
+            },
+            visible: true,
+            foreground: false,
+            requested_at: Instant::now(),
+        });
+        assert!(runtime.ppt_com_busy(), "Preparing PPTX защищает COM");
+        runtime.pending_open = None;
+        runtime.closing = Some(OperatorClosing {
+            generation: 1,
+            kind: MaterialKind::PowerPoint,
+            started: Instant::now(),
+            deadline: Instant::now(),
+            done: None,
+            wait_ppt: true,
+            reason: "close".into(),
+            path: Some(PathBuf::from("C:\\deck.pptx")),
+            doc_name: "deck.pptx".into(),
+            pdf: None,
+            video: None,
+            confirmed: false,
+        });
+        assert!(runtime.ppt_com_busy(), "незавершённое закрытие защищает COM");
+        runtime.closing.as_mut().unwrap().confirmed = true;
+        assert!(!runtime.ppt_com_busy());
     }
 
     #[test]

@@ -201,6 +201,15 @@ fn thumbnail_prep_requires_ppt_com(kind: crate::material::MaterialKind) -> bool 
     kind == crate::material::MaterialKind::PowerPoint
 }
 
+fn thumbnail_prep_available_index(
+    queue: &std::collections::VecDeque<PrepTask>,
+    ppt_com_busy: bool,
+) -> Option<usize> {
+    queue.iter().position(|task| {
+        !thumbnail_prep_requires_ppt_com(task.kind) || !ppt_com_busy
+    })
+}
+
 impl App {
     fn thumbnail_kind_name(kind: crate::material::MaterialKind) -> &'static str {
         match kind {
@@ -394,41 +403,39 @@ impl App {
             self.thumb_prep.sync_after = Some(now + std::time::Duration::from_millis(400));
         }
 
-        let ppt_com_busy = self.session.show.as_ref().is_some_and(Show::is_ppt)
-            || self
-                .operator_runtime_local_position()
-                .is_some_and(|position| position.kind == crate::material::MaterialKind::PowerPoint);
-        let front_kind = self
-            .thumb_prep
-            .active
-            .as_ref()
-            .map(|active| active.task().kind)
-            .or_else(|| self.thumb_prep.queue.front().map(|task| task.kind));
-        let blocked = front_kind.is_some_and(|kind| {
-            thumbnail_prep_requires_ppt_com(kind) && ppt_com_busy
-        });
-        if blocked {
-            if self.thumb_prep.active.is_some() {
+        let ppt_com_busy = self.ppt_com_busy();
+        if let Some(active) = self.thumb_prep.active.as_ref() {
+            let kind = active.task().kind;
+            if thumbnail_prep_requires_ppt_com(kind) && ppt_com_busy {
                 self.thumbnail_prep_pause("ppt_com_busy");
             }
-            self.thumbnail_prep_deferred_log("ppt_com_busy");
-            return;
         }
-
         if self.thumb_prep.active.is_none() {
-            let Some(task) = self.thumb_prep.queue.pop_front() else {
+            let next = thumbnail_prep_available_index(&self.thumb_prep.queue, ppt_com_busy);
+            if let Some(index) = next {
+                if let Some(task) = self.thumb_prep.queue.remove(index) {
+                    self.thumbnail_prep_start(task);
+                }
+            } else {
+                if let Some(task) = self
+                    .thumb_prep
+                    .queue
+                    .iter()
+                    .find(|task| thumbnail_prep_requires_ppt_com(task.kind))
+                    .cloned()
+                {
+                    self.thumbnail_prep_deferred_log(&task, "ppt_com_busy");
+                }
                 self.thumbnail_cleanup_tick();
                 return;
-            };
-            self.thumbnail_prep_start(task);
+            }
         }
         self.thumbnail_prep_active_tick(ctx);
         self.thumbnail_cleanup_tick();
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
     }
 
-    fn thumbnail_prep_deferred_log(&mut self, reason: &str) {
-        let Some(task) = self.thumb_prep.queue.front() else { return };
+    fn thumbnail_prep_deferred_log(&mut self, task: &PrepTask, reason: &str) {
         let key = (task.item_id, reason.to_string());
         if self.thumb_prep.deferred_logged.as_ref() == Some(&key) {
             return;
@@ -441,8 +448,21 @@ impl App {
         );
     }
 
-    fn thumbnail_prep_pause(&mut self, reason: &str) {
-        let Some(active) = self.thumb_prep.active.take() else { return };
+    /// Основной PowerPoint-показ получает приоритет: активная фоновая
+    /// PPTX-подготовка сохраняет частичный manifest и возвращается в очередь.
+    /// Вызывается до Open/переключения основного runtime.
+    pub(crate) fn thumbnail_prep_pause_ppt_for_main_show(&mut self) {
+        if self
+            .thumb_prep
+            .active
+            .as_ref()
+            .is_some_and(|active| thumbnail_prep_requires_ppt_com(active.task().kind))
+        {
+            self.thumbnail_prep_pause("main_show_priority");
+        }
+    }
+
+    fn thumbnail_prep_pause(&mut self, reason: &str) {        let Some(active) = self.thumb_prep.active.take() else { return };
         let task = active.task().clone();
         self.thumbnail_save_partial(&active);
         self.thumb_prep.queue.push_front(task.clone());
@@ -487,6 +507,7 @@ impl App {
         self.thumb_prep
             .attempted
             .insert((task.item_id, task.sha256.clone()));
+        self.thumb_prep.deferred_logged = None;
         let Some(cache) = self.thumbnail_prep_cache() else {
             crate::jlog!(
                 "[Thumbnails] MATERIAL_PREPARATION_FAILED item={} reason=cache_unavailable",
@@ -1871,6 +1892,43 @@ mod tests {
         for kind in [MaterialKind::Pdf, MaterialKind::Video, MaterialKind::Image, MaterialKind::Audio] {
             assert!(!thumbnail_prep_requires_ppt_com(kind), "{kind:?}");
         }
+    }
+
+    fn prep_task(id: u64, kind: crate::material::MaterialKind) -> PrepTask {
+        PrepTask {
+            item_id: id,
+            sha256: format!("{id:064x}"),
+            size: 1,
+            kind,
+            name: format!("item-{id}"),
+            path: std::path::PathBuf::from(format!("item-{id}")),
+            expected: 1,
+        }
+    }
+
+    #[test]
+    fn blocked_pptx_does_not_stop_later_safe_preparation() {
+        use crate::material::MaterialKind;
+        let mut queue = std::collections::VecDeque::from([
+            prep_task(1, MaterialKind::PowerPoint),
+            prep_task(2, MaterialKind::Pdf),
+            prep_task(3, MaterialKind::Video),
+            prep_task(4, MaterialKind::Image),
+        ]);
+        assert_eq!(thumbnail_prep_available_index(&queue, true), Some(1));
+        let chosen = queue.remove(1).unwrap();
+        assert_eq!(chosen.item_id, 2);
+        assert_eq!(
+            queue.iter().map(|task| task.item_id).collect::<Vec<_>>(),
+            vec![1, 3, 4],
+            "заблокированный PPTX сохраняет позицию"
+        );
+        assert_eq!(thumbnail_prep_available_index(&queue, false), Some(0));
+        let only_blocked = std::collections::VecDeque::from([
+            prep_task(5, MaterialKind::PowerPoint),
+            prep_task(6, MaterialKind::PowerPoint),
+        ]);
+        assert_eq!(thumbnail_prep_available_index(&only_blocked, true), None);
     }
 
     fn test_item(id: u64, name: &str, src: std::path::PathBuf) -> crate::Item {
