@@ -754,7 +754,7 @@ P2: клиент создаётся в рабочем потоке, повтор
 | O6FIX661-05 | Очередь Next/Previous | **Исправлено:** удаляются только leading Next до Previous; Next после Previous сохраняются; max 32 и executed/held сохранены |
 | O6FIX661-06 | Журнал CACHE_HIT | **Исправлено:** повторный GUI update с тем же Arc/SHA не логируется |
 | O6FIX661-07 | Групповая перемотка видео | **Реализовано:** `VideoControl::Seek(f64)`, capability `video_seek`, absolute target, проверка всех онлайн-участников, ползунок, сохранение Play/Pause/Mute; старый Agent получает отказ |
-| O6FIX661-08 | Совместимость/тесты | **1656 PASS, 47 ignored, 0 FAIL**; unstable test 20/20; check/diff/scan PASS; Release **82 301 952 байт**, SHA-256 `66AE8553DBB7CA90F94A4B1B3F8366055B3836CCE2FBA865C694CE335AB3B3A2`, 2026-12-08 12:07:56 |
+| O6FIX661-08 | Совместимость/тесты | **1656 PASS, 47 ignored, 0 FAIL**; unstable test 20/20; check/diff/scan PASS; Release **82 409 984 байт**, SHA-256 `71EB50EC654E512FBC076073911B4E1C2D8AF8CDEA01AA021D6218EF0A7B5B55`, 2026-12-08 12:22:35 |
 | O6FIX661-09 | Физическая приёмка | **PENDING:** Controller + два Agent, активный операторский PowerPoint, A→B→C→A, два/несколько Agent, реальный Seek и точность ключевых кадров; журналы в рабочем окружении отсутствовали |
 
 ### Перенесено в backlog после FIX №6.6.1

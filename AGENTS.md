@@ -286,9 +286,9 @@ PowerPoint по командам Controller.
   2 и `.presentatorpack` v1 сохранены. Полный `cargo test`: **1656 PASS, 47
   ignored, 0 FAIL**; `slide_goto_and_actual_position_use_current_session` 20/20
   PASS; `cargo check --all-targets`, `git diff --check`,
-  `scan_ui_symbols.py` — PASS. Release: **82 301 952 байт**, SHA-256
-  `66AE8553DBB7CA90F94A4B1B3F8366055B3836CCE2FBA865C694CE335AB3B3A2`,
-  дата 2026-12-08 12:07:56. Физическая приёмка Controller + двух Agent —
+  `scan_ui_symbols.py` — PASS. Release: **82 409 984 байт**, SHA-256
+  `71EB50EC654E512FBC076073911B4E1C2D8AF8CDEA01AA021D6218EF0A7B5B55`,
+  дата 2026-12-08 12:22:35. Физическая приёмка Controller + двух Agent —
   **PENDING**.
 - Пакет №6 FIX №6.6 завершает стабилизацию операторского режима. `NextCompleted`
   получил `executed`: намеренно удержанный Next не считается выполнением, не

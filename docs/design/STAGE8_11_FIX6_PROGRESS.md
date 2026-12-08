@@ -2246,9 +2246,9 @@ Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены.
 queue boundaries, log cache hit, Seek protocol/capability/coordinator/UI/Agent
 runtime, telemetry-only progress.
 
-Release: **82 301 952 ????**, SHA-256
-`66AE8553DBB7CA90F94A4B1B3F8366055B3836CCE2FBA865C694CE335AB3B3A2`,
-???? 2026-12-08 12:07:56.
+Release: **82 409 984 ????**, SHA-256
+`71EB50EC654E512FBC076073911B4E1C2D8AF8CDEA01AA021D6218EF0A7B5B55`,
+???? 2026-12-08 12:22:35.
 
 Физическая приёмка Controller + двух Agent — **PENDING**: журналы `operator.txt`,
 `agent1.txt`, `agent2.txt` в рабочем окружении отсутствовали; сценарий —
