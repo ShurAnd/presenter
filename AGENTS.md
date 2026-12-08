@@ -6,13 +6,19 @@
 
 ## Architecture v2 — действующий Roadmap
 
-Начата поэтапная архитектурная переработка. Пакет №1 — только аудит и документация;
-реализацию следующих пакетов не начинать без отдельного задания. Полный актуальный
-Roadmap и доказательства: [`docs/architecture-v2/README.md`](docs/architecture-v2/README.md).
+Пакет №1 (аудит и документация) завершён и принят. Пакет №2 (проверка OOXML,
+Tauri 2 и WebView2) завершён с ограничениями: создан изолированный прототип
+`prototypes/ooxml-controller/`, решение — **C (контролируемый пилот, замена
+операторского PowerPoint сейчас NO-GO)**. Пакет №3 не начинать без отдельного
+задания. Полный Roadmap и отчёт:
+[`docs/architecture-v2/README.md`](docs/architecture-v2/README.md),
+[`docs/architecture-v2/13_OOXML_FEASIBILITY.md`](docs/architecture-v2/13_OOXML_FEASIBILITY.md).
 
 - Дальнейшее развитие отдельного операторского окна Microsoft PowerPoint прекращено.
   После доказанной миграции операторский PPTX-движок должен быть заменён на
   ChristopherVR/ooxml. До этого не удалять общий COM/Native Agent/Classic/preview.
+  OOXML пока не подключён к production: нет публичного in-container показа,
+  step API и step-level Previous.
 - Целевой Controller: Cargo Workspace, независимый Rust Application API, Tauri 2,
   React + TypeScript, WebView2. OOXML подключается как TypeScript-адаптер, а не как
   обязательная зависимость Rust core.
@@ -22,10 +28,14 @@ Roadmap и доказательства: [`docs/architecture-v2/README.md`](docs
   кэш SHA-256, докачка, CLI/lab и полезная функциональность сохраняются.
 - Прикладная логика должна работать без GUI tick/repaint. GUI получает snapshots/
   events и отправляет commands, но не владеет Fleet, COM, файлами и ShowCoordinator.
-- Одно-EXE сочетание Tauri и egui, offline WebView2 и OOXML fidelity требуют
-  доказательства в пакете №2; не считать их подтверждёнными заранее.
+- Одно-EXE сочетание Tauri и egui проверено по варианту B (повторный запуск того
+  же EXE в режимах controller/egui/agent); переключение двух GUI внутри одного
+  процесса не доказано. Offline assets и WebView2 проверены на доступном
+  окружении; отсутствие WebView2 и физическая приёмка — PENDING.
 - Полный прогон тестов временно отключён решением владельца. Не выдавать старые
-  результаты за проверки Architecture v2.
+  результаты за проверки Architecture v2. В пакете №2 запускались только
+  разрешённые проверки прототипа (npm ci/typecheck/build, cargo check, Tauri
+  build, git diff --check), без полного `cargo test`, Clippy и audit.
 
 ## Назначение
 
@@ -1148,9 +1158,13 @@ PowerPoint по командам Controller.
 ## Тестирование Architecture v2 (временное ограничение)
 
 Полный `cargo test` временно отключён решением владельца и не запускается без
-отдельного разрешения. В исследовательском пакете №1 запрещены также целевые тесты,
-Clippy, audit, Release и smoke; выполняются только чтение, статический анализ,
-`git diff --check` и проверка документации.
+отдельного разрешения. В исследовательском пакете №1 были запрещены также целевые
+тесты, Clippy, audit, Release и smoke; выполнялись только чтение, статический
+анализ, `git diff --check` и проверка документации. В пакете №2 для изолированного
+прототипа были разрешены `npm ci`, `npm run typecheck`, `npm run build`,
+`cargo check` прототипа, `npx tauri build --no-bundle`, `git diff --check` и
+физические сценарии в доступном окружении; полный `cargo test` Presentator,
+Clippy, audit и полный Release Presentator не запускались.
 
 В последующих рабочих пакетах, если задание их разрешает, выполнять только
 необходимые проверки изменённой логики:

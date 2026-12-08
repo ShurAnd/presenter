@@ -1,25 +1,32 @@
 # Presentator (Rust) — сводка проекта
 
-## Architecture v2 — архитектурная переработка начата
+## Architecture v2 — пакет №2 проверки завершён
 
-Пакет №1 выполняет исключительно исследовательский аудит и проектирование; рабочий
-код, зависимости, тесты и форматы не изменяются. Принято стратегическое решение
-прекратить развитие отдельного операторского окна Microsoft PowerPoint и после
-проверки заменить операторский PPTX-проигрыватель ChristopherVR/ooxml. Целевой стек
-Controller: Cargo Workspace, Rust Application API, Tauri 2, React + TypeScript и
-WebView2. Microsoft PowerPoint остаётся Native-движком Agent и локальной
-демонстрации; egui/eframe сохраняются для Agent и Classic на переходный период;
-Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохраняются.
+Пакет №1 (аудит и Roadmap) завершён и принят. Пакет №2 создал изолированный
+прототип `prototypes/ooxml-controller/` и практически проверил OOXML, Tauri 2,
+React, WebView2, offline и один EXE. Решение — **C: OOXML пригоден для
+контролируемого пилота, но замена операторского PowerPoint сейчас NO-GO**:
+работают рендеринг, forward-анимации, триггеры, медиа и offline, но нет
+публичного in-container показа, step API и step-level Previous. Production-код,
+Fleet Protocol 4, Native Agent и старый операторский PowerPoint не менялись.
 
-Roadmap из 22 пакетов, границы удаляемого/сохраняемого PowerPoint, инвентаризация,
-аудит тестов/зависимостей, Workspace, Application API, engines и Windows isolation:
-[`docs/architecture-v2/README.md`](docs/architecture-v2/README.md). Возможность
-одного EXE с Tauri и egui и пригодность OOXML не считаются доказанными до пакета №2.
+Целевой стек Controller остаётся: Cargo Workspace, Rust Application API, Tauri 2,
+React + TypeScript и WebView2. Microsoft PowerPoint остаётся Native-движком Agent
+и локальной демонстрации; egui/eframe сохраняются для Agent и Classic на
+переходный период; Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1
+сохраняются.
 
-По решению владельца полный прогон тестов временно отключён. В исследовательском
-пакете не запускаются полный/целевой `cargo test`, Clippy, audit, Release или smoke;
-ранее заявленные результаты ниже относятся к своим историческим этапам, а не к
-Architecture v2. Следующий шаг — только пакет №2 после отдельного задания.
+Roadmap из 22 пакетов и доказательства:
+[`docs/architecture-v2/README.md`](docs/architecture-v2/README.md). Полный отчёт
+пакета №2, матрица и ограничения:
+[`docs/architecture-v2/13_OOXML_FEASIBILITY.md`](docs/architecture-v2/13_OOXML_FEASIBILITY.md).
+
+По решению владельца полный прогон тестов временно отключён. В пакете №2
+запускались только разрешённые проверки прототипа (`npm ci`, typecheck, Vite
+build, `cargo check` прототипа, Tauri build, `git diff --check`) и физические
+сценарии в доступном окружении; полный `cargo test` Presentator, Clippy, audit
+и полный Release Presentator не запускались. Ранее заявленные результаты ниже
+относятся к своим историческим этапам, а не к Architecture v2. Пакет №3 не начат.
 
 ## История до Architecture v2
 

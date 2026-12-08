@@ -14,12 +14,19 @@
 - [`architecture-v2/06_TARGET_ARCHITECTURE.md`](architecture-v2/06_TARGET_ARCHITECTURE.md) —
   целевой Cargo Workspace; [`architecture-v2/08_APPLICATION_API.md`](architecture-v2/08_APPLICATION_API.md) —
   независимый контракт GUI/Rust.
+- [`architecture-v2/13_OOXML_FEASIBILITY.md`](architecture-v2/13_OOXML_FEASIBILITY.md) —
+  результаты пакета №2: прототип OOXML + Tauri 2 + WebView2, матрица
+  совместимости, ограничения и решение **C**.
 
-Выбранный стек Controller — Tauri 2 + React + TypeScript + WebView2; ChristopherVR/ooxml
-предполагается как новый операторский PPTX-движок. Развитие отдельного operator
-PowerPoint прекращено, но его общий COM/Native Agent/Classic/Preview код не удаляется
-до доказанной миграции. Полный прогон тестов временно отключён владельцем; результаты
-прошлых этапов ниже являются историческими, а не проверками Architecture v2.
+Выбранный стек Controller — Tauri 2 + React + TypeScript + WebView2.
+ChristopherVR/ooxml проверен изолированным прототипом: рендеринг,
+forward-анимации, триггеры, медиа и offline работают, но публичного
+in-container показа, step API и step-level Previous нет. Предварительное
+решение — **C: контролируемый пилот, замена операторского PowerPoint сейчас
+NO-GO**. Развитие отдельного operator PowerPoint прекращено, но его общий
+COM/Native Agent/Classic/Preview код не удаляется до доказанной миграции.
+Полный прогон тестов временно отключён владельцем; результаты прошлых этапов
+ниже являются историческими, а не проверками Architecture v2.
 
 ## История: 3.2.0, этапы 5–5.2.3 реализованы
 

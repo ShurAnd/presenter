@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Minimal capability set for the OOXML feasibility prototype. No filesystem, shell or arbitrary IPC permissions are granted.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
