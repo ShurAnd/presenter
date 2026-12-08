@@ -3402,10 +3402,13 @@ impl App {
                 if result.is_ok() && !*executed {
                     // Штатная блокировка последнего слайда: COM Next не
                     // вызывался. Это не ошибка и не повод ждать прогресс.
-                    // Снимаем все накопленные Next, чтобы не оставить
-                    // зависшее намерение и не повторять неопределённый шаг.
-                    let cleared = self.operator_runtime.standalone_pending.len();
-                    self.operator_runtime.standalone_pending.clear();
+                    // Снимаем только накопленные Next, сохраняя Previous:
+                    // пользователь не должен терять обратное нажатие.
+                    let before = self.operator_runtime.standalone_pending.len();
+                    self.operator_runtime
+                        .standalone_pending
+                        .retain(|direction| *direction != 1);
+                    let cleared = before - self.operator_runtime.standalone_pending.len();
                     self.operator_runtime.nav_problem = None;
                     jlog!(
                         "[OperatorRuntime] PPT_NAV_NEXT_BLOCKED gen={} request={} slide={} cleared={cleared} executed=false action=hold_last_slide",
@@ -6849,6 +6852,7 @@ mod tests {
             Some(Instant::now() - Duration::from_millis(1000));
         app.operator_runtime.standalone_pending.push_back(1);
         app.operator_runtime.standalone_pending.push_back(1);
+        app.operator_runtime.standalone_pending.push_back(-1);
         app.ppt.host.test_set_current_generation(40);
         app.ppt.host.test_allow_next_checked();
         let now = Instant::now();
@@ -6863,14 +6867,15 @@ mod tests {
             }
         ));
         assert!(app.operator_runtime.animation_fallback.is_none());
-        assert!(
-            app.operator_runtime.standalone_pending.is_empty(),
-            "заблокированный Next не оставляет зависших нажатий"
+        assert_eq!(
+            app.operator_runtime.standalone_pending.iter().copied().collect::<Vec<_>>(),
+            vec![-1],
+            "заблокированный Next снимает только Next, Previous сохраняется"
         );
         assert_eq!(app.operator_runtime.nav_problem, None);
         assert_eq!(app.operator_runtime.animation_conflict_logged, None);
         // Штатная блокировка не мешает предыдущему шагу.
-        assert!(app.operator_runtime_standalone_nav(-1));
+        app.operator_runtime_process_standalone_pending(now);
         let calls = drain_backend_calls(&mut app, now);
         assert_eq!(calls, vec![(4, Some(-2))]);
     }
