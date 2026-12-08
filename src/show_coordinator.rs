@@ -2180,6 +2180,9 @@ impl ShowCoordinator {
                 control
             });
         }
+        if matches!(control, crate::fleet::protocol::VideoControl::Seek(_)) && plan.video.is_empty() {
+            return Err("видео ещё не готово для групповой перемотки".into());
+        }
         Ok(plan)
     }
 
