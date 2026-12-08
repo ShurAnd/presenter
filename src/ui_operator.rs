@@ -153,9 +153,18 @@ fn offline_size_text(bytes: u64) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+struct VideoSeekPending {
+    target: f64,
+    from: f64,
+    sha256: String,
+    since: Instant,
+}
+
+const VIDEO_SEEK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub(crate) struct OperatorState {
-    pub(crate) open: bool,
-    pub(crate) material_details: Option<u64>,
+    pub(crate) open: bool,    pub(crate) material_details: Option<u64>,
     agent_search: String,
     problems_only: bool,
     device_details: Option<String>,
@@ -177,6 +186,7 @@ pub(crate) struct OperatorState {
     /// Ползунок групповой перемотки видео: значение, пока идёт drag.
     video_seek_value: Option<f64>,
     video_seek_active: bool,
+    video_seek_pending: Option<VideoSeekPending>,
     titlebar_dark: Option<bool>,
 }
 
@@ -202,6 +212,7 @@ impl Default for OperatorState {
             geometry_dirty: false,
             video_seek_value: None,
             video_seek_active: false,
+            video_seek_pending: None,
             titlebar_dark: None,
         }
     }
@@ -720,6 +731,30 @@ fn video_seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
     Some((position + delta).clamp(0.0, duration))
 }
 
+fn video_seek_confirmed(
+    target: f64,
+    from: f64,
+    actual: f64,
+    elapsed: Duration,
+    duration: f64,
+) -> bool {
+    if !target.is_finite()
+        || !from.is_finite()
+        || !actual.is_finite()
+        || !duration.is_finite()
+        || duration <= 0.0
+    {
+        return false;
+    }
+    // Старая телеметрия ровно на исходной позиции не подтверждает новый Seek.
+    if (target - from).abs() > 0.05 && (actual - from).abs() <= 0.05 {
+        return false;
+    }
+    let tolerance = 2.0 + elapsed.as_secs_f64() * 1.5;
+    let target = target.clamp(0.0, duration);
+    (actual - target).abs() <= tolerance
+}
+
 fn video_space_control(phase: VideoPhase) -> Option<VideoControl> {
     match phase {
         VideoPhase::Preparing
@@ -1118,6 +1153,7 @@ impl App {
 
     pub(crate) fn operator_tick(&mut self, now: Instant) {
         self.operator.timer.tick(&self.show_control, now);
+        self.operator_video_seek_pending_tick(now);
         self.ppt_close_tick(now);
         let target = self
             .show_control
@@ -3809,8 +3845,16 @@ impl App {
     ) -> bool {
         if !position.is_finite() || position < 0.0 || position > 86_400.0 {
             self.ui.status = "Видео: некорректная позиция перемотки".into();
+            self.operator.video_seek_pending = None;
             return false;
         }
+        // Новое намерение заменяет предыдущее ожидание Seek.
+        self.operator.video_seek_pending = None;
+        let Some((from, duration, sha256)) = self.operator_video_seek_reference() else {
+            self.ui.status = "Видео: длительность ещё неизвестна".into();
+            return false;
+        };
+        let target = position.min(duration);
         if self.show_control.active().is_some() {
             let local_matches = self
                 .show_control
@@ -3825,16 +3869,86 @@ impl App {
                     })
                 })
                 .unwrap_or(false);
-            if let Err(error) = self.fleet_video_seek(position, agent_id) {
+            if let Err(error) = self.fleet_video_seek(target, agent_id) {
                 self.ui.status = error;
                 return false;
             }
             if local_matches {
-                self.operator_runtime_video_seek_to(position);
+                self.operator_runtime_video_seek_to(target);
             }
+            self.operator.video_seek_pending = Some(VideoSeekPending {
+                target,
+                from,
+                sha256,
+                since: Instant::now(),
+            });
+            jlog!(
+                "[OperatorRuntime] OPERATOR_VIDEO_SEEK_PENDING target={target:.3} from={from:.3} individual={}",
+                agent_id.is_some()
+            );
+            true
+        } else if self.operator_runtime_video_seek_to(target) {
+            self.operator.video_seek_pending = Some(VideoSeekPending {
+                target,
+                from,
+                sha256,
+                since: Instant::now(),
+            });
+            jlog!(
+                "[OperatorRuntime] OPERATOR_VIDEO_SEEK_PENDING target={target:.3} from={from:.3} individual=false"
+            );
             true
         } else {
-            self.operator_runtime_video_seek_to(position)
+            false
+        }
+    }
+
+    fn operator_video_seek_reference(&self) -> Option<(f64, f64, String)> {
+        if self.show_control.active().is_some() {
+            let group = self.operator_group_view()?;
+            let (position, duration) = video_seek_reference(&group)?;
+            Some((position, duration, group.sha256))
+        } else {
+            let video = self.operator_runtime.video.as_ref()?;
+            let duration = video
+                .duration
+                .filter(|duration| duration.is_finite() && *duration > 0.0)?;
+            let sha = self
+                .operator_runtime
+                .material
+                .as_ref()
+                .map(|material| material.file.sha256.clone())?;
+            Some((
+                video.position.unwrap_or(0.0).clamp(0.0, duration),
+                duration,
+                sha,
+            ))
+        }
+    }
+
+    fn operator_video_seek_pending_tick(&mut self, now: Instant) {
+        let Some(pending) = self.operator.video_seek_pending.clone() else {
+            return;
+        };
+        let Some((actual, duration, sha256)) = self.operator_video_seek_reference() else {
+            self.operator.video_seek_pending = None;
+            return;
+        };
+        if !sha256.eq_ignore_ascii_case(&pending.sha256) {
+            self.operator.video_seek_pending = None;
+            return;
+        }
+        if video_seek_confirmed(pending.target, pending.from, actual, now.saturating_duration_since(pending.since), duration) {
+            self.operator.video_seek_pending = None;
+        } else if now.saturating_duration_since(pending.since) >= VIDEO_SEEK_CONFIRM_TIMEOUT {
+            self.operator.video_seek_pending = None;
+            self.ui.status = "Видео: перемотка не подтверждена".into();
+            jlog!(
+                "[OperatorRuntime] OPERATOR_VIDEO_SEEK_UNCONFIRMED target={:.3} actual={:.3} elapsed_ms={}",
+                pending.target,
+                actual,
+                now.saturating_duration_since(pending.since).as_millis()
+            );
         }
     }
 
@@ -3918,6 +4032,11 @@ impl App {
             };
             (video.position.unwrap_or(0.0).clamp(0.0, duration), duration)
         };
+        let base = self
+            .operator
+            .video_seek_pending
+            .as_ref()
+            .map_or(base, |pending| pending.target.clamp(0.0, duration));
         let Some(target) = video_seek_target(base, f64::from(delta), duration) else {
             return false;
         };
@@ -4086,10 +4205,16 @@ impl App {
         }
         if let Some((position, duration)) = video_seek_reference(group) {
             let enabled = video_can_seek(group);
+            let pending_target = self
+                .operator
+                .video_seek_pending
+                .as_ref()
+                .filter(|pending| pending.sha256.eq_ignore_ascii_case(&group.sha256))
+                .map(|pending| pending.target.clamp(0.0, duration));
             let mut value = if self.operator.video_seek_active {
                 self.operator.video_seek_value.unwrap_or(position)
             } else {
-                position
+                pending_target.unwrap_or(position)
             };
             let mut seek_target = None;
             ui.horizontal(|ui| {
@@ -6190,6 +6315,34 @@ mod tests {
         assert_eq!(video_seek_target(95.0, 10.0, 100.0), Some(100.0));
         assert_eq!(video_seek_target(f64::NAN, 1.0, 100.0), None);
         assert_eq!(video_seek_target(1.0, 1.0, 0.0), None);
+        assert!(video_seek_confirmed(
+            90.0,
+            20.0,
+            91.0,
+            Duration::from_millis(100),
+            200.0
+        ));
+        assert!(!video_seek_confirmed(
+            90.0,
+            20.0,
+            70.0,
+            Duration::from_millis(100),
+            200.0
+        ));
+        assert!(!video_seek_confirmed(
+            90.0,
+            20.0,
+            20.0,
+            Duration::from_millis(100),
+            200.0
+        ));
+        assert!(video_seek_confirmed(
+            90.0,
+            20.0,
+            95.0,
+            Duration::from_secs(4),
+            200.0
+        ));
     }
 
     #[test]
@@ -6221,6 +6374,11 @@ mod tests {
         assert!(video_can_seek(&group));
         assert_eq!(video_seek_reference(&group), Some((2.0, 10.0)));
         assert!(app.operator_video_seek_absolute(7.5, None));
+        assert_eq!(
+            app.operator.video_seek_pending.as_ref().map(|pending| pending.target),
+            Some(7.5),
+            "ползунок сохраняет ожидающую цель"
+        );
         for (agent, _) in &handles {
             assert!(
                 app.show_control
@@ -6231,6 +6389,14 @@ mod tests {
                 "Seek отправлен {agent}"
             );
         }
+        app.operator_video_seek_pending_tick(
+            Instant::now() + VIDEO_SEEK_CONFIRM_TIMEOUT + Duration::from_millis(1),
+        );
+        assert!(
+            app.operator.video_seek_pending.is_none(),
+            "timeout завершает неподтверждённое ожидание"
+        );
+        assert!(app.ui.status.contains("не подтверждена"));
     }
 
     #[test]
