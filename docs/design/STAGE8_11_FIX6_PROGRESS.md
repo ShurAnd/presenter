@@ -2129,3 +2129,127 @@ Release: **82 296 832 байт**, SHA-256
 
 Физическая приёмка групп A–D — **PENDING**:
 `docs/testing/STAGE8_11_FIX6_ACCEPTANCE.md`.
+
+## FIX №6.6.1 — групповая стабилизация и перемотка видео
+
+Дата: 08.12.2026. Исходный HEAD `84c8505`. Решение владельца: отдельный
+FIX №6.5.11 не выполняется, его замечания включены сюда. Версия 3.2.0,
+Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` v1 сохранены.
+
+### Причины физических дефектов
+
+- **Миниатюры другого материала.** В `ui_operator` выбор строки списка вызывал
+  `preview_select_item` только при `show_control.active().is_none()`. При
+  активной группе выбор B не менял `preview_selected`, поэтому лента оставалась
+  на A. Групповой снимок дополнительно выбирался через `select_material` без
+  известного из manifest количества слайдов, теряя total в `cache_only`.
+- **Групповая навигация при открытом PowerPoint оператора.** Отложенное
+  намерение создавалось только внутри `operator_runtime_after_ppt_position`,
+  которая вызывалась из событий телеметрии. После 600 мс без нового Pos
+  повторной проверки не было; команда Agent не отправлялась.
+- **Фоновая подготовка.** `material_prep` останавливал все задачи при любом
+  активном показе/операторском runtime, включая PDF/video/image worker и
+  удалённую группу без локального PowerPoint COM.
+- **Журнал.** `PPTX_ANIMATION_ANALYSIS_CACHE_HIT` писался при каждом
+  `prepare`, даже если материал уже имел тот же `Arc<PptxAnalysis>`.
+- **Очередь Next.** Блокировка удерживала только ведущую границу, но старый
+  `retain` удалял Next после Previous.
+- **Видео.** `video_seek_allowed` явно запрещал group_active; в Fleet не было
+  команды Seek и capability.
+
+### Предпросмотр A → B → A
+
+- Выбор строки списка всегда обновляет `preview_selected` и ленту, независимо
+  от активной группы; группа меняется только при запуске/двойном клике.
+- `preview_tick` уже разделяет выбранный и демонстрируемый SHA, generation и
+  request_id; поток B не наследует target A.
+- Снимок группы использует manifest.total через
+  `select_material_with_total` и остаётся `cache_only`; готовые JPEG
+  декодируются без COM.
+- Клик по миниатюре при выбранном B меняет только target предпросмотра B; при
+  отсутствии другого материала или совпадении SHA — существующий групповой
+  `show_go_to`.
+- `selected_preview_target...`, `selecting_next_material...`,
+  `matching_group_snapshot...` расширены проверками total/cache_only и
+  выбранного материала.
+
+### Фоновая подготовка
+
+- PPTX-подготовка использует общий COM-мост и блокируется только при активном
+  локальном/операторском PowerPoint (`session.show` PPT или runtime PPT).
+- PDF (отдельный `PdfPreview`), video (отдельный Media Foundation worker),
+  image (отдельный поток), manifest, decoding и XML/hash разрешены при
+  показе/группе, если нет COM-конфликта.
+- Очередь сохраняет задачу, пишет `MATERIAL_PREPARATION_DEFERRED
+  reason=ppt_com_busy` и возобновляется после освобождения PowerPoint.
+- `thumbnail_prep_requires_ppt_com` покрыт тестом.
+
+### Отложенное намерение оператора
+
+- `operator_runtime_tick` после `poll_ppt/process_intent` проверяет истечение
+  `OPERATOR_LOCAL_INTENT_STABLE` без нового события Pos.
+- Используется существующий `operator_ppt_intent_candidate`,
+  `local_operator_click`, generation/SHA/group/chairman/recipient checks;
+  `intent_sent_for` защищает от повторной отправки.
+- 600 мс сохранены как существующая защита; отдельный polling-поток не создан.
+- Тест `stable_local_intent_is_processed_without_new_telemetry` подтверждает
+  переход target 1→2 только по tick.
+
+### Анимации и телеметрия
+
+- Прогресс NextCompleted теперь определяется сменой слайда или ClickIndex, а не
+  новым seq/ClickCount. `new_telemetry_sequence_alone...` фиксирует отсутствие
+  ложного прогресса.
+- XML/COM, `animation_metadata_known`, частичный COM, NextChecked/NextCompleted,
+  последний слайд и Chairman Lock не переделывались.
+- Leading Next очищаются до первой Previous; Next после Previous сохраняются
+  (`drop_pending_next_boundary` + тесты).
+
+### Групповая перемотка видео
+
+- `VideoControl::Seek(f64)` — абсолютная позиция в секундах. Команда
+  отправляется только Agent с новым capability `video_seek`; старый Agent
+  получает понятный отказ, неизвестная команда ему не отправляется.
+- `AgentCapabilities::supports_video_seek` = удалённый video_show + file transfer
+  + явный `video_seek`; Protocol 4 сохранён, поле optional/default, старые
+  сообщения читаются.
+- ShowCoordinator проверяет все выбранные онлайн-участники, длительность,
+  generation/show_id, отсутствие закрытия и сохраняет absolute target; при
+  отсутствии capability хотя бы у одного онлайн-участника вся группа не
+  перематывается частично.
+- Agent `VideoRuntime::seek` валидирует finite/0…86400, clamp по duration,
+  дедуплицирует operation_id и сохраняет Play/Pause intent; Mute/громкость/
+  Fullscreen/TopMost/монитор не меняются.
+- UI: существующая панель видео получила ползунок absolute seek; при drag
+  сетевая команда не отправляется каждый кадр, по завершении — одна позиция.
+  Относительные ±10 с вычисляют единый absolute target.
+- Локальный операторский плеер получает ту же позицию, если показывает
+  групповой материал; standalone Seek работает без Fleet.
+- Успешная отправка не считается подтверждением: результат приходит
+  `VideoStatus.position`; ошибки/offline/timeout отражаются существующим
+  статусом. Покадровая точность после сетевого Seek не обещается.
+
+### Прочее
+
+- `PPTX_ANIMATION_ANALYSIS_CACHE_HIT` пишется только при новом `Arc`/SHA;
+  повторный GUI update не логируется.
+- `MATERIAL_PREPARATION_QUEUED` содержит item/SHA/kind/expected/reason.
+- ShutdownBarrier, Recovery/Restore, HWND/Hide/Show, кэш и геометрия окна
+  оператора не переделывались; полный прогон — регрессия.
+
+### Проверки FIX №6.6.1
+
+Полный `cargo test`: **1656 PASS, 47 ignored, 0 FAIL**.
+`slide_goto_and_actual_position_use_current_session` — 20/20 PASS.
+`cargo check --all-targets`, `git diff --check`, `scan_ui_symbols.py` — PASS.
+Новые/расширенные тесты: preview selection/total, prep policy, stable intent,
+queue boundaries, log cache hit, Seek protocol/capability/coordinator/UI/Agent
+runtime, telemetry-only progress.
+
+Release: **82 301 952 ????**, SHA-256
+`66AE8553DBB7CA90F94A4B1B3F8366055B3836CCE2FBA865C694CE335AB3B3A2`,
+???? 2026-12-08 12:07:56.
+
+Физическая приёмка Controller + двух Agent — **PENDING**: журналы `operator.txt`,
+`agent1.txt`, `agent2.txt` в рабочем окружении отсутствовали; сценарий —
+`docs/testing/STAGE8_11_FIX6_ACCEPTANCE.md`.

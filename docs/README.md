@@ -151,7 +151,10 @@
   заблокированного Next (`executed`), аудит ShutdownBarrier/жизненного
   цикла/HWND/кэша/Recovery/Controller-Agent, сохранение геометрии окна
   оператора, диагностика подготовки миниатюр и единый сценарий физической
-  приёмки групп A–D.
+  приёмки групп A–D. FIX №6.6.1: независимый выбор B и manifest total при
+  активной группе, разделение PPTX COM и безопасной подготовки, tick отложенного
+  намерения, защита Next после Previous, групповая перемотка видео по capability
+  `video_seek` и устранение повторов CACHE_HIT.
 - [`design/STAGE7_IMG_PROGRESS.md`](design/STAGE7_IMG_PROGRESS.md) — PNG-экспорт
   слайдов Controller (7.IMG.1), передача и manifest (7.IMG.2), RasterRuntime с
   удалённым показом без PowerPoint (7.IMG.3), индивидуальные режимы Native/Raster
