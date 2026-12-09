@@ -267,7 +267,9 @@ fn snapshot_server_failed(shared: &SharedSnapshot, error: &str) {
 fn snapshot_server_stopped(shared: &SharedSnapshot) {
     let mut s = snapshot_lock(shared);
     s.running = false;
-    s.server_error.clear();
+    // Не затираем причину аварийной остановки: snapshot_server_stopped
+    // вызывается и после критического overflow. Нормальная остановка имеет
+    // пустой server_error; новый запуск очищает его в snapshot_server_started.
     for rec in s.agents.values_mut() {
         if rec.state == AgentConnectionState::Online {
             rec.state = AgentConnectionState::Offline;
@@ -416,6 +418,15 @@ fn emit(ev: &SyncSender<FleetEvent>, wake: &Arc<dyn Fn() + Send + Sync>, event: 
 
 fn critical_overflow() -> bool {
     CRITICAL_OVERFLOW.load(Ordering::SeqCst)
+}
+
+#[cfg(debug_assertions)]
+pub fn diagnostic_abnormal_stop_preserves_error() -> bool {
+    let snapshot: SharedSnapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
+    snapshot_server_failed(&snapshot, "critical overflow");
+    snapshot_server_stopped(&snapshot);
+    let error = snapshot_lock(&snapshot).server_error.clone();
+    error == "critical overflow"
 }
 
 fn reset_critical_overflow() {

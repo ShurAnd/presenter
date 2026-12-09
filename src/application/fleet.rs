@@ -161,7 +161,7 @@ impl FleetService {
         self.handle = None;
         self.attached = false;
         self.server_running = false;
-        self.server_error.clear();
+        // Причина аварийной остановки остаётся видимой до нового Attach.
         self.backpressure = false;
         if clear {
             self.registry.clear();
@@ -328,7 +328,8 @@ impl FleetService {
             }
             FleetEvent::ServerStopped => {
                 self.server_running = false;
-                self.server_error.clear();
+                // server_error сохраняется, если это была аварийная остановка;
+                // штатная остановка уже имеет пустое поле.
                 self.registry.mark_all_offline("сервер остановлен");
             }
             FleetEvent::AgentUpsert(record) => {
