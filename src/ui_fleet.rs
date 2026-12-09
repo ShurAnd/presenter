@@ -490,7 +490,10 @@ impl App {
                     }
                     let _ = event;
                 }
-                FleetEvent::ChairmanVideoCommand { agent_id, session_id, command } => {
+                FleetEvent::ChairmanVideoCommand { agent_id, session_id, .. } => {
+                    // Управляющее решение и локальный эффект формирует
+                    // ShowRuntime. GUI не исполняет команду председателя
+                    // самостоятельно из FleetForward.
                     let current = self
                         .fleet
                         .registry
@@ -502,25 +505,6 @@ impl App {
                         jlog!(
                             "[FleetController] STALE_CHAIRMAN_VIDEO agent={agent_id} session={session_id} current={current:?}"
                         );
-                    } else {
-                        let local = match command.control {
-                            fleet::protocol::ChairmanVideoControl::Start => {
-                                fleet::protocol::VideoControl::Start
-                            }
-                            fleet::protocol::ChairmanVideoControl::Pause => {
-                                fleet::protocol::VideoControl::Pause
-                            }
-                            fleet::protocol::ChairmanVideoControl::Resume => {
-                                fleet::protocol::VideoControl::Resume
-                            }
-                            fleet::protocol::ChairmanVideoControl::Stop => {
-                                fleet::protocol::VideoControl::Stop
-                            }
-                            fleet::protocol::ChairmanVideoControl::Restart => {
-                                fleet::protocol::VideoControl::Restart
-                            }
-                        };
-                        self.operator_runtime_video_control(local);
                     }
                 }
                 FleetEvent::ChairmanMediaCommand { agent_id, session_id, command } => {
@@ -1866,12 +1850,6 @@ impl App {
         // пережить смену материала или новый запуск. При включённой опции
         // open_current сам закроет старый материал и сохранит политику
         // видимости (намеренно скрытое окно не раскрывается).
-        if !self.cfg.operator_show_material {
-            self.operator_runtime_close_material("new_group");
-        }
-        if self.session.show.is_some() {
-            self.close_show();
-        }
         let group_id = next_presentation_id();
         let material_source = self
             .session
@@ -1890,7 +1868,21 @@ impl App {
                 total_slides: Some(raster_total),
             }),
         };
+        let mut dispatch_sent = 0usize;
+        let mut dispatch_failed = 0usize;
         let started = match self.submit_show(command) {
+            crate::application::commands::CommandReply::ShowAccepted {
+                operation,
+                sent,
+                failed,
+            } => {
+                dispatch_sent = sent;
+                dispatch_failed = failed;
+                jlog!(
+                    "[FleetController] SHOW_COMMAND_ACCEPTED operation={operation:?} sent={sent} failed={failed}"
+                );
+                true
+            }
             crate::application::commands::CommandReply::Accepted { .. } => true,
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = format!("Запуск отменён: {}", error.message);
@@ -1901,10 +1893,11 @@ impl App {
                 );
                 false
             }
-            crate::application::commands::CommandReply::Pending { .. } => {
+            crate::application::commands::CommandReply::Pending { command } => {
+                self.pending_show_start = Some((command, id, kind));
                 self.ui.status =
-                    "Запуск принят runtime; подтверждение выполнения ожидается".into();
-                true
+                    "Запуск принят runtime; локальные действия ожидают подтверждения".into();
+                return;
             }
             other => {
                 self.ui.status = format!("Запуск не подтверждён runtime: {other:?}");
@@ -1956,6 +1949,32 @@ impl App {
         } else {
             format!("Группа {group_id}: не готовы/не отправлены: {skipped}")
         };
+        if dispatch_failed > 0 {
+            self.ui.status = if dispatch_sent > 0 {
+                format!(
+                    "Группа {group_id}: частично отправлено {dispatch_sent} Agent; ошибок {dispatch_failed}"
+                )
+            } else {
+                format!(
+                    "Группа {group_id}: ни одна Open-команда не отправлена; ошибок {dispatch_failed}"
+                )
+            };
+        }
+        self.confirm_start_local(dispatch_sent > 0);
+    }
+
+    /// Локальные действия запуска выполняются только после подтверждённого
+    /// commit прикладной команды. Pending не запускает их заранее.
+    pub(crate) fn confirm_start_local(&mut self, auto_open: bool) {
+        if !auto_open {
+            return;
+        }
+        if !self.cfg.operator_show_material {
+            self.operator_runtime_close_material("new_group");
+        }
+        if self.session.show.is_some() {
+            self.close_show();
+        }
         self.operator_auto_open_after_start(true);
         // Открытие операторского материала не является условием успешного
         // запуска группы: ошибка локального окна не отменяет команды Agent.
@@ -1976,13 +1995,26 @@ impl App {
             agent_id: agent_id.map(str::to_string),
             control,
         }) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status = format!("Видео: {:?}; команда отправлена", control);
+                Ok(())
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status =
+                    format!("Видео: {:?}; отправка не подтверждена runtime", control);
+                Err("результат видео-команды неизвестен".into())
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Видео-команда отменена shutdown".into();
+                Err("видео-команда отменена".into())
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message.clone();
                 Err(error.message)
             }
-            _ => {
-                self.ui.status = format!("Видео: {:?}; команда отправлена", control);
-                Ok(())
+            other => {
+                self.ui.status = format!("Видео: неожиданный ответ runtime: {other:?}");
+                Err("неожиданный результат видео-команды".into())
             }
         }
     }
@@ -1999,13 +2031,26 @@ impl App {
             agent_id: agent_id.map(str::to_string),
             control: fleet::protocol::VideoControl::Seek(position),
         }) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status = format!("Видео: перемотка {position:.3} отправлена");
+                Ok(())
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status =
+                    format!("Видео: перемотка {position:.3} не подтверждена runtime");
+                Err("результат перемотки неизвестен".into())
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Перемотка отменена shutdown".into();
+                Err("перемотка отменена".into())
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message.clone();
                 Err(error.message)
             }
-            _ => {
-                self.ui.status = format!("Видео: перемотка {position:.3} отправлена");
-                Ok(())
+            other => {
+                self.ui.status = format!("Видео: неожиданный ответ runtime: {other:?}");
+                Err("неожиданный результат перемотки".into())
             }
         }
     }
@@ -2029,6 +2074,21 @@ impl App {
         let scene_scope = self.scene_scope();
         let saved = self.fleet_recovery_snapshot(true).map(std::sync::Arc::new);
         match self.submit_show(crate::application::commands::ShowCommand::Close { saved }) {
+            crate::application::commands::CommandReply::ShowAccepted {
+                sent, failed, ..
+            } => {
+                self.recovery_set_chairman_hint(None);
+                self.ui.status = if failed == 0 {
+                    format!("Закрытие группы отправлено {sent} получателям")
+                } else {
+                    format!(
+                        "Закрытие группы: отправлено {sent}, ошибок {failed}; локальное закрытие выполнено"
+                    )
+                };
+                let background = self.scene_state(SceneKind::Background);
+                self.scene_record_intent(background, scene_scope);
+                true
+            }
             crate::application::commands::CommandReply::Accepted { .. } => {
                 self.recovery_set_chairman_hint(None);
                 self.ui.status =
@@ -2079,6 +2139,18 @@ impl App {
         let group_id = active.group_id;
         let saved = self.fleet_recovery_snapshot(true).map(std::sync::Arc::new);
         match self.submit_show(crate::application::commands::ShowCommand::ForceFinish { saved }) {
+            crate::application::commands::CommandReply::ShowAccepted {
+                sent, failed, ..
+            } => {
+                self.recovery_set_chairman_hint(None);
+                self.ui.status = format!(
+                    "Мероприятие логически завершено; Close отправлен {sent}, ошибок {failed}; физическое закрытие ожидает подтверждения"
+                );
+                jlog!(
+                    "[FleetController] FORCE_FINISH group={group_id} sent={sent} failed={failed} logical=true"
+                );
+                true
+            }
             crate::application::commands::CommandReply::Accepted { .. } => {
                 self.recovery_set_chairman_hint(None);
                 self.ui.status =
@@ -2862,11 +2934,23 @@ impl App {
             .and_then(|active| active.kind)
             == Some(crate::material::MaterialKind::PowerPoint);
         match self.submit_show(crate::application::commands::ShowCommand::NativeAction(action)) {
+            crate::application::commands::CommandReply::Accepted { .. } => native,
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Native-действие не подтверждено runtime".into();
+                false
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Native-действие отменено shutdown".into();
+                false
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message;
                 false
             }
-            _ => native,
+            other => {
+                self.ui.status = format!("Native-действие: неожиданный ответ {other:?}");
+                false
+            }
         }
     }
 
@@ -2876,10 +2960,21 @@ impl App {
             return;
         }
         match self.submit_show(crate::application::commands::ShowCommand::Next) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status.clear();
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Next: результат не подтверждён runtime".into();
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Next отменён shutdown".into();
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message;
             }
-            _ => self.ui.status.clear(),
+            other => {
+                self.ui.status = format!("Next: неожиданный ответ {other:?}");
+            }
         }
     }
 
@@ -2889,10 +2984,21 @@ impl App {
             return;
         }
         match self.submit_show(crate::application::commands::ShowCommand::Previous) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status.clear();
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Previous: результат не подтверждён runtime".into();
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Previous отменён shutdown".into();
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message;
             }
-            _ => self.ui.status.clear(),
+            other => {
+                self.ui.status = format!("Previous: неожиданный ответ {other:?}");
+            }
         }
     }
 
@@ -3003,10 +3109,21 @@ impl App {
             shape_id,
             control,
         }) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status.clear();
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Медиа: результат не подтверждён runtime".into();
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Медиа-команда отменена shutdown".into();
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message;
             }
-            _ => self.ui.status.clear(),
+            other => {
+                self.ui.status = format!("Медиа: неожиданный ответ {other:?}");
+            }
         }
     }
 
@@ -3022,10 +3139,21 @@ impl App {
             return;
         }
         match self.submit_show(crate::application::commands::ShowCommand::GoToSlide(number)) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status.clear();
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "GoToSlide: результат не подтверждён runtime".into();
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "GoToSlide отменён shutdown".into();
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message;
             }
-            _ => self.ui.status.clear(),
+            other => {
+                self.ui.status = format!("GoToSlide: неожиданный ответ {other:?}");
+            }
         }
     }
 
@@ -3061,15 +3189,24 @@ impl App {
     pub(crate) fn show_synchronize(&mut self) {
         let corrections = self.show.sync_correction_count();
         match self.submit_show(crate::application::commands::ShowCommand::Synchronize) {
-            crate::application::commands::CommandReply::Rejected(error) => {
-                self.ui.status = error.message;
-            }
-            _ => {
+            crate::application::commands::CommandReply::Accepted { .. } => {
                 self.ui.status = if corrections == 0 {
                     "Синхронизация: все доступные участники уже на целевой позиции".into()
                 } else {
                     format!("Синхронизация: отправлено корректирующих команд {corrections}")
                 };
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Синхронизация: результат не подтверждён runtime".into();
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Синхронизация отменена shutdown".into();
+            }
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
+            }
+            other => {
+                self.ui.status = format!("Синхронизация: неожиданный ответ {other:?}");
             }
         }
     }
@@ -3078,6 +3215,14 @@ impl App {
         match self.submit_show(crate::application::commands::ShowCommand::SetChairman(
             agent_id.into(),
         )) {
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Назначение председателя принято; ожидается подтверждение".into();
+                return;
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Назначение председателя отменено shutdown".into();
+                return;
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = format!("Нельзя назначить председателя: {}", error.message);
             }
@@ -3101,22 +3246,40 @@ impl App {
 
     pub(crate) fn show_cancel_chairman(&mut self) {
         match self.submit_show(crate::application::commands::ShowCommand::CancelChairman) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status = "Назначение председателя отменено; управление у оператора".into();
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Отмена председателя не подтверждена runtime".into();
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Отмена председателя отменена shutdown".into();
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message;
             }
-            _ => {
-                self.ui.status = "Назначение председателя отменено; управление у оператора".into();
+            other => {
+                self.ui.status = format!("Отмена председателя: неожиданный ответ {other:?}");
             }
         }
     }
 
     pub(crate) fn show_capture_control(&mut self) {
         match self.submit_show(crate::application::commands::ShowCommand::CaptureControl) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status = "Управление возвращено оператору".into();
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Возврат управления не подтверждён runtime".into();
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Возврат управления отменён shutdown".into();
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message;
             }
-            _ => {
-                self.ui.status = "Управление возвращено оператору".into();
+            other => {
+                self.ui.status = format!("Возврат управления: неожиданный ответ {other:?}");
             }
         }
     }
@@ -3140,11 +3303,20 @@ impl App {
             None => crate::application::commands::ShowCommand::RestoreAll,
         };
         match self.submit_show(command) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.ui.status = "Комплексное восстановление запрошено; итоги показаны по каждому устройству".into();
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status = "Восстановление принято; ожидается подтверждение runtime".into();
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Восстановление отменено shutdown".into();
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = error.message;
             }
-            _ => {
-                self.ui.status = "Комплексное восстановление запрошено; итоги показаны по каждому устройству".into();
+            other => {
+                self.ui.status = format!("Восстановление: неожиданный ответ {other:?}");
             }
         }
     }

@@ -103,6 +103,9 @@ pub(crate) struct ShowSnapshot {
     pub(crate) video_seek_view: Option<VideoSeekView>,
     pub(crate) compact_group_status: Option<String>,
     pub(crate) platform_error: Option<String>,
+    pub(crate) last_effect_status: Option<String>,
+    pub(crate) pending_confirmations: usize,
+    pub(crate) dispatch_failures: usize,
     pub(crate) pending_effects: Vec<super::effects::PendingEffectView>,
     pub(crate) timer_offset: Duration,
     pub(crate) started_at: Option<Instant>,
@@ -150,6 +153,9 @@ impl Default for ShowSnapshot {
             video_seek_view: None,
             compact_group_status: None,
             platform_error: None,
+            last_effect_status: None,
+            pending_confirmations: 0,
+            dispatch_failures: 0,
             pending_effects: Vec::new(),
             timer_offset: Duration::ZERO,
             started_at: None,
@@ -199,6 +205,7 @@ pub(crate) struct ShowEventOutcome {
     pub(crate) plans: Vec<NavigationPlan>,
     pub(crate) notice: Option<String>,
     pub(crate) error: Option<String>,
+    pub(crate) local_video: Option<VideoControl>,
     pub(crate) changed: bool,
 }
 
@@ -388,6 +395,9 @@ impl ShowService {
             video_seek_view: self.coordinator.video_seek_view(),
             compact_group_status: self.coordinator.compact_group_status(),
             platform_error: None,
+            last_effect_status: None,
+            pending_confirmations: 0,
+            dispatch_failures: 0,
             pending_effects: Vec::new(),
             timer_offset: self.coordinator.timer_offset(),
             started_at: self.coordinator.started_at(),
@@ -874,6 +884,23 @@ impl ShowService {
                 ) {
                     Ok(plan) => {
                         let sent = plan.video.len();
+                        outcome.local_video = Some(match command.control {
+                            crate::fleet::protocol::ChairmanVideoControl::Start => {
+                                VideoControl::Start
+                            }
+                            crate::fleet::protocol::ChairmanVideoControl::Pause => {
+                                VideoControl::Pause
+                            }
+                            crate::fleet::protocol::ChairmanVideoControl::Resume => {
+                                VideoControl::Resume
+                            }
+                            crate::fleet::protocol::ChairmanVideoControl::Stop => {
+                                VideoControl::Stop
+                            }
+                            crate::fleet::protocol::ChairmanVideoControl::Restart => {
+                                VideoControl::Restart
+                            }
+                        });
                         outcome.plan(plan);
                         outcome.notice = Some(format!(
                             "Председатель видео: {:?}; команд отправлено: {sent}",

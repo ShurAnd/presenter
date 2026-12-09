@@ -632,13 +632,43 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             modes,
             recovery_hint: None,
         })) {
-            CommandReply::Accepted { .. } => {}
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime StartShow: неожиданный ответ {other:?}")),
         }
         let started = handle.snapshot();
         if started.show.group_id != 4242 || started.show.participants.len() != 2 {
             return Err("ApplicationSnapshot не содержит ShowSnapshot после StartShow".into());
         }
+        let effects = handle.drain_platform_effects(8);
+        let Some(effect) = effects
+            .iter()
+            .find(|effect| effect.kind() == "scene_material_started")
+        else {
+            return Err("StartShow не сформировал platform effect".into());
+        };
+        let effect_id = effect.id();
+        let effect_generation = effect.generation();
+        let completion = crate::application::effects::PlatformEffectResult {
+            id: effect_id,
+            generation: effect_generation,
+            status: crate::application::effects::EffectStatus::Completed,
+            error: None,
+        };
+        match handle.submit(AppCommand::Show(ShowCommand::EffectResult(completion.clone()))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("EffectResult: неожиданный ответ {other:?}")),
+        }
+        if !handle
+            .snapshot()
+            .show
+            .last_effect_status
+            .as_deref()
+            .is_some_and(|status| status.contains("completed"))
+        {
+            return Err("EffectResult не отразил completed в ShowSnapshot".into());
+        }
+        // Повторный completion не должен повторно исполнять effect.
+        let _ = handle.submit(AppCommand::Show(ShowCommand::EffectResult(completion)));
         match handle.submit(AppCommand::Show(ShowCommand::Next)) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime Next: неожиданный ответ {other:?}")),
@@ -660,14 +690,14 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             other => return Err(format!("runtime CancelChairman: неожиданный ответ {other:?}")),
         }
         match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
-            CommandReply::Accepted { .. } => {}
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime Close: неожиданный ответ {other:?}")),
         }
         if !handle.snapshot().show.closing {
             return Err("runtime Close не выставил closing в ShowSnapshot".into());
         }
         match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
-            CommandReply::Accepted { .. } => {}
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime ForceFinish: неожиданный ответ {other:?}")),
         }
         if handle.snapshot().show.active().is_some() {

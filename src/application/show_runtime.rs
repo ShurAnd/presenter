@@ -24,7 +24,7 @@ use crate::show_coordinator::{
 
 use super::commands::ShowRecoveryHint;
 
-use super::effects::{EffectId, PendingEffect, PlatformEffect, PlatformEffectResult};
+use super::effects::{EffectId, EffectStatus, PendingEffect, PlatformEffect, PlatformEffectResult};
 use super::show::{
     next_presentation_id, reserve_presentation_id_above, ShowService, ShowSnapshot,
 };
@@ -35,6 +35,7 @@ use super::show_dispatch::{
 const PRESENTATION_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const PRESENTATION_CLOSE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_PENDING_EFFECTS: usize = 64;
+const EFFECT_CONFIRM_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 struct PendingPresentation {
@@ -60,6 +61,9 @@ pub(crate) struct ShowRuntime {
     pending_presentations: BTreeMap<(String, u64), PendingPresentation>,
     ppt_closing: bool,
     last_effect_error: Option<String>,
+    last_effect_status: Option<String>,
+    last_dispatch_sent: usize,
+    last_dispatch_failed: usize,
     return_sent: HashMap<String, (u64, Option<ShowReturnState>)>,
     last_chairman_send: Option<(String, u64, Instant)>,
     recovery_hint: Option<ShowRecoveryHint>,
@@ -81,6 +85,9 @@ impl ShowRuntime {
             pending_presentations: BTreeMap::new(),
             ppt_closing: false,
             last_effect_error: None,
+            last_effect_status: None,
+            last_dispatch_sent: 0,
+            last_dispatch_failed: 0,
             return_sent: HashMap::new(),
             last_chairman_send: None,
             recovery_hint: None,
@@ -95,6 +102,9 @@ impl ShowRuntime {
         let mut snapshot = self.service.snapshot();
         snapshot.revision = revision;
         snapshot.platform_error = self.last_effect_error.clone();
+        snapshot.last_effect_status = self.last_effect_status.clone();
+        snapshot.pending_confirmations = self.pending_presentations.len();
+        snapshot.dispatch_failures = self.last_dispatch_failed;
         snapshot.pending_effects = self
             .pending_effects
             .iter()
@@ -121,10 +131,19 @@ impl ShowRuntime {
         handle: Option<Arc<ControllerHandle>>,
         generation: u64,
     ) {
+        if self.generation != generation {
+            for (_, pending) in std::mem::take(&mut self.pending_effects) {
+                self.last_effect_status =
+                    Some(format!("{}: cancelled (generation changed)", pending.kind));
+            }
+        }
         self.handle = handle;
         self.generation = generation;
         self.pending_presentations.clear();
         self.return_sent.clear();
+        if self.last_effect_status.is_some() {
+            self.dirty = true;
+        }
         self.dirty = true;
     }
 
@@ -145,8 +164,9 @@ impl ShowRuntime {
         hint: Option<&ShowRecoveryHint>,
         registry: &AgentRegistry,
         now: Instant,
-    ) -> Result<StartPlan, String> {
+    ) -> Result<(StartPlan, usize, usize), String> {
         let transaction = self.service.begin_transaction();
+        let previous_hint = self.recovery_hint.clone();
         self.recovery_hint = hint.cloned();
         let plan = self.service.start_with_modes(group_id, material.clone(), seeds.clone(), modes);
         for seed in &seeds {
@@ -156,24 +176,31 @@ impl ShowRuntime {
         let saved = recovery_snapshot(&self.service.snapshot(), hint, false, None);
         if let Err(error) = recovery.save_critical(saved.as_ref(), false) {
             self.service.rollback(transaction);
+            self.recovery_hint = previous_hint;
             return Err(error);
         }
         self.service.commit(transaction);
         let mut next = || next_presentation_id();
+        let mut dispatch_sent = 0usize;
+        let mut dispatch_failed = 0usize;
         let mut close_plan = NavigationPlan::default();
         close_plan.close = plan.close.clone();
         self.dispatch_plan(close_plan, registry, now, &mut next);
+        dispatch_sent += self.last_dispatch_sent;
+        dispatch_failed += self.last_dispatch_failed;
         for seed in &seeds {
             if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
                 continue;
             }
             let Some(record) = registry.get(&seed.agent_id) else {
+                dispatch_failed += 1;
                 continue;
             };
             if record.state != crate::fleet::registry::AgentConnectionState::Online
                 || record.session_id != seed.session_id
             {
                 self.service.on_offline(&seed.agent_id, seed.session_id);
+                dispatch_failed += 1;
                 continue;
             }
             let mode = self
@@ -200,6 +227,8 @@ impl ShowRuntime {
             let mut plan = NavigationPlan::default();
             plan.open.push(command);
             self.dispatch_plan(plan, registry, now, &mut next);
+            dispatch_sent += self.last_dispatch_sent;
+            dispatch_failed += self.last_dispatch_failed;
         }
         let seeds_for_scene: Vec<(String, u64)> = seeds
             .iter()
@@ -211,12 +240,13 @@ impl ShowRuntime {
             PlatformEffect::SceneMaterialStarted {
                 id: effect_id,
                 generation: self.generation,
+                group_id,
                 seeds: seeds_for_scene,
             },
             now,
         );
         self.dirty = true;
-        Ok(plan)
+        Ok((plan, dispatch_sent, dispatch_failed))
     }
 
     pub(crate) fn close(
@@ -225,7 +255,7 @@ impl ShowRuntime {
         recovery: &mut super::recovery::RecoveryService,
         registry: &AgentRegistry,
         now: Instant,
-    ) -> Result<StartPlan, String> {
+    ) -> Result<(StartPlan, usize, usize), String> {
         let group_id = self
             .service
             .active()
@@ -256,7 +286,7 @@ impl ShowRuntime {
         close_plan.close = plan.close.clone();
         self.dispatch_plan(close_plan, registry, now, &mut next);
         self.dirty = true;
-        Ok(plan)
+        Ok((plan, self.last_dispatch_sent, self.last_dispatch_failed))
     }
 
     pub(crate) fn force_finish(
@@ -265,7 +295,7 @@ impl ShowRuntime {
         recovery: &mut super::recovery::RecoveryService,
         registry: &AgentRegistry,
         now: Instant,
-    ) -> Result<StartPlan, String> {
+    ) -> Result<(StartPlan, usize, usize), String> {
         let group_id = self
             .service
             .active()
@@ -296,7 +326,7 @@ impl ShowRuntime {
         close_plan.close = plan.close.clone();
         self.dispatch_plan(close_plan, registry, now, &mut next);
         self.dirty = true;
-        Ok(plan)
+        Ok((plan, self.last_dispatch_sent, self.last_dispatch_failed))
     }
 
     pub(crate) fn next(
@@ -395,15 +425,21 @@ impl ShowRuntime {
         let plan = self.service.video_control(agent_id, control, &mut next)?;
         self.dispatch_plan(plan.clone(), registry, now, &mut next);
         if agent_id.is_none() {
-            let effect_id = self.allocate_effect();
-            self.push_effect(
-                PlatformEffect::VideoControl {
-                    id: effect_id,
-                    generation: self.generation,
-                    control,
-                },
-                now,
-            );
+            if let Some(active) = self.service.snapshot().active() {
+                let effect_id = self.allocate_effect();
+                self.push_effect(
+                    PlatformEffect::VideoControl {
+                        id: effect_id,
+                        generation: self.generation,
+                        group_id: active.group_id,
+                        // Локальный video effect принадлежит группе/материалу,
+                        // а не отдельному Agent show_id.
+                        material_sha256: active.material.sha256.clone(),
+                        control,
+                    },
+                    now,
+                );
+            }
         }
         Ok(plan)
     }
@@ -714,8 +750,25 @@ impl ShowRuntime {
     ) {
         let mut next = || next_presentation_id();
         let outcome = self.service.handle_fleet_event(event, registry, now, &mut next);
+        let changed = outcome.changed;
+        let local_video = outcome.local_video;
         for plan in outcome.plans {
             self.dispatch_plan(plan, registry, now, &mut next);
+        }
+        if let Some(control) = local_video {
+            if let Some(active) = self.service.snapshot().active() {
+                let effect_id = self.allocate_effect();
+                self.push_effect(
+                    PlatformEffect::VideoControl {
+                        id: effect_id,
+                        generation: self.generation,
+                        group_id: active.group_id,
+                        material_sha256: active.material.sha256.clone(),
+                        control,
+                    },
+                    now,
+                );
+            }
         }
         if let crate::fleet::FleetEvent::PresentationState { agent_id, status } = event {
             let key = (agent_id.clone(), status.operation_id);
@@ -741,7 +794,7 @@ impl ShowRuntime {
                 self.dirty = true;
             }
         }
-        if outcome.changed {
+        if changed {
             self.dirty = true;
         }
     }
@@ -823,6 +876,39 @@ impl ShowRuntime {
         }
         self.send_return_states(registry, now);
         self.expire_pending(registry, now);
+        self.expire_effects(now);
+        self.dirty = true;
+    }
+
+    fn expire_effects(&mut self, now: Instant) {
+        let expired: Vec<EffectId> = self
+            .pending_effects
+            .iter()
+            .filter(|(_, pending)| now >= pending.deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        let had_expired = !expired.is_empty();
+        for id in expired {
+            if let Some(pending) = self.pending_effects.remove(&id) {
+                self.last_effect_status = Some(format!(
+                    "{}: {} (deadline)",
+                    pending.kind,
+                    EffectStatus::Unconfirmed.label()
+                ));
+                self.last_effect_error =
+                    Some("платформенный эффект не подтверждён до deadline".into());
+            }
+        }
+        if had_expired {
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn shutdown_effects(&mut self) {
+        for (_, pending) in std::mem::take(&mut self.pending_effects) {
+            self.last_effect_status =
+                Some(format!("{}: cancelled (shutdown)", pending.kind));
+        }
         self.dirty = true;
     }
 
@@ -831,16 +917,49 @@ impl ShowRuntime {
         result: PlatformEffectResult,
     ) {
         let Some(pending) = self.pending_effects.remove(&result.id) else {
+            // Повторный completion не должен повторно менять состояние.
             return;
         };
         if pending.generation != result.generation || result.generation != self.generation {
             // Поздний результат старого Controller не применяется к новому.
+            self.last_effect_status = Some(format!(
+                "{}: cancelled (stale generation)",
+                pending.kind
+            ));
+            self.dirty = true;
             return;
         }
-        if result.ok {
-            self.last_effect_error = None;
-        } else {
-            self.last_effect_error = result.error;
+        let keep_pending = result.status == EffectStatus::Dispatched
+            && pending.deadline > Instant::now();
+        self.last_effect_status = Some(format!(
+            "{}: {}",
+            pending.kind,
+            result.status.label()
+        ));
+        match result.status {
+            EffectStatus::Completed | EffectStatus::Dispatched => {
+                self.last_effect_error = None;
+            }
+            EffectStatus::Failed => {
+                self.last_effect_error = result
+                    .error
+                    .or_else(|| Some("платформенный эффект завершился ошибкой".into()));
+            }
+            EffectStatus::Cancelled => {
+                self.last_effect_error = None;
+            }
+            EffectStatus::Unconfirmed | EffectStatus::Queued => {
+                self.last_effect_error = Some(
+                    result
+                        .error
+                        .unwrap_or_else(|| "результат платформенного эффекта не подтверждён".into()),
+                );
+            }
+        }
+        if keep_pending {
+            // Dispatch не доказывает завершение локального движка. Ждём
+            // отдельный completion до deadline, иначе эффект станет unconfirmed.
+            self.pending_effects.insert(result.id, pending);
         }
         self.dirty = true;
     }
@@ -971,6 +1090,8 @@ impl ShowRuntime {
             effects: &mut self.effects,
             next: &mut self.next_effect,
             generation: self.generation,
+            group_id: snapshot.group_id,
+            material_sha256: snapshot.material.sha256.clone(),
             pending: &mut self.pending_effects,
             error: &mut self.last_effect_error,
         };
@@ -1051,6 +1172,8 @@ impl ShowRuntime {
         if let Some(notice) = plan.notice {
             self.last_effect_error = Some(notice);
         }
+        self.last_dispatch_sent = result.sent;
+        self.last_dispatch_failed = result.failed();
         if result.failed() > 0 {
             self.last_effect_error = Some(format!(
                 "не удалось отправить команд {} получателям",
@@ -1067,24 +1190,43 @@ impl ShowRuntime {
         id
     }
 
-    fn push_effect(&mut self, effect: PlatformEffect, _now: Instant) {
+    fn push_effect(&mut self, effect: PlatformEffect, now: Instant) {
         if self.pending_effects.len() >= MAX_PENDING_EFFECTS {
             self.last_effect_error = Some("очередь платформенных эффектов заполнена".into());
+            self.last_effect_status = Some(format!(
+                "{}: {}",
+                effect.kind(),
+                EffectStatus::Failed.label()
+            ));
             return;
         }
         let id = effect.id();
         let generation = effect.generation();
         let kind = effect.kind();
-        let pending = PendingEffect { generation, kind };
+        let pending = PendingEffect {
+            generation,
+            kind,
+            deadline: now + EFFECT_CONFIRM_DEADLINE,
+        };
         match self.effects.try_send(effect) {
             Ok(()) => {
                 self.pending_effects.insert(id, pending);
             }
             Err(TrySendError::Full(_)) => {
                 self.last_effect_error = Some("очередь платформенных эффектов заполнена".into());
+                self.last_effect_status = Some(format!(
+                    "{}: {}",
+                    kind,
+                    EffectStatus::Failed.label()
+                ));
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.last_effect_error = Some("GUI не принимает платформенные эффекты".into());
+                self.last_effect_status = Some(format!(
+                    "{}: {}",
+                    kind,
+                    EffectStatus::Failed.label()
+                ));
             }
         }
     }
@@ -1094,6 +1236,8 @@ struct RuntimeRasterPort<'a> {
     effects: &'a mut SyncSender<PlatformEffect>,
     next: &'a mut EffectId,
     generation: u64,
+    group_id: u64,
+    material_sha256: String,
     pending: &'a mut BTreeMap<EffectId, PendingEffect>,
     error: &'a mut Option<String>,
 }
@@ -1105,6 +1249,8 @@ impl RasterDispatchPort for RuntimeRasterPort<'_> {
         let effect = PlatformEffect::RasterRecheck {
             id,
             generation: self.generation,
+            group_id: self.group_id,
+            material_sha256: self.material_sha256.clone(),
             agent_id: agent_id.into(),
             slide,
         };
@@ -1115,6 +1261,7 @@ impl RasterDispatchPort for RuntimeRasterPort<'_> {
         let pending = PendingEffect {
             generation: self.generation,
             kind: effect.kind(),
+            deadline: Instant::now() + EFFECT_CONFIRM_DEADLINE,
         };
         match self.effects.try_send(effect) {
             Ok(()) => {

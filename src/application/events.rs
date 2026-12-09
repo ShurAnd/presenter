@@ -25,4 +25,6 @@ pub(crate) enum ApplicationEvent {
 pub(crate) enum OperationOutcome {
     Completed,
     Failed,
+    Dispatching,
+    Partial,
 }

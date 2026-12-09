@@ -636,6 +636,7 @@ fn run_runtime(
     let unflushed_forward_events = runtime.fleet.pending_len();
     runtime.fleet.detach(true);
     runtime.show.set_handle(None, runtime.fleet.generation());
+    runtime.show.shutdown_effects();
     let flush_error = runtime.recovery.shutdown_flush().err();
     if let Some(error) = &flush_error {
         crate::jlog!("[Application] shutdown_flush_failed: {error}");
@@ -727,6 +728,25 @@ fn handle_input(
     }
 }
 
+fn dispatch_outcome(sent: usize, failed: usize) -> (OperationOutcome, String) {
+    if failed == 0 {
+        (
+            OperationOutcome::Dispatching,
+            "команды отправлены; подтверждение Agent ожидается".into(),
+        )
+    } else if sent > 0 {
+        (
+            OperationOutcome::Partial,
+            format!("отправлено {sent} получателям, ошибок {failed}; подтверждение частичное"),
+        )
+    } else {
+        (
+            OperationOutcome::Failed,
+            format!("не отправлено ни одному получателю; ошибок {failed}"),
+        )
+    }
+}
+
 fn handle_show_command(
     command: ShowCommand,
     runtime: &mut RuntimeState,
@@ -767,12 +787,10 @@ fn handle_show_command(
                 &registry,
                 now,
             );
-            let outcome = if result.is_ok() {
-                OperationOutcome::Completed
-            } else {
-                OperationOutcome::Failed
+            let (outcome, message) = match &result {
+                Ok((_, sent, failed)) => dispatch_outcome(*sent, *failed),
+                Err(error) => (OperationOutcome::Failed, error.clone()),
             };
-            let message = result.as_ref().err().cloned().unwrap_or_default();
             if runtime.operations.finish(operation, outcome, message) {
                 runtime.event(
                     events,
@@ -784,8 +802,10 @@ fn handle_show_command(
                 );
             }
             match result {
-                Ok(_) => CommandReply::Accepted {
+                Ok((_, sent, failed)) => CommandReply::ShowAccepted {
                     operation: Some(operation),
+                    sent,
+                    failed,
                 },
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_start_failed",
@@ -808,10 +828,16 @@ fn handle_show_command(
                 &registry,
                 now,
             );
-            finish_show_operation(runtime, events, wake, operation, &result);
+            let summary = result
+                .as_ref()
+                .map(|(_, sent, failed)| (*sent, *failed))
+                .map_err(Clone::clone);
+            finish_show_operation(runtime, events, wake, operation, summary);
             match result {
-                Ok(_) => CommandReply::Accepted {
+                Ok((_, sent, failed)) => CommandReply::ShowAccepted {
                     operation: Some(operation),
+                    sent,
+                    failed,
                 },
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_close_failed",
@@ -834,10 +860,16 @@ fn handle_show_command(
                 &registry,
                 now,
             );
-            finish_show_operation(runtime, events, wake, operation, &result);
+            let summary = result
+                .as_ref()
+                .map(|(_, sent, failed)| (*sent, *failed))
+                .map_err(Clone::clone);
+            finish_show_operation(runtime, events, wake, operation, summary);
             match result {
-                Ok(_) => CommandReply::Accepted {
+                Ok((_, sent, failed)) => CommandReply::ShowAccepted {
                     operation: Some(operation),
+                    sent,
+                    failed,
                 },
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_force_finish_failed",
@@ -1020,14 +1052,12 @@ fn finish_show_operation(
     events: &SyncSender<ApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     operation: super::commands::OperationId,
-    result: &Result<impl Sized, String>,
+    result: Result<(usize, usize), String>,
 ) {
-    let outcome = if result.is_ok() {
-        OperationOutcome::Completed
-    } else {
-        OperationOutcome::Failed
+    let (outcome, message) = match &result {
+        Ok((sent, failed)) => dispatch_outcome(*sent, *failed),
+        Err(error) => (OperationOutcome::Failed, error.clone()),
     };
-    let message = result.as_ref().err().cloned().unwrap_or_default();
     if runtime.operations.finish(operation, outcome, message) {
         runtime.event(
             events,

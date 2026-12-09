@@ -223,6 +223,13 @@ pub(crate) enum CommandReply {
     /// Команда принята и исполнена runtime. Для длительной операции это не
     /// означает её завершение.
     Accepted { operation: Option<OperationId> },
+    /// Команда показа принята; dispatch уже выполнен, но подтверждение Agent
+    /// ещё не получено. `sent`/`failed` относятся к сетевым получателям.
+    ShowAccepted {
+        operation: Option<OperationId>,
+        sent: usize,
+        failed: usize,
+    },
     /// Команда уже находится в очереди, но не подтвердила результат за срок
     /// ожидания GUI. Не является отказом и не должна повторяться автоматически.
     Pending { command: CommandId },

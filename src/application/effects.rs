@@ -3,33 +3,66 @@
 //!
 //! Effect не считается исполненным после отправки. Legacy adapter выполняет
 //! его на допустимом потоке и возвращает типизированный результат. Runtime
-//! хранит pending-состояние и игнорирует завершение устаревшего поколения.
+//! хранит pending-состояние, проверяет identity и игнорирует устаревший
+//! результат.
 
 use crate::fleet::protocol::VideoControl;
 
 pub(crate) type EffectId = u64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectStatus {
+    Queued,
+    Dispatched,
+    Completed,
+    Failed,
+    Cancelled,
+    Unconfirmed,
+}
+
+impl EffectStatus {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            EffectStatus::Queued => "queued",
+            EffectStatus::Dispatched => "dispatched",
+            EffectStatus::Completed => "completed",
+            EffectStatus::Failed => "failed",
+            EffectStatus::Cancelled => "cancelled",
+            EffectStatus::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum PlatformEffect {
+    /// Закрывает локальный ресурс именно этой группы. Не отбрасывается только
+    /// потому, что уже существует новая активная группа.
     CloseLocalGroup {
         id: EffectId,
         generation: u64,
         group_id: u64,
     },
+    /// Локальное управление видео относится к конкретному group/show/material.
     VideoControl {
         id: EffectId,
         generation: u64,
+        group_id: u64,
+        material_sha256: String,
         control: VideoControl,
     },
+    /// Повторная проверка Raster допустима только для того же материала/слайда.
     RasterRecheck {
         id: EffectId,
         generation: u64,
+        group_id: u64,
+        material_sha256: String,
         agent_id: String,
         slide: u32,
     },
     SceneMaterialStarted {
         id: EffectId,
         generation: u64,
+        group_id: u64,
         seeds: Vec<(String, u64)>,
     },
 }
@@ -67,7 +100,7 @@ impl PlatformEffect {
 pub(crate) struct PlatformEffectResult {
     pub(crate) id: EffectId,
     pub(crate) generation: u64,
-    pub(crate) ok: bool,
+    pub(crate) status: EffectStatus,
     pub(crate) error: Option<String>,
 }
 
@@ -76,12 +109,14 @@ pub(crate) struct PendingEffectView {
     pub(crate) id: EffectId,
     pub(crate) kind: &'static str,
     pub(crate) generation: u64,
+    pub(crate) status: &'static str,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingEffect {
     pub(crate) generation: u64,
     pub(crate) kind: &'static str,
+    pub(crate) deadline: std::time::Instant,
 }
 
 impl PendingEffect {
@@ -90,6 +125,7 @@ impl PendingEffect {
             id,
             kind: self.kind,
             generation: self.generation,
+            status: EffectStatus::Queued.label(),
         }
     }
 }

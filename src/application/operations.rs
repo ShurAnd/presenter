@@ -14,6 +14,8 @@ pub(crate) enum OperationState {
     Running,
     Completed,
     Failed,
+    Dispatching,
+    Partial,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +105,8 @@ impl OperationRegistry {
         view.state = match outcome {
             OperationOutcome::Completed => OperationState::Completed,
             OperationOutcome::Failed => OperationState::Failed,
+            OperationOutcome::Dispatching => OperationState::Dispatching,
+            OperationOutcome::Partial => OperationState::Partial,
         };
         view.message = message.into();
         true

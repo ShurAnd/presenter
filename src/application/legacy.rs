@@ -67,13 +67,34 @@ impl App {
             .show
             .pending_effects
             .iter()
-            .map(|effect| format!("{}:{}:{}", effect.id, effect.kind, effect.generation))
+            .map(|effect| {
+                format!(
+                    "{}:{}:{}:{}",
+                    effect.id, effect.kind, effect.generation, effect.status
+                )
+            })
             .collect::<Vec<_>>()
             .join(",");
+        let show_operation = snapshot
+            .operations
+            .iter()
+            .rev()
+            .find(|operation| operation.kind.starts_with("show_"))
+            .map(|operation| {
+                format!(
+                    "{} {:?}: {}",
+                    operation.kind, operation.state, operation.message
+                )
+            })
+            .unwrap_or_else(|| "нет".into());
         let show_state = format!(
-            "show rev {} effects [{}] platform {}",
+            "show rev {} effects [{}] pending={} dispatch_failures={} effect={} op={} platform {}",
             snapshot.show.revision,
             effect_list,
+            snapshot.show.pending_confirmations,
+            snapshot.show.dispatch_failures,
+            snapshot.show.last_effect_status.as_deref().unwrap_or("-"),
+            show_operation,
             snapshot.show.platform_error.as_deref().unwrap_or("ok")
         );
         let shutdown = snapshot
@@ -234,7 +255,9 @@ impl App {
         {
             self.ppt_closing_reported = ppt_closing;
         }
+        self.poll_pending_show_start();
         self.apply_platform_effects();
+        self.flush_effect_results();
         for event in self.application.drain_events(64) {
             match event {
                 ApplicationEvent::StateChanged { revision } => {
@@ -276,49 +299,175 @@ impl App {
         }
     }
 
+    /// Pending Start не выполняет локальные действия до фактического
+    /// подтверждения команды. CommandId не повторяется.
+    fn poll_pending_show_start(&mut self) {
+        let Some((command, item_id, kind)) = self.pending_show_start else {
+            return;
+        };
+        match self.application.command_result(command) {
+            Some(CommandReply::ShowAccepted { sent, failed, .. }) => {
+                self.pending_show_start = None;
+                let source = self
+                    .session
+                    .items
+                    .iter()
+                    .find(|item| item.id == item_id)
+                    .map(|item| item.src.to_string_lossy().into_owned());
+                self.recovery_set_chairman_hint(None);
+                self.recovery_set_source_error(None);
+                self.recovery_set_material_hint(source, Some(item_id));
+                self.confirm_start_local(sent > 0);
+                self.ui.status = if failed > 0 {
+                    format!(
+                        "Группа подтверждена runtime; отправлено {sent}, ошибок {failed}; локальный запуск: {}",
+                        kind.label()
+                    )
+                } else {
+                    format!("Группа подтверждена runtime; локальный запуск: {}", kind.label())
+                };
+            }
+            Some(CommandReply::Accepted { .. }) => {
+                self.pending_show_start = None;
+                let source = self
+                    .session
+                    .items
+                    .iter()
+                    .find(|item| item.id == item_id)
+                    .map(|item| item.src.to_string_lossy().into_owned());
+                self.recovery_set_chairman_hint(None);
+                self.recovery_set_source_error(None);
+                self.recovery_set_material_hint(source, Some(item_id));
+                self.confirm_start_local(true);
+                self.ui.status =
+                    format!("Группа подтверждена runtime; локальный запуск: {}", kind.label());
+            }
+            Some(CommandReply::Rejected(error)) => {
+                self.pending_show_start = None;
+                self.ui.status = format!("Запуск отменён: {}", error.message);
+            }
+            Some(CommandReply::Cancelled { .. }) => {
+                self.pending_show_start = None;
+                self.ui.status = "Запуск отменён до исполнения (shutdown)".into();
+            }
+            Some(_) | None => {}
+        }
+    }
+
     /// Наблюдение о показе. Строится только по запросу runtime, а не каждый
     /// кадр; показываемое состояние не является подтверждением Agent.
     /// Исполнить типизированные платформенные эффекты runtime на UI-потоке.
     /// Отправка эффекта не считается исполнением: результат возвращается
     /// отдельной командой, а поздний/устаревший результат отбрасывается runtime.
     fn apply_platform_effects(&mut self) {
+        use crate::application::effects::{EffectStatus, PlatformEffect};
+
+        const MAX_EFFECT_RESULTS: usize = 64;
+        let active = self.show.active();
+        let current_group = active.map(|active| active.group_id).unwrap_or(0);
+        let current_material = active
+            .map(|active| active.material.sha256.clone())
+            .unwrap_or_default();
         for effect in self.application.drain_platform_effects(32) {
             let id = effect.id();
             let generation = effect.generation();
-            let result: Result<(), String> = match effect {
-                crate::application::effects::PlatformEffect::CloseLocalGroup { group_id, .. } => {
+            let (status, error) = match effect {
+                // Close относится к конкретной группе и обязан освободить её
+                // локальный ресурс даже после появления новой группы.
+                PlatformEffect::CloseLocalGroup { group_id, .. } => {
                     self.operator_runtime_close_for_group(group_id);
-                    Ok(())
+                    (EffectStatus::Dispatched, None)
                 }
-                crate::application::effects::PlatformEffect::VideoControl { control, .. } => {
-                    self.operator_runtime_video_control(control);
-                    Ok(())
-                }
-                crate::application::effects::PlatformEffect::RasterRecheck {
-                    agent_id, slide, ..
+                PlatformEffect::VideoControl {
+                    group_id,
+                    material_sha256,
+                    control,
+                    ..
                 } => {
-                    self.recheck_active_raster(&agent_id, slide);
-                    Ok(())
+                    let identity_ok = group_id == current_group
+                        && material_sha256.eq_ignore_ascii_case(&current_material);
+                    if identity_ok {
+                        self.operator_runtime_video_control(control);
+                        (EffectStatus::Dispatched, None)
+                    } else {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("video effect относится к другому показу".into()),
+                        )
+                    }
                 }
-                crate::application::effects::PlatformEffect::SceneMaterialStarted {
-                    seeds, ..
+                PlatformEffect::RasterRecheck {
+                    group_id,
+                    material_sha256,
+                    agent_id,
+                    slide,
+                    ..
                 } => {
-                    self.scene_material_started(&seeds);
-                    Ok(())
+                    if group_id == current_group
+                        && material_sha256.eq_ignore_ascii_case(&current_material)
+                    {
+                        self.recheck_active_raster(&agent_id, slide);
+                        (EffectStatus::Dispatched, None)
+                    } else {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("raster effect относится к другому материалу".into()),
+                        )
+                    }
+                }
+                PlatformEffect::SceneMaterialStarted { group_id, seeds, .. } => {
+                    if group_id == current_group {
+                        self.scene_material_started(&seeds);
+                        (EffectStatus::Completed, None)
+                    } else {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("scene effect относится к другой группе".into()),
+                        )
+                    }
                 }
             };
-            let (ok, error) = match result {
-                Ok(()) => (true, None),
-                Err(error) => (false, Some(error)),
+            let result = crate::application::effects::PlatformEffectResult {
+                id,
+                generation,
+                status,
+                error,
             };
-            let _ = self.application.try_submit(AppCommand::Show(
-                ShowCommand::EffectResult(crate::application::effects::PlatformEffectResult {
-                    id,
-                    generation,
-                    ok,
-                    error,
-                }),
-            ));
+            if self.pending_effect_results.len() >= MAX_EFFECT_RESULTS {
+                // Не блокируем UI. Runtime по deadline пометит эффект
+                // unconfirmed, поэтому потеря не выдаётся за завершение.
+                self.ui.status =
+                    "Очередь подтверждений эффектов заполнена; ожидается reconciliation".into();
+                crate::jlog!(
+                    "[Application] effect result queue full id={id} status={}",
+                    status.label()
+                );
+            } else {
+                self.pending_effect_results.push_back(result);
+            }
+        }
+    }
+
+    fn flush_effect_results(&mut self) {
+        while let Some(result) = self.pending_effect_results.front().cloned() {
+            match self.application.try_submit(AppCommand::Show(ShowCommand::EffectResult(result))) {
+                Ok(_) => {
+                    self.pending_effect_results.pop_front();
+                }
+                Err(error) if error.code == "runtime_busy" => {
+                    // Повторим на следующем pump, не повторяя сам effect.
+                    break;
+                }
+                Err(error) => {
+                    crate::jlog!(
+                        "[Application] effect result delivery failed code={} message={}",
+                        error.code,
+                        error.message
+                    );
+                    self.pending_effect_results.clear();
+                    break;
+                }
+            }
         }
     }
 

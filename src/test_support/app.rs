@@ -169,6 +169,8 @@ pub(crate) fn test_app() -> App {
         fleet: fleet::FleetState::default(),
         show: application::show::ShowSnapshot::default(),
         ppt_closing_reported: false,
+        pending_effect_results: std::collections::VecDeque::new(),
+        pending_show_start: None,
         application,
         pending_fleet_attach: None,
         operator: ui_operator::OperatorState::default(),
