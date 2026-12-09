@@ -323,6 +323,9 @@ pub(crate) struct PendingLocalOperatorClick {
     command: crate::application::commands::CommandId,
     group_id: u64,
     sha256: String,
+    /// Authority, при которой было отправлено локальное намерение. Смена
+    /// Chairman/Operator делает ожидание неактуальным.
+    authority: crate::show_coordinator::ControlSource,
     ppt_gen: u64,
     slide: u32,
     click: i32,
@@ -2205,13 +2208,15 @@ impl App {
             );
             return;
         }
-        let same_group = self.show.active().is_some_and(|active| {
-            active.group_id == pending.group_id
-                && active
-                    .material
-                    .sha256
-                    .eq_ignore_ascii_case(&pending.sha256)
-        }) && self.operator_runtime.owns_ppt(pending.ppt_gen)
+        let same_group = self.show.control_source() == pending.authority
+            && self.show.active().is_some_and(|active| {
+                active.group_id == pending.group_id
+                    && active
+                        .material
+                        .sha256
+                        .eq_ignore_ascii_case(&pending.sha256)
+            })
+            && self.operator_runtime.owns_ppt(pending.ppt_gen)
             && self
                 .operator_runtime
                 .ppt
@@ -3041,8 +3046,18 @@ impl App {
         let reply_at = Instant::now();
         match reply {
             crate::application::commands::CommandReply::Rejected(error) => {
+                // PowerPoint уже выполнил физическое нажатие. Если runtime
+                // отклонил NativeAction, возвращаемся к наблюдаемому локальному
+                // намерению, а не ждём несуществующего подтверждения.
+                self.operator_runtime.native_action_wait_seq = None;
+                self.operator_runtime.native_action_wait_baseline = None;
+                self.operator_runtime.native_action_wait_since = None;
+                self.operator_runtime.pending_intent = None;
+                if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
+                    ppt.intent_sent_for = None;
+                }
                 jlog!(
-                    "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED source=physical_arrow action={action:?} reason={} input_us={}",
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED source=physical_arrow action={action:?} reason={} input_us={} fallback=local_observation",
                     error.message,
                     reply_at.duration_since(input_at).as_micros()
                 );
@@ -3508,7 +3523,8 @@ impl App {
         // PowerPoint. Chairman, Restore и смена группы/материала не
         // блокируются: проверяются group_id и SHA-256 материала.
         if self.pending_local_operator_click.as_ref().is_some_and(|pending| {
-            pending.group_id == active.group_id
+            pending.authority == self.show.control_source()
+                && pending.group_id == active.group_id
                 && pending.sha256.eq_ignore_ascii_case(&active.material.sha256)
         }) {
             return;
@@ -4750,6 +4766,7 @@ impl App {
                     command,
                     group_id: intent.group_id,
                     sha256: intent.sha256.clone(),
+                    authority: self.show.control_source(),
                     ppt_gen: intent.ppt_gen,
                     slide: intent.slide,
                     click: intent.click,
