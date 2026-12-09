@@ -681,7 +681,6 @@ pub enum VideoPhase {
     Failed
 }
 
-#[allow(dead_code)] // используется GUI/диагностикой 6.4.3
 impl VideoPhase {
     pub fn label(self) -> &'static str {
         match self {

@@ -29,7 +29,6 @@ pub const THUMB_SIZE: PreviewSize = PreviewSize {
     width: 320,
     height: 180,
 };
-#[allow(dead_code)]
 pub const RASTER_EXPORT_VERSION: u32 = 1;
 
 /// Ограничение очереди незапущенных запросов.
@@ -92,13 +91,11 @@ pub struct PreviewSize {
 }
 
 impl PreviewSize {
-    #[allow(dead_code)]
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PreviewImageFormat {
     Jpeg,
@@ -129,7 +126,6 @@ pub enum PreviewPurpose {
 
 /// Профиль полноразмерного экспорта. Новые профили добавляются константами,
 /// поэтому идентификатор и схема остаются частью ключа кэша.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RasterProfile {
     pub id: &'static str,
@@ -138,7 +134,6 @@ pub struct RasterProfile {
     pub version: u32,
 }
 
-#[allow(dead_code)]
 pub const RASTER_1920X1080_PNG: RasterProfile = RasterProfile {
     id: "raster-1920x1080",
     bounds: LARGE_SIZE,
@@ -172,7 +167,6 @@ impl PreviewKey {
         }
     }
 
-    #[allow(dead_code)]
     pub fn for_raster(sha256: &str, slide: u32, profile: RasterProfile) -> Self {
         Self {
             sha256: normalize_sha(sha256),
@@ -494,7 +488,6 @@ impl PreviewCache {
         }
     }
 
-    #[allow(dead_code)]
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -903,7 +896,6 @@ impl PreviewEngine {
         }
     }
 
-    #[allow(dead_code)]
     pub fn cache(&self) -> &PreviewCache {
         &self.cache
     }
@@ -962,12 +954,6 @@ impl PreviewEngine {
             self.document.as_ref(),
             Some(PreviewDocument::Open { generation, .. }) if *generation == self.generation
         ) && matches!(self.open, OpenState::Ready)
-    }
-
-    /// Дисковое изображение готово, но текстура могла быть вытеснена.
-    #[allow(dead_code)]
-    pub fn image_cached(&mut self, key: &PreviewKey) -> bool {
-        self.cache.contains(key)
     }
 
     pub fn cache_clear_pending(&self) -> bool {
@@ -1064,19 +1050,16 @@ impl PreviewEngine {
         self.key_for(slide, THUMB_SIZE)
     }
 
-    #[allow(dead_code)]
     pub fn raster_key(&self, slide: u32, profile: RasterProfile) -> Option<PreviewKey> {
         let material = self.material.as_ref()?;
         Some(PreviewKey::for_raster(&material.sha256, slide, profile))
     }
 
     /// Запросить один полноразмерный PNG без экспорта остальной презентации.
-    #[allow(dead_code)]
     pub fn request_raster_slide(&mut self, slide: u32) -> Option<PreviewKey> {
         self.request_raster_slide_with_profile(slide, RASTER_1920X1080_PNG)
     }
 
-    #[allow(dead_code)]
     pub fn request_raster_slide_with_profile(
         &mut self,
         slide: u32,
@@ -1105,15 +1088,7 @@ impl PreviewEngine {
         Some(key)
     }
 
-    #[allow(dead_code)]
-    pub fn raster_state(&self, slide: u32, profile: RasterProfile) -> PreviewState {
-        self.raster_key(slide, profile)
-            .map(|key| self.state(&key))
-            .unwrap_or(PreviewState::NotRequested)
-    }
-
     /// Метаданные доступны только после полной проверки готового файла.
-    #[allow(dead_code)]
     #[cfg(test)]
     pub(crate) fn raster_request_priority(&self, key: &PreviewKey) -> Option<PreviewPriority> {
         self.requests.get(key).map(|meta| meta.priority)
@@ -1127,7 +1102,6 @@ impl PreviewEngine {
     }
 
     /// Явно изменить приоритет до следующей автоматической переоценки цели.
-    #[allow(dead_code)]
     pub fn set_raster_priority(&mut self, key: &PreviewKey, priority: PreviewPriority) -> bool {
         if !self.raster_requests.contains(key) {
             return false;
@@ -1140,7 +1114,6 @@ impl PreviewEngine {
 
     /// Отменить ожидание. Уже выполняющийся COM-вызов завершится, но его
     /// результат останется только в дисковом кэше и не будет опубликован.
-    #[allow(dead_code)]
     pub fn cancel_raster_request(&mut self, key: &PreviewKey) {
         self.raster_requests.remove(key);
         self.requests.remove(key);
@@ -1295,12 +1268,6 @@ impl PreviewEngine {
         }
         self.thumbnail_range = Some((from, to));
         self.refresh_requests();
-    }
-
-    /// Запросить только один видимый слайд (удобно для точечной диагностики).
-    #[allow(dead_code)]
-    pub fn request_thumbnail(&mut self, slide: u32) {
-        self.set_thumbnail_range(slide, slide);
     }
 
     #[cfg(test)]

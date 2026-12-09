@@ -3714,7 +3714,6 @@ impl AgentShow {
     }
 
     /// Локальный контракт команд 6.4.1. Сетевые сообщения появятся в 6.4.2.
-    #[allow(dead_code)]
     pub(crate) fn video_command(&mut self, command: agent_video::VideoCommand) -> Result<(), String> {
         if self.current.as_ref().is_none_or(|current| current.kind != MaterialKind::Video) {
             return Err("видео не является активным материалом".into());

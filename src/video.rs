@@ -167,31 +167,26 @@ impl Video {
     }
 
     /// Абсолютная пауза: повторный вызов не возобновляет видео.
-    #[allow(dead_code)] // публичный контракт 6.4.2; используется AgentVideoRuntime
     pub fn pause(&self) {
         self.send(VCmd::Pause);
     }
 
     /// Абсолютное продолжение: повторный вызов не ставит видео на паузу.
-    #[allow(dead_code)]
     pub fn resume(&self) {
         self.send(VCmd::Resume);
     }
 
     /// Остановить воспроизведение и подготовить начало; окно остаётся над фоном.
-    #[allow(dead_code)]
     pub fn stop(&self) {
         self.send(VCmd::Stop);
     }
 
     /// Начать с начала. Идемпотентность по operation_id обеспечивает Agent
     /// VideoRuntime; сам движок выполняет явный restart.
-    #[allow(dead_code)]
     pub fn restart(&self) {
         self.send(VCmd::Restart);
     }
 
-    #[allow(dead_code)]
     pub fn set_muted(&self, muted: bool) {
         self.send(VCmd::SetMuted(muted));
     }
