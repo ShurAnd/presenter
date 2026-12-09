@@ -24,6 +24,15 @@
 > `ShowTransaction`. Production `transitional_mut()` сокращены с 58 до 40.
 > ShowService по-прежнему выполняется на legacy egui-потоке; перенос в
 > application-runtime — следующий пакет.
+>
+> **Обновление пакета №5.3.4.** ShowService перенесён в существующий
+> Application Runtime; App больше не содержит ShowService и читает
+> `ShowSnapshot` только через `ApplicationSnapshot`. Production
+> `transitional_mut()` из GUI — **0**. Команды показа идут через
+> `AppCommand::Show`, Fleet show-события обрабатываются до GUI-forward,
+> прикладные сроки показа обслуживает `ShowTick`, а платформенные effects
+> возвращаются в legacy adapter типизированным контрактом. Подробности ниже и
+> в [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
 
 ## 1. Исходное состояние
 
@@ -239,7 +248,7 @@ GUI update
 | Подсистема | Состояние | Причина | Следующий шаг |
 |---|---|---|---|
 | `fleet_poll`, Fleet events, registry | **5.3: receiver+registry в runtime**, `fleet_poll` только Forward | `FleetSnapshot` и bounded bridge | №6–8 |
-| `show_control_tick`, navigation, restore | **5.3.3: ShowService владеет координатором; navigation и media/native/video dispatch — в application**; Close/Open/transition/recovery и event handlers transitional | App не владеет ShowCoordinator; 40 transitional call sites | 5.3.4/5.4 |
+| `show_control_tick`, navigation, restore | **5.3.4: ShowService в Application Runtime; команды через `AppCommand::Show`, события/сроки/dispatch — в runtime** | GUI получает `ShowSnapshot`; production `transitional_mut` = 0 | 5.4 (материалы/preview) |
 | `Session`/материалы | в `App` | `Item` смешивает domain, статусы подготовки и engine ids; `add_local` запускает renderer/PPT worker | 5.4 |
 | `Offline` export/import | в `App`/`ui_operator` | оркестрация Raster, `PreviewEngine` и file dialogs; сам worker уже фоновый | 5.6 |
 | `OperatorRuntime` | в `App` | COM/окно/сцена/PPT worker и UI-thread ownership | 5.6 + №8 |
@@ -315,6 +324,19 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 | ShowSnapshot revision | нет | есть |
 | ShowTransaction | нет | Start/Close/ForceFinish |
 
+### 11.2. Пакет №5.3.4
+
+| Метрика | 5.3.3 | 5.3.4 |
+|---|---:|---:|
+| Владелец ShowService | App (egui thread) | Application Runtime |
+| Поле `App.show_service: ShowService` | есть | удалено |
+| Production `transitional_mut()` из GUI | 40 | **0** |
+| Команды показа | прямые вызовы ShowService | `AppCommand::Show(ShowCommand)` |
+| ShowEvents | GUI + ShowService | runtime до GUI-forward |
+| Show deadlines | GUI tick | `ScheduledTask::ShowTick` |
+| Платформенные effects | прямые UI-вызовы | `PlatformEffect` + completion |
+| ShowSnapshot | отдельный | внутри `ApplicationSnapshot` |
+
 ## 12. Проверки пакета
 
 Выполнено:
@@ -323,7 +345,11 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 - `cargo check --all-targets` — PASS.
 - `cargo check --all-targets --features stage761-test-driver` — PASS.
 - `cargo run --quiet -- --application-probe` — PASS, вывод:
-  `APPLICATION_PROBE OK ... revision=16 commands=12 deadlines=9 snapshots=16 cancelled=256 state_removed=true`.
+  `APPLICATION_PROBE OK ... revision=27 commands=19 deadlines=17 snapshots=27 cancelled=256 state_removed=true`.
+- Сквозной runtime-маршрут probe: StartShow → Next → GoTo → Chairman →
+  Close → ForceFinish через `AppCommand::Show`; snapshot содержит ShowSnapshot.
+- `App` не содержит поля ShowService; production `transitional_mut()` из GUI
+  отсутствует, direct `execute_actions` вызывается только из runtime и probe.
 - `git diff --check` — PASS.
 - Проверка module declarations/dependency direction — `application` не содержит
   egui/eframe/COM/HWND; `legacy.rs` — единственный адаптер к `App`;
@@ -351,6 +377,10 @@ tests` считаются отдельно; baseline измерен на HEAD `7
   `ShowTransaction` подготовлены, но не заменяют будущий command/reply API.
 - `CRITICAL_OVERFLOW` остаётся process-global; причина остановки сохраняется,
   но флаг не привязан к экземпляру Controller.
+- Материалы/Raster readiness и recovery asset lookup всё ещё частично
+  используют GUI-наблюдения; полный перенос материалов — пакет №5.4.
+- Платформенные effects имеют completion, но реальное закрытие COM/локального
+  окна по-прежнему подтверждается существующими platform events.
 - `SaveCritical` синхронно ждёт disk-ack; это сохраняет прежнюю семантику
   отмены Open/Close, но GUI-поток может ждать записи.
 - `--application-probe` проверяет инфраструктуру восстановления, а не

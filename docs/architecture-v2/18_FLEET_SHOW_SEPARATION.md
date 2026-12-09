@@ -1,19 +1,92 @@
-# 18. Fleet и ShowCoordinator: фактическая граница пакетов №5.3/5.3.3
+# 18. Fleet и ShowCoordinator: фактическая граница пакетов №5.3/5.3.4
 
-Статус: **5.3.3 выполнен в границах текущего этапа.** ShowCoordinator принадлежит
-`application::show::ShowService`; App не владеет вторым координатором.
-ShowService по-прежнему выполняется на legacy egui-потоке, а не в
-application-runtime thread. Сетевое исполнение основных `NavigationPlan`
-вынесено из GUI в `application::show_dispatch`. Close/Open/transition/recovery
-dispatch, платформенные эффекты и часть event handlers пока остаются в GUI.
-Физическая приёмка PowerPoint/Fleet, реальный WSS/TLS и несколько физических
-Agent остаются **PENDING**.
+Статус: **5.3.4 выполнен в границах текущего этапа.** ShowService принадлежит
+Application Runtime и выполняется в его потоке. App больше не содержит
+ShowService, не вызывает его mutable API и получает immutable `ShowSnapshot`
+внутри `ApplicationSnapshot`. Production `transitional_mut()` из GUI — **0**.
+Закрытие/открытие/transition/recovery сетевые команды исполняет runtime;
+платформенные effects возвращаются legacy adapter с явным completion.
+Материалы/Raster readiness и часть recovery asset lookup пока используют
+GUI-наблюдения; полный перенос материалов — пакет №5.4. Физическая приёмка
+PowerPoint/Fleet, реальный WSS/TLS и несколько физических Agent — **PENDING**.
 
-Исходный HEAD пакета: `42ceeae43ecdb296ac49dca41b8c8b15507d242b`.
-Итоговый HEAD кода 5.3.3: `c48a59f`; документация — `4f05b80` и финальный
-артефактный коммит, указанный в итоговом отчёте.
+Исходный HEAD пакета: `8a97bab5c1eb91b13d050ce101a437cc5a5d2ac8`.
+Итоговый HEAD кода 5.3.4: указывается в итоговом отчёте после коммита.
+
+## 0. Пакет №5.3.4
+
+### 0.1. Что перенесено
+
+| Компонент | Владелец 5.3.4 |
+|---|---|
+| ShowService / ShowCoordinator | `application::show_runtime::ShowRuntime` внутри `RuntimeState` |
+| ShowSnapshot | `ApplicationSnapshot.show` |
+| Show commands | `AppCommand::Show(ShowCommand)` |
+| Show Fleet events | `ShowRuntime::handle_fleet_event` до GUI-forward |
+| Сетевой dispatch | `ShowRuntime::dispatch_plan` → `execute_actions` |
+| Show deadlines | `ScheduledTask::ShowTick` (100 мс) |
+| Recovery observation/finish | runtime из authoritative ShowSnapshot |
+| Платформенные effects | `PlatformEffect` → legacy adapter → `EffectResult` |
+
+GUI отправляет Start/Close/ForceFinish/Next/Previous/GoTo/Native/Synchronize/
+Restore/Chairman/Video/Media/display mode/local observation командами. Решение
+о доступности принимает ShowService; ответ `Accepted` означает принятие
+команды, а не подтверждение Agent. Отправка в транспорт и подтверждение
+исполнения по-прежнему различаются.
+
+### 0.2. Платформенные effects
+
+`application::effects::PlatformEffect` содержит id, generation и типизированные
+параметры. Legacy adapter исполняет effect на UI-потоке и возвращает
+`PlatformEffectResult`; runtime хранит pending effects, игнорирует поздний
+результат другого generation и отражает ошибку в `ShowSnapshot.platform_error`.
+Очередь ограничена 64 эффектами; переполнение даёт явную ошибку, а не молчаливую
+потерю.
+
+### 0.3. Recovery
+
+`ShowTransaction` сохранён. Start/Close/ForceFinish выполняют durable
+`RecoveryService::save_critical` до отправки Open/Close и до закрытия локального
+движка. При ошибке записи состояние откатывается, внешние команды не
+отправляются. Recovery observation и finish строятся runtime из ShowSnapshot;
+формат `fleet_active_show.json` и ActiveShowStore не менялись.
+
+### 0.4. Что осталось transitional
+
+- Material/Raster readiness: GUI проверяет sync snapshot и готовность PNG,
+  затем отправляет `RecoveryOpen`/`RecoveryNoteError`.
+- Управляемый Native ↔ Raster transition: GUI проверяет готовность и отправляет
+  `TransitionOpen`/`TransitionClose`/`TransitionFailed`; сетевой dispatch и
+  состояние остаются в runtime.
+- Локальные COM/PowerPoint/OperatorRuntime effects и preview/material subsystem
+  остаются на UI thread; это пакет №5.4/№8.
+- `CRITICAL_OVERFLOW` остаётся process-global, хотя причина остановки
+  сохраняется.
+
+### 0.5. Метрики и проверки 5.3.4
+
+| Метрика | 5.3.3 | 5.3.4 |
+|---|---:|---:|
+| Владелец ShowService | App | Application Runtime |
+| Production `transitional_mut()` из GUI | 40 | **0** |
+| Поле `App.show_service` | есть | удалено |
+| Прямые ShowService/ShowCoordinator API вызовы GUI | ~176 | 0 mutable; чтение через ShowSnapshot |
+| `src/application` файлов | 13 | 15 |
+| `src/application` строк | 4 156 | 7 397 |
+| Новые модули | — | `show_runtime.rs`, `effects.rs` |
+
+Выполнено: `cargo check`, `cargo check --all-targets`,
+`cargo check --all-targets --features stage761-test-driver`, debug probe,
+`git diff --check`, `scan_ui_symbols.py`. Debug probe:
+`APPLICATION_PROBE OK ... revision=27 commands=19 deadlines=17 snapshots=27
+cancelled=256 state_removed=true`. Probe проверяет сквозной runtime-маршрут
+StartShow/Next/GoTo/Chairman/Close/ForceFinish и direct recording sink для
+фактических команд. Не выполнялись: cargo test, Clippy, audit, Fleet Lab,
+Vinteo smoke. Физическая приёмка PENDING.
 
 ## 1. Что изменено в 5.3.3
+
+> Исторический раздел 5.3.3. Актуальное состояние пакета 5.3.4 — в разделе 0.
 
 | Область | Изменение |
 |---|---|
