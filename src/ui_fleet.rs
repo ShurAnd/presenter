@@ -41,6 +41,32 @@ pub(crate) struct RemoteScene {
     pub targets: BTreeMap<String, RemoteSceneTarget>,
 }
 
+/// Post-commit context запуска группы. Одинаково применяется к немедленному
+/// `ShowAccepted` и к позднему результату ранее принятой Pending-команды.
+#[derive(Clone, Debug)]
+pub(crate) struct StartCommitContext {
+    pub(crate) item_id: u64,
+    pub(crate) group_id: u64,
+    pub(crate) kind: crate::material::MaterialKind,
+    pub(crate) file: fleet::protocol::FileMeta,
+    pub(crate) material_source: Option<String>,
+    pub(crate) seeds: usize,
+    pub(crate) raster: usize,
+    pub(crate) skipped: usize,
+    pub(crate) video_unsupported: usize,
+    pub(crate) raster_unsupported: usize,
+    pub(crate) native_unsupported: usize,
+    /// Identity Controller на момент отправки Start. Поздний результат
+    /// другого поколения не должен запускать локальные действия.
+    pub(crate) controller_generation: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingShowStart {
+    pub(crate) command: crate::application::commands::CommandId,
+    pub(crate) context: StartCommitContext,
+}
+
 /// Восстановить актуальное накопленное время таймера на момент reconnect.
 fn refreshed_scene(target: &RemoteSceneTarget, now: Instant) -> SceneState {
     let mut scene = target.desired.clone();
@@ -1868,22 +1894,43 @@ impl App {
                 total_slides: Some(raster_total),
             }),
         };
-        let mut dispatch_sent = 0usize;
-        let mut dispatch_failed = 0usize;
-        let started = match self.submit_show(command) {
+        let context = StartCommitContext {
+            item_id: id,
+            group_id,
+            kind,
+            file: file.clone(),
+            material_source,
+            seeds: seeds.len(),
+            raster: modes
+                .values()
+                .filter(|mode| **mode == crate::material::DisplayMode::Raster)
+                .count(),
+            skipped,
+            video_unsupported,
+            raster_unsupported,
+            native_unsupported,
+            controller_generation: self.application.snapshot().fleet.generation,
+        };
+        // Новая попытка запуска инвалидирует ожидание предыдущей. Поздний
+        // результат старой Pending-команды не должен открыть её материал.
+        self.pending_show_start = None;
+        let accepted_dispatch = match self.submit_show(command) {
             crate::application::commands::CommandReply::ShowAccepted {
                 operation,
-                sent,
-                failed,
+                dispatch,
             } => {
-                dispatch_sent = sent;
-                dispatch_failed = failed;
                 jlog!(
-                    "[FleetController] SHOW_COMMAND_ACCEPTED operation={operation:?} sent={sent} failed={failed}"
+                    "[FleetController] SHOW_COMMAND_ACCEPTED operation={operation:?} open_sent={} open_failed={} close_sent={} close_failed={}",
+                    dispatch.open_sent,
+                    dispatch.open_failed,
+                    dispatch.close_sent,
+                    dispatch.close_failed
                 );
-                true
+                Some(dispatch)
             }
-            crate::application::commands::CommandReply::Accepted { .. } => true,
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                Some(crate::application::commands::ShowDispatch::default())
+            }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.ui.status = format!("Запуск отменён: {}", error.message);
                 jlog!(
@@ -1891,84 +1938,135 @@ impl App {
                     error.code,
                     error.message
                 );
-                false
+                None
             }
             crate::application::commands::CommandReply::Pending { command } => {
-                self.pending_show_start = Some((command, id, kind));
+                self.pending_show_start = Some(PendingShowStart { command, context });
                 self.ui.status =
                     "Запуск принят runtime; локальные действия ожидают подтверждения".into();
                 return;
             }
             other => {
                 self.ui.status = format!("Запуск не подтверждён runtime: {other:?}");
-                false
+                None
             }
         };
-        if !started {
-            return;
+        if let Some(dispatch) = accepted_dispatch {
+            self.apply_show_start_committed(&context, dispatch);
         }
-        self.refresh_animation_expectations_for_sha(&file.sha256);
+    }
+
+    /// Обновить read-only snapshot показа без ожидания следующего GUI tick.
+    /// Нужен, чтобы post-commit действия Start видели только что созданную
+    /// группу и не открывали материал по устаревшему snapshot.
+    pub(crate) fn refresh_show_snapshot_from_runtime(&mut self) {
+        let snapshot = self.application.snapshot();
+        if self.show.revision != snapshot.show.revision {
+            self.show = snapshot.show.clone();
+        }
+    }
+
+    /// Единая последовательность post-commit действий Start. Вызывается как
+    /// для немедленного ответа, так и для позднего Pending-результата после
+    /// проверки identity группы/материала/generation.
+    pub(crate) fn apply_show_start_committed(
+        &mut self,
+        context: &StartCommitContext,
+        dispatch: crate::application::commands::ShowDispatch,
+    ) {
+        self.refresh_show_snapshot_from_runtime();
+        self.refresh_animation_expectations_for_sha(&context.file.sha256);
         self.recovery_set_chairman_hint(None);
         self.recovery_set_source_error(None);
-        self.recovery_set_material_hint(material_source, Some(id));
-        jlog!(
-            "[FleetController] GROUP_START group={group_id} seeds={} raster={}",
-            seeds.len(),
-            modes.values().filter(|mode| **mode == crate::material::DisplayMode::Raster).count()
+        self.recovery_set_material_hint(
+            context.material_source.clone(),
+            Some(context.item_id),
         );
-        if kind == crate::material::MaterialKind::Video {
+        jlog!(
+            "[FleetController] GROUP_START group={} seeds={} raster={}",
+            context.group_id,
+            context.seeds,
+            context.raster
+        );
+        if context.kind == crate::material::MaterialKind::Video {
             self.preview_group_source = None;
             self.preview_material_error = None;
             self.preview_selected = None;
-        } else if let Some(item) = self.session.items.iter().find(|item| item.id == id) {
+        } else if let Some(item) = self
+            .session
+            .items
+            .iter()
+            .find(|item| item.id == context.item_id)
+        {
             self.preview_group_source = Some(crate::PreviewGroupSource {
-                sha256: file.sha256.clone(),
-                name: file.name.clone(),
+                sha256: context.file.sha256.clone(),
+                name: context.file.name.clone(),
                 path: item.src.clone(),
             });
             self.preview_material_error = None;
             self.preview_selected = None;
         }
-        self.ui.status = if skipped == 0 {
-            format!("Группа {group_id}: запуск отправлен")
-        } else if video_unsupported > 0 {
+        self.ui.status = if context.skipped == 0 {
+            format!("Группа {}: запуск отправлен", context.group_id)
+        } else if context.video_unsupported > 0 {
             format!(
-                "Группа {group_id}: не поддерживают удалённое видео: {video_unsupported}; прочие пропуски: {}",
-                skipped.saturating_sub(video_unsupported)
+                "Группа {}: не поддерживают удалённое видео: {}; прочие пропуски: {}",
+                context.group_id,
+                context.video_unsupported,
+                context
+                    .skipped
+                    .saturating_sub(context.video_unsupported)
             )
-        } else if raster_unsupported > 0 {
+        } else if context.raster_unsupported > 0 {
             format!(
-                "Группа {group_id}: не поддерживают Raster: {raster_unsupported}; прочие пропуски: {}",
-                skipped.saturating_sub(raster_unsupported)
+                "Группа {}: не поддерживают Raster: {}; прочие пропуски: {}",
+                context.group_id,
+                context.raster_unsupported,
+                context
+                    .skipped
+                    .saturating_sub(context.raster_unsupported)
             )
-        } else if native_unsupported > 0 {
+        } else if context.native_unsupported > 0 {
             format!(
-                "Группа {group_id}: Native PowerPoint недоступен: {native_unsupported}; переключите эти устройства в «Картинки» вручную; прочие пропуски: {}",
-                skipped.saturating_sub(native_unsupported)
+                "Группа {}: Native PowerPoint недоступен: {}; переключите эти устройства в «Картинки» вручную; прочие пропуски: {}",
+                context.group_id,
+                context.native_unsupported,
+                context
+                    .skipped
+                    .saturating_sub(context.native_unsupported)
             )
         } else {
-            format!("Группа {group_id}: не готовы/не отправлены: {skipped}")
+            format!(
+                "Группа {}: не готовы/не отправлены: {}",
+                context.group_id, context.skipped
+            )
         };
-        if dispatch_failed > 0 {
-            self.ui.status = if dispatch_sent > 0 {
+        if dispatch.open_failed > 0 {
+            self.ui.status = if dispatch.open_sent > 0 {
                 format!(
-                    "Группа {group_id}: частично отправлено {dispatch_sent} Agent; ошибок {dispatch_failed}"
+                    "Группа {}: частично отправлено {} Open; ошибок {}; Close прежних участников: отправлено {}, ошибок {}",
+                    context.group_id,
+                    dispatch.open_sent,
+                    dispatch.open_failed,
+                    dispatch.close_sent,
+                    dispatch.close_failed
                 )
             } else {
                 format!(
-                    "Группа {group_id}: ни одна Open-команда не отправлена; ошибок {dispatch_failed}"
+                    "Группа {}: ни одна Open-команда не отправлена; ошибок {}; Close прежних участников: отправлено {}, ошибок {}",
+                    context.group_id,
+                    dispatch.open_failed,
+                    dispatch.close_sent,
+                    dispatch.close_failed
                 )
             };
         }
-        self.confirm_start_local(dispatch_sent > 0);
+        self.confirm_start_local();
     }
 
     /// Локальные действия запуска выполняются только после подтверждённого
     /// commit прикладной команды. Pending не запускает их заранее.
-    pub(crate) fn confirm_start_local(&mut self, auto_open: bool) {
-        if !auto_open {
-            return;
-        }
+    pub(crate) fn confirm_start_local(&mut self) {
         if !self.cfg.operator_show_material {
             self.operator_runtime_close_material("new_group");
         }
@@ -2058,6 +2156,9 @@ impl App {
 
 
     pub(crate) fn fleet_close_presentations(&mut self) -> bool {
+        // Закрытие инвалидирует отложенный Start: его поздний результат не
+        // должен открыть локальный материал уже закрытой группы.
+        self.pending_show_start = None;
         if self.show.active().is_none() && self.show.retired().next().is_none() {
             if self.operator_runtime.has_backend()
                 || self.operator_runtime.material.is_some()
@@ -2075,14 +2176,18 @@ impl App {
         let saved = self.fleet_recovery_snapshot(true).map(std::sync::Arc::new);
         match self.submit_show(crate::application::commands::ShowCommand::Close { saved }) {
             crate::application::commands::CommandReply::ShowAccepted {
-                sent, failed, ..
+                dispatch, ..
             } => {
                 self.recovery_set_chairman_hint(None);
-                self.ui.status = if failed == 0 {
-                    format!("Закрытие группы отправлено {sent} получателям")
+                self.ui.status = if dispatch.close_failed == 0 {
+                    format!(
+                        "Закрытие группы отправлено {} получателям",
+                        dispatch.close_sent
+                    )
                 } else {
                     format!(
-                        "Закрытие группы: отправлено {sent}, ошибок {failed}; локальное закрытие выполнено"
+                        "Закрытие группы: отправлено {}, ошибок {}; локальное закрытие выполнено",
+                        dispatch.close_sent, dispatch.close_failed
                     )
                 };
                 let background = self.scene_state(SceneKind::Background);
@@ -2128,6 +2233,8 @@ impl App {
     /// отправкой Close состояние завершается на диске; при ошибке сохранения
     /// принудительное завершение отменяется и группа остаётся рабочей.
     pub(crate) fn fleet_force_finish_presentations(&mut self) -> bool {
+        // Принудительное завершение также инвалидирует отложенный Start.
+        self.pending_show_start = None;
         let Some(active) = self.show.active() else {
             self.ui.status = "Нет активного мероприятия для принудительного завершения".into();
             return true;
@@ -2140,14 +2247,17 @@ impl App {
         let saved = self.fleet_recovery_snapshot(true).map(std::sync::Arc::new);
         match self.submit_show(crate::application::commands::ShowCommand::ForceFinish { saved }) {
             crate::application::commands::CommandReply::ShowAccepted {
-                sent, failed, ..
+                dispatch, ..
             } => {
                 self.recovery_set_chairman_hint(None);
                 self.ui.status = format!(
-                    "Мероприятие логически завершено; Close отправлен {sent}, ошибок {failed}; физическое закрытие ожидает подтверждения"
+                    "Мероприятие логически завершено; Close отправлен {}, ошибок {}; физическое закрытие ожидает подтверждения",
+                    dispatch.close_sent, dispatch.close_failed
                 );
                 jlog!(
-                    "[FleetController] FORCE_FINISH group={group_id} sent={sent} failed={failed} logical=true"
+                    "[FleetController] FORCE_FINISH group={group_id} close_sent={} close_failed={} logical=true",
+                    dispatch.close_sent,
+                    dispatch.close_failed
                 );
                 true
             }

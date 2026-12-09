@@ -728,21 +728,31 @@ fn handle_input(
     }
 }
 
-fn dispatch_outcome(sent: usize, failed: usize) -> (OperationOutcome, String) {
+/// Итог именно фазы dispatch. `Dispatched` не означает подтверждённый показ
+/// на Agent; реестр операций не отслеживает второй этап.
+fn dispatch_outcome(
+    command: &str,
+    sent: usize,
+    failed: usize,
+) -> (OperationOutcome, String) {
     if failed == 0 {
         (
-            OperationOutcome::Dispatching,
-            "команды отправлены; подтверждение Agent ожидается".into(),
+            OperationOutcome::Dispatched,
+            format!(
+                "{command}: dispatch завершён, отправлено {sent}; подтверждение Agent ожидается"
+            ),
         )
     } else if sent > 0 {
         (
             OperationOutcome::Partial,
-            format!("отправлено {sent} получателям, ошибок {failed}; подтверждение частичное"),
+            format!(
+                "{command}: отправлено {sent} получателям, ошибок {failed}; подтверждение частичное"
+            ),
         )
     } else {
         (
             OperationOutcome::Failed,
-            format!("не отправлено ни одному получателю; ошибок {failed}"),
+            format!("{command}: не отправлено ни одному получателю; ошибок {failed}"),
         )
     }
 }
@@ -788,7 +798,9 @@ fn handle_show_command(
                 now,
             );
             let (outcome, message) = match &result {
-                Ok((_, sent, failed)) => dispatch_outcome(*sent, *failed),
+                Ok((_, dispatch)) => {
+                    dispatch_outcome("Open", dispatch.open_sent, dispatch.open_failed)
+                }
                 Err(error) => (OperationOutcome::Failed, error.clone()),
             };
             if runtime.operations.finish(operation, outcome, message) {
@@ -802,10 +814,9 @@ fn handle_show_command(
                 );
             }
             match result {
-                Ok((_, sent, failed)) => CommandReply::ShowAccepted {
+                Ok((_, dispatch)) => CommandReply::ShowAccepted {
                     operation: Some(operation),
-                    sent,
-                    failed,
+                    dispatch,
                 },
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_start_failed",
@@ -830,14 +841,13 @@ fn handle_show_command(
             );
             let summary = result
                 .as_ref()
-                .map(|(_, sent, failed)| (*sent, *failed))
+                .map(|(_, dispatch)| (dispatch.close_sent, dispatch.close_failed))
                 .map_err(Clone::clone);
-            finish_show_operation(runtime, events, wake, operation, summary);
+            finish_show_operation(runtime, events, wake, operation, "Close", summary);
             match result {
-                Ok((_, sent, failed)) => CommandReply::ShowAccepted {
+                Ok((_, dispatch)) => CommandReply::ShowAccepted {
                     operation: Some(operation),
-                    sent,
-                    failed,
+                    dispatch,
                 },
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_close_failed",
@@ -862,14 +872,20 @@ fn handle_show_command(
             );
             let summary = result
                 .as_ref()
-                .map(|(_, sent, failed)| (*sent, *failed))
+                .map(|(_, dispatch)| (dispatch.close_sent, dispatch.close_failed))
                 .map_err(Clone::clone);
-            finish_show_operation(runtime, events, wake, operation, summary);
+            finish_show_operation(
+                runtime,
+                events,
+                wake,
+                operation,
+                "ForceFinish Close",
+                summary,
+            );
             match result {
-                Ok((_, sent, failed)) => CommandReply::ShowAccepted {
+                Ok((_, dispatch)) => CommandReply::ShowAccepted {
                     operation: Some(operation),
-                    sent,
-                    failed,
+                    dispatch,
                 },
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_force_finish_failed",
@@ -1052,10 +1068,11 @@ fn finish_show_operation(
     events: &SyncSender<ApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     operation: super::commands::OperationId,
+    command: &'static str,
     result: Result<(usize, usize), String>,
 ) {
     let (outcome, message) = match &result {
-        Ok((sent, failed)) => dispatch_outcome(*sent, *failed),
+        Ok((sent, failed)) => dispatch_outcome(command, *sent, *failed),
         Err(error) => (OperationOutcome::Failed, error.clone()),
     };
     if runtime.operations.finish(operation, outcome, message) {

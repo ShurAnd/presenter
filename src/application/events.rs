@@ -25,6 +25,7 @@ pub(crate) enum ApplicationEvent {
 pub(crate) enum OperationOutcome {
     Completed,
     Failed,
-    Dispatching,
+    /// Dispatch завершён; подтверждение Agent этим реестром не отслеживается.
+    Dispatched,
     Partial,
 }

@@ -39,6 +39,8 @@ use super::*;
     fn closing_ppt(gen: u64) -> OperatorClosing {
         OperatorClosing {
             generation: gen,
+            group_id: 1,
+            material_sha256: "a".repeat(64),
             kind: MaterialKind::PowerPoint,
             started: Instant::now(),
             deadline: Instant::now() + OPERATOR_RELEASE_TIMEOUT,

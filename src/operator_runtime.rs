@@ -275,6 +275,10 @@ pub(crate) struct OperatorVideo {
 
 struct OperatorClosing {
     generation: u64,
+    /// Идентичность освобождаемого группового ресурса. Не позволяет Close
+    /// другой группы отменить ожидание её собственного материала.
+    group_id: u64,
+    material_sha256: String,
     kind: MaterialKind,
     started: Instant,
     deadline: Instant,
@@ -691,6 +695,9 @@ impl App {
     /// Это не участник группы и не локальный Classic: используется тот же
     /// оконный operator_runtime с отдельной локальной позицией.
     pub(crate) fn operator_runtime_open_standalone(&mut self, item_id: u64) -> bool {
+        // Прямое локальное действие инвалидирует отложенный Start: позже его
+        // результат не должен заменить выбранный оператором материал.
+        self.pending_show_start = None;
         if self.mode != fleet::AppMode::Controller {
             return false;
         }
@@ -1147,8 +1154,18 @@ impl App {
             .as_ref()
             .map(|material| material.kind)
             .unwrap_or(MaterialKind::PowerPoint);
+        let identity = self
+            .operator_runtime
+            .material
+            .as_ref()
+            .map(|material| (material.group_id, material.file.sha256.clone()));
         let mut closing = OperatorClosing {
             generation,
+            group_id: identity.as_ref().map(|(group_id, _)| *group_id).unwrap_or(0),
+            material_sha256: identity
+                .as_ref()
+                .map(|(_, sha)| sha.clone())
+                .unwrap_or_default(),
             kind,
             started: now,
             deadline: now + OPERATOR_RELEASE_TIMEOUT,
@@ -1493,18 +1510,93 @@ impl App {
 
     /// Штатное завершение текущего материала группы или Force Finish.
     /// Ошибка локального окна не задерживает закрытие Agent.
-    pub(crate) fn operator_runtime_close_for_group(&mut self, group_id: u64) {
-        let belongs = self
+    ///
+    /// Close адресный: он освобождает только ресурсы указанной группы и не
+    /// очищает pending_open другого материала и не закрывает чужой runtime.
+    pub(crate) fn operator_runtime_close_for_group(
+        &mut self,
+        group_id: u64,
+        material_sha256: &str,
+    ) {
+        // Пустой Close без активной группы не должен приниматься за
+        // самостоятельный показ (group_id 0).
+        if group_id == 0 && material_sha256.is_empty() {
+            return;
+        }
+        let matches = |candidate_group: u64, candidate_sha: &str| {
+            candidate_group == group_id
+                && (material_sha256.is_empty()
+                    || candidate_sha.is_empty()
+                    || candidate_sha.eq_ignore_ascii_case(material_sha256))
+        };
+        let pending_belongs = self
+            .operator_runtime
+            .pending_open
+            .as_ref()
+            .is_some_and(|pending| {
+                matches(pending.material.group_id, &pending.material.file.sha256)
+            });
+        if pending_belongs {
+            self.operator_runtime.pending_open = None;
+        }
+        let current_belongs = self
             .operator_runtime
             .material
             .as_ref()
-            .is_some_and(|material| material.group_id == group_id);
-        if belongs
-            || self.show.active().is_none()
-            || self.operator_runtime.closing.is_some()
-        {
-            self.operator_runtime_close_material("group_close");
+            .is_some_and(|material| matches(material.group_id, &material.file.sha256));
+        if current_belongs {
+            // begin_close переносит именно текущий runtime в closing, не
+            // затрагивая pending_open другой группы.
+            self.operator_runtime_begin_close("group_close", Instant::now());
+            return;
         }
+        if self
+            .operator_runtime
+            .closing
+            .as_ref()
+            .is_some_and(|closing| matches(closing.group_id, &closing.material_sha256))
+        {
+            // Повторный Close той же группы идемпотентен: освобождение уже
+            // выполняется и не должно отменяться.
+            crate::jlog!(
+                "[OperatorRuntime] OPERATOR_GROUP_CLOSE_REPEAT group={group_id}"
+            );
+            return;
+        }
+        // Группы среди текущих/closing ресурсов нет. Не закрываем посторонний
+        // материал только потому, что когда-то не было активного показа.
+        if pending_belongs
+            && self.operator_runtime.material.is_none()
+            && self.operator_runtime.closing.is_none()
+            && !self.operator_runtime.has_backend()
+            && self.operator_runtime.state == OperatorRuntimeState::Opening
+        {
+            self.operator_runtime.state = if self.cfg.operator_show_material {
+                OperatorRuntimeState::Idle
+            } else {
+                OperatorRuntimeState::Disabled
+            };
+        }
+    }
+
+    /// Фактически открытый локальный видео-движок принадлежит именно этой
+    /// группе и материалу. Проверка активного ShowSnapshot сама по себе
+    /// недостаточна: локальный runtime может ещё не успеть переключиться.
+    pub(crate) fn operator_runtime_video_matches(
+        &self,
+        group_id: u64,
+        material_sha256: &str,
+    ) -> bool {
+        self.operator_runtime.video.is_some()
+            && self.operator_runtime.closing.is_none()
+            && self.operator_runtime.material.as_ref().is_some_and(|material| {
+                material.kind == MaterialKind::Video
+                    && material.group_id == group_id
+                    && material
+                        .file
+                        .sha256
+                        .eq_ignore_ascii_case(material_sha256)
+            })
     }
 
     pub(crate) fn operator_runtime_apply_visibility(&mut self, foreground: bool) {

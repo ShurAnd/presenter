@@ -621,23 +621,53 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             ("runtime-a".into(), DisplayMode::Native),
             ("runtime-b".into(), DisplayMode::Native),
         ]);
-        match handle.submit(AppCommand::Show(ShowCommand::Start {
+        let start_dispatch = match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 4242,
             material: crate::fleet::protocol::FileMeta {
                 sha256: "c".repeat(64),
                 size: 2048,
                 name: "runtime-probe.pptx".into(),
             },
-            seeds,
-            modes,
+            seeds: seeds.clone(),
+            modes: modes.clone(),
             recovery_hint: None,
         })) {
-            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            CommandReply::ShowAccepted { dispatch, .. } => dispatch,
+            CommandReply::Accepted { .. } => {
+                crate::application::commands::ShowDispatch::default()
+            }
             other => return Err(format!("runtime StartShow: неожиданный ответ {other:?}")),
+        };
+        if start_dispatch.open_sent != 0
+            || start_dispatch.open_failed != 2
+            || start_dispatch.close_sent != 0
+            || start_dispatch.close_failed != 0
+        {
+            return Err(format!(
+                "StartShow dispatch без Controller: open={}/{}, close={}/{}",
+                start_dispatch.open_sent,
+                start_dispatch.open_failed,
+                start_dispatch.close_sent,
+                start_dispatch.close_failed
+            ));
         }
         let started = handle.snapshot();
         if started.show.group_id != 4242 || started.show.participants.len() != 2 {
             return Err("ApplicationSnapshot не содержит ShowSnapshot после StartShow".into());
+        }
+        let start_operation = started
+            .operations
+            .iter()
+            .rev()
+            .find(|operation| operation.kind == "show_start")
+            .ok_or_else(|| "ShowStart не зарегистрирован в OperationRegistry".to_string())?;
+        if start_operation.state
+            != crate::application::operations::OperationState::Failed
+        {
+            return Err(format!(
+                "OperationRegistry выдал неуспешный Start как {:?}",
+                start_operation.state
+            ));
         }
         let effects = handle.drain_platform_effects(8);
         let Some(effect) = effects
@@ -646,6 +676,21 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         else {
             return Err("StartShow не сформировал platform effect".into());
         };
+        if let crate::application::effects::PlatformEffect::SceneMaterialStarted {
+            group_id,
+            material_sha256,
+            ..
+        } = effect
+        {
+            if *group_id != 4242 || !material_sha256.eq_ignore_ascii_case(&"c".repeat(64)) {
+                return Err("SceneMaterialStarted потерял identity группы/материала".into());
+            }
+        } else {
+            return Err("probe effect имеет неожиданный тип".into());
+        }
+        if effect.expires_at() <= Instant::now() {
+            return Err("platform effect создан уже просроченным".into());
+        }
         let effect_id = effect.id();
         let effect_generation = effect.generation();
         let completion = crate::application::effects::PlatformEffectResult {
@@ -688,6 +733,52 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         match handle.submit(AppCommand::Show(ShowCommand::CancelChairman)) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime CancelChairman: неожиданный ответ {other:?}")),
+        }
+        // Замена группы: Close предыдущих участников не должен маскировать
+        // неуспешные Open новой группы.
+        let replace_dispatch = match handle.submit(AppCommand::Show(ShowCommand::Start {
+            group_id: 4243,
+            material: crate::fleet::protocol::FileMeta {
+                sha256: "d".repeat(64),
+                size: 4096,
+                name: "runtime-probe-replace.pptx".into(),
+            },
+            seeds: seeds.clone(),
+            modes: modes.clone(),
+            recovery_hint: None,
+        })) {
+            CommandReply::ShowAccepted { dispatch, .. } => dispatch,
+            CommandReply::Accepted { .. } => {
+                crate::application::commands::ShowDispatch::default()
+            }
+            other => return Err(format!("runtime replacement Start: {other:?}")),
+        };
+        if replace_dispatch.open_sent != 0 || replace_dispatch.open_failed != 2 {
+            return Err(format!(
+                "replacement Start смешал Close и Open: open={}/{}, close={}/{}",
+                replace_dispatch.open_sent,
+                replace_dispatch.open_failed,
+                replace_dispatch.close_sent,
+                replace_dispatch.close_failed
+            ));
+        }
+        let replaced = handle.snapshot();
+        let replace_operation = replaced
+            .operations
+            .iter()
+            .rev()
+            .find(|operation| operation.kind == "show_start")
+            .ok_or_else(|| "replacement Start не зарегистрирован".to_string())?;
+        if replace_operation.state
+            != crate::application::operations::OperationState::Failed
+        {
+            return Err(format!(
+                "Close прежней группы скрыл неудачные Open: {:?}",
+                replace_operation.state
+            ));
+        }
+        if replaced.show.group_id != 4243 || replaced.show.participants.len() != 2 {
+            return Err("replacement Start не заменил ShowSnapshot".into());
         }
         match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}

@@ -1,8 +1,10 @@
-//! Ограниченный реестр длительных операций.
+//! Ограниченный реестр фазы применения/dispatch команды.
 //!
-//! Пакет №5 использует его для операций, которые уже можно наблюдать как
-//! `Accepted → Running → Completed/Failed`. Кооперативная отмена появится
-//! вместе с миграцией конкретных длительных движков и их подтверждением.
+//! Реестр наблюдает `Accepted → Running → Failed/Partial/Dispatched`.
+//! `Dispatched` — терминальное состояние: отправка завершена, но исполнение
+//! Agent не подтверждено. Второй механизм координации сетевых подтверждений
+//! здесь намеренно не создаётся; для показа подтверждения ведёт
+//! `ShowRuntime`/`pending_presentations`, а snapshot отражает их отдельно.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +16,8 @@ pub(crate) enum OperationState {
     Running,
     Completed,
     Failed,
-    Dispatching,
+    /// Dispatch завершён; это не подтверждение исполнения Agent.
+    Dispatched,
     Partial,
 }
 
@@ -105,7 +108,7 @@ impl OperationRegistry {
         view.state = match outcome {
             OperationOutcome::Completed => OperationState::Completed,
             OperationOutcome::Failed => OperationState::Failed,
-            OperationOutcome::Dispatching => OperationState::Dispatching,
+            OperationOutcome::Dispatched => OperationState::Dispatched,
             OperationOutcome::Partial => OperationState::Partial,
         };
         view.message = message.into();
@@ -114,5 +117,33 @@ impl OperationRegistry {
 
     pub(crate) fn view(&self) -> Vec<OperationView> {
         self.entries.values().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatched_is_terminal_dispatch_phase_not_running_confirmation() {
+        let mut registry = OperationRegistry::default();
+        let id = registry.begin(1, "show_start", "запуск").unwrap();
+        assert!(registry.finish(
+            id,
+            OperationOutcome::Dispatched,
+            "dispatch завершён; подтверждение Agent ожидается"
+        ));
+        let view = registry.view();
+        assert_eq!(view[0].state, OperationState::Dispatched);
+        assert!(
+            view[0].message.contains("подтверждение Agent"),
+            "сообщение не выдаёт dispatch за подтверждённый показ"
+        );
+        assert!(
+            !registry.finish(id, OperationOutcome::Completed, "late"),
+            "повторное завершение недопустимо"
+        );
+        // Dispatched не занимает слот активной операции и не мешает новой.
+        let _next = registry.begin(1, "show_start", "следующий запуск").unwrap();
     }
 }

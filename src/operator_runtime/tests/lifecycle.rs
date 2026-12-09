@@ -106,6 +106,8 @@ use super::*;
         runtime.pending_open = None;
         runtime.closing = Some(OperatorClosing {
             generation: 1,
+            group_id: 7,
+            material_sha256: "a".repeat(64),
             kind: MaterialKind::PowerPoint,
             started: Instant::now(),
             deadline: Instant::now(),
@@ -754,6 +756,8 @@ use super::*;
         let (tx, rx) = channel::<()>();
         app.operator_runtime.closing = Some(OperatorClosing {
             generation: 30,
+            group_id: 0,
+            material_sha256: String::new(),
             kind: MaterialKind::Pdf,
             started: Instant::now(),
             deadline: Instant::now() + OPERATOR_RELEASE_TIMEOUT,
@@ -810,4 +814,109 @@ use super::*;
             operator_release_poll(Some(&rx), false, now + Duration::from_secs(1), now),
             ReleasePoll::Failed(_)
         ));
+    }
+
+    fn group_material(group_id: u64, sha: &str) -> OperatorMaterial {
+        OperatorMaterial {
+            group_id,
+            standalone: false,
+            kind: MaterialKind::PowerPoint,
+            file: FileMeta {
+                sha256: sha.to_string(),
+                size: 1,
+                name: format!("group-{group_id}.pptx"),
+            },
+            path: PathBuf::from(format!("C:\\group-{group_id}.pptx")),
+            total_hint: Some(1),
+        }
+    }
+
+    #[test]
+    fn close_group_a_keeps_pending_open_of_group_b() {
+        let mut app = crate::test_support::test_app();
+        app.cfg.operator_show_material = true;
+        app.operator_runtime.material = Some(group_material(1, &"a".repeat(64)));
+        app.operator_runtime.state = OperatorRuntimeState::Visible;
+        app.operator_runtime.pending_open = Some(PendingOpen {
+            material: group_material(2, &"b".repeat(64)),
+            visible: true,
+            foreground: false,
+            requested_at: Instant::now(),
+        });
+
+        app.operator_runtime_close_for_group(1, &"a".repeat(64));
+
+        assert!(
+            app.operator_runtime
+                .closing
+                .as_ref()
+                .is_some_and(|closing| closing.group_id == 1),
+            "Close A обязан начать освобождение A"
+        );
+        assert!(
+            app.operator_runtime
+                .pending_open
+                .as_ref()
+                .is_some_and(|pending| pending.material.group_id == 2),
+            "ожидающее открытие B не отменяется Close A"
+        );
+        let generation = app.operator_runtime.closing.as_ref().map(|c| c.generation);
+        app.operator_runtime_close_for_group(1, &"a".repeat(64));
+        assert_eq!(
+            app.operator_runtime.closing.as_ref().map(|c| c.generation),
+            generation,
+            "повторный Close A идемпотентен"
+        );
+        assert!(
+            app.operator_runtime
+                .pending_open
+                .as_ref()
+                .is_some_and(|pending| pending.material.group_id == 2),
+            "повторный Close A не трогает pending B"
+        );
+
+        app.operator_runtime_close_for_group(2, &"b".repeat(64));
+        assert!(
+            app.operator_runtime.pending_open.is_none(),
+            "Close B удаляет именно ожидание B"
+        );
+        assert!(
+            app.operator_runtime
+                .closing
+                .as_ref()
+                .is_some_and(|closing| closing.group_id == 1),
+            "освобождение retired A не отброшено"
+        );
+    }
+
+    #[test]
+    fn video_control_identity_uses_actual_local_engine() {
+        let mut app = crate::test_support::test_app();
+        app.operator_runtime.material = Some(OperatorMaterial {
+            group_id: 2,
+            standalone: false,
+            kind: MaterialKind::Video,
+            file: FileMeta {
+                sha256: "b".repeat(64),
+                size: 1,
+                name: "b.mp4".into(),
+            },
+            path: PathBuf::from("C:\\b.mp4"),
+            total_hint: Some(1),
+        });
+        app.operator_runtime.video = Some(OperatorVideo {
+            gen: 10,
+            player: video::mock_for_tests(),
+            hwnd: None,
+            phase: VideoPhase::Preparing,
+            position: None,
+            duration: None,
+            desired_after_ready: None,
+            pending_control: None,
+            muted_desired: true,
+            muted_confirmed: None,
+        });
+        assert!(app.operator_runtime_video_matches(2, &"b".repeat(64)));
+        assert!(!app.operator_runtime_video_matches(1, &"b".repeat(64)));
+        assert!(!app.operator_runtime_video_matches(2, &"a".repeat(64)));
     }

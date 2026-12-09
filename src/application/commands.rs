@@ -30,6 +30,21 @@ pub(crate) struct OperationId {
     pub(crate) sequence: u64,
 }
 
+/// Фактический результат сетевого dispatch команды показа.
+///
+/// `open_*` относятся только к Open новой группы, `close_*` — к Close прежних
+/// участников. Успешный Close не должен выглядеть как успешный Open. Эти
+/// счётчики описывают отправку, а не исполнение команды Agent.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShowDispatch {
+    pub(crate) sent: usize,
+    pub(crate) failed: usize,
+    pub(crate) open_sent: usize,
+    pub(crate) open_failed: usize,
+    pub(crate) close_sent: usize,
+    pub(crate) close_failed: usize,
+}
+
 /// Наблюдение адаптера о текущем показе. Это не команда: runtime использует
 /// его только для сохранения восстановимого состояния.
 #[derive(Clone, Debug)]
@@ -224,11 +239,11 @@ pub(crate) enum CommandReply {
     /// означает её завершение.
     Accepted { operation: Option<OperationId> },
     /// Команда показа принята; dispatch уже выполнен, но подтверждение Agent
-    /// ещё не получено. `sent`/`failed` относятся к сетевым получателям.
+    /// ещё не получено. Счётчики разделяют Open новой группы и Close прежних
+    /// участников.
     ShowAccepted {
         operation: Option<OperationId>,
-        sent: usize,
-        failed: usize,
+        dispatch: ShowDispatch,
     },
     /// Команда уже находится в очереди, но не подтвердила результат за срок
     /// ожидания GUI. Не является отказом и не должна повторяться автоматически.

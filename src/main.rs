@@ -1034,7 +1034,7 @@ struct App {
     /// Последнее переданное runtime состояние локального PowerPoint.
     ppt_closing_reported: bool,
     pending_effect_results: std::collections::VecDeque<crate::application::effects::PlatformEffectResult>,
-    pending_show_start: Option<(crate::application::commands::CommandId, u64, crate::material::MaterialKind)>,
+    pending_show_start: Option<crate::ui_fleet::PendingShowStart>,
     /// Прикладной runtime: владелец восстановления и его сроков. GUI читает
     /// snapshot и отправляет команды, но не хранит writer lock и не планирует
     /// сохранение.

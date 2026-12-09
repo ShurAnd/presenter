@@ -22,7 +22,7 @@ use crate::show_coordinator::{
     NavigationPlan, OpenCommand, ParticipantSeed, SlideCommand, StartPlan,
 };
 
-use super::commands::ShowRecoveryHint;
+use super::commands::{ShowDispatch, ShowRecoveryHint};
 
 use super::effects::{EffectId, EffectStatus, PendingEffect, PlatformEffect, PlatformEffectResult};
 use super::show::{
@@ -164,7 +164,7 @@ impl ShowRuntime {
         hint: Option<&ShowRecoveryHint>,
         registry: &AgentRegistry,
         now: Instant,
-    ) -> Result<(StartPlan, usize, usize), String> {
+    ) -> Result<(StartPlan, ShowDispatch), String> {
         let transaction = self.service.begin_transaction();
         let previous_hint = self.recovery_hint.clone();
         self.recovery_hint = hint.cloned();
@@ -181,26 +181,25 @@ impl ShowRuntime {
         }
         self.service.commit(transaction);
         let mut next = || next_presentation_id();
-        let mut dispatch_sent = 0usize;
-        let mut dispatch_failed = 0usize;
+        let mut dispatch = ShowDispatch::default();
         let mut close_plan = NavigationPlan::default();
         close_plan.close = plan.close.clone();
         self.dispatch_plan(close_plan, registry, now, &mut next);
-        dispatch_sent += self.last_dispatch_sent;
-        dispatch_failed += self.last_dispatch_failed;
+        dispatch.close_sent = self.last_dispatch_sent;
+        dispatch.close_failed = self.last_dispatch_failed;
         for seed in &seeds {
             if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
                 continue;
             }
             let Some(record) = registry.get(&seed.agent_id) else {
-                dispatch_failed += 1;
+                dispatch.open_failed += 1;
                 continue;
             };
             if record.state != crate::fleet::registry::AgentConnectionState::Online
                 || record.session_id != seed.session_id
             {
                 self.service.on_offline(&seed.agent_id, seed.session_id);
-                dispatch_failed += 1;
+                dispatch.open_failed += 1;
                 continue;
             }
             let mode = self
@@ -227,9 +226,11 @@ impl ShowRuntime {
             let mut plan = NavigationPlan::default();
             plan.open.push(command);
             self.dispatch_plan(plan, registry, now, &mut next);
-            dispatch_sent += self.last_dispatch_sent;
-            dispatch_failed += self.last_dispatch_failed;
+            dispatch.open_sent += self.last_dispatch_sent;
+            dispatch.open_failed += self.last_dispatch_failed;
         }
+        dispatch.sent = dispatch.open_sent + dispatch.close_sent;
+        dispatch.failed = dispatch.open_failed + dispatch.close_failed;
         let seeds_for_scene: Vec<(String, u64)> = seeds
             .iter()
             .filter(|seed| seed.agent_id != crate::show_coordinator::LOCAL_TARGET)
@@ -241,12 +242,14 @@ impl ShowRuntime {
                 id: effect_id,
                 generation: self.generation,
                 group_id,
+                material_sha256: material.sha256.clone(),
                 seeds: seeds_for_scene,
+                expires_at: now + EFFECT_CONFIRM_DEADLINE,
             },
             now,
         );
         self.dirty = true;
-        Ok((plan, dispatch_sent, dispatch_failed))
+        Ok((plan, dispatch))
     }
 
     pub(crate) fn close(
@@ -255,11 +258,11 @@ impl ShowRuntime {
         recovery: &mut super::recovery::RecoveryService,
         registry: &AgentRegistry,
         now: Instant,
-    ) -> Result<(StartPlan, usize, usize), String> {
-        let group_id = self
+    ) -> Result<(StartPlan, ShowDispatch), String> {
+        let (group_id, material_sha256) = self
             .service
             .active()
-            .map(|active| active.group_id)
+            .map(|active| (active.group_id, active.material.sha256.clone()))
             .unwrap_or_default();
         let saved = saved.or_else(|| {
             self.build_recovery_snapshot(self.recovery_hint.as_ref(), true, None)
@@ -278,6 +281,8 @@ impl ShowRuntime {
                 id: effect_id,
                 generation: self.generation,
                 group_id,
+                material_sha256: material_sha256.clone(),
+                expires_at: now + EFFECT_CONFIRM_DEADLINE,
             },
             now,
         );
@@ -286,7 +291,17 @@ impl ShowRuntime {
         close_plan.close = plan.close.clone();
         self.dispatch_plan(close_plan, registry, now, &mut next);
         self.dirty = true;
-        Ok((plan, self.last_dispatch_sent, self.last_dispatch_failed))
+        Ok((
+            plan,
+            ShowDispatch {
+                sent: self.last_dispatch_sent,
+                failed: self.last_dispatch_failed,
+                open_sent: 0,
+                open_failed: 0,
+                close_sent: self.last_dispatch_sent,
+                close_failed: self.last_dispatch_failed,
+            },
+        ))
     }
 
     pub(crate) fn force_finish(
@@ -295,11 +310,11 @@ impl ShowRuntime {
         recovery: &mut super::recovery::RecoveryService,
         registry: &AgentRegistry,
         now: Instant,
-    ) -> Result<(StartPlan, usize, usize), String> {
-        let group_id = self
+    ) -> Result<(StartPlan, ShowDispatch), String> {
+        let (group_id, material_sha256) = self
             .service
             .active()
-            .map(|active| active.group_id)
+            .map(|active| (active.group_id, active.material.sha256.clone()))
             .unwrap_or_default();
         let saved = saved.or_else(|| {
             self.build_recovery_snapshot(self.recovery_hint.as_ref(), true, None)
@@ -318,6 +333,8 @@ impl ShowRuntime {
                 id: effect_id,
                 generation: self.generation,
                 group_id,
+                material_sha256: material_sha256.clone(),
+                expires_at: now + EFFECT_CONFIRM_DEADLINE,
             },
             now,
         );
@@ -326,7 +343,17 @@ impl ShowRuntime {
         close_plan.close = plan.close.clone();
         self.dispatch_plan(close_plan, registry, now, &mut next);
         self.dirty = true;
-        Ok((plan, self.last_dispatch_sent, self.last_dispatch_failed))
+        Ok((
+            plan,
+            ShowDispatch {
+                sent: self.last_dispatch_sent,
+                failed: self.last_dispatch_failed,
+                open_sent: 0,
+                open_failed: 0,
+                close_sent: self.last_dispatch_sent,
+                close_failed: self.last_dispatch_failed,
+            },
+        ))
     }
 
     pub(crate) fn next(
@@ -436,6 +463,7 @@ impl ShowRuntime {
                         // а не отдельному Agent show_id.
                         material_sha256: active.material.sha256.clone(),
                         control,
+                        expires_at: now + EFFECT_CONFIRM_DEADLINE,
                     },
                     now,
                 );
@@ -765,6 +793,7 @@ impl ShowRuntime {
                         group_id: active.group_id,
                         material_sha256: active.material.sha256.clone(),
                         control,
+                        expires_at: now + EFFECT_CONFIRM_DEADLINE,
                     },
                     now,
                 );
@@ -1190,7 +1219,7 @@ impl ShowRuntime {
         id
     }
 
-    fn push_effect(&mut self, effect: PlatformEffect, now: Instant) {
+    fn push_effect(&mut self, effect: PlatformEffect, _now: Instant) {
         if self.pending_effects.len() >= MAX_PENDING_EFFECTS {
             self.last_effect_error = Some("очередь платформенных эффектов заполнена".into());
             self.last_effect_status = Some(format!(
@@ -1206,7 +1235,7 @@ impl ShowRuntime {
         let pending = PendingEffect {
             generation,
             kind,
-            deadline: now + EFFECT_CONFIRM_DEADLINE,
+            deadline: effect.expires_at(),
         };
         match self.effects.try_send(effect) {
             Ok(()) => {
@@ -1246,6 +1275,7 @@ impl RasterDispatchPort for RuntimeRasterPort<'_> {
     fn recheck_active_raster(&mut self, agent_id: &str, slide: u32) {
         let id = *self.next;
         *self.next = self.next.wrapping_add(1).max(1);
+        let expires_at = Instant::now() + EFFECT_CONFIRM_DEADLINE;
         let effect = PlatformEffect::RasterRecheck {
             id,
             generation: self.generation,
@@ -1253,6 +1283,7 @@ impl RasterDispatchPort for RuntimeRasterPort<'_> {
             material_sha256: self.material_sha256.clone(),
             agent_id: agent_id.into(),
             slide,
+            expires_at,
         };
         if self.pending.len() >= MAX_PENDING_EFFECTS {
             *self.error = Some("очередь платформенных эффектов заполнена".into());
@@ -1261,7 +1292,7 @@ impl RasterDispatchPort for RuntimeRasterPort<'_> {
         let pending = PendingEffect {
             generation: self.generation,
             kind: effect.kind(),
-            deadline: Instant::now() + EFFECT_CONFIRM_DEADLINE,
+            deadline: expires_at,
         };
         match self.effects.try_send(effect) {
             Ok(()) => {

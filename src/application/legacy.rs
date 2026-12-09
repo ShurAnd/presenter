@@ -5,6 +5,7 @@
 //! дублируются. Адаптер будет удалён после подключения нового Controller GUI.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::application::commands::{
     AppCommand, CommandReply, RecoveryCommand, ShowCommand,
@@ -300,47 +301,44 @@ impl App {
     }
 
     /// Pending Start не выполняет локальные действия до фактического
-    /// подтверждения команды. CommandId не повторяется.
+    /// подтверждения команды. CommandId не повторяется. Перед post-commit
+    /// действиями проверяется, что группа, материал и поколение Controller
+    /// всё ещё те же: поздний результат старого Start не открывает материал
+    /// нового показа.
     fn poll_pending_show_start(&mut self) {
-        let Some((command, item_id, kind)) = self.pending_show_start else {
+        let Some(pending) = self.pending_show_start.clone() else {
             return;
         };
-        match self.application.command_result(command) {
-            Some(CommandReply::ShowAccepted { sent, failed, .. }) => {
+        match self.application.command_result(pending.command) {
+            Some(CommandReply::ShowAccepted { dispatch, .. }) => {
                 self.pending_show_start = None;
-                let source = self
-                    .session
-                    .items
-                    .iter()
-                    .find(|item| item.id == item_id)
-                    .map(|item| item.src.to_string_lossy().into_owned());
-                self.recovery_set_chairman_hint(None);
-                self.recovery_set_source_error(None);
-                self.recovery_set_material_hint(source, Some(item_id));
-                self.confirm_start_local(sent > 0);
-                self.ui.status = if failed > 0 {
-                    format!(
-                        "Группа подтверждена runtime; отправлено {sent}, ошибок {failed}; локальный запуск: {}",
-                        kind.label()
-                    )
-                } else {
-                    format!("Группа подтверждена runtime; локальный запуск: {}", kind.label())
-                };
+                if let Err(reason) = self.pending_start_is_current(&pending) {
+                    self.ui.status = format!(
+                        "Поздний результат запуска группы {} проигнорирован: {reason}",
+                        pending.context.group_id
+                    );
+                    crate::jlog!(
+                        "[FleetController] STALE_PENDING_START group={} command={:?} reason={reason}",
+                        pending.context.group_id,
+                        pending.command
+                    );
+                    return;
+                }
+                self.apply_show_start_committed(&pending.context, dispatch);
             }
             Some(CommandReply::Accepted { .. }) => {
                 self.pending_show_start = None;
-                let source = self
-                    .session
-                    .items
-                    .iter()
-                    .find(|item| item.id == item_id)
-                    .map(|item| item.src.to_string_lossy().into_owned());
-                self.recovery_set_chairman_hint(None);
-                self.recovery_set_source_error(None);
-                self.recovery_set_material_hint(source, Some(item_id));
-                self.confirm_start_local(true);
-                self.ui.status =
-                    format!("Группа подтверждена runtime; локальный запуск: {}", kind.label());
+                if let Err(reason) = self.pending_start_is_current(&pending) {
+                    self.ui.status = format!(
+                        "Поздний результат запуска группы {} проигнорирован: {reason}",
+                        pending.context.group_id
+                    );
+                    return;
+                }
+                self.apply_show_start_committed(
+                    &pending.context,
+                    crate::application::commands::ShowDispatch::default(),
+                );
             }
             Some(CommandReply::Rejected(error)) => {
                 self.pending_show_start = None;
@@ -348,10 +346,46 @@ impl App {
             }
             Some(CommandReply::Cancelled { .. }) => {
                 self.pending_show_start = None;
-                self.ui.status = "Запуск отменён до исполнения (shutdown)".into();
+                self.ui.status =
+                    "Запуск отменён до исполнения (shutdown); локальные действия не выполнялись"
+                        .into();
             }
             Some(_) | None => {}
         }
+    }
+
+    /// Проверка identity отложенного запуска по авторитетному snapshot.
+    fn pending_start_is_current(
+        &self,
+        pending: &crate::ui_fleet::PendingShowStart,
+    ) -> Result<(), String> {
+        let snapshot = self.application.snapshot();
+        if snapshot.fleet.generation != pending.context.controller_generation {
+            return Err(format!(
+                "сменилось поколение Controller {} → {}",
+                pending.context.controller_generation, snapshot.fleet.generation
+            ));
+        }
+        let Some(active) = snapshot.show.active() else {
+            return Err("показ уже закрыт или заменён".into());
+        };
+        if active.group_id != pending.context.group_id {
+            return Err(format!(
+                "активна другая группа {}",
+                active.group_id
+            ));
+        }
+        if !active
+            .material
+            .sha256
+            .eq_ignore_ascii_case(&pending.context.file.sha256)
+        {
+            return Err("активен другой материал".into());
+        }
+        if active.closing {
+            return Err("показ уже закрывается".into());
+        }
+        Ok(())
     }
 
     /// Наблюдение о показе. Строится только по запросу runtime, а не каждый
@@ -363,19 +397,38 @@ impl App {
         use crate::application::effects::{EffectStatus, PlatformEffect};
 
         const MAX_EFFECT_RESULTS: usize = 64;
-        let active = self.show.active();
-        let current_group = active.map(|active| active.group_id).unwrap_or(0);
-        let current_material = active
-            .map(|active| active.material.sha256.clone())
-            .unwrap_or_default();
+        let snapshot = self.application.snapshot();
+        let controller_generation = snapshot.fleet.generation;
+        let shutting_down = snapshot.shutting_down;
+        let (current_group, current_material) = self
+            .show
+            .active()
+            .map(|active| (active.group_id, active.material.sha256.clone()))
+            .unwrap_or((0, String::new()));
+        let now = Instant::now();
         for effect in self.application.drain_platform_effects(32) {
             let id = effect.id();
             let generation = effect.generation();
+            let expires_at = effect.expires_at();
+            let stale_reason = if shutting_down {
+                Some("runtime завершается")
+            } else if generation != controller_generation {
+                Some("поколение Controller изменилось")
+            } else if now >= expires_at {
+                Some("deadline эффекта истёк")
+            } else {
+                None
+            };
             let (status, error) = match effect {
                 // Close относится к конкретной группе и обязан освободить её
-                // локальный ресурс даже после появления новой группы.
-                PlatformEffect::CloseLocalGroup { group_id, .. } => {
-                    self.operator_runtime_close_for_group(group_id);
+                // локальный ресурс даже после смены поколения или появления
+                // новой группы. Это адресное освобождение retired-ресурса.
+                PlatformEffect::CloseLocalGroup {
+                    group_id,
+                    material_sha256,
+                    ..
+                } => {
+                    self.operator_runtime_close_for_group(group_id, &material_sha256);
                     (EffectStatus::Dispatched, None)
                 }
                 PlatformEffect::VideoControl {
@@ -384,16 +437,34 @@ impl App {
                     control,
                     ..
                 } => {
-                    let identity_ok = group_id == current_group
-                        && material_sha256.eq_ignore_ascii_case(&current_material);
-                    if identity_ok {
-                        self.operator_runtime_video_control(control);
-                        (EffectStatus::Dispatched, None)
-                    } else {
+                    if let Some(reason) = stale_reason {
+                        (
+                            EffectStatus::Cancelled,
+                            Some(format!("video effect не исполнен: {reason}")),
+                        )
+                    } else if group_id != current_group
+                        || !material_sha256.eq_ignore_ascii_case(&current_material)
+                    {
                         (
                             EffectStatus::Cancelled,
                             Some("video effect относится к другому показу".into()),
                         )
+                    } else if !self
+                        .operator_runtime_video_matches(group_id, &material_sha256)
+                    {
+                        // Snapshot мог уже переключиться, а локальный движок —
+                        // ещё нет (или наоборот). Управляем только фактически
+                        // открытым и совпадающим движком.
+                        (
+                            EffectStatus::Cancelled,
+                            Some(
+                                "video effect не совпал с фактическим локальным движком"
+                                    .into(),
+                            ),
+                        )
+                    } else {
+                        self.operator_runtime_video_control(control);
+                        (EffectStatus::Dispatched, None)
                     }
                 }
                 PlatformEffect::RasterRecheck {
@@ -403,7 +474,12 @@ impl App {
                     slide,
                     ..
                 } => {
-                    if group_id == current_group
+                    if let Some(reason) = stale_reason {
+                        (
+                            EffectStatus::Cancelled,
+                            Some(format!("raster effect не исполнен: {reason}")),
+                        )
+                    } else if group_id == current_group
                         && material_sha256.eq_ignore_ascii_case(&current_material)
                     {
                         self.recheck_active_raster(&agent_id, slide);
@@ -415,14 +491,26 @@ impl App {
                         )
                     }
                 }
-                PlatformEffect::SceneMaterialStarted { group_id, seeds, .. } => {
-                    if group_id == current_group {
+                PlatformEffect::SceneMaterialStarted {
+                    group_id,
+                    material_sha256,
+                    seeds,
+                    ..
+                } => {
+                    if let Some(reason) = stale_reason {
+                        (
+                            EffectStatus::Cancelled,
+                            Some(format!("scene effect не исполнен: {reason}")),
+                        )
+                    } else if group_id == current_group
+                        && material_sha256.eq_ignore_ascii_case(&current_material)
+                    {
                         self.scene_material_started(&seeds);
                         (EffectStatus::Completed, None)
                     } else {
                         (
                             EffectStatus::Cancelled,
-                            Some("scene effect относится к другой группе".into()),
+                            Some("scene effect относится к другой группе/материалу".into()),
                         )
                     }
                 }
