@@ -506,9 +506,9 @@ impl App {
     }
 
     pub(crate) fn bottom_bar(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
-        let active = view.active.is_some() || self.show_control.active().is_some();
+        let active = view.active.is_some() || self.show_service.active().is_some();
         let local_image = view.active.and_then(|id| view.items.iter().find(|item| item.id == id)).is_some_and(|item| item.kind == KIND_IMAGE);
-        let single_image = self.show_control.active().map_or_else(
+        let single_image = self.show_service.active().map_or_else(
             || local_image,
             |group| group.kind == Some(material::MaterialKind::Image),
         );
@@ -541,7 +541,7 @@ impl App {
                     response.context_menu(|ui| self.background_menu(ui, &view.background));
                 }
             }
-            if active && view.video.is_none() && !single_image && (self.ui.tab != Tab::List || self.show_control.active().is_none()) {
+            if active && view.video.is_none() && !single_image && (self.ui.tab != Tab::List || self.show_service.active().is_none()) {
                 ui.horizontal(|ui| {
                     ui.label("Слайд №");
                     let field = ui.add(egui::TextEdit::singleline(&mut self.ui.goto_field).hint_text("№").desired_width(44.0));
@@ -574,7 +574,7 @@ impl App {
             }
             return;
         }
-        let group = self.show_control.active().map(|active| {
+        let group = self.show_service.active().map(|active| {
             (active.material.name.clone(), active.kind, active.target_slide, active.total_slides, active.closing)
         });
         let group_active = group.is_some();
@@ -684,7 +684,7 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             let chairman_active = matches!(
-                self.show_control.control_source(),
+                self.show_service.control_source(),
                 crate::show_coordinator::ControlSource::Chairman(_)
             );
             if !single_image && ui.add_enabled(active, cbutton("◀ Назад", GRAY)).clicked() {
@@ -702,7 +702,7 @@ impl App {
                 if ui.add_enabled(group_active && !chairman_active, cbutton("▶", GRAY)).on_hover_text("Следующий слайд группы").clicked() {
                     self.show_next();
                 }
-                let corrections = self.show_control.sync_correction_count();
+                let corrections = self.show_service.sync_correction_count();
                 let sync_label = if corrections > 0 {
                     format!("Синхр. ({corrections})")
                 } else {
@@ -751,7 +751,7 @@ impl App {
             if ui.add_enabled(remote_selected, cbutton("Запустить группу", BLUE)).clicked() {
                 self.fleet_open_selected_presentation();
             }
-            let remote_active = group_active || self.show_control.retired().next().is_some();
+            let remote_active = group_active || self.show_service.retired().next().is_some();
             if ui.add_enabled(remote_active, cbutton("Закрыть группу", GRAY)).clicked() {
                 self.scene_close();
             }
@@ -934,7 +934,7 @@ impl App {
 
     pub(crate) fn list(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
         let sync_view = self.fleet.controller.sync.as_ref().map(|h| h.snapshot());
-        let group = self.show_control.active().map(|active| {
+        let group = self.show_service.active().map(|active| {
             (
                 active.material.sha256.clone(),
                 active.kind,
@@ -1256,7 +1256,7 @@ impl App {
     /// Общая обработка Left/Right для всех окон: одна клавиша — одна команда.
     /// Текстовый ввод, модификаторы и автоповтор не перехватываются.
     pub(crate) fn handle_presentation_arrows(&mut self, ctx: &egui::Context) -> bool {
-        if self.show_control.active().is_none()
+        if self.show_service.active().is_none()
             && self.session.show.is_none()
             && !self.operator_runtime.standalone
         {
@@ -1296,10 +1296,10 @@ impl App {
                 }
             });
             let group_active = self.fleet_group_takes_input()
-                && self.show_control.active().is_none_or(|active| {
+                && self.show_service.active().is_none_or(|active| {
                     active.kind.is_some_and(material::MaterialKind::supports_navigation)
                 });
-            if self.show_control.active().is_none()
+            if self.show_service.active().is_none()
                 && self.operator_runtime.standalone
                 && self.operator_runtime.video.is_some()
             {
@@ -1362,13 +1362,13 @@ impl App {
 
     /// Перейти к слайду с номером `n` (с единицы).
     pub(crate) fn goto_number(&mut self, n: &str, view: &StateMsg) {
-        if self.show_control.active().is_some_and(|active| active.kind == Some(material::MaterialKind::Image)) {
+        if self.show_service.active().is_some_and(|active| active.kind == Some(material::MaterialKind::Image)) {
             self.ui.status = "Для одиночного изображения переход по номеру недоступен".into();
             return;
         }
         if self.fleet_group_takes_input() {
-            let total = self.show_control.active().and_then(|active| active.total_slides);
-            let pdf = self.show_control.active().is_some_and(|active| active.kind == Some(material::MaterialKind::Pdf));
+            let total = self.show_service.active().and_then(|active| active.total_slides);
+            let pdf = self.show_service.active().is_some_and(|active| active.kind == Some(material::MaterialKind::Pdf));
             match n.parse::<u32>() {
                 Ok(number) if number >= 1 && total.is_none_or(|total| number <= total) => self.show_go_to(number),
                 _ if n.is_empty() => {}
@@ -1435,7 +1435,7 @@ impl App {
         if !self.ui.force_finish_confirm {
             return;
         }
-        let summary = self.show_control.close_summary();
+        let summary = self.show_service.close_summary();
         let mut answer = None;
         let modal = egui::Modal::new(egui::Id::new("force-finish-show")).show(ctx, |ui| {
             ui.set_width(430.0);

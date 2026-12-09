@@ -17,4 +17,5 @@ pub(crate) mod probe;
 pub(crate) mod recovery;
 pub(crate) mod runtime;
 pub(crate) mod scheduler;
+pub(crate) mod show;
 pub(crate) mod snapshot;

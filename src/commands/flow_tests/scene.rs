@@ -565,23 +565,23 @@ fn successful_com_completion_allows_win32_stage() {
 #[test]
 fn group_close_does_not_close_independent_local_show() {
     let mut a = test_app();
-    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    a.show_service.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     open_pdf(&mut a, 24, 5);
     a.fleet_close_presentations();
     assert!(a.session.show.is_some(), "посторонний локальный PDF не закрыт");
-    assert!(a.show_control.active().unwrap().closing, "удалённая группа закрывается");
+    assert!(a.show_service.active().unwrap().closing, "удалённая группа закрывается");
 }
 
 #[test]
 fn replaced_local_member_becomes_independent_show() {
     let mut a = test_app();
-    a.show_control.start(1, stage51_group_file(), vec![
+    a.show_service.transitional_mut().start(1, stage51_group_file(), vec![
         stage51_remote_seed(),
         stage51_local_seed(100),
     ]);
     open_pdf(&mut a, 26, 5);
     a.show_control_tick();
-    let active = a.show_control.active().unwrap();
+    let active = a.show_service.active().unwrap();
     assert!(!active.participants.contains_key(show_coordinator::LOCAL_TARGET));
     assert!(active.participants.contains_key("agent-a"));
     assert!(a.session.show.is_some(), "новый локальный материал не закрыт");
@@ -590,21 +590,21 @@ fn replaced_local_member_becomes_independent_show() {
 #[test]
 fn group_home_end_unknown_total_and_range_are_safe() {
     let mut a = test_app();
-    a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    a.show_service.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     a.act(Cmd::GoTo { page: usize::MAX });
-    assert_eq!(a.show_control.active().unwrap().target_slide, 1);
+    assert_eq!(a.show_service.active().unwrap().target_slide, 1);
     assert!(a.ui.status.contains("неизвестно"), "явное сообщение при неизвестном количестве");
     stage51_group_shown(&mut a, 10);
     a.act(Cmd::GoTo { page: usize::MAX });
-    assert_eq!(a.show_control.active().unwrap().target_slide, 10, "End — последний слайд без переполнения");
+    assert_eq!(a.show_service.active().unwrap().target_slide, 10, "End — последний слайд без переполнения");
     a.act(Cmd::GoTo { page: 0 });
-    assert_eq!(a.show_control.active().unwrap().target_slide, 1, "Home — первый слайд");
+    assert_eq!(a.show_service.active().unwrap().target_slide, 1, "Home — первый слайд");
     let view = a.view();
     a.goto_number("11", &view);
-    assert_eq!(a.show_control.active().unwrap().target_slide, 1);
+    assert_eq!(a.show_service.active().unwrap().target_slide, 1);
     assert!(a.ui.status.contains("Нет слайда"));
     a.goto_number("5", &view);
-    assert_eq!(a.show_control.active().unwrap().target_slide, 5);
+    assert_eq!(a.show_service.active().unwrap().target_slide, 5);
 }
 
 #[test]

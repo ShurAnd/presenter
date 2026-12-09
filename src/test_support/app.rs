@@ -167,7 +167,7 @@ pub(crate) fn test_app() -> App {
         mode: fleet::AppMode::Controller,
         switch_to: None,
         fleet: fleet::FleetState::default(),
-        show_control: show_coordinator::ShowCoordinator::default(),
+        show_service: application::show::ShowService::default(),
         application,
         pending_fleet_attach: None,
         operator: ui_operator::OperatorState::default(),

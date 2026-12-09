@@ -306,6 +306,9 @@ impl FleetService {
         self.server_running = snapshot.running;
         self.server_address = snapshot.address;
         self.server_error = snapshot.server_error;
+        if !self.server_running && !self.server_error.is_empty() {
+            self.registry.mark_all_offline("сервер остановлен для reconciliation");
+        }
         self.snapshot_dirty = true;
         self.dirty = true;
     }

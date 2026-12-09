@@ -1038,7 +1038,7 @@ impl App {
         self.operator.open = true;
         self.operator.positioned = false;
         // Повторное открытие показывает текущую цель, а не начало ленты.
-        if let Some(target) = self.show_control.active().and_then(|active| active.target_slide.index()) {
+        if let Some(target) = self.show_service.active().and_then(|active| active.target_slide.index()) {
             self.operator.scroll_target = Some(target);
             self.operator.last_target = Some(target);
         }
@@ -1142,7 +1142,7 @@ impl App {
 
     fn media_thumbnail_identity(&mut self) -> Option<crate::video_thumb::VideoThumbIdentity> {
         let active_video = self
-            .show_control
+            .show_service
             .active()
             .filter(|active| active.kind == Some(crate::material::MaterialKind::Video))
             .map(|active| (active.material.sha256.clone(), active.material.name.clone()));
@@ -1163,7 +1163,7 @@ impl App {
                 })?;
             return crate::video_thumb::VideoThumbIdentity::from_path(&path);
         }
-        if self.show_control.active().is_some() {
+        if self.show_service.active().is_some() {
             // Активная группа другого формата имеет приоритет над выбором.
             return None;
         }
@@ -1180,12 +1180,12 @@ impl App {
     }
 
     pub(crate) fn operator_tick(&mut self, now: Instant) {
-        self.operator.timer.tick(&self.show_control, now);
+        self.operator.timer.tick(&self.show_service, now);
         self.operator_runtime_physical_arrow_tick(now);
         self.operator_video_seek_pending_tick(now);
         self.ppt_close_tick(now);
         let target = self
-            .show_control
+            .show_service
             .active()
             .and_then(|active| active.target_slide.index())
             .or_else(|| {
@@ -1243,13 +1243,13 @@ impl App {
     }
 
     fn operator_group_view(&self) -> Option<GroupView> {
-        let active = self.show_control.active()?;
-        let chairman_id = match self.show_control.control_source() {
+        let active = self.show_service.active()?;
+        let chairman_id = match self.show_service.control_source() {
             crate::show_coordinator::ControlSource::Chairman(agent_id) => Some(agent_id),
             crate::show_coordinator::ControlSource::Operator => None,
         };
         let candidate_id = self
-            .show_control
+            .show_service
             .chairman_transfer()
             .map(|transfer| transfer.candidate.clone());
         let sync_snapshot = self
@@ -1314,7 +1314,7 @@ impl App {
                 sync: participant.state_in_group(active),
                 focus: participant.focus,
                 locally_closed: participant.locally_closed,
-                restore: self.show_control.restore_result(&participant.agent_id),
+                restore: self.show_service.restore_result(&participant.agent_id),
                 chairman: chairman_id.as_deref() == Some(participant.agent_id.as_str()),
                 chairman_capable: participant.chairman_control,
                 video_chairman_capable: participant.chairman_video,
@@ -1339,7 +1339,7 @@ impl App {
             });
         }
         let retired = self
-            .show_control
+            .show_service
             .retired()
             .map(|retired| {
                 let p = &retired.participant;
@@ -1409,7 +1409,7 @@ impl App {
                 .unwrap_or_else(|| agent_id.to_string())
         };
         let chairman_name = chairman_id.as_deref().map(name_of);
-        let transfer = self.show_control.chairman_transfer().map(|transfer| {
+        let transfer = self.show_service.chairman_transfer().map(|transfer| {
             ChairmanTransferView {
                 candidate_name: name_of(&transfer.candidate),
                 phase: transfer.phase,
@@ -1417,7 +1417,7 @@ impl App {
         });
         let video = (active.kind == Some(crate::material::MaterialKind::Video))
             .then(|| video_counts(&participants));
-        let (display_click, display_count) = self.show_control.display_animation_step();
+        let (display_click, display_count) = self.show_service.display_animation_step();
         Some(GroupView {
             group_id: active.group_id,
             material: active.material.name.clone(),
@@ -1436,11 +1436,11 @@ impl App {
             closing: active.closing,
             participants,
             retired,
-            synced: self.show_control.sync_summary(),
+            synced: self.show_service.sync_summary(),
             chairman_name,
             transfer,
             video,
-            video_seek: self.show_control.video_seek_view(),
+            video_seek: self.show_service.video_seek_view(),
         })
     }
 
@@ -1560,7 +1560,7 @@ impl App {
                     .unwrap_or_else(|| "—".into())
             })
             .unwrap_or_else(|| "—".into());
-        let compact_group = self.show_control.compact_group_status();
+        let compact_group = self.show_service.compact_group_status();
         let restore = group
             .as_ref()
             .and_then(|group| restore_summary(&group.participants));
@@ -1805,13 +1805,13 @@ impl App {
             || self.operator_runtime.has_backend()
             || self.operator_runtime.is_closing();
         let can_close = group.is_some()
-            || self.show_control.retired().next().is_some()
+            || self.show_service.retired().next().is_some()
             || runtime_present
             || self.session.show.is_some();
         let can_restore = (group.as_ref().is_some_and(|group| !group.closing)
-            && !self.show_control.restore_running())
+            && !self.show_service.restore_running())
             || (self.operator_runtime.standalone && self.operator_runtime.material.is_some());
-        let corrections = self.show_control.sync_correction_count();
+        let corrections = self.show_service.sync_correction_count();
         let can_sync = group.as_ref().is_some_and(|group| {
             !group.closing
                 && corrections > 0
@@ -1858,7 +1858,7 @@ impl App {
             .clicked()
             {
                 if group.is_some()
-                    || self.show_control.retired().next().is_some()
+                    || self.show_service.retired().next().is_some()
                     || runtime_present
                 {
                     self.fleet_close_presentations();
@@ -2919,15 +2919,15 @@ impl App {
         );
         ui.horizontal_wrapped(|ui| {
             let all = !records.is_empty()
-                && records.iter().all(|record| self.show_control.selected_targets().contains(&record.agent_id));
+                && records.iter().all(|record| self.show_service.selected_targets().contains(&record.agent_id));
             let mut select_all = all;
             if ui.checkbox(&mut select_all, "Все Agent").changed() {
-                self.show_control.select_all(records.iter().map(|record| record.agent_id.clone()), select_all);
+                self.show_service.select_all(records.iter().map(|record| record.agent_id.clone()), select_all);
             }
         });
         if !video_ui {
             ui.horizontal_wrapped(|ui| {
-                let selected_count = self.show_control.selected_targets().len();
+                let selected_count = self.show_service.selected_targets().len();
                 if ui
                     .add_enabled(selected_count > 0, cbutton("Все выбранные: PPTX", GRAY))
                     .on_hover_text("Режим следующего запуска или управляемый переход активных участников")
@@ -2971,7 +2971,7 @@ impl App {
                     let participating = participant.is_some();
                     let selected_mode = participant
                         .map(|participant| participant.desired_mode)
-                        .unwrap_or_else(|| self.show_control.next_display_mode(&record.agent_id));
+                        .unwrap_or_else(|| self.show_service.next_display_mode(&record.agent_id));
                     let raster_selected = selected_mode == crate::material::DisplayMode::Raster
                         && selected_item.as_ref().is_some_and(|(kind, _)| {
                             *kind == Some(crate::material::MaterialKind::PowerPoint)
@@ -3054,9 +3054,9 @@ impl App {
                     if problem { lamps.push((dashboard::Lamp::Error, if has_error { RED } else { warn_text_color() }, "Есть замечания · открыть подробности".into())); }
                     ui.push_id(&record.agent_id, |ui| {
                         ui.horizontal(|ui| {
-                            let mut selected = self.show_control.selected_targets().contains(&record.agent_id);
+                            let mut selected = self.show_service.selected_targets().contains(&record.agent_id);
                             if ui.checkbox(&mut selected, "").changed() {
-                                self.show_control.set_target_selected(&record.agent_id, selected);
+                                self.show_service.set_target_selected(&record.agent_id, selected);
                             }
                             let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
                             let p = ui.painter();
@@ -3776,13 +3776,13 @@ impl App {
             return;
         };
         let before = self
-            .show_control
+            .show_service
             .active()
             .and_then(|active| active.target_slide.index())
             .unwrap_or(group.target);
         self.show_go_to(number);
         let after = self
-            .show_control
+            .show_service
             .active()
             .and_then(|active| active.target_slide.index())
             .unwrap_or(before);
@@ -3822,7 +3822,7 @@ impl App {
                             }),
                     );
                 }
-                if let Some(agent_id) = self.show_control.chairman_appointment() {
+                if let Some(agent_id) = self.show_service.chairman_appointment() {
                     ui.label(
                         RichText::new(format!("Назначение председателя: {agent_id}"))
                             .size(10.0)
@@ -3897,7 +3897,7 @@ impl App {
             // 6.6.4: Seek в длительность файла не создаётся. Используем
             // существующий маршрут Stop и отменяем ожидание прежней перемотки.
             self.operator.video_seek_pending = None;
-            let stop_agent = self.show_control.active().is_some().then_some(agent_id).flatten();
+            let stop_agent = self.show_service.active().is_some().then_some(agent_id).flatten();
             self.operator_video_control(VideoControl::Stop, stop_agent);
             jlog!(
                 "[OperatorRuntime] VIDEO_SEEK_END_TO_STOP target={target:.3} duration={duration:.3} individual={}",
@@ -3905,9 +3905,9 @@ impl App {
             );
             return true;
         }
-        if self.show_control.active().is_some() {
+        if self.show_service.active().is_some() {
             let local_matches = self
-                .show_control
+                .show_service
                 .active()
                 .and_then(|active| {
                     self.operator_runtime.material.as_ref().map(|material| {
@@ -3958,7 +3958,7 @@ impl App {
     }
 
     fn operator_video_seek_reference(&self) -> Option<(f64, f64, String)> {
-        if self.show_control.active().is_some() {
+        if self.show_service.active().is_some() {
             let group = self.operator_group_view()?;
             let (position, duration) = video_seek_reference(&group)?;
             Some((position, duration, group.sha256))
@@ -3987,7 +3987,7 @@ impl App {
         // Групповой Seek подтверждается только общим состоянием координатора:
         // операция, show_id, поколение и сессия каждого получателя. Позиция
         // одного участника (как и локального плеера) недостаточна.
-        if self.show_control.active().is_some() {
+        if self.show_service.active().is_some() {
             let Some(group) = self.operator_group_view() else {
                 self.operator.video_seek_pending = None;
                 return;
@@ -4088,7 +4088,7 @@ impl App {
         // обязательным предварительным условием локальной команды.
         if agent_id.is_none()
             && video_route(
-                self.show_control.active().is_some(),
+                self.show_service.active().is_some(),
                 self.operator_runtime.standalone,
                 self.operator_runtime.video.is_some(),
             ) == VideoRoute::LocalOperator
@@ -4137,7 +4137,7 @@ impl App {
         if !self.cfg.keyboard {
             return false;
         }
-        let (base, duration) = if self.show_control.active().is_some() {
+        let (base, duration) = if self.show_service.active().is_some() {
             let Some(group) = self.operator_group_view() else {
                 return false;
             };
@@ -4192,7 +4192,7 @@ impl App {
             );
             return true;
         }
-        let context = if self.show_control.active().is_some() {
+        let context = if self.show_service.active().is_some() {
             "group"
         } else {
             "standalone"
@@ -4593,12 +4593,12 @@ impl App {
         let Some(kind) = kind.filter(|kind| kind.has_remote_runtime()) else {
             return Some(result);
         };
-        if self.show_control.selected_targets().is_empty() {
+        if self.show_service.selected_targets().is_empty() {
             return Some(result);
         }
         let snapshot = snapshot?;
         let material = snapshot.materials.get(&format!("i:{id}"))?;
-        for agent_id in self.show_control.selected_targets() {
+        for agent_id in self.show_service.selected_targets() {
             result.total += 1;
             let Some(record) = self.fleet.registry.get(agent_id) else {
                 result
@@ -4756,7 +4756,7 @@ impl App {
                 );
                 let chairman_active = group.is_some_and(|group| group.chairman_name.is_some());
                 let (available_prev, available_next) = if group.is_some() {
-                    let availability = self.show_control.navigation_availability();
+                    let availability = self.show_service.navigation_availability();
                     (availability.prev, availability.next)
                 } else if let Some(position) = standalone {
                     let step = match position.click {

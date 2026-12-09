@@ -382,6 +382,7 @@ fn snapshot_ping(shared: &SharedSnapshot, agent_id: &str, session_id: u64, rtt_m
 /// Ограниченная доставка в GUI: критические состояния всё равно доступны через
 /// `ControllerSnapshot`, поэтому переполнение не теряет итоговый статус.
 static EVENT_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
+static CRITICAL_OVERFLOW: AtomicBool = AtomicBool::new(false);
 
 /// Явный счётчик событий, не поместившихся в ограниченный канал. Overflow
 /// виден в FleetSnapshot и журнале; snapshot остаётся механизмом reconciliation.
@@ -390,29 +391,35 @@ pub fn event_overflows() -> u64 {
 }
 
 fn emit(ev: &SyncSender<FleetEvent>, wake: &Arc<dyn Fn() + Send + Sync>, event: FleetEvent) {
-    // Высокочастотная telemetry и presentation state могут быть восстановлены
-    // из ControllerSnapshot; для них допустим coalescing с явным overflow.
-    // Управляющие события и подтверждения не теряются: bounded sync channel
-    // оказывает backpressure сетевому worker, а не GUI.
-    let recoverable = matches!(
-        &event,
-        FleetEvent::AgentActivity { .. }
-            | FleetEvent::PresentationState { .. }
-            | FleetEvent::ControlResult { .. }
-    );
-    if recoverable {
-        match ev.try_send(event) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                EVENT_OVERFLOWS.fetch_add(1, Ordering::SeqCst);
+    // В async сетевом цикле нельзя блокироваться на GUI. Восстановимая
+    // telemetry coalesced; переполнение невосстановимого события прекращает
+    // текущий Controller, чтобы не выдать неизвестный результат за успех.
+    match ev.try_send(event) {
+        Ok(()) => {}
+        Err(TrySendError::Full(event)) => {
+            EVENT_OVERFLOWS.fetch_add(1, Ordering::SeqCst);
+            let recoverable = matches!(
+                &event,
+                FleetEvent::AgentActivity { .. } | FleetEvent::ControlResult { .. }
+            );
+            if recoverable {
                 jlog!("[FleetController] Восстановимое событие пропущено; overflow зафиксирован, snapshot восстанавливает состояние");
+            } else {
+                CRITICAL_OVERFLOW.store(true, Ordering::SeqCst);
+                jlog!("[FleetController] Критическое событие не доставлено; Controller будет остановлен для reconciliation");
             }
-            Err(TrySendError::Disconnected(_)) => {}
         }
-    } else if ev.send(event).is_err() {
-        // Runtime остановлен: сетевой worker завершает работу.
+        Err(TrySendError::Disconnected(_)) => {}
     }
     (wake)();
+}
+
+fn critical_overflow() -> bool {
+    CRITICAL_OVERFLOW.load(Ordering::SeqCst)
+}
+
+fn reset_critical_overflow() {
+    CRITICAL_OVERFLOW.store(false, Ordering::SeqCst);
 }
 
 enum ControllerReq {
@@ -656,6 +663,7 @@ impl ControllerHandle {
 
     /// Забрать все готовые подтверждения управляющих операций. Отдельная
     /// очередь не зависит от переполнения `FleetEvent`.
+    #[cfg(test)]
     pub fn drain_control_results(&self) -> Vec<ControlResultRecord> {
         self.drain_control_results_limit(usize::MAX)
     }
@@ -776,6 +784,7 @@ pub fn start_with_sync(
     wake: Arc<dyn Fn() + Send + Sync>,
     sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
 ) -> ControllerHandle {
+    reset_critical_overflow();
     let (req_tx, req_rx) = mpsc::channel(128);
     let manual_policy = Arc::new(AtomicBool::new(settings.manual_approval()));
     let (control_tx, control_rx) = std::sync::mpsc::sync_channel(CONTROL_QUEUE);
@@ -1125,6 +1134,12 @@ async fn run_server(
 
     loop {
         if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        if critical_overflow() {
+            let message = "очередь FleetEvent переполнена: Controller остановлен для reconciliation";
+            jlog!("[FleetController] {message}");
+            snapshot_server_failed(&snapshot, message);
             break;
         }
         tokio::select! {

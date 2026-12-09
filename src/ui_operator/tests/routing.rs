@@ -65,7 +65,7 @@ use super::*;
         status.state_seq = 1;
         status.file = Some(meta(SHA));
         status.media = Some(media);
-        app.show_control.on_status("agent-a", &status, Instant::now());
+        app.show_service.transitional_mut().on_status("agent-a", &status, Instant::now());
         let group = app.operator_group_view().unwrap();
         assert_eq!(group.media.as_ref().unwrap().len(), 2);
         assert_eq!(
@@ -76,7 +76,7 @@ use super::*;
         status.current_slide = Some(2);
         status.state_seq = 2;
         status.media = None;
-        app.show_control.on_status("agent-a", &status, Instant::now());
+        app.show_service.transitional_mut().on_status("agent-a", &status, Instant::now());
         assert!(app.operator_group_view().unwrap().media.is_none());
     }
 
@@ -84,11 +84,11 @@ use super::*;
     fn operator_view_shows_step_only_for_native_animation() {
         let mut app = app();
         let handles = start_group(&mut app, &["agent-a"]);
-        app.show_control
+        app.show_service
             .update_slide_animation_capability("agent-a", true);
         send_status_click(&mut app, "agent-a", handles[0].1, 1, 2, 0, 3, Instant::now());
         let mut id = 9100;
-        app.show_control
+        app.show_service
             .next(Instant::now(), &mut || {
                 id += 1;
                 id
@@ -110,22 +110,22 @@ use super::*;
         shown(&mut app, &handles, 1, 10, Instant::now());
 
         app.show_next();
-        assert_eq!(app.show_control.active().unwrap().target_slide, 2);
+        assert_eq!(app.show_service.active().unwrap().target_slide, 2);
         app.show_prev();
-        assert_eq!(app.show_control.active().unwrap().target_slide, 1);
+        assert_eq!(app.show_service.active().unwrap().target_slide, 1);
         app.show_go_to(7);
-        assert_eq!(app.show_control.active().unwrap().target_slide, 7);
+        assert_eq!(app.show_service.active().unwrap().target_slide, 7);
         app.show_go_to_last();
-        assert_eq!(app.show_control.active().unwrap().target_slide, 10);
+        assert_eq!(app.show_service.active().unwrap().target_slide, 10);
         app.show_next();
         assert_eq!(
-            app.show_control.active().unwrap().target_slide,
+            app.show_service.active().unwrap().target_slide,
             10,
             "за последним слайдом цель не меняется"
         );
         app.show_go_to(0);
         assert_eq!(
-            app.show_control.active().unwrap().target_slide,
+            app.show_service.active().unwrap().target_slide,
             10,
             "нулевой номер отклоняется"
         );
@@ -151,7 +151,7 @@ use super::*;
             egui::CentralPanel::default().show(ctx, |ui| app.operator_workspace(ui, &view));
         });
         assert_eq!(
-            app.show_control.active().unwrap().target_slide,
+            app.show_service.active().unwrap().target_slide,
             2,
             "одно нажатие во встроенном операторе создаёт только один групповой переход"
         );
@@ -298,7 +298,7 @@ use super::*;
             .all(|participant| participant.sync == SlideSyncState::OutOfSync));
         assert_eq!(view.synced, Some((0, 2)));
 
-        app.show_control.revoke_sessions();
+        app.show_service.revoke_sessions();
         let view = app.operator_group_view().unwrap();
         assert!(view
             .participants
@@ -335,8 +335,8 @@ use super::*;
             display_mode: material::DisplayMode::Native,
             video: None,
         };
-        app.show_control
-            .on_status("agent-a", &status, Instant::now());
+        app.show_service
+            .transitional_mut().on_status("agent-a", &status, Instant::now());
         let view = app.operator_group_view().unwrap();
         let participant = &view.participants[0];
         assert_eq!(participant.sync, SlideSyncState::Synchronized);
@@ -353,7 +353,7 @@ use super::*;
         let handles = start_group(&mut app, &["agent-a"]);
         shown(&mut app, &handles, 3, 10, Instant::now());
         let agent = app
-            .show_control
+            .show_service
             .active()
             .unwrap()
             .participants
@@ -364,7 +364,7 @@ use super::*;
 
         app.show_synchronize();
         let agent = app
-            .show_control
+            .show_service
             .active()
             .unwrap()
             .participants
@@ -374,14 +374,14 @@ use super::*;
             agent.pending.is_some(),
             "ручная синхронизация ставит существующий групповой переход"
         );
-        assert_eq!(app.show_control.active().unwrap().target_slide, 1);
+        assert_eq!(app.show_service.active().unwrap().target_slide, 1);
     }
 
     #[test]
     fn open_error_of_one_participant_is_shown() {
         let mut app = app();
         let handles = start_group(&mut app, &["agent-a"]);
-        app.show_control.on_open_error(
+        app.show_service.transitional_mut().on_open_error(
             "agent-a",
             1,
             handles[0].1,
@@ -401,12 +401,12 @@ use super::*;
         let group = app.operator_group_view().unwrap();
         app.operator.goto_buf = "99".into();
         app.operator_goto_from_buffer(&group);
-        assert_eq!(app.show_control.active().unwrap().target_slide, 1);
+        assert_eq!(app.show_service.active().unwrap().target_slide, 1);
         assert!(app.operator.goto_error.is_some());
 
         app.operator.goto_buf = "2".into();
         app.operator_goto_from_buffer(&group);
-        assert_eq!(app.show_control.active().unwrap().target_slide, 2);
+        assert_eq!(app.show_service.active().unwrap().target_slide, 2);
         assert!(app.operator.goto_error.is_none());
     }
 
@@ -447,7 +447,7 @@ use super::*;
             assert_eq!(readiness.ready, 0);
             assert_eq!(readiness.total, 0, "локальный показ не доказывает удалённый runtime");
             app.fleet_start_presentation(id);
-            assert!(app.show_control.active().is_none());
+            assert!(app.show_service.active().is_none());
             assert!(app.ui.status.contains("пока не реализован"));
         }
     }
@@ -461,7 +461,7 @@ use super::*;
             &[crate::pptx_analysis::fixtures::TestSlide::new("ppt/slides/slide1.xml")],
         );
         let mut app = app();
-        app.show_control
+        app.show_service
             .set_next_display_mode(show_coordinator::LOCAL_TARGET, material::DisplayMode::Raster);
         app.session.items.push(Item {
             id: 505,
@@ -490,7 +490,7 @@ use super::*;
         app.apply(Cmd::Open { id: 505 });
         assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(505));
         assert_eq!(
-            app.show_control.next_display_mode(show_coordinator::LOCAL_TARGET),
+            app.show_service.next_display_mode(show_coordinator::LOCAL_TARGET),
             material::DisplayMode::Raster,
             "предупреждение не переключает Raster в Native"
         );
@@ -517,7 +517,7 @@ use super::*;
         assert_eq!(readiness.ready, 0);
         assert_eq!(readiness.total, 0);
         let mut next = 1;
-        let plan = app.show_control.start(
+        let plan = app.show_service.transitional_mut().start(
             600,
             crate::fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "photo.png".into() },
             vec![show_coordinator::ParticipantSeed {
@@ -529,8 +529,8 @@ use super::*;
             }],
         );
         assert!(plan.close.is_empty());
-        assert!(app.show_control.next(Instant::now(), &mut || { next += 1; next }).is_err());
-        assert_eq!(app.show_control.active().unwrap().target_slide, crate::material::ShowPosition::Single);
+        assert!(app.show_service.next(Instant::now(), &mut || { next += 1; next }).is_err());
+        assert_eq!(app.show_service.active().unwrap().target_slide, crate::material::ShowPosition::Single);
     }
 
     #[test]
@@ -548,12 +548,12 @@ use super::*;
                 Some(10),
                 Instant::now(),
             );
-            app.show_control.update_native_action_capability(agent, true);
+            app.show_service.update_native_action_capability(agent, true);
         }
-        let before = app.show_control.active().unwrap().target_slide;
+        let before = app.show_service.active().unwrap().target_slide;
         app.presentation_next();
         assert_eq!(
-            app.show_control.active().unwrap().target_slide,
+            app.show_service.active().unwrap().target_slide,
             before,
             "прямое действие не меняет цель до фактической телеметрии"
         );

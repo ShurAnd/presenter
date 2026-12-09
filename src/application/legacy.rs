@@ -254,8 +254,8 @@ impl App {
     /// кадр; показываемое состояние не является подтверждением Agent.
     fn recovery_observation(&self) -> RecoveryObservation {
         let view = self.recovery_view();
-        let active = self.show_control.active().is_some();
-        let retired = self.show_control.retired().next().is_some();
+        let active = self.show_service.active().is_some();
+        let retired = self.show_service.retired().next().is_some();
         let saved = if view.enabled
             && view.prompt.is_none()
             && view.load_error.is_none()

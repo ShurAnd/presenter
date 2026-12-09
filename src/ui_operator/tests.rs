@@ -36,7 +36,7 @@ use super::*;
             .iter()
             .map(|seed| (seed.agent_id.clone(), seed.show_id))
             .collect();
-        let _ = app.show_control.start(7, meta(SHA), seeds);
+        let _ = app.show_service.transitional_mut().start(7, meta(SHA), seeds);
         handles
     }
 
@@ -62,7 +62,7 @@ use super::*;
             .iter()
             .map(|seed| (seed.agent_id.clone(), seed.show_id))
             .collect();
-        let _ = app.show_control.start(7, video_meta(), seeds);
+        let _ = app.show_service.transitional_mut().start(7, video_meta(), seeds);
         handles
     }
 
@@ -107,7 +107,7 @@ use super::*;
             mute_error: None,
             playback_error: None,
         });
-        app.show_control.on_status(agent, &status, Instant::now());
+        app.show_service.transitional_mut().on_status(agent, &status, Instant::now());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -151,7 +151,7 @@ use super::*;
             mute_error: mute_error.map(str::to_owned),
             playback_error: playback_error.map(str::to_owned),
         });
-        app.show_control.on_status(agent, &status, Instant::now());
+        app.show_service.transitional_mut().on_status(agent, &status, Instant::now());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,7 +183,7 @@ use super::*;
             display_mode: material::DisplayMode::Native,
             video: None,
         };
-        app.show_control.on_status(agent, &status, now);
+        app.show_service.transitional_mut().on_status(agent, &status, now);
     }
 
     fn send_status_click(
@@ -206,7 +206,7 @@ use super::*;
         status.click_count = Some(count);
         status.state_seq = seq;
         status.file = Some(meta(SHA));
-        app.show_control.on_status(agent, &status, now);
+        app.show_service.transitional_mut().on_status(agent, &status, now);
     }
 
     fn shown(app: &mut App, handles: &[(String, u64)], slide: u32, total: u32, now: Instant) {

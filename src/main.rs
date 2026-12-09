@@ -1030,7 +1030,7 @@ struct App {
     /// Подсистема агентов показа (изолирована от классической сети и Vinteo).
     fleet: fleet::FleetState,
     /// Выбор целей и активная группа синхронного показа.
-    show_control: show_coordinator::ShowCoordinator,
+    show_service: application::show::ShowService,
     /// Прикладной runtime: владелец восстановления и его сроков. GUI читает
     /// snapshot и отправляет команды, но не хранит writer lock и не планирует
     /// сохранение.
@@ -1425,7 +1425,7 @@ impl App {
             mode,
             switch_to: None,
             fleet,
-            show_control: show_coordinator::ShowCoordinator::default(),
+            show_service: application::show::ShowService::default(),
             application,
             pending_fleet_attach: None,
             operator: ui_operator::OperatorState::default(),
@@ -1877,7 +1877,7 @@ impl eframe::App for App {
             && self.ui.tab == Tab::List
             && view.active.is_some()
             && view.video.is_none()
-            && self.show_control.active().is_none()
+            && self.show_service.active().is_none()
         {
             egui::TopBottomPanel::bottom("preview").frame(preview_margin).show(ctx, |ui| self.preview_bar(ui, &view));
         }
@@ -1905,7 +1905,7 @@ impl eframe::App for App {
         // Esc локального показа, не отключая перехват для самого показа.
         ppt::grab_esc(self.show_uses_global_esc());
         if self.operator.open
-            || self.show_control.active().is_some()
+            || self.show_service.active().is_some()
             || self.operator_runtime.has_material()
         {
             ctx.request_repaint_after(Duration::from_millis(500));

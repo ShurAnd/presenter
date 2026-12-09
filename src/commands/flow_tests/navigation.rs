@@ -221,13 +221,13 @@ fn ui_keyboard_without_active_show_ignores_slide_arrows_and_esc() {
 #[test]
 fn presentation_group_nav_takes_priority_over_independent_local_show() {
     let mut app = test_app();
-    app.show_control
-        .start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    app.show_service
+        .transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     open_pdf(&mut app, 32, 5);
     let local_page = app.session.show.as_ref().unwrap().page;
     app.presentation_next();
     assert_eq!(
-        app.show_control.active().unwrap().target_slide,
+        app.show_service.active().unwrap().target_slide,
         crate::material::ShowPosition::Indexed(2)
     );
     assert_eq!(app.session.show.as_ref().unwrap().page, local_page);

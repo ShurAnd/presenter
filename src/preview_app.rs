@@ -67,7 +67,7 @@ impl App {
         // ничего не выбирает автоматически.
         if crate::profile::is_lab()
             && !self.preview_lab_auto
-            && self.show_control.active().is_none()
+            && self.show_service.active().is_none()
             && self.preview_selected.is_none()
             && self.preview.material().is_none()
         {
@@ -77,7 +77,7 @@ impl App {
             }
         }
 
-        let active = self.show_control.active().map(|active| {
+        let active = self.show_service.active().map(|active| {
             (
                 active.material.sha256.clone(),
                 active.material.name.clone(),
@@ -227,7 +227,7 @@ impl App {
                         .preview
                         .material()
                         .is_some_and(|m| m.sha256 == verified.sha256 && m.path == verified.path);
-                    if !same && (is_group || self.show_control.active().is_none()) {
+                    if !same && (is_group || self.show_service.active().is_none()) {
                         self.preview.select_material(&verified.sha256, &name, verified.path);
                     }
                 }
@@ -294,7 +294,7 @@ impl App {
         // Активная группа определяется SHA-256, а снимок — её неизменяемой
         // копией. Замена исходника не делает такой снимок чужим. Для
         // диагностического предпросмотра актуален именно текущий исходник.
-        let group_uses_snapshot = self.show_control.active().is_some_and(|active| {
+        let group_uses_snapshot = self.show_service.active().is_some_and(|active| {
             active.material.sha256.eq_ignore_ascii_case(&verified.sha256)
         });
         if !group_uses_snapshot
@@ -335,7 +335,7 @@ impl App {
         let image_show = self.session.show.as_ref().is_some_and(|show| {
             matches!(show.kind, ShowKind::Image(_))
         }) || self
-            .show_control
+            .show_service
             .active()
             .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Image));
         if image_show {
@@ -358,7 +358,7 @@ impl App {
             .set_cache_only(
                 manifest_ready
                     || self.thumb_prep.active.is_some()
-                    || self.show_control.active().is_some()
+                    || self.show_service.active().is_some()
                     || self.operator_runtime.has_backend()
                     || self.session.show.is_some(),
             );
@@ -374,7 +374,7 @@ impl App {
         // Raster готовится только для фактического Raster-участника активной
         // группы, явной подготовки/офлайн-экспорта или recovery. Наличие
         // capability у Native-устройств не является такой потребностью.
-        let raster_active_need = self.show_control.active().is_some_and(|active| {
+        let raster_active_need = self.show_service.active().is_some_and(|active| {
             !active.closing
                 && active.kind == Some(crate::material::MaterialKind::PowerPoint)
                 && active
@@ -394,7 +394,7 @@ impl App {
     }
 
     fn raster_current_item(&self) -> Option<u64> {
-        let Some(active) = self.show_control.active() else {
+        let Some(active) = self.show_service.active() else {
             return self.preview_selected;
         };
         let sync = self.fleet.controller.sync.as_ref()?;
@@ -422,7 +422,7 @@ impl App {
         }
         self.raster.prepare_all_explicit(item_id);
         self.preview_select_item(item_id);
-        if self.show_control.active().is_some() && self.raster_current_item() != Some(item_id) {
+        if self.show_service.active().is_some() && self.raster_current_item() != Some(item_id) {
             self.ui.status = "Подготовка всех изображений начнётся после завершения активной группы".into();
         } else {
             self.ui.status = "Подготавливаются изображения всех слайдов; готовые PNG передаются через Fleet".into();
@@ -720,7 +720,7 @@ impl App {
         // 6.6.4: активный показ фиксирует источник предпросмотра. Выбор другой
         // строки сохраняется только как будущий выбор и не подменяет центральную
         // область, ленту и зелёную рамку.
-        let active_source = self.show_control.active().map(|active| {
+        let active_source = self.show_service.active().map(|active| {
             (active.material.sha256.clone(), active.material.name.clone())
         });
         if let Some((active_sha, active_name)) = active_source {
@@ -761,7 +761,7 @@ impl App {
                 .as_ref()
                 .map(|verified| verified.sha256.clone())
                 .unwrap_or_default();
-            if let Some(target) = self.show_control.active().and_then(|active| {
+            if let Some(target) = self.show_service.active().and_then(|active| {
                 active
                     .material
                     .sha256
@@ -797,7 +797,7 @@ impl App {
                     manifest.expected,
                 );
                 self.preview.set_cache_only(true);
-                if let Some(target) = self.show_control.active().and_then(|active| {
+                if let Some(target) = self.show_service.active().and_then(|active| {
                     active
                         .material
                         .sha256
@@ -817,7 +817,7 @@ impl App {
         }
         self.preview_selected = Some(id);
         self.preview_material_error = None;
-        if self.show_control.active().is_none() {
+        if self.show_service.active().is_none() {
             self.preview_verified = None;
             if preview_material_fingerprint(&path).is_some() {
                 self.start_preview_snapshot(
@@ -840,7 +840,7 @@ impl App {
         }
         self.preview_selected = None;
         self.preview_material_error = None;
-        if self.show_control.active().is_none() {
+        if self.show_service.active().is_none() {
             self.preview.clear_material();
         }
     }
@@ -849,7 +849,7 @@ impl App {
     pub(crate) fn preview_retry_material(&mut self) {
         self.preview_material_error = None;
         self.preview_verified = None;
-        if self.show_control.active().is_some() {
+        if self.show_service.active().is_some() {
             self.preview_group_source = None;
         } else if let Some(id) = self.preview_selected {
             self.preview_select_item(id);
@@ -925,7 +925,7 @@ impl App {
                 }
                 match &job.purpose {
                     PreviewHashPurpose::Group { sha256, name } => {
-                        if self.show_control.active().is_none()
+                        if self.show_service.active().is_none()
                             || !self
                                 .preview_group_source
                                 .as_ref()
@@ -966,12 +966,12 @@ impl App {
                             self.preview.select_material(&actual, name, snapshot);
                         }
                         self.preview.set_cache_only(true);
-                        if let Some(target) = self.show_control.active().and_then(|active| active.target_slide.index()) {
+                        if let Some(target) = self.show_service.active().and_then(|active| active.target_slide.index()) {
                             self.preview.set_target(target);
                         }
                         self.preview_material_error = None;
                         if self
-                            .show_control
+                            .show_service
                             .active()
                             .is_none_or(|active| active.kind != Some(crate::material::MaterialKind::Video))
                         {
@@ -979,7 +979,7 @@ impl App {
                         }
                     }
                     PreviewHashPurpose::Diagnostic { item_id } => {
-                        if self.show_control.active().is_some() || self.preview_selected != Some(*item_id) {
+                        if self.show_service.active().is_some() || self.preview_selected != Some(*item_id) {
                             self.discard_unused_snapshot(&snapshot);
                             return;
                         }
@@ -1537,7 +1537,7 @@ mod tests {
     }
 
     fn start_group(app: &mut App, sha: &str, name: &str, path: &Path) {
-        app.show_control.start(
+        app.show_service.transitional_mut().start(
             7,
             FileMeta { sha256: sha.into(), size: 1, name: name.into() },
             vec![ParticipantSeed {
@@ -1656,7 +1656,7 @@ mod tests {
         app.preview_handle_snapshot(2, path.clone(), snapshot, Ok(new_prepared));
         assert!(app.preview.material().is_none());
         assert!(app.preview_material_error.is_some());
-        assert!(app.show_control.active().is_some(), "remote group remains active");
+        assert!(app.show_service.active().is_some(), "remote group remains active");
     }
 
     #[test]
@@ -1680,7 +1680,7 @@ mod tests {
         std::fs::write(&path, b"replacement with same name").unwrap();
         assert!(!app.preview_invalidate_changed_material());
         assert!(app.preview.material().is_some_and(|m| m.path == snapshot));
-        assert!(app.show_control.active().is_some());
+        assert!(app.show_service.active().is_some());
     }
 
     #[test]
@@ -1789,7 +1789,7 @@ mod tests {
             .seed(id_b, &path_b, &sha_b, std::fs::metadata(&path_b).unwrap().len());
 
         start_group(&mut app, &sha_a, "shown-a.pptx", &path_a);
-        app.show_control
+        app.show_service
             .go_to(3, Instant::now(), &mut || 1)
             .unwrap();
         let ctx = egui::Context::default();
@@ -1819,7 +1819,7 @@ mod tests {
             "зелёная рамка остаётся на активном материале A"
         );
 
-        app.show_control = crate::show_coordinator::ShowCoordinator::default();
+        app.show_service = crate::application::show::ShowService::default();
         app.preview_tick(&ctx);
         assert_eq!(
             app.preview.material().map(|material| material.sha256.clone()),
@@ -1835,7 +1835,7 @@ mod tests {
         let path = temp_file("clip.mp4", b"not-a-real-video");
         let sha = sha_of(&path);
         let mut app = crate::test_support::test_app();
-        app.show_control.start(
+        app.show_service.transitional_mut().start(
             8,
             FileMeta {
                 sha256: sha.clone(),
@@ -1980,7 +1980,7 @@ mod tests {
         set_snapshot_job(&mut app, 4, &path_b, &snapshot_b, PreviewHashPurpose::Diagnostic { item_id: id_b }, None);
         app.preview_handle_snapshot(4, path_b.clone(), snapshot_b, Ok(prepared(&path_b, &sha_b)));
         assert!(app.preview.material().is_some_and(|m| m.sha256 == sha_a));
-        assert!(app.show_control.active().is_some());
+        assert!(app.show_service.active().is_some());
     }
 
     #[test]

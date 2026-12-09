@@ -169,7 +169,7 @@ fn list_double_click_without_selected_devices_does_not_open_local_show() {
         app.session.show.is_none(),
         "Controller не открывает локальный показ без выбранных устройств"
     );
-    assert!(app.show_control.active().is_none());
+    assert!(app.show_service.active().is_none());
     assert!(
         app.ui.status.contains("Выберите устройства"),
         "оператор получает понятное сообщение: {}",
@@ -181,7 +181,7 @@ fn list_double_click_without_selected_devices_does_not_open_local_show() {
 fn list_double_click_group_error_does_not_fall_back_to_local_show() {
     let mut app = test_app();
     app.session.items.push(pdf_item(42, 5));
-    app.show_control.set_target_selected("agent-a", true);
+    app.show_service.set_target_selected("agent-a", true);
     app.launch_material_from_list(42);
     assert!(
         app.session.show.is_none(),

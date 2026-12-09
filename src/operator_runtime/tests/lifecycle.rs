@@ -207,7 +207,7 @@ use super::*;
             size: 1,
             name: "deck.pptx".into(),
         };
-        app.show_control.start(
+        app.show_service.transitional_mut().start(
             7,
             file.clone(),
             vec![ParticipantSeed {
@@ -244,7 +244,7 @@ use super::*;
         app.operator_runtime.catch_up = false;
         app.operator_runtime_tick(now);
         assert_eq!(
-            app.show_control
+            app.show_service
                 .active()
                 .and_then(|active| active.target_slide.index()),
             Some(2),
@@ -357,7 +357,7 @@ use super::*;
                 name: item.name.clone(),
             };
             app.recovery_set_material_hint(None, Some(item.id));
-            app.show_control.start(
+            app.show_service.transitional_mut().start(
                 (index + 1) as u64,
                 file,
                 vec![ParticipantSeed {
@@ -400,7 +400,7 @@ use super::*;
         let item = image_item(&mut app, 902);
         app.fleet_start_presentation(item);
         assert!(app.operator_runtime.material.is_none());
-        assert!(app.show_control.active().is_none());
+        assert!(app.show_service.active().is_none());
         assert!(
             app.ui.status.contains("Запускать материал у оператора"),
             "{}",
@@ -414,14 +414,14 @@ use super::*;
         app.cfg.operator_show_material = true;
         let item = image_item(&mut app, 903);
         app.fleet_start_presentation(item);
-        assert!(app.show_control.active().is_none());
+        assert!(app.show_service.active().is_none());
         assert!(app.operator_runtime.standalone);
         assert_eq!(
             app.operator_runtime.material.as_ref().map(|material| material.kind),
             Some(MaterialKind::Image)
         );
         assert_eq!(
-            app.show_control.retired().count(),
+            app.show_service.retired().count(),
             0,
             "у самостоятельного показа нет retired-записей группы"
         );

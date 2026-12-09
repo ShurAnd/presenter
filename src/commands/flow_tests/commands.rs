@@ -190,17 +190,17 @@ fn ui_draw_media_labels_for_playing_paused_stopped_and_unstarted() {
 fn presentation_arrows_route_group_first_and_one_press_one_step() {
     let mut group = test_app();
     group
-        .show_control
-        .start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+        .show_service
+        .transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     assert!(press_presentation_arrow(&mut group, egui::Key::ArrowRight));
     assert_eq!(
-        group.show_control.active().unwrap().target_slide,
+        group.show_service.active().unwrap().target_slide,
         crate::material::ShowPosition::Indexed(2),
         "одно нажатие — один шаг группы"
     );
     assert!(press_presentation_arrow(&mut group, egui::Key::ArrowLeft));
     assert_eq!(
-        group.show_control.active().unwrap().target_slide,
+        group.show_service.active().unwrap().target_slide,
         crate::material::ShowPosition::Indexed(1)
     );
 

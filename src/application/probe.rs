@@ -236,6 +236,117 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         let _ = handle.submit(AppCommand::Fleet(FleetCommand::Detach { clear: true }));
     }
 
+    // ShowService: production ShowCoordinator без egui; проверяем реальные
+    // Start/Next/Previous/GoTo и read-only snapshot.
+    {
+        use crate::fleet::protocol::FileMeta;
+        use crate::material::DisplayMode;
+        use crate::show_coordinator::ParticipantSeed;
+        use std::collections::BTreeMap;
+
+        let mut show = crate::application::show::ShowService::default();
+        let seeds = vec![
+            ParticipantSeed {
+                agent_id: "show-a".into(),
+                session_id: 1,
+                show_id: 11,
+                slide_sync: true,
+                chairman_control: true,
+                raster_show: false,
+                chairman_ack: true,
+            },
+            ParticipantSeed {
+                agent_id: "show-b".into(),
+                session_id: 2,
+                show_id: 12,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            },
+        ];
+        let modes = BTreeMap::from([
+            ("show-a".into(), DisplayMode::Native),
+            ("show-b".into(), DisplayMode::Native),
+        ]);
+        let start = show.start_with_modes(
+            900,
+            FileMeta {
+                sha256: "b".repeat(64),
+                size: 1_024,
+                name: "show-probe.pptx".into(),
+            },
+            seeds,
+            &modes,
+        );
+        let _ = start;
+        let initial = show.snapshot();
+        if initial.group_id != Some(900) || initial.participants.len() != 2 {
+            return Err("ShowService start не создал группу из двух Agent".into());
+        }
+        let first = initial
+            .participants
+            .first()
+            .ok_or_else(|| "ShowSnapshot без участников".to_string())?;
+        if first.session_id == 0
+            || !first.online
+            || first.agent_id.is_empty()
+            || first.desired_mode != DisplayMode::Native
+        {
+            return Err("ShowSnapshot participant identity/mode повреждён".into());
+        }
+        let _participant_details = (
+            first.show_id,
+            first.confirmed_mode,
+            first.phase,
+            first.slide,
+            first.click,
+            first.locally_closed,
+            first.error.as_deref(),
+        );
+        let _initial_details = (
+            initial.kind,
+            initial.target,
+            initial.target_click,
+            initial.total_slides,
+            initial.closing,
+            initial.restoring,
+            initial.selected_targets.len(),
+            &initial.control_source,
+            initial.chairman_appointment.as_deref(),
+            initial.navigation.prev,
+            initial.navigation.next,
+        );
+        let mut next = || 1u64;
+        let _plan = show
+            .next(Instant::now(), &mut next)
+            .map_err(|error| format!("ShowService Next: {error}"))?;
+        let after_next = show.snapshot();
+        if after_next.target.and_then(|position| position.index()) != Some(2) {
+            return Err("ShowService Next не изменил target slide на 2".into());
+        }
+        let mut prev_next = || 2u64;
+        let _ = show
+            .prev(Instant::now(), &mut prev_next)
+            .map_err(|error| format!("ShowService Previous: {error}"))?;
+        let after_prev = show.snapshot();
+        if after_prev.target.and_then(|position| position.index()) != Some(1) {
+            return Err("ShowService Previous не вернул target slide на 1".into());
+        }
+        let mut goto_next = || 3u64;
+        let _ = show
+            .go_to(3, Instant::now(), &mut goto_next)
+            .map_err(|error| format!("ShowService GoTo: {error}"))?;
+        let after_goto = show.snapshot();
+        if after_goto.target.and_then(|position| position.index()) != Some(3) {
+            return Err("ShowService GoTo не установил target slide 3".into());
+        }
+        // Read-only snapshot не должен раскрывать mutable coordinator.
+        if after_goto.material.as_ref().map(|file| file.name.as_str()) != Some("show-probe.pptx") {
+            return Err("ShowService snapshot потерял material identity".into());
+        }
+    }
+
     // Pending не должен выдаваться за отказ: команда остаётся в очереди, а
     // поздний результат находится по CommandId.
     #[cfg(debug_assertions)]
