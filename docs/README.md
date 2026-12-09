@@ -57,6 +57,9 @@
 - [`17_APPLICATION_SEPARATION.md`](architecture-v2/17_APPLICATION_SEPARATION.md) —
   фактическая граница GUI/application, runtime, scheduler и оставшиеся
   зависимости пакета №5.
+- [`18_FLEET_SHOW_SEPARATION.md`](architecture-v2/18_FLEET_SHOW_SEPARATION.md) —
+  Fleet ingress/registry, P0 command/shutdown и фактическая граница
+  ShowCoordinator в 5.3.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

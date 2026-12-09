@@ -5,13 +5,16 @@
 файлы остаются до переноса их уникальных assertions. Пути назначения соответствуют
 документу 06.
 
-## 0. Фактически выполнено в пакете №5
+## 0. Фактически выполнено в пакетах №5/5.3
 
-`src/application/` уже содержит `commands`, `events`, `snapshot`, `operations`,
-`scheduler`, `runtime`, `recovery` и переходный `legacy`. `RecoveryService`
-владеет `ActiveShowStore` и сроками; `ui_fleet` только читает snapshot и
-отправляет команды. Остальные строки карты ниже остаются **планом**, а не
-выполненным переносом. Подробности: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md).
+`src/application/` уже содержит `commands`, `events`, `fleet`, `snapshot`,
+`operations`, `scheduler`, `runtime`, `recovery` и переходный `legacy`.
+`RecoveryService` владеет `ActiveShowStore` и сроками; `FleetService` — authoritative
+`Receiver<FleetEvent>` и `AgentRegistry`. `ui_fleet` читает `FleetSnapshot` и
+bounded `FleetForward`, но `ShowCoordinator`, материалы, raster/sync и
+операторские движки ещё остаются в GUI. Остальные строки карты ниже — **план**.
+Подробности: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md),
+[18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
 
 ## 1. Корень приложения, Classic и GUI
 

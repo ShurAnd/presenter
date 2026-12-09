@@ -46,10 +46,11 @@
 |---|---|---|
 | AV2-05-01 | Прикладной runtime и scheduler | **PASS по компиляции/probe:** отдельный поток, bounded queues, deadline scheduler, `--application-probe`; полный soak и GUI-приёмка PENDING |
 | AV2-05-02 | Восстановление мероприятия | **Перенесено:** `ActiveShowStore`, prompt, load/flush/discard, 250-мс observation и finish poll принадлежат runtime; реальный reconnect/restore PENDING |
-| AV2-05-03 | Fleet dispatch/events | **Не перенесено:** `fleet_poll`, registry, control results и ShowCoordinator остаются в `ui_fleet`/`App`; следующий срез |
+| AV2-05-03 | Fleet dispatch/events | **PARTIAL 5.3:** authoritative `Receiver<FleetEvent>` и `AgentRegistry` перенесены в `FleetService`; GUI получает `FleetSnapshot`/`FleetForward`. ShowCoordinator/effect dispatch ещё в GUI |
+| AV2-05-03b | ShowCoordinator/effect ports | **Не перенесено:** нужны `ShowSnapshot`, `FleetCommandSink`, `ShowEffectSink`/UI-thread контракт, material/raster lookup и transaction rollback. Отчёт: `18_FLEET_SHOW_SEPARATION.md` |
 | AV2-05-04 | Материалы и подготовка | **Не перенесено:** `Session.items`, `Out::Prepared`, renderer/PPT worker и thumbnails остаются в GUI/движках |
 | AV2-05-05 | Vinteo/offline/operator engines | **Не перенесено:** worker'ы уже фоновые, но state machines и UI-форма связаны с `App` |
-| AV2-05-06 | Snapshot для нового GUI | **PARTIAL:** есть recovery/operations/metrics; materials/devices/show/preview/Vinteo — пакет №9 |
+| AV2-05-06 | Snapshot для нового GUI | **PARTIAL:** есть recovery/fleet registry/server/operations/metrics; show/materials/preview/Vinteo — следующие срезы и пакет №9 |
 | AV2-05-07 | Полный Application API | **Отложено до №9:** EventSeq/reconnect, отмена длительных операций, стабильные ResourceId |
 | AV2-05-08 | DEFER_DELETE реестр | **Расхождение:** отчёт №4 содержит 68, машинный реестр — 59 записей. Списки не являются разрешением на удаление; нужна сверка перед №6 |
 

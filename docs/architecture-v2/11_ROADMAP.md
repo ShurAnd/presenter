@@ -113,6 +113,12 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   остаются в egui-адаптере. Это не полное выполнение критерия «готово»;
   следующий срез — Fleet event intake, затем ShowCoordinator через порты.
   Отчёт: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md).
+- **5.3 (частично):** `FleetService` владеет authoritative `Receiver<FleetEvent>`
+  и `AgentRegistry`, публикует `FleetSnapshot`; GUI получает bounded
+  `FleetForward`. P0 timeout/shutdown/operation limits и probe расширены.
+  `ShowCoordinator` **не перенесён**: нужны effect ports, raster/operator
+  контракты и ShowSnapshot. Это не полное завершение пакета №5.3.
+  Отчёт: [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
 
 ### 6. Реорганизация модулей и папок
 

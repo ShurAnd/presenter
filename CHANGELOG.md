@@ -8,6 +8,14 @@
 
 ### Пакет №5 — отделение прикладной логики (частично)
 
+- **5.3:** `FleetService` стал единственным потребителем authoritative
+  `Receiver<FleetEvent>` и владельцем `AgentRegistry`; GUI читает
+  `FleetSnapshot` и bounded `FleetForward`. `ShowCoordinator` пока остаётся в
+  GUI: нужны effect ports и ShowSnapshot. Это частичный результат 5.3.
+- P0: timeout команды больше не выдаётся за отказ
+  (`Pending`/`CommandId`/`command_result`), shutdown использует stop flag без
+  блокировки GUI и публикует `ShutdownReport`, OperationRegistry имеет жёсткие
+  лимиты active/history.
 - Добавлен `src/application/`: bounded command/event queues, snapshot с
   revision, OperationRegistry, независимый deadline scheduler и runtime-поток.
 - `ActiveShowStore`, prompt восстановления, load/flush/discard, 250-мс

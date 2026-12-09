@@ -18,13 +18,15 @@
 - Пакет №4 реорганизовал тесты по функциональным модулям, сохранил уникальные и
   native-регрессии, сократил test-only wrappers. Результаты:
   `docs/architecture-v2/16_TEST_REORGANIZATION.md`.
-- Пакет №5 частично реализован: `src/application/` владеет восстановлением
-  мероприятия и сроками, есть команды/события/snapshot, независимый scheduler,
-  ShutdownBarrier и `--application-probe`. Fleet, ShowCoordinator, материалы,
-  Vinteo, операторские движки и preview пока остаются в legacy-адаптере egui.
-  Следующий срез — отдельное задание; пакет №6 без него не начинать.
-  Roadmap: `docs/architecture-v2/11_ROADMAP.md`, фактическая граница:
-  `docs/architecture-v2/17_APPLICATION_SEPARATION.md`.
+- Пакет №5 частично реализован, 5.3 — частично: `src/application/` владеет
+  восстановлением мероприятия, сроками, authoritative Fleet ingress и
+  `AgentRegistry`; есть команды/события/snapshot, scheduler, ShutdownBarrier и
+  `--application-probe`. `ShowCoordinator`, материалы, Vinteo, операторские
+  движки и preview пока остаются в legacy-адаптере egui. Следующий срез —
+  отдельное задание; пакет №6 без него не начинать. Roadmap:
+  `docs/architecture-v2/11_ROADMAP.md`, границы:
+  `docs/architecture-v2/17_APPLICATION_SEPARATION.md`,
+  `docs/architecture-v2/18_FLEET_SHOW_SEPARATION.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.

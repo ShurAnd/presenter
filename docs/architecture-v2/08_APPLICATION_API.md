@@ -3,13 +3,15 @@
 > **Статус документа.** Это целевой контракт. Реализация пакета №5 вводит
 > только предварительный внутренний слой; полная стабилизация — пакет №9.
 >
-> **Фактически реализовано:** `AppCommand::Recovery(RecoveryCommand)`,
-> `CommandReply` (`Accepted`/`Rejected`/`Prompt`/`Saved`/`Discarded`),
-> `ApplicationEvent`, `ApplicationSnapshot`, `OperationRegistry`, `Scheduler`,
-> `ApplicationHandle` и headless `--application-probe`.
-> `ShowCoordinator`/Fleet/материалы/Vinteo/движки ещё не проходят через этот
-> API. Точный список команд и полей snapshot —
-> [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md), §4.
+> **Фактически реализовано:** `AppCommand::Recovery(RecoveryCommand)` и
+> `AppCommand::Fleet(FleetCommand::Attach/Detach/Reset/ForgetAgent/RenameAgent)`,
+> `CommandReply` (`Accepted`/`Pending`/`Cancelled`/`Rejected`/`Prompt`/`Saved`/
+> `Discarded`), `ApplicationEvent`, `ApplicationSnapshot` с `FleetSnapshot`,
+> `OperationRegistry`, `Scheduler`, `ApplicationHandle` и headless
+> `--application-probe`. `ShowCoordinator`, материалы, Vinteo и движки ещё не
+> проходят через этот API. Точные границы —
+> [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md), §4 и
+> [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
 
 ## 1. Граница ответственности
 

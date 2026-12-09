@@ -7,6 +7,13 @@
 движки и предпросмотр пока остаются в legacy-адаптере egui. Причины и точные
 границы перечислены ниже.
 
+> **Обновление пакета №5.3.** Приём Fleet events и Agent registry теперь
+> принадлежат `application::fleet::FleetService`; GUI получает read-only
+> `FleetSnapshot` и ограниченный `FleetForward` bridge. `ShowCoordinator`
+> по-прежнему остаётся в GUI: полный перенос заблокирован effect-портами,
+> raster/operator связями и 100+ read/mutation call sites. Подробности и
+> P0-исправления — [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
+
 ## 1. Исходное состояние
 
 - Ветка `v3.2`, исходный HEAD `79cb29380d3684f8fdd2793a3c2c90f5c6897b8a`.
@@ -220,8 +227,8 @@ GUI update
 
 | Подсистема | Состояние | Причина | Следующий шаг |
 |---|---|---|---|
-| `fleet_poll`, Fleet events, registry | в `ui_fleet`/`App` | тесно связаны с `FleetState`, `ControllerHandle`, `ShowCoordinator`; перенос требует портов и разделения `ui_fleet` | пакеты №5.3/№6–8 |
-| `show_control_tick`, navigation, restore | в `ui_fleet`/`App` | `ShowCoordinator` единственный владелец; нельзя создать второй координатор; часть методов синхронно возвращает планы для Fleet | 5.3 после Fleet port |
+| `fleet_poll`, Fleet events, registry | **5.3: receiver+registry в runtime**, `fleet_poll` только Forward | `FleetSnapshot` и bounded bridge; ShowCoordinator ещё legacy | 5.3b/№6–8 |
+| `show_control_tick`, navigation, restore | в `ui_fleet`/`App` | `ShowCoordinator` единственный владелец; нельзя создать второй координатор; часть методов синхронно возвращает планы для Fleet; нужен effect-port срез | 5.3b |
 | `Session`/материалы | в `App` | `Item` смешивает domain, статусы подготовки и engine ids; `add_local` запускает renderer/PPT worker | 5.4 |
 | `Offline` export/import | в `App`/`ui_operator` | оркестрация Raster, `PreviewEngine` и file dialogs; сам worker уже фоновый | 5.6 |
 | `OperatorRuntime` | в `App` | COM/окно/сцена/PPT worker и UI-thread ownership | 5.6 + №8 |
@@ -271,7 +278,7 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 
 | Метрика | До | После |
 |---|---:|---:|
-| Строки рабочего Rust-кода | 86 738 | 88 441 |
+| Строки рабочего Rust-кода | 86 738 | 88 441 (после 5.3: 89 478) |
 | Строки тестового Rust-кода | 44 236 | 44 232 |
 | Исходные Rust-файлы | 163 | 173 |
 | Поля `App` | 57 | 48 |

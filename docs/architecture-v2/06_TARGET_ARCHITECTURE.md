@@ -1,11 +1,13 @@
 # 06. Целевая архитектура Cargo Workspace
 
-> **Текущее состояние (пакет №5).** Workspace ещё не введён. В binary crate
-> появился `src/application/` — headless runtime восстановления с командами,
-> событиями, snapshot и scheduler. `ShowCoordinator`, `FleetState`, материалы,
-> Vinteo и движки пока остаются в egui-адаптере; это не соответствует целевой
-> схеме ниже и будет переноситься в пакетах №5.3–5.8, №6–8. Фактическая
-> граница и долги: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md).
+> **Текущее состояние (пакеты №5/5.3).** Workspace ещё не введён. В binary crate
+> появился `src/application/`: headless runtime восстановления, команды, события,
+> snapshot, scheduler, а с 5.3 — authoritative Fleet ingress и `AgentRegistry`.
+> `ShowCoordinator`, материалы, Vinteo и операторские движки пока остаются в
+> egui-адаптере; это не соответствует целевой схеме ниже и будет переноситься
+> в следующих срезах №5 и пакетах №6–8. Фактические границы:
+> [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md),
+> [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
 
 ## 1. Предлагаемая структура
 

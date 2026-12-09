@@ -28,10 +28,12 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   Реестр и метрики: [16_TEST_REORGANIZATION.md](16_TEST_REORGANIZATION.md).
 - **Пакет №5 — частично реализован.** Создан независимый прикладной runtime с
   командами, событиями, snapshot и scheduler; восстановление мероприятия
-  перенесено из GUI в runtime и подтверждено headless-probe. Fleet,
+  перенесено из GUI в runtime и подтверждено headless-probe. **5.3:** Fleet
+  ingress/registry и P0 command/shutdown/limits перенесены в runtime;
   ShowCoordinator, материалы, Vinteo, операторские движки и preview пока
-  остаются в legacy-адаптере egui; точные границы и причины —
-  [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md). Пакет №6 не
+  остаются в legacy-адаптере egui. Точные границы и блокеры —
+  [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md) и
+  [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md). Пакет №6 не
   начинать до отдельного задания и завершения оставшихся срезов №5.
 
 Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,
@@ -79,6 +81,7 @@ Tauri/WebView2; отсутствие WebView2 на чистой машине о�
 15. [Фактические результаты очистки пакета №3](15_CLEANUP_RESULTS.md).
 16. [Реорганизация тестов и реестр покрытия](16_TEST_REORGANIZATION.md).
 17. [Отделение прикладной логики от GUI](17_APPLICATION_SEPARATION.md).
+18. [Fleet/ShowCoordinator: фактическая граница 5.3](18_FLEET_SHOW_SEPARATION.md).
 
 Документы 02–05 содержат исходный снимок аудита; актуализированные метрики после
 OOXML и очистки находятся в документе 15. Старые строковые диапазоны в аудите —

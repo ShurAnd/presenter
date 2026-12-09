@@ -197,10 +197,11 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   доказанные повторы и сохранил уникальные/native-регрессии. Автоматические
   тесты не запускались; компиляция всех targets проверена.
 - Пакет №5 частично отделил прикладную логику: `src/application/` владеет
-  восстановлением мероприятия и его сроками, имеет команды/события/snapshot,
-  независимый scheduler и `--application-probe`. Fleet, ShowCoordinator,
-  материалы, Vinteo и операторские движки пока остаются в legacy-адаптере
-  egui; полное разделение не объявляется выполненным.
+  восстановлением мероприятия, его сроками, authoritative Fleet ingress и
+  `AgentRegistry`, имеет команды/события/snapshot, независимый scheduler и
+  `--application-probe`. ShowCoordinator, материалы, Vinteo и операторские
+  движки пока остаются в legacy-адаптере egui; полное разделение не
+  объявляется выполненным.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.
