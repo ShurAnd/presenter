@@ -596,8 +596,7 @@ impl App {
                 expectations.len()
             );
         }
-        self.show_service
-            .transitional_mut().set_animation_expectations(expectations);
+        self.show_service.set_animation_expectations(expectations);
     }
 
     pub(crate) fn pptx_analysis_worker_down(&mut self, reason: &str) {

@@ -4200,7 +4200,7 @@ impl App {
         let mut next = || crate::ui_fleet::next_presentation_id();
         match self
             .show_service
-            .transitional_mut().observe_local_native_position(slide, click, click_count, now, &mut next)
+            .observe_local_native_position(slide, click, click_count, now, &mut next)
         {
             Ok(plan) => {
                 self.operator_runtime.pending_intent = None;
@@ -4324,7 +4324,7 @@ impl App {
             return;
         }
         let mut next = || crate::ui_fleet::next_presentation_id();
-        match self.show_service.transitional_mut().local_operator_click(
+        match self.show_service.local_operator_click(
             intent.slide,
             intent.click,
             intent.click_count,

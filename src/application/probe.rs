@@ -16,6 +16,7 @@ use crate::material::{DisplayMode, MaterialKind};
 
 use super::commands::{AppCommand, CommandReply, FleetCommand, RecoveryCommand};
 use super::runtime::ApplicationHandle;
+use super::show_dispatch::DispatchView;
 
 pub(crate) fn run() -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!(
@@ -99,6 +100,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     }
     if snapshot.revision == 0 {
         return Err("snapshot не публиковался".into());
+    }
+
+    #[cfg(debug_assertions)]
+    if !crate::fleet::controller::diagnostic_abnormal_stop_preserves_error() {
+        return Err("причина аварийной остановки Controller потеряна".into());
     }
 
     // Fleet transport ingress: production runtime принимает настоящий
@@ -269,20 +275,18 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             ("show-a".into(), DisplayMode::Native),
             ("show-b".into(), DisplayMode::Native),
         ]);
-        let start = show.start_with_modes(
-            900,
-            FileMeta {
-                sha256: "b".repeat(64),
-                size: 1_024,
-                name: "show-probe.pptx".into(),
-            },
-            seeds,
-            &modes,
-        );
-        let _ = start;
+        let material = FileMeta {
+            sha256: "b".repeat(64),
+            size: 1_024,
+            name: "show-probe.pptx".into(),
+        };
+        let _start = show.start_with_modes(900, material.clone(), seeds, &modes);
         let initial = show.snapshot();
         if initial.group_id != Some(900) || initial.participants.len() != 2 {
             return Err("ShowService start не создал группу из двух Agent".into());
+        }
+        if initial.revision == 0 {
+            return Err("ShowSnapshot не содержит revision".into());
         }
         let first = initial
             .participants
@@ -325,6 +329,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if after_next.target.and_then(|position| position.index()) != Some(2) {
             return Err("ShowService Next не изменил target slide на 2".into());
         }
+        if after_next.revision <= initial.revision {
+            return Err("ShowService Next не увеличил revision снимка".into());
+        }
         let mut prev_next = || 2u64;
         let _ = show
             .prev(Instant::now(), &mut prev_next)
@@ -332,6 +339,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         let after_prev = show.snapshot();
         if after_prev.target.and_then(|position| position.index()) != Some(1) {
             return Err("ShowService Previous не вернул target slide на 1".into());
+        }
+        if after_prev.revision <= after_next.revision {
+            return Err("ShowService Previous не увеличил revision снимка".into());
         }
         let mut goto_next = || 3u64;
         let _ = show
@@ -341,9 +351,232 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if after_goto.target.and_then(|position| position.index()) != Some(3) {
             return Err("ShowService GoTo не установил target slide 3".into());
         }
+        if after_goto.revision <= after_prev.revision {
+            return Err("ShowService GoTo не увеличил revision снимка".into());
+        }
         // Read-only snapshot не должен раскрывать mutable coordinator.
         if after_goto.material.as_ref().map(|file| file.name.as_str()) != Some("show-probe.pptx") {
             return Err("ShowService snapshot потерял material identity".into());
+        }
+
+        // Реальный сетевой исполнитель с recording sink: проверяем не только
+        // target_slide, но и фактически сформированные команды/идентификаторы.
+        let sink = RecordingSink::default();
+        let view = DispatchView {
+            ppt_closing: false,
+            powerpoint: true,
+            participants: after_goto
+                .participants
+                .iter()
+                .map(|participant| crate::application::show_dispatch::DispatchParticipant {
+                    agent_id: participant.agent_id.clone(),
+                    display_mode: participant.desired_mode,
+                    animation_sync: false,
+                })
+                .collect(),
+            sessions: after_goto
+                .participants
+                .iter()
+                .map(|participant| (participant.agent_id.clone(), participant.session_id))
+                .collect(),
+        };
+        let commands = vec![
+            crate::show_coordinator::ShowCommand {
+                agent_id: "show-a".into(),
+                session_id: 1,
+                show_id: 11,
+                operation_id: 101,
+                position: crate::material::ShowPosition::Indexed(3),
+                click_index: None,
+                absolute_click: false,
+            },
+            crate::show_coordinator::ShowCommand {
+                agent_id: "show-b".into(),
+                session_id: 2,
+                show_id: 12,
+                operation_id: 102,
+                position: crate::material::ShowPosition::Indexed(3),
+                click_index: None,
+                absolute_click: false,
+            },
+            crate::show_coordinator::ShowCommand {
+                agent_id: "show-a".into(),
+                session_id: 99,
+                show_id: 11,
+                operation_id: 103,
+                position: crate::material::ShowPosition::Indexed(4),
+                click_index: None,
+                absolute_click: false,
+            },
+        ];
+        let media = vec![crate::show_coordinator::MediaGroupCommand {
+            agent_id: "show-a".into(),
+            session_id: 1,
+            show_id: 11,
+            operation_id: 201,
+            presentation_sha256: "b".repeat(64),
+            slide_number: 3,
+            shape_id: 7,
+            control: crate::fleet::protocol::MediaControl::Play,
+        }];
+        let native = vec![crate::show_coordinator::NativeActionCommand {
+            agent_id: "show-a".into(),
+            session_id: 1,
+            show_id: 11,
+            operation_id: 202,
+            action: crate::fleet::protocol::NativeAction::Next,
+        }];
+        let video = vec![crate::show_coordinator::VideoGroupCommand {
+            agent_id: "show-b".into(),
+            session_id: 2,
+            show_id: 12,
+            operation_id: 203,
+            control: crate::fleet::protocol::VideoControl::Pause,
+        }];
+        let mut raster = NoRaster;
+        let dispatch = crate::application::show_dispatch::execute_actions(
+            &media,
+            &native,
+            &video,
+            &commands,
+            &view,
+            Some(&sink),
+            &mut raster,
+        );
+        if dispatch.sent != 5
+            || dispatch.stale_session != 1
+            || dispatch.no_connection != 0
+            || dispatch.invalid != 0
+            || dispatch.failures.len() != 1
+            || dispatch.failed() != 1
+        {
+            return Err(format!(
+                "dispatch classification: sent={} stale={} offline={} invalid={} errors={}",
+                dispatch.sent,
+                dispatch.stale_session,
+                dispatch.no_connection,
+                dispatch.invalid,
+                dispatch.failures.len()
+            ));
+        }
+        let calls = sink.calls.borrow();
+        if calls.len() != 5 {
+            return Err(format!("dispatch sink получил {} команд вместо 5", calls.len()));
+        }
+        // Порядок исполнителя: media → native → video → navigation. Устаревшая
+        // команда 103 не должна попасть в транспорт.
+        let expected = [
+            ("show-a", 1, 201, 11),
+            ("show-a", 1, 202, 11),
+            ("show-b", 2, 203, 12),
+            ("show-a", 1, 101, 11),
+            ("show-b", 2, 102, 12),
+        ];
+        for (index, (call, expected)) in calls.iter().zip(expected).enumerate() {
+            if call.agent_id != expected.0
+                || call.session_id != expected.1
+                || call.operation_id != expected.2
+                || call.show_id != expected.3
+            {
+                return Err(format!(
+                    "dispatch call[{index}] не совпал: agent={} session={} operation={} show={}",
+                    call.agent_id, call.session_id, call.operation_id, call.show_id
+                ));
+            }
+        }
+        let mut operation_ids = std::collections::HashSet::new();
+        for call in calls.iter() {
+            if !operation_ids.insert(call.operation_id) {
+                return Err("dispatch повторил OperationId".into());
+            }
+        }
+        if calls.iter().any(|call| call.operation_id == 103) {
+            return Err("dispatch отправил устаревшую команду 103".into());
+        }
+        drop(calls);
+        if dispatch.failures[0].kind != "navigation"
+            || dispatch.failures[0].operation_id != 103
+        {
+            return Err("dispatch классифицировал устаревшую команду неверно".into());
+        }
+        // Исполнитель не должен зависеть от App/egui; проверка source делает
+        // отдельный packaging-check, здесь фиксируем фактический маршрут.
+
+        // Прикладной жизненный цикл проверяется на production ShowService.
+        // Сначала подтверждаем Open статусами Shown, чтобы Close/ForceFinish
+        // формировали команды по тем же правилам, что и в рабочем GUI.
+        use crate::fleet::protocol::{
+            PresentationFocus, PresentationPhase, PresentationStatus,
+        };
+        show.authorize_session("show-a", 1);
+        show.authorize_session("show-b", 2);
+        let lifecycle_now = Instant::now();
+        for (agent_id, session_id, show_id) in [("show-a", 1u64, 11u64), ("show-b", 2u64, 12u64)] {
+            let status = PresentationStatus {
+                session_id,
+                operation_id: 0,
+                show_id,
+                phase: PresentationPhase::Shown,
+                file: Some(material.clone()),
+                error: None,
+                focus: PresentationFocus::Confirmed,
+                confirmed: true,
+                current_slide: Some(1),
+                total_slides: Some(3),
+                click_index: None,
+                click_count: None,
+                media: None,
+                state_seq: 1,
+                display_mode: DisplayMode::Native,
+                video: None,
+            };
+            let _ = show.on_status_reconciled(
+                agent_id,
+                &status,
+                lifecycle_now,
+                &mut || 0,
+            );
+        }
+        if !show.active().is_some_and(|active| {
+            active
+                .participants
+                .values()
+                .all(|participant| participant.phase == PresentationPhase::Shown)
+        }) {
+            return Err("ShowService не подтвердил Open статусами Shown".into());
+        }
+
+        match show.begin_chairman_transfer("show-a", lifecycle_now) {
+            Ok(true) => {}
+            other => return Err(format!("Chairman Lock: неожиданный результат {other:?}")),
+        }
+        show.cancel_chairman_transfer()
+            .map_err(|error| format!("Chairman cancel: {error}"))?;
+
+        let mut restore_next = || 401u64;
+        let restore = show
+            .restore(None, lifecycle_now, &mut restore_next)
+            .map_err(|error| format!("ShowService Restore: {error}"))?;
+        if restore.commands.is_empty() && restore.open.is_empty() && restore.close.is_empty() {
+            return Err("ShowService Restore не сформировал действий".into());
+        }
+
+        let close = show.close_active();
+        if close.close.len() != 2 || !show.snapshot().closing {
+            return Err(format!(
+                "ShowService Close: команд={} closing={}",
+                close.close.len(),
+                show.snapshot().closing
+            ));
+        }
+        let finish = show.force_finish_active();
+        if finish.close.len() != 2 || show.active().is_some() || show.retired().count() != 2 {
+            return Err(format!(
+                "ShowService ForceFinish: команд={} active={} retired={}",
+                finish.close.len(),
+                show.active().is_some(),
+                show.retired().count()
+            ));
         }
     }
 
@@ -432,6 +665,115 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         report.cancelled_commands,
         !state_path.exists()
     ))
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    calls: std::cell::RefCell<Vec<RecordedCall>>,
+}
+
+struct RecordedCall {
+    agent_id: String,
+    session_id: u64,
+    operation_id: u64,
+    show_id: u64,
+}
+
+impl crate::application::show_dispatch::FleetCommandSink for RecordingSink {
+    fn media_control(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _presentation_sha256: &str,
+        _slide: u32,
+        _shape_id: i32,
+        _control: crate::fleet::protocol::MediaControl,
+    ) -> Result<(), String> {
+        self.calls.borrow_mut().push(RecordedCall {
+            agent_id: agent_id.into(),
+            session_id,
+            operation_id,
+            show_id,
+        });
+        Ok(())
+    }
+
+    fn native_action(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _action: crate::fleet::protocol::NativeAction,
+    ) -> Result<(), String> {
+        self.calls.borrow_mut().push(RecordedCall {
+            agent_id: agent_id.into(),
+            session_id,
+            operation_id,
+            show_id,
+        });
+        Ok(())
+    }
+
+    fn video_control(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _control: crate::fleet::protocol::VideoControl,
+    ) -> Result<(), String> {
+        self.calls.borrow_mut().push(RecordedCall {
+            agent_id: agent_id.into(),
+            session_id,
+            operation_id,
+            show_id,
+        });
+        Ok(())
+    }
+
+    fn go_to_slide(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _position: u32,
+    ) -> Result<(), String> {
+        self.calls.borrow_mut().push(RecordedCall {
+            agent_id: agent_id.into(),
+            session_id,
+            operation_id,
+            show_id,
+        });
+        Ok(())
+    }
+
+    fn go_to_click(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _position: u32,
+        _click: i32,
+        _absolute_click: bool,
+    ) -> Result<(), String> {
+        self.calls.borrow_mut().push(RecordedCall {
+            agent_id: agent_id.into(),
+            session_id,
+            operation_id,
+            show_id,
+        });
+        Ok(())
+    }
+}
+
+struct NoRaster;
+impl crate::application::show_dispatch::RasterDispatchPort for NoRaster {
+    fn recheck_active_raster(&mut self, _agent_id: &str, _slide: u32) {}
 }
 
 fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {

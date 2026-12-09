@@ -1,0 +1,473 @@
+//! Исполнение сетевой части NavigationPlan без App и egui.
+//!
+//! ShowCoordinator принимает прикладное решение и формирует план. Этот модуль
+//! выполняет только transport-действия через FleetCommandSink и возвращает
+//! структурированный результат. Отправка в очередь транспорта не означает
+//! подтверждённого исполнения Agent — это отдельное состояние.
+
+use std::collections::HashMap;
+
+use crate::fleet::protocol::{MediaControl, NativeAction, VideoControl};
+use crate::fleet::ControllerHandle;
+use crate::material::DisplayMode;
+use crate::show_coordinator::{
+    MediaGroupCommand, NativeActionCommand, SlideCommand, VideoGroupCommand,
+};
+
+/// Минимальный интерфейс transport-действий. Production-реализация —
+/// ControllerHandle; probe может использовать recording sink.
+pub(crate) trait FleetCommandSink {
+    fn media_control(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        presentation_sha256: &str,
+        slide: u32,
+        shape_id: i32,
+        control: MediaControl,
+    ) -> Result<(), String>;
+
+    fn native_action(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        action: NativeAction,
+    ) -> Result<(), String>;
+
+    fn video_control(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        control: VideoControl,
+    ) -> Result<(), String>;
+
+    fn go_to_slide(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        position: u32,
+    ) -> Result<(), String>;
+
+    fn go_to_click(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        position: u32,
+        click: i32,
+        absolute_click: bool,
+    ) -> Result<(), String>;
+}
+
+impl FleetCommandSink for ControllerHandle {
+    fn media_control(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        presentation_sha256: &str,
+        slide: u32,
+        shape_id: i32,
+        control: MediaControl,
+    ) -> Result<(), String> {
+        self.media_control(
+            vec![(agent_id.to_string(), session_id)],
+            operation_id,
+            show_id,
+            presentation_sha256.to_string(),
+            slide,
+            shape_id,
+            control,
+        )
+    }
+
+    fn native_action(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        action: NativeAction,
+    ) -> Result<(), String> {
+        self.native_action(
+            vec![(agent_id.to_string(), session_id)],
+            operation_id,
+            show_id,
+            action,
+        )
+    }
+
+    fn video_control(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        control: VideoControl,
+    ) -> Result<(), String> {
+        self.video_control(
+            vec![(agent_id.to_string(), session_id)],
+            operation_id,
+            show_id,
+            control,
+        )
+    }
+
+    fn go_to_slide(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        position: u32,
+    ) -> Result<(), String> {
+        self.go_to_slide(
+            vec![(agent_id.to_string(), session_id)],
+            operation_id,
+            show_id,
+            position,
+        )
+    }
+
+    fn go_to_click(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        position: u32,
+        click: i32,
+        absolute_click: bool,
+    ) -> Result<(), String> {
+        self.go_to_click(
+            vec![(agent_id.to_string(), session_id)],
+            operation_id,
+            show_id,
+            position,
+            click,
+            absolute_click,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DispatchParticipant {
+    pub(crate) agent_id: String,
+    pub(crate) display_mode: DisplayMode,
+    pub(crate) animation_sync: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DispatchView {
+    pub(crate) ppt_closing: bool,
+    pub(crate) powerpoint: bool,
+    pub(crate) participants: Vec<DispatchParticipant>,
+    pub(crate) sessions: HashMap<String, u64>,
+}
+
+impl DispatchView {
+    fn participant(&self, agent_id: &str) -> Option<&DispatchParticipant> {
+        self.participants.iter().find(|participant| participant.agent_id == agent_id)
+    }
+}
+
+/// Узкий порт повторной проверки Raster. Реализуется GUI/platform адаптером;
+/// сам исполнитель не знает о RasterPreparation.
+pub(crate) trait RasterDispatchPort {
+    fn recheck_active_raster(&mut self, agent_id: &str, slide: u32);
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DispatchFailure {
+    pub(crate) kind: &'static str,
+    pub(crate) agent_id: String,
+    pub(crate) operation_id: u64,
+    pub(crate) show_id: u64,
+    pub(crate) error: String,
+    pub(crate) video_failure: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DispatchResult {
+    pub(crate) sent: usize,
+    pub(crate) stale_session: usize,
+    pub(crate) no_connection: usize,
+    pub(crate) invalid: usize,
+    pub(crate) failures: Vec<DispatchFailure>,
+}
+
+impl DispatchResult {
+    /// Число неуспешных получателей. `failures` содержит по записи на каждую
+    /// stale/offline/invalid/transport-ошибку, поэтому категории нельзя
+    /// складывать с длиной списка повторно. `max` покрывает ppt_closing-ветку,
+    /// где blocked video учитывается без отдельной записи failure.
+    pub(crate) fn failed(&self) -> usize {
+        self.failures
+            .len()
+            .max(self.stale_session + self.no_connection + self.invalid)
+    }
+}
+
+pub(crate) fn execute_actions(
+    media: &[MediaGroupCommand],
+    native_actions: &[NativeActionCommand],
+    video: &[VideoGroupCommand],
+    commands: &[SlideCommand],
+    view: &DispatchView,
+    sink: Option<&dyn FleetCommandSink>,
+    raster: &mut dyn RasterDispatchPort,
+) -> DispatchResult {
+    let mut result = DispatchResult::default();
+    if view.ppt_closing {
+        result.no_connection = video.len();
+        return result;
+    }
+
+    for command in media {
+        if !valid_session(view, &command.agent_id, command.session_id) {
+            result.stale_session += 1;
+            result.failures.push(failure(
+                "media",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "устаревшая сессия Agent",
+                false,
+            ));
+            continue;
+        }
+        let Some(sink) = sink else {
+            result.no_connection += 1;
+            result.failures.push(failure(
+                "media",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "Fleet-сервер не запущен",
+                false,
+            ));
+            continue;
+        };
+        match sink.media_control(
+            &command.agent_id,
+            command.session_id,
+            command.operation_id,
+            command.show_id,
+            &command.presentation_sha256,
+            command.slide_number,
+            command.shape_id,
+            command.control,
+        ) {
+            Ok(()) => result.sent += 1,
+            Err(error) => result.failures.push(failure(
+                "media",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                error,
+                false,
+            )),
+        }
+    }
+
+    for command in native_actions {
+        if !valid_session(view, &command.agent_id, command.session_id) {
+            result.stale_session += 1;
+            result.failures.push(failure(
+                "native",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "устаревшая сессия Agent",
+                false,
+            ));
+            continue;
+        }
+        let Some(sink) = sink else {
+            result.no_connection += 1;
+            result.failures.push(failure(
+                "native",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "Fleet-сервер не запущен",
+                false,
+            ));
+            continue;
+        };
+        match sink.native_action(
+            &command.agent_id,
+            command.session_id,
+            command.operation_id,
+            command.show_id,
+            command.action,
+        ) {
+            Ok(()) => result.sent += 1,
+            Err(error) => result.failures.push(failure(
+                "native",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                error,
+                false,
+            )),
+        }
+    }
+
+    for command in video {
+        if !valid_session(view, &command.agent_id, command.session_id) {
+            result.stale_session += 1;
+            result.failures.push(failure(
+                "video",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "сессия Agent изменилась до отправки видео-команды",
+                true,
+            ));
+            continue;
+        }
+        let Some(sink) = sink else {
+            result.no_connection += 1;
+            result.failures.push(failure(
+                "video",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "Fleet-сервер не запущен",
+                true,
+            ));
+            continue;
+        };
+        match sink.video_control(
+            &command.agent_id,
+            command.session_id,
+            command.operation_id,
+            command.show_id,
+            command.control,
+        ) {
+            Ok(()) => result.sent += 1,
+            Err(error) => result.failures.push(failure(
+                "video",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                error,
+                true,
+            )),
+        }
+    }
+
+    for command in commands {
+        if !valid_session(view, &command.agent_id, command.session_id) {
+            result.stale_session += 1;
+            result.failures.push(failure(
+                "navigation",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "устаревшая сессия Agent",
+                false,
+            ));
+            continue;
+        }
+        let Some(position) = command.position.index() else {
+            result.invalid += 1;
+            result.failures.push(failure(
+                "navigation",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "позиция не является слайдом",
+                false,
+            ));
+            continue;
+        };
+        if view.participant(&command.agent_id).is_some_and(|participant| {
+            participant.display_mode == DisplayMode::Raster
+        }) {
+            raster.recheck_active_raster(&command.agent_id, position);
+        }
+        let Some(sink) = sink else {
+            result.no_connection += 1;
+            result.failures.push(failure(
+                "navigation",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "Fleet-сервер не запущен",
+                false,
+            ));
+            continue;
+        };
+        let animation_click = command.click_index.filter(|_| {
+            view.powerpoint
+                && view.participant(&command.agent_id).is_some_and(|participant| {
+                    participant.animation_sync && participant.display_mode == DisplayMode::Native
+                })
+        });
+        let sent = match animation_click {
+            Some(click) => sink.go_to_click(
+                &command.agent_id,
+                command.session_id,
+                command.operation_id,
+                command.show_id,
+                position,
+                click,
+                command.absolute_click,
+            ),
+            None => sink.go_to_slide(
+                &command.agent_id,
+                command.session_id,
+                command.operation_id,
+                command.show_id,
+                position,
+            ),
+        };
+        match sent {
+            Ok(()) => result.sent += 1,
+            Err(error) => result.failures.push(failure(
+                "navigation",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                error,
+                false,
+            )),
+        }
+    }
+
+    result
+}
+
+fn valid_session(view: &DispatchView, agent_id: &str, session_id: u64) -> bool {
+    view.sessions.get(agent_id) == Some(&session_id)
+}
+
+fn failure(
+    kind: &'static str,
+    agent_id: &str,
+    operation_id: u64,
+    show_id: u64,
+    error: impl Into<String>,
+    video_failure: bool,
+) -> DispatchFailure {
+    DispatchFailure {
+        kind,
+        agent_id: agent_id.to_string(),
+        operation_id,
+        show_id,
+        error: error.into(),
+        video_failure,
+    }
+}
