@@ -204,6 +204,57 @@ Release probe `revision=52 commands=47 deadlines=13 snapshots=52 cancelled=0`.
 Подробная карта владельцев, команд и metrics — в
 [19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
 
+## 0.9. FIX №5.4.1 — PPTX intent echo и video recovery
+
+Исходный HEAD: `25c278e3f20038b2dd6457c283dec06fb1c4ef27`.
+
+### PPTX
+
+Причина цикла: `operator_runtime_process_intent` отправлял
+`LocalOperatorClick`, runtime публиковал новую цель, но `App.show` обновлялся
+только в следующем `application_pump`. Завершающий `operator_runtime_follow_group`
+видел старый target_slide и отправлял локальный PowerPoint назад; обратная
+телеметрия снова становилась «намерением оператора».
+
+Исправление: `submit_show` при `Accepted`/`ShowAccepted` сразу синхронизирует
+адаптерный `ShowSnapshot` из уже опубликованной revision. Для `Pending`
+LocalOperatorClick сохраняется `PendingLocalOperatorClick` с CommandId,
+GroupId, SHA-256, PPT generation, slide/click и bounded command deadline;
+`follow_group` не использует старую цель до terminal result, после Accepted
+проверяет target/revision, после Rejected/Cancelled возвращает право
+коррекции. Пока pending не завершён, новое локальное намерение не ставится в
+очередь повторно; при неизвестном результате через deadline восстанавливается
+групповая цель. Программные переходы по-прежнему подавляются
+`catch_up`/`suppress_until`; Chairman Lock и Restore не обходятся. Добавлены диагностические события
+`OPERATOR_NAV_INTENT`/`PENDING`/`CONFIRMED`/`STALE` и
+`OPERATOR_FOLLOW_GROUP`.
+
+### Video
+
+Причина: GUI формировал `total_slides=Some(1)` из `MaterialView.pages` для
+любого материала; runtime fallback повторял это из `record.pages`, а recovery
+helper использовал hint/snapshot total. Валидатор `SavedActiveShow` для Video
+требует отсутствия position/single/total.
+
+Исправление: `MaterialView::slide_total()`/`MaterialRecord::slide_total()`
+возвращают счётчик только для PowerPoint/PDF. Video получает `None` на всём
+маршруте MaterialService → ShowCommand::Start → ShowRuntime → recovery snapshot →
+OpenCommand. `recovery_snapshot` для Video канонически очищает position, single,
+total, click_index/count; Image остаётся `Single` с total 1. `update_total`
+игнорирует не-слайдовые материалы. Валидатор recovery не ослаблен.
+
+Application probe проверяет video Start через production Runtime, активный
+ShowSnapshot без слайдовой позиции и durable recovery без position/single/total.
+Итоговый HEAD кода FIX: `8c87327`.
+
+Release EXE FIX: `target/release/presentator.exe`, **83 144 192 байта**,
+SHA-256 `BEADFC7D0517CE5521F5AF2891F3B02C4B2AFB4ED5119A66E2AD7DF1CBD32A5A`.
+Debug probe: `revision=66 commands=59 deadlines=28 snapshots=66 cancelled=256`;
+Release probe: `revision=61 commands=55 deadlines=13 snapshots=61 cancelled=0`.
+
+Подробности и итоговые артефакты — в отчёте FIX и
+[19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
+
 ## 1. Что изменено в 5.3.3
 
 > Исторический раздел 5.3.3. Актуальное состояние пакета 5.3.4 — в разделе 0.
