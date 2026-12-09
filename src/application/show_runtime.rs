@@ -2,6 +2,7 @@
 //! dispatcher и платформенные эффекты. Runtime вызывает этот модуль только со
 //! своего потока; GUI получает immutable ShowSnapshot и типизированные effects.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
@@ -62,6 +63,7 @@ pub(crate) struct ShowRuntime {
     return_sent: HashMap<String, (u64, Option<ShowReturnState>)>,
     last_chairman_send: Option<(String, u64, Instant)>,
     recovery_hint: Option<ShowRecoveryHint>,
+    view_revision: Cell<u64>,
     dirty: bool,
 }
 
@@ -82,12 +84,16 @@ impl ShowRuntime {
             return_sent: HashMap::new(),
             last_chairman_send: None,
             recovery_hint: None,
+            view_revision: Cell::new(0),
             dirty: true,
         }
     }
 
     pub(crate) fn snapshot(&self) -> ShowSnapshot {
+        let revision = self.view_revision.get().wrapping_add(1).max(1);
+        self.view_revision.set(revision);
         let mut snapshot = self.service.snapshot();
+        snapshot.revision = revision;
         snapshot.platform_error = self.last_effect_error.clone();
         snapshot.pending_effects = self
             .pending_effects

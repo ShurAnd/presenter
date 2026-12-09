@@ -70,9 +70,10 @@ pub(crate) fn reserve_presentation_id_above(id: u64) {
 /// внутрь не попадают.
 #[derive(Clone, Debug)]
 pub(crate) struct ShowSnapshot {
-    /// Монотонная версия состояния ShowService на момент снимка. Растёт при
-    /// каждом переходном/прикладном изменении; используется для обнаружения
-    /// устаревшего снимка, но не заменяет authoritative-проверки координатора.
+    /// Монотонная версия опубликованного show view. Runtime увеличивает её на
+    /// каждый snapshot, включая platform effect changes; используется для
+    /// обнаружения устаревшего снимка, но не заменяет authoritative-проверки
+    /// координатора.
     pub(crate) revision: u64,
     pub(crate) group_id: u64,
     pub(crate) intent_seq: u64,
