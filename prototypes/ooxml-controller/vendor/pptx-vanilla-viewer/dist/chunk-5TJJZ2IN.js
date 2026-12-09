@@ -1,0 +1,1 @@
+import {createAiAssistantRegistry}from'ooxml-ui/pptx/ai/host';var o=createAiAssistantRegistry({owner:"pptx-vanilla-viewer"});export{o as a};

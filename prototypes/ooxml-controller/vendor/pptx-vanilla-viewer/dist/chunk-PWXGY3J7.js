@@ -1,0 +1,1 @@
+import {b}from'./chunk-CNU4N4AY.js';import*as e from'ooxml-ui/pptx/dom';var o={};b(o,e);export{o as a};

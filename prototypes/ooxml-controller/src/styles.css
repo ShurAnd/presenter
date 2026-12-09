@@ -203,11 +203,33 @@ h1 {
 
 .thumb {
   flex: 0 0 auto;
+  display: block;
+  width: 112px;
+  min-height: 63px;
   padding: 2px;
   border-radius: 6px;
   border: 1px solid #34435a;
   background: #111923;
   overflow: hidden;
+}
+
+.thumb.active {
+  border-color: #7ee2a8;
+  box-shadow: 0 0 0 1px #7ee2a8 inset;
+}
+
+.thumb[data-failed='true'] {
+  border-color: #6e3232;
+}
+
+.queue {
+  min-width: 90px;
+  color: #7c8da1;
+  font-size: 12px;
+}
+
+.queue.busy {
+  color: #f0c674;
 }
 
 .thumb:hover {

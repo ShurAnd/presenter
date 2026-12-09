@@ -15,6 +15,12 @@ The NOTICE records that `ooxml-core` contains modules extracted from
 ChristopherVR/docx-viewer and ChristopherVR/pptx-viewer and PowerPoint
 glyph-advance measurements. No font software is included.
 
+Package 2.1 adds a source-built local copy under
+`vendor/pptx-vanilla-viewer/` (Apache-2.0, same commit) and a locale bundle under
+`vendor/pptx-viewer-locales/`. The local patches and build instructions are in
+that directory. `lucide` 1.89.0 (ISC) is a build dependency of the vanilla
+viewer and is bundled into its local `dist`.
+
 ## npm runtime/build dependencies
 
 | Package | Version | License |
@@ -46,8 +52,10 @@ not binaries of the dependencies.
 
 ## Notes
 
-- `node_modules/`, `dist/` and Rust `target/` are excluded from Git and from the
-  source review archive.
+- The prototype's build `dist/`, every `node_modules/` and Rust `target/` are
+  excluded from Git and from the source review archive. The vendored viewer's
+  `vendor/pptx-vanilla-viewer/dist/` is intentionally tracked so a clean install
+  reproduces the runtime.
 - The probe fixtures are Apache-2.0 upstream fixtures or synthetic decks authored
   for this spike. No user presentation, font file, secret or certificate is
   included.

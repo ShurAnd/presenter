@@ -1,0 +1,78 @@
+diff --git a/src/viewer/PptxViewer.ts b/src/viewer/PptxViewer.ts
+index 14ee0ad..73cdee8 100644
+--- a/src/viewer/PptxViewer.ts
++++ b/src/viewer/PptxViewer.ts
+@@ -1266,6 +1266,73 @@ export class PptxViewer extends ViewerCustomizationHost implements PptxViewerIns
+ 	goTo = (index: number): void => this.goToSlide(index);
+ 	goPrev = (): void => this.prev();
+ 	goNext = (): void => this.next();
++	/**
++	 * Present inside the existing container without entering the browser
++	 * Fullscreen API. This is a Presentator-local API added for the Controller
++	 * prototype; the upstream public `enterPresentation()` still enters
++	 * fullscreen.
++	 */
++	enterInContainerPresentation = (): void => {
++		this.store.set({
++			presenting: true,
++			endOfShow: false,
++			enteringBackward: false,
++			selection: [],
++			selectedElementIds: [],
++		});
++	};
++	/** Truthful animation-runtime state for the host adapter. */
++	getPresentationState = (): {
++		stepIndex: number;
++		stepCount: number | null;
++		phase: 'idle' | 'ready' | 'running' | 'complete' | 'seeded';
++		animationRunning: boolean;
++		isComplete: boolean;
++		isSeededCompleted: boolean;
++		slideIndex: number;
++		slideCount: number;
++		presenting: boolean;
++		endOfShow: boolean;
++	} => {
++		const state = this.store.get();
++		const playback = this.renderer.presentationPlayback.getState();
++		return {
++			...playback,
++			slideIndex: state.currentSlide,
++			slideCount: state.slides.length,
++			presenting: state.presenting,
++			endOfShow: state.endOfShow,
++		};
++	};
++	/** Complete the active click-group in place; false when nothing is active. */
++	completeCurrentStep = (): boolean =>
++		this.renderer.presentationPlayback.completeCurrentStep();
++	/**
++	 * Already-parsed deck model for thumbnail rendering. Avoids re-parsing the
++	 * PPTX once per thumbnail (`loadSlideThumbnail` creates a new PptxHandler).
++	 */
++	getDeckThumbnailModel = (): {
++		slides: ViewerState['slides'];
++		templateElementsBySlideId: ViewerState['templateElementsBySlideId'];
++		canvasSize: ViewerState['canvasSize'];
++		mediaDataUrls: ViewerState['mediaDataUrls'];
++		headerFooter: ViewerState['headerFooter'];
++		customProperties: ViewerState['customProperties'];
++		firstSlideNumber: ViewerState['firstSlideNumber'];
++		tableStyleMap: ViewerState['tableStyleMap'];
++	} => {
++		const state = this.store.get();
++		return {
++			slides: state.slides,
++			templateElementsBySlideId: state.templateElementsBySlideId,
++			canvasSize: state.canvasSize,
++			mediaDataUrls: state.mediaDataUrls,
++			headerFooter: state.headerFooter,
++			customProperties: state.customProperties,
++			firstSlideNumber: state.firstSlideNumber,
++			tableStyleMap: state.tableStyleMap,
++		};
++	};
+ 	getContent = (): Promise<Uint8Array> => this.save();
+ 	getMode = (): ViewerMode => {
+ 		const state = this.store.get();

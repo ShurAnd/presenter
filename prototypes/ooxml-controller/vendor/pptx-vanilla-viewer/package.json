@@ -1,0 +1,21 @@
+﻿{
+  "name": "pptx-vanilla-viewer",
+  "version": "4.10.1-presentator.1",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.cjs",
+  "module": "dist/index.js",
+  "scripts": {
+    "build": "tsup"
+  },
+  "dependencies": {
+    "lucide": "1.89.0",
+    "pptx-viewer-core": "5.1.0",
+    "pptx-viewer-locales": "file:../pptx-viewer-locales"
+  },
+  "devDependencies": {
+    "@typescript/typescript6": "6.0.2",
+    "tsup": "9.0.0",
+    "typescript": "7.0.2"
+  }
+}

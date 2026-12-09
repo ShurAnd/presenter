@@ -3,28 +3,29 @@
 Обновлено для пакета №3 (7.6.4.4, 7.6.5, 7.6.4.5): этапы 6.2, 6.3, сокращённый 6.6, видео 6.4.1–6.4.4, анализ PPTX 6.7.1, шаги Native-анимаций 6.7.2, встроенное медиа 6.7.3, финальная интеграция 6.7.4, интерактивная групповая навигация локального PowerPoint Controller 6.7.5, визуальный HOTFIX анимаций 6.7.6, управление групповым показом, надёжная передача файлов и восстановление после reconnect завершены. Аудио 6.5 отложено. Сохранены технический долг Fleet, результаты ручной приёмки, задачи Vinteo и прежние сетевые задачи. Квадратики вместо символов (пункт 3.0.1) закрыты в 3.0.2:
 `scripts/scan_ui_symbols.py` чист, прогонять его перед каждым релизом.
 
-## Architecture v2, пакет №2 — OOXML/Tauri
+## Architecture v2, пакеты №2/2.1 — OOXML/Tauri
 
-Отчёт: `docs/architecture-v2/13_OOXML_FEASIBILITY.md`. Решение C:
-контролируемый пилот, замена операторского PowerPoint — NO-GO до закрытия
-пунктов ниже.
+Отчёты: `docs/architecture-v2/13_OOXML_FEASIBILITY.md`,
+`docs/architecture-v2/14_OOXML_PLAYER_CONTROL.md`. Решение C: контролируемый
+пилот, замена операторского PowerPoint — NO-GO до закрытия пунктов ниже.
 
 | ID | Тема | Статус/ограничение |
 |---|---|---|
-| AV2-02-01 | Публичный in-container show API OOXML | **Открыто:** `enterPresentation()` входит в Fullscreen; прототип использует внутренний `presenting` store. Нужен upstream API или согласованный патч |
-| AV2-02-02 | Step API и события | **Открыто:** нет публичных `stepIndex/stepCount/isAnimating` и событий шага; `isComplete()` доступен только через внутренний `presentationPlayback` |
-| AV2-02-03 | Step-level Previous | **FAIL/Открыто:** `prev()` откатывает только слайд; на том же слайде возвращает `held`. Нужен backtrack в `TimelineEngine` |
-| AV2-02-04 | Быстрые Next | **PARTIAL:** 3 клика по 120 мс применили 2 из 3 шагов; gating движка проглатывает клик. Нужна подтверждаемая очередь или upstream-семантика |
-| AV2-02-05 | Триггеры/медиа извне | **Открыто:** триггеры работают кликом по фигуре, но публичного `executeTrigger` и media Play/Pause/Stop API нет |
-| AV2-02-06 | Внутренние гиперссылки, возврат, авто-переходы, repeat, досрочное завершение | **PENDING:** не проверены отдельными fixtures |
+| AV2-02-01 | Публичный in-container show API OOXML | **PARTIAL/2.1:** локальный `enterInContainerPresentation()` добавлен в vendored viewer; официального upstream API нет |
+| AV2-02-02 | Step API и события | **PARTIAL/2.1:** локальные `getPresentationState()` и точные step index/count/phase; публичных upstream step events нет |
+| AV2-02-03 | Step-level Previous | **PARTIAL/2.1:** базовый backtrack работает для Appear/Disappear/Fade/Fly/Wipe/Zoom/Spin/Wheel/Motion Path по visibility/step; сложные CSS-состояния, медиа и триггеры не гарантируются |
+| AV2-02-04 | Быстрые Next | **PASS по учёту/2.1:** очередь 32, поколения, `animationStarted/Completed`, queueFull; быстрый клик может завершить текущую группу (семантика PowerPoint) |
+| AV2-02-05 | Триггеры/медиа извне | **Открыто:** триггеры работают кликом, но публичного `executeTrigger` и media Play/Pause/Stop API нет |
+| AV2-02-06 | Внутренние гиперссылки, возврат, авто-переходы, repeat, досрочное завершение | **FAIL/PENDING:** `hlinksldjump` не навигирует (парсер не отдаёт target); досрочное завершение seek проверено, остальные сценарии — PENDING |
 | AV2-02-07 | Реальный корпус пользователя и точность шрифтов | **PENDING:** проверены синтетические/upstream fixtures; нужны 5–10 реальных презентаций и сравнение с PowerPoint |
 | AV2-02-08 | WebView2 absence / offline installer | **PENDING:** Runtime 158.0.4370.61 есть; чистая машина без WebView2, Fixed Version и установщик не проверялись |
 | AV2-02-09 | DPI 125/150 %, несколько мониторов | **PENDING:** физическая проверка не выполнялась |
-| AV2-02-10 | Память и длительный soak | **PARTIAL:** 10 циклов open/close без падения, JS heap не вернулся полностью (44→65 МБ после close); нужен длительный тест |
+| AV2-02-10 | Память и длительный soak | **PARTIAL:** 10 циклов open/close и 105 слайдов без ошибок; heap 46→78 МБ, длительный soak нужен |
 | AV2-02-11 | Один EXE, вариант A | **Не проверено:** переключение Tauri↔egui внутри одного процесса; вариант B (relaunch) работает |
 | AV2-02-12 | Production Application API/ShutdownBarrier | **Не начато:** минимальный lifecycle прототипа не заменяет перенос Agent runtime |
-| AV2-02-13 | Размер bundle | **Открыто:** основной JS ≈8,78 МБ minified; нужен tree-shaking/ленивая загрузка для production |
+| AV2-02-13 | Размер bundle | **Открыто/2.1:** основной JS ≈12,5 МБ minified из-за vendored viewer; нужен tree-shaking |
 | AV2-02-14 | ZIP/XML лимиты | **PARTIAL:** 256 МБ guard и повреждённый файл обработаны; zip bomb/глубина XML не тестировались |
+| AV2-02-15 | Поддержка локальных патчей OOXML | **Открыто:** vendored source/patches/dist; при обновлении upstream нужен контролируемый перенос 0001–0005 |
 
 
 | ID | Тема | Статус/ограничение |

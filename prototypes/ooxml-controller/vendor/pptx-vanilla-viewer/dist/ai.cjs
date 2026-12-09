@@ -1,0 +1,1 @@
+'use strict';var chunkPCF72CT4_cjs=require('./chunk-PCF72CT4.cjs');require('./chunk-FRJYQEIV.cjs');var o=()=>import('./ai-panel-SXVNV3LN.cjs');function e(i){return chunkPCF72CT4_cjs.a.register(i,o)}exports.createAiAssistant=e;

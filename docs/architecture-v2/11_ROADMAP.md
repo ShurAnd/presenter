@@ -44,9 +44,14 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   `prototypes/ooxml-controller/` собран и проверен. Решение **C**: OOXML
   пригоден для контролируемого пилота, но замена операторского PowerPoint
   сейчас — NO-GO. Подтверждены рендеринг, forward-анимации, триггеры, медиа,
-  Tauri/WebView2, offline и один EXE по варианту B. Не подтверждены
-  in-container show API, step API, step-level Previous и быстрые Next без
-  потерь. Матрица и ограничения — [13_OOXML_FEASIBILITY.md](13_OOXML_FEASIBILITY.md).
+  Tauri/WebView2, offline и один EXE по варианту B. Матрица и ограничения —
+  [13_OOXML_FEASIBILITY.md](13_OOXML_FEASIBILITY.md).
+- **Статус (пакет №2.1):** **ТЕХНИЧЕСКИ ЗАВЕРШЁН, физическая приёмка PENDING.**
+  Локальная source-сборка vanilla viewer исправила Next на последней анимации,
+  добавила базовый step-level Previous, ограниченную очередь/поколения,
+  lifecycle, ленивые миниатюры и Tauri-замер Wheel. Внутренние гиперссылки,
+  сложный CSS-backtrack, реальный корпус и DPI остаются ограничениями.
+  Отчёт — [14_OOXML_PLAYER_CONTROL.md](14_OOXML_PLAYER_CONTROL.md).
 
 ### 3. Очистка лишних файлов и кода
 

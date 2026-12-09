@@ -1,14 +1,17 @@
 # Presentator (Rust) — сводка проекта
 
-## Architecture v2 — пакет №2 проверки завершён
+## Architecture v2 — пакет №2.1 технически завершён
 
 Пакет №1 (аудит и Roadmap) завершён и принят. Пакет №2 создал изолированный
-прототип `prototypes/ooxml-controller/` и практически проверил OOXML, Tauri 2,
-React, WebView2, offline и один EXE. Решение — **C: OOXML пригоден для
-контролируемого пилота, но замена операторского PowerPoint сейчас NO-GO**:
-работают рендеринг, forward-анимации, триггеры, медиа и offline, но нет
-публичного in-container показа, step API и step-level Previous. Production-код,
-Fleet Protocol 4, Native Agent и старый операторский PowerPoint не менялись.
+прототип `prototypes/ooxml-controller/` и проверил OOXML, Tauri 2, React,
+WebView2, offline и один EXE. Пакет №2.1 добавил локальную source-сборку
+vanilla viewer, исправил Next на последней анимации, реализовал базовый
+step-level Previous, ограниченную очередь/поколения, lifecycle, ленивые
+миниатюры и Tauri-замер Wheel. Решение остаётся **C: контролируемый пилот,
+замена операторского PowerPoint сейчас NO-GO**; официального upstream
+in-container/step API нет, внутренние `hlinksldjump` и сложный CSS-backtrack
+остаются ограничениями. Production-код, Fleet Protocol 4, Native Agent и старый
+операторский PowerPoint не менялись.
 
 Целевой стек Controller остаётся: Cargo Workspace, Rust Application API, Tauri 2,
 React + TypeScript и WebView2. Microsoft PowerPoint остаётся Native-движком Agent
@@ -17,16 +20,17 @@ React + TypeScript и WebView2. Microsoft PowerPoint остаётся Native-д�
 сохраняются.
 
 Roadmap из 22 пакетов и доказательства:
-[`docs/architecture-v2/README.md`](docs/architecture-v2/README.md). Полный отчёт
-пакета №2, матрица и ограничения:
-[`docs/architecture-v2/13_OOXML_FEASIBILITY.md`](docs/architecture-v2/13_OOXML_FEASIBILITY.md).
+[`docs/architecture-v2/README.md`](docs/architecture-v2/README.md). Отчёты:
+[`13_OOXML_FEASIBILITY.md`](docs/architecture-v2/13_OOXML_FEASIBILITY.md),
+[`14_OOXML_PLAYER_CONTROL.md`](docs/architecture-v2/14_OOXML_PLAYER_CONTROL.md).
 
-По решению владельца полный прогон тестов временно отключён. В пакете №2
+По решению владельца полный прогон тестов временно отключён. В пакетах №2/2.1
 запускались только разрешённые проверки прототипа (`npm ci`, typecheck, Vite
-build, `cargo check` прототипа, Tauri build, `git diff --check`) и физические
-сценарии в доступном окружении; полный `cargo test` Presentator, Clippy, audit
-и полный Release Presentator не запускались. Ранее заявленные результаты ниже
-относятся к своим историческим этапам, а не к Architecture v2. Пакет №3 не начат.
+build, vendored viewer build, `cargo check` прототипа, Tauri build,
+`git diff --check`) и сценарии в доступном окружении; полный `cargo test`
+Presentator, Clippy, audit и полный Release Presentator не запускались. Ранее
+заявленные результаты ниже относятся к своим историческим этапам, а не к
+Architecture v2. Пакет №3 не начат.
 
 ## История до Architecture v2
 

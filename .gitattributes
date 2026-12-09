@@ -1,2 +1,5 @@
 *.zip binary
 *.png binary
+
+*.patch -whitespace
+prototypes/ooxml-controller/vendor/** -whitespace

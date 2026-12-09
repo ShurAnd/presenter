@@ -1,0 +1,24 @@
+diff --git a/src/ui/src/pptx/render/animation-playback-seek.ts b/src/ui/src/pptx/render/animation-playback-seek.ts
+index 3b6e089..9c4da61 100644
+--- a/src/ui/src/pptx/render/animation-playback-seek.ts
++++ b/src/ui/src/pptx/render/animation-playback-seek.ts
+@@ -241,7 +241,7 @@ export function advanceMainSequence(
+ 	active: ActiveAnimationGroup,
+ 	nowMs: number = performance.now(),
+ ): boolean {
+-	if (!controller || !controller.hasMoreSteps()) {
++	if (!controller) {
+ 		return false;
+ 	}
+ 	if (shouldSeekAnimationGroup(active.group, active.endAtMs, nowMs)) {
+@@ -256,6 +256,10 @@ export function advanceMainSequence(
+ 		return true;
+ 	}
+ 
++	if (!controller.hasMoreSteps()) {
++		return false;
++	}
++
+ 	// The controller's own gating clock is `Date.now()`-based; leave its default.
+ 	const group = controller.advance();
+ 	if (!group) {

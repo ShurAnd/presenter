@@ -11,6 +11,11 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   окружении. Решение: **C — OOXML пригоден частично; контролируемый пилот
   возможен, замена операторского PowerPoint сейчас — NO-GO.** Полный отчёт:
   [13_OOXML_FEASIBILITY.md](13_OOXML_FEASIBILITY.md).
+- **Пакет №2.1 — технически завершён; физическая приёмка PENDING.** Локальная
+  source-сборка vanilla viewer: исправлен Next на последней анимации, добавлены
+  базовый Previous, ограниченная очередь/поколения, lifecycle, ленивые
+  миниатюры и измерение Wheel в Tauri. Отчёт:
+  [14_OOXML_PLAYER_CONTROL.md](14_OOXML_PLAYER_CONTROL.md).
 - Пакет №3 не начат.
 
 ## Исходная точка
@@ -32,8 +37,10 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 - Старый отдельный операторский PowerPoint больше не развивается. После
   доказанной миграции его специфические HWND/focus/visibility-механизмы удаляются.
 - ChristopherVR/ooxml проверен прототипом. Рендеринг, forward-анимации,
-  триггеры и встроенное медиа работают; публичного in-container показа,
-  step API и step-level Previous нет. OOXML пока не подключается к production.
+  триггеры и встроенное медиа работают; в 2.1 локальная source-сборка добавила
+  step state, базовый Previous и исправление последней анимации. Официального
+  upstream in-container/step API по-прежнему нет; OOXML не подключается к
+  production.
 - Microsoft PowerPoint остаётся Native-движком Agent и локальной демонстрации.
 - Raster fallback сохраняется для слайдов/презентаций, где OOXML расходится
   с PowerPoint.
@@ -61,6 +68,7 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 11. [Уточнённый Roadmap из 22 пакетов](11_ROADMAP.md).
 12. [Риски, критерии приёмки и итог аудита](12_RISKS_AND_ACCEPTANCE.md).
 13. [Проверка OOXML, Tauri 2 и WebView2 — результаты пакета №2](13_OOXML_FEASIBILITY.md).
+14. [Управление OOXML Player — результаты пакета №2.1](14_OOXML_PLAYER_CONTROL.md).
 
 ## Правила миграции
 

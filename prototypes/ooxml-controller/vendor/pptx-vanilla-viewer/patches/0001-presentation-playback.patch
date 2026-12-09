@@ -1,0 +1,175 @@
+diff --git a/src/viewer/animation/presentation-playback.ts b/src/viewer/animation/presentation-playback.ts
+index 635fc13..893a65f 100644
+--- a/src/viewer/animation/presentation-playback.ts
++++ b/src/viewer/animation/presentation-playback.ts
+@@ -12,13 +12,14 @@ import {
+ 	buildZoomTransitionOverride,
+ 	clearPlaybackTimers,
+ 	createActiveAnimationGroup,
++	finishDomAnimationsForGroup,
+ 	playDeckSound,
+ 	playGroup,
+-	PresentationAnimationController,
+ 	resolveForwardSlideWithZoomReturn,
+ 	resolveMediaBookmarkTimesMs,
+ 	resolveMediaTimeNodeElementIds,
+ 	scheduleAutoAdvanceChain,
++	shouldSeekAnimationGroup,
+ 	stopDeckSound,
+ } from 'ooxml-ui/pptx';
+ import type { PptxSlide, PptxSlideTransition } from 'pptx-viewer-core';
+@@ -29,6 +30,7 @@ import {
+ 	injectSlideKeyframes,
+ } from './animation-dom';
+ import { attachTriggerListeners } from './presentation-triggers';
++import { TrackedPresentationAnimationController as PresentationAnimationController } from './tracked-animation-controller';
+ import { playTransitionOverlay } from './transition-overlay';
+ 
+ /** Everything the controller needs after a stage (re)render. */
+@@ -84,6 +86,23 @@ export interface SyncStageParams {
+ 	pixelateMosaicAnimation?: boolean;
+ }
+ 
++/**
++ * Host-facing runtime state. `stepIndex` counts started click-groups (0 at the
++ * initial slide state); `stepCount` is the exact total, probed once per slide.
++ * The phase distinguishes "ready for the next click" from "an effect is still
++ * visually running" and from "all groups started".
++ */
++export type PresentationPhase = 'idle' | 'ready' | 'running' | 'complete' | 'seeded';
++
++export interface PresentationPlaybackState {
++	stepIndex: number;
++	stepCount: number | null;
++	phase: PresentationPhase;
++	animationRunning: boolean;
++	isComplete: boolean;
++	isSeededCompleted: boolean;
++}
++
+ /**
+  * The presentation-mode playback state machine for the vanilla binding, driven
+  * by the shared native-timing {@link PresentationAnimationController} (mirrors
+@@ -103,6 +122,20 @@ export interface PresentationPlayback {
+ 	advance(): boolean;
+ 	/** True when every click-group on the current slide has been revealed. */
+ 	isComplete(): boolean;
++	/**
++	 * Revert the last started click-group to its previous visual state without
++	 * leaving the slide. Returns false at the initial state (the caller then
++	 * navigates to the previous slide).
++	 */
++	retreat(): boolean;
++	/**
++	 * Complete the active click-group in place (its authored end state), without
++	 * starting another group and without leaving the slide. Returns false when
++	 * no group is active.
++	 */
++	completeCurrentStep(): boolean;
++	/** Truthful step/runtime snapshot for the host API. */
++	getState(): PresentationPlaybackState;
+ 	/**
+ 	 * True while the active slide shows its builds as already complete because
+ 	 * the presenter stepped BACKWARD onto it. The next back press replays it.
+@@ -261,6 +294,71 @@ export function createPresentationPlayback(): PresentationPlayback {
+ 		clearPlaybackTimers(ctx, activeGroup);
+ 	};
+ 
++	/** True while a CSS/Web Animation owned by this group is still running. */
++	const groupHasRunningCss = (group: NonNullable<typeof activeGroup.group>): boolean => {
++		if (!currentStage) return false;
++		const targetIds = new Set(
++			group.steps.filter((step) => !step.command).map((step) => step.elementId),
++		);
++		if (targetIds.size === 0) return false;
++		const candidates = currentStage.querySelectorAll<HTMLElement>(
++			'[data-element-id], [data-anim-id], [data-pptx-animation-layer="background"]',
++		);
++		for (const element of candidates) {
++			let id = element.dataset.animId ?? element.dataset.elementId;
++			if (element.dataset.pptxAnimationLayer === 'background') {
++				const hostId = element.closest<HTMLElement>('[data-element-id]')?.dataset.elementId;
++				id = hostId ? `${hostId}::pptx-bg` : undefined;
++			}
++			if (!id || !targetIds.has(id) || typeof element.getAnimations !== 'function') continue;
++			for (const animation of element.getAnimations()) {
++				if (animation.playState === 'running' || animation.playState === 'pending') {
++					return true;
++				}
++			}
++		}
++		return false;
++	};
++
++	/** Finish any active CSS animation belonging to the current click-group. */
++	const settleActiveGroup = (): void => {
++		if (activeGroup.group) {
++			finishDomAnimationsForGroup(activeGroup.group, currentStage ?? document);
++		}
++	};
++
++	const getState = (): PresentationPlaybackState => {
++		const now = performance.now();
++		const group = activeGroup.group;
++		const cssRunning = group ? groupHasRunningCss(group) : false;
++		const hasCss = Boolean(group?.steps.some((step) => step.cssAnimation));
++		const timeRunning = Boolean(group && Number.isFinite(activeGroup.endAtMs) && now < activeGroup.endAtMs);
++		// A finite CSS animation can finish before the group's conservative
++		// timing estimate; an infinite loop remains running until the next click.
++		const running = Boolean(group && (cssRunning || (!hasCss && timeRunning)));
++		const total = controller?.stepCount ?? null;
++		const stepIndex = controller?.playedSteps ?? 0;
++		const complete = !controller || !controller.hasMoreSteps();
++		const phase: PresentationPhase =
++			!controller || total === 0
++				? 'idle'
++				: seededCompleted
++					? 'seeded'
++					: running
++						? 'running'
++						: complete
++							? 'complete'
++							: 'ready';
++		return {
++			stepIndex,
++			stepCount: total,
++			phase,
++			animationRunning: running,
++			isComplete: complete,
++			isSeededCompleted: seededCompleted,
++		};
++	};
++
+ 	const teardown = (): void => {
+ 		stopTransition();
+ 		clearTimers();
+@@ -330,6 +428,29 @@ export function createPresentationPlayback(): PresentationPlayback {
+ 			return advanceMainSequence(controller, ctx, activeGroup);
+ 		},
+ 
++		retreat() {
++			if (!controller || !controller.retreat()) {
++				return false;
++			}
++			settleActiveGroup();
++			clearTimers();
++			commitStates(controller.computeStates());
++			seededCompleted = false;
++			return true;
++		},
++
++		completeCurrentStep() {
++			if (
++				!controller ||
++				!shouldSeekAnimationGroup(activeGroup.group, activeGroup.endAtMs, performance.now())
++			) {
++				return false;
++			}
++			return advanceMainSequence(controller, ctx, activeGroup);
++		},
++
++		getState,
++
+ 		isComplete() {
+ 			return !controller || !controller.hasMoreSteps();
+ 		},

@@ -17,16 +17,20 @@
 - [`architecture-v2/13_OOXML_FEASIBILITY.md`](architecture-v2/13_OOXML_FEASIBILITY.md) —
   результаты пакета №2: прототип OOXML + Tauri 2 + WebView2, матрица
   совместимости, ограничения и решение **C**.
+- [`architecture-v2/14_OOXML_PLAYER_CONTROL.md`](architecture-v2/14_OOXML_PLAYER_CONTROL.md) —
+  пакет №2.1: исправление Next на последней анимации, базовый Previous,
+  очередь/поколения, lifecycle, миниатюры и Tauri-замер Wheel.
 
 Выбранный стек Controller — Tauri 2 + React + TypeScript + WebView2.
 ChristopherVR/ooxml проверен изолированным прототипом: рендеринг,
-forward-анимации, триггеры, медиа и offline работают, но публичного
-in-container показа, step API и step-level Previous нет. Предварительное
-решение — **C: контролируемый пилот, замена операторского PowerPoint сейчас
-NO-GO**. Развитие отдельного operator PowerPoint прекращено, но его общий
-COM/Native Agent/Classic/Preview код не удаляется до доказанной миграции.
-Полный прогон тестов временно отключён владельцем; результаты прошлых этапов
-ниже являются историческими, а не проверками Architecture v2.
+forward-анимации, триггеры, медиа и offline работают. В 2.1 локальная
+source-сборка добавила step state, базовый Previous и исправление последней
+анимации; официального upstream in-container/step API по-прежнему нет.
+Предварительное решение — **C: контролируемый пилот, замена операторского
+PowerPoint сейчас NO-GO**. Развитие отдельного operator PowerPoint прекращено,
+но его общий COM/Native Agent/Classic/Preview код не удаляется до доказанной
+миграции. Полный прогон тестов временно отключён владельцем; результаты прошлых
+этапов ниже являются историческими, а не проверками Architecture v2.
 
 ## История: 3.2.0, этапы 5–5.2.3 реализованы
 

@@ -1,0 +1,1 @@
+import {a}from'./chunk-5TJJZ2IN.js';import'./chunk-CNU4N4AY.js';var o=()=>import('./ai-panel-6JMUOAO6.js');function e(i){return a.register(i,o)}export{e as createAiAssistant};

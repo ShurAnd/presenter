@@ -1,0 +1,24 @@
+diff --git a/src/viewer/viewer-controls.ts b/src/viewer/viewer-controls.ts
+index 0d02cec..6d3ae84 100644
+--- a/src/viewer/viewer-controls.ts
++++ b/src/viewer/viewer-controls.ts
+@@ -207,11 +207,18 @@ export function createViewerControls(
+ 				goToSlide(state.currentSlide - 1, false);
+ 				return;
+ 			}
++			const playback = renderer.presentationPlayback;
++			// Step-level backward first: PowerPoint reverses the last started build
++			// on the current slide. The initial state (or a slide entered backward)
++			// falls through to slide-level navigation/replay below.
++			if (!state.endOfShow && !playback.isSeededCompleted() && playback.retreat()) {
++				return;
++			}
+ 			const step = resolveShowBackward({
+ 				currentIndex: state.currentSlide,
+ 				showOrder: showOrder(),
+ 				endOfShow: state.endOfShow,
+-				seededCompleted: renderer.presentationPlayback.isSeededCompleted(),
++				seededCompleted: playback.isSeededCompleted(),
+ 			});
+ 			if (step.kind === 'dismiss-end-screen') {
+ 				store.set({ endOfShow: false });

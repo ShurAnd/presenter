@@ -1,0 +1,14 @@
+{
+  "name": "pptx-viewer-locales",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  },
+  "license": "Apache-2.0"
+}

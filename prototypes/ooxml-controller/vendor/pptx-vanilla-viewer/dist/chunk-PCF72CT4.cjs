@@ -1,0 +1,1 @@
+'use strict';var host=require('ooxml-ui/pptx/ai/host');var o=host.createAiAssistantRegistry({owner:"pptx-vanilla-viewer"});exports.a=o;

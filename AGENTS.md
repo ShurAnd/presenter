@@ -7,18 +7,22 @@
 ## Architecture v2 — действующий Roadmap
 
 Пакет №1 (аудит и документация) завершён и принят. Пакет №2 (проверка OOXML,
-Tauri 2 и WebView2) завершён с ограничениями: создан изолированный прототип
-`prototypes/ooxml-controller/`, решение — **C (контролируемый пилот, замена
+Tauri 2 и WebView2) завершён с ограничениями; пакет №2.1 технически завершён,
+физическая приёмка PENDING. Создан изолированный прототип
+`prototypes/ooxml-controller/`; решение — **C (контролируемый пилот, замена
 операторского PowerPoint сейчас NO-GO)**. Пакет №3 не начинать без отдельного
-задания. Полный Roadmap и отчёт:
+задания. Полный Roadmap и отчёты:
 [`docs/architecture-v2/README.md`](docs/architecture-v2/README.md),
-[`docs/architecture-v2/13_OOXML_FEASIBILITY.md`](docs/architecture-v2/13_OOXML_FEASIBILITY.md).
+[`docs/architecture-v2/13_OOXML_FEASIBILITY.md`](docs/architecture-v2/13_OOXML_FEASIBILITY.md),
+[`docs/architecture-v2/14_OOXML_PLAYER_CONTROL.md`](docs/architecture-v2/14_OOXML_PLAYER_CONTROL.md).
 
 - Дальнейшее развитие отдельного операторского окна Microsoft PowerPoint прекращено.
   После доказанной миграции операторский PPTX-движок должен быть заменён на
   ChristopherVR/ooxml. До этого не удалять общий COM/Native Agent/Classic/preview.
-  OOXML пока не подключён к production: нет публичного in-container показа,
-  step API и step-level Previous.
+  OOXML пока не подключён к production: официального upstream in-container/step API
+  нет. В 2.1 локальная source-сборка добавила step state, базовый Previous и
+  исправление Next на последней анимации; внутренние `hlinksldjump` и сложный
+  CSS-backtrack остаются ограничениями.
 - Целевой Controller: Cargo Workspace, независимый Rust Application API, Tauri 2,
   React + TypeScript, WebView2. OOXML подключается как TypeScript-адаптер, а не как
   обязательная зависимость Rust core.
@@ -33,9 +37,9 @@ Tauri 2 и WebView2) завершён с ограничениями: созда�
   процесса не доказано. Offline assets и WebView2 проверены на доступном
   окружении; отсутствие WebView2 и физическая приёмка — PENDING.
 - Полный прогон тестов временно отключён решением владельца. Не выдавать старые
-  результаты за проверки Architecture v2. В пакете №2 запускались только
-  разрешённые проверки прототипа (npm ci/typecheck/build, cargo check, Tauri
-  build, git diff --check), без полного `cargo test`, Clippy и audit.
+  результаты за проверки Architecture v2. В пакетах №2/2.1 запускались только
+  разрешённые проверки прототипа (npm ci/typecheck/build, vendored viewer build,
+  cargo check, Tauri build, git diff --check), без полного `cargo test`, Clippy и audit.
 
 ## Назначение
 
