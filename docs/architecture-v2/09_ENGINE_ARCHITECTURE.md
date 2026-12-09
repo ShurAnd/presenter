@@ -177,3 +177,14 @@ UI input
    показывают чужой слайд и не оставляют workers.
 6. Только после PASS этих контрактов код категории A и его специфические тесты
    удаляются; Native Agent/Classic и COM preview остаются.
+
+
+## 8. Реализация пакета 5.5
+
+Введён минимальный общий playback contract и application-owned authority.
+`ShowCoordinator` хранит desired target, target origin, operator observation,
+bounded native-action queue и engine generation/phase. Старые Agent
+confirmations не меняют более новую цель; локальный оператор не откатывается
+старой телеметрией. Будущий OOXML adapter использует тот же snapshot/commands,
+не получая COM-специфических типов. Platform lifecycle (open/close/retire)
+пока остаётся в OperatorRuntime adapter'е; это ограничение пакета №5.6.

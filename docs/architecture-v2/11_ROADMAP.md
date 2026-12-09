@@ -335,3 +335,13 @@ OOXML proof выполнен в пакете №2: решение C — конт
 production-удаление начинается только после функционального паритета и
 публичного in-container/step API. Application API предшествует Tauri, чтобы
 React не стал вторым владельцем бизнес-логики.
+
+
+## Пакет №5.5 — выполнен в границах текущего этапа
+
+Реализованы application-owned operator authority, desired/observed position,
+bounded NativeAction sequencing, PlaybackSnapshot/EngineKind contract,
+LocalEngine observations, preparation deadline/identity checks и coalescing
+material results. Физическая приёмка быстрых кликов и анимаций — PENDING.
+Platform lifecycle OperatorRuntime и полная preview orchestration остаются
+следующим срезом (№5.6); пакет №6 не начат. HEAD кода: `e321afd`.

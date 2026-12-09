@@ -146,3 +146,14 @@ Preview/thumbnail workers, Raster export, COM, offline и операторски
 Карта покрывает все 91 текущих Rust-файлов: каждый либо назван отдельно, либо входит
 в явно перечисленную группу/шаблон последнего раздела. Ни один файл не должен
 исчезнуть из переноса только потому, что не попал в TOP-30.
+
+
+## 5.5. Отделение движков и Operator authority
+
+Пакет №5.5 добавил `application/playback.rs`: EngineKind/capabilities,
+PlaybackAuthority, TargetOrigin, generation, desired/observed position и
+bounded NativeAction sequence. Operator остаётся владельцем desired position,
+пока управление явно не передано Chairman или Recovery. Платформенные
+adapter'ы (COM/HWND, PDFium, mpv/MFPlay, GPU, preview workers) не переносились.
+Полный жизненный цикл OperatorRuntime остаётся adapter'ом egui до пакета №5.6.
+HEAD кода: `e321afd`.

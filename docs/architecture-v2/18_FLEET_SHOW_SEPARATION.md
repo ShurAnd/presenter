@@ -615,3 +615,18 @@ Clippy, `cargo audit`, Fleet Lab, Vinteo smoke.
 - Архив ревью: формируется отдельно; включает полный diff от `42ceeae`,
   изменённые исходники, документы 17/18, probe output и хэши. `target`,
   `node_modules`, секреты и неизменённый vendored OOXML не включаются.
+
+
+## 0.11. Пакет №5.5 — operator authority и playback contract
+
+Исходный HEAD: `3ad2566`. HEAD кода: `e321afd`.
+
+Добавлен `PlaybackSnapshot`/`LocalEngine` observation и application-owned
+TargetOrigin. При Operator authority локальное наблюдение не перезаписывается
+запоздалым Agent confirmation; NativeAction хранится в ограниченной FIFO
+(32, operation id + intent seq), дубликаты и старые confirmation не влияют на
+новую цель. Chairman handshake и возврат управления проверены probe.
+Preparation получила deadline/identity generation/coalescing. Физическая
+приёмка PowerPoint/анимаций/Seek/MFPlay остаётся PENDING.
+Release EXE: **83 159 552 байта**, SHA-256
+`900D55C2FD6A4E00710EFA2163EEF5BA6A7D6EE70ED030DD2100850E708742D9`.

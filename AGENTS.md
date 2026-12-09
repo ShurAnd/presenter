@@ -18,15 +18,18 @@
 - Пакет №4 реорганизовал тесты по функциональным модулям, сохранил уникальные и
   native-регрессии, сократил test-only wrappers. Результаты:
   `docs/architecture-v2/16_TEST_REORGANIZATION.md`.
-- Пакет №5 частично реализован, 5.3 — частично: `src/application/` владеет
-  восстановлением мероприятия, сроками, authoritative Fleet ingress и
-  `AgentRegistry`; есть команды/события/snapshot, scheduler, ShutdownBarrier и
-  `--application-probe`. `ShowCoordinator`, материалы, Vinteo, операторские
-  движки и preview пока остаются в legacy-адаптере egui. Следующий срез —
-  отдельное задание; пакет №6 без него не начинать. Roadmap:
+- Пакеты №5.1–5.4 и FIX №5.4.1–5.4.2 приняты в проверенном объёме.
+  Пакет №5.5 добавил application-owned playback contract и operator authority:
+  desired/observed position, TargetOrigin, bound NativeAction sequence,
+  `PlaybackSnapshot`, `LocalEngine` observation, preparation deadline/identity
+  и coalescing результатов. `App` не вырос; единственный ShowCoordinator
+  сохранён. Платформенный жизненный цикл OperatorRuntime (COM/HWND/PDF/video/
+  textures и open/close) и полная preview-оркестрация остаются adapter'ом egui
+  до пакета №5.6; пакет №6 без него не начинать. Roadmap:
   `docs/architecture-v2/11_ROADMAP.md`, границы:
   `docs/architecture-v2/17_APPLICATION_SEPARATION.md`,
-  `docs/architecture-v2/18_FLEET_SHOW_SEPARATION.md`.
+  `docs/architecture-v2/18_FLEET_SHOW_SEPARATION.md`,
+  `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.

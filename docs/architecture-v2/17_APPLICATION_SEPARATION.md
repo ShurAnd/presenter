@@ -471,3 +471,12 @@ Fleet/ShowCoordinator ещё не выполнен и отдельно пров�
 перечислены в [19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
 Перед №6 следует стабилизировать эффекты этих workers и физическую приёмку
 5.3/5.4, а не создавать второй runtime.
+
+
+## 5.5. OperatorRuntime boundary
+
+Прикладные решения operator authority, desired/observed position,
+NativeAction ordering и engine identity/generation перенесены в
+ShowCoordinator/PlaybackSnapshot. OperatorRuntime остаётся платформенным
+adapter'ом для COM/HWND/PDF/video/image/texture и фактического open/close;
+его application-lifecycle перенос — пакет №5.6. `App` не получил новых полей.

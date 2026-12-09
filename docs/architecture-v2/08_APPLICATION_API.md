@@ -243,3 +243,13 @@ Chairman active или Seek confirmed.
 - Отмена не публикует частичный объект как проверенный и не закрывает чужой PPTX.
 - Snapshot после reconnect равен состоянию после серии событий, без скрытых полей GUI.
 - Agent и Classic работают через тот же API без Tauri и WebView2.
+
+
+## 5.5. PlaybackSnapshot
+
+`ApplicationSnapshot.show.playback` содержит engine kind/capabilities,
+engine generation/phase, authority, target origin, desired position,
+operator-observed position, bounded pending NativeAction и revision. Это
+read-only контракт для локального adapter'а и будущего OOXML; HWND, COM,
+textures и video buffers в snapshot не входят. Команда
+`ShowCommand::LocalEngine` передаёт только identity/phase/position наблюдения.

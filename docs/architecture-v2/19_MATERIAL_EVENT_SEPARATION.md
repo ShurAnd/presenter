@@ -166,3 +166,15 @@ Agent, DPI/мультимонитора и длительной нагрузки
   выбирает файлы и показывает progress, material preparation использует
   существующий pipeline. Полное отделение offline lifecycle — №5.6.
 - `CRITICAL_OVERFLOW` остаётся process-global.
+
+
+## 10. Пакет №5.5 — preparation hardening
+
+`MaterialRuntime` освобождает зависший preparation slot по deadline 120 с и
+выдаёт явный статус неизвестного результата. `IdentityObserved` содержит
+`hash_generation` и не восстанавливает SHA-256 предыдущей подготовки после
+Retry. Legacy result queue ограничена, коалесцирует observation одного
+MaterialId+вида и не перезапускает worker. Preview/thumbnail orchestration
+остаётся платформенной; второй cache не создавался. Fleet material
+publication всё ещё имеет два маршрута из-за audio tracks; объединение
+отложено до №5.6 без изменения transport.
