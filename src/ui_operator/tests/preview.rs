@@ -26,9 +26,9 @@ use super::*;
             Some(515),
             "выбор другого материала обновляет ленту при активной группе"
         );
-        assert_eq!(app.show_service.active().unwrap().group_id, 7);
-        assert_eq!(app.show_service.active().unwrap().material.name, NAME);
-        assert_eq!(app.show_service.active().unwrap().target_slide, 3);
+        assert_eq!(app.show.active().unwrap().group_id, 7);
+        assert_eq!(app.show.active().unwrap().material.name, NAME);
+        assert_eq!(app.show.active().unwrap().target_slide, 3);
     }
 
     #[test]
@@ -121,7 +121,7 @@ use super::*;
         app.preview_worker_unavailable("тестовая недоступность");
         assert!(app.preview_material_error.is_some());
         app.show_next();
-        assert_eq!(app.show_service.active().unwrap().target_slide, 2);
+        assert_eq!(app.show.active().unwrap().target_slide, 2);
     }
 
     #[test]
@@ -168,7 +168,7 @@ use super::*;
         };
         let _ = ctx.run(release, |ctx| app.operator_ui(ctx, &mut close));
         assert_eq!(
-            app.show_service.active().unwrap().target_slide,
+            app.show.active().unwrap().target_slide,
             3,
             "клик по третьей миниатюре создаёт групповой переход"
         );
@@ -239,7 +239,7 @@ use super::*;
     #[test]
     fn image_group_uses_single_preview_without_next_or_goto() {
         let mut app = app();
-        app.show_service.transitional_mut().start(
+        app.show.transitional_mut().start(
             700,
             crate::fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "photo.png".into() },
             vec![show_coordinator::ParticipantSeed {
@@ -254,5 +254,5 @@ use super::*;
         let group = app.operator_group_view().unwrap();
         assert_eq!(group.kind, Some(crate::material::MaterialKind::Image));
         assert_eq!(group.target, 0);
-        assert!(app.show_service.next(Instant::now(), &mut || 1).is_err());
+        assert!(app.show.next(Instant::now(), &mut || 1).is_err());
     }

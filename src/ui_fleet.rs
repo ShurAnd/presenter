@@ -10,9 +10,6 @@ use fleet::protocol::{
 use fleet::registry::{AgentConnectionState, AgentRecord};
 use fleet::{AgentEvent, AgentLinkState, FleetEvent};
 
-const PRESENTATION_ACK_TIMEOUT: Duration = Duration::from_secs(5);
-const PRESENTATION_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
-const PRESENTATION_CLOSE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Допустимое расхождение накопленного времени при сверке таймера после
 /// reconnect. Отправлять сообщения каждую секунду ради отрисовки не нужно.
 const SCENE_TIMER_TOLERANCE_MS: u64 = 1_500;
@@ -127,24 +124,14 @@ fn pending_matches(pending: &fleet::PendingPresentation, session_id: u64, operat
 /// Результат отправки Close: уникальные Agent отдельно от числа операций
 /// закрытия (активный показ + retired-показы одного Agent).
 #[derive(Default)]
+#[cfg(test)]
 struct CloseDispatch {
     agents: std::collections::HashSet<String>,
     sent: usize,
     failed: usize,
 }
 
-/// Переходный платформенный адаптер: исполнитель плана получает только
-/// минимальный порт повторной проверки Raster, а не весь App.
-struct AppRasterDispatch<'a> {
-    app: &'a mut App,
-}
-
-impl crate::application::show_dispatch::RasterDispatchPort for AppRasterDispatch<'_> {
-    fn recheck_active_raster(&mut self, agent_id: &str, slide: u32) {
-        self.app.recheck_active_raster(agent_id, slide);
-    }
-}
-
+#[cfg(test)]
 impl CloseDispatch {
     fn details(&self) -> String {
         if self.sent > self.agents.len() {
@@ -366,7 +353,6 @@ impl App {
                     if self.fleet.controller.chairman_deliveries.get(&rec.agent_id).is_some_and(|pending| pending.session_id != rec.session_id) {
                         self.fleet.controller.chairman_deliveries.remove(&rec.agent_id);
                     }
-                    self.apply_show_event(&fleet::FleetEvent::AgentUpsert(rec.clone()));
                     // Ожидание прошлой сессии не должно перекрывать фактическое
                     // состояние после reconnect; ожидания новой сессии сохраняются.
                     self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
@@ -393,7 +379,6 @@ impl App {
                     event
                 }
             };
-            let show_outcome = self.apply_show_event(&ev);
             match ev {
                 // Runtime всегда присылает AgentUpsert обёрнутым с was_online;
                 // raw-вариант оставлен для исчерпывающего match.
@@ -488,11 +473,8 @@ impl App {
                         );
                     }
                 }
-                FleetEvent::ShowReturnRequest { agent_id, session_id, show_id, intent_seq } => {
-                    if let Some(error) = &show_outcome.error {
-                        jlog!("[FleetController] SHOW_RETURN_REJECTED agent={agent_id} session={session_id} show={show_id} intent={intent_seq} reason={error}");
-                    }
-                }
+                FleetEvent::ShowReturnRequest { .. } => {}
+
                 FleetEvent::ChairmanNavigation { agent_id, session_id, event } => {
                     let current = self
                         .fleet
@@ -505,15 +487,8 @@ impl App {
                         jlog!(
                             "[FleetController] STALE_CHAIRMAN_NAV agent={agent_id} session={session_id} current={current:?}"
                         );
-                    } else if let Some(error) = &show_outcome.error {
-                        jlog!(
-                            "[FleetController] CHAIRMAN_NAV_REJECTED agent={agent_id} session={session_id} show={} slide={} epoch={} seq={} reason={error}",
-                            event.show_id,
-                            event.slide,
-                            event.authority_epoch,
-                            event.sequence
-                        );
                     }
+                    let _ = event;
                 }
                 FleetEvent::ChairmanVideoCommand { agent_id, session_id, command } => {
                     let current = self
@@ -527,7 +502,7 @@ impl App {
                         jlog!(
                             "[FleetController] STALE_CHAIRMAN_VIDEO agent={agent_id} session={session_id} current={current:?}"
                         );
-                    } else if show_outcome.changed && show_outcome.error.is_none() {
+                    } else {
                         let local = match command.control {
                             fleet::protocol::ChairmanVideoControl::Start => {
                                 fleet::protocol::VideoControl::Start
@@ -546,13 +521,6 @@ impl App {
                             }
                         };
                         self.operator_runtime_video_control(local);
-                    } else if let Some(error) = &show_outcome.error {
-                        jlog!(
-                            "[FleetController] CHAIRMAN_VIDEO_REJECTED agent={agent_id} session={session_id} show={} epoch={} seq={} reason={error}",
-                            command.show_id,
-                            command.authority_epoch,
-                            command.sequence
-                        );
                     }
                 }
                 FleetEvent::ChairmanMediaCommand { agent_id, session_id, command } => {
@@ -567,15 +535,8 @@ impl App {
                         jlog!(
                             "[FleetController] STALE_CHAIRMAN_MEDIA agent={agent_id} session={session_id} current={current:?}"
                         );
-                    } else if let Some(error) = &show_outcome.error {
-                        jlog!(
-                            "[FleetController] CHAIRMAN_MEDIA_REJECTED agent={agent_id} session={session_id} show={} slide={} shape={} seq={} reason={error}",
-                            command.show_id,
-                            command.slide,
-                            command.shape_id,
-                            command.sequence
-                        );
                     }
+                    let _ = command;
                 }
                 FleetEvent::ChairmanAuthorityDelivery { agent_id, session_id, state, result } => {
                     let current = self
@@ -621,14 +582,12 @@ impl App {
                         .find(|agent| agent.agent_id == agent_id)
                         .map(|agent| agent.session_id);
                     if current == Some(session_id) {
-                        if show_outcome.error.is_none() && show_outcome.notice.is_some() {
-                            if let Some(state) = &ack.state {
-                                self.fleet.controller.chairman_states.insert(
-                                    agent_id.clone(),
-                                    (session_id, Some(state.clone())),
-                                );
-                                self.fleet.controller.chairman_deliveries.remove(&agent_id);
-                            }
+                        if let Some(state) = &ack.state {
+                            self.fleet.controller.chairman_states.insert(
+                                agent_id.clone(),
+                                (session_id, Some(state.clone())),
+                            );
+                            self.fleet.controller.chairman_deliveries.remove(&agent_id);
                         }
                         self.fleet_chairman_tick();
                     }
@@ -1204,7 +1163,7 @@ impl App {
         &self,
         force_closing: bool
     ) -> Option<fleet::recovery::SavedActiveShow> {
-        let Some(active) = self.show_service.active() else {
+        let Some(active) = self.show.active() else {
             return self.fleet_cleanup_snapshot();
         };
         let kind = active
@@ -1239,7 +1198,7 @@ impl App {
             crate::material::ShowPosition::Single
             | crate::material::ShowPosition::NotApplicable => None
         };
-        let saved_started = self.show_service.started_elapsed(Instant::now()).map(|elapsed| {
+        let saved_started = self.show.started_elapsed(Instant::now()).map(|elapsed| {
             fleet::recovery::now_unix_ms()
                 .saturating_sub(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
         });
@@ -1270,7 +1229,7 @@ impl App {
             return None;
         }
         let retired: Vec<fleet::recovery::SavedRetired> = self
-            .show_service
+            .show
             .retired()
             .filter_map(|retired| {
                 let kind = crate::material::MaterialKind::from_name(&retired.material.name)?;
@@ -1316,7 +1275,7 @@ impl App {
             started_at_unix_ms: saved_started,
             saved_at_unix_ms: fleet::recovery::now_unix_ms(),
             chairman_appointment: self
-                .show_service
+                .show
                 .chairman_appointment()
                 .map(str::to_string)
                 .or_else(|| recovery.chairman_hint.clone())
@@ -1325,12 +1284,6 @@ impl App {
 
     /// Снимок для observation runtime. Приватный `fleet_recovery_snapshot`
     /// остаётся здесь, потому что ему нужны Session/ShowCoordinator.
-    pub(crate) fn recovery_snapshot_for_observation(
-        &self,
-        force_closing: bool,
-    ) -> Option<fleet::recovery::SavedActiveShow> {
-        self.fleet_recovery_snapshot(force_closing)
-    }
 
     /// 7.6.3: после принудительного завершения мероприятия в памяти остаются
     /// retired-показы. Для них сохраняется отдельная запись Cleanup: она не
@@ -1338,7 +1291,7 @@ impl App {
     /// show_id после перезапуска Controller.
     fn fleet_cleanup_snapshot(&self) -> Option<fleet::recovery::SavedActiveShow> {
         let retired: Vec<fleet::recovery::SavedRetired> = self
-            .show_service
+            .show
             .retired()
             .filter_map(|retired| {
                 let kind = crate::material::MaterialKind::from_name(&retired.material.name)?;
@@ -1395,7 +1348,7 @@ impl App {
         force_closing: bool
     ) -> Result<(), String> {
         let saved = self.fleet_recovery_snapshot(force_closing).map(std::sync::Arc::new);
-        let active = self.show_service.active().is_some();
+        let active = self.show.active().is_some();
         match self.application.submit(crate::application::commands::AppCommand::Recovery(
             crate::application::commands::RecoveryCommand::SaveCritical { saved, active },
         )) {
@@ -1418,7 +1371,7 @@ impl App {
     pub(crate) fn fleet_recovery_flush(&mut self) {
         let finish = self.recovery_finish_pending();
         let saved = self.fleet_recovery_snapshot(finish).map(std::sync::Arc::new);
-        let active = self.show_service.active().is_some();
+        let active = self.show.active().is_some();
         let _ = self.application.submit(crate::application::commands::AppCommand::Recovery(
             crate::application::commands::RecoveryCommand::Flush { saved, active },
         ));
@@ -1448,22 +1401,20 @@ impl App {
     /// позволит отправить Close конкретным show_id.
     fn fleet_recovery_continue_cleanup(&mut self, saved: std::sync::Arc<fleet::recovery::SavedActiveShow>) {
         let pending = saved.retired.len();
-        // Старые show_id не должны быть переиспользованы новым мероприятием
-        // даже после отката системного времени.
         let max_id = saved
             .group_id
             .max(saved.retired.iter().map(|retired| retired.show_id).max().unwrap_or(0));
         reserve_presentation_id_above(max_id);
-        let retired: Vec<_> = saved
-            .retired
-            .iter()
-            .map(|retired| crate::application::show::RestoreRetiredShow {
-                agent_id: retired.agent_id.clone(),
-                show_id: retired.show_id,
-                material: retired.material.file_meta(),
-            })
-            .collect();
-        self.show_service.restore_retired_shows(&retired);
+        let command = crate::application::commands::ShowCommand::RecoveryCleanup {
+            saved: saved.clone(),
+        };
+        match self.submit_show(command) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = format!("Восстановление Cleanup отклонено: {}", error.message);
+                return;
+            }
+            _ => {}
+        }
         self.recovery_set_enabled(true);
         self.recovery_set_finish_pending(false);
         self.recovery_set_material_hint(None, None);
@@ -1471,16 +1422,11 @@ impl App {
         self.ui.status = format!(
             "Мероприятие завершено; закрытие прежних показов: {pending} (ожидается подтверждение)"
         );
-        for record in self.fleet.registry.agents().to_vec() {
-            if record.state == AgentConnectionState::Online {
-                self.show_service.authorize_session(&record.agent_id, record.session_id);
-            }
-        }
         let _ = self.fleet_recovery_flush();
         self.fleet_recovery_tick();
     }
 
-    /// Восстановить желаемую группу в существующем ShowCoordinator. Никакие
+    /// Восстановить желаемую группу в Application Runtime. Никакие
     /// Open/GoTo здесь не отправляются: статусы придут после авторизации Agent.
     pub(crate) fn fleet_recovery_continue(&mut self, finish: bool) {
         let Some(saved) = self.recovery_take_prompt() else { return };
@@ -1501,22 +1447,15 @@ impl App {
                 u32::try_from(item.pages).ok().filter(|pages| *pages > 0)
             )
         });
-        // Controller не является демонстрационным участником. Старая запись
-        // LOCAL_TARGET безопасно игнорируется: реальные Agent сохраняются.
-        let saved_participants: Vec<_> = saved
+        let has_remote = saved
             .participants
             .iter()
-            .filter(|participant| participant.agent_id != show_coordinator::LOCAL_TARGET)
-            .collect();
-        let saved_retired: Vec<_> = saved
-            .retired
-            .iter()
-            .filter(|retired| retired.agent_id != show_coordinator::LOCAL_TARGET)
-            .collect();
-        if saved_participants.is_empty() && saved_retired.is_empty() {
-            // Старое мероприятие содержало только локальный показ Controller.
-            // Не подменяем его показом на всех подключённых Agent и не
-            // открываем локальное слайд-шоу: оператор запускает материал заново.
+            .any(|participant| participant.agent_id != show_coordinator::LOCAL_TARGET)
+            || saved
+                .retired
+                .iter()
+                .any(|retired| retired.agent_id != show_coordinator::LOCAL_TARGET);
+        if !has_remote {
             self.recovery_set_enabled(true);
             self.recovery_set_finish_pending(false);
             self.recovery_cancel_pending();
@@ -1530,80 +1469,18 @@ impl App {
             );
             return;
         }
-        let mut seeds = Vec::with_capacity(saved_participants.len());
-        let mut modes = std::collections::BTreeMap::new();
-        for participant in &saved_participants {
-            let capabilities = self
-                .fleet
-                .registry
-                .get(&participant.agent_id)
-                .map(|record| record.capabilities.clone());
-            seeds.push(show_coordinator::ParticipantSeed {
-                agent_id: participant.agent_id.clone(),
-                session_id: 0,
-                show_id: participant.show_id,
-                slide_sync: capabilities
-                    .as_ref()
-                    .is_none_or(|capabilities| capabilities.slide_sync),
-                chairman_control: capabilities
-                    .as_ref()
-                    .is_some_and(|capabilities| capabilities.supports_chairman_control()),
-                raster_show: participant.display_mode == crate::material::DisplayMode::Raster,
-                chairman_ack: capabilities
-                    .as_ref()
-                    .is_some_and(|capabilities| capabilities.supports_chairman_ack())
-            });
-            modes.insert(participant.agent_id.clone(), participant.display_mode);
-        }
         let closing = finish || saved.is_closing();
-        self.show_service.start_with_modes(
-            saved.group_id,
-            saved.material.file_meta(),
-            seeds,
-            &modes
-        );
+        match self.submit_show(crate::application::commands::ShowCommand::RestoreSaved {
+            saved: saved.clone(),
+            finish,
+        }) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = format!("Восстановление отклонено: {}", error.message);
+                return;
+            }
+            _ => {}
+        }
         self.refresh_animation_expectations_for_sha(&saved.material.file_meta().sha256);
-        let restore_participants: Vec<_> = saved_participants
-            .iter()
-            .map(|participant| crate::application::show::RestoreParticipant {
-                agent_id: participant.agent_id.clone(),
-                show_id: participant.show_id,
-                locally_closed: participant.locally_closed,
-                muted: (saved.material.kind == crate::material::MaterialKind::Video)
-                    .then(|| participant.muted)
-                    .flatten(),
-            })
-            .collect();
-        self.show_service
-            .restore_saved_participants(&restore_participants);
-        let restore_retired: Vec<_> = saved_retired
-            .iter()
-            .map(|retired| crate::application::show::RestoreRetiredShow {
-                agent_id: retired.agent_id.clone(),
-                show_id: retired.show_id,
-                material: retired.material.file_meta(),
-            })
-            .collect();
-        self.show_service.restore_retired_shows(&restore_retired);
-        let total = saved
-            .total
-            .or_else(|| item_info.as_ref().and_then(|(_, _, pages)| *pages));
-        let elapsed = saved.started_at_unix_ms.map(|started| {
-            Duration::from_millis(
-                fleet::recovery::now_unix_ms()
-                    .saturating_sub(started)
-                    .min(u64::MAX)
-            )
-        });
-        self.show_service.restore_active_state(
-            saved.show_position(),
-            total,
-            elapsed.map(|_| Instant::now()),
-            elapsed,
-            closing,
-            saved.click_index,
-            saved.click_count
-        );
         self.recovery_set_chairman_hint(saved.chairman_appointment.clone());
         self.recovery_set_material_hint(saved.material.source.clone(), saved.material.item_id);
         self.recovery_set_finish_pending(closing);
@@ -1626,7 +1503,7 @@ impl App {
             }
             self.ui.selected = Some(*item_id);
             if saved.material.kind == crate::material::MaterialKind::PowerPoint
-                && self.show_service.active().is_some_and(|active| {
+                && self.show.active().is_some_and(|active| {
                     active.participants.values().any(|participant| {
                         participant.display_mode == crate::material::DisplayMode::Raster
                     })
@@ -1636,55 +1513,12 @@ impl App {
             }
         }
         self.recovery_set_enabled(true);
-        // Если сервер уже был запущен до решения (например, из CLI), текущие
-        // авторизованные сессии должны быть привязаны к восстановленной группе.
-        for record in self.fleet.registry.agents().to_vec() {
-            if record.state == AgentConnectionState::Online {
-                self.show_service.authorize_session(&record.agent_id, record.session_id);
-                self.show_service.update_remote_capabilities(
-                    &record.agent_id,
-                    record.capabilities.slide_sync,
-                    record.capabilities.supports_chairman_control(),
-                    record.capabilities.supports_raster_show(),
-                    record.capabilities.supports_chairman_ack()
-                );
-                self.show_service.update_video_chairman_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_video_chairman(),
-                );
-                self.show_service.update_video_seek_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_video_seek(),
-                );
-                self.show_service.update_slide_animation_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_slide_animations(),
-                );
-                self.show_service.update_native_action_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_native_action(),
-                );
-                self.show_service.update_absolute_click_capability(
-                    &record.agent_id,
-                    record.capabilities.absolute_click,
-                );
-                self.show_service.update_embedded_media_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_embedded_media(),
-                );
-            }
-        }
-        let save_error = self.fleet_recovery_save_critical(closing).err();
-        let suffix = save_error
-            .as_ref()
-            .map(|error| format!("; ошибка сохранения: {error}"))
-            .unwrap_or_default();
         self.ui.status = if closing {
-            format!("Восстановлено завершение прежнего мероприятия; ожидание Agent{suffix}")
+            "Восстановлено завершение прежнего мероприятия; ожидание Agent".into()
         } else if self.fleet.controller.handle.is_some() {
-            format!("Мероприятие восстановлено; согласование с Agent{suffix}")
+            "Мероприятие восстановлено; согласование с Agent".into()
         } else {
-            format!("Мероприятие восстановлено; запустите Fleet-сервер для согласования{suffix}")
+            "Мероприятие восстановлено; запустите Fleet-сервер для согласования".into()
         };
         jlog!(
             "[FleetRecovery] RESTORED group={} material={} participants={} closing={closing}",
@@ -1889,8 +1723,8 @@ impl App {
             self.ui.status = format!("Удалённый показ формата «{}» пока не реализован", kind.label());
             return;
         }
-        if self.show_service.selected_targets().is_empty() {
-            if self.show_service.active().is_some() {
+        if self.show.selected_targets().is_empty() {
+            if self.show.active().is_some() {
                 jlog!(
                     "[FleetController] LAUNCH_REJECTED reason=active_group_without_selection item={id}"
                 );
@@ -1919,10 +1753,10 @@ impl App {
             .registry
             .agents()
             .iter()
-            .filter(|agent| self.show_service.selected_targets().contains(&agent.agent_id))
+            .filter(|agent| self.show.selected_targets().contains(&agent.agent_id))
             .map(|agent| {
                 let mode = if kind == crate::material::MaterialKind::PowerPoint {
-                    self.show_service.next_display_mode(&agent.agent_id)
+                    self.show.next_display_mode(&agent.agent_id)
                 } else {
                     crate::material::DisplayMode::Native
                 };
@@ -1947,7 +1781,7 @@ impl App {
             self.ui.status = "Материал ещё не подготовлен: дождитесь вычисления SHA-256".into();
             return;
         };
-        let selected = self.show_service.selected_targets().clone();
+        let selected = self.show.selected_targets().clone();
         let mut seeds = Vec::new();
         let mut modes = std::collections::BTreeMap::new();
         let mut offline_seeds = std::collections::HashSet::new();
@@ -1965,7 +1799,7 @@ impl App {
                 .unwrap_or(crate::material::DisplayMode::Native);
             let ready = material.and_then(|m| m.agents.get(&agent.agent_id)).is_some_and(|s| s.ready);
             let online = agent.state == AgentConnectionState::Online;
-            let existing_offline = !online && self.show_service.active().is_some_and(|active| {
+            let existing_offline = !online && self.show.active().is_some_and(|active| {
                 active.participants.contains_key(&agent.agent_id)
             });
             let supported = if mode == crate::material::DisplayMode::Raster {
@@ -2038,100 +1872,52 @@ impl App {
             self.close_show();
         }
         let group_id = next_presentation_id();
-        let transaction = self.show_service.begin_transaction();
-        let previous_recovery = self.recovery_view();
-        let previous_chairman_hint = previous_recovery.chairman_hint.clone();
-        let previous_material_source = previous_recovery.material_source.clone();
-        let previous_material_item_id = previous_recovery.material_item_id;
-        let previous_source_error = previous_recovery.source_error.clone();
-        let plan = self.show_service.start_with_modes(group_id, file.clone(), seeds.clone(), &modes);
-        self.refresh_animation_expectations_for_sha(&file.sha256);
-        for seed in &seeds {
-            if seed.agent_id == show_coordinator::LOCAL_TARGET {
-                continue;
-            }
-            if let Some(record) = self.fleet.registry.get(&seed.agent_id) {
-                self.show_service.update_video_chairman_capability(
-                    &seed.agent_id,
-                    record.capabilities.supports_video_chairman(),
-                );
-                self.show_service.update_video_seek_capability(
-                    &seed.agent_id,
-                    record.capabilities.supports_video_seek(),
-                );
-                self.show_service.update_slide_animation_capability(
-                    &seed.agent_id,
-                    record.capabilities.supports_slide_animations(),
-                );
-                self.show_service.update_native_action_capability(
-                    &seed.agent_id,
-                    record.capabilities.supports_native_action(),
-                );
-                self.show_service.update_absolute_click_capability(
-                    &seed.agent_id,
-                    record.capabilities.absolute_click,
-                );
-                self.show_service.update_embedded_media_capability(
-                    &seed.agent_id,
-                    record.capabilities.supports_embedded_media(),
-                );
-            }
-        }
         let material_source = self
             .session
             .items
             .iter()
             .find(|item| item.id == id)
             .map(|item| item.src.to_string_lossy().into_owned());
+        let command = crate::application::commands::ShowCommand::Start {
+            group_id,
+            material: file.clone(),
+            seeds: seeds.clone(),
+            modes: modes.clone(),
+            recovery_hint: Some(crate::application::commands::ShowRecoveryHint {
+                source: material_source.clone(),
+                item_id: Some(id),
+                total_slides: Some(raster_total),
+            }),
+        };
+        let started = match self.submit_show(command) {
+            crate::application::commands::CommandReply::Accepted { .. } => true,
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = format!("Запуск отменён: {}", error.message);
+                jlog!(
+                    "[FleetController] LAUNCH_ABORTED reason=runtime code={} message={}",
+                    error.code,
+                    error.message
+                );
+                false
+            }
+            other => {
+                self.ui.status = format!("Запуск не подтверждён runtime: {other:?}");
+                false
+            }
+        };
+        if !started {
+            return;
+        }
+        self.refresh_animation_expectations_for_sha(&file.sha256);
         self.recovery_set_chairman_hint(None);
         self.recovery_set_source_error(None);
         self.recovery_set_material_hint(material_source, Some(id));
-        if let Err(error) = self.fleet_recovery_save_critical(false) {
-            // Команды ещё не отправлены. Возвращаем координатор к прежней
-            // группе, чтобы неудачная запись не потеряла её и не оставила
-            // новую группу без сохранённого намерения.
-            self.show_service.rollback(transaction);
-            self.recovery_set_chairman_hint(previous_chairman_hint);
-            self.recovery_set_material_hint(previous_material_source, previous_material_item_id);
-            self.recovery_set_source_error(previous_source_error);
-            self.recovery_cancel_pending();
-            let _ = self.fleet_recovery_save_critical(false);
-            self.ui.status = format!(
-                "Запуск отменён: не удалось сохранить состояние восстановления ({error}); прежняя группа сохранена"
-            );
-            jlog!("[FleetController] LAUNCH_ABORTED reason=state_save {error}");
-            return;
-        }
-        self.show_service.commit(transaction);
-        // Сцена запускается только после подтверждённой durable-записи.
-        self.scene_material_started(&seeds);
-        if kind == crate::material::MaterialKind::PowerPoint
-            && self.show_service.active().is_some_and(|active| {
-                active
-                    .participants
-                    .values()
-                    .any(|participant| participant.display_mode == crate::material::DisplayMode::Raster)
-            })
-        {
-            self.raster.prepare_all(id);
-            self.preview_select_item(id);
-        }
         jlog!(
             "[FleetController] GROUP_START group={group_id} seeds={} raster={}",
             seeds.len(),
             modes.values().filter(|mode| **mode == crate::material::DisplayMode::Raster).count()
         );
-        for seed in &seeds {
-            if offline_seeds.contains(&seed.agent_id) {
-                self.show_service.on_offline(&seed.agent_id, seed.session_id);
-            }
-        }
-        // Предпросмотр получает идентичность материала из проверенного FileMeta.
-        // Перед экспортом SHA-256 исходника перепроверяется; если исходник
-        // изменился, удалённый показ продолжается без подмены предпросмотра.
         if kind == crate::material::MaterialKind::Video {
-            // Видео не имеет слайдового предпросмотра; прежний источник не
-            // должен попадать в подпись или запускать COM/PDF-подготовку.
             self.preview_group_source = None;
             self.preview_material_error = None;
             self.preview_selected = None;
@@ -2144,104 +1930,27 @@ impl App {
             self.preview_material_error = None;
             self.preview_selected = None;
         }
-        let now = Instant::now();
-        let close_dispatch = self.dispatch_close_targets(plan.close, now);
-        let (close_sent, close_failed) = (close_dispatch.sent, close_dispatch.failed);
-        let active_modes: std::collections::BTreeMap<String, crate::material::DisplayMode> = self
-            .show_service
-            .active()
-            .map(|active| {
-                active
-                    .participants
-                    .values()
-                    .map(|participant| (participant.agent_id.clone(), participant.display_mode))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut sent = 0usize;
-        for seed in seeds.iter().filter(|seed| {
-            seed.agent_id != show_coordinator::LOCAL_TARGET && !offline_seeds.contains(&seed.agent_id)
-        }) {
-            let operation_id = next_presentation_id();
-            let mode = active_modes
-                .get(&seed.agent_id)
-                .copied()
-                .or_else(|| modes.get(&seed.agent_id).copied())
-                .unwrap_or(crate::material::DisplayMode::Native);
-            let raster = mode == crate::material::DisplayMode::Raster;
-            let result = self.fleet.controller.handle.as_ref().map_or_else(
-                || Err("Fleet-сервер не запущен".to_string()),
-                |handle| {
-                    if raster {
-                        handle.open_raster_presentation(
-                            vec![(seed.agent_id.clone(), seed.session_id)],
-                            operation_id,
-                            seed.show_id,
-                            file.clone(),
-                            1,
-                            raster_total,
-                            crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                            crate::fleet::raster::RASTER_EXPORT_VERSION,
-                        )
-                    } else {
-                        handle.open_presentation(
-                            vec![(seed.agent_id.clone(), seed.session_id)],
-                            operation_id,
-                            seed.show_id,
-                            file.clone(),
-                        )
-                    }
-                },
-            );
-            match result {
-                Ok(()) => {
-                    sent += 1;
-                    self.fleet.controller.pending_presentations.insert((seed.agent_id.clone(), operation_id), fleet::PendingPresentation {
-                        session_id: seed.session_id,
-                        operation_id,
-                        show_id: seed.show_id,
-                        kind: fleet::PendingPresentationKind::Open,
-                        accepted: false,
-                        ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
-                        result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
-                        error: None,
-                    });
-                }
-                Err(error) => {
-                    skipped += 1;
-                    self.show_service.on_open_error(
-                        &seed.agent_id,
-                        seed.session_id,
-                        seed.show_id,
-                        error.clone(),
-                    );
-                    jlog!("[FleetController] PRESENTATION_OPEN_FAILED agent={} reason={error}", seed.agent_id);
-                }
-            }
-        }
-        self.ui.status = if skipped == 0 && close_failed == 0 {
-            format!(
-                "Группа {group_id}: запуск отправлен на {sent} Agent; прежние закрытия: {close_sent}"
-            )
+        self.ui.status = if skipped == 0 {
+            format!("Группа {group_id}: запуск отправлен")
         } else if video_unsupported > 0 {
             format!(
-                "Группа {group_id}: отправлено {sent} Agent; не поддерживают удалённое видео: {video_unsupported}; прочие пропуски: {}; ошибок закрытия: {close_failed}",
+                "Группа {group_id}: не поддерживают удалённое видео: {video_unsupported}; прочие пропуски: {}",
                 skipped.saturating_sub(video_unsupported)
             )
         } else if raster_unsupported > 0 {
             format!(
-                "Группа {group_id}: отправлено {sent} Agent; не поддерживают Raster: {raster_unsupported}; прочие пропуски: {}; ошибок закрытия: {close_failed}",
+                "Группа {group_id}: не поддерживают Raster: {raster_unsupported}; прочие пропуски: {}",
                 skipped.saturating_sub(raster_unsupported)
             )
         } else if native_unsupported > 0 {
             format!(
-                "Группа {group_id}: отправлено {sent} Agent; Native PowerPoint недоступен: {native_unsupported}; переключите эти устройства в «Картинки» вручную; прочие пропуски: {}; ошибок закрытия: {close_failed}",
+                "Группа {group_id}: Native PowerPoint недоступен: {native_unsupported}; переключите эти устройства в «Картинки» вручную; прочие пропуски: {}",
                 skipped.saturating_sub(native_unsupported)
             )
         } else {
-            format!("Группа {group_id}: отправлено {sent} Agent; не готовы/не отправлены: {skipped}; ошибок закрытия: {close_failed}")
+            format!("Группа {group_id}: не готовы/не отправлены: {skipped}")
         };
-        self.operator_auto_open_after_start(sent > 0);
+        self.operator_auto_open_after_start(true);
         // Открытие операторского материала не является условием успешного
         // запуска группы: ошибка локального окна не отменяет команды Agent.
         if self.cfg.operator_show_material {
@@ -2257,30 +1966,19 @@ impl App {
         if let fleet::protocol::VideoControl::Seek(position) = control {
             return self.fleet_video_seek(position, agent_id);
         }
-        let mut next = || next_presentation_id();
-        let plan = self
-            .show_service
-            .video_control(agent_id, control, &mut next)?;
-        let sent = plan.video.len();
-        self.dispatch_navigation_plan(plan);
-        if agent_id.is_none() {
-            // Локальный плеер не является условием отправки команды Agent.
-            self.operator_runtime_video_control(control);
-        }
-        self.ui.status = format!(
-            "Видео: {}; отправлено {sent} Agent",
-            match control {
-                fleet::protocol::VideoControl::Start => "Start",
-                fleet::protocol::VideoControl::Pause => "Pause",
-                fleet::protocol::VideoControl::Resume => "Resume",
-                fleet::protocol::VideoControl::Stop => "Stop",
-                fleet::protocol::VideoControl::Restart => "Restart",
-                fleet::protocol::VideoControl::SetMuted(true) => "Mute",
-                fleet::protocol::VideoControl::SetMuted(false) => "Unmute",
-                fleet::protocol::VideoControl::Seek(_) => "Seek",
+        match self.submit_show(crate::application::commands::ShowCommand::VideoControl {
+            agent_id: agent_id.map(str::to_string),
+            control,
+        }) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message.clone();
+                Err(error.message)
             }
-        );
-        Ok(())
+            _ => {
+                self.ui.status = format!("Видео: {:?}; команда отправлена", control);
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn fleet_video_seek(
@@ -2289,121 +1987,27 @@ impl App {
         agent_id: Option<&str>,
     ) -> Result<(), String> {
         if !position.is_finite() || position < 0.0 || position > 86_400.0 {
-            jlog!(
-                "[FleetController] VIDEO_SEEK_PLAN_REJECTED position={position} reason=invalid_position individual={}",
-                agent_id.is_some()
-            );
             return Err("Видео: некорректная позиция перемотки".into());
         }
-        let context = self.show_service.active().map(|active| {
-            (
-                active.material.name.clone(),
-                active.material.sha256.clone(),
-                active.group_id,
-            )
-        });
-        let control = fleet::protocol::VideoControl::Seek(position);
-        let mut next = || next_presentation_id();
-        let plan = self
-            .show_service
-            .video_control(agent_id, control, &mut next)
-            .map_err(|error| {
-            if let Some((material, sha, show)) = context.as_ref() {
-                jlog!(
-                    "[FleetController] VIDEO_SEEK_PLAN_REJECTED position={position:.3} material={material} sha={} show={show} individual={} reason={error}",
-                    &sha[..sha.len().min(12)],
-                    agent_id.is_some()
-                );
-            } else {
-                jlog!(
-                    "[FleetController] VIDEO_SEEK_PLAN_REJECTED position={position:.3} reason={error} individual={}",
-                    agent_id.is_some()
-                );
+        match self.submit_show(crate::application::commands::ShowCommand::VideoControl {
+            agent_id: agent_id.map(str::to_string),
+            control: fleet::protocol::VideoControl::Seek(position),
+        }) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message.clone();
+                Err(error.message)
             }
-            self.ui.status = error.clone();
-            error
-        })?;
-        let planned = plan.video.len();
-        let failed = self.dispatch_navigation_plan(plan);
-        let sent = planned.saturating_sub(failed);
-        if planned == 0 || sent == 0 {
-            let error = if planned == 0 {
-                "Видео: перемотка недоступна: нет получателей".to_string()
-            } else {
-                format!(
-                    "Видео: перемотка не отправлена ни одному Agent (ошибок: {failed})"
-                )
-            };
-            self.ui.status = error.clone();
-            jlog!(
-                "[FleetController] VIDEO_SEEK_FAILED position={position:.3} planned={planned} failed={failed} individual={}",
-                agent_id.is_some()
-            );
-            return Err(error);
+            _ => {
+                self.ui.status = format!("Видео: перемотка {position:.3} отправлена");
+                Ok(())
+            }
         }
-        self.ui.status = format!(
-            "Видео: перемотка на {position:.1} с; принято к отправке {sent} Agent"
-        );
-        jlog!(
-            "[FleetController] VIDEO_SEEK position={position:.3} planned={planned} sent={sent} failed={failed} individual={}",
-            agent_id.is_some()
-        );
-        Ok(())
     }
 
-    fn dispatch_close_targets(&mut self, targets: Vec<show_coordinator::SlideCommand>, now: Instant) -> CloseDispatch {
-        let mut result = CloseDispatch::default();
-        for target in targets {
-            let current = self.fleet.registry.get(&target.agent_id).map(|record| record.session_id);
-            if current != Some(target.session_id) {
-                result.failed += 1;
-                jlog!(
-                    "[FleetController] STALE_CLOSE_DROPPED agent={} session={} current={current:?} show={}",
-                    target.agent_id,
-                    target.session_id,
-                    target.show_id
-                );
-                continue;
-            }
-            let operation_id = if target.operation_id == 0 { next_presentation_id() } else { target.operation_id };
-            let sent = self.fleet.controller.handle.as_ref().map_or_else(
-                || Err("Fleet-сервер не запущен".to_string()),
-                |handle| handle.close_presentation(
-                    vec![(target.agent_id.clone(), target.session_id)],
-                    operation_id,
-                    target.show_id,
-                ),
-            );
-            match sent {
-                Ok(()) => {
-                    result.sent += 1;
-                    result.agents.insert(target.agent_id.clone());
-                    self.fleet.controller.pending_presentations.insert((target.agent_id.clone(), operation_id), fleet::PendingPresentation {
-                        session_id: target.session_id,
-                        operation_id,
-                        show_id: target.show_id,
-                        kind: fleet::PendingPresentationKind::Close,
-                        accepted: false,
-                        ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
-                        result_deadline: now + PRESENTATION_CLOSE_TIMEOUT,
-                        error: None,
-                    });
-                }
-                Err(error) => {
-                    result.failed += 1;
-                    // Автоматическое закрытие retired-показа допускает
-                    // ограниченный повтор; ручное закрытие можно повторить
-                    // отдельной командой.
-                    self.show_service.on_retired_close_failed(&target, now);
-                    jlog!("[FleetController] PRESENTATION_CLOSE_FAILED agent={} show={} reason={error}", target.agent_id, target.show_id);
-                }
-            }
-        }
-        result
-    }
+
 
     pub(crate) fn fleet_close_presentations(&mut self) -> bool {
-        if self.show_service.active().is_none() && self.show_service.retired().next().is_none() {
+        if self.show.active().is_none() && self.show.retired().next().is_none() {
             if self.operator_runtime.has_backend()
                 || self.operator_runtime.material.is_some()
                 || self.operator_runtime.is_closing()
@@ -2417,62 +2021,43 @@ impl App {
             return true;
         }
         let scene_scope = self.scene_scope();
-        let closing_group = self.show_service.active().map(|active| active.group_id);
-        let transaction = self.show_service.begin_transaction();
-        let plan = self.show_service.close_active();
-        if let Err(error) = self.fleet_recovery_save_critical(true) {
-            // Ни local Close, ни команды Agent не отправлены: старая группа
-            // остаётся рабочей, а сохранённое состояние — прежним.
-            self.show_service.rollback(transaction);
-            self.recovery_cancel_pending();
-            let _ = self.fleet_recovery_save_critical(false);
-            self.ui.status = format!(
-                "Завершение мероприятия отменено: не удалось сохранить состояние ({error}); группа продолжает работу"
-            );
-            jlog!("[FleetController] CLOSE_ABORTED reason=state_save {error}");
-            return false;
+        let saved = self.fleet_recovery_snapshot(true).map(std::sync::Arc::new);
+        match self.submit_show(crate::application::commands::ShowCommand::Close { saved }) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.recovery_set_chairman_hint(None);
+                self.ui.status =
+                    "Закрытие группы отправлено; неподтверждённые показы сохранены в списке".into();
+                if self.ppt.closing.is_some() {
+                    self.ui.status.push_str("; PowerPoint оператора закрывается");
+                }
+                let background = self.scene_state(SceneKind::Background);
+                self.scene_record_intent(background, scene_scope);
+                true
+            }
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = format!(
+                    "Завершение мероприятия отменено: {}; группа продолжает работу",
+                    error.message
+                );
+                jlog!(
+                    "[FleetController] CLOSE_ABORTED reason=runtime code={} message={}",
+                    error.code,
+                    error.message
+                );
+                false
+            }
+            other => {
+                self.ui.status = format!("Закрытие не подтверждено runtime: {other:?}");
+                false
+            }
         }
-        self.show_service.commit(transaction);
-        // Локальный движок закрывается только после подтверждённой durable
-        // записи. Ошибка записи выше сохраняет прежнюю группу и не трогает
-        // операторский runtime.
-        if let Some(group_id) = closing_group {
-            self.operator_runtime_close_for_group(group_id);
-        }
-        self.recovery_set_chairman_hint(None);
-        let now = Instant::now();
-        let dispatch = self.dispatch_close_targets(plan.close, now);
-        self.ui.status = if dispatch.failed == 0 {
-            format!(
-                "Закрытие группы отправлено: {} Agent{}; локальное закрытие: {}; неподтверждённые показы сохранены в списке",
-                dispatch.agents.len(),
-                dispatch.details(),
-                if plan.close_local { "да" } else { "нет" }
-            )
-        } else {
-            format!(
-                "Закрытие группы: {} Agent{}; ошибок очереди: {}; повтор доступен",
-                dispatch.agents.len(),
-                dispatch.details(),
-                dispatch.failed
-            )
-        };
-        if self.ppt.closing.is_some() {
-            self.ui.status.push_str("; PowerPoint оператора закрывается");
-        }
-        // Close сам оставляет Agent на фоне. Фиксируем намерение только для
-        // участников завершённого мероприятия, чтобы reconnect не запустил
-        // сцену на постороннем устройстве.
-        let background = self.scene_state(SceneKind::Background);
-        self.scene_record_intent(background, scene_scope);
-        true
     }
 
     /// 7.6.3: освободить мероприятие, не ожидая зависших Agent. Перед
     /// отправкой Close состояние завершается на диске; при ошибке сохранения
     /// принудительное завершение отменяется и группа остаётся рабочей.
     pub(crate) fn fleet_force_finish_presentations(&mut self) -> bool {
-        let Some(active) = self.show_service.active() else {
+        let Some(active) = self.show.active() else {
             self.ui.status = "Нет активного мероприятия для принудительного завершения".into();
             return true;
         };
@@ -2481,37 +2066,32 @@ impl App {
             return false;
         }
         let group_id = active.group_id;
-        let transaction = self.show_service.begin_transaction();
-        let plan = self.show_service.force_finish_active();
-        let pending_runtime = self.show_service.retired().count();
-        if let Err(error) = self.fleet_recovery_save_critical(true) {
-            self.show_service.rollback(transaction);
-            self.recovery_cancel_pending();
-            let _ = self.fleet_recovery_save_critical(true);
-            self.ui.status = format!(
-                "Принудительное завершение отменено: не удалось сохранить состояние ({error}); мероприятие продолжает закрываться"
-            );
-            jlog!("[FleetController] FORCE_FINISH_ABORTED reason=state_save {error}");
-            return false;
+        let saved = self.fleet_recovery_snapshot(true).map(std::sync::Arc::new);
+        match self.submit_show(crate::application::commands::ShowCommand::ForceFinish { saved }) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.recovery_set_chairman_hint(None);
+                self.ui.status =
+                    "Мероприятие принудительно завершено; окна закрываются".into();
+                jlog!("[FleetController] FORCE_FINISH group={group_id} runtime=accepted");
+                true
+            }
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = format!(
+                    "Принудительное завершение отменено: {}; мероприятие продолжает закрываться",
+                    error.message
+                );
+                jlog!(
+                    "[FleetController] FORCE_FINISH_ABORTED reason=runtime code={} message={}",
+                    error.code,
+                    error.message
+                );
+                false
+            }
+            other => {
+                self.ui.status = format!("Принудительное завершение не подтверждено: {other:?}");
+                false
+            }
         }
-        self.show_service.commit(transaction);
-        self.recovery_set_chairman_hint(None);
-        self.operator_runtime_close_for_group(group_id);
-        let now = Instant::now();
-        let dispatch = self.dispatch_close_targets(plan.close, now);
-        self.ui.status = format!(
-            "Мероприятие принудительно завершено; окна закрываются: {} Agent{}; ожидают подтверждения: {pending_runtime}; ошибок очереди: {}",
-            dispatch.agents.len(),
-            dispatch.details(),
-            dispatch.failed
-        );
-        jlog!(
-            "[FleetController] FORCE_FINISH group={group_id} agents={} sent={} pending={pending_runtime} failed={}",
-            dispatch.agents.len(),
-            dispatch.sent,
-            dispatch.failed
-        );
-        true
     }
 
     /// Закрыть локальный runtime, принадлежащий именно активной группе.
@@ -2530,12 +2110,12 @@ impl App {
     /// Команда клавиатуры управляет группой, только если локальный показ не
     /// является независимым посторонним материалом.
     pub(crate) fn fleet_group_takes_input(&self) -> bool {
-        self.show_service.active().is_some() && self.session.show.is_none()
+        self.show.active().is_some() && self.session.show.is_none()
     }
 
     /// Закрытие локального участника подтверждено COM-событием.
     pub(crate) fn active_material_item_id(&self) -> Option<u64> {
-        let active = self.show_service.active()?;
+        let active = self.show.active()?;
         // SHA-256 определяет содержимое, но не запись списка. Конкретный id
         // сохраняется при запуске группы/восстановлении, и проверяется по
         // точной записи i:<id>, а не поиском среди одинаковых SHA-256.
@@ -2567,7 +2147,7 @@ impl App {
             return Err("Agent не поддерживает показ изображений слайдов".into());
         }
         if active {
-            let group_kind = self.show_service.active().and_then(|group| group.kind);
+            let group_kind = self.show.active().and_then(|group| group.kind);
             if mode == crate::material::DisplayMode::Raster && !mode.applies_to(group_kind) {
                 return Err("Raster доступен только для PowerPoint".into());
             }
@@ -2579,13 +2159,30 @@ impl App {
             } else {
                 None
             };
-            self.show_service
-                .request_display_mode(agent_id, mode, Instant::now())?;
+            match self.submit_show(crate::application::commands::ShowCommand::SetDisplayMode {
+                agent_id: agent_id.into(),
+                mode,
+                active: true,
+            }) {
+                crate::application::commands::CommandReply::Rejected(error) => {
+                    return Err(error.message);
+                }
+                _ => {}
+            }
             if let Some(item_id) = raster_item {
                 self.raster_prepare_item(item_id);
             }
         } else {
-            self.show_service.set_next_display_mode(agent_id, mode);
+            match self.submit_show(crate::application::commands::ShowCommand::SetDisplayMode {
+                agent_id: agent_id.into(),
+                mode,
+                active: false,
+            }) {
+                crate::application::commands::CommandReply::Rejected(error) => {
+                    return Err(error.message);
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -2606,9 +2203,6 @@ impl App {
                 } else {
                     format!("Режим следующего запуска: {}", mode.label())
                 };
-                // Явный выбор оператора сохраняется и для следующей
-                // презентации; автоматические переходы сюда не попадают.
-                self.show_service.set_next_display_mode(agent_id, mode);
                 jlog!(
                     "[FleetController] DISPLAY_MODE agent={agent_id} mode={mode:?} active={active}"
                 );
@@ -2621,7 +2215,7 @@ impl App {
     }
 
     pub(crate) fn apply_bulk_display_mode(&mut self, mode: crate::material::DisplayMode) {
-        let ids: Vec<String> = self.show_service.selected_targets().iter().cloned().collect();
+        let ids: Vec<String> = self.show.selected_targets().iter().cloned().collect();
         if ids.is_empty() {
             self.ui.status = "Выберите устройства для режима показа".into();
             return;
@@ -2629,7 +2223,7 @@ impl App {
         let (mut active_count, mut next_count, mut failed) = (0usize, 0usize, 0usize);
         let mut last_error = String::new();
         for agent_id in ids {
-            let active = self.show_service.active().is_some_and(|group| {
+            let active = self.show.active().is_some_and(|group| {
                 group.participants.contains_key(&agent_id)
             });
             match self.set_agent_display_mode(&agent_id, mode, active) {
@@ -2657,320 +2251,20 @@ impl App {
 
     /// Переходный адаптер: GUI передаёт show-событие прикладному владельцу,
     /// исполняет возвращённые планы и обновляет только визуальный status.
-    fn apply_show_event(
-        &mut self,
-        event: &fleet::FleetEvent,
-    ) -> crate::application::show::ShowEventOutcome {
-        let mut next = || next_presentation_id();
-        let mut outcome = self.show_service.handle_fleet_event(
-            event,
-            &self.fleet.registry,
-            Instant::now(),
-            &mut next,
-        );
-        for plan in outcome.plans.drain(..) {
-            self.dispatch_navigation_plan(plan);
-        }
-        if let Some(error) = outcome.error.clone() {
-            self.ui.status = error;
-        } else if let Some(notice) = outcome.notice.clone() {
-            self.ui.status = notice;
-        }
-        outcome
-    }
 
-    pub(crate) fn dispatch_navigation_plan(
-        &mut self,
-        plan: show_coordinator::NavigationPlan
-    ) -> usize {
-        if self.ppt.closing.is_some() {
-            let blocked = plan.video.len();
-            if let Some(notice) = plan.notice {
-                self.ui.status = notice;
-            }
-            return blocked;
-        }
-        let show_coordinator::NavigationPlan {
-            commands,
-            native_actions,
-            media,
-            open,
-            transition_open,
-            close,
-            video,
-            notice,
-        } = plan;
-        let now = Instant::now();
-        if let Some(notice) = notice {
-            self.ui.status = notice;
-        }
-        let close_dispatch = self.dispatch_close_targets(close, now);
-        for command in open {
-            self.dispatch_recovery_open(command, now);
-        }
-        for command in transition_open {
-            self.dispatch_transition_open(command, now);
-        }
 
-        let view = self.navigation_dispatch_view();
-        let handle = self.fleet.controller.handle.clone();
-        let sink = handle
-            .as_deref()
-            .map(|handle| handle as &dyn crate::application::show_dispatch::FleetCommandSink);
-        let mut raster = AppRasterDispatch { app: self };
-        let dispatch = crate::application::show_dispatch::execute_actions(
-            &media,
-            &native_actions,
-            &video,
-            &commands,
-            &view,
-            sink,
-            &mut raster,
-        );
-        drop(raster);
 
-        for failure in &dispatch.failures {
-            if failure.video_failure {
-                self.show_service.video_command_failed_at(
-                    &failure.agent_id,
-                    failure.operation_id,
-                    failure.error.clone(),
-                );
-            }
-            jlog!(
-                "[FleetController] DISPATCH_{} agent={} operation={} show={} error={}",
-                failure.kind.to_ascii_uppercase(),
-                failure.agent_id,
-                failure.operation_id,
-                failure.show_id,
-                failure.error
-            );
-        }
-        let failed = close_dispatch.failed + dispatch.failed();
-        if failed > 0 {
-            self.ui.status = format!(
-                "не удалось отправить команд {failed} получателям (stale={}, offline={}, invalid={}, error={})",
-                dispatch.stale_session,
-                dispatch.no_connection,
-                dispatch.invalid,
-                dispatch.failures.len()
-            );
-        }
-        failed
-    }
 
-    fn navigation_dispatch_view(&self) -> crate::application::show_dispatch::DispatchView {
-        use crate::application::show_dispatch::{DispatchParticipant, DispatchView};
-        let active = self.show_service.active();
-        let participants = active
-            .map(|active| {
-                active
-                    .participants
-                    .values()
-                    .map(|participant| DispatchParticipant {
-                        agent_id: participant.agent_id.clone(),
-                        display_mode: participant.display_mode,
-                        animation_sync: participant.animation_sync,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let sessions = self
-            .fleet
-            .registry
-            .agents()
-            .iter()
-            .map(|record| (record.agent_id.clone(), record.session_id))
-            .collect();
-        DispatchView {
-            ppt_closing: self.ppt.closing.is_some(),
-            powerpoint: active.is_some_and(|active| {
-                active.kind == Some(crate::material::MaterialKind::PowerPoint)
-            }),
-            participants,
-            sessions,
-        }
-    }
 
-    fn dispatch_recovery_open(&mut self, command: show_coordinator::OpenCommand, now: Instant) {
-        if !self.show_service.recovery_action_current(&command) {
-            return;
-        }
-        let kind = crate::material::MaterialKind::from_name(&command.file.name);
-        let cap_ok = |record: &AgentRecord| {
-            record.state == AgentConnectionState::Online
-                && record.session_id == command.session_id
-                && if command.display_mode == crate::material::DisplayMode::Raster {
-                    record.capabilities.supports_raster_show()
-                } else {
-                    kind.is_some_and(|kind| record.capabilities.supports_remote_show(kind))
-                }
-        };
-        let capable = self.fleet.registry.get(&command.agent_id).is_some_and(cap_ok);
-        let result = if !capable {
-            Err("Agent не поддерживает восстановление этого формата или сессия изменилась".to_string())
-        } else if let Some(handle) = &self.fleet.controller.handle {
-            if command.display_mode == crate::material::DisplayMode::Raster {
-                let slide = command.slide.unwrap_or(1).max(1);
-                // Перед OpenRaster заново проверяем именно этот PNG через
-                // существующий Transfer: Ready после вытеснения не гарантия.
-                self.recheck_active_raster(&command.agent_id, slide);
-                let total = command
-                    .total_slides
-                    .or_else(|| {
-                        self.active_material_item_id()
-                            .and_then(|id| self.session.items.iter().find(|item| item.id == id))
-                            .map(|item| u32::try_from(item.pages).unwrap_or(1).max(1))
-                    })
-                    .unwrap_or(1)
-                    .max(1);
-                handle.open_raster_presentation(
-                    vec![(command.agent_id.clone(), command.session_id)],
-                    command.operation_id,
-                    command.show_id,
-                    command.file.clone(),
-                    slide,
-                    total,
-                    crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                    crate::fleet::raster::RASTER_EXPORT_VERSION,
-                )
-            } else {
-                handle.open_presentation(
-                    vec![(command.agent_id.clone(), command.session_id)],
-                    command.operation_id,
-                    command.show_id,
-                    command.file.clone(),
-                )
-            }
-        } else {
-            Err("Fleet-сервер не запущен".to_string())
-        };
-        match result {
-            Ok(()) => {
-                self.fleet.controller.pending_presentations.insert((command.agent_id.clone(), command.operation_id), fleet::PendingPresentation {
-                    session_id: command.session_id,
-                    operation_id: command.operation_id,
-                    show_id: command.show_id,
-                    kind: fleet::PendingPresentationKind::Open,
-                    accepted: false,
-                    ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
-                    result_deadline: now + PRESENTATION_OPEN_TIMEOUT + if command.display_mode == crate::material::DisplayMode::Raster {
-                        Duration::from_secs(90)
-                    } else {
-                        Duration::ZERO
-                    },
-                    error: None,
-                });
-                jlog!("[FleetController] RECOVERY_OPEN agent={} session={} show={} operation={} mode={:?} slide={:?} sha={}", command.agent_id, command.session_id, command.show_id, command.operation_id, command.display_mode, command.slide, command.file.sha256);
-            }
-            Err(error) => {
-                self.show_service.recovery_open_failed(
-                    &command.agent_id,
-                    command.session_id,
-                    command.show_id,
-                    command.operation_id,
-                    error.clone(),
-                );
-                jlog!("[FleetController] RECOVERY_OPEN_FAILED agent={} reason={error}", command.agent_id);
-            }
-        }
-    }
 
-    fn dispatch_transition_open(&mut self, command: show_coordinator::OpenCommand, now: Instant) {
-        let Some(handle) = self.fleet.controller.handle.as_ref() else {
-            self.show_service
-                .transition_failed(&command.agent_id, "Fleet-сервер не запущен".into());
-            return;
-        };
-        let record = self.fleet.registry.get(&command.agent_id);
-        let session_ok = record.is_some_and(|record| {
-            record.state == AgentConnectionState::Online && record.session_id == command.session_id
-        });
-        if !session_ok {
-            self.show_service.transition_failed(
-                &command.agent_id,
-                "Сессия Agent изменилась до открытия нового runtime".into(),
-            );
-            return;
-        }
-        if command.display_mode == crate::material::DisplayMode::Raster
-            && !record.is_some_and(|record| record.capabilities.supports_raster_show())
-        {
-            self.show_service.transition_failed(
-                &command.agent_id,
-                "Agent не поддерживает RasterRuntime".into(),
-            );
-            return;
-        }
-        let result = if command.display_mode == crate::material::DisplayMode::Raster {
-            let slide = command.slide.unwrap_or(1).max(1);
-            self.recheck_active_raster(&command.agent_id, slide);
-            let total = command
-                .total_slides
-                .or_else(|| {
-                    self.active_material_item_id()
-                        .and_then(|id| self.session.items.iter().find(|item| item.id == id))
-                        .map(|item| u32::try_from(item.pages).unwrap_or(1).max(1))
-                })
-                .unwrap_or(1)
-                .max(1);
-            handle.open_raster_presentation(
-                vec![(command.agent_id.clone(), command.session_id)],
-                command.operation_id,
-                command.show_id,
-                command.file.clone(),
-                slide,
-                total,
-                crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                crate::fleet::raster::RASTER_EXPORT_VERSION,
-            )
-        } else {
-            handle.open_presentation(
-                vec![(command.agent_id.clone(), command.session_id)],
-                command.operation_id,
-                command.show_id,
-                command.file.clone(),
-            )
-        };
-        match result {
-            Ok(()) => {
-                self.fleet.controller.pending_presentations.insert(
-                    (command.agent_id.clone(), command.operation_id),
-                    fleet::PendingPresentation {
-                        session_id: command.session_id,
-                        operation_id: command.operation_id,
-                        show_id: command.show_id,
-                        kind: fleet::PendingPresentationKind::Open,
-                        accepted: false,
-                        ack_deadline: now + PRESENTATION_ACK_TIMEOUT,
-                        result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
-                        error: None,
-                    },
-                );
-                jlog!(
-                    "[FleetController] DISPLAY_OPEN agent={} session={} show={} operation={} mode={:?} slide={:?}",
-                    command.agent_id,
-                    command.session_id,
-                    command.show_id,
-                    command.operation_id,
-                    command.display_mode,
-                    command.slide
-                );
-            }
-            Err(error) => {
-                self.show_service.transition_failed(&command.agent_id, error.clone());
-                jlog!(
-                    "[FleetController] DISPLAY_OPEN_FAILED agent={} reason={error}",
-                    command.agent_id
-                );
-            }
-        }
-    }
+
+
+
 
     /// Проверить готовность нового режима и начать управляемое закрытие
     /// прежнего runtime. Ошибка одного Agent не блокирует остальных.
     fn fleet_display_transition_tick(&mut self) {
-        let Some(active) = self.show_service.active() else { return };
+        let Some(active) = self.show.active() else { return };
         if active.closing {
             return;
         }
@@ -2987,9 +2281,11 @@ impl App {
                 .map(|participant| participant.agent_id.clone())
                 .collect();
             for agent_id in ids {
-                self.show_service.transition_failed(
-                    &agent_id,
-                    "Материал текущего показа не найден в списке Controller".into(),
+                self.submit_show(
+                    crate::application::commands::ShowCommand::TransitionFailed {
+                        agent_id,
+                        error: "Материал текущего показа не найден в списке Controller".into(),
+                    },
                 );
             }
             return;
@@ -3074,60 +2370,29 @@ impl App {
             }
         }
         for (agent_id, error) in failures {
-            self.show_service.transition_failed(&agent_id, error);
+            self.submit_show(
+                crate::application::commands::ShowCommand::TransitionFailed {
+                    agent_id,
+                    error,
+                },
+            );
         }
         for agent_id in idle {
-            let mut next = || next_presentation_id();
-            match self
-                .show_service
-                .transition_open_plan(&agent_id, Instant::now(), &mut next)
-            {
-                Ok(Some(plan)) => {
-                    self.dispatch_navigation_plan(plan);
-                }
-                Ok(None) => {}
-                Err(error) => self.show_service.transition_failed(&agent_id, error),
-            }
+            self.submit_show(
+                crate::application::commands::ShowCommand::TransitionOpen { agent_id },
+            );
         }
         for agent_id in ready {
-            let mut next = || next_presentation_id();
-            match self
-                .show_service
-                .transition_close_command(&agent_id, Instant::now(), &mut next)
-            {
-                Ok(Some(command)) => {
-                    let result = self.fleet.controller.handle.as_ref().map_or_else(
-                        || Err("Fleet-сервер не запущен".to_string()),
-                        |handle| {
-                            handle.close_presentation(
-                                vec![(command.agent_id.clone(), command.session_id)],
-                                command.operation_id,
-                                command.show_id,
-                            )
-                        },
-                    );
-                    if let Err(error) = result {
-                        self.show_service.transition_close_failed(&agent_id, error.clone());
-                        jlog!(
-                            "[FleetController] DISPLAY_CLOSE_FAILED agent={agent_id} reason={error}"
-                        );
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.show_service.transition_close_failed(&agent_id, error.clone());
-                    jlog!(
-                        "[FleetController] DISPLAY_CLOSE_FAILED agent={agent_id} reason={error}"
-                    );
-                }
-            }
+            self.submit_show(
+                crate::application::commands::ShowCommand::TransitionClose { agent_id },
+            );
         }
     }
 
     /// Один проверяемый COM-переход локального участника за раз. Новая цель
     /// остаётся в координаторе и отправляется после GotoCompleted предыдущей.
     fn scene_scope(&self) -> Vec<(String, u64)> {
-        if let Some(active) = self.show_service.active() {
+        if let Some(active) = self.show.active() {
             // Область действия фиксируется по участникам мероприятия, а не
             // по следующему выбору устройств. Офлайн-участник остаётся в
             // наборе и получит актуальную сцену после reconnect.
@@ -3147,7 +2412,7 @@ impl App {
             return targets;
         }
         let targets = self
-            .show_service
+            .show
             .selected_targets()
             .iter()
             .map(|agent_id| {
@@ -3168,10 +2433,10 @@ impl App {
 
     /// Новый материал получает приоритет только на своих устройствах;
     /// сцена на остальных участниках сохраняется.
-    fn scene_material_started(&mut self, seeds: &[show_coordinator::ParticipantSeed]) {
-        let ids: std::collections::HashSet<&str> = seeds
+    pub(crate) fn scene_material_started(&mut self, agents: &[(String, u64)]) {
+        let ids: std::collections::HashSet<&str> = agents
             .iter()
-            .map(|seed| seed.agent_id.as_str())
+            .map(|(agent_id, _)| agent_id.as_str())
             .filter(|id| *id != show_coordinator::LOCAL_TARGET)
             .collect();
         let Some(remote) = self.remote_scene.as_mut() else {
@@ -3299,7 +2564,7 @@ impl App {
         }
         // Материал имеет приоритет только для своих участников. Сцена на
         // остальных устройствах должна восстанавливаться независимо.
-        if self.show_service.active().is_some_and(|active| {
+        if self.show.active().is_some_and(|active| {
             active.participants.contains_key(agent_id)
         }) {
             return;
@@ -3511,7 +2776,7 @@ impl App {
         // очистить active, и повторный выбор устройств дал бы другую группу.
         let scope = self.scene_scope();
         if self
-            .show_service
+            .show
             .active()
             .is_some_and(|active| !active.closing)
             && !self.fleet_close_presentations()
@@ -3553,8 +2818,8 @@ impl App {
     }
 
     pub(crate) fn scene_close(&mut self) {
-        if self.show_service.active().is_some()
-            || self.show_service.retired().next().is_some()
+        if self.show.active().is_some()
+            || self.show.retired().next().is_some()
         {
             self.fleet_close_presentations();
             return;
@@ -3575,35 +2840,17 @@ impl App {
             self.ui.status = "PowerPoint оператора закрывается".into();
             return false;
         }
-        let now = Instant::now();
-        let mut next = || next_presentation_id();
-        jlog!(
-            "[FleetController] NATIVE_NAV_ACTION_REQUESTED action={action:?} source=controller"
-        );
-        match self.show_service.native_action(action, now, &mut next) {
-            Ok(plan) => {
-                let native = !plan.native_actions.is_empty();
-                if let Some(notice) = &plan.notice {
-                    self.ui.status = notice.clone();
-                } else {
-                    self.ui.status.clear();
-                }
-                let failed = self.dispatch_navigation_plan(plan);
-                if failed > 0 {
-                    self.ui.status = format!(
-                        "Native-действие: не отправлено {failed} получателям"
-                    );
-                }
-                jlog!(
-                    "[FleetController] NATIVE_NAV_ACTION_ROUTED action={action:?} native={native} failed={failed} elapsed_us={}",
-                    now.elapsed().as_micros()
-                );
-                native
-            }
-            Err(error) => {
-                self.ui.status = error;
+        let native = self
+            .show
+            .active()
+            .and_then(|active| active.kind)
+            == Some(crate::material::MaterialKind::PowerPoint);
+        match self.submit_show(crate::application::commands::ShowCommand::NativeAction(action)) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
                 false
             }
+            _ => native,
         }
     }
 
@@ -3612,14 +2859,11 @@ impl App {
             self.ui.status = "PowerPoint оператора закрывается".into();
             return;
         }
-        let now = Instant::now();
-        let mut next = || next_presentation_id();
-        match self.show_service.next(now, &mut next) {
-            Ok(plan) => {
-                self.ui.status.clear();
-                self.dispatch_navigation_plan(plan);
+        match self.submit_show(crate::application::commands::ShowCommand::Next) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
             }
-            Err(error) => self.ui.status = error,
+            _ => self.ui.status.clear(),
         }
     }
 
@@ -3628,14 +2872,11 @@ impl App {
             self.ui.status = "PowerPoint оператора закрывается".into();
             return;
         }
-        let now = Instant::now();
-        let mut next = || next_presentation_id();
-        match self.show_service.prev(now, &mut next) {
-            Ok(plan) => {
-                self.ui.status.clear();
-                self.dispatch_navigation_plan(plan);
+        match self.submit_show(crate::application::commands::ShowCommand::Previous) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
             }
-            Err(error) => self.ui.status = error,
+            _ => self.ui.status.clear(),
         }
     }
 
@@ -3647,7 +2888,7 @@ impl App {
     /// отдельного operator runtime.
     pub(crate) fn presentation_prev(&mut self) {
         if self
-            .show_service
+            .show
             .active()
             .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Video))
         {
@@ -3655,14 +2896,14 @@ impl App {
                 self.ui.status = "Видео: перемотка пока недоступна".into();
             }
         } else if self
-            .show_service
+            .show
             .active()
             .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::PowerPoint))
         {
             if self.show_native_action(crate::fleet::protocol::NativeAction::Previous) {
                 self.operator_runtime_native_action(crate::ppt::NavAction::Previous);
             }
-        } else if self.show_service.active().is_some() {
+        } else if self.show.active().is_some() {
             self.show_prev();
         } else if self.operator_runtime.standalone {
             if self
@@ -3683,7 +2924,7 @@ impl App {
     /// Единая маршрутизация шага вперёд для кнопок и клавиатуры.
     pub(crate) fn presentation_next(&mut self) {
         if self
-            .show_service
+            .show
             .active()
             .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Video))
         {
@@ -3691,14 +2932,14 @@ impl App {
                 self.ui.status = "Видео: перемотка пока недоступна".into();
             }
         } else if self
-            .show_service
+            .show
             .active()
             .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::PowerPoint))
         {
             if self.show_native_action(crate::fleet::protocol::NativeAction::Next) {
                 self.operator_runtime_native_action(crate::ppt::NavAction::Next);
             }
-        } else if self.show_service.active().is_some() {
+        } else if self.show.active().is_some() {
             self.show_next();
         } else if self.operator_runtime.standalone {
             if self
@@ -3734,28 +2975,27 @@ impl App {
         control: crate::fleet::protocol::MediaControl
     ) {
         let Some(slide) = self
-            .show_service
+            .show
             .active()
             .and_then(|active| active.target_slide.index())
         else {
             self.ui.status = "Нет активного слайда для управления медиа".into();
             return;
         };
-        let mut next = || next_presentation_id();
-        match self
-            .show_service
-            .media_control(slide, shape_id, control, &mut next)
-        {
-            Ok(plan) => {
-                self.ui.status.clear();
-                self.dispatch_navigation_plan(plan);
+        match self.submit_show(crate::application::commands::ShowCommand::MediaControl {
+            slide,
+            shape_id,
+            control,
+        }) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
             }
-            Err(error) => self.ui.status = error,
+            _ => self.ui.status.clear(),
         }
     }
 
     pub(crate) fn show_go_to(&mut self, number: u32) {
-        if self.show_service.active().is_none() && self.operator_runtime.standalone {
+        if self.show.active().is_none() && self.operator_runtime.standalone {
             if !self.operator_runtime_standalone_go_to(number) {
                 self.ui.status = "Переход вне доступного диапазона".into();
             }
@@ -3765,21 +3005,18 @@ impl App {
             self.ui.status = "PowerPoint оператора закрывается".into();
             return;
         }
-        let now = Instant::now();
-        let mut next = || next_presentation_id();
-        match self.show_service.go_to(number, now, &mut next) {
-            Ok(plan) => {
-                self.ui.status.clear();
-                self.dispatch_navigation_plan(plan);
+        match self.submit_show(crate::application::commands::ShowCommand::GoToSlide(number)) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
             }
-            Err(error) => self.ui.status = error,
+            _ => self.ui.status.clear(),
         }
     }
 
     /// End: последний слайд известного размера группы. При неизвестном
     /// количестве слайдов переход не выдумывается.
     pub(crate) fn show_go_to_last(&mut self) {
-        if self.show_service.active().is_none() && self.operator_runtime.standalone {
+        if self.show.active().is_none() && self.operator_runtime.standalone {
             if let Some(total) = self.operator_runtime_local_position().and_then(|p| p.total) {
                 self.operator_runtime_standalone_go_to(total);
             }
@@ -3789,7 +3026,7 @@ impl App {
             self.ui.status = "PowerPoint оператора закрывается".into();
             return;
         }
-        let Some(active) = self.show_service.active() else {
+        let Some(active) = self.show.active() else {
             self.ui.status = "Нет активной группы показа".into();
             return;
         };
@@ -3806,45 +3043,33 @@ impl App {
     }
 
     pub(crate) fn show_synchronize(&mut self) {
-        let now = Instant::now();
-        let mut next = || next_presentation_id();
-        match self.show_service.synchronize(now, &mut next) {
-            Ok(plan) => {
-                let count = plan.commands.len();
-                let notice = plan.notice.clone();
-                self.dispatch_navigation_plan(plan);
-                if notice.is_none() {
-                    self.ui.status = if count == 0 {
-                        "Синхронизация: все доступные участники уже на целевой позиции".into()
-                    } else {
-                        format!("Синхронизация: отправлено корректирующих команд {count}")
-                    };
-                }
-                self.fleet_recovery_tick();
+        let corrections = self.show.sync_correction_count();
+        match self.submit_show(crate::application::commands::ShowCommand::Synchronize) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
             }
-            Err(error) => self.ui.status = error,
+            _ => {
+                self.ui.status = if corrections == 0 {
+                    "Синхронизация: все доступные участники уже на целевой позиции".into()
+                } else {
+                    format!("Синхронизация: отправлено корректирующих команд {corrections}")
+                };
+            }
         }
     }
 
     pub(crate) fn show_assign_chairman(&mut self, agent_id: &str) {
-        let now = Instant::now();
-        match self.show_service.begin_chairman_transfer(agent_id, now) {
-            Ok(false) => {
-                self.ui.status = if matches!(
-                    self.show_service.control_source(),
-                    crate::show_coordinator::ControlSource::Chairman(_)
-                ) {
-                    "Это устройство уже управляет показом как председатель".into()
-                } else {
-                    "Подготовка этого устройства уже идёт".into()
-                };
+        match self.submit_show(crate::application::commands::ShowCommand::SetChairman(
+            agent_id.into(),
+        )) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = format!("Нельзя назначить председателя: {}", error.message);
             }
-            Ok(true) => {
+            _ => {
                 self.ui.status =
                     "Подготовка председателя: переключение режимов и позиции".into();
-                // Raster остальным готовится существующим механизмом 7.IMG.2.
                 if self
-                    .show_service
+                    .show
                     .active()
                     .and_then(|active| active.kind)
                     == Some(crate::material::MaterialKind::PowerPoint)
@@ -3854,31 +3079,29 @@ impl App {
                         self.preview_select_item(item_id);
                     }
                 }
-                self.fleet_chairman_tick();
-            }
-            Err(error) => {
-                self.ui.status = format!("Нельзя назначить председателя: {error}");
             }
         }
     }
 
     pub(crate) fn show_cancel_chairman(&mut self) {
-        match self.show_service.cancel_chairman_transfer() {
-            Ok(()) => {
-                self.ui.status = "Назначение председателя отменено; управление у оператора".into();
-                self.fleet_chairman_tick();
+        match self.submit_show(crate::application::commands::ShowCommand::CancelChairman) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
             }
-            Err(error) => self.ui.status = error,
+            _ => {
+                self.ui.status = "Назначение председателя отменено; управление у оператора".into();
+            }
         }
     }
 
     pub(crate) fn show_capture_control(&mut self) {
-        match self.show_service.capture_control() {
-            Ok(()) => {
-                self.ui.status = "Управление возвращено оператору".into();
-                self.fleet_chairman_tick();
+        match self.submit_show(crate::application::commands::ShowCommand::CaptureControl) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
             }
-            Err(error) => self.ui.status = error,
+            _ => {
+                self.ui.status = "Управление возвращено оператору".into();
+            }
         }
     }
 
@@ -3894,58 +3117,41 @@ impl App {
     }
 
     fn show_restore_targets(&mut self, agent_id: Option<&str>) {
-        let now = Instant::now();
-        let mut next = || next_presentation_id();
-        let result = self.show_service.restore(agent_id, now, &mut next);
-        match result {
-            Ok(plan) => {
-                self.dispatch_navigation_plan(plan);
-                self.ui.status = "Комплексное восстановление запрошено; итоги показаны по каждому устройству".into();
-                self.fleet_recovery_tick();
-                self.show_service.restore_tick(Instant::now());
+        let command = match agent_id {
+            Some(agent_id) => crate::application::commands::ShowCommand::RestoreDevice(
+                agent_id.into(),
+            ),
+            None => crate::application::commands::ShowCommand::RestoreAll,
+        };
+        match self.submit_show(command) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
             }
-            Err(error) => self.ui.status = error,
+            _ => {
+                self.ui.status = "Комплексное восстановление запрошено; итоги показаны по каждому устройству".into();
+            }
         }
     }
 
     pub(crate) fn show_control_tick(&mut self) {
-        let now = Instant::now();
-        self.show_service.expire(now);
-        self.show_service.expire_transitions(now);
-        self.show_service.restore_tick(now);
-        if let Some(reason) = self.show_service.validate_chairman() {
-            self.ui.status = format!("Управление возвращено оператору: {reason}");
-        }
-        let mut next = || next_presentation_id();
-        let transition_nav = self.show_service.sync_transition_targets(now, &mut next);
-        self.dispatch_navigation_plan(transition_nav);
+        // Прикладные сроки показа обслуживает Application Runtime. GUI
+        // выполняет только платформенную часть управляемого перехода.
         self.fleet_display_transition_tick();
     }
 
     fn fleet_recovery_tick(&mut self) {
-        // Agent, исключённый из новой группы, мог остаться offline со старым
-        // показом. После reconnect закрываем именно его retired-показ, не
-        // открывая на исключённом устройстве актуальный материал.
-        let now = Instant::now();
-        let mut close_next = || next_presentation_id();
-        let retired_closes = self.show_service.retired_close_requests(now, &mut close_next);
-        if !retired_closes.is_empty() {
-            self.dispatch_close_targets(retired_closes, now);
-        }
-        // Текущий слайд Raster-recovery получает приоритет Current в подготовке
-        // и передаче PNG, даже если предпросмотр открыт на другом слайде.
         if let Some((item_id, slide)) = self.recovery_raster_target() {
             self.raster.set_recovery_target(item_id, slide);
         } else {
             self.raster.clear_recovery_target();
         }
-        let requests = self.show_service.recovery_requests();
+        let requests = self.show.recovery_requests();
         if requests.is_empty() {
             return;
         }
         let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else { return };
         let raster_slide = self
-            .show_service
+            .show
             .active()
             .and_then(|active| active.target_slide.index());
         for request in requests {
@@ -3963,11 +3169,16 @@ impl App {
                 ) {
                     Some(crate::fleet::sync::RasterSlideTransferState::Ready) => {}
                     Some(crate::fleet::sync::RasterSlideTransferState::Failed(error)) => {
-                        self.show_service.recovery_note_error(
-                            &request.agent_id,
-                            format!("PNG слайда {slide} не готов: {error}"),
+                        self.submit_show(
+                            crate::application::commands::ShowCommand::RecoveryNoteError {
+                                agent_id: request.agent_id.clone(),
+                                error: format!("PNG слайда {slide} не готов: {error}"),
+                            },
                         );
-                        if let Some(asset) = self.show_service.recovery_asset_request(&request.agent_id) {
+                        if let Some(asset) = requests
+                            .iter()
+                            .find(|asset| asset.agent_id == request.agent_id)
+                        {
                             if let Some(sync) = self.fleet.controller.sync.as_ref() {
                                 sync.recheck_raster_slide(
                                     request.agent_id.clone(),
@@ -3982,9 +3193,10 @@ impl App {
                     }
                     _ => continue,
                 }
-                if let Some(asset) = self.show_service.recovery_asset_request(&request.agent_id) {
-                    // Ранее полученный Ready не считается вечной гарантией:
-                    // существующий Transfer заново проверит файл на Agent.
+                if let Some(asset) = requests
+                    .iter()
+                    .find(|asset| asset.agent_id == request.agent_id)
+                {
                     if let Some(sync) = self.fleet.controller.sync.as_ref() {
                         sync.recheck_raster_slide(
                             request.agent_id.clone(),
@@ -3997,8 +3209,6 @@ impl App {
                     continue;
                 }
             } else {
-                // Native/PDF/Image: готовность относится именно к желаемым
-                // SHA-256 и размеру на этом Agent.
                 let ready = snapshot.materials.values().any(|material| {
                     material.file.as_ref().is_some_and(|file| {
                         file.sha256.eq_ignore_ascii_case(&request.file.sha256) && file.size == request.file.size
@@ -4008,16 +3218,14 @@ impl App {
                     continue;
                 }
             }
-            let mut next = || next_presentation_id();
-            let plan = self
-                .show_service
-                .recovery_open_plan(&request, Instant::now(), &mut next);
-            self.dispatch_navigation_plan(plan);
+            self.submit_show(
+                crate::application::commands::ShowCommand::RecoveryOpen(request.clone()),
+            );
         }
     }
 
     fn recovery_raster_target(&self) -> Option<(u64, u32)> {
-        let active = self.show_service.active()?;
+        let active = self.show.active()?;
         if active.kind != Some(crate::material::MaterialKind::PowerPoint) {
             return None;
         }
@@ -4041,7 +3249,7 @@ impl App {
         Some((self.active_material_item_id()?, slide))
     }
 
-    fn recheck_active_raster(&self, agent_id: &str, slide: u32) {
+    pub(crate) fn recheck_active_raster(&self, agent_id: &str, slide: u32) {
         let Some(item_id) = self.active_material_item_id() else { return };
         let Some(sync) = self.fleet.controller.sync.as_ref() else { return };
         sync.recheck_raster_slide(
@@ -4054,56 +3262,27 @@ impl App {
     }
 
     fn fleet_return_tick(&mut self) {
-        let Some(handle) = self.fleet.controller.handle.as_ref() else {
-            self.fleet.controller.return_states.clear();
-            return;
-        };
-        let records = self.fleet.registry.agents().to_vec();
-        let known: std::collections::HashSet<String> = records.iter().map(|record| record.agent_id.clone()).collect();
-        self.fleet.controller.return_states.retain(|agent_id, _| known.contains(agent_id));
-        for record in records {
-            if record.state != AgentConnectionState::Online || !record.capabilities.show_return {
-                self.fleet.controller.return_states.remove(&record.agent_id);
-                continue;
-            }
-            let state = self.show_service.return_state(&record.agent_id);
-            if self.fleet.controller.return_states.get(&record.agent_id)
-                == Some(&(record.session_id, state.clone()))
-            {
-                continue;
-            }
-            if handle.send_show_return(record.agent_id.clone(), record.session_id, state.clone()).is_ok() {
-                self.fleet.controller.return_states.insert(record.agent_id, (record.session_id, state));
-            }
-        }
+        let known: std::collections::HashSet<String> = self
+            .fleet
+            .registry
+            .agents()
+            .iter()
+            .map(|record| record.agent_id.clone())
+            .collect();
+        self.fleet
+            .controller
+            .return_states
+            .retain(|agent_id, _| known.contains(agent_id));
     }
 
     fn fleet_chairman_tick(&mut self) {
-        let now = Instant::now();
-        if let Some(reason) = self.show_service.validate_chairman() {
-            self.ui.status = format!("Управление возвращено оператору: {reason}");
-        }
-        match self.show_service.chairman_prepare_tick(now) {
-            Ok(Some(_)) => {
-                if let Some(transfer) = self.show_service.chairman_transfer() {
-                    self.fleet.controller.chairman_states.remove(&transfer.candidate);
-                    self.fleet.controller.chairman_deliveries.remove(&transfer.candidate);
-                }
-                self.ui.status = "Полномочия председателя отправляются Agent".into();
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.ui.status = format!("Подготовка председателя: {error}");
-            }
-        }
-        let Some(handle) = self.fleet.controller.handle.as_ref() else {
-            self.fleet.controller.chairman_states.clear();
-            self.fleet.controller.chairman_deliveries.clear();
-            return;
-        };
-        let records = self.fleet.registry.agents().to_vec();
-        let known: std::collections::HashSet<String> =
-            records.iter().map(|record| record.agent_id.clone()).collect();
+        let known: std::collections::HashSet<String> = self
+            .fleet
+            .registry
+            .agents()
+            .iter()
+            .map(|record| record.agent_id.clone())
+            .collect();
         self.fleet
             .controller
             .chairman_states
@@ -4112,115 +3291,14 @@ impl App {
             .controller
             .chairman_deliveries
             .retain(|agent_id, _| known.contains(agent_id));
-        let active_kind = self.show_service.active().and_then(|active| active.kind);
-        for record in records {
-            let chairman_supported = if active_kind == Some(crate::material::MaterialKind::Video) {
-                record.capabilities.supports_video_chairman()
-            } else {
-                record.capabilities.supports_chairman_control()
-            };
-            if record.state != AgentConnectionState::Online || !chairman_supported {
-                self.fleet.controller.chairman_states.remove(&record.agent_id);
-                self.fleet.controller.chairman_deliveries.remove(&record.agent_id);
-                continue;
-            }
-            let state = self.show_service.chairman_state_for_agent(&record.agent_id);
-            if self.fleet.controller.chairman_states.get(&record.agent_id)
-                == Some(&(record.session_id, state.clone()))
-            {
-                self.fleet.controller.chairman_deliveries.remove(&record.agent_id);
-                continue;
-            }
-            if state.is_none()
-                && !self.fleet.controller.chairman_states.contains_key(&record.agent_id)
-            {
-                continue;
-            }
-            let mut attempts = 1u8;
-            if let Some(pending) = self.fleet.controller.chairman_deliveries.get(&record.agent_id) {
-                if pending.session_id != record.session_id || pending.state != state {
-                    self.fleet.controller.chairman_deliveries.remove(&record.agent_id);
-                } else if now < pending.retry_at {
-                    continue;
-                } else {
-                    attempts = pending.attempts.saturating_add(1);
-                    self.fleet.controller.chairman_deliveries.remove(&record.agent_id);
-                }
-            }
-            if attempts > 3 {
-                self.show_service.chairman_authority_delivery_failed(
-                    &record.agent_id,
-                    record.session_id,
-                    &state,
-                    "нет подтверждения доставки полномочий".into(),
-                    now
-                );
-                self.ui.status = "Нет подтверждения доставки полномочий Agent".into();
-                continue;
-            }
-            match handle.send_chairman_authority(
-                record.agent_id.clone(),
-                record.session_id,
-                state.clone()
-            ) {
-                Ok(()) => {
-                    self.fleet.controller.chairman_deliveries.insert(
-                        record.agent_id,
-                        fleet::ChairmanDelivery {
-                            session_id: record.session_id,
-                            state,
-                            attempts,
-                            // Если событие доставки потерялось, запрос повторится.
-                            retry_at: now + Duration::from_secs(2),
-                        }
-                    );
-                }
-                Err(error) => {
-                    if attempts >= 3 {
-                        self.show_service.chairman_authority_delivery_failed(
-                            &record.agent_id,
-                            record.session_id,
-                            &state,
-                            error.clone(),
-                            now
-                        );
-                        self.ui.status = format!("Не удалось отправить полномочия: {error}");
-                    } else {
-                        self.fleet.controller.chairman_deliveries.insert(
-                            record.agent_id,
-                            fleet::ChairmanDelivery {
-                                session_id: record.session_id,
-                                state,
-                                attempts,
-                                retry_at: now + Duration::from_millis(300),
-                            }
-                        );
-                    }
-                }
-            }
-        }
     }
 
     fn fleet_presentation_pending_tick(&mut self) {
-        self.show_service.expire(Instant::now());
         let now = Instant::now();
-        let mut timed_out = Vec::new();
-        for ((agent_id, _), pending) in self.fleet.controller.pending_presentations.iter_mut() {
+        for pending in self.fleet.controller.pending_presentations.values_mut() {
             if let Some(error) = pending_timeout_error(pending, now) {
                 pending.error = Some(error.into());
-                if pending.kind == fleet::PendingPresentationKind::Open {
-                    timed_out.push((agent_id.clone(), pending.session_id, pending.show_id, pending.operation_id, error));
-                }
             }
-        }
-        for (agent_id, session_id, show_id, operation_id, error) in timed_out {
-            self.show_service.recovery_open_timeout(
-                &agent_id,
-                session_id,
-                show_id,
-                operation_id,
-                error.into(),
-            );
         }
     }
 
@@ -4249,12 +3327,12 @@ impl App {
         if pending > 0 { parts.push(format!("ожидает подтверждения: {pending}")); }
         if pending_errors > 0 { parts.push(format!("не подтверждено: {pending_errors}")); }
         if unconfirmed > 0 { parts.push(format!("состояние не подтверждено: {unconfirmed}")); }
-        let retired = self.show_service.retired().count();
+        let retired = self.show.retired().count();
         if retired > 0 { parts.push(format!("прежние показы без подтверждённого закрытия: {retired}")); }
-        if let Some((synced, total)) = self.show_service.sync_summary() {
+        if let Some((synced, total)) = self.show.sync_summary() {
             parts.push(format!("синхронизировано {synced} из {total}"));
         }
-        let runtime = match self.show_service.active().and_then(|active| active.kind) {
+        let runtime = match self.show.active().and_then(|active| active.kind) {
             Some(crate::material::MaterialKind::Pdf) => "Agent PDF",
             Some(crate::material::MaterialKind::Image) => "Agent Image",
             _ => "Agent PowerPoint",
@@ -6610,7 +5688,7 @@ mod tests {
         let view = app.application.test_replace_store(path.clone());
         assert!(view.write_disabled);
         app.application.test_set_enabled(true);
-        app.show_service.transitional_mut().start(
+        app.show.transitional_mut().start(
             700,
             fleet::protocol::FileMeta {
                 sha256: "a".repeat(64),
@@ -6632,7 +5710,7 @@ mod tests {
             !app.fleet_close_presentations(),
             "закрытие не должно начинаться без подтверждённой записи"
         );
-        let active = app.show_service.active().expect("прежняя группа сохранена");
+        let active = app.show.active().expect("прежняя группа сохранена");
         assert_eq!(active.group_id, 700);
         assert!(!active.closing, "группа продолжает работу");
         assert!(
@@ -6706,7 +5784,7 @@ mod tests {
 
         app.fleet_recovery_continue(true);
         assert!(app.recovery_finish_pending());
-        assert!(app.show_service.active().unwrap().closing);
+        assert!(app.show.active().unwrap().closing);
         match fleet::recovery::load(&path) {
             fleet::recovery::LoadOutcome::Loaded(saved) => {
                 assert!(saved.is_closing(), "на диске должна быть запись Closing");
@@ -6778,7 +5856,7 @@ mod tests {
             chairman_appointment: Some("agent-a".into())
         });
         app.fleet_recovery_continue(false);
-        let active = app.show_service.active().expect("группа восстановлена");
+        let active = app.show.active().expect("группа восстановлена");
         assert_eq!(active.group_id, 700);
         assert_eq!(active.target_slide, crate::material::ShowPosition::Indexed(4));
         assert_eq!(active.target_click, None, "шаг не применяется автоматически");
@@ -6796,10 +5874,10 @@ mod tests {
                 .contains_key(show_coordinator::LOCAL_TARGET),
             "старый локальный участник исключён при восстановлении"
         );
-        assert!(app.show_service.started_elapsed(Instant::now()).unwrap()
+        assert!(app.show.started_elapsed(Instant::now()).unwrap()
             >= Duration::from_secs(120));
         assert!(app.fleet.controller.handle.is_none());
-        assert!(app.show_service.active().is_some(), "до сервера команды не отправляются");
+        assert!(app.show.active().is_some(), "до сервера команды не отправляются");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -6831,9 +5909,9 @@ mod tests {
                 chairman_ack: true
             }
         ];
-        app.show_service.transitional_mut().start(700, file, handles);
+        app.show.transitional_mut().start(700, file, handles);
         let mut next = || 9000;
-        app.show_service.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
+        app.show.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
         let snapshot = app.fleet_recovery_snapshot(false).expect("video snapshot");
         snapshot.validate().unwrap();
         assert_eq!(snapshot.material.kind, crate::material::MaterialKind::Video);
@@ -6889,26 +5967,26 @@ mod tests {
             chairman_appointment: None
         });
         app.fleet_recovery_continue(false);
-        let active = app.show_service.active().expect("video group restored");
+        let active = app.show.active().expect("video group restored");
         assert_eq!(active.kind, Some(crate::material::MaterialKind::Video));
         assert_eq!(active.target_slide, crate::material::ShowPosition::NotApplicable);
         assert_eq!(active.total_slides, None);
         assert_eq!(active.participants["agent-a"].show_id, 701);
         assert!(active.participants["agent-a"].video.desired_muted);
-        assert!(app.show_service.retired().any(|retired| {
+        assert!(app.show.retired().any(|retired| {
             retired.participant.show_id == 702
         }));
-        assert!(app.show_service.video_status("agent-a").is_none());
+        assert!(app.show.video_status("agent-a").is_none());
         assert!(app.recovery_prompt().is_none());
         assert!(!app.recovery_finish_pending());
         // Agent подключился и прислал исходный Idle: отсутствующий VideoRuntime
         // готовится заново, воспроизведение не запускается.
-        app.show_service.authorize_session("agent-a", 1);
+        app.show.authorize_session("agent-a", 1);
         let mut idle = fleet::protocol::PresentationStatus::idle();
         idle.session_id = 1;
         idle.confirmed = true;
         let mut id = 9000;
-        let plan = app.show_service.transitional_mut().on_status_reconciled(
+        let plan = app.show.transitional_mut().on_status_reconciled(
             "agent-a",
             &idle,
             std::time::Instant::now(),
@@ -6932,7 +6010,7 @@ mod tests {
     fn force_finish_releases_group_and_keeps_retired_runtime() {
         let mut app = crate::test_support::test_app();
         app.application.test_set_enabled(false);
-        app.show_service.transitional_mut().start(
+        app.show.transitional_mut().start(
             900,
             fleet::protocol::FileMeta {
                 sha256: "a".repeat(64),
@@ -6953,13 +6031,13 @@ mod tests {
             !app.fleet_force_finish_presentations(),
             "до Closing принудительное завершение недоступно"
         );
-        assert!(app.show_service.active().is_some());
-        app.show_service.transitional_mut().close_active();
+        assert!(app.show.active().is_some());
+        app.show.transitional_mut().close_active();
         assert!(app.fleet_force_finish_presentations());
-        assert!(app.show_service.active().is_none(), "мероприятие освобождено");
-        assert_eq!(app.show_service.retired().count(), 1, "старый runtime сохранён");
+        assert!(app.show.active().is_none(), "мероприятие освобождено");
+        assert_eq!(app.show.retired().count(), 1, "старый runtime сохранён");
         assert!(app.fleet_force_finish_presentations(), "повтор безопасен");
-        assert!(app.show_service.active().is_none());
+        assert!(app.show.active().is_none());
     }
 
     #[test]
@@ -6971,7 +6049,7 @@ mod tests {
         let mut app = crate::test_support::test_app();
         app.application.test_replace_store(path.clone());
         app.application.test_set_enabled(true);
-        app.show_service.transitional_mut().start(
+        app.show.transitional_mut().start(
             910,
             fleet::protocol::FileMeta {
                 sha256: "a".repeat(64),
@@ -6988,10 +6066,10 @@ mod tests {
                 chairman_ack: false
             }]
         );
-        app.show_service.transitional_mut().close_active();
+        app.show.transitional_mut().close_active();
         app.fleet_recovery_save_critical(true).expect("Closing saved");
         assert!(app.fleet_force_finish_presentations());
-        assert!(app.show_service.active().is_none());
+        assert!(app.show.active().is_none());
         let saved = match fleet::recovery::load(&path) {
             fleet::recovery::LoadOutcome::Loaded(saved) => *saved,
             other => panic!("ожидалась запись Cleanup: {other:?}")
@@ -7007,8 +6085,8 @@ mod tests {
             .and_then(|saved| saved.retired.first().map(|retired| retired.show_id))
             .unwrap_or(0);
         app.fleet_recovery_continue(true);
-        assert!(app.show_service.active().is_none(), "Cleanup не создаёт активную группу");
-        assert_eq!(app.show_service.retired().count(), 1);
+        assert!(app.show.active().is_none(), "Cleanup не создаёт активную группу");
+        assert_eq!(app.show.retired().count(), 1);
         assert!(next_presentation_id() > retired_show_id, "retired show_id зарезервирован");
         let _ = std::fs::remove_file(&path);
     }

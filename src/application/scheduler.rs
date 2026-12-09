@@ -13,6 +13,8 @@ pub(crate) enum ScheduledTask {
     RecoveryTick,
     /// Проверить необходимость отправить Close восстановленного мероприятия.
     RecoveryFinishPoll,
+    /// Прикладные сроки показа: expire, transitions, chairman, retired close.
+    ShowTick,
 }
 
 pub(crate) struct Scheduler {

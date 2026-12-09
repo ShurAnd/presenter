@@ -72,7 +72,7 @@ impl App {
             _ => (None, None),
         };
         let view = self.local_state();
-        let group_active = self.show_service.active().is_some();
+        let group_active = self.show.active().is_some();
         let windowed = self.cfg.windowed;
         // Живое окно видео текущего или ещё закрывающегося показа всегда выше
         // сцены, независимо от Ready/Playing/Paused/Stopped/Ended.

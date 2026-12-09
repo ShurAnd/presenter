@@ -4,15 +4,13 @@
 //! GUI получает:
 //!
 //! - read-only `FleetSnapshot` с registry/server state;
-//! - ограниченный поток `FleetForward` для показа и визуальных панелей.
+//! - ограниченный поток `FleetForward` только для визуальных панелей.
 //!
-//! Пересылка не является вторым владельцем registry: события в GUI только
-//! отображаются и питают legacy ShowCoordinator. Переполнение визуального
-//! канала не теряет события: runtime перестаёт забирать новые события из
-//! сетевого receiver до освобождения backlog (bounded backpressure), поэтому
-//! ShowCoordinator-события и подтверждения не пропадают. Полный перенос
-//! ShowCoordinator требует effect ports и выполняется отдельным срезом; это
-//! явно отражено в документации.
+//! Прикладные show-события обрабатывает `ShowRuntime` до GUI-forward. Поэтому
+//! заполнение визуальной очереди GUI не останавливает приём show-событий и
+//! подтверждений: registry/ShowService уже применены, а snapshot остаётся
+//! authoritative. Переполнение визуального канала может потерять только
+//! промежуточное отображение, но не прикладное состояние.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -193,6 +191,14 @@ impl FleetService {
         std::mem::take(&mut self.dirty)
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn handle(&self) -> Option<Arc<ControllerHandle>> {
+        self.handle.clone()
+    }
+
     pub(crate) fn pending_len(&self) -> usize {
         self.pending.len() + self.control_backlog.len()
     }
@@ -210,16 +216,16 @@ impl FleetService {
     }
 
     /// Один срок: drain control results, reconcile snapshot, приём событий и
-    /// отправка накопленного GUI-backlog. Никогда не блокирует runtime.
-    pub(crate) fn poll(&mut self, now: Instant) {
+    /// отправка накопленного GUI-backlog. `on_event` вызывается до forwarding:
+    /// прикладной show-владелец обрабатывает событие независимо от того,
+    /// успела ли GUI-очередь освободиться. Никогда не блокирует runtime.
+    pub(crate) fn poll(
+        &mut self,
+        now: Instant,
+        mut on_event: impl FnMut(&FleetEvent, &AgentRegistry),
+    ) {
         self.flush_forward();
-        if self.backpressure {
-            return;
-        }
         self.drain_control_results();
-        if self.backpressure {
-            return;
-        }
 
         let Some(receiver) = self.receiver.take() else {
             if self
@@ -233,11 +239,16 @@ impl FleetService {
         };
         let mut processed = 0usize;
         let mut disconnected = false;
-        while processed < MAX_EVENTS_PER_POLL && self.pending.len() < MAX_PENDING_FORWARD {
+        while processed < MAX_EVENTS_PER_POLL {
             match receiver.try_recv() {
                 Ok(event) => {
                     processed += 1;
-                    let forward = self.apply(&event).unwrap_or(FleetForward::Event {
+                    // Сначала применяем registry, затем прикладной show-владелец:
+                    // PresentationState в том же batch должен видеть новый
+                    // session_id от предшествующего AgentUpsert.
+                    let forward = self.apply(&event);
+                    on_event(&event, &self.registry);
+                    let forward = forward.unwrap_or(FleetForward::Event {
                     generation: self.generation,
                     event,
                 });
@@ -391,6 +402,10 @@ impl FleetService {
 
     fn enqueue(&mut self, event: FleetForward) {
         if self.pending.len() >= MAX_PENDING_FORWARD {
+            // Визуальный forward может быть отброшен только при переполнении:
+            // registry/ShowService уже применены, snapshot остаётся
+            // authoritative. Критические ControlResult ждут в отдельном
+            // backlog и не теряются.
             self.backpressure = true;
             return;
         }

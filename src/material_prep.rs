@@ -1305,7 +1305,7 @@ impl App {
     /// показ. Проверка выполняется непосредственно перед удалением файла.
     fn thumbnail_sha_has_owner(&mut self, sha: &str) -> bool {
         if self
-            .show_service
+            .show
             .active()
             .is_some_and(|active| active.material.sha256.eq_ignore_ascii_case(sha))
         {
@@ -1509,7 +1509,7 @@ impl App {
                 return;
             }
         }
-        let active_show = self.show_service.active().is_some_and(|active| {
+        let active_show = self.show.active().is_some_and(|active| {
             active.material.sha256.eq_ignore_ascii_case(&sha)
         });
         let operator_active = self
@@ -1624,7 +1624,7 @@ impl App {
             return;
         }
         let active_show = self
-            .show_service
+            .show
             .active()
             .map(|active| active.material.sha256.to_ascii_lowercase());
         let operator_sha = self
@@ -1737,7 +1737,7 @@ impl App {
                     .map(|identity| identity.sha256)
             })
             .collect();
-        if let Some(show) = self.show_service.active() {
+        if let Some(show) = self.show.active() {
             active.insert(show.material.sha256.to_ascii_lowercase());
         }
         if let Some(material) = self.operator_runtime.material.as_ref() {

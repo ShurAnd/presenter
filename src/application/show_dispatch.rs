@@ -7,11 +7,13 @@
 
 use std::collections::HashMap;
 
-use crate::fleet::protocol::{MediaControl, NativeAction, VideoControl};
+use crate::fleet::protocol::{
+    ChairmanAuthorityState, FileMeta, MediaControl, NativeAction, ShowReturnState, VideoControl,
+};
 use crate::fleet::ControllerHandle;
 use crate::material::DisplayMode;
 use crate::show_coordinator::{
-    MediaGroupCommand, NativeActionCommand, SlideCommand, VideoGroupCommand,
+    MediaGroupCommand, NativeActionCommand, OpenCommand, SlideCommand, VideoGroupCommand,
 };
 
 /// Минимальный интерфейс transport-действий. Production-реализация —
@@ -65,6 +67,40 @@ pub(crate) trait FleetCommandSink {
         position: u32,
         click: i32,
         absolute_click: bool,
+    ) -> Result<(), String>;
+
+    fn open_presentation(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        file: &FileMeta,
+        display_mode: DisplayMode,
+        slide: Option<u32>,
+        total_slides: Option<u32>,
+    ) -> Result<(), String>;
+
+    fn close_presentation(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+    ) -> Result<(), String>;
+
+    fn chairman_authority(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        state: Option<&ChairmanAuthorityState>,
+    ) -> Result<(), String>;
+
+    fn show_return(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        state: Option<&ShowReturnState>,
     ) -> Result<(), String>;
 }
 
@@ -158,6 +194,70 @@ impl FleetCommandSink for ControllerHandle {
             absolute_click,
         )
     }
+
+    fn open_presentation(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        file: &FileMeta,
+        display_mode: DisplayMode,
+        slide: Option<u32>,
+        total_slides: Option<u32>,
+    ) -> Result<(), String> {
+        let targets = vec![(agent_id.to_string(), session_id)];
+        if display_mode == DisplayMode::Raster {
+            self.open_raster_presentation(
+                targets,
+                operation_id,
+                show_id,
+                file.clone(),
+                slide.unwrap_or(1).max(1),
+                total_slides.unwrap_or(1).max(1),
+                crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                crate::fleet::raster::RASTER_EXPORT_VERSION,
+            )
+        } else {
+            self.open_presentation(targets, operation_id, show_id, file.clone())
+        }
+    }
+
+    fn close_presentation(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+    ) -> Result<(), String> {
+        self.close_presentation(
+            vec![(agent_id.to_string(), session_id)],
+            operation_id,
+            show_id,
+        )
+    }
+
+    fn chairman_authority(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        state: Option<&ChairmanAuthorityState>,
+    ) -> Result<(), String> {
+        self.send_chairman_authority(
+            agent_id.to_string(),
+            session_id,
+            state.cloned(),
+        )
+    }
+
+    fn show_return(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        state: Option<&ShowReturnState>,
+    ) -> Result<(), String> {
+        self.send_show_return(agent_id.to_string(), session_id, state.cloned())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +319,9 @@ impl DispatchResult {
 }
 
 pub(crate) fn execute_actions(
+    close: &[SlideCommand],
+    open: &[OpenCommand],
+    transition_open: &[OpenCommand],
     media: &[MediaGroupCommand],
     native_actions: &[NativeActionCommand],
     video: &[VideoGroupCommand],
@@ -231,6 +334,98 @@ pub(crate) fn execute_actions(
     if view.ppt_closing {
         result.no_connection = video.len();
         return result;
+    }
+
+    for command in close {
+        if !valid_session(view, &command.agent_id, command.session_id) {
+            result.stale_session += 1;
+            result.failures.push(failure(
+                "close",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "устаревшая сессия Agent",
+                false,
+            ));
+            continue;
+        }
+        let Some(sink) = sink else {
+            result.no_connection += 1;
+            result.failures.push(failure(
+                "close",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                "Fleet-сервер не запущен",
+                false,
+            ));
+            continue;
+        };
+        match sink.close_presentation(
+            &command.agent_id,
+            command.session_id,
+            command.operation_id,
+            command.show_id,
+        ) {
+            Ok(()) => result.sent += 1,
+            Err(error) => result.failures.push(failure(
+                "close",
+                &command.agent_id,
+                command.operation_id,
+                command.show_id,
+                error,
+                false,
+            )),
+        }
+    }
+
+    for (kind, commands) in [("open", open), ("transition", transition_open)] {
+        for command in commands {
+            if !valid_session(view, &command.agent_id, command.session_id) {
+                result.stale_session += 1;
+                result.failures.push(failure(
+                    kind,
+                    &command.agent_id,
+                    command.operation_id,
+                    command.show_id,
+                    "устаревшая сессия Agent",
+                    false,
+                ));
+                continue;
+            }
+            let Some(sink) = sink else {
+                result.no_connection += 1;
+                result.failures.push(failure(
+                    kind,
+                    &command.agent_id,
+                    command.operation_id,
+                    command.show_id,
+                    "Fleet-сервер не запущен",
+                    false,
+                ));
+                continue;
+            };
+            match sink.open_presentation(
+                &command.agent_id,
+                command.session_id,
+                command.operation_id,
+                command.show_id,
+                &command.file,
+                command.display_mode,
+                command.slide,
+                command.total_slides,
+            ) {
+                Ok(()) => result.sent += 1,
+                Err(error) => result.failures.push(failure(
+                    kind,
+                    &command.agent_id,
+                    command.operation_id,
+                    command.show_id,
+                    error,
+                    false,
+                )),
+            }
+        }
     }
 
     for command in media {

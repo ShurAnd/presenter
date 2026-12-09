@@ -10,6 +10,7 @@ use crate::fleet::recovery::SavedActiveShow;
 
 use super::fleet::FleetSnapshot;
 use super::operations::OperationView;
+use super::show::ShowSnapshot;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RuntimeMetrics {
@@ -75,6 +76,7 @@ pub(crate) struct ApplicationSnapshot {
     pub(crate) shutdown: Option<ShutdownReport>,
     pub(crate) fleet: FleetSnapshot,
     pub(crate) recovery: RecoveryView,
+    pub(crate) show: ShowSnapshot,
     pub(crate) operations: Vec<OperationView>,
     pub(crate) metrics: RuntimeMetrics,
 }
@@ -94,6 +96,7 @@ impl ApplicationSnapshot {
             shutdown: None,
             fleet,
             recovery,
+            show: ShowSnapshot::default(),
             operations: Vec::new(),
             metrics: RuntimeMetrics::default(),
         }

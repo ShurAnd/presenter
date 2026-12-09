@@ -73,15 +73,28 @@ fn execute(app: &mut App, line: &str) -> String {
             if ids.is_empty() {
                 return "selected=0".into();
             }
-            app.show_service.select_all(ids.iter().cloned(), true);
+            let _ = app.submit_show(crate::application::commands::ShowCommand::SelectAll {
+                agent_ids: ids.clone(),
+                selected: true,
+            });
             format!("selected={}", ids.len())
         }
         "clear_agents" => {
-            app.show_service.select_all(std::iter::empty::<String>(), false);
-            app.show_service.select_all(
-                app.fleet.registry.agents().iter().map(|record| record.agent_id.clone()),
-                false
-            );
+            let _ = app.submit_show(crate::application::commands::ShowCommand::SelectAll {
+                agent_ids: Vec::new(),
+                selected: false,
+            });
+            let ids = app
+                .fleet
+                .registry
+                .agents()
+                .iter()
+                .map(|record| record.agent_id.clone())
+                .collect();
+            let _ = app.submit_show(crate::application::commands::ShowCommand::SelectAll {
+                agent_ids: ids,
+                selected: false,
+            });
             "cleared".into()
         }
         "add" => {
@@ -113,7 +126,7 @@ fn execute(app: &mut App, line: &str) -> String {
             app.preview_selected = None;
             format!(
                 "item={id} active={}",
-                app.show_service.active().is_some_and(|active| active.material.name == name)
+                app.show.active().is_some_and(|active| active.material.name == name)
             )
         }
         "continue" => {
@@ -228,8 +241,8 @@ fn state(app: &App) -> String {
             record.capabilities.supports_chairman_ack()
         ));
     }
-    out.push_str(&format!("control={:?} ", app.show_service.control_source()));
-    if let Some(active) = app.show_service.active() {
+    out.push_str(&format!("control={:?} ", app.show.control_source()));
+    if let Some(active) = app.show.active() {
         out.push_str(&format!(
             "active[group={} material={:?} sha={} target={:?} click={:?}/{:?} closing={} chairman_appointment={:?}] ",
             active.group_id,
@@ -239,7 +252,7 @@ fn state(app: &App) -> String {
             active.target_click,
             active.target_click_count,
             active.closing,
-            app.show_service.chairman_appointment()
+            app.show.chairman_appointment()
         ));
         for (agent_id, participant) in &active.participants {
             out.push_str(&format!(
@@ -270,7 +283,7 @@ fn state(app: &App) -> String {
     }
     out.push_str(&format!(
         "retired={} ",
-        app.show_service.retired().count()
+        app.show.retired().count()
     ));
     if let Some(saved) = app.recovery_prompt() {
         out.push_str(&format!(

@@ -14,7 +14,7 @@ use super::*;
 
         app.operator.open = false;
         assert!(
-            app.show_service.active().is_some(),
+            app.show.active().is_some(),
             "закрытие окна не завершает группу"
         );
         app.operator_open();

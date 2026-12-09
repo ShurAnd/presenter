@@ -1,9 +1,10 @@
-//! Единственный владелец прикладного состояния восстановления и его сроков.
+//! Единственный владелец прикладного состояния Controller: recovery, Fleet
+//! registry и ShowService.
 //!
-//! Runtime работает в отдельном потоке. GUI отправляет команды и наблюдения,
-//! читает иммутабельный snapshot и получает события. Остановка подтверждается
-//! флагом `done` только после фактического выхода цикла и финальной записи;
-//! timeout сам по себе не считается завершением.
+//! Runtime работает в отдельном потоке. GUI отправляет команды, читает
+//! иммутабельный snapshot и получает события/платформенные effects. Остановка
+//! подтверждается флагом `done` только после фактического выхода цикла и
+//! финальной записи; timeout сам по себе не считается завершением.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -17,17 +18,20 @@ use crate::fleet::AppMode;
 
 use super::commands::{
     AppCommand, AppError, CommandId, CommandReply, FleetCommand, RecoveryCommand,
-    RecoveryObservation, COMMAND_REPLY_TIMEOUT,
+    RecoveryObservation, ShowCommand, COMMAND_REPLY_TIMEOUT,
 };
+use super::effects::PlatformEffect;
 use super::events::{ApplicationEvent, OperationOutcome};
 use super::fleet::{FleetForward, FleetService};
 use super::operations::OperationRegistry;
 use super::recovery::RecoveryService;
 use super::scheduler::{ScheduledTask, Scheduler};
+use super::show_runtime::ShowRuntime;
 use super::snapshot::{ApplicationSnapshot, RuntimeMetrics, ShutdownReport};
 
 const INPUT_CAPACITY: usize = 256;
 const EVENT_CAPACITY: usize = 512;
+const EFFECT_CAPACITY: usize = 64;
 const COMMAND_HISTORY_CAPACITY: usize = 256;
 const MAX_CANCELLED_DRAIN: usize = 256;
 const MAX_INPUTS_PER_ITERATION: usize = 32;
@@ -37,11 +41,11 @@ const MAX_DEADLINES_PER_ITERATION: usize = 64;
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 const METRICS_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 const STORE_TICK: Duration = Duration::from_millis(100);
+const SHOW_TICK: Duration = Duration::from_millis(100);
 const FINISH_POLL: Duration = Duration::from_millis(500);
 
 enum RuntimeInput {
     Command { id: CommandId, command: AppCommand, reply: SyncSender<CommandReply> },
-    Observation(RecoveryObservation),
     /// Пробуждение scheduler после shutdown flag или внешнего события. Не
     /// является командой и не меняет прикладное состояние.
     Wake,
@@ -93,6 +97,7 @@ pub(crate) struct ApplicationHandle {
     tx: SyncSender<RuntimeInput>,
     events: Receiver<ApplicationEvent>,
     fleet_events: Receiver<FleetForward>,
+    platform_effects: Receiver<PlatformEffect>,
     snapshot: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -129,6 +134,7 @@ impl ApplicationHandle {
         ))));
         let (tx, rx) = sync_channel(INPUT_CAPACITY);
         let (event_tx, events) = sync_channel(EVENT_CAPACITY);
+        let (effect_tx, platform_effects) = sync_channel(EFFECT_CAPACITY);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -148,6 +154,7 @@ impl ApplicationHandle {
                     thread_snapshot,
                     rx,
                     event_tx,
+                    effect_tx,
                     thread_stop,
                     thread_done,
                     done_tx,
@@ -170,6 +177,7 @@ impl ApplicationHandle {
             tx,
             events,
             fleet_events,
+            platform_effects,
             snapshot,
             stop,
             done,
@@ -269,12 +277,19 @@ impl ApplicationHandle {
         events
     }
 
-    pub(crate) fn observe(&self, observation: RecoveryObservation) {
-        if self.done.load(Ordering::SeqCst) {
-            return;
+    /// Неблокирующее чтение платформенных эффектов. Legacy adapter исполняет
+    /// их на UI thread и возвращает результат отдельной командой.
+    pub(crate) fn drain_platform_effects(&self, limit: usize) -> Vec<PlatformEffect> {
+        let mut effects = Vec::new();
+        while effects.len() < limit {
+            match self.platform_effects.try_recv() {
+                Ok(effect) => effects.push(effect),
+                Err(_) => break,
+            }
         }
-        let _ = self.tx.try_send(RuntimeInput::Observation(observation));
+        effects
     }
+
 
     /// Неблокирующее чтение событий; не более `limit` за кадр.
     pub(crate) fn drain_events(&self, limit: usize) -> Vec<ApplicationEvent> {
@@ -413,6 +428,7 @@ struct RuntimeState {
     mode: AppMode,
     recovery: RecoveryService,
     fleet: FleetService,
+    show: ShowRuntime,
     operations: OperationRegistry,
     metrics: RuntimeMetrics,
     revision: u64,
@@ -434,6 +450,7 @@ impl RuntimeState {
             shutdown: self.shutdown.clone(),
             fleet: self.fleet.snapshot(),
             recovery: self.recovery.view(),
+            show: self.show.snapshot(),
             operations: self.operations.view(),
             metrics: self.metrics,
         };
@@ -459,6 +476,7 @@ fn run_runtime(
     snapshot_cell: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     input: Receiver<RuntimeInput>,
     events: SyncSender<ApplicationEvent>,
+    effects: SyncSender<PlatformEffect>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     done_tx: Sender<()>,
@@ -470,6 +488,7 @@ fn run_runtime(
         mode,
         recovery,
         fleet,
+        show: ShowRuntime::new(effects),
         operations: OperationRegistry::default(),
         metrics: RuntimeMetrics::default(),
         revision: 0,
@@ -480,6 +499,7 @@ fn run_runtime(
     };
     let mut scheduler = Scheduler::new();
     scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
+    scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
     let mut last_metrics_publish = Instant::now();
 
@@ -520,27 +540,88 @@ fn run_runtime(
                     let now = Instant::now();
                     runtime.recovery.tick(now);
                     if runtime.recovery.observation_due(now) {
-                        runtime.event(&events, &wake, ApplicationEvent::RecoveryObservationDue);
+                        let view = runtime.recovery.view();
+                        let active = runtime.show.snapshot().active().is_some();
+                        let retired = runtime.show.snapshot().retired().next().is_some();
+                        let saved = if view.enabled
+                            && view.prompt.is_none()
+                            && view.load_error.is_none()
+                            && (active || retired)
+                        {
+                            let hint = crate::application::commands::ShowRecoveryHint {
+                                source: view.material_source.clone(),
+                                item_id: view.material_item_id,
+                                total_slides: None,
+                            };
+                            runtime
+                                .show
+                                .build_recovery_snapshot(
+                                    Some(&hint),
+                                    view.finish_pending,
+                                    view.chairman_hint.clone(),
+                                )
+                                .map(Arc::new)
+                        } else {
+                            None
+                        };
+                        runtime.recovery.observe(RecoveryObservation {
+                            saved,
+                            active,
+                            retired,
+                            controller_active: runtime.fleet.handle().is_some(),
+                        });
                         runtime.recovery.mark_observation_requested(now);
                     }
                     scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
                 }
                 ScheduledTask::RecoveryFinishPoll => {
                     if runtime.recovery.finish_due(Instant::now()) {
-                        runtime.event(&events, &wake, ApplicationEvent::RecoveryFinishDue);
+                        let view = runtime.recovery.view();
+                        let hint = crate::application::commands::ShowRecoveryHint {
+                            source: view.material_source.clone(),
+                            item_id: view.material_item_id,
+                            total_slides: None,
+                        };
+                        let saved = runtime
+                            .show
+                            .build_recovery_snapshot(
+                                Some(&hint),
+                                true,
+                                view.chairman_hint.clone(),
+                            )
+                            .map(Arc::new);
+                        let registry = runtime.fleet.snapshot().registry;
+                        if runtime
+                            .show
+                            .close(saved, &mut runtime.recovery, &registry, Instant::now())
+                            .is_ok()
+                        {
+                            runtime.recovery.set_finish_pending(false);
+                        }
                     }
                     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
+                }
+                ScheduledTask::ShowTick => {
+                    let registry = runtime.fleet.snapshot().registry;
+                    runtime.show.tick(Instant::now(), &registry);
+                    scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
                 }
             }
             runtime.metrics.deadline_fires = runtime.metrics.deadline_fires.saturating_add(1);
         }
 
-        runtime.fleet.poll(Instant::now());
+        {
+            let RuntimeState { fleet, show, .. } = &mut runtime;
+            fleet.poll(now, |event, registry| {
+                show.handle_fleet_event(event, registry, now);
+            });
+        }
 
         let metrics_due = last_metrics_publish.elapsed() >= METRICS_PUBLISH_INTERVAL;
         let recovery_dirty = runtime.recovery.take_dirty();
         let fleet_dirty = runtime.fleet.take_dirty();
-        if recovery_dirty || fleet_dirty || metrics_due {
+        let show_dirty = runtime.show.take_dirty();
+        if recovery_dirty || fleet_dirty || show_dirty || metrics_due {
             runtime.publish(&snapshot_cell);
             runtime.event(&events, &wake, ApplicationEvent::StateChanged { revision: runtime.revision });
             last_metrics_publish = Instant::now();
@@ -554,6 +635,7 @@ fn run_runtime(
     let cancelled_commands = cancel_pending_commands(&input, &mut runtime);
     let unflushed_forward_events = runtime.fleet.pending_len();
     runtime.fleet.detach(true);
+    runtime.show.set_handle(None, runtime.fleet.generation());
     let flush_error = runtime.recovery.shutdown_flush().err();
     if let Some(error) = &flush_error {
         crate::jlog!("[Application] shutdown_flush_failed: {error}");
@@ -584,7 +666,7 @@ fn cancel_pending_commands(input: &Receiver<RuntimeInput>, runtime: &mut Runtime
                 let _ = reply.send(result);
                 cancelled = cancelled.saturating_add(1);
             }
-            Ok(RuntimeInput::Observation(_)) | Ok(RuntimeInput::Wake) => {}
+            Ok(RuntimeInput::Wake) => {}
             Err(_) => break,
         }
     }
@@ -633,18 +715,325 @@ fn handle_input(
             // получает согласованный результат, а не прошлую ревизию.
             let recovery_dirty = runtime.recovery.take_dirty();
             let fleet_dirty = runtime.fleet.take_dirty();
-            if recovery_dirty || fleet_dirty {
+            let show_dirty = runtime.show.take_dirty();
+            if recovery_dirty || fleet_dirty || show_dirty {
                 runtime.publish(snapshot_cell);
                 let revision = runtime.revision;
                 runtime.event(events, wake, ApplicationEvent::StateChanged { revision });
             }
             let _ = reply.send(result);
         }
-        RuntimeInput::Observation(observation) => {
-            runtime.metrics.observations = runtime.metrics.observations.saturating_add(1);
-            runtime.recovery.observe(observation);
-        }
         RuntimeInput::Wake => {}
+    }
+}
+
+fn handle_show_command(
+    command: ShowCommand,
+    runtime: &mut RuntimeState,
+    events: &SyncSender<ApplicationEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> CommandReply {
+    let now = Instant::now();
+    let registry = runtime.fleet.snapshot().registry;
+    let reject = |message: String| {
+        CommandReply::Rejected(AppError {
+            code: "show_rejected",
+            message,
+        })
+    };
+    match command {
+        ShowCommand::Start {
+            group_id,
+            material,
+            seeds,
+            modes,
+            recovery_hint,
+        } => {
+            let operation = match runtime.operations.begin(
+                runtime.instance_id,
+                "show_start",
+                "запуск показа",
+            ) {
+                Ok(operation) => operation,
+                Err(error) => return CommandReply::Rejected(AppError::operation_limit(error)),
+            };
+            let result = runtime.show.start(
+                group_id,
+                material,
+                seeds,
+                &modes,
+                &mut runtime.recovery,
+                recovery_hint.as_ref(),
+                &registry,
+                now,
+            );
+            let outcome = if result.is_ok() {
+                OperationOutcome::Completed
+            } else {
+                OperationOutcome::Failed
+            };
+            let message = result.as_ref().err().cloned().unwrap_or_default();
+            if runtime.operations.finish(operation, outcome, message) {
+                runtime.event(
+                    events,
+                    wake,
+                    ApplicationEvent::OperationFinished {
+                        id: operation,
+                        outcome,
+                    },
+                );
+            }
+            match result {
+                Ok(_) => CommandReply::Accepted {
+                    operation: Some(operation),
+                },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "show_start_failed",
+                    message: error,
+                }),
+            }
+        }
+        ShowCommand::Close { saved } => {
+            let operation = match runtime.operations.begin(
+                runtime.instance_id,
+                "show_close",
+                "закрытие показа",
+            ) {
+                Ok(operation) => operation,
+                Err(error) => return CommandReply::Rejected(AppError::operation_limit(error)),
+            };
+            let result = runtime.show.close(
+                saved,
+                &mut runtime.recovery,
+                &registry,
+                now,
+            );
+            finish_show_operation(runtime, events, wake, operation, &result);
+            match result {
+                Ok(_) => CommandReply::Accepted {
+                    operation: Some(operation),
+                },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "show_close_failed",
+                    message: error,
+                }),
+            }
+        }
+        ShowCommand::ForceFinish { saved } => {
+            let operation = match runtime.operations.begin(
+                runtime.instance_id,
+                "show_force_finish",
+                "принудительное завершение",
+            ) {
+                Ok(operation) => operation,
+                Err(error) => return CommandReply::Rejected(AppError::operation_limit(error)),
+            };
+            let result = runtime.show.force_finish(
+                saved,
+                &mut runtime.recovery,
+                &registry,
+                now,
+            );
+            finish_show_operation(runtime, events, wake, operation, &result);
+            match result {
+                Ok(_) => CommandReply::Accepted {
+                    operation: Some(operation),
+                },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "show_force_finish_failed",
+                    message: error,
+                }),
+            }
+        }
+        ShowCommand::Next => match runtime.show.next(now, &registry) {
+            Ok(_) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::Previous => match runtime.show.prev(now, &registry) {
+            Ok(_) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::GoToSlide(number) => match runtime.show.go_to(number, now, &registry) {
+            Ok(_) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::NativeAction(action) => {
+            match runtime.show.native_action(action, now, &registry) {
+                Ok(_) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
+        ShowCommand::Synchronize => match runtime.show.synchronize(now, &registry) {
+            Ok(_) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::RestoreAll => match runtime.show.restore(None, now, &registry) {
+            Ok(_) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::RestoreDevice(agent_id) => {
+            match runtime.show.restore(Some(&agent_id), now, &registry) {
+                Ok(_) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
+        ShowCommand::SetChairman(agent_id) => {
+            match runtime.show.set_chairman(&agent_id, now) {
+                Ok(_) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
+        ShowCommand::CancelChairman => match runtime.show.cancel_chairman() {
+            Ok(()) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::CaptureControl => match runtime.show.capture_control() {
+            Ok(()) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::VideoControl { agent_id, control } => {
+            match runtime
+                .show
+                .video_control(agent_id.as_deref(), control, now, &registry)
+            {
+                Ok(_) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
+        ShowCommand::MediaControl {
+            slide,
+            shape_id,
+            control,
+        } => match runtime
+            .show
+            .media_control(slide, shape_id, control, now, &registry)
+        {
+            Ok(_) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::SetDisplayMode {
+            agent_id,
+            mode,
+            active,
+        } => {
+            if active {
+                match runtime.show.request_display_mode(&agent_id, mode, now) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => reject(error),
+                }
+            } else {
+                runtime.show.set_next_display_mode(&agent_id, mode);
+                CommandReply::Accepted { operation: None }
+            }
+        }
+        ShowCommand::SetTargetSelected { agent_id, selected } => {
+            runtime.show.set_target_selected(&agent_id, selected);
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::SelectAll {
+            agent_ids,
+            selected,
+        } => {
+            runtime.show.select_all(agent_ids, selected);
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::LocalNativeObservation {
+            slide,
+            click,
+            click_count,
+        } => match runtime
+            .show
+            .local_observation(slide, click, click_count, now, &registry)
+        {
+            Ok(_) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::LocalOperatorClick {
+            slide,
+            click,
+            click_count,
+        } => match runtime
+            .show
+            .local_click(slide, click, click_count, now, &registry)
+        {
+            Ok(_) => CommandReply::Accepted { operation: None },
+            Err(error) => reject(error),
+        },
+        ShowCommand::TransitionOpen { agent_id } => {
+            match runtime.show.transition_open(&agent_id, now, &registry) {
+                Ok(()) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
+        ShowCommand::TransitionClose { agent_id } => {
+            match runtime.show.transition_close(&agent_id, now, &registry) {
+                Ok(()) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
+        ShowCommand::TransitionFailed { agent_id, error } => {
+            runtime.show.transition_failed(&agent_id, error);
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::RestoreSaved { saved, finish } => {
+            runtime.show.restore_saved(&saved, finish, &registry);
+            if let Err(error) = runtime.recovery.save_critical(
+                Some(&saved),
+                finish || saved.is_closing(),
+            ) {
+                runtime.show.recovery_note_error(
+                    "",
+                    format!("восстановление: запись состояния не удалась: {error}"),
+                );
+            }
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::RecoveryCleanup { saved } => {
+            runtime.show.restore_cleanup(&saved, &registry);
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::SetAnimationExpectations(expectations) => {
+            runtime.show.set_animation_expectations(expectations);
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::SetLocalEngineState { ppt_closing } => {
+            runtime.show.set_ppt_closing(ppt_closing);
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::RecoveryNoteError { agent_id, error } => {
+            runtime.show.recovery_note_error(&agent_id, error);
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::RecoveryOpen(request) => {
+            runtime.show.recovery_open(request, now, &registry);
+            CommandReply::Accepted { operation: None }
+        }
+        ShowCommand::EffectResult(result) => {
+            runtime.show.complete_effect(result);
+            CommandReply::Accepted { operation: None }
+        }
+    }
+}
+
+fn finish_show_operation(
+    runtime: &mut RuntimeState,
+    events: &SyncSender<ApplicationEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    operation: super::commands::OperationId,
+    result: &Result<impl Sized, String>,
+) {
+    let outcome = if result.is_ok() {
+        OperationOutcome::Completed
+    } else {
+        OperationOutcome::Failed
+    };
+    let message = result.as_ref().err().cloned().unwrap_or_default();
+    if runtime.operations.finish(operation, outcome, message) {
+        runtime.event(
+            events,
+            wake,
+            ApplicationEvent::OperationFinished { id: operation, outcome },
+        );
     }
 }
 
@@ -658,16 +1047,24 @@ fn handle_command(
         AppCommand::Fleet(command) => match command {
             FleetCommand::Attach { receiver, handle, reset } => {
                 match runtime.fleet.attach(receiver, handle, reset) {
-                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Ok(()) => {
+                        runtime.show.set_handle(
+                            runtime.fleet.handle(),
+                            runtime.fleet.generation(),
+                        );
+                        CommandReply::Accepted { operation: None }
+                    }
                     Err(error) => CommandReply::Rejected(AppError::rejected_fleet(error)),
                 }
             }
             FleetCommand::Detach { clear } => {
                 runtime.fleet.detach(clear);
+                runtime.show.set_handle(None, runtime.fleet.generation());
                 CommandReply::Accepted { operation: None }
             }
             FleetCommand::Reset => {
                 runtime.fleet.detach(true);
+                runtime.show.set_handle(None, runtime.fleet.generation());
                 CommandReply::Accepted { operation: None }
             }
             FleetCommand::ForgetAgent(agent_id) => {
@@ -685,6 +1082,9 @@ fn handle_command(
             // проверить `Pending` и последующее определение результата.
             std::thread::sleep(duration);
             CommandReply::Accepted { operation: None }
+        }
+        AppCommand::Show(command) => {
+            handle_show_command(command, runtime, events, wake)
         }
         AppCommand::Recovery(command) => match command {
             RecoveryCommand::Reload => {

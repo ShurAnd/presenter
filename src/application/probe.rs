@@ -14,7 +14,9 @@ use crate::fleet::recovery::{
 use crate::fleet::AppMode;
 use crate::material::{DisplayMode, MaterialKind};
 
-use super::commands::{AppCommand, CommandReply, FleetCommand, RecoveryCommand};
+use super::commands::{
+    AppCommand, CommandReply, FleetCommand, RecoveryCommand, ShowCommand,
+};
 use super::runtime::ApplicationHandle;
 use super::show_dispatch::DispatchView;
 
@@ -282,7 +284,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         };
         let _start = show.start_with_modes(900, material.clone(), seeds, &modes);
         let initial = show.snapshot();
-        if initial.group_id != Some(900) || initial.participants.len() != 2 {
+        if initial.group_id != 900 || initial.participants.len() != 2 {
             return Err("ShowService start не создал группу из двух Agent".into());
         }
         if initial.revision == 0 {
@@ -356,7 +358,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             return Err("ShowService GoTo не увеличил revision снимка".into());
         }
         // Read-only snapshot не должен раскрывать mutable coordinator.
-        if after_goto.material.as_ref().map(|file| file.name.as_str()) != Some("show-probe.pptx") {
+        if after_goto.material.name.as_str() != "show-probe.pptx" {
             return Err("ShowService snapshot потерял material identity".into());
         }
 
@@ -436,6 +438,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }];
         let mut raster = NoRaster;
         let dispatch = crate::application::show_dispatch::execute_actions(
+            &[],
+            &[],
+            &[],
             &media,
             &native,
             &video,
@@ -578,6 +583,95 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show.active().is_some(),
                 show.retired().count()
             ));
+        }
+        let transaction = show.begin_transaction();
+        let before_rollback = show.snapshot().revision;
+        show.set_target_selected("rollback-probe", true);
+        show.rollback(transaction);
+        if show.snapshot().revision <= before_rollback {
+            return Err("ShowTransaction rollback уменьшил/не изменил revision".into());
+        }
+    }
+
+    // Сквозной application-маршрут: ApplicationCommand → runtime →
+    // production ShowService → snapshot. Сетевые команды без ControllerHandle
+    // классифицируются как no_connection и не объявляются исполненными.
+    {
+        let seeds = vec![
+            crate::show_coordinator::ParticipantSeed {
+                agent_id: "runtime-a".into(),
+                session_id: 11,
+                show_id: 1011,
+                slide_sync: true,
+                chairman_control: true,
+                raster_show: false,
+                chairman_ack: true,
+            },
+            crate::show_coordinator::ParticipantSeed {
+                agent_id: "runtime-b".into(),
+                session_id: 12,
+                show_id: 1012,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            },
+        ];
+        let modes = std::collections::BTreeMap::from([
+            ("runtime-a".into(), DisplayMode::Native),
+            ("runtime-b".into(), DisplayMode::Native),
+        ]);
+        match handle.submit(AppCommand::Show(ShowCommand::Start {
+            group_id: 4242,
+            material: crate::fleet::protocol::FileMeta {
+                sha256: "c".repeat(64),
+                size: 2048,
+                name: "runtime-probe.pptx".into(),
+            },
+            seeds,
+            modes,
+            recovery_hint: None,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("runtime StartShow: неожиданный ответ {other:?}")),
+        }
+        let started = handle.snapshot();
+        if started.show.group_id != 4242 || started.show.participants.len() != 2 {
+            return Err("ApplicationSnapshot не содержит ShowSnapshot после StartShow".into());
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::Next)) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("runtime Next: неожиданный ответ {other:?}")),
+        }
+        let next_snapshot = handle.snapshot();
+        if next_snapshot.show.target_slide.index() != Some(2) {
+            return Err("runtime Next не обновил ShowSnapshot".into());
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::GoToSlide(3))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("runtime GoToSlide: неожиданный ответ {other:?}")),
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::SetChairman("runtime-a".into()))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("runtime SetChairman: неожиданный ответ {other:?}")),
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::CancelChairman)) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("runtime CancelChairman: неожиданный ответ {other:?}")),
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("runtime Close: неожиданный ответ {other:?}")),
+        }
+        if !handle.snapshot().show.closing {
+            return Err("runtime Close не выставил closing в ShowSnapshot".into());
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("runtime ForceFinish: неожиданный ответ {other:?}")),
+        }
+        if handle.snapshot().show.active().is_some() {
+            return Err("runtime ForceFinish не освободил активный показ".into());
         }
     }
 
@@ -768,6 +862,60 @@ impl crate::application::show_dispatch::FleetCommandSink for RecordingSink {
             operation_id,
             show_id,
         });
+        Ok(())
+    }
+
+    fn open_presentation(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _file: &crate::fleet::protocol::FileMeta,
+        _display_mode: crate::material::DisplayMode,
+        _slide: Option<u32>,
+        _total_slides: Option<u32>,
+    ) -> Result<(), String> {
+        self.calls.borrow_mut().push(RecordedCall {
+            agent_id: agent_id.into(),
+            session_id,
+            operation_id,
+            show_id,
+        });
+        Ok(())
+    }
+
+    fn close_presentation(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+    ) -> Result<(), String> {
+        self.calls.borrow_mut().push(RecordedCall {
+            agent_id: agent_id.into(),
+            session_id,
+            operation_id,
+            show_id,
+        });
+        Ok(())
+    }
+
+    fn chairman_authority(
+        &self,
+        _agent_id: &str,
+        _session_id: u64,
+        _state: Option<&crate::fleet::protocol::ChairmanAuthorityState>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn show_return(
+        &self,
+        _agent_id: &str,
+        _session_id: u64,
+        _state: Option<&crate::fleet::protocol::ShowReturnState>,
+    ) -> Result<(), String> {
         Ok(())
     }
 }

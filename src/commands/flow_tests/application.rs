@@ -332,7 +332,7 @@ fn ui_goto_number_forwards_remote_command_without_changing_local_show() {
 fn ui_remote_only_group_supports_next_prev_goto_and_typed_navigation() {
     let mut a = test_app();
     let file = fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() };
-    a.show_service.transitional_mut().start(1, file.clone(), vec![show_coordinator::ParticipantSeed {
+    a.show.transitional_mut().start(1, file.clone(), vec![show_coordinator::ParticipantSeed {
         agent_id: "agent-a".into(), session_id: 7, show_id: 10, slide_sync: true, chairman_control: false, raster_show: false, chairman_ack: false,
     }]);
     let mut status = fleet::protocol::PresentationStatus::idle();
@@ -343,22 +343,22 @@ fn ui_remote_only_group_supports_next_prev_goto_and_typed_navigation() {
     status.total_slides = Some(10);
     status.state_seq = 1;
     status.file = Some(file);
-    a.show_service.transitional_mut().on_status("agent-a", &status, Instant::now());
+    a.show.transitional_mut().on_status("agent-a", &status, Instant::now());
 
     a.act(Cmd::Next);
-    assert_eq!(a.show_service.active().unwrap().target_slide, 2);
+    assert_eq!(a.show.active().unwrap().target_slide, 2);
     assert!(a.session.show.is_none());
     a.act(Cmd::Prev);
-    assert_eq!(a.show_service.active().unwrap().target_slide, 1);
+    assert_eq!(a.show.active().unwrap().target_slide, 1);
     let view = a.view();
     assert!(view.active.is_none());
     a.goto_number("7", &view);
-    assert_eq!(a.show_service.active().unwrap().target_slide, 7);
+    assert_eq!(a.show.active().unwrap().target_slide, 7);
     a.goto_number("11", &view);
-    assert_eq!(a.show_service.active().unwrap().target_slide, 7);
+    assert_eq!(a.show.active().unwrap().target_slide, 7);
     assert!(a.ui.status.contains("Нет слайда"));
     assert!(a.goto_typed("8", true, &view));
-    assert_eq!(a.show_service.active().unwrap().target_slide, 8);
+    assert_eq!(a.show.active().unwrap().target_slide, 8);
 }
 
 #[test]
@@ -832,43 +832,43 @@ fn paused_or_zoomed_show_does_not_auto_restore() {
 #[test]
 fn independent_local_pdf_is_not_captured_by_remote_group() {
     let mut a = test_app();
-    a.show_service.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    a.show.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     open_pdf(&mut a, 21, 5);
     a.act(Cmd::GoTo { page: 2 });
     assert_eq!(a.session.show.as_ref().unwrap().page, 2, "локальный PDF получил команду");
-    assert_eq!(a.show_service.active().unwrap().target_slide, 1, "группа не перехватила GoTo");
+    assert_eq!(a.show.active().unwrap().target_slide, 1, "группа не перехватила GoTo");
 }
 
 #[test]
 fn independent_local_video_is_not_captured_by_remote_group() {
     let mut a = test_app();
-    a.show_service.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    a.show.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     stage8_video(&mut a, 22);
     a.act(Cmd::GoTo { page: 3 });
     assert!(a.session.show.is_some());
-    assert_eq!(a.show_service.active().unwrap().target_slide, 1, "видео не управляет группой");
+    assert_eq!(a.show.active().unwrap().target_slide, 1, "видео не управляет группой");
 }
 
 #[test]
 fn independent_local_powerpoint_is_not_captured_by_remote_group() {
     let mut a = test_app();
-    a.show_service.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    a.show.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     stage8_ppt(&mut a, 23);
     a.act(Cmd::Next);
-    assert_eq!(a.show_service.active().unwrap().target_slide, 1, "локальный PPTX не управляет группой");
+    assert_eq!(a.show.active().unwrap().target_slide, 1, "локальный PPTX не управляет группой");
     a.act(Cmd::Prev);
-    assert_eq!(a.show_service.active().unwrap().target_slide, 1);
+    assert_eq!(a.show.active().unwrap().target_slide, 1);
 }
 
 #[test]
 fn local_close_does_not_close_remote_group() {
     let mut a = test_app();
-    a.show_service.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
+    a.show.transitional_mut().start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     open_pdf(&mut a, 25, 5);
     a.act(Cmd::Close);
     assert!(a.session.show.is_none());
-    assert!(a.show_service.active().is_some());
-    assert!(!a.show_service.active().unwrap().closing);
+    assert!(a.show.active().is_some());
+    assert!(!a.show.active().unwrap().closing);
 }
 
 #[test]
@@ -884,7 +884,7 @@ fn plain_local_mode_without_fleet_still_navigates() {
 #[test]
 fn remote_group_navigation_updates_target_without_local_slideshow() {
     let mut a = test_app();
-    a.show_service.transitional_mut().start(
+    a.show.transitional_mut().start(
         1,
         stage51_group_file(),
         vec![show_coordinator::ParticipantSeed {
@@ -904,9 +904,9 @@ fn remote_group_navigation_updates_target_without_local_slideshow() {
     status.file = Some(stage51_group_file());
     status.current_slide = Some(1);
     status.total_slides = Some(10);
-    a.show_service.transitional_mut().on_status("agent-a", &status, Instant::now());
+    a.show.transitional_mut().on_status("agent-a", &status, Instant::now());
     a.show_next();
-    let active = a.show_service.active().unwrap();
+    let active = a.show.active().unwrap();
     assert_eq!(active.target_slide.index(), Some(2));
     assert_eq!(
         active.participants["agent-a"]

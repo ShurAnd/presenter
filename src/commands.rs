@@ -661,7 +661,7 @@ impl App {
         self.finalize_show_close();
         if let Some(id) = self.ppt.pending_open.take() {
             if !self
-                .show_service
+                .show
                 .active()
                 .is_some_and(|active| active.closing)
             {

@@ -5,10 +5,16 @@
 //! пакет №9; здесь фиксируются только операции, владельцем которых уже стал
 //! `application::runtime`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::fleet::protocol::{FileMeta, MediaControl, NativeAction, VideoControl};
 use crate::fleet::recovery::SavedActiveShow;
+use crate::material::DisplayMode;
+use crate::show_coordinator::{OpenCommand, ParticipantSeed};
+
+use super::effects::PlatformEffectResult;
 
 /// Идентификатор команды в пределах одного экземпляра runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -100,15 +106,110 @@ pub(crate) enum FleetCommand {
     RenameAgent { agent_id: String, name: String },
 }
 
-/// Прикладные команды пакета №5. Остальные намерения пока исполняет
-/// legacy-адаптер egui; они не объявляются здесь, чтобы не создавать второй
-/// набор бизнес-правил.
+/// Прикладные команды показа. GUI выражает намерение; ShowService внутри
+/// runtime проверяет доступность, формирует план и исполняет сетевую часть.
+#[derive(Clone, Debug)]
+pub(crate) struct ShowRecoveryHint {
+    pub(crate) source: Option<String>,
+    pub(crate) item_id: Option<u64>,
+    pub(crate) total_slides: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ShowCommand {
+    Start {
+        group_id: u64,
+        material: FileMeta,
+        seeds: Vec<ParticipantSeed>,
+        modes: BTreeMap<String, DisplayMode>,
+        recovery_hint: Option<ShowRecoveryHint>,
+    },
+    Close {
+        saved: Option<Arc<SavedActiveShow>>,
+    },
+    ForceFinish {
+        saved: Option<Arc<SavedActiveShow>>,
+    },
+    Next,
+    Previous,
+    GoToSlide(u32),
+    NativeAction(NativeAction),
+    Synchronize,
+    RestoreAll,
+    RestoreDevice(String),
+    SetChairman(String),
+    CancelChairman,
+    CaptureControl,
+    VideoControl {
+        agent_id: Option<String>,
+        control: VideoControl,
+    },
+    MediaControl {
+        slide: u32,
+        shape_id: i32,
+        control: MediaControl,
+    },
+    SetDisplayMode {
+        agent_id: String,
+        mode: DisplayMode,
+        active: bool,
+    },
+    SetTargetSelected {
+        agent_id: String,
+        selected: bool,
+    },
+    SelectAll {
+        agent_ids: Vec<String>,
+        selected: bool,
+    },
+    LocalNativeObservation {
+        slide: u32,
+        click: Option<i32>,
+        click_count: Option<i32>,
+    },
+    LocalOperatorClick {
+        slide: u32,
+        click: i32,
+        click_count: Option<i32>,
+    },
+    TransitionOpen {
+        agent_id: String,
+    },
+    TransitionClose {
+        agent_id: String,
+    },
+    TransitionFailed {
+        agent_id: String,
+        error: String,
+    },
+    RestoreSaved {
+        saved: Arc<SavedActiveShow>,
+        finish: bool,
+    },
+    RecoveryCleanup {
+        saved: Arc<SavedActiveShow>,
+    },
+    SetAnimationExpectations(BTreeMap<u32, u32>),
+    SetLocalEngineState {
+        ppt_closing: bool,
+    },
+    RecoveryNoteError {
+        agent_id: String,
+        error: String,
+    },
+    RecoveryOpen(OpenCommand),
+    EffectResult(PlatformEffectResult),
+}
+
+/// Прикладные команды Runtime. Показ, восстановление и Fleet registry
+/// исполняются application-владельцами; GUI не вызывает их mutable API напрямую.
 ///
 /// Команда не обязана быть `Clone`: `FleetCommand::Attach` переносит
 /// единственный receiver транспортных событий и shared service handle.
 pub(crate) enum AppCommand {
     Recovery(RecoveryCommand),
     Fleet(FleetCommand),
+    Show(ShowCommand),
     /// Диагностическая пауза runtime. Компилируется только в debug-сборке,
     /// чтобы probe мог проверить timeout принятой команды без второго runtime.
     #[cfg(debug_assertions)]

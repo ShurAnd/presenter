@@ -617,7 +617,7 @@ impl OperatorRuntime {
 impl App {
     pub(crate) fn operator_runtime_material_key(&mut self) -> Option<OperatorMaterial> {
         let (group_id, active_material, active_kind, active_total) = {
-            let active = self.show_service.active()?;
+            let active = self.show.active()?;
             (
                 active.group_id,
                 active.material.clone(),
@@ -699,7 +699,7 @@ impl App {
             jlog!("[OperatorRuntime] OPERATOR_STANDALONE_REJECTED reason=option_disabled");
             return false;
         }
-        if self.show_service.active().is_some() {
+        if self.show.active().is_some() {
             self.ui.status =
                 "Сначала завершите действующий групповой показ или выберите Agent".into();
             jlog!("[OperatorRuntime] OPERATOR_STANDALONE_REJECTED reason=active_group");
@@ -820,7 +820,7 @@ impl App {
             } else if self.operator_runtime.closing.is_none() {
                 self.operator_runtime.state = OperatorRuntimeState::Disabled;
             }
-        } else if self.show_service.active().is_some() {
+        } else if self.show.active().is_some() {
             // Явное включение опции снова показывает материал.
             self.operator_runtime.visibility_policy_hidden = false;
             self.operator_runtime_open_current(false);
@@ -830,7 +830,7 @@ impl App {
         }
         jlog!(
             "[OperatorRuntime] OPTION enabled={enabled} active={}",
-            self.show_service.active().is_some()
+            self.show.active().is_some()
         );
     }
 
@@ -885,7 +885,7 @@ impl App {
     }
 
     pub(crate) fn operator_runtime_toggle_visibility(&mut self) {
-        if self.show_service.active().is_none()
+        if self.show.active().is_none()
             && self.operator_runtime.standalone
             && matches!(
                 self.operator_runtime.state,
@@ -898,7 +898,7 @@ impl App {
             self.operator_runtime_request_visibility(visible, "standalone_button");
             return;
         }
-        if self.show_service.active().is_none() {
+        if self.show.active().is_none() {
             if self.operator_runtime.closing.is_some()
                 || self.operator_runtime.has_backend()
                 || self.operator_runtime.material.is_some()
@@ -926,7 +926,7 @@ impl App {
             OperatorRuntimeState::Failed
             | OperatorRuntimeState::Idle
             | OperatorRuntimeState::Closing => {
-                if self.show_service.active().is_some() {
+                if self.show.active().is_some() {
                     if self.operator_runtime.closing.is_some() {
                         self.operator_runtime_restore_lost();
                     } else {
@@ -1281,7 +1281,7 @@ impl App {
             return;
         }
         if !pending.material.standalone {
-            let Some(active) = self.show_service.active() else {
+            let Some(active) = self.show.active() else {
                 self.operator_runtime.state = OperatorRuntimeState::Idle;
                 return;
             };
@@ -1500,7 +1500,7 @@ impl App {
             .as_ref()
             .is_some_and(|material| material.group_id == group_id);
         if belongs
-            || self.show_service.active().is_none()
+            || self.show.active().is_none()
             || self.operator_runtime.closing.is_some()
         {
             self.operator_runtime_close_material("group_close");
@@ -1747,7 +1747,7 @@ impl App {
         if !self.cfg.operator_show_material {
             return;
         }
-        if self.show_service.active().is_none()
+        if self.show.active().is_none()
             && self.operator_runtime.closing.is_none()
             && !(self.operator_runtime.standalone && self.operator_runtime.material.is_some())
         {
@@ -1800,7 +1800,7 @@ impl App {
             return;
         }
         if self.operator_runtime.state == OperatorRuntimeState::Failed {
-            if self.show_service.active().is_some() {
+            if self.show.active().is_some() {
                 self.operator_runtime_open_current(false);
             } else if self.operator_runtime.standalone {
                 if let Some(material) = self.operator_runtime.material.clone() {
@@ -1876,7 +1876,7 @@ impl App {
             self.operator_runtime.error = Some("операторское окно не подтвердило готовность".into());
             jlog!("[OperatorRuntime] OPERATOR_RUNTIME_FAILED reason=open_timeout");
         }
-        let Some(active) = self.show_service.active() else {
+        let Some(active) = self.show.active() else {
             // Самостоятельный показ не зависит от ActiveShow и Fleet-сервера.
             if self.operator_runtime.standalone || self.operator_runtime.closing.is_some() {
                 self.operator_runtime_poll_release(now);
@@ -2682,12 +2682,12 @@ impl App {
         let Some(edge) = edge else {
             return;
         };
-        let Some(active) = self.show_service.active() else {
+        let Some(active) = self.show.active() else {
             return;
         };
         if active.kind != Some(MaterialKind::PowerPoint)
             || active.closing
-            || self.show_service.control_source()
+            || self.show.control_source()
                 != crate::show_coordinator::ControlSource::Operator
             || self.operator_runtime.material.as_ref().is_none_or(|material| {
                 material.group_id != active.group_id
@@ -2722,18 +2722,16 @@ impl App {
             ppt::NavAction::Next => crate::fleet::protocol::NativeAction::Next,
             ppt::NavAction::Previous => crate::fleet::protocol::NativeAction::Previous,
         };
-        let mut next = || crate::ui_fleet::next_presentation_id();
-        match self.show_service.native_action(action, now, &mut next) {
-            Ok(plan) => {
-                let sent = plan.native_actions.len();
-                self.dispatch_navigation_plan(plan);
+        match self.submit_show(crate::application::commands::ShowCommand::NativeAction(action)) {
+            crate::application::commands::CommandReply::Rejected(error) => {
                 jlog!(
-                    "[OperatorRuntime] NATIVE_NAV_ACTION_REQUESTED source=physical_arrow action={action:?} recipients={sent}"
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED source=physical_arrow action={action:?} reason={}",
+                    error.message
                 );
             }
-            Err(error) => {
+            _ => {
                 jlog!(
-                    "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED source=physical_arrow action={action:?} reason={error}"
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_REQUESTED source=physical_arrow action={action:?}"
                 );
             }
         }
@@ -2749,13 +2747,13 @@ impl App {
         if material.kind != MaterialKind::PowerPoint {
             return false;
         }
-        if let Some(active) = self.show_service.active() {
+        if let Some(active) = self.show.active() {
             if material.group_id != active.group_id
                 || !material
                     .file
                     .sha256
                     .eq_ignore_ascii_case(&active.material.sha256)
-                || self.show_service.control_source()
+                || self.show.control_source()
                     != crate::show_coordinator::ControlSource::Operator
             {
                 return false;
@@ -3184,7 +3182,7 @@ impl App {
     }
 
     fn operator_runtime_follow_group(&mut self, now: Instant) {
-        let Some(active) = self.show_service.active() else { return };
+        let Some(active) = self.show.active() else { return };
         let Some(slide) = active.target_slide.index() else { return };
         let click = active.restore_click.or(active.target_click);
         let target = (slide, click);
@@ -3246,7 +3244,7 @@ impl App {
     }
 
     fn operator_runtime_group_video_status(&self) -> Option<VideoStatus> {
-        let active = self.show_service.active()?;
+        let active = self.show.active()?;
         if active.kind != Some(MaterialKind::Video) {
             return None;
         }
@@ -3542,7 +3540,7 @@ impl App {
                 self.operator_runtime_apply_visibility(true);
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     let target = self
-                        .show_service
+                        .show
                         .active()
                         .and_then(|active| {
                             active
@@ -4014,7 +4012,7 @@ impl App {
     }
 
     fn operator_runtime_after_ppt_position(&mut self, now: Instant) {
-        let active = self.show_service.active();
+        let active = self.show.active();
         let group_target = active.and_then(|active| {
             active
                 .target_slide
@@ -4034,7 +4032,7 @@ impl App {
                 })
         });
         let chairman = self
-            .show_service
+            .show
             .control_source()
             != crate::show_coordinator::ControlSource::Operator;
         let follow_error = self.operator_runtime.error.is_some();
@@ -4185,7 +4183,7 @@ impl App {
         }) else {
             return;
         };
-        let Some(active) = self.show_service.active() else {
+        let Some(active) = self.show.active() else {
             return;
         };
         if active.kind != Some(MaterialKind::PowerPoint) {
@@ -4197,25 +4195,27 @@ impl App {
         }) {
             return;
         }
-        let mut next = || crate::ui_fleet::next_presentation_id();
-        match self
-            .show_service
-            .observe_local_native_position(slide, click, click_count, now, &mut next)
-        {
-            Ok(plan) => {
+        match self.submit_show(
+            crate::application::commands::ShowCommand::LocalNativeObservation {
+                slide,
+                click,
+                click_count,
+            },
+        ) {
+            crate::application::commands::CommandReply::Rejected(error) => {
+                jlog!(
+                    "[OperatorRuntime] NATIVE_NAV_ECHO_REJECTED slide={slide} reason={}",
+                    error.message
+                );
+            }
+            _ => {
                 self.operator_runtime.pending_intent = None;
-                self.dispatch_navigation_plan(plan);
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     ppt.intent_sent_for = Some((slide, click));
                     ppt.suppress_until = now;
                 }
                 jlog!(
                     "[OperatorRuntime] NATIVE_NAV_TELEMETRY_ECHO_SUPPRESSED slide={slide} click={click:?} count={click_count:?}"
-                );
-            }
-            Err(error) => {
-                jlog!(
-                    "[OperatorRuntime] NATIVE_NAV_ECHO_REJECTED slide={slide} reason={error}"
                 );
             }
         }
@@ -4253,7 +4253,7 @@ impl App {
 
     fn operator_runtime_process_intent(&mut self, now: Instant) {
         let Some(intent) = self.operator_runtime.pending_intent.take() else { return };
-        let Some(active) = self.show_service.active() else {
+        let Some(active) = self.show.active() else {
             self.operator_runtime.notice =
                 Some("Локальное действие отменено: группа уже завершена".into());
             jlog!("[OperatorRuntime] OPERATOR_STALE_EVENT kind=nav_intent reason=no_group");
@@ -4285,7 +4285,7 @@ impl App {
             );
             return;
         }
-        if self.show_service.control_source() != crate::show_coordinator::ControlSource::Operator {
+        if self.show.control_source() != crate::show_coordinator::ControlSource::Operator {
             self.operator_runtime.notice =
                 Some("Локальное действие оператора не распространено: управляет председатель".into());
             jlog!(
@@ -4323,16 +4323,14 @@ impl App {
             );
             return;
         }
-        let mut next = || crate::ui_fleet::next_presentation_id();
-        match self.show_service.local_operator_click(
-            intent.slide,
-            intent.click,
-            intent.click_count,
-            now,
-            &mut next,
+        match self.submit_show(
+            crate::application::commands::ShowCommand::LocalOperatorClick {
+                slide: intent.slide,
+                click: intent.click,
+                click_count: intent.click_count,
+            },
         ) {
-            Ok(plan) => {
-                self.dispatch_navigation_plan(plan);
+            crate::application::commands::CommandReply::Accepted { .. } => {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     ppt.suppress_until = now + OPERATOR_PPT_ECHO;
                     operator_ppt_clear_suppression(ppt);
@@ -4346,15 +4344,18 @@ impl App {
                     intent.click_count
                 );
             }
-            Err(error) => {
+            crate::application::commands::CommandReply::Rejected(error) => {
                 self.operator_runtime.notice = Some(format!(
-                    "Локальное действие не распространено: {error}"
+                    "Локальное действие не распространено: {}",
+                    error.message
                 ));
                 jlog!(
-                    "[OperatorRuntime] OPERATOR_NAV_ECHO_SUPPRESSED slide={} reason={error}",
-                    intent.slide
+                    "[OperatorRuntime] OPERATOR_NAV_ECHO_SUPPRESSED slide={} reason={}",
+                    intent.slide,
+                    error.message
                 );
             }
+            _ => {}
         }
     }
 
@@ -4709,7 +4710,7 @@ impl App {
                 .as_ref()
                 .map_or(1, |pdf| pdf.page.max(1))
         } else {
-            self.show_service
+            self.show
                 .active()
                 .and_then(|active| active.target_slide.index())
                 .unwrap_or(1)

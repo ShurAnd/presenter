@@ -1,27 +1,68 @@
 //! Прикладной владелец ShowCoordinator без egui и без второго координатора.
 //!
-//! Пакет №5.3.2 выполняет ShowService на том же потоке, что и legacy GUI.
-//! Сетевые, raster и платформенные effects пока исполняет существующий
-//! `dispatch_navigation_plan`; это следующая граница, а не текущая.
-//!
-//! Чтение состояния идёт через `Deref<Target = ShowCoordinator>` (read-only).
-//! Мутации, ещё не переведённые на методы ShowService, явно помечены
-//! `transitional_mut()` и количественно учитываются в отчёте.
+//! С пакета №5.3.4 ShowService принадлежит Application Runtime и выполняется в
+//! его потоке. Legacy GUI получает immutable `ShowSnapshot` через
+//! `ApplicationSnapshot` и отправляет только типизированные `ShowCommand`.
+//! Сетевые планы исполняет `application::show_runtime`, платформенные effects
+//! возвращаются в GUI отдельным контрактом.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::fleet::protocol::{
-    ChairmanAuthorityState, FileMeta, MediaControl, NativeAction, ShowReturnState, VideoControl,
+    ChairmanAuthorityState, FileMeta, MediaControl, NativeAction, VideoControl,
 };
 use crate::fleet::{AgentRegistry, FleetEvent};
 use crate::material::{DisplayMode, MaterialKind, NavigationAvailability, ShowPosition};
 use crate::show_coordinator::{
     CloseSummary, ControlSource, DisplayTransitionPhase, NavigationPlan, OpenCommand, Participant,
-    RecoveryPhase, RestoreResult, RetiredShow, ShowCoordinator, SlideCommand, StartPlan,
-    VideoSeekView,
+    RecoveryPhase, RestoreResult, RetiredShow, ShowCoordinator, SlideCommand, SlideSyncState,
+    StartPlan, VideoSeekView,
 };
+
+static NEXT_PRESENTATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Единый process-wide генератор OperationId/ShowId для Controller. Runtime и
+/// legacy-адаптер используют один счётчик, поэтому идентификаторы не
+/// пересекаются между GUI-намерениями и прикладным исполнением.
+pub(crate) fn next_presentation_id() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u64)
+        .unwrap_or(1);
+    let mut prev = NEXT_PRESENTATION_ID.load(Ordering::SeqCst);
+    loop {
+        let next = now.max(prev.saturating_add(1)).max(1);
+        match NEXT_PRESENTATION_ID.compare_exchange(
+            prev,
+            next,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Не выдавать новые идентификаторы ниже сохранённых, даже если часы
+/// компьютера откатились назад.
+pub(crate) fn reserve_presentation_id_above(id: u64) {
+    let mut prev = NEXT_PRESENTATION_ID.load(Ordering::SeqCst);
+    while prev < id {
+        match NEXT_PRESENTATION_ID.compare_exchange(
+            prev,
+            id,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
+}
 
 /// Immutable снимок show state для GUI/probe. Содержит только данные,
 /// необходимые существующему интерфейсу: participant/retired views и
@@ -33,13 +74,14 @@ pub(crate) struct ShowSnapshot {
     /// каждом переходном/прикладном изменении; используется для обнаружения
     /// устаревшего снимка, но не заменяет authoritative-проверки координатора.
     pub(crate) revision: u64,
-    pub(crate) group_id: Option<u64>,
+    pub(crate) group_id: u64,
     pub(crate) intent_seq: u64,
-    pub(crate) material: Option<FileMeta>,
+    pub(crate) material: FileMeta,
     pub(crate) kind: Option<MaterialKind>,
     pub(crate) target_slide: ShowPosition,
     pub(crate) target_click: Option<i32>,
     pub(crate) target_click_count: Option<i32>,
+    pub(crate) restore_click: Option<i32>,
     pub(crate) total_slides: Option<u32>,
     pub(crate) closing: bool,
     pub(crate) restoring: bool,
@@ -53,16 +95,69 @@ pub(crate) struct ShowSnapshot {
     pub(crate) navigation: NavigationAvailability,
     pub(crate) close_summary: Option<CloseSummary>,
     pub(crate) restore_results: BTreeMap<String, RestoreResult>,
-    pub(crate) return_states: BTreeMap<String, Option<ShowReturnState>>,
-    pub(crate) chairman_states: BTreeMap<String, Option<ChairmanAuthorityState>>,
     pub(crate) recovery_requests: Vec<OpenCommand>,
     pub(crate) sync_summary: Option<(usize, usize)>,
     pub(crate) sync_correction_count: usize,
     pub(crate) display_animation_step: (Option<i32>, Option<i32>),
     pub(crate) video_seek_view: Option<VideoSeekView>,
     pub(crate) compact_group_status: Option<String>,
+    pub(crate) platform_error: Option<String>,
+    pub(crate) pending_effects: Vec<super::effects::PendingEffectView>,
+    pub(crate) timer_offset: Duration,
+    pub(crate) started_at: Option<Instant>,
+    #[cfg(test)]
+    test_show: std::sync::Arc<std::sync::Mutex<ShowCoordinator>>,
     snapshot_at: Instant,
     started_elapsed_at_snapshot: Option<Duration>,
+}
+
+impl Default for ShowSnapshot {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            revision: 0,
+            group_id: 0,
+            intent_seq: 0,
+            material: FileMeta {
+                sha256: String::new(),
+                size: 0,
+                name: String::new(),
+            },
+            kind: None,
+            target_slide: ShowPosition::NotApplicable,
+            target_click: None,
+            target_click_count: None,
+            restore_click: None,
+            total_slides: None,
+            closing: false,
+            restoring: false,
+            participants: BTreeMap::new(),
+            retired: Vec::new(),
+            selected_targets: HashSet::new(),
+            next_display_modes: BTreeMap::new(),
+            control_source: ControlSource::Operator,
+            chairman_appointment: None,
+            chairman_transfer: None,
+            navigation: NavigationAvailability::default(),
+            close_summary: None,
+            restore_results: BTreeMap::new(),
+
+            recovery_requests: Vec::new(),
+            sync_summary: None,
+            sync_correction_count: 0,
+            display_animation_step: (None, None),
+            video_seek_view: None,
+            compact_group_status: None,
+            platform_error: None,
+            pending_effects: Vec::new(),
+            timer_offset: Duration::ZERO,
+            started_at: None,
+            #[cfg(test)]
+            test_show: std::sync::Arc::new(std::sync::Mutex::new(ShowCoordinator::default())),
+            snapshot_at: now,
+            started_elapsed_at_snapshot: None,
+        }
+    }
 }
 
 pub(crate) struct ShowService {
@@ -150,9 +245,9 @@ impl Deref for ShowService {
 }
 
 impl ShowService {
-    /// Переходный mutable-доступ для ещё не перенесённых production-маршрутов.
-    /// Каждый вызов учитывается; после переноса Start/Close/Restore/Chairman/
-    /// Video/Media/status/recovery будет удалён.
+    /// Test-only доступ для существующих unit-тестов координатора. Production
+    /// GUI не получает mutable ShowCoordinator.
+    #[cfg(test)]
     pub(crate) fn transitional_mut(&mut self) -> &mut ShowCoordinator {
         self.mutate()
     }
@@ -261,30 +356,24 @@ impl ShowService {
                     .map(|result| (agent_id.clone(), result))
             })
             .collect();
-        let return_states = known
-            .iter()
-            .map(|agent_id| (agent_id.clone(), self.coordinator.return_state(agent_id)))
-            .collect();
-        let chairman_states = known
-            .iter()
-            .map(|agent_id| {
-                (
-                    agent_id.clone(),
-                    self.coordinator.chairman_state_for_agent(agent_id),
-                )
-            })
-            .collect();
         ShowSnapshot {
             revision: self.revision,
-            group_id: active.map(|active| active.group_id),
+            group_id: active.map_or(0, |active| active.group_id),
             intent_seq: active.map_or(0, |active| active.intent_seq),
-            material: active.map(|active| active.material.clone()),
+            material: active
+                .map(|active| active.material.clone())
+                .unwrap_or(FileMeta {
+                    sha256: String::new(),
+                    size: 0,
+                    name: String::new(),
+                }),
             kind: active.and_then(|active| active.kind),
             target_slide: active
                 .map(|active| active.target_slide)
                 .unwrap_or(ShowPosition::NotApplicable),
             target_click: active.and_then(|active| active.target_click),
             target_click_count: active.and_then(|active| active.target_click_count),
+            restore_click: active.and_then(|active| active.restore_click),
             total_slides: active.and_then(|active| active.total_slides),
             closing: active.is_some_and(|active| active.closing),
             restoring: self.coordinator.restore_running(),
@@ -298,14 +387,18 @@ impl ShowService {
             navigation: self.coordinator.navigation_availability(),
             close_summary: self.coordinator.close_summary(),
             restore_results,
-            return_states,
-            chairman_states,
             recovery_requests: self.coordinator.recovery_requests(),
             sync_summary: self.coordinator.sync_summary(),
             sync_correction_count: self.coordinator.sync_correction_count(),
             display_animation_step: self.coordinator.display_animation_step(),
             video_seek_view: self.coordinator.video_seek_view(),
             compact_group_status: self.coordinator.compact_group_status(),
+            platform_error: None,
+            pending_effects: Vec::new(),
+            timer_offset: self.coordinator.timer_offset(),
+            started_at: self.coordinator.started_at(),
+            #[cfg(test)]
+            test_show: std::sync::Arc::new(std::sync::Mutex::new(ShowCoordinator::default())),
             snapshot_at,
             started_elapsed_at_snapshot: self.coordinator.started_elapsed(snapshot_at),
         }
@@ -448,30 +541,6 @@ impl ShowService {
         );
     }
 
-    pub(crate) fn recovery_asset_request(
-        &mut self,
-        agent_id: &str,
-    ) -> Option<crate::show_coordinator::OpenCommand> {
-        self.mutate().recovery_asset_request(agent_id)
-    }
-
-    pub(crate) fn recovery_open_failed(
-        &mut self,
-        agent_id: &str,
-        session_id: u64,
-        show_id: u64,
-        operation_id: u64,
-        error: String,
-    ) {
-        self.mutate().on_recovery_open_error(
-            agent_id,
-            session_id,
-            show_id,
-            operation_id,
-            error,
-        );
-    }
-
     pub(crate) fn recovery_note_error(&mut self, agent_id: &str, error: String) {
         self.mutate().recovery_note_error(agent_id, error);
     }
@@ -604,10 +673,6 @@ impl ShowService {
         expectations: BTreeMap<u32, u32>,
     ) {
         self.mutate().set_animation_expectations(expectations);
-    }
-
-    pub(crate) fn selected_targets(&self) -> &HashSet<String> {
-        self.coordinator.selected_targets()
     }
 
     pub(crate) fn authorize_session(&mut self, agent_id: &str, session_id: u64) {
@@ -968,16 +1033,8 @@ impl ShowService {
         self.mutate().update_embedded_media_capability(agent_id, supported);
     }
 
-    pub(crate) fn revoke_sessions(&mut self) {
-        self.mutate().revoke_sessions();
-    }
-
     pub(crate) fn on_offline(&mut self, agent_id: &str, session_id: u64) {
         self.mutate().on_offline(agent_id, session_id);
-    }
-
-    pub(crate) fn remove_agent(&mut self, agent_id: &str) {
-        self.mutate().remove_agent(agent_id);
     }
 
     pub(crate) fn set_target_selected(&mut self, agent_id: &str, selected: bool) {
@@ -1063,6 +1120,234 @@ impl ShowService {
     }
 }
 
+#[cfg(test)]
+impl ShowSnapshot {
+    pub(crate) fn from_coordinator(coordinator: &ShowCoordinator) -> Self {
+        ShowService {
+            coordinator: coordinator.clone(),
+            revision: 0,
+        }
+        .snapshot()
+    }
+
+    pub(crate) fn transitional_mut(&self) -> std::sync::MutexGuard<'_, ShowCoordinator> {
+        self.test_show.lock().unwrap()
+    }
+
+    pub(crate) fn start(
+        &self,
+        group_id: u64,
+        material: FileMeta,
+        seeds: Vec<crate::show_coordinator::ParticipantSeed>,
+    ) -> StartPlan {
+        self.test_show.lock().unwrap().start(group_id, material, seeds)
+    }
+
+    pub(crate) fn next(
+        &self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.test_show.lock().unwrap().next(now, next_operation)
+    }
+
+    pub(crate) fn prev(
+        &self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.test_show.lock().unwrap().prev(now, next_operation)
+    }
+
+    pub(crate) fn go_to(
+        &self,
+        number: u32,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.test_show
+            .lock().unwrap()
+            .go_to(number, now, next_operation)
+    }
+
+    pub(crate) fn on_status(
+        &self,
+        agent_id: &str,
+        status: &crate::fleet::protocol::PresentationStatus,
+        now: Instant,
+    ) -> NavigationPlan {
+        self.test_show.lock().unwrap().on_status(agent_id, status, now)
+    }
+
+    pub(crate) fn on_status_reconciled(
+        &self,
+        agent_id: &str,
+        status: &crate::fleet::protocol::PresentationStatus,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> NavigationPlan {
+        self.test_show
+            .lock().unwrap()
+            .on_status_reconciled(agent_id, status, now, next_operation)
+    }
+
+    pub(crate) fn on_open_error(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        show_id: u64,
+        error: String,
+    ) {
+        self.test_show
+            .lock().unwrap()
+            .on_open_error(agent_id, session_id, show_id, error);
+    }
+
+    pub(crate) fn on_offline(&self, agent_id: &str, session_id: u64) {
+        self.test_show
+            .lock().unwrap()
+            .on_offline(agent_id, session_id);
+    }
+
+    pub(crate) fn authorize_session(&self, agent_id: &str, session_id: u64) {
+        self.test_show
+            .lock().unwrap()
+            .authorize_session(agent_id, session_id);
+    }
+
+    pub(crate) fn revoke_sessions(&self) {
+        self.test_show.lock().unwrap().revoke_sessions();
+    }
+
+    pub(crate) fn close_active(&self) -> StartPlan {
+        self.test_show.lock().unwrap().close_active()
+    }
+
+    pub(crate) fn set_target_selected(&self, agent_id: &str, selected: bool) {
+        self.test_show
+            .lock().unwrap()
+            .set_target_selected(agent_id, selected);
+    }
+
+    pub(crate) fn select_all(
+        &self,
+        agent_ids: impl IntoIterator<Item = String>,
+        selected: bool,
+    ) {
+        self.test_show
+            .lock().unwrap()
+            .select_all(agent_ids, selected);
+    }
+
+    pub(crate) fn set_next_display_mode(&self, agent_id: &str, mode: DisplayMode) {
+        self.test_show
+            .lock().unwrap()
+            .set_next_display_mode(agent_id, mode);
+    }
+
+    pub(crate) fn update_slide_animation_capability(
+        &self,
+        agent_id: &str,
+        supported: bool,
+    ) {
+        self.test_show
+            .lock().unwrap()
+            .update_slide_animation_capability(agent_id, supported);
+    }
+
+    pub(crate) fn update_native_action_capability(
+        &self,
+        agent_id: &str,
+        supported: bool,
+    ) {
+        self.test_show
+            .lock().unwrap()
+            .update_native_action_capability(agent_id, supported);
+    }
+
+    pub(crate) fn update_video_seek_capability(&self, agent_id: &str, supported: bool) {
+        self.test_show
+            .lock().unwrap()
+            .update_video_seek_capability(agent_id, supported);
+    }
+
+    pub(crate) fn video_set_muted_all(
+        &self,
+        muted: bool,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.test_show
+            .lock().unwrap()
+            .video_set_muted_all(muted, next_operation)
+    }
+
+    pub(crate) fn video_set_muted_agent(
+        &self,
+        agent_id: &str,
+        muted: bool,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.test_show
+            .lock().unwrap()
+            .video_set_muted_agent(agent_id, muted, next_operation)
+    }
+
+    pub(crate) fn video_status(
+        &self,
+        agent_id: &str,
+    ) -> Option<crate::fleet::protocol::VideoStatus> {
+        self.test_show
+            .lock()
+            .unwrap()
+            .video_status(agent_id)
+            .cloned()
+    }
+
+    pub(crate) fn video_seek_state(&self) -> Option<crate::show_coordinator::VideoSeekState> {
+        self.test_show.lock().unwrap().video_seek_state().cloned()
+    }
+
+    pub(crate) fn recovery_asset_request(
+        &self,
+        agent_id: &str,
+    ) -> Option<OpenCommand> {
+        self.test_show
+            .lock().unwrap()
+            .recovery_asset_request(agent_id)
+    }
+
+    pub(crate) fn recovery_action_current(&self, command: &OpenCommand) -> bool {
+        self.test_show
+            .lock().unwrap()
+            .recovery_action_current(command)
+    }
+
+    pub(crate) fn return_state(
+        &self,
+        agent_id: &str,
+    ) -> Option<crate::fleet::protocol::ShowReturnState> {
+        self.test_show.lock().unwrap().return_state(agent_id)
+    }
+
+    pub(crate) fn chairman_state_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Option<ChairmanAuthorityState> {
+        self.test_show
+            .lock().unwrap()
+            .chairman_state_for_agent(agent_id)
+    }
+
+    pub(crate) fn set_animation_expectations(
+        &self,
+        expectations: BTreeMap<u32, u32>,
+    ) {
+        self.test_show
+            .lock().unwrap()
+            .set_animation_expectations(expectations);
+    }
+}
+
 fn session_matches(registry: &AgentRegistry, agent_id: &str, session_id: u64) -> bool {
     registry
         .get(agent_id)
@@ -1073,7 +1358,7 @@ impl ShowSnapshot {
     /// Активное мероприятие в терминах существующего GUI. Снимок сам является
     /// immutable view; повторный mutable coordinator не создаётся.
     pub(crate) fn active(&self) -> Option<&Self> {
-        self.group_id.map(|_| self)
+        (self.group_id != 0).then_some(self)
     }
 
     pub(crate) fn retired(&self) -> impl Iterator<Item = &RetiredShow> {
@@ -1098,6 +1383,18 @@ impl ShowSnapshot {
 
     pub(crate) fn close_summary(&self) -> Option<CloseSummary> {
         self.close_summary
+    }
+
+    pub(crate) fn timer_offset(&self) -> Duration {
+        self.timer_offset
+    }
+
+    pub(crate) fn started_at(&self) -> Option<Instant> {
+        self.started_at
+    }
+
+    pub(crate) fn restore_running(&self) -> bool {
+        self.restoring
     }
 
     pub(crate) fn started_elapsed(&self, now: Instant) -> Option<Duration> {
@@ -1137,28 +1434,44 @@ impl ShowSnapshot {
         &self.recovery_requests
     }
 
-    pub(crate) fn return_state(&self, agent_id: &str) -> Option<ShowReturnState> {
-        self.return_states.get(agent_id).cloned().flatten()
-    }
-
-    pub(crate) fn chairman_state_for_agent(
-        &self,
-        agent_id: &str,
-    ) -> Option<ChairmanAuthorityState> {
-        self.chairman_states.get(agent_id).cloned().flatten()
-    }
-
     pub(crate) fn restore_result(&self, agent_id: &str) -> Option<RestoreResult> {
         self.restore_results.get(agent_id).cloned()
     }
 
-    pub(crate) fn video_status(
-        &self,
-        agent_id: &str,
-    ) -> Option<crate::fleet::protocol::VideoStatus> {
-        self.participants
-            .get(agent_id)
-            .and_then(|participant| participant.video.status.clone())
+    pub(crate) fn participant_sync_state(&self, agent_id: &str) -> Option<SlideSyncState> {
+        let participant = self.participants.get(agent_id)?;
+        if participant.phase == crate::fleet::protocol::PresentationPhase::Shown {
+            let material_ok = participant.actual_material.as_ref().is_some_and(|file| {
+                file.sha256.eq_ignore_ascii_case(&self.material.sha256)
+                    && file.size == self.material.size
+            });
+            if participant.actual_show_id != Some(participant.show_id) || !material_ok {
+                return Some(SlideSyncState::OutOfSync);
+            }
+        }
+        let state = participant.state(self.target_slide);
+        if state == SlideSyncState::Synchronized
+            && self.target_click.is_some()
+            && participant.animation_sync
+            && participant.display_mode == DisplayMode::Native
+        {
+            if let Some(slide) = self.target_slide.index() {
+                let position_matches = participant.current_position
+                    == Some(ShowPosition::Indexed(slide))
+                    && match self.target_click {
+                        None => true,
+                        Some(-2) => {
+                            participant.current_click.is_some()
+                                && participant.current_click == participant.current_click_count
+                        }
+                        Some(click) => participant.current_click == Some(click),
+                    };
+                if !position_matches {
+                    return Some(SlideSyncState::OutOfSync);
+                }
+            }
+        }
+        Some(state)
     }
 
     pub(crate) fn chairman_transfer(
@@ -1167,55 +1480,4 @@ impl ShowSnapshot {
         self.chairman_transfer.as_ref()
     }
 
-    pub(crate) fn recovery_action_current(&self, command: &OpenCommand) -> bool {
-        self.active().is_some_and(|active| {
-            !self.closing
-                && self.intent_seq == command.intent_seq
-                && self
-                    .material
-                    .as_ref()
-                    .is_some_and(|material| material.sha256 == command.file.sha256)
-                && self.participants.get(&command.agent_id).is_some_and(|participant| {
-                    participant.online
-                        && participant.session_id == command.session_id
-                        && participant.show_id == command.show_id
-                        && if active.kind == Some(MaterialKind::Video) {
-                            participant.video_recovery.as_ref().is_some_and(|recovery| {
-                                recovery.phase
-                                    == crate::show_coordinator::VideoRecoveryPhase::Opening
-                                    && recovery.operation_id == Some(command.operation_id)
-                            })
-                        } else {
-                            participant.recovery.as_ref().is_some_and(|recovery| {
-                                recovery.phase == RecoveryPhase::Opening
-                                    && recovery.operation_id == Some(command.operation_id)
-                            })
-                        }
-                })
-        })
-    }
-
-    pub(crate) fn recovery_open_matches(
-        &self,
-        agent_id: &str,
-        session_id: u64,
-        show_id: u64,
-        operation_id: u64,
-    ) -> bool {
-        self.participants.get(agent_id).is_some_and(|participant| {
-            participant.session_id == session_id
-                && participant.show_id == show_id
-                && if self.kind == Some(MaterialKind::Video) {
-                    participant.video_recovery.as_ref().is_some_and(|recovery| {
-                        recovery.phase == crate::show_coordinator::VideoRecoveryPhase::Opening
-                            && recovery.operation_id == Some(operation_id)
-                    })
-                } else {
-                    participant.recovery.as_ref().is_some_and(|recovery| {
-                        recovery.phase == RecoveryPhase::Opening
-                            && recovery.operation_id == Some(operation_id)
-                    })
-                }
-        })
-    }
 }

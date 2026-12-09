@@ -570,7 +570,7 @@ impl App {
     /// используются только при неизвестном фактическом ClickCount и не
     /// передаются Agent как подтверждённая телеметрия.
     pub(crate) fn refresh_animation_expectations_for_sha(&mut self, sha256: &str) {
-        let Some(active) = self.show_service.active() else { return };
+        let Some(active) = self.show.active() else { return };
         if active.kind != Some(crate::material::MaterialKind::PowerPoint) {
             return;
         }
@@ -596,7 +596,9 @@ impl App {
                 expectations.len()
             );
         }
-        self.show_service.set_animation_expectations(expectations);
+        let _ = self.submit_show(
+            crate::application::commands::ShowCommand::SetAnimationExpectations(expectations),
+        );
     }
 
     pub(crate) fn pptx_analysis_worker_down(&mut self, reason: &str) {

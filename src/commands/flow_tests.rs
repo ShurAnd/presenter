@@ -250,7 +250,7 @@ fn com_waiting(app: &mut App, request_id: u64) {
 
 fn mark_controller_selected_for_fullscreen(app: &mut App) {
     app.cfg.windowed = false;
-    app.show_service.transitional_mut().start(
+    app.show.transitional_mut().start(
         9000,
         fleet::protocol::FileMeta {
             sha256: "e".repeat(64),
@@ -304,7 +304,7 @@ fn stage51_group_shown(app: &mut App, total: u32) {
     status.total_slides = Some(total);
     status.state_seq = 1;
     status.file = Some(stage51_group_file());
-    app.show_service.transitional_mut().on_status("agent-a", &status, Instant::now());
+    app.show.transitional_mut().on_status("agent-a", &status, Instant::now());
 }
 
 mod application;

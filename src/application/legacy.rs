@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::application::commands::{
-    AppCommand, CommandReply, RecoveryCommand, RecoveryObservation,
+    AppCommand, CommandReply, RecoveryCommand, ShowCommand,
 };
 use crate::application::events::ApplicationEvent;
 use crate::application::snapshot::RecoveryView;
@@ -63,6 +63,19 @@ impl App {
             "нет сохранённого состояния"
         };
         let fleet = &snapshot.fleet;
+        let effect_list = snapshot
+            .show
+            .pending_effects
+            .iter()
+            .map(|effect| format!("{}:{}:{}", effect.id, effect.kind, effect.generation))
+            .collect::<Vec<_>>()
+            .join(",");
+        let show_state = format!(
+            "show rev {} effects [{}] platform {}",
+            snapshot.show.revision,
+            effect_list,
+            snapshot.show.platform_error.as_deref().unwrap_or("ok")
+        );
         let shutdown = snapshot
             .shutdown
             .as_ref()
@@ -76,7 +89,7 @@ impl App {
             })
             .unwrap_or_default();
         format!(
-            "Application runtime: {} · rev {} · instance {} · режим {} · {} · операция: {} · fleet attached={} server={} pending={} backpressure={} forwarded={} overflow={}{} · циклов {}, команд {}, наблюдений {}, сроков {}, snapshot {}, gap {}",
+            "Application runtime: {} · rev {} · instance {} · режим {} · {} · операция: {} · fleet attached={} server={} pending={} backpressure={} forwarded={} overflow={}{} · {} · циклов {}, команд {}, наблюдений {}, сроков {}, snapshot {}, gap {}",
             if snapshot.shutting_down { "останов" } else { "работает" },
             snapshot.revision,
             self.application.instance_id() % 1_000_000,
@@ -98,6 +111,7 @@ impl App {
             } else {
                 format!(" · fleet error: {}{shutdown}", fleet.server_error)
             },
+            show_state,
             snapshot.metrics.iterations,
             snapshot.metrics.commands,
             snapshot.metrics.observations,
@@ -147,7 +161,13 @@ impl App {
         )));
     }
 
-    fn note_application_reply(&self, reply: CommandReply) {
+    pub(crate) fn submit_show(&self, command: ShowCommand) -> CommandReply {
+        let reply = self.application.submit(AppCommand::Show(command));
+        self.note_application_reply(reply.clone());
+        reply
+    }
+
+    pub(crate) fn note_application_reply(&self, reply: CommandReply) {
         match reply {
             CommandReply::Accepted { operation: Some(id) } => {
                 crate::jlog!("[Application] accepted operation={:?}", id);
@@ -200,17 +220,23 @@ impl App {
         if !Arc::ptr_eq(&self.fleet.registry, &snapshot.fleet.registry) {
             self.fleet.registry = snapshot.fleet.registry.clone();
         }
+        if self.show.revision != snapshot.show.revision {
+            self.show = snapshot.show.clone();
+        }
+        let ppt_closing = self.ppt.closing.is_some();
+        if ppt_closing != self.ppt_closing_reported
+            && self
+                .application
+                .try_submit(AppCommand::Show(ShowCommand::SetLocalEngineState {
+                    ppt_closing,
+                }))
+                .is_ok()
+        {
+            self.ppt_closing_reported = ppt_closing;
+        }
+        self.apply_platform_effects();
         for event in self.application.drain_events(64) {
             match event {
-                ApplicationEvent::RecoveryObservationDue => {
-                    let observation = self.recovery_observation();
-                    self.application.observe(observation);
-                }
-                ApplicationEvent::RecoveryFinishDue => {
-                    if self.fleet_close_presentations() {
-                        self.recovery_set_finish_pending(false);
-                    }
-                }
                 ApplicationEvent::StateChanged { revision } => {
                     // Уведомление не является источником истины: snapshot уже
                     // содержит эту ревизию. Читаем поле, чтобы диагностика не
@@ -252,25 +278,48 @@ impl App {
 
     /// Наблюдение о показе. Строится только по запросу runtime, а не каждый
     /// кадр; показываемое состояние не является подтверждением Agent.
-    fn recovery_observation(&self) -> RecoveryObservation {
-        let view = self.recovery_view();
-        let active = self.show_service.active().is_some();
-        let retired = self.show_service.retired().next().is_some();
-        let saved = if view.enabled
-            && view.prompt.is_none()
-            && view.load_error.is_none()
-            && (active || retired)
-        {
-            self.recovery_snapshot_for_observation(view.finish_pending)
-                .map(Arc::new)
-        } else {
-            None
-        };
-        RecoveryObservation {
-            saved,
-            active,
-            retired,
-            controller_active: self.fleet.controller.handle.is_some(),
+    /// Исполнить типизированные платформенные эффекты runtime на UI-потоке.
+    /// Отправка эффекта не считается исполнением: результат возвращается
+    /// отдельной командой, а поздний/устаревший результат отбрасывается runtime.
+    fn apply_platform_effects(&mut self) {
+        for effect in self.application.drain_platform_effects(32) {
+            let id = effect.id();
+            let generation = effect.generation();
+            let result: Result<(), String> = match effect {
+                crate::application::effects::PlatformEffect::CloseLocalGroup { group_id, .. } => {
+                    self.operator_runtime_close_for_group(group_id);
+                    Ok(())
+                }
+                crate::application::effects::PlatformEffect::VideoControl { control, .. } => {
+                    self.operator_runtime_video_control(control);
+                    Ok(())
+                }
+                crate::application::effects::PlatformEffect::RasterRecheck {
+                    agent_id, slide, ..
+                } => {
+                    self.recheck_active_raster(&agent_id, slide);
+                    Ok(())
+                }
+                crate::application::effects::PlatformEffect::SceneMaterialStarted {
+                    seeds, ..
+                } => {
+                    self.scene_material_started(&seeds);
+                    Ok(())
+                }
+            };
+            let (ok, error) = match result {
+                Ok(()) => (true, None),
+                Err(error) => (false, Some(error)),
+            };
+            let _ = self.application.try_submit(AppCommand::Show(
+                ShowCommand::EffectResult(crate::application::effects::PlatformEffectResult {
+                    id,
+                    generation,
+                    ok,
+                    error,
+                }),
+            ));
         }
     }
+
 }

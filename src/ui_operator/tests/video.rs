@@ -20,7 +20,7 @@ use super::*;
         assert!(video_can_restart(&group));
         assert!(!group.kind.unwrap().supports_navigation());
         assert!(
-            app.show_service
+            app.show
                 .go_to(1, Instant::now(), &mut || 1)
                 .is_err(),
             "видео не получает GoToSlide"
@@ -79,7 +79,7 @@ use super::*;
             let mut id = 9000;
             move || { id += 1; id }
         };
-        app.show_service.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
+        app.show.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
         let group = app.operator_group_view().unwrap();
         assert_eq!(group.video.unwrap().desired_muted, 2);
         assert!(!video_can_start(&group), "Start ждёт подтверждения mute");
@@ -95,12 +95,12 @@ use super::*;
         send_video_status(&mut app, b, *b_show, 2, VideoPhase::Ready, Some(true));
         let group = app.operator_group_view().unwrap();
         assert!(video_can_start(&group));
-        app.show_service.transitional_mut().video_set_muted_agent("agent-b", false, &mut next).unwrap();
+        app.show.transitional_mut().video_set_muted_agent("agent-b", false, &mut next).unwrap();
         let group = app.operator_group_view().unwrap();
         assert_eq!(group.video.unwrap().desired_muted, 1, "индивидуальный unmute не меняет agent-a");
         send_video_status(&mut app, b, *b_show, 3, VideoPhase::Ready, Some(false));
-        app.show_service.on_offline("agent-b", 1);
-        app.show_service.transitional_mut().video_set_muted_agent("agent-b", true, &mut next).unwrap();
+        app.show.on_offline("agent-b", 1);
+        app.show.transitional_mut().video_set_muted_agent("agent-b", true, &mut next).unwrap();
         let group = app.operator_group_view().unwrap();
         let b_view = group.participants.iter().find(|p| p.agent_id == "agent-b").unwrap();
         assert!(!b_view.online);
@@ -117,14 +117,14 @@ use super::*;
         }
         let mut id = 9500;
         let mut next = || { id += 1; id };
-        app.show_service.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
+        app.show.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
         for (agent, show) in &handles {
             send_video_status(&mut app, agent, *show, 2, VideoPhase::Ready, Some(true));
         }
         let group = app.operator_group_view().unwrap();
         assert_eq!(group.video.unwrap().desired_muted, 2);
         assert_eq!(group.video.unwrap().confirmed_muted, 2);
-        app.show_service.transitional_mut().video_set_muted_all(false, &mut next).unwrap();
+        app.show.transitional_mut().video_set_muted_all(false, &mut next).unwrap();
         for (agent, show) in &handles {
             send_video_status(&mut app, agent, *show, 3, VideoPhase::Ready, Some(false));
         }
@@ -142,7 +142,7 @@ use super::*;
         send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
         let mut id = 9600;
         let mut next = || { id += 1; id };
-        app.show_service.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
+        app.show.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
         send_video_status_custom(
             &mut app,
             agent,
@@ -263,7 +263,7 @@ use super::*;
         let group = app.operator_group_view().unwrap();
         assert!(!video_can_seek(&group), "без capability Seek запрещён");
         for (agent, _) in &handles {
-            app.show_service.update_video_seek_capability(agent, true);
+            app.show.update_video_seek_capability(agent, true);
         }
         let group = app.operator_group_view().unwrap();
         assert!(video_can_seek(&group));
@@ -274,7 +274,7 @@ use super::*;
             id
         };
         let plan = app
-            .show_service
+            .show
             .transitional_mut().video_control_all(VideoControl::Seek(7.5), &mut next)
             .expect("Seek формирует единую цель");
         assert_eq!(plan.video.len(), 2);
@@ -284,7 +284,7 @@ use super::*;
             .all(|command| command.control == VideoControl::Seek(7.5)));
         for (agent, _) in &handles {
             assert!(
-                app.show_service
+                app.show
                     .active()
                     .and_then(|active| active.participants.get(agent))
                     .map(|participant| participant.video.last_operation)
@@ -300,7 +300,7 @@ use super::*;
         });
         let (agent, show) = handles.first().unwrap();
         let operation = app
-            .show_service
+            .show
             .active()
             .and_then(|active| active.participants.get(agent.as_str()))
             .map_or(0, |participant| participant.video.last_operation);
@@ -326,7 +326,7 @@ use super::*;
         let handles = start_video_group(&mut app, &["agent-a", "agent-b"]);
         for (agent, show) in &handles {
             send_video_status(&mut app, agent, *show, 1, VideoPhase::Playing, Some(false));
-            app.show_service.update_video_seek_capability(agent, true);
+            app.show.update_video_seek_capability(agent, true);
         }
         assert!(!app.operator_video_seek_absolute(7.5, None));
         assert!(app.operator.video_seek_pending.is_none());
@@ -343,7 +343,7 @@ use super::*;
         let handles = start_video_group(&mut app, &["agent-a"]);
         let (agent, show) = &handles[0];
         send_video_status(&mut app, agent, *show, 1, VideoPhase::Playing, Some(false));
-        app.show_service.update_video_seek_capability(agent, true);
+        app.show.update_video_seek_capability(agent, true);
         app.operator.video_seek_pending = Some(VideoSeekPending {
             target: 9.0,
             from: 2.0,
@@ -353,7 +353,7 @@ use super::*;
         assert!(app.operator_video_seek_absolute(10.0, None));
         assert!(app.operator.video_seek_pending.is_none());
         assert!(
-            app.show_service.video_seek_state().is_none(),
+            app.show.video_seek_state().is_none(),
             "Stop отменяет ожидание прежнего Seek"
         );
     }
@@ -364,7 +364,7 @@ use super::*;
         let handles = start_video_group(&mut app, &["agent-a"]);
         let (agent, show) = &handles[0];
         send_video_status(&mut app, agent, *show, 1, VideoPhase::Playing, Some(false));
-        app.show_service.update_video_seek_capability(agent, true);
+        app.show.update_video_seek_capability(agent, true);
         app.presentation_next();
         assert!(
             app.ui.status.contains("Видео") || app.ui.status.contains("Fleet"),
@@ -387,7 +387,7 @@ use super::*;
         }
         let group = app.operator_group_view().unwrap();
         let last_ops = |app: &App| {
-            app.show_service
+            app.show
                 .active()
                 .map(|active| {
                     active
@@ -420,10 +420,10 @@ use super::*;
         let (agent, show) = &handles[0];
         send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
         app.fleet_video_control(VideoControl::Stop, None).unwrap();
-        assert!(app.show_service.active().is_some(), "Stop не завершает мероприятие");
-        assert!(!app.show_service.active().unwrap().closing);
+        assert!(app.show.active().is_some(), "Stop не завершает мероприятие");
+        assert!(!app.show.active().unwrap().closing);
         assert!(app.fleet_close_presentations());
-        assert!(app.show_service.active().unwrap().closing);
+        assert!(app.show.active().unwrap().closing);
     }
 
     #[test]
@@ -442,7 +442,7 @@ use super::*;
             repeat: false,
             linked: Vec::new(),
         });
-        app.show_service.set_target_selected("agent-a", true);
+        app.show.set_target_selected("agent-a", true);
         let mut record = fleet::registry::AgentRecord::new("agent-a", "Agent A");
         record.state = AgentConnectionState::Online;
         record.capabilities.remote_show = true;
