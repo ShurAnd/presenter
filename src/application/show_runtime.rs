@@ -169,9 +169,64 @@ impl ShowRuntime {
         let previous_hint = self.recovery_hint.clone();
         self.recovery_hint = hint.cloned();
         let plan = self.service.start_with_modes(group_id, material.clone(), seeds.clone(), modes);
+        // Сессия авторизуется для всех seeds, но capabilities применяются
+        // только от актуальной Online-записи registry с тем же session_id.
         for seed in &seeds {
             self.service
                 .authorize_session(&seed.agent_id, seed.session_id);
+        }
+        for seed in &seeds {
+            if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
+                continue;
+            }
+            let Some(record) = registry.get(&seed.agent_id) else {
+                crate::jlog!(
+                    "[ShowRuntime] SHOW_CAPABILITIES_SKIPPED group={} agent={} session={} reason=no_registry_record",
+                    group_id,
+                    seed.agent_id,
+                    seed.session_id
+                );
+                continue;
+            };
+            if record.state != crate::fleet::registry::AgentConnectionState::Online {
+                crate::jlog!(
+                    "[ShowRuntime] SHOW_CAPABILITIES_SKIPPED group={} agent={} session={} reason=agent_offline",
+                    group_id,
+                    seed.agent_id,
+                    seed.session_id
+                );
+                continue;
+            }
+            if record.session_id != seed.session_id {
+                crate::jlog!(
+                    "[ShowRuntime] SHOW_CAPABILITIES_SKIPPED group={} agent={} session={} registry_session={} reason=stale_session",
+                    group_id,
+                    seed.agent_id,
+                    seed.session_id,
+                    record.session_id
+                );
+                continue;
+            }
+            self.apply_agent_capabilities(record);
+        }
+        let capability_snapshot = self.service.snapshot();
+        for seed in &seeds {
+            let Some(participant) = capability_snapshot.participants.get(&seed.agent_id) else {
+                continue;
+            };
+            crate::jlog!(
+                "[ShowRuntime] SHOW_PARTICIPANT_CAPABILITIES group={} agent={} session={} slide_sync={} animation_sync={} native_action={} absolute_click={} video_seek={} embedded_media={} chairman_video={}",
+                group_id,
+                participant.agent_id,
+                participant.session_id,
+                participant.slide_sync,
+                participant.animation_sync,
+                participant.native_action,
+                participant.absolute_click,
+                participant.video_seek,
+                participant.embedded_media,
+                participant.chairman_video
+            );
         }
         let saved = recovery_snapshot(&self.service.snapshot(), hint, false, None);
         if let Err(error) = recovery.save_critical(saved.as_ref(), false) {
@@ -704,40 +759,47 @@ impl ShowRuntime {
             if record.state != crate::fleet::registry::AgentConnectionState::Online {
                 continue;
             }
-            self.service
-                .authorize_session(&record.agent_id, record.session_id);
-            self.service.update_remote_capabilities(
-                &record.agent_id,
-                record.capabilities.slide_sync,
-                record.capabilities.supports_chairman_control(),
-                record.capabilities.supports_raster_show(),
-                record.capabilities.supports_chairman_ack(),
-            );
-            self.service.update_video_chairman_capability(
-                &record.agent_id,
-                record.capabilities.supports_video_chairman(),
-            );
-            self.service.update_video_seek_capability(
-                &record.agent_id,
-                record.capabilities.supports_video_seek(),
-            );
-            self.service.update_slide_animation_capability(
-                &record.agent_id,
-                record.capabilities.supports_slide_animations(),
-            );
-            self.service.update_native_action_capability(
-                &record.agent_id,
-                record.capabilities.supports_native_action(),
-            );
-            self.service.update_absolute_click_capability(
-                &record.agent_id,
-                record.capabilities.absolute_click,
-            );
-            self.service.update_embedded_media_capability(
-                &record.agent_id,
-                record.capabilities.supports_embedded_media(),
-            );
+            self.apply_agent_capabilities(record);
         }
+    }
+
+    /// Единственная точка применения всех объявленных Agent capabilities.
+    /// Вызывается после создания участников и при восстановлении; session_id
+    /// уже должен быть проверен вызывающим кодом.
+    fn apply_agent_capabilities(&mut self, record: &crate::fleet::registry::AgentRecord) {
+        self.service
+            .authorize_session(&record.agent_id, record.session_id);
+        self.service.update_remote_capabilities(
+            &record.agent_id,
+            record.capabilities.slide_sync,
+            record.capabilities.supports_chairman_control(),
+            record.capabilities.supports_raster_show(),
+            record.capabilities.supports_chairman_ack(),
+        );
+        self.service.update_video_chairman_capability(
+            &record.agent_id,
+            record.capabilities.supports_video_chairman(),
+        );
+        self.service.update_video_seek_capability(
+            &record.agent_id,
+            record.capabilities.supports_video_seek(),
+        );
+        self.service.update_slide_animation_capability(
+            &record.agent_id,
+            record.capabilities.supports_slide_animations(),
+        );
+        self.service.update_native_action_capability(
+            &record.agent_id,
+            record.capabilities.supports_native_action(),
+        );
+        self.service.update_absolute_click_capability(
+            &record.agent_id,
+            record.capabilities.absolute_click,
+        );
+        self.service.update_embedded_media_capability(
+            &record.agent_id,
+            record.capabilities.supports_embedded_media(),
+        );
     }
 
     pub(crate) fn request_display_mode(

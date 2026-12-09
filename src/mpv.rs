@@ -91,19 +91,27 @@ fn extract() -> Result<PathBuf, String> {
     // Пишем во временный файл и переименовываем — недописанная DLL не останется под настоящим именем.
     let tmp = dir.join(format!("{MPV_DLL}.{}.tmp", std::process::id()));
     let mut f = std::fs::File::create(&tmp).map_err(|e| format!("не удалось записать {}: {e}", tmp.display()))?;
-    std::io::copy(&mut entry, &mut f).map_err(|e| format!("не удалось распаковать libmpv: {e}"))?;
+    if let Err(error) = std::io::copy(&mut entry, &mut f) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        // Ошибка декодера означает повреждённые байты встроенного архива
+        // (например, усечённый EXE), а не проблему кэша: рабочий кэш выше
+        // уже был проверен по SHA-256 и не удаляется.
+        return Err(format!("не удалось распаковать libmpv: {error}"));
+    }
     drop(f);
+    // Проверяем временный файл до публикации: под настоящим именем не должна
+    // появиться DLL, не прошедшая проверку размера и SHA-256.
+    if !dll_ok(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("libmpv повреждена: контрольная сумма не совпала".into());
+    }
     if std::fs::rename(&tmp, &dll).is_err() {
         // DLL могла появиться параллельно (второй экземпляр программы) — тогда берём её.
         let _ = std::fs::remove_file(&tmp);
         if !dll_ok(&dll) {
             return Err("не удалось сохранить libmpv".into());
         }
-    }
-    // Файл мог быть подменён или распакован с повреждением: сверяем SHA-256 перед загрузкой.
-    if !dll_ok(&dll) {
-        let _ = std::fs::remove_file(&dll);
-        return Err("libmpv повреждена: контрольная сумма не совпала".into());
     }
     Ok(dll)
 }

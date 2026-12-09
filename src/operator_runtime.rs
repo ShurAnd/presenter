@@ -3398,6 +3398,17 @@ impl App {
 
     fn operator_runtime_follow_group(&mut self, now: Instant) {
         let Some(active) = self.show.active() else { return };
+        // Пока прямой LocalOperatorClick того же показа не получил terminal
+        // result, ShowSnapshot может ещё отражать прежний target. Обратная
+        // коррекция по такому снимку откатила бы уже показанный шаг
+        // PowerPoint. Chairman, Restore и смена группы/материала не
+        // блокируются: проверяются group_id и SHA-256 материала.
+        if self.pending_local_operator_click.as_ref().is_some_and(|pending| {
+            pending.group_id == active.group_id
+                && pending.sha256.eq_ignore_ascii_case(&active.material.sha256)
+        }) {
+            return;
+        }
         let Some(slide) = active.target_slide.index() else { return };
         let click = active.restore_click.or(active.target_click);
         let target = (slide, click);

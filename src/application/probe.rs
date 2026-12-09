@@ -1107,6 +1107,40 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }) {
             return Err("autosave материалов не сработал без GUI repaint".into());
         }
+        // Production capability initialization: Agent есть в authoritative
+        // registry до Start; ShowRuntime должен применить capabilities к новым
+        // участникам до durable save и dispatch.
+        let (cap_event_tx, cap_event_rx) = std::sync::mpsc::sync_channel(16);
+        match handle.submit(AppCommand::Fleet(FleetCommand::Attach {
+            receiver: cap_event_rx,
+            handle: None,
+            reset: true,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("capability Fleet Attach: {other:?}")),
+        }
+        for (agent_id, session_id, _show_id) in [
+            ("runtime-a", 11u64, 1011u64),
+            ("runtime-b", 12u64, 1012u64),
+        ] {
+            cap_event_tx
+                .send(crate::fleet::FleetEvent::AgentUpsert(probe_agent_record(
+                    agent_id, session_id, true,
+                )))
+                .map_err(|error| format!("capability upsert send: {error}"))?;
+        }
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            ["runtime-a", "runtime-b"].iter().all(|agent_id| {
+                snapshot.fleet.registry.get(agent_id).is_some_and(|record| {
+                    record.state == crate::fleet::registry::AgentConnectionState::Online
+                })
+            })
+        }) {
+            return Err("capability agents не попали в registry".into());
+        }
+
         // Pending Start: команда ещё не применена, GUI отменяет намерение, а
         // затем отправляет авторитетный Close. Поздний Start не открывает показ.
         #[cfg(debug_assertions)]
@@ -1245,6 +1279,24 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 "video effects не полны: prepared={video_prepared} hashed={video_hashed}"
             ));
         }
+        for (agent_id, session_id) in [("video-a", 21u64), ("video-b", 22u64)] {
+            cap_event_tx
+                .send(crate::fleet::FleetEvent::AgentUpsert(probe_agent_record(
+                    agent_id, session_id, true,
+                )))
+                .map_err(|error| format!("video capability upsert {agent_id}: {error}"))?;
+        }
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            ["video-a", "video-b"].iter().all(|agent_id| {
+                snapshot.fleet.registry.get(*agent_id).is_some_and(|record| {
+                    record.state == crate::fleet::registry::AgentConnectionState::Online
+                })
+            })
+        }) {
+            return Err("video capability agents не попали в registry".into());
+        }
         match handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(true))) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("video recovery enable: {other:?}")),
@@ -1273,6 +1325,92 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 "video ShowSnapshot имеет slide semantics: kind={:?} target={:?} total={:?}",
                 video_active.kind, video_active.target_slide, video_active.total_slides
             ));
+        }
+        if video_active.participants.get("video-a").is_none_or(|participant| {
+            !participant.video_seek || !participant.chairman_video
+        }) {
+            return Err("video Start не применил video capabilities из registry".into());
+        }
+        // Seek разрешён только после фактического Ready и совпадения материала.
+        for (agent_id, session_id, show_id) in [
+            ("video-a", 21u64, 2021u64),
+            ("video-b", 22u64, 2022u64),
+        ] {
+            let status = crate::fleet::protocol::PresentationStatus {
+                session_id,
+                operation_id: 0,
+                show_id,
+                phase: crate::fleet::protocol::PresentationPhase::Shown,
+                file: Some(crate::fleet::protocol::FileMeta {
+                    sha256: "e".repeat(64),
+                    size: std::fs::metadata(&video_path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0),
+                    name: "runtime-video.mp4".into(),
+                }),
+                error: None,
+                focus: crate::fleet::protocol::PresentationFocus::Confirmed,
+                confirmed: true,
+                current_slide: None,
+                total_slides: None,
+                click_index: None,
+                click_count: None,
+                media: None,
+                state_seq: 20,
+                display_mode: DisplayMode::Native,
+                video: Some(crate::fleet::protocol::VideoStatus {
+                    generation: 1,
+                    operation_id: 0,
+                    seek_operation_id: 0,
+                    show_id,
+                    material_sha256: "e".repeat(64),
+                    state: crate::fleet::protocol::VideoPhase::Ready,
+                    duration: Some(136.583),
+                    position: Some(1.005),
+                    muted_desired: false,
+                    muted_confirmed: Some(false),
+                    mute_error: None,
+                    playback_error: None,
+                }),
+            };
+            cap_event_tx
+                .send(crate::fleet::FleetEvent::PresentationState {
+                    agent_id: agent_id.into(),
+                    status,
+                })
+                .map_err(|error| format!("video status send: {error}"))?;
+        }
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            ["video-a", "video-b"].iter().all(|agent_id| {
+                snapshot.show.participants.get(*agent_id).is_some_and(|participant| {
+                    participant.phase
+                        == crate::fleet::protocol::PresentationPhase::Shown
+                        && participant
+                            .video
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.state.is_ready())
+                })
+            })
+        }) {
+            return Err("video participants не подтвердили Ready".into());
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::VideoControl {
+            agent_id: None,
+            control: crate::fleet::protocol::VideoControl::Seek(11.005),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => {
+                return Err(format!(
+                    "групповой Seek поддержанного Agent отклонён: {other:?}"
+                ))
+            }
+        }
+        let seek_view = handle.snapshot().show.video_seek_view.clone();
+        if seek_view.is_none_or(|view| (view.target - 11.005).abs() > 1e-6) {
+            return Err("групповой Seek не опубликовал целевую позицию".into());
         }
         if !wait_until(Duration::from_secs(2), || {
             std::fs::read_to_string(&state_path)
@@ -1358,6 +1496,86 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         {
             return Err("StartShow не связал активный материал с MaterialSnapshot".into());
         }
+        let caps = started
+            .show
+            .participants
+            .get("runtime-a")
+            .ok_or_else(|| "ShowSnapshot потерял runtime-a".to_string())?;
+        if !caps.slide_sync
+            || !caps.chairman_control
+            || !caps.chairman_ack
+            || !caps.chairman_video
+            || !caps.video_seek
+            || !caps.animation_sync
+            || !caps.native_action
+            || !caps.absolute_click
+            || !caps.embedded_media
+        {
+            return Err(format!(
+                "capabilities не применились к новому участнику: slide_sync={} chairman={} ack={} video={} seek={} animation={} native={} absolute={} embedded={}",
+                caps.slide_sync,
+                caps.chairman_control,
+                caps.chairman_ack,
+                caps.chairman_video,
+                caps.video_seek,
+                caps.animation_sync,
+                caps.native_action,
+                caps.absolute_click,
+                caps.embedded_media
+            ));
+        }
+        // Современный Agent с animation_sync/native_action не должен получать
+        // Next до подтверждённого Shown-состояния. Даём production Runtime
+        // реальные PresentationStatus, как в обычном WSS-сеансе.
+        for (agent_id, session_id, show_id) in [
+            ("runtime-a", 11u64, 1011u64),
+            ("runtime-b", 12u64, 1012u64),
+        ] {
+            let status = crate::fleet::protocol::PresentationStatus {
+                session_id,
+                operation_id: 0,
+                show_id,
+                phase: crate::fleet::protocol::PresentationPhase::Shown,
+                file: Some(crate::fleet::protocol::FileMeta {
+                    sha256: "c".repeat(64),
+                    size: std::fs::metadata(&material_path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0),
+                    name: "runtime-probe.pptx".into(),
+                }),
+                error: None,
+                focus: crate::fleet::protocol::PresentationFocus::Confirmed,
+                confirmed: true,
+                current_slide: Some(1),
+                total_slides: Some(3),
+                click_index: Some(0),
+                click_count: Some(1),
+                media: None,
+                state_seq: 10,
+                display_mode: DisplayMode::Native,
+                video: None,
+            };
+            cap_event_tx
+                .send(crate::fleet::FleetEvent::PresentationState {
+                    agent_id: agent_id.into(),
+                    status,
+                })
+                .map_err(|error| format!("capability status send: {error}"))?;
+        }
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            ["runtime-a", "runtime-b"].iter().all(|agent_id| {
+                snapshot.show.participants.get(*agent_id).is_some_and(|participant| {
+                    participant.phase
+                        == crate::fleet::protocol::PresentationPhase::Shown
+                        && participant.current_position
+                            == Some(crate::material::ShowPosition::Indexed(1))
+                })
+            })
+        }) {
+            return Err("runtime participants не подтвердили Shown slide 1".into());
+        }
         let start_operation = started
             .operations
             .iter()
@@ -1429,8 +1647,15 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             other => return Err(format!("runtime Next: неожиданный ответ {other:?}")),
         }
         let next_snapshot = handle.snapshot();
-        if next_snapshot.show.target_slide.index() != Some(2) {
-            return Err("runtime Next не обновил ShowSnapshot".into());
+        // animation_sync направляет Next как шаг текущего слайда; окончательная
+        // позиция подтверждается Agent telemetry, а не выдумывается GUI.
+        if next_snapshot.show.target_slide.index() != Some(1)
+            || next_snapshot.show.target_click != Some(1)
+        {
+            return Err(format!(
+                "runtime Next не сформировал шаг анимации: slide={:?} click={:?}",
+                next_snapshot.show.target_slide, next_snapshot.show.target_click
+            ));
         }
         match handle.submit(AppCommand::Show(ShowCommand::GoToSlide(3))) {
             CommandReply::Accepted { .. } => {}
@@ -1443,6 +1668,18 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         match handle.submit(AppCommand::Show(ShowCommand::CancelChairman)) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime CancelChairman: неожиданный ответ {other:?}")),
+        }
+        // Современный Native Agent: прямое действие принимается без ожидания
+        // 600-мс стабилизации позиции и без превращения в GoTo.
+        match handle.submit(AppCommand::Show(ShowCommand::NativeAction(
+            crate::fleet::protocol::NativeAction::Next,
+        ))) {
+            CommandReply::Accepted { .. } => {}
+            other => {
+                return Err(format!(
+                    "runtime NativeAction при известных capabilities: {other:?}"
+                ))
+            }
         }
         // Замена группы: Close предыдущих участников не должен маскировать
         // неуспешные Open новой группы.
@@ -1494,6 +1731,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if replaced.show.group_id != 4243 || replaced.show.participants.len() != 2 {
             return Err("replacement Start не заменил ShowSnapshot".into());
         }
+        if replaced.show.participants.get("runtime-a").is_none_or(|caps| {
+            !caps.video_seek || !caps.animation_sync || !caps.native_action
+        }) {
+            return Err("повторный Start без reconnect сбросил capabilities".into());
+        }
         match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime Close: неожиданный ответ {other:?}")),
@@ -1507,6 +1749,129 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         if handle.snapshot().show.active().is_some() {
             return Err("runtime ForceFinish не освободил активный показ".into());
+        }
+        // Устаревшая сессия и действительно несовместимый Agent сохраняют
+        // fallback-значения; Native/Raster выбирается по фактическим данным
+        // registry, а не по seed.
+        let upsert_agent = |agent_id: &str, session_id: u64, full: bool| {
+            cap_event_tx
+                .send(crate::fleet::FleetEvent::AgentUpsert(probe_agent_record(
+                    agent_id, session_id, full,
+                )))
+                .map_err(|error| format!("fallback agent upsert {agent_id}: {error}"))
+        };
+        upsert_agent("runtime-stale", 99, true)?;
+        upsert_agent("runtime-legacy", 14, false)?;
+        upsert_agent("runtime-raster", 15, true)?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            ["runtime-stale", "runtime-legacy", "runtime-raster"]
+                .iter()
+                .all(|agent_id| snapshot.fleet.registry.get(*agent_id).is_some())
+        }) {
+            return Err("fallback agents не попали в registry".into());
+        }
+        let fallback_seeds = vec![
+            crate::show_coordinator::ParticipantSeed {
+                agent_id: "runtime-stale".into(),
+                session_id: 13,
+                show_id: 3013,
+                slide_sync: true,
+                chairman_control: true,
+                raster_show: false,
+                chairman_ack: true,
+            },
+            crate::show_coordinator::ParticipantSeed {
+                agent_id: "runtime-legacy".into(),
+                session_id: 14,
+                show_id: 3014,
+                slide_sync: true,
+                chairman_control: true,
+                raster_show: false,
+                chairman_ack: true,
+            },
+            crate::show_coordinator::ParticipantSeed {
+                agent_id: "runtime-raster".into(),
+                session_id: 15,
+                show_id: 3015,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            },
+        ];
+        let fallback_modes = std::collections::BTreeMap::from([
+            ("runtime-stale".into(), DisplayMode::Native),
+            ("runtime-legacy".into(), DisplayMode::Native),
+            ("runtime-raster".into(), DisplayMode::Raster),
+        ]);
+        match handle.submit(AppCommand::Show(ShowCommand::Start {
+            group_id: 4244,
+            material_id,
+            seeds: fallback_seeds,
+            modes: fallback_modes,
+            recovery_hint: None,
+        })) {
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            other => return Err(format!("fallback Start: неожиданный ответ {other:?}")),
+        }
+        let fallback = handle.snapshot();
+        let stale = fallback
+            .show
+            .participants
+            .get("runtime-stale")
+            .ok_or_else(|| "fallback snapshot потерял runtime-stale".to_string())?;
+        if stale.video_seek || stale.animation_sync || stale.native_action {
+            return Err("capabilities устаревшей сессии применились к новому участнику".into());
+        }
+        let legacy = fallback
+            .show
+            .participants
+            .get("runtime-legacy")
+            .ok_or_else(|| "fallback snapshot потерял runtime-legacy".to_string())?;
+        if legacy.video_seek
+            || legacy.animation_sync
+            || legacy.native_action
+            || legacy.absolute_click
+            || legacy.embedded_media
+            || legacy.chairman_video
+            || legacy.raster_show
+        {
+            return Err(format!(
+                "несовместимый Agent получил capabilities: seek={} animation={} native={} absolute={} embedded={} chairman_video={} raster={}",
+                legacy.video_seek,
+                legacy.animation_sync,
+                legacy.native_action,
+                legacy.absolute_click,
+                legacy.embedded_media,
+                legacy.chairman_video,
+                legacy.raster_show
+            ));
+        }
+        let raster = fallback
+            .show
+            .participants
+            .get("runtime-raster")
+            .ok_or_else(|| "fallback snapshot потерял runtime-raster".to_string())?;
+        if !raster.video_seek
+            || !raster.animation_sync
+            || !raster.native_action
+            || !raster.raster_show
+            || raster.display_mode != DisplayMode::Raster
+        {
+            return Err(format!(
+                "Native/Raster capabilities не совпали: mode={:?} seek={} animation={} native={} raster={}",
+                raster.display_mode,
+                raster.video_seek,
+                raster.animation_sync,
+                raster.native_action,
+                raster.raster_show
+            ));
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            other => return Err(format!("fallback ForceFinish: {other:?}")),
         }
         match handle.submit(AppCommand::Event(
             crate::application::material_runtime::EventCommand::Close,
@@ -1616,6 +1981,44 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
 #[derive(Default)]
 struct RecordingSink {
     calls: std::cell::RefCell<Vec<RecordedCall>>,
+}
+
+/// Единый production-подобный AgentRecord для capability probe: `full`
+/// управляет только расширенными возможностями, базовые материалы остаются
+/// доступными, чтобы проверять именно fallback расширенных функций.
+fn probe_agent_record(
+    agent_id: &str,
+    session_id: u64,
+    full: bool,
+) -> crate::fleet::registry::AgentRecord {
+    let mut record = crate::fleet::registry::AgentRecord::new(agent_id, agent_id);
+    record.state = crate::fleet::registry::AgentConnectionState::Online;
+    record.session_id = session_id;
+    record.capabilities.powerpoint = crate::fleet::protocol::Capability::Detected;
+    record.capabilities.pdf = true;
+    record.capabilities.image = true;
+    record.capabilities.video = true;
+    record.capabilities.video_show = true;
+    record.capabilities.remote_show = true;
+    record.capabilities.file_transfer = true;
+    record.capabilities.slide_sync = true;
+    record.capabilities.slide_animations = full;
+    record.capabilities.raster_slides = full;
+    record.capabilities.raster_show = full;
+    record.capabilities.chairman_control = full;
+    record.capabilities.chairman_ack = full;
+    record.capabilities.chairman_video = full;
+    record.capabilities.video_seek = full;
+    record.capabilities.absolute_click = full;
+    record.capabilities.native_action = full;
+    record.capabilities.embedded_media = full;
+    record.capabilities.remote_show_materials = vec![
+        MaterialKind::PowerPoint,
+        MaterialKind::Pdf,
+        MaterialKind::Image,
+        MaterialKind::Video,
+    ];
+    record
 }
 
 struct RecordedCall {
