@@ -1485,6 +1485,15 @@ impl App {
             video_thumb_error: None,
             local_video_closing: Vec::new(),
         };
+        // Начальная настройка локального показа передаётся прикладному
+        // PlaybackRuntime, который владеет open/close решениями.
+        let _ = app.application.submit(
+            application::commands::AppCommand::Playback(
+                application::playback::PlaybackCommand::SetEnabled(
+                    app.cfg.operator_show_material,
+                ),
+            ),
+        );
         // Постоянная TLS-идентичность и реестр доверия нужны только Controller.
         if app.mode == fleet::AppMode::Controller {
             let display_name = match profile::name() {

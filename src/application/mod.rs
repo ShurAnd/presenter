@@ -19,6 +19,7 @@ pub(crate) mod material_snapshot;
 pub(crate) mod materials;
 pub(crate) mod operations;
 pub(crate) mod playback;
+pub(crate) mod playback_runtime;
 pub(crate) mod probe;
 pub(crate) mod recovery;
 pub(crate) mod runtime;

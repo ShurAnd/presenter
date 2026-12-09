@@ -104,6 +104,8 @@ pub(crate) struct ShowSnapshot {
     /// Application-owned playback authority/desired/observed view. Platform
     /// adapters report observations; they do not own these decisions.
     pub(crate) playback: super::playback::PlaybackSnapshot,
+    /// Application-owned lifecycle of the local platform engine.
+    pub(crate) playback_lifecycle: super::playback::PlaybackLifecycleSnapshot,
     pub(crate) compact_group_status: Option<String>,
     pub(crate) platform_error: Option<String>,
     pub(crate) last_effect_status: Option<String>,
@@ -155,6 +157,7 @@ impl Default for ShowSnapshot {
             display_animation_step: (None, None),
             video_seek_view: None,
             playback: super::playback::PlaybackSnapshot::default(),
+            playback_lifecycle: super::playback::PlaybackLifecycleSnapshot::default(),
             compact_group_status: None,
             platform_error: None,
             last_effect_status: None,
@@ -398,6 +401,7 @@ impl ShowService {
             display_animation_step: self.coordinator.display_animation_step(),
             video_seek_view: self.coordinator.video_seek_view(),
             playback: self.coordinator.playback_snapshot(self.revision),
+            playback_lifecycle: super::playback::PlaybackLifecycleSnapshot::default(),
             compact_group_status: self.coordinator.compact_group_status(),
             platform_error: None,
             last_effect_status: None,

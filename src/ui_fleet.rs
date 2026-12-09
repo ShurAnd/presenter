@@ -906,14 +906,16 @@ impl App {
             });
         }
         if materials != self.fleet_last_materials {
-            // Generation фиксируется в момент запуска sync-набора. Поздний
-            // результат не получит поколение, появившееся после Retry.
-            self.fleet.controller.sync_material_generations = self
-                .material_snapshot
-                .materials
-                .iter()
-                .map(|material| (format!("i:{}", material.id), material.hash_generation))
-                .collect();
+            // Обычно generation уже зафиксирован application-owned
+            // SyncMaterials effect. Заполняем только отсутствующие ключи:
+            // GUI не должен перезаписывать более точную публикацию runtime.
+            for material in self.material_snapshot.materials.iter() {
+                self.fleet
+                    .controller
+                    .sync_material_generations
+                    .entry(format!("i:{}", material.id))
+                    .or_insert(material.hash_generation);
+            }
             sync.set_materials(materials.clone());
             self.fleet_last_materials = materials;
         }
@@ -2169,18 +2171,12 @@ impl App {
     /// Локальные действия запуска выполняются только после подтверждённого
     /// commit прикладной команды. Pending не запускает их заранее.
     pub(crate) fn confirm_start_local(&mut self) {
-        if !self.cfg.operator_show_material {
-            self.operator_runtime_close_material("new_group");
-        }
         if self.session.show.is_some() {
             self.close_show();
         }
         self.operator_auto_open_after_start(true);
-        // Открытие операторского материала не является условием успешного
-        // запуска группы: ошибка локального окна не отменяет команды Agent.
-        if self.cfg.operator_show_material {
-            self.operator_runtime_open_current(false);
-        }
+        // Открытие локального движка выполняет PlaybackRuntime после
+        // публикации авторитетной группы; GUI не решает open/close.
     }
 
     pub(crate) fn fleet_video_control(
@@ -2277,7 +2273,13 @@ impl App {
                 || self.operator_runtime.material.is_some()
                 || self.operator_runtime.is_closing()
             {
-                self.operator_runtime_close_material("standalone_close");
+                let _ = self.application.submit(
+                    crate::application::commands::AppCommand::Playback(
+                        crate::application::playback::PlaybackCommand::CloseCurrent {
+                            reason: "standalone_close".into(),
+                        },
+                    ),
+                );
                 self.ui.status = "Самостоятельный показ у оператора закрывается".into();
                 jlog!("[OperatorRuntime] OPERATOR_STANDALONE_CLOSE");
             } else {

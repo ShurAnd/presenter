@@ -1041,13 +1041,15 @@ impl ShowCoordinator {
                     active.operator_observed_at = Some(now);
                 }
             }
-            crate::application::playback::PlaybackPhase::Opening => {
+            crate::application::playback::PlaybackPhase::Preparing
+            | crate::application::playback::PlaybackPhase::Opening => {
                 active.operator_observed = None;
                 active.operator_observed_at = None;
             }
             crate::application::playback::PlaybackPhase::Closing
             | crate::application::playback::PlaybackPhase::Idle
-            | crate::application::playback::PlaybackPhase::Failed => {
+            | crate::application::playback::PlaybackPhase::Failed
+            | crate::application::playback::PlaybackPhase::Unconfirmed => {
                 active.operator_observed = None;
                 active.operator_observed_at = None;
             }
@@ -7146,7 +7148,19 @@ impl ShowCoordinator {
     }
 
     pub fn on_offline(&mut self, agent_id: &str, session_id: u64) {
-        self.cancel_native_actions("agent offline", Some(agent_id));
+        // Поздний Offline старой сессии не должен отменять операции нового
+        // подключения. Для активной группы приоритет имеет participant.session_id.
+        let offline_is_current = self
+            .active
+            .as_ref()
+            .and_then(|active| active.participants.get(agent_id))
+            .map_or_else(
+                || self.authorized.get(agent_id) == Some(&session_id),
+                |participant| participant.session_id == session_id,
+            );
+        if offline_is_current {
+            self.cancel_native_actions("agent offline", Some(agent_id));
+        }
         let authority = self.chairman.as_ref().is_some_and(|chairman| {
             chairman.agent_id == agent_id && chairman.session_id == session_id
         });

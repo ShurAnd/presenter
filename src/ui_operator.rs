@@ -1151,8 +1151,16 @@ impl App {
             // локальный исходник группы. Видео не проходит через PreviewEngine,
             // но его первый кадр остаётся доступен существующему video_thumb.
             let path = self
-                .operator_runtime_material_key()
-                .map(|material| material.path)
+                .material_snapshot
+                .materials
+                .iter()
+                .find(|material| {
+                    material
+                        .sha256
+                        .as_deref()
+                        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&sha))
+                })
+                .map(|material| material.src.clone())
                 .or_else(|| self.preview_source_for_sha(&sha))
                 .or_else(|| {
                     self.session

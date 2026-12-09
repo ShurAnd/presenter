@@ -125,20 +125,25 @@ pub(crate) struct EngineGeneration(pub(crate) u64);
 pub(crate) enum PlaybackPhase {
     #[default]
     Idle,
+    Preparing,
     Opening,
     Active,
     Closing,
     Failed,
+    /// Результат отправленной операции не подтверждён до deadline.
+    Unconfirmed,
 }
 
 impl PlaybackPhase {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Idle => "idle",
+            Self::Preparing => "preparing",
             Self::Opening => "opening",
             Self::Active => "active",
             Self::Closing => "closing",
             Self::Failed => "failed",
+            Self::Unconfirmed => "unconfirmed",
         }
     }
 }
@@ -282,4 +287,34 @@ impl Default for PlaybackAuthority {
     fn default() -> Self {
         Self::Operator
     }
+}
+
+/// Application-owned lifecycle view. It is published in ShowSnapshot and is
+/// the only source of "open/close/replace engine" decisions for the GUI.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlaybackLifecycleSnapshot {
+    pub(crate) generation: EngineGeneration,
+    pub(crate) phase: PlaybackPhase,
+    pub(crate) group_id: u64,
+    pub(crate) material_sha256: String,
+    pub(crate) kind: Option<MaterialKind>,
+    pub(crate) standalone: bool,
+    pub(crate) pending_open: bool,
+    pub(crate) pending_generation: Option<EngineGeneration>,
+    pub(crate) closing: bool,
+    pub(crate) retired: usize,
+    pub(crate) error: Option<String>,
+    pub(crate) last_effect_status: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PlaybackCommand {
+    /// Открыть самостоятельный локальный показ выбранного материала.
+    OpenStandalone { item_id: u64 },
+    /// Закрыть текущий локальный движок без выбора нового материала.
+    CloseCurrent { reason: String },
+    /// Повторное открытие после Failed/Idle/потери окна.
+    ReopenCurrent,
+    /// Пользовательская настройка локального показа.
+    SetEnabled(bool),
 }

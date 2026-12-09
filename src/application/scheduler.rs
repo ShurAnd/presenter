@@ -17,6 +17,7 @@ pub(crate) enum ScheduledTask {
     ShowTick,
     /// Materials: autosave, повторная публикация preparation/hash/sync effects.
     MaterialTick,
+    PlaybackTick,
 }
 
 pub(crate) struct Scheduler {

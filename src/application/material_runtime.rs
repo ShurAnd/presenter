@@ -19,6 +19,9 @@ pub(crate) struct MaterialSyncSource {
     pub(crate) key: String,
     pub(crate) name: String,
     pub(crate) path: PathBuf,
+    /// Поколение hash/identity на момент публикации набора. Результат sync
+    /// старого поколения не должен получать поколение нового набора.
+    pub(crate) generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -459,6 +462,7 @@ impl MaterialRuntime {
                 key: format!("i:{}", record.id),
                 name: record.name.clone(),
                 path: record.src.clone(),
+                generation: record.hash_generation,
             })
             .collect()
     }

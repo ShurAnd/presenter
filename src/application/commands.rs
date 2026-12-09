@@ -239,6 +239,7 @@ pub(crate) enum AppCommand {
     Recovery(RecoveryCommand),
     Fleet(FleetCommand),
     Show(ShowCommand),
+    Playback(crate::application::playback::PlaybackCommand),
     Material(MaterialCommand),
     Event(EventCommand),
     /// Диагностическая пауза runtime. Компилируется только в debug-сборке,

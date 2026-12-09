@@ -535,6 +535,7 @@ struct RuntimeState {
     recovery: RecoveryService,
     fleet: FleetService,
     show: ShowRuntime,
+    playback: super::playback_runtime::PlaybackRuntime,
     materials: MaterialRuntime,
     operations: OperationRegistry,
     metrics: RuntimeMetrics,
@@ -550,6 +551,8 @@ impl RuntimeState {
         self.revision = self.revision.saturating_add(1);
         self.metrics.snapshots = self.metrics.snapshots.saturating_add(1);
         let (materials, event) = self.materials.snapshot();
+        let mut show = self.show.snapshot();
+        show.playback_lifecycle = self.playback.snapshot();
         let snapshot = ApplicationSnapshot {
             revision: self.revision,
             instance_id: self.instance_id,
@@ -558,7 +561,7 @@ impl RuntimeState {
             shutdown: self.shutdown.clone(),
             fleet: self.fleet.snapshot(),
             recovery: self.recovery.view(),
-            show: self.show.snapshot(),
+            show,
             materials,
             event,
             operations: self.operations.view(),
@@ -595,12 +598,14 @@ fn run_runtime(
     wake: Arc<dyn Fn() + Send + Sync>,
     journal: Arc<Mutex<CommandJournal>>,
 ) {
+    let playback_effects = effects.clone();
     let mut runtime = RuntimeState {
         instance_id,
         mode,
         recovery,
         fleet,
         show: ShowRuntime::new(effects),
+        playback: super::playback_runtime::PlaybackRuntime::new(playback_effects),
         materials: MaterialRuntime::new(material_effects),
         operations: OperationRegistry::default(),
         metrics: RuntimeMetrics::default(),
@@ -613,6 +618,7 @@ fn run_runtime(
     let mut scheduler = Scheduler::new();
     scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
+    scheduler.schedule_after(SHOW_TICK, ScheduledTask::PlaybackTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
     let mut last_metrics_publish = Instant::now();
@@ -749,6 +755,18 @@ fn run_runtime(
                     runtime.show.tick(Instant::now(), &registry);
                     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
                 }
+                ScheduledTask::PlaybackTick => {
+                    let now = Instant::now();
+                    let show = runtime.show.snapshot();
+                    let (materials, _) = runtime.materials.snapshot();
+                    runtime.playback.tick(
+                        now,
+                        &show,
+                        &materials,
+                        runtime.mode == AppMode::Controller,
+                    );
+                    scheduler.schedule_after(SHOW_TICK, ScheduledTask::PlaybackTick);
+                }
                 ScheduledTask::MaterialTick => {
                     runtime.materials.tick(Instant::now());
                     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
@@ -768,8 +786,15 @@ fn run_runtime(
         let recovery_dirty = runtime.recovery.take_dirty();
         let fleet_dirty = runtime.fleet.take_dirty();
         let show_dirty = runtime.show.take_dirty();
+        let playback_dirty = runtime.playback.take_dirty();
         let material_dirty = runtime.materials.take_dirty();
-        if recovery_dirty || fleet_dirty || show_dirty || material_dirty || metrics_due {
+        if recovery_dirty
+            || fleet_dirty
+            || show_dirty
+            || playback_dirty
+            || material_dirty
+            || metrics_due
+        {
             runtime.publish(&snapshot_cell);
             runtime.event(&events, &wake, ApplicationEvent::StateChanged { revision: runtime.revision });
             last_metrics_publish = Instant::now();
@@ -789,6 +814,7 @@ fn run_runtime(
     let unflushed_forward_events = runtime.fleet.pending_len();
     runtime.fleet.detach(true);
     runtime.show.set_handle(None, runtime.fleet.generation());
+    runtime.playback.shutdown();
     runtime.show.shutdown_effects();
     let material_save_error = runtime.materials.shutdown(Instant::now()).err();
     if let Some(error) = &material_save_error {
@@ -1257,6 +1283,7 @@ fn handle_show_command(
             Err(error) => reject(error),
         },
         ShowCommand::LocalEngine(observation) => {
+            runtime.playback.observe_local_engine(&observation);
             runtime.show.local_engine(observation, now);
             CommandReply::Accepted { operation: None }
         }
@@ -1310,6 +1337,7 @@ fn handle_show_command(
             CommandReply::Accepted { operation: None }
         }
         ShowCommand::EffectResult(result) => {
+            runtime.playback.complete_effect(&result);
             runtime.show.complete_effect(result);
             CommandReply::Accepted { operation: None }
         }
@@ -1385,6 +1413,17 @@ fn handle_command(
         }
         AppCommand::Show(command) => {
             handle_show_command(command, runtime, events, wake)
+        }
+        AppCommand::Playback(command) => {
+            let show = runtime.show.snapshot();
+            let (materials, _) = runtime.materials.snapshot();
+            match runtime.playback.command(command, &show, &materials) {
+                Ok(()) => CommandReply::Accepted { operation: None },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "playback_rejected",
+                    message: error,
+                }),
+            }
         }
         AppCommand::Material(command) => {
             match runtime.materials.handle(command, Instant::now()) {

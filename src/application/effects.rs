@@ -8,11 +8,23 @@
 //! generation, deadline и фактический локальный движок, а не только snapshot
 //! активного показа.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::fleet::protocol::VideoControl;
+use crate::material::MaterialKind;
 
 pub(crate) type EffectId = u64;
+
+static NEXT_EFFECT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Единый allocator для ShowRuntime и PlaybackRuntime: completion нельзя
+/// перепутать между двумя владельцами эффектов.
+pub(crate) fn next_effect_id() -> EffectId {
+    NEXT_EFFECT_ID
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .max(1)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EffectStatus {
@@ -76,6 +88,35 @@ pub(crate) enum PlatformEffect {
         seeds: Vec<(String, u64)>,
         expires_at: Instant,
     },
+    /// Application playback lifecycle выбрал движок и просит adapter открыть
+    /// конкретную identity. Adapter не решает, нужен ли новый движок.
+    LocalOpen {
+        id: EffectId,
+        generation: u64,
+        group_id: u64,
+        material_id: Option<u64>,
+        material_sha256: String,
+        size: u64,
+        name: String,
+        kind: MaterialKind,
+        source: PathBuf,
+        total_hint: Option<u32>,
+        standalone: bool,
+        target_slide: Option<u32>,
+        target_click: Option<i32>,
+        expires_at: Instant,
+    },
+    /// Application playback lifecycle выбрал освобождение конкретного
+    /// поколения локального движка.
+    LocalClose {
+        id: EffectId,
+        generation: u64,
+        group_id: u64,
+        material_sha256: String,
+        kind: MaterialKind,
+        reason: String,
+        expires_at: Instant,
+    },
 }
 
 impl PlatformEffect {
@@ -84,7 +125,9 @@ impl PlatformEffect {
             Self::CloseLocalGroup { id, .. }
             | Self::VideoControl { id, .. }
             | Self::RasterRecheck { id, .. }
-            | Self::SceneMaterialStarted { id, .. } => *id,
+            | Self::SceneMaterialStarted { id, .. }
+            | Self::LocalOpen { id, .. }
+            | Self::LocalClose { id, .. } => *id,
         }
     }
 
@@ -93,7 +136,9 @@ impl PlatformEffect {
             Self::CloseLocalGroup { generation, .. }
             | Self::VideoControl { generation, .. }
             | Self::RasterRecheck { generation, .. }
-            | Self::SceneMaterialStarted { generation, .. } => *generation,
+            | Self::SceneMaterialStarted { generation, .. }
+            | Self::LocalOpen { generation, .. }
+            | Self::LocalClose { generation, .. } => *generation,
         }
     }
 
@@ -102,7 +147,9 @@ impl PlatformEffect {
             Self::CloseLocalGroup { expires_at, .. }
             | Self::VideoControl { expires_at, .. }
             | Self::RasterRecheck { expires_at, .. }
-            | Self::SceneMaterialStarted { expires_at, .. } => *expires_at,
+            | Self::SceneMaterialStarted { expires_at, .. }
+            | Self::LocalOpen { expires_at, .. }
+            | Self::LocalClose { expires_at, .. } => *expires_at,
         }
     }
 
@@ -112,6 +159,8 @@ impl PlatformEffect {
             Self::VideoControl { .. } => "video_control",
             Self::RasterRecheck { .. } => "raster_recheck",
             Self::SceneMaterialStarted { .. } => "scene_material_started",
+            Self::LocalOpen { .. } => "local_open",
+            Self::LocalClose { .. } => "local_close",
         }
     }
 }

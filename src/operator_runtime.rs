@@ -22,6 +22,7 @@ const OPERATOR_MAX_SEQUENCE: usize = 32;
 /// Отдельная очередь фактического исполнения NativeAction локальным COM
 /// worker. Несколько быстрых действий не перезаписывают одно Option.
 const OPERATOR_MAX_NATIVE_INFLIGHT: usize = 32;
+const OPERATOR_NATIVE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const OPERATOR_VISIBILITY_RETRY: Duration = Duration::from_millis(400);
 const OPERATOR_VISIBILITY_MAX_BACKOFF: Duration = Duration::from_secs(8);
 const OPERATOR_VISIBILITY_MAX_FAILURES: u32 = 6;
@@ -156,6 +157,13 @@ struct OperatorPptFlight {
 
 /// Резервный `SlideShowView.Next`, отправленный в COM worker. Нажатие не
 /// считается выполненным, пока не пришёл `NextCompleted` с этим request_id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OperatorNativeActionFlight {
+    request_id: u64,
+    action: ppt::NavAction,
+    deadline: Instant,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct OperatorNextFallback {
     request_id: u64,
@@ -243,7 +251,7 @@ struct OperatorPpt {
     /// 6.6.4: подтверждения прямых Native-действий текущего runtime.
     /// Ограниченная FIFO, чтобы быстрые Next/Previous не перезаписывали
     /// единственный Option.
-    native_action_inflight: VecDeque<(u64, ppt::NavAction)>,
+    native_action_inflight: VecDeque<OperatorNativeActionFlight>,
 }
 
 pub(crate) struct OperatorPdf {
@@ -306,6 +314,7 @@ struct PendingOpen {
     material: OperatorMaterial,
     visible: bool,
     foreground: bool,
+    generation: Option<u64>,
     requested_at: Instant,
 }
 
@@ -662,6 +671,7 @@ impl OperatorRuntime {
 }
 
 impl App {
+    #[cfg(test)]
     pub(crate) fn operator_runtime_material_key(&mut self) -> Option<OperatorMaterial> {
         let (group_id, active_material, active_kind, active_total) = {
             let active = self.show.active()?;
@@ -738,8 +748,8 @@ impl App {
     /// Это не участник группы и не локальный Classic: используется тот же
     /// оконный operator_runtime с отдельной локальной позицией.
     pub(crate) fn operator_runtime_open_standalone(&mut self, item_id: u64) -> bool {
-        // Прямое локальное действие инвалидирует отложенный Start: позже его
-        // результат не должен заменить выбранный оператором материал.
+        // Самостоятельный показ является намерением GUI, но решение об
+        // открытии движка принимает PlaybackRuntime.
         if let Some(pending) = self.pending_show_start.take() {
             self.application.cancel_command(pending.command);
         }
@@ -747,117 +757,45 @@ impl App {
             return false;
         }
         if !self.cfg.operator_show_material {
-            self.ui.status = "Выберите устройства или включите «Запускать материал у оператора»".into();
-            jlog!("[OperatorRuntime] OPERATOR_STANDALONE_REJECTED reason=option_disabled");
+            self.ui.status = "Включите опцию <Показывать материал в окне>".into();
             return false;
         }
         if self.show.active().is_some() {
             self.ui.status =
-                "Сначала завершите действующий групповой показ или выберите Agent".into();
-            jlog!("[OperatorRuntime] OPERATOR_STANDALONE_REJECTED reason=active_group");
+                "Во время группового показа самостоятельный показ недоступен".into();
             return false;
         }
-        let Some((status, item_name, item_src, item_pages)) = self
-            .session
-            .items
-            .iter()
-            .find(|item| item.id == item_id)
-            .map(|item| {
-                (
-                    item.status.clone(),
-                    item.name.clone(),
-                    item.src.clone(),
-                    item.pages,
-                )
-            })
-        else {
-            return false;
-        };
-        if !matches!(status, Status::Ready) {
-            self.ui.status = "Материал ещё не готов к показу".into();
-            return false;
-        }
-        let kind = crate::material::MaterialKind::from_name(&item_name)
-            .or_else(|| crate::material::MaterialKind::from_path(&item_src));
-        let Some(kind) = kind else {
-            self.ui.status = "Формат материала не распознан".into();
-            return false;
-        };
-        if !kind.has_remote_runtime() {
-            self.ui.status = format!("Формат «{}» пока не поддерживается оператором", kind.label());
-            return false;
-        }
-        if !item_src.is_file() {
-            self.ui.status = format!("Файл материала недоступен: {}", item_src.display());
-            return false;
-        }
-        let Some(identity) = self.material_identity.get(item_id, &item_src) else {
-            self.material_identity
-                .request(&mut self.preview_worker, item_id, &item_src);
-            self.thumb_prep.pending_operator_open = Some(item_id);
-            self.ui.status = "Проверка содержимого материала ещё выполняется".into();
-            jlog!("[OperatorRuntime] OPERATOR_IDENTITY_PENDING item={item_id}");
-            return false;
-        };
-        let total_hint = (kind == MaterialKind::PowerPoint || kind == MaterialKind::Pdf)
-            .then(|| {
-                u32::try_from(item_pages)
-                    .ok()
-                    .filter(|pages| *pages > 0)
-                    .or_else(|| {
-                        self.thumbnail_store
-                            .as_ref()
-                            .and_then(|store| store.load(&identity.sha256))
-                            .map(|manifest| manifest.expected)
-                            .filter(|expected| *expected > 0)
+        match self.application.submit(
+            crate::application::commands::AppCommand::Playback(
+                crate::application::playback::PlaybackCommand::OpenStandalone { item_id },
+            ),
+        ) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                if self
+                    .session
+                    .items
+                    .iter()
+                    .find(|item| item.id == item_id)
+                    .is_some_and(|item| {
+                        crate::material::MaterialKind::from_name(&item.name)
+                            .or_else(|| crate::material::MaterialKind::from_path(&item.src))
+                            != Some(MaterialKind::Video)
                     })
-            })
-            .flatten();
-        let material = OperatorMaterial {
-            group_id: 0,
-            standalone: true,
-            kind,
-            file: FileMeta {
-                sha256: identity.sha256,
-                size: identity.size,
-                name: item_name,
-            },
-            path: item_src.clone(),
-            total_hint,
-        };
-        // Миниатюры PPTX/PDF/изображения готовим через существующий
-        // PreviewEngine. Видео использует отдельный кадровый декодер.
-        if kind == MaterialKind::Video {
-            self.preview_selected = None;
-        } else {
-            self.preview_selected = Some(item_id);
-            self.preview_select_item(item_id);
-        }
-        jlog!(
-            "[OperatorRuntime] OPERATOR_STANDALONE_OPEN item={item_id} format={kind:?} path={}",
-            item_src.display()
-        );
-        let now = Instant::now();
-        // Смена материала не отменяет явно выбранную политику Hidden.
-        let visible = !(self.operator_runtime.visibility_policy_hidden
-            || self.operator_runtime.state == OperatorRuntimeState::Hidden);
-        if self.operator_runtime.has_backend()
-            || self.operator_runtime.material.is_some()
-            || self.operator_runtime.closing.is_some()
-        {
-            self.operator_runtime.pending_open = Some(PendingOpen {
-                material,
-                visible,
-                foreground: visible,
-                requested_at: now,
-            });
-            if self.operator_runtime.closing.is_none() {
-                self.operator_runtime_begin_close("standalone_change", now);
+                {
+                    self.preview_selected = Some(item_id);
+                    self.preview_select_item(item_id);
+                }
+                true
             }
-        } else {
-            self.operator_runtime_open_material_now(material, visible, visible);
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
+                false
+            }
+            other => {
+                self.ui.status = format!("Самостоятельный показ: {other:?}");
+                false
+            }
         }
-        true
     }
 
     pub(crate) fn operator_runtime_set_option(&mut self, enabled: bool) {
@@ -865,20 +803,26 @@ impl App {
             return;
         }
         self.cfg.operator_show_material = enabled;
+        self.operator_runtime.visibility_policy_hidden = false;
         if !enabled {
             self.operator_runtime.pending_open = None;
-            if self.operator_runtime.has_backend() || self.operator_runtime.material.is_some() {
-                self.operator_runtime_close_material("option_disabled");
-            } else if self.operator_runtime.closing.is_none() {
+            if !self.operator_runtime.has_backend()
+                && self.operator_runtime.material.is_none()
+                && self.operator_runtime.closing.is_none()
+            {
                 self.operator_runtime.state = OperatorRuntimeState::Disabled;
             }
-        } else if self.show.active().is_some() {
-            // Явное включение опции снова показывает материал.
-            self.operator_runtime.visibility_policy_hidden = false;
-            self.operator_runtime_open_current(false);
-        } else {
-            self.operator_runtime.visibility_policy_hidden = false;
-            self.operator_runtime.state = OperatorRuntimeState::Idle;
+        }
+        match self.application.submit(
+            crate::application::commands::AppCommand::Playback(
+                crate::application::playback::PlaybackCommand::SetEnabled(enabled),
+            ),
+        ) {
+            crate::application::commands::CommandReply::Accepted { .. } => {}
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
+            }
+            other => self.ui.status = format!("Настройка показа: {other:?}"),
         }
         jlog!(
             "[OperatorRuntime] OPTION enabled={enabled} active={}",
@@ -982,7 +926,11 @@ impl App {
                     if self.operator_runtime.closing.is_some() {
                         self.operator_runtime_restore_lost();
                     } else {
-                        self.operator_runtime_open_current(true);
+                        let _ = self.application.submit(
+                            crate::application::commands::AppCommand::Playback(
+                                crate::application::playback::PlaybackCommand::ReopenCurrent,
+                            ),
+                        );
                     }
                 } else {
                     self.ui.status = "Нет активного материала для операторского окна".into();
@@ -997,6 +945,94 @@ impl App {
     /// Открыть материал текущей группы в операторском окне. Вызывается при
     /// запуске новой группы и по явному действию оператора. Recovery этот путь
     /// не использует.
+    /// Выполнить application-owned open effect. Adapter не выбирает материал
+    /// и не назначает generation: identity уже проверена PlaybackRuntime.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn operator_runtime_open_effect(
+        &mut self,
+        generation: u64,
+        group_id: u64,
+        _material_id: Option<u64>,
+        material_sha256: String,
+        size: u64,
+        name: String,
+        kind: MaterialKind,
+        source: PathBuf,
+        total_hint: Option<u32>,
+        standalone: bool,
+        target_slide: Option<u32>,
+        target_click: Option<i32>,
+    ) -> Result<(), String> {
+        if !self.cfg.operator_show_material {
+            return Err("локальный показ оператора отключён".into());
+        }
+        let material = OperatorMaterial {
+            group_id,
+            standalone,
+            kind,
+            file: FileMeta {
+                sha256: material_sha256,
+                size,
+                name,
+            },
+            path: source,
+            total_hint,
+        };
+        if self.operator_runtime.fits(&material)
+            && self.operator_runtime.has_backend()
+            && self.operator_runtime.state.is_open()
+            && self.operator_runtime.closing.is_none()
+        {
+            self.operator_runtime.generation = generation;
+            if let Some(slide) = target_slide {
+                if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
+                    operator_ppt_set_target(ppt, (slide, target_click), Instant::now());
+                }
+            }
+            return Ok(());
+        }
+        let visible = !(self.operator_runtime.visibility_policy_hidden
+            || self.operator_runtime.state == OperatorRuntimeState::Hidden);
+        self.operator_runtime_open_material_now(
+            material,
+            visible,
+            false,
+            Some(generation),
+        );
+        Ok(())
+    }
+
+    /// Выполнить application-owned close effect для конкретного поколения.
+    pub(crate) fn operator_runtime_close_effect(
+        &mut self,
+        generation: u64,
+        group_id: u64,
+        material_sha256: &str,
+        _kind: MaterialKind,
+        reason: &str,
+    ) {
+        let current_matches = self.operator_runtime.generation == generation
+            && self.operator_runtime.material.as_ref().is_some_and(|material| {
+                material.group_id == group_id
+                    && material
+                        .file
+                        .sha256
+                        .eq_ignore_ascii_case(material_sha256)
+            });
+        let closing_matches = self
+            .operator_runtime
+            .closing
+            .as_ref()
+            .is_some_and(|closing| closing.generation == generation);
+        if closing_matches {
+            return;
+        }
+        if current_matches {
+            self.operator_runtime_begin_close(reason, Instant::now());
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn operator_runtime_open_current(&mut self, foreground: bool) {
         if !self.cfg.operator_show_material {
             return;
@@ -1039,6 +1075,7 @@ impl App {
                 material,
                 visible,
                 foreground,
+                generation: None,
                 requested_at: now,
             });
             jlog!(
@@ -1054,7 +1091,7 @@ impl App {
             }
             return;
         }
-        self.operator_runtime_open_material_now(material, visible, foreground);
+        self.operator_runtime_open_material_now(material, visible, foreground, None);
     }
 
     /// Открыть материал немедленно. Вызывается только когда подтверждённое
@@ -1064,12 +1101,14 @@ impl App {
         material: OperatorMaterial,
         visible: bool,
         _foreground: bool,
+        generation: Option<u64>,
     ) {
         if self.operator_runtime.closing.is_some() {
             self.operator_runtime.pending_open = Some(PendingOpen {
                 material,
                 visible,
                 foreground: _foreground,
+                generation,
                 requested_at: Instant::now(),
             });
             jlog!("[OperatorRuntime] OPERATOR_OPEN_DEFERRED reason=closing");
@@ -1093,7 +1132,14 @@ impl App {
             }
         }
         self.operator_runtime.pending_open = None;
-        let gen = self.operator_runtime.next_generation();
+        let gen = if let Some(generation) = generation {
+            // Поколение назначено Application PlaybackRuntime. Adapter лишь
+            // подтверждает выданную identity.
+            self.operator_runtime.generation = generation;
+            generation
+        } else {
+            self.operator_runtime.next_generation()
+        };
         self.operator_runtime.material = Some(material.clone());
         self.operator_runtime.error = None;
         self.operator_runtime.notice = None;
@@ -1366,6 +1412,7 @@ impl App {
             pending.material,
             pending.visible,
             pending.foreground,
+            pending.generation,
         );
     }
 
@@ -1538,6 +1585,7 @@ impl App {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn operator_runtime_close_material(&mut self, reason: &str) {
         let now = Instant::now();
         self.operator_runtime.pending_open = None;
@@ -1936,37 +1984,36 @@ impl App {
             );
             return;
         }
-        if self.operator_runtime.state == OperatorRuntimeState::Failed {
-            if self.show.active().is_some() {
-                self.operator_runtime_open_current(false);
-            } else if self.operator_runtime.standalone {
-                if let Some(material) = self.operator_runtime.material.clone() {
-                    let now = Instant::now();
-                    self.operator_runtime.pending_open = Some(PendingOpen {
-                        material,
-                        visible: self.operator_runtime.visible,
-                        foreground: false,
-                        requested_at: now,
-                    });
-                    if self.operator_runtime.has_backend() || self.operator_runtime.closing.is_some()
-                    {
-                        self.operator_runtime_begin_close("standalone_restore", now);
-                    } else {
-                        self.operator_runtime_open_pending_after_release();
-                    }
-                }
-            }
+    }
+
+    fn operator_runtime_expire_native_actions(&mut self, now: Instant) {
+        let Some(ppt) = self.operator_runtime.ppt.as_mut() else {
+            return;
+        };
+        let expired: Vec<_> = ppt
+            .native_action_inflight
+            .iter()
+            .filter(|flight| now >= flight.deadline)
+            .copied()
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        ppt.native_action_inflight
+            .retain(|flight| now < flight.deadline);
+        for flight in expired {
+            self.operator_runtime.nav_problem = Some("Прямое действие не подтверждено");
+            jlog!(
+                "[OperatorRuntime] NATIVE_NAV_ACTION_UNCONFIRMED request={} action={:?} result=unknown action_repeated=false",
+                flight.request_id,
+                flight.action
+            );
         }
     }
 
     pub(crate) fn operator_runtime_tick(&mut self, now: Instant) {
+        self.operator_runtime_expire_native_actions(now);
         if self.mode != fleet::AppMode::Controller {
-            if self.operator_runtime.has_backend()
-                || self.operator_runtime.material.is_some()
-                || self.operator_runtime.pending_open.is_some()
-            {
-                self.operator_runtime_close_material("agent_mode");
-            }
             self.operator_runtime_poll_release(now);
             if self.operator_runtime.closing.is_none() {
                 self.operator_runtime.state = OperatorRuntimeState::Disabled;
@@ -1974,12 +2021,6 @@ impl App {
             return;
         }
         if !self.cfg.operator_show_material {
-            if self.operator_runtime.has_backend()
-                || self.operator_runtime.material.is_some()
-                || self.operator_runtime.pending_open.is_some()
-            {
-                self.operator_runtime_close_material("option_disabled");
-            }
             self.operator_runtime.pending_open = None;
             self.operator_runtime_poll_release(now);
             if self.operator_runtime.closing.is_none() {
@@ -2036,32 +2077,13 @@ impl App {
                 }
                 return;
             }
-            if self.operator_runtime.has_backend()
-                || self.operator_runtime.material.is_some()
-                || self.operator_runtime.pending_open.is_some()
-            {
-                self.operator_runtime_close_material("no_active_group");
-            }
             self.operator_runtime_poll_release(now);
             if self.operator_runtime.closing.is_none() {
                 self.operator_runtime.state = OperatorRuntimeState::Idle;
             }
             return;
         };
-        let group_id = active.group_id;
-        if self.operator_runtime.standalone
-            || self
-                .operator_runtime
-                .material
-                .as_ref()
-                .is_some_and(|material| material.group_id != group_id)
-        {
-            self.operator_runtime_close_material("group_changed");
-            if self.operator_runtime.pending_open.is_none() {
-                self.operator_runtime_open_current(false);
-            }
-            return;
-        }
+        let _ = active;
         if self.operator_runtime.closing.is_some() || self.operator_runtime.material.is_none() {
             return;
         }
@@ -2161,9 +2183,6 @@ impl App {
             } else {
                 return;
             };
-        if group_id == 0 {
-            return;
-        }
         let generation = EngineGeneration(self.operator_runtime.generation);
         let observation = LocalEngineObservation {
             group_id,
@@ -3149,7 +3168,12 @@ impl App {
             ppt.corrections = 0;
             ppt.suppressed = None;
             ppt.suppress_until = now + OPERATOR_PPT_ECHO;
-            ppt.native_action_inflight.push_back((request_id, action));
+            ppt.native_action_inflight
+                .push_back(OperatorNativeActionFlight {
+                    request_id,
+                    action,
+                    deadline: now + OPERATOR_NATIVE_ACTION_TIMEOUT,
+                });
             (ppt.gen, request_id)
         };
         self.operator_runtime.standalone_pending.clear();
@@ -3170,7 +3194,13 @@ impl App {
             }
             Err(error) => {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
-                    if ppt.native_action_inflight.back() == Some(&(request_id, action)) {
+                    if ppt
+                        .native_action_inflight
+                        .back()
+                        .is_some_and(|flight| {
+                            flight.request_id == request_id && flight.action == action
+                        })
+                    {
                         ppt.native_action_inflight.pop_back();
                     }
                 }
@@ -3844,8 +3874,8 @@ impl App {
                 let Some(index) = ppt
                     .native_action_inflight
                     .iter()
-                    .position(|(id, queued_action)| {
-                        *id == *request_id && *queued_action == *action
+                    .position(|flight| {
+                        flight.request_id == *request_id && flight.action == *action
                     })
                 else {
                     return false;

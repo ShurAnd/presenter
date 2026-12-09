@@ -57,7 +57,6 @@ pub(crate) struct ShowRuntime {
     handle: Option<Arc<ControllerHandle>>,
     generation: u64,
     pending_effects: BTreeMap<EffectId, PendingEffect>,
-    next_effect: EffectId,
     pending_presentations: BTreeMap<(String, u64), PendingPresentation>,
     ppt_closing: bool,
     last_effect_error: Option<String>,
@@ -81,7 +80,6 @@ impl ShowRuntime {
             handle: None,
             generation: 0,
             pending_effects: BTreeMap::new(),
-            next_effect: 1,
             pending_presentations: BTreeMap::new(),
             ppt_closing: false,
             last_effect_error: None,
@@ -1278,7 +1276,6 @@ impl ShowRuntime {
             .map(|handle| handle as &dyn FleetCommandSink);
         let mut raster = RuntimeRasterPort {
             effects: &mut self.effects,
-            next: &mut self.next_effect,
             generation: self.generation,
             group_id: snapshot.group_id,
             material_sha256: snapshot.material.sha256.clone(),
@@ -1375,9 +1372,7 @@ impl ShowRuntime {
     }
 
     fn allocate_effect(&mut self) -> EffectId {
-        let id = self.next_effect;
-        self.next_effect = self.next_effect.wrapping_add(1).max(1);
-        id
+        crate::application::effects::next_effect_id()
     }
 
     fn push_effect(&mut self, effect: PlatformEffect, _now: Instant) {
@@ -1424,7 +1419,6 @@ impl ShowRuntime {
 
 struct RuntimeRasterPort<'a> {
     effects: &'a mut SyncSender<PlatformEffect>,
-    next: &'a mut EffectId,
     generation: u64,
     group_id: u64,
     material_sha256: String,
@@ -1434,8 +1428,7 @@ struct RuntimeRasterPort<'a> {
 
 impl RasterDispatchPort for RuntimeRasterPort<'_> {
     fn recheck_active_raster(&mut self, agent_id: &str, slide: u32) {
-        let id = *self.next;
-        *self.next = self.next.wrapping_add(1).max(1);
+        let id = crate::application::effects::next_effect_id();
         let expires_at = Instant::now() + EFFECT_CONFIRM_DEADLINE;
         let effect = PlatformEffect::RasterRecheck {
             id,

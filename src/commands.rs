@@ -251,7 +251,13 @@ impl App {
                 let linked_warn = (!it.linked.is_empty()).then(|| format!("Внимание: в «{}» {} — их не будет на экране", it.name, linked_text(&it.linked)));
                 // Classic — самостоятельный локальный показ. Операторский
                 // runtime не должен делить с ним COM-документ и окно.
-                self.operator_runtime_close_material("classic_open");
+                let _ = self.application.submit(
+                    crate::application::commands::AppCommand::Playback(
+                        crate::application::playback::PlaybackCommand::CloseCurrent {
+                            reason: "classic_open".into(),
+                        },
+                    ),
+                );
                 // Режим локального PowerPoint определяется до создания сцены:
                 // оконному показу полноэкранный фон не нужен.
                 let windowed_ppt = pdf.is_none()

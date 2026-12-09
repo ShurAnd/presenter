@@ -341,7 +341,17 @@ impl MaterialService {
     }
 
     pub(crate) fn next_queued_preparation(&mut self) -> Option<(MaterialId, u64)> {
-        let record = self.records.iter_mut().find(|record| record.prep_queued)?;
+        // Активный материал получает слот раньше фоновой очереди; при
+        // отсутствии активного используется прежний FIFO.
+        let index = self
+            .active_material
+            .and_then(|active| {
+                self.records
+                    .iter()
+                    .position(|record| record.id == active && record.prep_queued)
+            })
+            .or_else(|| self.records.iter().position(|record| record.prep_queued))?;
+        let record = self.records.get_mut(index)?;
         record.prep_queued = false;
         Some((record.id, record.prep_generation))
     }

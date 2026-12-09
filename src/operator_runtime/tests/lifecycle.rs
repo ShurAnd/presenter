@@ -100,6 +100,7 @@ use super::*;
             },
             visible: true,
             foreground: false,
+            generation: None,
             requested_at: Instant::now(),
         });
         assert!(runtime.ppt_com_busy(), "Preparing PPTX защищает COM");
@@ -841,6 +842,7 @@ use super::*;
             material: group_material(2, &"b".repeat(64)),
             visible: true,
             foreground: false,
+            generation: None,
             requested_at: Instant::now(),
         });
 

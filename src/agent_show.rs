@@ -52,6 +52,13 @@ enum AgentShowEvent {
     Esc,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AgentNativeActionFlight {
+    request_id: u64,
+    operation_id: u64,
+    deadline: Instant,
+}
+
 struct AgentPresentation {
     operation_id: u64,
     show_id: u64,
@@ -188,6 +195,7 @@ struct GotoFlight {
 /// Молчаливое превращение переполнения в абсолютный переход запрещено.
 const MAX_GOTO_SEQUENCE: usize = 32;
 const MAX_NATIVE_ACTION_SEQUENCE: usize = 32;
+const NATIVE_ACTION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Последовательные Next/Previous, которые ещё не были отправлены в COM.
 /// Отдельная очередь нужна потому, что новая цель другого слайда не должна
@@ -431,7 +439,7 @@ pub(crate) struct AgentShow {
     goto_request_seq: u64,
     /// 6.6.4: подтверждение прямого Native-действия текущего поколения.
     /// Ограниченная FIFO подтверждений прямых Native-действий.
-    native_action_inflight: std::collections::VecDeque<(u64, u64)>,
+    native_action_inflight: std::collections::VecDeque<AgentNativeActionFlight>,
     status: PresentationStatus,
     dirty: bool,
     stopping: bool,
@@ -1656,9 +1664,14 @@ impl AgentShow {
                     current.native_action_last_operation = operation_id;
                 }
                 self.native_action_inflight
-                    .push_back((request_id, operation_id));
-                self.status.operation_id = operation_id;
-                self.status.show_id = show_id;
+                    .push_back(AgentNativeActionFlight {
+                        request_id,
+                        operation_id,
+                        deadline: Instant::now() + NATIVE_ACTION_CONFIRM_TIMEOUT,
+                    });
+                // operation_id публикуется только terminal completion, иначе
+                // промежуточная позиция предыдущего действия выглядела бы как
+                // подтверждение нового.
                 self.status.error = None;
                 self.dirty = true;
                 jlog!(
@@ -3788,7 +3801,38 @@ impl AgentShow {
         }
     }
 
+    fn expire_native_action_flights(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<_> = self
+            .native_action_inflight
+            .iter()
+            .filter(|flight| now >= flight.deadline)
+            .copied()
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        self.native_action_inflight
+            .retain(|flight| now < flight.deadline);
+        for flight in expired {
+            self.status.operation_id = flight.operation_id;
+            if let Some(current) = self.current.as_ref() {
+                self.status.show_id = current.show_id;
+            }
+            self.status.error = Some(
+                "Native-действие не подтверждено; результат неизвестен".into(),
+            );
+            self.dirty = true;
+            jlog!(
+                "[AgentShow] NATIVE_NAV_ACTION_UNCONFIRMED request={} operation={} result=unknown action_repeated=false",
+                flight.request_id,
+                flight.operation_id
+            );
+        }
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
+        self.expire_native_action_flights();
         let Some(current) = self.current.as_ref() else { return };
         if current.kind == MaterialKind::Video {
             // Новый VideoRuntime не стартует, пока не подтверждено освобождение
@@ -4599,17 +4643,24 @@ impl AgentShow {
         let Some(index) = self
             .native_action_inflight
             .iter()
-            .position(|(pending_request, _)| *pending_request == request_id)
+            .position(|flight| flight.request_id == request_id)
         else {
             jlog!(
                 "[AgentShow] NATIVE_NAV_ACTION_COMPLETION_STALE gen={gen} request={request_id} action={action:?}"
             );
             return;
         };
-        let (_, operation_id) = self
+        let operation_id = self
             .native_action_inflight
             .remove(index)
-            .expect("position checked");
+            .expect("position checked")
+            .operation_id;
+        self.status.operation_id = operation_id;
+        if let Some(current) = self.current.as_ref() {
+            self.status.show_id = current.show_id;
+        }
+        self.status.error = None;
+        self.dirty = true;
         match result {
             Ok(()) if executed => {
                 jlog!(

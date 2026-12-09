@@ -1891,6 +1891,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         // Повторный completion не должен повторно исполнять effect.
         let _ = handle.submit(AppCommand::Show(ShowCommand::EffectResult(completion)));
+        service_playback_effects(&handle, &effects)?;
+        wait_playback_group(&handle, 4242, Duration::from_secs(2))?;
+        let old_lifecycle_generation = handle.snapshot().show.playback_lifecycle.generation.0;
         // Возвращаемся на первый слайд после проверки operator authority,
         // чтобы проверить animation-step на известной позиции.
         match handle.submit(AppCommand::Show(ShowCommand::GoToSlide(1))) {
@@ -2384,6 +2387,45 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }) {
             return Err("повторный Start без reconnect сбросил capabilities".into());
         }
+        // Пока A закрывается, B уже имеет application-assigned generation.
+        if !wait_until(Duration::from_secs(2), || {
+            let lifecycle = handle.snapshot().show.playback_lifecycle.clone();
+            lifecycle.pending_open
+                && lifecycle
+                    .pending_generation
+                    .is_some_and(|pending| pending.0 != old_lifecycle_generation)
+        }) {
+            let lifecycle = handle.snapshot().show.playback_lifecycle.clone();
+            return Err(format!(
+                "pending open B без application generation: pending={} pending_gen={:?} phase={}",
+                lifecycle.pending_open,
+                lifecycle.pending_generation.map(|generation| generation.0),
+                lifecycle.phase.label()
+            ));
+        }
+        // Close A → Open B проходит через application lifecycle и handoff.
+        wait_playback_group(&handle, 4243, Duration::from_secs(3))?;
+        // Позднее completion закрытого движка A не активирует его снова.
+        let late_open = crate::application::playback::LocalEngineObservation {
+            group_id: 4242,
+            material_sha256: "c".repeat(64),
+            generation: crate::application::playback::EngineGeneration(old_lifecycle_generation),
+            kind: crate::application::playback::EngineKind::NativePowerPoint,
+            phase: crate::application::playback::PlaybackPhase::Active,
+            position: Some(crate::application::playback::PlaybackPosition {
+                slide: Some(1),
+                click: Some(0),
+                click_count: Some(1),
+            }),
+            authority_epoch: handle.snapshot().show.playback.authority_epoch,
+        };
+        let _ = handle.submit(AppCommand::Show(ShowCommand::LocalEngine(late_open)));
+        let after_late = handle.snapshot().show.playback_lifecycle.clone();
+        if after_late.group_id != 4243
+            || after_late.phase != crate::application::playback::PlaybackPhase::Active
+        {
+            return Err("поздний completion A снова активировал старый движок".into());
+        }
         match handle.submit(AppCommand::Show(ShowCommand::LocalNativeObservation {
             group_id: 4242,
             material_sha256: "c".repeat(64),
@@ -2480,6 +2522,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("fallback Start: неожиданный ответ {other:?}")),
         }
+        wait_playback_group(&handle, 4244, Duration::from_secs(3))?;
         let fallback = handle.snapshot();
         let stale = fallback
             .show
@@ -2596,9 +2639,49 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 sequenced.show.group_id, sequenced.show.closing
             ));
         }
+        wait_playback_group(&handle, 4302, Duration::from_secs(3))?;
         match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("sequenced ForceFinish: {other:?}")),
+        }
+        // Самостоятельный показ без Fleet-группы идёт через тот же
+        // PlaybackRuntime.
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::OpenStandalone {
+                item_id: material_id,
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("standalone Open: {other:?}")),
+        }
+        wait_playback_group(&handle, 0, Duration::from_secs(3))?;
+        let standalone = handle.snapshot().show.playback_lifecycle.clone();
+        if !standalone.standalone || standalone.phase != crate::application::playback::PlaybackPhase::Active {
+            return Err(format!(
+                "standalone lifecycle не активен: phase={} standalone={}",
+                standalone.phase.label(),
+                standalone.standalone
+            ));
+        }
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::CloseCurrent {
+                reason: "probe_standalone_close".into(),
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("standalone Close: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(3), || {
+            let effects = handle.drain_platform_effects(32);
+            let _ = service_playback_effects(&handle, &effects);
+            let snapshot = handle.snapshot();
+            let lifecycle = snapshot.show.playback_lifecycle.clone();
+            lifecycle.phase == crate::application::playback::PlaybackPhase::Idle
+                && !lifecycle.closing
+                && !lifecycle.pending_open
+                && !lifecycle.standalone
+        }) {
+            return Err("standalone lifecycle не освободил движок".into());
         }
         match handle.submit(AppCommand::Event(
             crate::application::material_runtime::EventCommand::Close,
@@ -2904,6 +2987,147 @@ impl crate::application::show_dispatch::FleetCommandSink for RecordingSink {
 struct NoRaster;
 impl crate::application::show_dispatch::RasterDispatchPort for NoRaster {
     fn recheck_active_raster(&mut self, _agent_id: &str, _slide: u32) {}
+}
+
+/// Имитатор платформенного adapter'а для application probe: завершает
+/// LocalOpen/LocalClose тем же ApplicationCommand маршрутом, каким это делает
+/// production GUI. Это не физический COM/WSS.
+fn service_playback_effects(
+    handle: &ApplicationHandle,
+    effects: &[crate::application::effects::PlatformEffect],
+) -> Result<usize, String> {
+    use crate::application::effects::{EffectStatus, PlatformEffect, PlatformEffectResult};
+    use crate::application::playback::{
+        EngineGeneration, EngineKind, LocalEngineObservation, PlaybackPhase, PlaybackPosition,
+    };
+
+    let mut serviced = 0usize;
+    for effect in effects {
+        match effect {
+            PlatformEffect::LocalOpen {
+                id,
+                generation,
+                group_id,
+                material_sha256,
+                kind,
+                target_slide,
+                target_click,
+                ..
+            } => {
+                let result = PlatformEffectResult {
+                    id: *id,
+                    generation: *generation,
+                    status: EffectStatus::Dispatched,
+                    error: None,
+                };
+                if !matches!(
+                    handle.submit(AppCommand::Show(ShowCommand::EffectResult(result))),
+                    CommandReply::Accepted { .. }
+                ) {
+                    return Err("probe LocalOpen EffectResult rejected".into());
+                }
+                let authority_epoch = handle.snapshot().show.playback.authority_epoch;
+                let observation = LocalEngineObservation {
+                    group_id: *group_id,
+                    material_sha256: material_sha256.clone(),
+                    generation: EngineGeneration(*generation),
+                    kind: EngineKind::from_material(Some(*kind), DisplayMode::Native),
+                    phase: PlaybackPhase::Active,
+                    position: Some(PlaybackPosition {
+                        slide: *target_slide,
+                        click: *target_click,
+                        click_count: None,
+                    }),
+                    authority_epoch,
+                };
+                if !matches!(
+                    handle.submit(AppCommand::Show(ShowCommand::LocalEngine(observation))),
+                    CommandReply::Accepted { .. }
+                ) {
+                    return Err("probe LocalOpen observation rejected".into());
+                }
+                serviced += 1;
+            }
+            PlatformEffect::LocalClose {
+                id,
+                generation,
+                group_id,
+                material_sha256,
+                kind,
+                ..
+            } => {
+                let result = PlatformEffectResult {
+                    id: *id,
+                    generation: *generation,
+                    status: EffectStatus::Dispatched,
+                    error: None,
+                };
+                if !matches!(
+                    handle.submit(AppCommand::Show(ShowCommand::EffectResult(result))),
+                    CommandReply::Accepted { .. }
+                ) {
+                    return Err("probe LocalClose EffectResult rejected".into());
+                }
+                let authority_epoch = handle.snapshot().show.playback.authority_epoch;
+                let observation = LocalEngineObservation {
+                    group_id: *group_id,
+                    material_sha256: material_sha256.clone(),
+                    generation: EngineGeneration(*generation),
+                    kind: EngineKind::from_material(Some(*kind), DisplayMode::Native),
+                    phase: PlaybackPhase::Idle,
+                    position: None,
+                    authority_epoch,
+                };
+                if !matches!(
+                    handle.submit(AppCommand::Show(ShowCommand::LocalEngine(observation))),
+                    CommandReply::Accepted { .. }
+                ) {
+                    return Err("probe LocalClose observation rejected".into());
+                }
+                serviced += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(serviced)
+}
+
+fn wait_playback_group(
+    handle: &ApplicationHandle,
+    group_id: u64,
+    timeout: Duration,
+) -> Result<(), String> {
+    use crate::application::playback::PlaybackPhase;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let effects = handle.drain_platform_effects(32);
+        service_playback_effects(handle, &effects)?;
+        let snapshot = handle.snapshot();
+        let lifecycle = snapshot.show.playback_lifecycle.clone();
+        if lifecycle.group_id == group_id
+            && lifecycle.phase == PlaybackPhase::Active
+            && !lifecycle.pending_open
+            && !lifecycle.closing
+            && lifecycle.material_sha256.len() == 64
+            && lifecycle.kind.is_some()
+            && lifecycle.pending_generation.is_none()
+            && lifecycle.last_effect_status.is_some()
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "playback lifecycle не открыл group={group_id}: phase={} lifecycle_group={} pending={} closing={} retired={} error={:?}",
+                lifecycle.phase.label(),
+                lifecycle.group_id,
+                lifecycle.pending_open,
+                lifecycle.closing,
+                lifecycle.retired,
+                lifecycle.error
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {

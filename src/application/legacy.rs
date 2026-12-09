@@ -468,6 +468,66 @@ impl App {
                 None
             };
             let (status, error) = match effect {
+                PlatformEffect::LocalOpen {
+                    id: _,
+                    generation,
+                    group_id,
+                    material_id,
+                    material_sha256,
+                    size,
+                    name,
+                    kind,
+                    source,
+                    total_hint,
+                    standalone,
+                    target_slide,
+                    target_click,
+                    expires_at: _,
+                } => {
+                    if shutting_down || now >= expires_at {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("local open effect не исполнен: deadline/shutdown".into()),
+                        )
+                    } else {
+                        match self.operator_runtime_open_effect(
+                            generation,
+                            group_id,
+                            material_id,
+                            material_sha256,
+                            size,
+                            name,
+                            kind,
+                            source,
+                            total_hint,
+                            standalone,
+                            target_slide,
+                            target_click,
+                        ) {
+                            Ok(()) => (EffectStatus::Dispatched, None),
+                            Err(error) => (EffectStatus::Failed, Some(error)),
+                        }
+                    }
+                }
+                PlatformEffect::LocalClose {
+                    generation,
+                    group_id,
+                    material_sha256,
+                    kind,
+                    reason,
+                    ..
+                } => {
+                    // Адресное освобождение ресурса выполняется даже при
+                    // shutdown/смене поколения Controller.
+                    self.operator_runtime_close_effect(
+                        generation,
+                        group_id,
+                        &material_sha256,
+                        kind,
+                        &reason,
+                    );
+                    (EffectStatus::Dispatched, None)
+                }
                 // Close относится к конкретной группе и обязан освободить её
                 // локальный ресурс даже после смены поколения или появления
                 // новой группы. Это адресное освобождение retired-ресурса.
@@ -699,6 +759,13 @@ impl App {
                     materials,
                 } => {
                     let _ = revision;
+                    // Поколение фиксируется тем же effect, который публикует
+                    // набор. Поздний sync-результат старого поколения не
+                    // получит generation нового набора.
+                    let generations: std::collections::HashMap<String, u64> = materials
+                        .iter()
+                        .map(|material| (material.key.clone(), material.generation))
+                        .collect();
                     let sources: Vec<fleet::sync::MaterialSource> = materials
                         .into_iter()
                         .map(|material| fleet::sync::MaterialSource {
@@ -710,6 +777,7 @@ impl App {
                     if let Some(sync) = &self.fleet.controller.sync {
                         if sources != self.fleet_last_materials {
                             sync.set_materials(sources.clone());
+                            self.fleet.controller.sync_material_generations = generations;
                             self.fleet_last_materials = sources;
                         }
                     }
@@ -774,37 +842,102 @@ impl App {
 
     pub(crate) fn queue_material_command(&mut self, command: crate::application::material_runtime::MaterialCommand) {
         const MATERIAL_RESULT_QUEUE_CAPACITY: usize = 64;
+        /// Terminal-результаты не вытесняются progress/state-обновлениями.
+        /// Дополнительный резерв ограничен, поэтому очередь остаётся bounded.
+        const MATERIAL_TERMINAL_RESERVE: usize = 32;
+        const MATERIAL_RESULT_QUEUE_HARD_CAPACITY: usize =
+            MATERIAL_RESULT_QUEUE_CAPACITY + MATERIAL_TERMINAL_RESERVE;
         let command = AppCommand::Material(command);
         match self.application.try_submit_material_result(command) {
             Ok(_) => {}
             Err((error, command)) if error.code == "runtime_busy" => {
+                let key = material_command_key(&command);
                 if self.pending_material_commands.len() >= MATERIAL_RESULT_QUEUE_CAPACITY {
-                    // Для одного MaterialId+вида результата актуален только
+                    // Для одного MaterialId+вида+generation актуален только
                     // последний observation. Coalescing не перезапускает worker
-                    // и не теряет более новое состояние.
-                    if let Some(key) = material_command_key(&command) {
-                        if let Some(slot) = self
+                    // и не смешивает поколения.
+                    if let Some(key) = key {
+                        let same_key = self
                             .pending_material_commands
-                            .iter_mut()
-                            .find(|queued| material_command_key(queued) == Some(key))
-                        {
-                            *slot = command;
+                            .iter()
+                            .position(|queued| material_command_key(queued) == Some(key));
+                        if let Some(index) = same_key {
+                            if let Some(slot) = self.pending_material_commands.get_mut(index) {
+                                *slot = command;
+                            }
                             crate::jlog!(
-                                "[Application] material result queue coalesced id={} kind={}",
+                                "[Application] material result queue coalesced id={} kind={} generation={}",
                                 key.0,
-                                key.1
+                                key.1,
+                                key.2
                             );
                             return;
                         }
                     }
-                    let dropped = self.pending_material_commands.pop_front();
-                    if let Some(dropped) = dropped.as_ref() {
-                        let key = material_command_key(dropped);
-                        crate::jlog!(
-                            "[Application] material result queue overflow; oldest dropped id={:?} kind={:?}",
-                            key.map(|key| key.0),
-                            key.map(|key| key.1)
-                        );
+                    let incoming_terminal = key.is_some_and(|key| material_command_is_terminal(key.1));
+                    if incoming_terminal {
+                        // Сначала освобождаем место за счёт устаревшего
+                        // progress/state-обновления, а не terminal-результата.
+                        let progress_index = self
+                            .pending_material_commands
+                            .iter()
+                            .position(|queued| {
+                                material_command_key(queued)
+                                    .is_none_or(|key| !material_command_is_terminal(key.1))
+                            });
+                        if let Some(index) = progress_index {
+                            let dropped = self.pending_material_commands.remove(index);
+                            if let Some(key) = dropped.as_ref().and_then(material_command_key) {
+                                crate::jlog!(
+                                    "[Application] material progress evicted for terminal id={} kind={} generation={}",
+                                    key.0,
+                                    key.1,
+                                    key.2
+                                );
+                            }
+                        } else if self.pending_material_commands.len()
+                            >= MATERIAL_RESULT_QUEUE_HARD_CAPACITY
+                        {
+                            if let Some(key) = key {
+                                crate::jlog!(
+                                    "[Application] material terminal result delivery failed id={} kind={} generation={} reason=queue_full",
+                                    key.0,
+                                    key.1,
+                                    key.2
+                                );
+                            }
+                            return;
+                        } else {
+                            crate::jlog!(
+                                "[Application] material terminal result reserved slot queue={}",
+                                self.pending_material_commands.len() + 1
+                            );
+                        }
+                    } else {
+                        // Progress/state-обновление не должно вытеснять terminal.
+                        let progress_index = self
+                            .pending_material_commands
+                            .iter()
+                            .position(|queued| {
+                                material_command_key(queued)
+                                    .is_none_or(|key| !material_command_is_terminal(key.1))
+                            });
+                        match progress_index {
+                            Some(index) => {
+                                self.pending_material_commands.remove(index);
+                            }
+                            None => {
+                                if let Some(key) = key {
+                                    crate::jlog!(
+                                        "[Application] material progress dropped id={} kind={} generation={} reason=terminal_backlog",
+                                        key.0,
+                                        key.1,
+                                        key.2
+                                    );
+                                }
+                                return;
+                            }
+                        }
                     }
                 }
                 self.pending_material_commands.push_back(command);
@@ -871,18 +1004,25 @@ fn item_from_material(material: &crate::application::material_snapshot::Material
     }
 }
 
+/// Terminal-результаты preparation/hash: их нельзя вытеснять progress-
+/// обновлениями, пока в bounded-очереди есть менее важные записи.
+fn material_command_is_terminal(kind: u8) -> bool {
+    matches!(kind, 1..=4)
+}
+
 /// Ключ coalescing для terminal observations материала. Разные виды
-/// результата одного материала не заменяют друг друга.
-fn material_command_key(command: &AppCommand) -> Option<(u64, u8)> {
+/// результата одного материала не заменяют друг друга; generation входит в
+/// ключ, поэтому результат старого поколения не подменяет новый.
+fn material_command_key(command: &AppCommand) -> Option<(u64, u8, u64)> {
     use crate::application::material_runtime::MaterialCommand;
     match command {
-        AppCommand::Material(MaterialCommand::PreparationFinished { id, .. }) => Some((*id, 1)),
-        AppCommand::Material(MaterialCommand::IdentityReady { id, .. }) => Some((*id, 2)),
-        AppCommand::Material(MaterialCommand::IdentityObserved { id, .. }) => Some((*id, 3)),
-        AppCommand::Material(MaterialCommand::IdentityFailed { id, .. }) => Some((*id, 4)),
-        AppCommand::Material(MaterialCommand::UpdatePages { id, .. }) => Some((*id, 5)),
-        AppCommand::Material(MaterialCommand::UpdateRasterReadiness { id, .. }) => Some((*id, 6)),
-        AppCommand::Material(MaterialCommand::UpdateTransferState { id, .. }) => Some((*id, 7)),
+        AppCommand::Material(MaterialCommand::PreparationFinished { id, generation, .. }) => Some((*id, 1, *generation)),
+        AppCommand::Material(MaterialCommand::IdentityReady { id, generation, .. }) => Some((*id, 2, *generation)),
+        AppCommand::Material(MaterialCommand::IdentityObserved { id, generation, .. }) => Some((*id, 3, *generation)),
+        AppCommand::Material(MaterialCommand::IdentityFailed { id, generation, .. }) => Some((*id, 4, *generation)),
+        AppCommand::Material(MaterialCommand::UpdatePages { id, .. }) => Some((*id, 5, 0)),
+        AppCommand::Material(MaterialCommand::UpdateRasterReadiness { id, .. }) => Some((*id, 6, 0)),
+        AppCommand::Material(MaterialCommand::UpdateTransferState { id, .. }) => Some((*id, 7, 0)),
         _ => None,
     }
 }
