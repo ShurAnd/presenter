@@ -26,6 +26,7 @@
 | AV2-02-13 | Размер bundle | **Открыто/2.1:** основной JS ≈12,5 МБ minified из-за vendored viewer; нужен tree-shaking |
 | AV2-02-14 | ZIP/XML лимиты | **PARTIAL:** 256 МБ guard и повреждённый файл обработаны; zip bomb/глубина XML не тестировались |
 | AV2-02-15 | Поддержка локальных патчей OOXML | **Открыто:** vendored source/patches/dist; при обновлении upstream нужен контролируемый перенос 0001–0005 |
+| AV2-02-16 | Автоматически запущенные анимации | **Исправлено FIX 2.1.1:** единый controller proxy регистрирует slide-entry/auto-chain группы через `markAnimationGroupActive`; Next завершает auto-эффект и остаётся на слайде. Реальная by-letter презентация и PowerPoint-сравнение — PENDING |
 
 
 | ID | Тема | Статус/ограничение |

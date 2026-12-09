@@ -84,6 +84,11 @@ the local patches are in `vendor/pptx-vanilla-viewer/`.
   returned false before its seek branch because `hasMoreSteps()` means "groups
   after the active one". The local shim runs the upstream seek branch whenever
   a seek is pending; no sleeps/debounce and no temporary Next lock.
+- **Automatically started groups:** a single proxy around the animation
+  controller records every `advance()` result into the existing
+  `markAnimationGroupActive()` — slide-entry auto-play, with/after previous,
+  and the shared auto-advance chain. Next during an auto text fade completes it
+  and stays; the next Next changes slide. No second animation control loop.
 - **Rapid commands:** bounded queue, generation, explicit results. Three Next
   clicks at 120 ms produce `animationStarted`, `animationCompleted`,
   `animationStarted`; queue overflow returns `queueFull` with a reason.
@@ -109,8 +114,8 @@ the local patches are in `vendor/pptx-vanilla-viewer/`.
 
 Windows 10 19045, i7-8700K, 15.9 GB RAM, WebView2 158.0.4370.61.
 
-- Release EXE: 18 875 904 bytes; SHA-256
-  `1EED892FB47C1805AA13CBC48F25BB909B9132821065CA8A0FE9B06FB47990B1`.
+- Release EXE: 18 875 392 bytes; SHA-256
+  `0C09125F3B3E6F6921FDB217159C20F533ADCF5E240C53B77515E90CB490907D`.
 - Frontend main JS 12.56 MB minified; EXE grew because the vendored viewer is
   bundled locally.
 - Window ready 146 ms, CDP ready 752 ms (warm start).

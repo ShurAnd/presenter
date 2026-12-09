@@ -4,14 +4,14 @@
 
 Пакет №1 (аудит и Roadmap) завершён и принят. Пакет №2 создал изолированный
 прототип `prototypes/ooxml-controller/` и проверил OOXML, Tauri 2, React,
-WebView2, offline и один EXE. Пакет №2.1 добавил локальную source-сборку
-vanilla viewer, исправил Next на последней анимации, реализовал базовый
-step-level Previous, ограниченную очередь/поколения, lifecycle, ленивые
-миниатюры и Tauri-замер Wheel. Решение остаётся **C: контролируемый пилот,
-замена операторского PowerPoint сейчас NO-GO**; официального upstream
-in-container/step API нет, внутренние `hlinksldjump` и сложный CSS-backtrack
-остаются ограничениями. Production-код, Fleet Protocol 4, Native Agent и старый
-операторский PowerPoint не менялись.
+WebView2, offline и один EXE. Пакеты №2.1 и FIX №2.1.1 добавили локальную
+source-сборку vanilla viewer, исправили Next на последней и автоматически
+запущенной анимации, реализовали базовый step-level Previous, ограниченную
+очередь/поколения, lifecycle, ленивые миниатюры и Tauri-замер Wheel. Решение
+остаётся **C: контролируемый пилот, замена операторского PowerPoint сейчас
+NO-GO**; официального upstream in-container/step API нет, внутренние
+`hlinksldjump` и сложный CSS-backtrack остаются ограничениями. Production-код,
+Fleet Protocol 4, Native Agent и старый операторский PowerPoint не менялись.
 
 Целевой стек Controller остаётся: Cargo Workspace, Rust Application API, Tauri 2,
 React + TypeScript и WebView2. Microsoft PowerPoint остаётся Native-движком Agent

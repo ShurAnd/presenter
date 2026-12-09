@@ -13,6 +13,7 @@ import {
 	clearPlaybackTimers,
 	createActiveAnimationGroup,
 	finishDomAnimationsForGroup,
+	markAnimationGroupActive,
 	playDeckSound,
 	playGroup,
 	resolveForwardSlideWithZoomReturn,
@@ -290,6 +291,33 @@ export function createPresentationPlayback(): PresentationPlayback {
 	 */
 	const activeGroup = createActiveAnimationGroup();
 
+	/**
+	 * One controller boundary for every way a group can start: manual
+	 * advanceMainSequence, the slide-entry auto-play timer, and the shared
+	 * auto-advance chain all call `controller.advance()`. Recording the returned
+	 * group here makes an automatically started effect visible to
+	 * shouldSeekAnimationGroup()/completeCurrentStep()/getState() without a
+	 * second animation control loop.
+	 */
+	const trackStartedGroups = (
+		inner: PresentationAnimationController,
+	): PresentationAnimationController =>
+		new Proxy(inner, {
+			get(target, property) {
+				if (property === 'advance') {
+					return (nowMs?: number) => {
+						const group = target.advance(nowMs);
+						if (group && group.steps.length > 0) {
+							markAnimationGroupActive(activeGroup, group, nowMs ?? performance.now());
+						}
+						return group;
+					};
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === 'function' ? value.bind(target) : value;
+			},
+		});
+
 	const clearTimers = (): void => {
 		clearPlaybackTimers(ctx, activeGroup);
 	};
@@ -375,12 +403,14 @@ export function createPresentationPlayback(): PresentationPlayback {
 		// `p:anim` formula that needs the animated shape's real box (Grow And
 		// Turn's `-#ppt_w/2` fly-in) and a scheme-colour ramp stop instead of
 		// falling back.
-		controller = PresentationAnimationController.fromSlide(slide, {
-			slideHeightPx: lastCanvasSize?.height,
-			slideWidthPx: lastCanvasSize?.width,
-			themeColorMap: lastThemeColorMap,
-			pixelateMosaic: lastPixelateMosaicAnimation,
-		});
+		controller = trackStartedGroups(
+			PresentationAnimationController.fromSlide(slide, {
+				slideHeightPx: lastCanvasSize?.height,
+				slideWidthPx: lastCanvasSize?.width,
+				themeColorMap: lastThemeColorMap,
+				pixelateMosaic: lastPixelateMosaicAnimation,
+			}),
+		);
 		// Lets a `p:cond/@evt="onStopAudio"`-gated step gate on the REAL media
 		// element's `ended` event instead of only its estimated `delayMs`.
 		ctx.mediaTimeNodeElementIds = resolveMediaTimeNodeElementIds(slide.nativeAnimations ?? []);

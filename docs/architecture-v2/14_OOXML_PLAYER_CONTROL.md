@@ -98,6 +98,71 @@ Previous перезапускает его.
 `close` инвалидирует поколение, снимает таймер, очищает миниатюры, уничтожает
 viewer и идемпотентен. Close во время анимации и подготовки миниатюр проверен.
 
+## 2.5. FIX 2.1.1 — автоматически запущенные группы
+
+Дефект: текстовая анимация запускалась автоматически при открытии слайда, но
+Next во время её появления завершал текст и одновременно переключал слайд.
+
+Причина: `enterSlide()` запускает первый auto-build отдельным таймером:
+
+```ts
+const active = controller;
+const timer = window.setTimeout(() => {
+  const group = active.advance();
+  if (group) {
+    playGroup(active, group, ctx);
+    scheduleAutoAdvanceChain(active, ctx);
+  }
+}, first.autoAdvanceDelayMs ?? 0);
+```
+
+`scheduleAutoAdvanceChain()` в shared runtime делает то же для автоматического
+продолжения. Оба маршрута вызывают `advance()`/`playGroup()`, но **не вызывают
+`markAnimationGroupActive()`**. Поэтому `activeGroup.group` оставался `null`,
+`shouldSeekAnimationGroup()` не видел активную группу, а на последней группе
+`hasMoreSteps()` уже был false — Next уходил в переход слайда.
+
+Исправление: единый прокси вокруг `PresentationAnimationController` в
+`presentation-playback.ts` (`trackStartedGroups`). Любой `advance()` — ручной,
+slide-entry auto, auto-chain, with/after previous — возвращает группу, которая
+сразу регистрируется существующим `markAnimationGroupActive(activeGroup, group,
+nowMs)`. Второго механизма управления нет; `advanceMainSequence`,
+`scheduleAutoAdvanceChain`, `playGroup` и `shouldSeekAnimationGroup` остаются
+upstream. Прокси не регистрирует пустую blocked-группу (`steps.length === 0`).
+
+Следствия:
+
+- `getState()` видит auto-группу: `phase=running`, `animationRunning=true`,
+  корректные `stepIndex/stepCount`;
+- Next вызывает существующую seek-ветку, завершает группу и остаётся на слайде;
+- timers очищаются; завершённый эффект не перезапускается;
+- auto-chain и with/after previous не превращаются в отдельный пользовательский
+  клик;
+- On Click FIX 2.1 продолжает работать через тот же прокси.
+
+### 2.5.1. Целевые проверки FIX 2.1.1
+
+| Сценарий | Результат |
+|---|---|
+| A. Автоматический запуск при открытии | PASS: `phase=running`, step 1/1 |
+| B. Next во время auto | PASS: opacity 0.27→1, слайд не изменился, `animationCompleted` |
+| C. Повторный Next | PASS: переход на слайд 2 |
+| D. Next после естественного завершения | PASS: обычный переход |
+| E. With Previous | PASS на `auto-chain.pptx` |
+| F. After Previous | PASS: второй auto-build входит в группу, завершается вместе |
+| G. Несколько последовательных auto | PASS: два auto-текста завершаются в одной группе |
+| H. Auto на последнем слайде | PASS: завершение, затем `endOfShow`, без закрытия |
+| I. Auto + click-группа | PASS: после auto остаётся отдельный click-шаг |
+| J. Регрессия On Click FIX 2.1 | PASS на `long-animation.pptx` |
+| K. Устаревший auto-timer | PASS: после seek ожидание 3,5 с не перезапускает эффект |
+| L. Close во время auto | PASS: `closed`, 0 миниатюр, повторное открытие работает |
+
+Ограничение: синтетический `auto-text.pptx` анимирует текстовый shape целиком
+(Fade); анимация по буквам/словам из реального PPTX владельца не проверена —
+это остаётся физической приёмкой. Сопоставление с PowerPoint через COM не дало
+достоверного чтения `SlideShowView.SlideIndex` в текущем окружении; статус
+сравнения — PENDING, а не PASS.
+
 ## 3. Контракт адаптера
 
 `OoxmlAdapter` — стабильная граница; App не обращается к store/renderer.
@@ -327,8 +392,8 @@ React не перерисовывается каждый кадр.
 Артефакт текущей сборки:
 
 - Release EXE: `prototypes\ooxml-controller\src-tauri\target\release\presentator-ooxml-prototype.exe`.
-- Размер: **18 875 904 байт**.
-- SHA-256: `1EED892FB47C1805AA13CBC48F25BB909B9132821065CA8A0FE9B06FB47990B1`.
+- Размер: **18 875 392 байт**.
+- SHA-256: `0C09125F3B3E6F6921FDB217159C20F533ADCF5E240C53B77515E90CB490907D`.
 
 Выполнено:
 

@@ -263,8 +263,10 @@ Presentator: физическая стрелка «назад» в PowerPoint о
 **2.1:** в локальной source-сборке добавлен базовый step-level Previous
 (`TrackedPresentationAnimationController` + `retreat()`); Appear/Disappear/
 Fade/Fly/Wipe/Zoom/Spin/Wheel/Motion Path восстанавливаются по visibility/step.
-Сложные накопленные CSS-состояния, медиа и триггеры не гарантируются. См.
-`14_OOXML_PLAYER_CONTROL.md`.
+Сложные накопленные CSS-состояния, медиа и триггеры не гарантируются. **FIX
+2.1.1** добавил единый controller proxy, поэтому автоматически запущенные
+группы (slide-entry, with/after previous, auto-chain) также завершаются Next без
+смены слайда. См. `14_OOXML_PLAYER_CONTROL.md`.
 
 ### 4.6. Триггеры, гиперссылки, медиа
 

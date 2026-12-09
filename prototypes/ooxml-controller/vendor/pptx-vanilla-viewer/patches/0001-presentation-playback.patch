@@ -1,12 +1,13 @@
 diff --git a/src/viewer/animation/presentation-playback.ts b/src/viewer/animation/presentation-playback.ts
-index 635fc13..893a65f 100644
+index 635fc13..197d61a 100644
 --- a/src/viewer/animation/presentation-playback.ts
 +++ b/src/viewer/animation/presentation-playback.ts
-@@ -12,13 +12,14 @@ import {
+@@ -12,13 +12,15 @@ import {
  	buildZoomTransitionOverride,
  	clearPlaybackTimers,
  	createActiveAnimationGroup,
 +	finishDomAnimationsForGroup,
++	markAnimationGroupActive,
  	playDeckSound,
  	playGroup,
 -	PresentationAnimationController,
@@ -18,7 +19,7 @@ index 635fc13..893a65f 100644
  	stopDeckSound,
  } from 'ooxml-ui/pptx';
  import type { PptxSlide, PptxSlideTransition } from 'pptx-viewer-core';
-@@ -29,6 +30,7 @@ import {
+@@ -29,6 +31,7 @@ import {
  	injectSlideKeyframes,
  } from './animation-dom';
  import { attachTriggerListeners } from './presentation-triggers';
@@ -26,7 +27,7 @@ index 635fc13..893a65f 100644
  import { playTransitionOverlay } from './transition-overlay';
  
  /** Everything the controller needs after a stage (re)render. */
-@@ -84,6 +86,23 @@ export interface SyncStageParams {
+@@ -84,6 +87,23 @@ export interface SyncStageParams {
  	pixelateMosaicAnimation?: boolean;
  }
  
@@ -50,7 +51,7 @@ index 635fc13..893a65f 100644
  /**
   * The presentation-mode playback state machine for the vanilla binding, driven
   * by the shared native-timing {@link PresentationAnimationController} (mirrors
-@@ -103,6 +122,20 @@ export interface PresentationPlayback {
+@@ -103,6 +123,20 @@ export interface PresentationPlayback {
  	advance(): boolean;
  	/** True when every click-group on the current slide has been revealed. */
  	isComplete(): boolean;
@@ -71,7 +72,38 @@ index 635fc13..893a65f 100644
  	/**
  	 * True while the active slide shows its builds as already complete because
  	 * the presenter stepped BACKWARD onto it. The next back press replays it.
-@@ -261,6 +294,71 @@ export function createPresentationPlayback(): PresentationPlayback {
+@@ -257,10 +291,102 @@ export function createPresentationPlayback(): PresentationPlayback {
+ 	 */
+ 	const activeGroup = createActiveAnimationGroup();
+ 
++	/**
++	 * One controller boundary for every way a group can start: manual
++	 * advanceMainSequence, the slide-entry auto-play timer, and the shared
++	 * auto-advance chain all call `controller.advance()`. Recording the returned
++	 * group here makes an automatically started effect visible to
++	 * shouldSeekAnimationGroup()/completeCurrentStep()/getState() without a
++	 * second animation control loop.
++	 */
++	const trackStartedGroups = (
++		inner: PresentationAnimationController,
++	): PresentationAnimationController =>
++		new Proxy(inner, {
++			get(target, property) {
++				if (property === 'advance') {
++					return (nowMs?: number) => {
++						const group = target.advance(nowMs);
++						if (group && group.steps.length > 0) {
++							markAnimationGroupActive(activeGroup, group, nowMs ?? performance.now());
++						}
++						return group;
++					};
++				}
++				const value = Reflect.get(target, property, target);
++				return typeof value === 'function' ? value.bind(target) : value;
++			},
++		});
++
+ 	const clearTimers = (): void => {
  		clearPlaybackTimers(ctx, activeGroup);
  	};
  
@@ -143,7 +175,28 @@ index 635fc13..893a65f 100644
  	const teardown = (): void => {
  		stopTransition();
  		clearTimers();
-@@ -330,6 +428,29 @@ export function createPresentationPlayback(): PresentationPlayback {
+@@ -277,12 +403,14 @@ export function createPresentationPlayback(): PresentationPlayback {
+ 		// `p:anim` formula that needs the animated shape's real box (Grow And
+ 		// Turn's `-#ppt_w/2` fly-in) and a scheme-colour ramp stop instead of
+ 		// falling back.
+-		controller = PresentationAnimationController.fromSlide(slide, {
+-			slideHeightPx: lastCanvasSize?.height,
+-			slideWidthPx: lastCanvasSize?.width,
+-			themeColorMap: lastThemeColorMap,
+-			pixelateMosaic: lastPixelateMosaicAnimation,
+-		});
++		controller = trackStartedGroups(
++			PresentationAnimationController.fromSlide(slide, {
++				slideHeightPx: lastCanvasSize?.height,
++				slideWidthPx: lastCanvasSize?.width,
++				themeColorMap: lastThemeColorMap,
++				pixelateMosaic: lastPixelateMosaicAnimation,
++			}),
++		);
+ 		// Lets a `p:cond/@evt="onStopAudio"`-gated step gate on the REAL media
+ 		// element's `ended` event instead of only its estimated `delayMs`.
+ 		ctx.mediaTimeNodeElementIds = resolveMediaTimeNodeElementIds(slide.nativeAnimations ?? []);
+@@ -330,6 +458,29 @@ export function createPresentationPlayback(): PresentationPlayback {
  			return advanceMainSequence(controller, ctx, activeGroup);
  		},
  

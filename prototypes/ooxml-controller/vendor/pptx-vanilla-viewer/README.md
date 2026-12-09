@@ -39,8 +39,10 @@ they are not used by the runtime. No other upstream package or office engine
 Patches against the upstream commit are in `patches/`:
 
 1. `0001-presentation-playback.patch` — adds `getState()`, `retreat()`,
-   `completeCurrentStep()`, real CSS-running detection, and uses the tracked
-   controller wrapper.
+   `completeCurrentStep()`, real CSS-running detection, the tracked controller
+   wrapper, and a single controller proxy that records **every** started group
+   (manual, auto-entry and auto-chain). The proxy uses the existing
+   `markAnimationGroupActive()` so automatic effects are visible to Next/state.
 2. `0002-viewer-controls.patch` — Previous asks the playback for a step-level
    backtrack before slide navigation.
 3. `0003-PptxViewer.patch` — local public API:
