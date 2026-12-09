@@ -10,8 +10,8 @@ dispatch, платформенные эффекты и часть event handlers
 Agent остаются **PENDING**.
 
 Исходный HEAD пакета: `42ceeae43ecdb296ac49dca41b8c8b15507d242b`.
-Итоговый HEAD кода 5.3.3: `c48a59f`; итоговый HEAD с документацией —
-указывается после коммита документации.
+Итоговый HEAD кода 5.3.3: `c48a59f`; документация — `4f05b80` и финальный
+артефактный коммит, указанный в итоговом отчёте.
 
 ## 1. Что изменено в 5.3.3
 
@@ -301,9 +301,10 @@ Clippy, `cargo audit`, Fleet Lab, Vinteo smoke.
   - `d861d0f` — `fix(fleet): preserve abnormal shutdown reason`;
   - `c48a59f` — `refactor(application): extract show plan execution`.
 - Документация: отдельный коммит после `c48a59f`.
-- Release EXE: `target/release/presentator.exe`; размер и SHA-256 указываются
-  в итоговом отчёте после финальной сборки.
-- Debug probe: exit 0; Release probe: exit 0.
+- Release EXE: `target/release/presentator.exe`, **82 799 616 байт**, SHA-256
+  `1C497FB54EF47F85370D4612399949D02D15E963E742DC8C93D282A20326C157`.
+- Debug probe: exit 0; Release probe: exit 0
+  (`revision=15 commands=10 deadlines=3 snapshots=15 cancelled=0`).
 - Архив ревью: формируется отдельно; включает полный diff от `42ceeae`,
   изменённые исходники, документы 17/18, probe output и хэши. `target`,
   `node_modules`, секреты и неизменённый vendored OOXML не включаются.

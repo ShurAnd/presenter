@@ -333,9 +333,10 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 - Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, форматы мероприятий,
   OOXML-прототип и старый операторский PowerPoint не изменялись.
 - Release `presentator.exe` собран `scripts/build_release.ps1 -SkipTests`
-  (тесты не запускались): `target/release/presentator.exe`, 82 681 344 байта,
-  SHA-256 `049A688571E649A9578F0339F61CCDAFEF41D01301A78844C28D5F10CA9ABE75`.
-  Release-EXE с `--application-probe` завершился с кодом 0.
+  (тесты не запускались): `target/release/presentator.exe`, 82 799 616 байт,
+  SHA-256 `1C497FB54EF47F85370D4612399949D02D15E963E742DC8C93D282A20326C157`.
+  Release-EXE с `--application-probe` завершился с кодом 0
+  (`revision=15 commands=10 deadlines=3 snapshots=15 cancelled=0`).
 
 Не выполнялось по решению владельца: полный/частичный `cargo test`,
 `cargo test --list`, Clippy, `cargo audit`, Fleet Lab, Vinteo smoke.
