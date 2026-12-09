@@ -55,7 +55,7 @@ pub(crate) enum VideoRuntimeEvent {
     Closed
 }
 
-#[allow(dead_code)] // сетевой адаптер появится в 6.4.2
+#[allow(dead_code)] // Полный контракт включает команды, вызываемые только в отдельных конфигурациях и тестах.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum VideoCommand {
     Start,
@@ -76,7 +76,7 @@ enum PlayIntent {
     Stop
 }
 
-#[allow(dead_code)] // полный контракт нужен 6.4.2; часть команд пока вызывается из тестов
+#[allow(dead_code)] // Часть единого backend-контракта используется только тестовым адаптером.
 trait VideoBackend: Send {
     fn start(&self);
     fn pause(&self);
@@ -116,7 +116,7 @@ pub(crate) struct VideoRuntime {
     closed: bool
 }
 
-#[allow(dead_code)] // локальный контракт 6.4.1 подключается к сети в 6.4.2
+#[allow(dead_code)] // Отдельные методы общего runtime-контракта используются тестами.
 impl VideoRuntime {
     pub(crate) fn new(
         generation: u64,

@@ -148,13 +148,6 @@ impl App {
         }
     }
 
-    /// Подтянуть в список серверы, которые запомнила другая копия программы после нашего запуска.
-    #[allow(dead_code)] // Старый список серверов больше не показывается в UI.
-    pub(crate) fn merge_servers_from_disk(&mut self) {
-        let disk: Option<Config> = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str(&s).ok());
-        merge_servers(&mut self.cfg.servers, disk.map(|c| c.servers).unwrap_or_default(), &self.session.forgotten);
-    }
-
     /// Запомнить текущий сервер (адрес, порт, пароль, название) первым в списке.
     pub(crate) fn remember_server(&mut self) {
         let srv = SavedServer {
@@ -168,17 +161,6 @@ impl App {
         self.cfg.servers.retain(|s| s.key() != key);
         self.cfg.servers.insert(0, srv);
         self.cfg.servers.truncate(MAX_SERVERS);
-        self.save_cfg();
-    }
-
-    /// Сервер из окна «Резервный сервер» — в список сохранённых и сразу резервным.
-    /// Такой адрес уже есть — обновляем его (название, пароль) на том же месте.
-    pub(crate) fn save_reserve(&mut self, srv: SavedServer) {
-        let srv = SavedServer { name: srv.name.trim().to_string(), ip: srv.ip.trim().to_string(), port: srv.port.trim().to_string(), password: srv.password };
-        let key = srv.key();
-        self.session.forgotten.remove(&key);
-        upsert_server(&mut self.cfg.servers, srv);
-        self.cfg.reserve = key;
         self.save_cfg();
     }
 

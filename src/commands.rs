@@ -2414,7 +2414,7 @@ impl App {
                     self.net.client = None;
                     self.net.remote = StateMsg::default();
                     self.render.previews.clear();
-                    (self.ui.got_state, self.ui.version_hidden) = (false, false);
+                    self.ui.got_state = false;
                     self.ui.net_status = if reason.is_empty() { "Отключено".into() } else { reason };
                 }
                 CliEvent::State(s) => {

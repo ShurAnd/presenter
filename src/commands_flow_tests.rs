@@ -147,12 +147,9 @@ pub(crate) fn test_app() -> App {
             confirm: None,
             force_finish_confirm: false,
             got_state: false,
-            version_hidden: false,
             selected: None,
-            health_open: false,
             help_open: false,
             media_hover: None,
-            reserve_form: None,
             goto_buf: String::new(),
             goto_at: None,
             goto_field: String::new(),
@@ -1221,24 +1218,6 @@ fn ui_video_label_covers_all_playback_states() {
 }
 
 #[test]
-fn ui_health_level_colors_distinguish_all_severities() {
-    assert_eq!(level_color(health::Level::Ok), GREEN);
-    assert_eq!(level_color(health::Level::Bad), RED);
-    assert_ne!(level_color(health::Level::Warn), GREEN);
-    assert_ne!(level_color(health::Level::Warn), RED);
-}
-
-#[test]
-fn ui_versions_compare_numerically_not_lexicographically() {
-    use std::cmp::Ordering as O;
-    assert_eq!(version_cmp("2.10.0", "2.9.9"), O::Greater);
-    assert_eq!(version_cmp("2.4.1", "2.4.1"), O::Equal);
-    assert_eq!(version_cmp("", "1.0"), O::Less);
-    assert_eq!(version_cmp("2.bad.1", "2.0.1"), O::Equal);
-    assert_eq!(version_cmp("2.4", "2.4.0"), O::Less);
-}
-
-#[test]
 fn ui_thumbnail_window_includes_previous_current_two_ahead() {
     assert!(!thumb_near(0, 2));
     assert!(thumb_near(1, 2));
@@ -1573,60 +1552,11 @@ fn ui_draw_top_bar_on_client_and_local_server() {
 }
 
 #[test]
-fn ui_draw_health_window_empty_and_real_samples() {
-    let mut a = test_app();
-    a.ui.health_open = true;
-    a.net.server_online = true;
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.health_window(&ctx); });
-    assert!(a.ui.health_open);
-    a.net.local_health = Some(healthy_snapshot());
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.health_window(&ctx); });
-    assert!(a.ui.health_open);
-}
-
-#[test]
-fn ui_draw_health_window_closes_when_neither_server_nor_client() {
-    let mut a = test_app();
-    a.ui.health_open = true;
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.health_window(&ctx); });
-    assert!(!a.ui.health_open);
-}
-
-#[test]
-fn ui_draw_alarm_on_connection_loss_and_reconnect_countdown() {
-    let mut a = test_app();
-    a.net.lost = Some("сетевой кабель отключён".into());
-    a.net.reconnect = Some((3, Instant::now()));
-    a.cfg.servers.push(saved_server("Резерв", "10.0.0.3", "14999", "pwd"));
-    a.cfg.reserve = "10.0.0.3:14999".into();
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.alarm_bar(&ctx); });
-    assert!(a.net.lost.is_some());
-}
-
-#[test]
-fn ui_draw_reserve_editor_with_invalid_and_valid_port() {
-    let mut a = test_app();
-    a.ui.reserve_form = Some(saved_server("Тест", "10.0.0.2", "oops", "p"));
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.reserve_window(&ctx); });
-    assert!(a.ui.reserve_form.is_some());
-    a.ui.reserve_form = Some(saved_server("Тест", "10.0.0.2", "15000", "p"));
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.reserve_window(&ctx); });
-    assert!(a.ui.reserve_form.is_some());
-}
-
-#[test]
-fn ui_draw_help_window_and_version_mismatch_banners() {
+fn ui_draw_help_window() {
     let mut a = test_app();
     a.ui.help_open = true;
     stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.help_window(&ctx); });
     assert!(a.ui.help_open);
-    a.net.connected = true;
-    a.ui.got_state = true;
-    a.net.remote.version = "1.0.0".into();
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.version_bar(&ctx); });
-    a.net.remote.version = "99.0.0".into();
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.version_bar(&ctx); });
-    assert!(!a.ui.version_hidden);
 }
 
 #[test]
@@ -2140,19 +2070,6 @@ fn ui_draw_settings_with_missing_selected_monitor_and_keyboard_enabled() {
     a.cfg.keyboard = true;
     stage7_frame(&mut a, |a, ui, _| a.settings_panel(ui));
     assert!(a.cfg.keyboard);
-}
-
-#[test]
-fn ui_draw_health_warning_when_remote_server_is_overloaded() {
-    let mut a = test_app();
-    a.net.connected = true;
-    a.net.remote_live = true;
-    a.net.last_seen = Some(Instant::now());
-    a.net.remote_health = Some(health::HealthInfo {
-        cpu: 99.0, disk_free_mb: 300, ..healthy_snapshot()
-    });
-    stage7_frame(&mut a, |a, _, _| { let ctx = a.ctx.clone(); a.alarm_bar(&ctx); });
-    assert!(a.net.connected);
 }
 
 #[test]

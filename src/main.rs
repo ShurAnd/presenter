@@ -44,8 +44,6 @@ mod stage761_test_driver;
 mod theme;
 mod dashboard;
 mod ui;
-#[allow(dead_code)] // Старый транспорт временно сохранён для будущего переноса прикладной логики.
-mod ui_net;
 mod ui_operator;
 mod ui_player;
 mod ui_preview;
@@ -976,16 +974,12 @@ struct Ui {
     confirm: Option<(String, &'static str, Cmd)>,
     /// 7.6.3: подтверждение принудительного завершения группового показа.
     force_finish_confirm: bool,
-    /// Состояние от сервера уже пришло (до этого версия сервера неизвестна); полосу о версии скрыли.
+    /// Состояние от сервера уже пришло (до этого версия сервера неизвестна).
     got_state: bool,
-    version_hidden: bool,
     selected: Option<u64>,
-    health_open: bool,
     help_open: bool,
     /// Видео на слайде, над строкой которого мышь в списке, — его рамка на миниатюре ярче.
     media_hover: Option<usize>,
-    /// Окно «Резервный сервер»: вводим сервер, которого ещё нет в списке.
-    reserve_form: Option<SavedServer>,
     /// Набираемый с клавиатуры номер слайда (цифры, затем Enter) и время последней цифры.
     goto_buf: String,
     goto_at: Option<Instant>,
@@ -1400,12 +1394,9 @@ impl App {
                 confirm: None,
                 force_finish_confirm: false,
                 got_state: false,
-                version_hidden: false,
                 selected: None,
-                health_open: false,
                 help_open: false,
                 media_hover: None,
-                reserve_form: None,
                 goto_buf: String::new(),
                 goto_at: None,
                 goto_field: String::new(),

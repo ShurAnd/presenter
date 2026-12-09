@@ -386,15 +386,6 @@ pub(crate) fn video_label(v: &VideoInfo) -> (String, Color32) {
     }
 }
 
-#[allow(dead_code)] // Используется старыми сетевыми окнами, скрытыми в новой архитектуре.
-pub(crate) fn level_color(level: health::Level) -> Color32 {
-    match level {
-        health::Level::Ok => GREEN,
-        health::Level::Warn => Color32::from_rgb(0xe0, 0x9a, 0x00),
-        health::Level::Bad => RED,
-    }
-}
-
 /// Значок повтора (круговая стрелка) — рисуем сами: символов «🔁 ↻» в шрифте egui нет.
 /// Включён — белая стрелка на синем, выключен — серая на светлом.
 pub(crate) fn repeat_icon(p: &egui::Painter, r: egui::Rect, on: bool, hovered: bool) {
@@ -453,172 +444,6 @@ pub(crate) fn indicator(ui: &mut egui::Ui, color: Color32, text: &str) {
 }
 
 impl App {
-    /// Красная полоса под верхней панелью, пока у сервера проблема.
-    #[allow(dead_code)] // Старый сетевой баннер: код сохранён, из UI не вызывается.
-    pub(crate) fn alarm_bar(&mut self, ctx: &egui::Context) {
-        let problems: Vec<String> = if let (false, Some(reason)) = (self.net.connected, &self.net.lost) {
-            // Общую причину «соединение потеряно» не повторяем, конкретную (например, «не отвечает») — показываем.
-            let mut text = if reason.contains("потеряно") { "связь с сервером потеряна".to_string() } else { format!("связь с сервером потеряна: {reason}") };
-            match self.net.reconnect {
-                Some((n, _)) => text += &format!(" — переподключаюсь (попытка {} из {RECONNECT_TRIES})", n.max(1)),
-                None => text += " — автоматически переподключиться не удалось",
-            }
-            vec![text]
-        } else if self.net.connected {
-            let (level, rows) = self.health_rows();
-            if level != health::Level::Bad {
-                return;
-            }
-            rows.iter().filter(|r| r.level == health::Level::Bad).map(|r| format!("{}: {}", r.name, r.value)).collect()
-        } else {
-            return;
-        };
-        let lost = !self.net.connected;
-        let reserve = self.reserve_server();
-        let frame = egui::Frame::new().fill(RED).inner_margin(egui::Margin::symmetric(10, 6));
-        egui::TopBottomPanel::top("alarm").frame(frame).show(ctx, |ui| {
-            // Две строки: полный текст проблемы, под ним кнопки — ничего не перекрывается.
-            let text = format!("Проблема на сервере — {}", problems.join("; "));
-            ui.label(RichText::new(&text).color(Color32::WHITE).strong());
-            ui.horizontal(|ui| {
-                if let Some(r) = &reserve {
-                    let name = if r.name.trim().is_empty() { r.key() } else { r.name.trim().to_string() };
-                    if btn(ui, &format!("Переключиться на резерв «{name}»"), GREEN).on_hover_text(r.label()).clicked() {
-                        self.switch_to_reserve();
-                    }
-                }
-                if lost {
-                    if self.net.reconnect.is_none() && btn(ui, "Переподключиться", BLUE).clicked() {
-                        self.net.lost = None;
-                        let ctx = self.ctx.clone();
-                        self.toggle_client(&ctx);
-                    }
-                    if btn(ui, "Скрыть", GRAY).clicked() {
-                        self.net.lost = None;
-                        self.net.reconnect = None;
-                    }
-                } else if btn(ui, "Показатели", GRAY).clicked() {
-                    self.ui.health_open = true;
-                }
-            });
-        });
-    }
-
-    /// Окно с показателями сервера.
-    #[allow(dead_code)] // Старое окно диагностики сервера.
-    pub(crate) fn health_window(&mut self, ctx: &egui::Context) {
-        if !self.ui.health_open {
-            return;
-        }
-        if !(self.net.connected || self.net.server_online) {
-            self.ui.health_open = false;
-            return;
-        }
-        if !self.net.connected {
-            // Своё окно показателей на сервере обновляем вслед за замерами.
-            ctx.request_repaint_after(Duration::from_secs(2));
-        }
-        let (level, rows) = self.health_rows();
-        let reserve = self.reserve_server();
-        let mut open = true;
-        let mut switch = false;
-        let title = if self.net.connected { "Состояние сервера" } else { "Состояние этого сервера" };
-        egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).default_width(520.0).show(ctx, |ui| {
-            if rows.is_empty() {
-                ui.label(if self.net.connected {
-                    "Сервер не присылает показатели — вероятно, на нём старая версия Presentator (до 1.0.4)."
-                } else {
-                    "Показатели появятся через пару секунд."
-                });
-                return;
-            }
-            let summary = match level {
-                health::Level::Ok => "Всё в норме",
-                health::Level::Warn => "Есть показатели на грани — присмотритесь",
-                health::Level::Bad => "Проблема — возможно, пора переключиться на резерв",
-            };
-            ui.label(RichText::new(summary).strong().size(15.0).color(level_color(level)));
-            ui.add_space(6.0);
-            egui::Grid::new("health").num_columns(2).spacing([16.0, 6.0]).striped(true).show(ui, |ui| {
-                for r in &rows {
-                    ui.label(r.name);
-                    ui.label(RichText::new(&r.value).color(if r.level == health::Level::Ok { ui_ink() } else { level_color(r.level) }).strong());
-                    ui.end_row();
-                }
-            });
-            ui.add_space(6.0);
-            ui.label(RichText::new("Обновляется каждые 2 с. Жёлтый — на грани, красный — проблема.").size(11.5).color(GRAY));
-            if self.net.connected {
-                ui.add_space(4.0);
-                match &reserve {
-                    Some(r) => {
-                        if btn(ui, &format!("Переключиться на резерв «{}»", r.label()), GREEN).clicked() {
-                            switch = true;
-                        }
-                    }
-                    None => {
-                        ui.label(RichText::new("Резервный сервер не выбран — его можно указать на панели «Сеть».").size(11.5).color(GRAY));
-                    }
-                }
-            }
-        });
-        self.ui.health_open = open;
-        if switch {
-            self.switch_to_reserve();
-        }
-    }
-
-    /// Окно ввода резервного сервера — те же поля, что у основного.
-    pub(crate) fn reserve_window(&mut self, ctx: &egui::Context) {
-        let Some(mut srv) = self.ui.reserve_form.take() else { return };
-        let (mut open, mut save, mut cancel) = (true, false, false);
-        let port_ok = srv.port.trim().parse::<u16>().is_ok_and(|p| p > 0);
-        let ip_ok = !srv.ip.trim().is_empty();
-        let main_key = format!("{}:{}", self.cfg.ip.trim(), self.cfg.port.trim());
-        egui::Window::new("Резервный сервер")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                egui::Grid::new("reserve_form").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                    ui.label("Название (необязательно):");
-                    ui.add(egui::TextEdit::singleline(&mut srv.name).hint_text("Например: Зал 2").desired_width(220.0));
-                    ui.end_row();
-                    ui.label("IP адрес сервера:");
-                    ui.add(egui::TextEdit::singleline(&mut srv.ip).hint_text("Например: 192.168.1.101").desired_width(220.0));
-                    ui.end_row();
-                    ui.label("Порт:");
-                    ui.add(egui::TextEdit::singleline(&mut srv.port).hint_text("14999").desired_width(90.0));
-                    ui.end_row();
-                    ui.label("Пароль доступа:");
-                    ui.add(egui::TextEdit::singleline(&mut srv.password).password(true).desired_width(220.0));
-                    ui.end_row();
-                });
-                if !port_ok && !srv.port.trim().is_empty() {
-                    ui.label(RichText::new("Порт — число от 1 до 65535").color(RED));
-                }
-                if ip_ok && srv.key() == main_key {
-                    ui.label(RichText::new("Это адрес основного сервера — резервным должен быть другой компьютер").color(RED));
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let ok = ip_ok && port_ok;
-                    if ui.add_enabled(ok, cbutton("Сохранить", GREEN)).on_hover_text("Запомнить сервер и выбрать его резервным").clicked() {
-                        save = true;
-                    }
-                    if btn(ui, "Отмена", GRAY).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if save {
-            self.save_reserve(srv);
-        } else if open && !cancel {
-            self.ui.reserve_form = Some(srv);
-        }
-    }
-
     pub(crate) fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             brand_mark(ui);
@@ -1661,37 +1486,6 @@ impl App {
         }
     }
 
-    /// Жёлтая полоса у клиента: версия программы на сервере другая — часть кнопок может не работать.
-    #[allow(dead_code)] // Предупреждение о версии удалённого сервера.
-    pub(crate) fn version_bar(&mut self, ctx: &egui::Context) {
-        let ours = env!("CARGO_PKG_VERSION");
-        if !self.net.connected || !self.ui.got_state || self.ui.version_hidden || self.net.remote.version == ours {
-            return;
-        }
-        let theirs = self.net.remote.version.clone();
-        let text = match version_cmp(&theirs, ours) {
-            std::cmp::Ordering::Less => format!(
-                "На сервере {} программы, у вас {ours} — новые кнопки на нём не сработают. Обновите программу на сервере.",
-                if theirs.is_empty() { "старая версия".to_string() } else { format!("версия {theirs}") }
-            ),
-            _ => format!("На сервере версия {theirs}, у вас {ours} — обновите программу на этом компьютере."),
-        };
-        let frame = egui::Frame::new().fill(theme::tone(Color32::from_rgb(251, 240, 218),Color32::from_rgb(64, 46, 22))).inner_margin(egui::Margin::symmetric(10, 6));
-        egui::TopBottomPanel::top("version").frame(frame).show(ctx, |ui| {
-            // Кнопка справа, текст — в оставшееся место с переносом строк.
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if btn(ui, "Скрыть", GRAY).clicked() {
-                        self.ui.version_hidden = true;
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(ui_ink()).strong()).wrap());
-                    });
-                });
-            });
-        });
-    }
-
     /// Журнал: строка состояния и сетевой статус (только перемены), уровень состояния сервера,
     /// запрет сна, пока работает сервер или на экране сцена.
     pub(crate) fn journal_tick(&mut self) {
@@ -1726,10 +1520,4 @@ impl App {
             self.ui.awake = awake;
         }
     }
-}
-
-/// Сравнение версий «2.2.6» по числам (пустая — самая старая).
-pub(crate) fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let p = |v: &str| v.split('.').map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
-    p(a).cmp(&p(b))
 }
