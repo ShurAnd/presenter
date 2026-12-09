@@ -180,3 +180,18 @@ HEAD кода: `e321afd`.
 thumbnail workers, Raster export, Fleet sync handle/audio, offline import/export.
 Standalone NativeAction и локальный video transport всё ещё идут через
 `OperatorRuntime`; групповые команды уже используют `ShowRuntime`/effects.
+
+
+## 5.6.2. Playback stabilization, Audio и единый desired set
+
+- `PlaybackRuntime` исправил terminal Close/Open delivery, ReopenCurrent,
+  CloseCurrent suppression, backpressure и stale LocalOpen cancellation.
+- `PlaybackCommand::Step`/`VideoControl` заменили прямые standalone GUI-вызовы.
+- `src/application/audio.rs` владеет audio playlist/policy; `audio.rs`
+  остаётся libmpv-адаптером.
+- `MaterialRuntime` публикует единственный `SyncMaterials` с материалами
+  `i:` и аудио `a:`; GUI больше не вызывает `sync.set_materials`.
+- PreviewEngine, Vinteo lifecycle и Offline jobs остаются GUI/platform;
+  точные маршруты: [21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
+
+HEAD кода: `bb5d578`.

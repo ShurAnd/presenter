@@ -367,3 +367,18 @@ application-assigned generation, generation-aware material coalescing и
 оркестрация, standalone NativeAction/video transport, Raster/sync readiness
 из GUI и окончательное объединение Fleet material publication/audio/sync
 handle относятся к №5.6.2. Пакет №6 не начат.
+
+
+## Пакет №5.6.2 — выполнен частично
+
+Стабилизирован PlaybackRuntime: terminal Close/Open observations, suppression
+после CloseCurrent, ReopenCurrent standalone, backpressure, отмена устаревшего
+LocalOpen, standalone Step/VideoControl. Audio playlist/policy перенесён в
+Application Runtime. Fleet desired set объединён в один material+audio
+`SyncMaterials` с generation и RepublishSync.
+
+Не перенесены: PreviewEngine queue/priority, Vinteo lifecycle, Offline
+import/export lifecycle. Это зафиксировано в
+[21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
+Физическая приёмка остаётся PENDING; №5.7, №6, Workspace/Tauri/React и
+production OOXML не начаты. HEAD кода: `bb5d578`.

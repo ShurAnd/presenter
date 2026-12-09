@@ -680,3 +680,16 @@ participant/authorized session. Поздний Offline старой сессии
 
 Fleet Protocol 4, WSS/TLS и форматы не менялись. Полный Fleet material
 publication/sync handle остаётся в №5.6.2.
+
+
+## 0.13. Пакет №5.6.2 — единый desired set
+
+`MaterialRuntime` стал единственным композитором Fleet desired set: материалы
+`i:<MaterialId>` и application-owned audio `a:<TrackId>` публикуются одним
+`SyncMaterials`. `fleet_publish_materials` больше не вызывает
+`sync.set_materials`; он только переносит sync observations в MaterialService.
+При старте нового sync handle Runtime получает `RepublishSync`.
+
+Generation материала входит в source и обновляет `sync_material_generations`
+тем же effect. Sync handle, transfer workers, per-Agent readiness и ControlResult
+пока остаются GUI-owned; их перенос не заявляется. Fleet Protocol 4 не менялся.

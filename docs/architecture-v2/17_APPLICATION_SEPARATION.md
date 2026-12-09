@@ -500,3 +500,19 @@ GUI-вызовы `operator_runtime_open_current`/`close_material` в production
 Границы, которые ещё не перенесены: PreviewEngine/TextureHandle/viewport,
 standalone NativeAction, standalone video transport, sync handle и строка
 Agent readiness (№5.6.2). Подробности: документ 20.
+
+
+## 5.6.2. Audio и остаточные границы
+
+`AudioService` внутри Runtime владеет списком треков и playback policy;
+`App.player.engine` в production удалён (test-only legacy сохраняется для
+существующих тестов). GUI читает `ApplicationSnapshot.audio` и отправляет
+`AppCommand::Audio`.
+
+`PlaybackRuntime` доставляет terminal Close/Open независимо от ветки
+`operator_runtime_tick`, удерживает CloseCurrent suppression и отменяет
+stale LocalOpen. Standalone Step/VideoControl идут через effects.
+
+Остаются GUI/platform: PreviewEngine и TextureHandle, VinteoState и worker
+start с DPAPI secret, Offline ExportJob/ImportJob и raster orchestration.
+Точные маршруты и блокеры: документ 21.

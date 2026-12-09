@@ -1,0 +1,229 @@
+# 21. Оставшиеся прикладные службы после №5.6.2
+
+Статус: **частичный результат, не полный пакет.** В №5.6.2 завершены
+PlaybackRuntime stabilization, standalone engine commands, Audio и единый
+Fleet desired set. PreviewEngine execution, Vinteo lifecycle и Offline
+import/export lifecycle остаются у текущих GUI/platform владельцев; это
+перечислено явно, а не перенесено молча в №5.7.
+
+Ветка: `v3.2`.
+
+- Исходный HEAD: `dfe4de00a7979eaaa5cfc11b61cf36be6accf772`.
+- HEAD кода: `bb5d578dbee5e10817dc1aa443c8719f32bb7e17`.
+- HEAD документации: указан в отчёте внешнего ревью.
+- Не начинались: №5.7, №6, Cargo Workspace, Tauri, React, production OOXML.
+- Не менялись: Fleet Protocol 4, `.fleet` v2, `.presentatorpack` v1, recovery,
+  credentials, кэш, внешний вид GUI, vendored OOXML.
+
+## 1. Исправления PlaybackRuntime
+
+### 1.1. Terminal Close больше не зависит от ветки tick
+
+`operator_runtime_poll_release` при `ReleasePoll::Confirmed` и
+`ReleasePoll::Failed` формирует `LocalEngineObservation` из сохранённых
+`generation/group_id/SHA/kind` **до** очистки closing. Наблюдение попадает в
+ограниченную очередь `pending_engine_observations` (8) и доставляется через
+`try_submit_material_result`; при `runtime_busy` повторяется на следующем tick.
+Периодический `publish_engine_state` дополнительно вызывается в начале
+`operator_runtime_tick`, поэтому Disabled/Closing/standalone/отсутствие
+Fleet-группы не скрывают OpenCompleted/OpenFailed/CloseCompleted/CloseFailed.
+
+Отправка Close не считается освобождением. Платформенный `Closed`/`ReleasePoll`
+остаётся единственным подтверждением, а timeout даёт `Unconfirmed`.
+
+### 1.2. ReopenCurrent и CloseCurrent
+
+- `ReopenCurrent` сохраняет standalone intent до очистки и повторно
+  использует его; повторное открытие после ошибки/потери окна снова проходит
+  через application lifecycle.
+- `CloseCurrent` запоминает `OpenSuppression` для текущей identity. Пока
+  группа остаётся активной, tick не открывает тот же материал самопроизвольно.
+  Новый OpenStandalone, ReopenCurrent или SetEnabled(true) снимают suppression.
+- `SetEnabled(false)` закрывает движок; `SetEnabled(true)` разрешает открыть
+  авторитетный материал снова.
+- Закрытие только локального окна не завершает ActiveShow: suppress относится к
+  локальной identity, а не к существованию группы.
+
+### 1.3. Backpressure
+
+- `LocalOpen` при заполненной очереди effects возвращается в `pending_open` с
+  уже назначенной generation и повторяется позже.
+- `LocalClose` при `Full` возвращает current без ложного закрытия; следующий
+  tick повторяет Close, потому что pending B уже существует.
+- `Disconnected` даёт явный `Failed`/`Unconfirmed`, не фиктивное
+  подтверждение.
+- `ensure_open` при уже существующем pending B и всё ещё открытом A повторно
+  инициирует Close A.
+- Предел pending effects остаётся bounded.
+
+### 1.4. Устаревший LocalOpen
+
+Application Runtime ведёт bounded `CancelledEffectSet`. При замене/закрытии
+поколения `PlaybackRuntime` отменяет его незавершённый `LocalOpen`; adapter
+проверяет `take_effect_cancelled(id)` **до** внешней операции. Поздний
+completion удалённого effect игнорируется. `complete_effect` проверяет
+generation до удаления pending record.
+
+### 1.5. Standalone engine commands
+
+Добавлены `PlaybackCommand::Step { Next/Previous }` и
+`PlaybackCommand::VideoControl`. Production-маршрут:
+
+`GUI intent → PlaybackCommand → PlatformEffect::LocalStep/LocalVideoControl →
+OperatorRuntime adapter → effect result → ApplicationSnapshot`.
+
+`Step` для PowerPoint вызывает NativeAction, для PDF/Image — обычную
+навигацию. Старые прямые GUI-вызовы `operator_runtime_native_action` и
+`operator_runtime_video_control` в standalone-маршрутах заменены. Групповое
+управление остаётся у `ShowRuntime`; второго группового маршрута нет.
+
+### 1.6. Shutdown
+
+`PlaybackShutdownReport` и `AudioShutdownReport` входят в общий
+`ShutdownReport`: active/closing retired, cancelled pending opens/effects,
+подтверждённые retired, unconfirmed/error, audio tracks и stop posted.
+Отправка Stop/Close не выдаётся за физическое освобождение.
+
+## 2. Audio owner
+
+Добавлен `src/application/audio.rs`. `AudioService` внутри Runtime владеет
+единственным `player::Player`:
+
+- списком и порядком треков;
+- активным main/insert треком;
+- Playing/Paused/Stopping/Stopped;
+- repeat/list mode, volume, position/duration, ошибками;
+- pending/terminal событиями аудиодвижка через канал наблюдений.
+
+`audio::Audio`/libmpv остаётся платформенным движком. GUI получает
+`ApplicationSnapshot.audio` и отправляет `AppCommand::Audio`. Production
+`App.player.engine` удалён; test-only legacy объект сохранён только под
+`cfg(test)` для существующих тестов.
+
+Сохранены: `audio_<port>.json`, атомарная запись, ленивый запуск audio engine,
+insert/resume, repeat, удаление только файлов внутри `work_dir`. События
+доставляются в Runtime, а не через egui `Out::Audio`.
+
+## 3. Единый Fleet desired set
+
+`MaterialRuntime` теперь публикует один `SyncMaterials`, содержащий:
+
+- материалы `i:<MaterialId>` с `hash_generation`;
+- аудио `a:<TrackId>` из application-owned `AudioService`.
+
+GUI `fleet_publish_materials` больше не вызывает `sync.set_materials`; он
+только переносит sync snapshot в MaterialService. После старта/перезапуска
+sync handle Runtime получает `MaterialCommand::RepublishSync` и публикует
+полный набор заново. Generation фиксируется тем же effect, который публикует
+набор; поздний результат старого поколения не получает generation нового.
+
+Ключи, SHA-256, Selective Sync, pinning, resume, SharedCache и Protocol 4 не
+изменялись. Sync handle, transfer workers и per-Agent readiness остаются
+GUI-owned; это следующая граница, не выданная за перенесённую.
+
+## 4. Preview
+
+Уже принадлежит Application Runtime:
+
+- активный материал группы и `ShowSnapshot.target_slide/target_click`;
+- standalone target через `PlaybackSnapshot`;
+- MaterialService identity/native/raster readiness;
+- active-material priority для native preparation.
+
+Остаётся GUI/platform:
+
+- `PreviewEngine` (cache, queue, request priority, generation, COM/PDF/image
+  dispatch, TextureHandle);
+- viewport, zoom, scroll, hover, visible thumbnail range;
+- `ThumbnailPrep`, `RasterPreparation`, actual PNG/JPEG export.
+
+Это исполнение и визуальный ввод, а не второй application lifecycle.
+Application не публикует TextureHandle и не создаёт второй PreviewCache.
+Полный перенос queue/priority в Runtime не выполнен; причина — очередь
+неразрывно использует платформенные COM/PDF/image workers и egui textures.
+
+## 5. Vinteo — не перенесён
+
+Текущий владелец lifecycle: `App.vinteo: VinteoState`; worker уже существует
+(`vinteo::spawn`, `vinteo::worker::run`). GUI напрямую выполняет
+connect/disconnect/dial/hangup/reconcile и хранит pending/requested/diagnostic.
+
+Не перенесено в этом пакете. Блокер: старт worker требует DPAPI/сессионный
+секрет и UI wake, а `VinteoState` содержит и application-поля, и egui form,
+password prompt, favorites. Перенос без отдельного secret-safe effect
+`StartWorker` и без agent/egui adapter рискует утечкой секрета или двойным
+worker. DTO-only слой не создавался.
+
+Сохраняются API 2.9.7.1/ГТ2-1080, существующий transport, DPAPI и текущие
+credentials; физическая Vinteo-проверка остаётся PENDING.
+
+## 6. Offline — не перенесён
+
+Controller export lifecycle остаётся в `ui_operator.rs`/`ExportJob`;
+Agent import — в `AgentApp`/`ImportJob`. ZIP core, manifest v1, SHA validation,
+path traversal protection, SharedCache publication и workers уже headless, но
+job ownership, raster orchestration, progress/cancel/terminal и shutdown
+остаются GUI.
+
+Не перенесено в этом пакете. Блокер: raster export использует
+`PreviewEngine`/`RasterPreparation`/COM, а Agent import вообще не имеет
+Application Runtime. Перенос только job poll в Runtime не дал бы единого
+владельца. `.presentatorpack` v1 и SharedCache не менялись.
+
+## 7. Probe
+
+Расширен существующий production probe:
+
+- real/shared `release_observation` для CloseCompleted;
+- CloseCurrent при активной группе + отсутствие самопроизвольного reopen;
+- ReopenCurrent;
+- Disable/Re-enable OperatorShow;
+- отмена queued LocalOpen до adapter execution;
+- standalone open/close/reopen, standalone Step;
+- audio Add/SetVolume/Remove, единый material+audio SyncMaterials, audio
+  revision;
+- active/unconfirmed playback и audio outcomes в ShutdownReport.
+
+Итоговый debug probe:
+
+`APPLICATION_PROBE OK instance=117758737480155137 revision=237 commands=163 deadlines=277 snapshots=237 cancelled=256 state_removed=true`
+
+Probe использует production Runtime и имитаторы внешних ресурсов; он не
+заменяет физическую приёмку COM/WSS/GPU/Vinteo.
+
+## 8. Метрики относительно `dfe4de0`
+
+| Метрика | Исходный HEAD | №5.6.2 |
+|---|---:|---:|
+| Rust-файлов в `src` | 184 | 185 |
+| Строк Rust | 145 744 | 146 997 |
+| Строк в test-only файлах | 20 293 | 20 294 |
+| Файлов application | 21 | 22 |
+| Строк application | 13 828 | 14 847 |
+| Полей `App` | 62 | 62 |
+| GUI-dependent lifecycle decisions | 0 | 0 |
+| Прямых standalone engine routes | 0 | 0 |
+| Preview decision routes в GUI/platform | 34 | 34 |
+| GUI-dependent readiness observations | 2 | 2 |
+| Fleet publication routes | 2 | 1 (`SyncMaterials`) |
+| Audio owner | GUI `Player` | `AudioService` |
+| Vinteo owner | GUI `VinteoState` | GUI `VinteoState` (не перенесён) |
+| Offline owner | GUI/Agent jobs | GUI/Agent jobs (не перенесён) |
+| Перенесённых production workflows | 0 | 10 |
+
+Метрика считает реальных владельцев состояния. Уменьшение GUI-метрик не
+достигнуто объединением всего в одну структуру.
+
+## 9. Проверки
+
+Выполнены:
+
+- `cargo check`;
+- `cargo check --all-targets`;
+- `cargo check --all-targets --features stage761-test-driver`;
+- debug `--application-probe`;
+- `python scripts/scan_ui_symbols.py`;
+- `git diff --check`.
+
+Не запускались `cargo test`, `cargo test --list`, Clippy, `cargo audit`,
+Fleet Lab, Vinteo smoke, Release. Физическая приёмка остаётся PENDING.

@@ -292,3 +292,29 @@ closing, retired, error и последний effect status. Adapter подтв�
 
 Standalone video/NativeAction transport и PreviewEngine остаются
 GUI/platform-маршрутами и перечислены в документе 20.
+
+
+## 5.6.2. Audio и standalone control contract
+
+Добавлены:
+
+```text
+AppCommand::Audio(AudioCommand)
+  Add/AddMany/Remove/Move/Clear/Play/Insert/EndInsert/Toggle/Stop/
+  Next/Prev/Seek/SetMode/SetVolume/Initialize
+
+AppCommand::Playback(PlaybackCommand)
+  Step { Next | Previous }
+  VideoControl { VideoControl }
+```
+
+`ApplicationSnapshot.audio` содержит revision, `AudioInfo`, полный список
+AudioTrackView (id/name/src), removal revision/paths и сообщение ошибки.
+`ApplicationSnapshot.show.playback_lifecycle.suppressed` показывает явно
+удержанный CloseCurrent. `PlatformEffect::LocalStep`/`LocalVideoControl`
+исполняются OperatorRuntime adapter'ом; GUI не дублирует действие.
+
+`ShutdownReport` содержит `playback` и `audio` terminal outcomes.
+
+PreviewEngine queue/priority и Vinteo/Offline lifecycle пока не входят в
+Application API; см. документ 21.

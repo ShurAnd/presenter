@@ -205,11 +205,16 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 - Пакет №5.6.1 перенёс прикладной lifecycle локального движка в
   `PlaybackRuntime`: open/close/замена материала, generation, pending open,
   handoff и retired. GUI открывает и закрывает движок только через
-  `AppCommand::Playback` и `LocalOpen`/`LocalClose` effects. Полная Preview-
-  оркестрация, standalone NativeAction/video transport, Raster/sync readiness
-  и Fleet material publication/sync handle остаются на №5.6.2; физическая
-  приёмка — на №5.7. Документ:
-  `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`.
+  `AppCommand::Playback` и `LocalOpen`/`LocalClose` effects.
+- Пакет №5.6.2 стабилизировал этот lifecycle (terminal Close/Open,
+  CloseCurrent suppression, ReopenCurrent, backpressure, stale LocalOpen),
+  перевёл standalone Step/VideoControl в `PlaybackRuntime`, перенёс Audio
+  playlist/policy в `application::audio` и объединил Fleet desired set в один
+  material+audio `SyncMaterials`. ShutdownReport содержит playback/audio
+  outcomes. PreviewEngine queue/priority, Vinteo lifecycle и Offline
+  import/export lifecycle пока остаются GUI/platform; блокеры:
+  `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. Физическая
+  приёмка — №5.7.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

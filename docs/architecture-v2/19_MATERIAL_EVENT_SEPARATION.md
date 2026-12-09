@@ -213,3 +213,19 @@ Material result contract усилен без изменения форматов
 Подготовка активного материала получает приоритет над фоновой FIFO-очередью.
 Readiness/transfer строки Agent и PreviewEngine остаются GUI/platform
 наблюдениями, но не дают GUI права открывать/закрывать движок.
+
+
+## 13. Пакет №5.6.2 — audio и единый SyncMaterials
+
+Application Runtime теперь владеет audio playlist/policy (`AudioService`) и
+публикует единый material+audio desired set. `MaterialEffect::SyncMaterials`
+содержит `i:` материалы с generation и `a:` аудио; `RepublishSync`
+восстанавливает набор после старта sync handle.
+
+`fleet_publish_materials` больше не является вторым публикатором: GUI только
+наблюдает sync snapshot и передаёт IdentityObserved/UpdateTransferState в
+MaterialService. Terminal material results, generation-aware coalescing и
+bounded fallback сохранены.
+
+Sync handle, transfer scheduling/readiness и Vinteo/Offline jobs остаются
+внешними адаптерами; см. документ 21.

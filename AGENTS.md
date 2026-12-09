@@ -25,14 +25,20 @@
   и coalescing результатов. `App` не вырос; единственный ShowCoordinator
   сохранён.
 - Пакет №5.6.1 выполнен в проверенном объёме: `PlaybackRuntime` владеет
-  открытием, закрытием, заменой материала, generation, pending open, handoff
-  и retired локального движка; производственные GUI-вызовы прямого
-  open/close отсутствуют. `operator_runtime.rs` остаётся платформенным
-  adapter'ом COM/HWND/PDF/video/image. Полная preview-оркестрация,
-  standalone NativeAction/video transport, Raster/sync readiness и
-  объединение Fleet material publication/audio/sync handle остаются на
-  №5.6.2; физическая приёмка — на №5.7. Пакет №6 без этого не начинать.
-  Roadmap: `docs/architecture-v2/11_ROADMAP.md`, границы:
+  open/close/заменой материала, generation, pending open, handoff и retired;
+  производственные GUI-вызовы прямого open/close отсутствуют.
+- Пакет №5.6.2 выполнен частично и стабилизирован: terminal Close/Open
+  observations доставляются независимо от GUI tick; CloseCurrent suppression,
+  ReopenCurrent, backpressure и stale LocalOpen исправлены; standalone
+  Step/VideoControl идут через PlaybackRuntime; Audio playlist/policy перенесён
+  в `application::audio`; Fleet desired set объединён в один material+audio
+  `SyncMaterials`. ShutdownReport содержит playback/audio outcomes.
+  `operator_runtime.rs` остаётся платформенным adapter'ом COM/HWND/PDF/video/
+  image. PreviewEngine queue/priority, Vinteo lifecycle и Offline import/export
+  lifecycle пока остаются GUI/platform; точные блокеры:
+  `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. Физическая
+  приёмка — №5.7; пакет №6 и Workspace/Tauri/React не начинать. Roadmap:
+  `docs/architecture-v2/11_ROADMAP.md`, границы:
   `docs/architecture-v2/17_APPLICATION_SEPARATION.md`,
   `docs/architecture-v2/18_FLEET_SHOW_SEPARATION.md`,
   `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`.

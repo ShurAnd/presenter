@@ -1,23 +1,24 @@
 # 20. Отделение движков и управляющий контур оператора
 
-Статус: **пакет №5.6.1 выполнен в проверенном объёме.** Прикладной
-жизненный цикл локального движка — выбор материала, generation, pending open,
-handoff Close A → Open B, failed/unconfirmed и retired — принадлежит
-Application Runtime. Платформенный adapter по-прежнему владеет COM/HWND,
-PDFium/Hayro, mpv/MFPlay, GPU-текстурами и фактическим созданием/освобождением
-ресурсов.
+Статус: **№5.6.1 выполнен; №5.6.2 выполнен в проверенном объёме и не
+заявляется полным.** Прикладной жизненный цикл локального движка, standalone
+Step/VideoControl, audio playlist/policy и единый Fleet desired set принадлежат
+Application Runtime. PreviewEngine остаётся платформенным исполнителем, а
+Vinteo/Offline lifecycle всё ещё имеет GUI-владельца; точные маршруты и
+блокеры перечислены в
+[21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
 
-Физическая приёмка COM/WSS/GPU/PPTX и полная Preview-оркестрация в этот пакет
-не входят; они отложены до №5.7 и №5.6.2 соответственно. Локальные
-standalone-команды NativeAction/VideoControl остаются adapter-маршрутами и
-перечислены в разделе ограничений.
+Платформенный adapter по-прежнему владеет COM/HWND, PDFium/Hayro, mpv/MFPlay,
+GPU-текстурами и фактическим созданием/освобождением ресурсов. Физическая
+приёмка COM/WSS/GPU/PPTX отложена до №5.7.
 
 Ветка: `v3.2`.
 
-- Исходный HEAD: `2a13112c115578c982beec79f094e8a99d858fe1`.
-- HEAD кода: `8889562`.
-- HEAD рабочего кода перед пакетом: `1a72387`.
-- Release в пакете не собирался по условию задания.
+- Исходный HEAD №5.6.1: `2a13112c115578c982beec79f094e8a99d858fe1`.
+- HEAD кода №5.6.1: `8889562`.
+- Исходный HEAD №5.6.2: `dfe4de00a7979eaaa5cfc11b61cf36be6accf772`.
+- HEAD кода №5.6.2: `bb5d578dbee5e10817dc1aa443c8719f32bb7e17`.
+- Release не собирался по условию задания.
 
 ## 1. Что изменено по существу
 
@@ -303,3 +304,17 @@ Fleet Lab, Vinteo smoke и Release. Физическая приёмка быст
 из GUI, объединение Fleet material publication и audio/sync handle в №5.6.2,
 а также отсутствие физического подтверждения освобождения ресурса по
 deadline.
+
+## 13. Пакет №5.6.2 — stabilization, audio и общий desired set
+
+№5.6.2 частично завершён: terminal Close/Open observations доставляются
+адресно независимо от ветки GUI tick, ReopenCurrent/CloseCurrent/backpressure/
+stale LocalOpen исправлены, standalone Step/VideoControl идут через
+PlaybackRuntime. Audio playlist/policy перенесён в `application::audio`, а
+Fleet desired set стал единым material+audio effect с generation и явным
+RepublishSync. ShutdownReport содержит playback/audio outcomes.
+
+PreviewEngine queue/priority, Vinteo lifecycle и Offline import/export
+lifecycle не перенесены; точные маршруты, блокеры и метрики — в
+[21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
+Источник №5.6.2: `dfe4de0`; HEAD кода: `bb5d578`.

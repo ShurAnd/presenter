@@ -6,6 +6,26 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5.6.2 — playback stabilization, Audio и общий Fleet set
+
+- PlaybackRuntime: terminal Close/Open observations доставляются адресно
+  независимо от ветки GUI tick, добавлены bounded redelivery, CloseCurrent
+  suppression, ReopenCurrent standalone, retry при backpressure и отмена
+  устаревшего LocalOpen до adapter execution.
+- Standalone Step/VideoControl переведены на `AppCommand::Playback` и
+  `PlatformEffect::LocalStep/LocalVideoControl`; прямые GUI-вызовы adapter'а
+  больше не являются production-маршрутом.
+- Audio playlist/policy перенесён в `application::audio`; `audio::Audio`/libmpv
+  остаётся платформенным движком. GUI читает `ApplicationSnapshot.audio`.
+- Fleet material publication объединена в один `SyncMaterials` с материалами
+  `i:` и аудио `a:`, generation и `RepublishSync`.
+- `ShutdownReport` содержит playback/audio outcomes. PreviewEngine queue,
+  Vinteo lifecycle и Offline jobs не перенесены; точные блокеры:
+  `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`.
+- `cargo check`, `cargo check --all-targets`, feature `stage761-test-driver`,
+  probe, `scan_ui_symbols.py` и `git diff --check` PASS. Тесты, Clippy,
+  audit, Fleet Lab, Vinteo smoke и Release не запускались.
+
 ### Пакет №5.6.1 — application-owned playback lifecycle
 
 - `PlaybackRuntime` перенёс из egui App решения об открытии, закрытии и замене
