@@ -245,8 +245,8 @@ baseline измерен на HEAD `42ceeae` тем же скриптом.
 | Production `transitional_mut()` | 58 | **40** |
 | Test `transitional_mut()` | 10 | 10 |
 | `src/application` файлов | 12 | 13 |
-| `src/application` строк | ~3 651 | 4 118 |
-| `show_dispatch.rs` | — | 467 строк |
+| `src/application` строк | ~3 651 | 4 156 |
+| `show_dispatch.rs` | — | 473 строки |
 | ShowService read/API call sites из GUI | ~176 | ~176 (часть reads заменена application-обёртками) |
 | Прямые `show_service.clone()` rollback в GUI | 3 | 0 |
 | ShowSnapshot revision | нет | есть |

@@ -310,8 +310,8 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 | Production `transitional_mut()` | 58 | 40 |
 | Прямые `show_service.clone()` rollback в GUI | 3 | 0 |
 | `src/application` файлов | 12 | 13 |
-| `src/application` строк | ~3 651 | 4 118 |
-| Новый независимый модуль | — | `application/show_dispatch.rs`, 467 строк |
+| `src/application` строк | ~3 651 | 4 156 |
+| Новый независимый модуль | — | `application/show_dispatch.rs`, 473 строки |
 | ShowSnapshot revision | нет | есть |
 | ShowTransaction | нет | Start/Close/ForceFinish |
 
