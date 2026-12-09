@@ -2377,22 +2377,14 @@ impl App {
         kind: MaterialKind,
         phase: crate::application::playback::PlaybackPhase,
     ) {
-        use crate::application::playback::{
-            EngineGeneration, EngineKind, LocalEngineObservation,
-        };
-
-        let observation = LocalEngineObservation {
+        let observation = crate::application::playback::release_observation(
             group_id,
-            material_sha256: material_sha256.to_ascii_lowercase(),
-            generation: EngineGeneration(generation),
-            kind: EngineKind::from_material(
-                Some(kind),
-                crate::material::DisplayMode::Native,
-            ),
+            material_sha256,
+            crate::application::playback::EngineGeneration(generation),
+            kind,
             phase,
-            position: None,
-            authority_epoch: self.show.playback.authority_epoch,
-        };
+            self.show.playback.authority_epoch,
+        );
         self.operator_runtime_queue_engine_observation(observation);
     }
 

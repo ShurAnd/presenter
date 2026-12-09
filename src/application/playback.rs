@@ -310,6 +310,28 @@ pub(crate) struct PlaybackLifecycleSnapshot {
     pub(crate) last_effect_status: Option<String>,
 }
 
+/// Единая форма terminal-наблюдения освобождения локального движка.
+/// Используется production adapter'ом и probe, чтобы Idle/Failed identity не
+/// расходилась между проверкой и реальной доставкой.
+pub(crate) fn release_observation(
+    group_id: u64,
+    material_sha256: &str,
+    generation: EngineGeneration,
+    kind: MaterialKind,
+    phase: PlaybackPhase,
+    authority_epoch: u64,
+) -> LocalEngineObservation {
+    LocalEngineObservation {
+        group_id,
+        material_sha256: material_sha256.to_ascii_lowercase(),
+        generation,
+        kind: EngineKind::from_material(Some(kind), crate::material::DisplayMode::Native),
+        phase,
+        position: None,
+        authority_epoch,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlaybackNavAction {
     Next,

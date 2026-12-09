@@ -137,10 +137,10 @@ pub(crate) fn test_app() -> App {
         player: PlayerState {
             engine: player,
             saved_audio: String::new(),
+            applied_audio_removal: 0,
             selected: None,
             seek: None,
         },
-        applied_audio_removal: 0,
         ui: Ui {
             nav_compact: None,
             settings_page: 0,

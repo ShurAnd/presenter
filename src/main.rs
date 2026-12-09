@@ -969,6 +969,8 @@ struct PlayerState {
     engine: player::Player,
     /// Что последний раз записано в audio_<порт>.json.
     saved_audio: String,
+    /// Последняя обработанная revision удалённых аудиофайлов.
+    applied_audio_removal: u64,
     /// Выбранный трек в списке плеера и позиция, которую сейчас тянут мышью.
     selected: Option<u64>,
     seek: Option<f32>,
@@ -1023,8 +1025,6 @@ struct App {
     net: Net,
     render: RenderState,
     player: PlayerState,
-    /// Последняя обработанная revision удалённых аудиофайлов.
-    applied_audio_removal: u64,
     ui: Ui,
     /// ВКС Vinteo: управление кодеком через его веб-интерфейс — отдельно от показа.
     vinteo: vinteo::VinteoState,
@@ -1410,10 +1410,10 @@ impl App {
                 #[cfg(test)]
                 engine: player,
                 saved_audio: String::new(),
+                applied_audio_removal: 0,
                 selected: None,
                 seek: None,
             },
-            applied_audio_removal: 0,
             ui: Ui {
                 nav_compact: None,
                 settings_page: 0,

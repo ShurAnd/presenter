@@ -280,13 +280,13 @@ impl App {
             self.show = snapshot.show.clone();
         }
         self.apply_material_snapshot(&snapshot);
-        if snapshot.audio.removal_revision != self.applied_audio_removal {
+        if snapshot.audio.removal_revision != self.player.applied_audio_removal {
             for path in &snapshot.audio.removed_paths {
                 if path.starts_with(&self.work_dir) {
                     let _ = std::fs::remove_file(path);
                 }
             }
-            self.applied_audio_removal = snapshot.audio.removal_revision;
+            self.player.applied_audio_removal = snapshot.audio.removal_revision;
         }
         if let Some(message) = &snapshot.audio.message {
             if self.ui.status != *message {

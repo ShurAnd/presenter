@@ -1982,6 +1982,21 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             other => return Err(format!("group ReopenCurrent: {other:?}")),
         }
         wait_playback_group(&handle, 4242, Duration::from_secs(3))?;
+        // Disable OperatorShow должен освободить движок и не терять Idle.
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::SetEnabled(false),
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("group SetEnabled(false): {other:?}")),
+        }
+        wait_playback_idle(&handle, Duration::from_secs(3))?;
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::SetEnabled(true),
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("group SetEnabled(true): {other:?}")),
+        }
+        wait_playback_group(&handle, 4242, Duration::from_secs(3))?;
         // Возвращаемся на первый слайд после проверки operator authority,
         // чтобы проверить animation-step на известной позиции.
         match handle.submit(AppCommand::Show(ShowCommand::GoToSlide(1))) {
@@ -3304,15 +3319,14 @@ fn service_playback_effects(
                     return Err("probe LocalClose EffectResult rejected".into());
                 }
                 let authority_epoch = handle.snapshot().show.playback.authority_epoch;
-                let observation = LocalEngineObservation {
-                    group_id: *group_id,
-                    material_sha256: material_sha256.clone(),
-                    generation: EngineGeneration(*generation),
-                    kind: EngineKind::from_material(Some(*kind), DisplayMode::Native),
-                    phase: PlaybackPhase::Idle,
-                    position: None,
+                let observation = crate::application::playback::release_observation(
+                    *group_id,
+                    material_sha256,
+                    EngineGeneration(*generation),
+                    *kind,
+                    PlaybackPhase::Idle,
                     authority_epoch,
-                };
+                );
                 if !matches!(
                     handle.submit(AppCommand::Show(ShowCommand::LocalEngine(observation))),
                     CommandReply::Accepted { .. }
