@@ -296,6 +296,31 @@ impl App {
     }
 
     pub(crate) fn fleet_poll(&mut self, ctx: &egui::Context) {
+        if let Some((command, handle)) = self.pending_fleet_attach.take() {
+            match self.application.command_result(command) {
+                Some(crate::application::commands::CommandReply::Accepted { .. }) => {
+                    self.fleet.controller.status = "запуск WSS-сервера…".into();
+                }
+                Some(crate::application::commands::CommandReply::Rejected(error)) => {
+                    handle.stop();
+                    self.fleet_sync_stop();
+                    self.fleet.controller.handle = None;
+                    self.fleet.controller.status =
+                        format!("Fleet runtime не принял события: {}", error.message);
+                    jlog!("[FleetController] ATTACH_REJECTED reason={}", error.message);
+                }
+                Some(crate::application::commands::CommandReply::Cancelled { .. }) => {
+                    handle.stop();
+                    self.fleet_sync_stop();
+                    self.fleet.controller.handle = None;
+                    self.fleet.controller.status = "запуск сервера отменён shutdown".into();
+                }
+                Some(_) | None => {
+                    // Pending/неизвестно: не останавливаем сервер автоматически.
+                    self.pending_fleet_attach = Some((command, handle));
+                }
+            }
+        }
         self.fleet_lab_poll();
         self.fleet_lab_accept_spawned();
         self.fleet.controller.closing.retain(|h| !h.finished());
@@ -1019,6 +1044,7 @@ impl App {
     }
 
     pub(crate) fn fleet_stop_all(&mut self) {
+        self.pending_fleet_attach = None;
         self.fleet_sync_stop();
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
@@ -1203,6 +1229,14 @@ impl App {
                 self.fleet.controller.handle = Some(handle);
                 self.fleet.controller.status = "запуск WSS-сервера…".into();
             }
+            crate::application::commands::CommandReply::Pending { command } => {
+                // Неизвестный результат: сервер уже запущен, не останавливаем
+                // его и не повторяем Attach. Результат проверится по CommandId.
+                self.fleet.controller.handle = Some(handle.clone());
+                self.pending_fleet_attach = Some((command, handle));
+                self.fleet.controller.status =
+                    "запуск WSS-сервера: подтверждение runtime задерживается".into();
+            }
             other => {
                 handle.stop();
                 self.fleet_sync_stop();
@@ -1218,6 +1252,7 @@ impl App {
     }
 
     pub(crate) fn fleet_controller_stop(&mut self) {
+        self.pending_fleet_attach = None;
         self.fleet_sync_stop();
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();

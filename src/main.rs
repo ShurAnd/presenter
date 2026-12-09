@@ -1035,6 +1035,12 @@ struct App {
     /// snapshot и отправляет команды, но не хранит writer lock и не планирует
     /// сохранение.
     application: application::runtime::ApplicationHandle,
+    /// Attach, по которому runtime вернул Pending. Результат проверяется по
+    /// CommandId; сервер не останавливается автоматически.
+    pending_fleet_attach: Option<(
+        application::commands::CommandId,
+        std::sync::Arc<fleet::ControllerHandle>,
+    )>,
     /// Окно оператора (один immediate viewport общего App).
     operator: ui_operator::OperatorState,
     /// FIX №6.4: независимый оконный runtime материала оператора.
@@ -1421,6 +1427,7 @@ impl App {
             fleet,
             show_control: show_coordinator::ShowCoordinator::default(),
             application,
+            pending_fleet_attach: None,
             operator: ui_operator::OperatorState::default(),
             operator_runtime: operator_runtime::OperatorRuntime::new(operator_local_muted),
             remote_scene: None,
