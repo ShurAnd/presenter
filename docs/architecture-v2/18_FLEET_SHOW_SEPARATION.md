@@ -85,24 +85,53 @@ Restore/Chairman/Video/Media/display mode/local observation командами. 
 | Поле `App.show_service` | есть | удалено |
 | Прямые ShowService/ShowCoordinator API вызовы GUI | ~176 | 0 mutable; чтение через ShowSnapshot |
 | `src/application` файлов | 13 | 15 |
-| `src/application` строк | 4 156 | 7 406 |
+| `src/application` строк | 4 156 | 7 838 |
 | Новые модули | — | `show_runtime.rs`, `effects.rs` |
 
-Release EXE: `target/release/presentator.exe`, **82 993 664 байта**, SHA-256
-`4C02D7A80BB692A47917F1FA75C0302E1AB674B2FE35319B31C18C4B887A4AEF`.
+Release EXE: `target/release/presentator.exe`, **83 061 248 байт**, SHA-256
+`CDE8AD99C9C433FE79C6CC1FD7519BED65CD6DE568DD5429D2D3B7F1FAC07C6A`.
 Release probe: exit 0,
-`APPLICATION_PROBE OK ... revision=22 commands=17 deadlines=6 snapshots=22
+`APPLICATION_PROBE OK ... revision=23 commands=19 deadlines=6 snapshots=23
 cancelled=0 state_removed=true`. SHA-256 review-архива — в итоговом отчёте и
 `hashes.txt`.
 
 Выполнено: `cargo check`, `cargo check --all-targets`,
 `cargo check --all-targets --features stage761-test-driver`, debug probe,
 `git diff --check`, `scan_ui_symbols.py`. Debug probe:
-`APPLICATION_PROBE OK ... revision=27 commands=19 deadlines=18 snapshots=27
+`APPLICATION_PROBE OK ... revision=29 commands=21 deadlines=18 snapshots=29
 cancelled=256 state_removed=true`. Probe проверяет сквозной runtime-маршрут
 StartShow/Next/GoTo/Chairman/Close/ForceFinish и direct recording sink для
 фактических команд. Не выполнялись: cargo test, Clippy, audit, Fleet Lab,
 Vinteo smoke. Физическая приёмка PENDING.
+
+## 0.6. FIX №5.3.4.1 — стабилизация ShowRuntime
+
+Исходный HEAD FIX: `9d2d5e19cc85a6fe5d36f6a3f99e7463a84b41a4`.
+Итоговый HEAD кода FIX: `5eeb609`.
+
+| Дефект | Причина | Исправление |
+|---|---|---|
+| Effect мог примениться к новому показу | effect содержал только Controller generation | `VideoControl`/`RasterRecheck` получили group/material identity; `SceneMaterialStarted` — group; `CloseLocalGroup` всегда закрывает именно свою group |
+| Completion мог потеряться | `try_submit` результата игнорировался | bounded `pending_effect_results` в GUI, повтор без повторного effect, deadline/unconfirmed в runtime |
+| Pending Start запускал локальные действия | Pending считался успехом | CommandId сохраняется; локальное закрытие/открытие выполняется только после `ShowAccepted` |
+| Chairman video исполнялся дважды | GUI самостоятельно вызывал local video | решение и `local_video` effect формирует ShowService/ShowRuntime; GUI не управляет из FleetForward |
+| Операция показывала Completed после отправки | dispatch считался завершением показа | `Dispatching`/`Partial`/`Failed`; `ShowAccepted` возвращает sent/failed |
+| Recovery hint терялся при rollback Start | hint менялся до durable commit | предыдущий hint восстанавливается при ошибке записи |
+
+Effect statuses: `Queued`, `Dispatched`, `Completed`, `Failed`, `Cancelled`,
+`Unconfirmed`. Локальные движки без подтверждения дают `Dispatched`, после
+deadline — `Unconfirmed`, а не `Completed`.
+
+Проверки FIX: `cargo check`, `cargo check --all-targets`,
+`cargo check --all-targets --features stage761-test-driver`, debug probe,
+`git diff --check`, `scan_ui_symbols.py`. Debug probe:
+`APPLICATION_PROBE OK ... revision=29 commands=21 deadlines=18 snapshots=29
+cancelled=256 state_removed=true`. Probe проверяет runtime-маршрут,
+эффект `SceneMaterialStarted`, его completion и повторный completion.
+
+Оставшиеся ограничения: material/Raster readiness и Native↔Raster readiness
+остаются GUI-orchestrated; ControlResult для ещё не перенесённых визуальных
+подсистем может ждать GUI backlog; `CRITICAL_OVERFLOW` остаётся process-global.
 
 ## 1. Что изменено в 5.3.3
 

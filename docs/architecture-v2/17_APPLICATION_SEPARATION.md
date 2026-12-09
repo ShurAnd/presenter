@@ -33,6 +33,13 @@
 > прикладные сроки показа обслуживает `ShowTick`, а платформенные effects
 > возвращаются в legacy adapter типизированным контрактом. Подробности ниже и
 > в [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
+>
+> **FIX №5.3.4.1.** PlatformEffect получил group/material identity; completion
+> доставляется через bounded retry-очередь, имеет deadline и статусы
+> Queued/Dispatched/Completed/Failed/Cancelled/Unconfirmed. Pending Start не
+> запускает локальные действия до `ShowAccepted`; Chairman video исполняется
+> только через application effect. Операции различают Dispatching/Partial/
+> Failed. Итоговый HEAD кода FIX: `5eeb609`.
 
 ## 1. Исходное состояние
 
@@ -351,7 +358,7 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 - `cargo check --all-targets` — PASS.
 - `cargo check --all-targets --features stage761-test-driver` — PASS.
 - `cargo run --quiet -- --application-probe` — PASS, вывод:
-  `APPLICATION_PROBE OK ... revision=27 commands=19 deadlines=18 snapshots=27 cancelled=256 state_removed=true`.
+  `APPLICATION_PROBE OK ... revision=29 commands=21 deadlines=18 snapshots=29 cancelled=256 state_removed=true`.
 - Сквозной runtime-маршрут probe: StartShow → Next → GoTo → Chairman →
   Close → ForceFinish через `AppCommand::Show`; snapshot содержит ShowSnapshot.
 - `App` не содержит поля ShowService; production `transitional_mut()` из GUI
@@ -365,10 +372,10 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 - Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, форматы мероприятий,
   OOXML-прототип и старый операторский PowerPoint не изменялись.
 - Release `presentator.exe` собран `scripts/build_release.ps1 -SkipTests`
-  (тесты не запускались): `target/release/presentator.exe`, 82 993 664 байта,
-  SHA-256 `4C02D7A80BB692A47917F1FA75C0302E1AB674B2FE35319B31C18C4B887A4AEF`.
+  (тесты не запускались): `target/release/presentator.exe`, 83 061 248 байт,
+  SHA-256 `CDE8AD99C9C433FE79C6CC1FD7519BED65CD6DE568DD5429D2D3B7F1FAC07C6A`.
   Release-EXE с `--application-probe` завершился с кодом 0
-  (`revision=22 commands=17 deadlines=6 snapshots=22 cancelled=0`).
+  (`revision=23 commands=19 deadlines=6 snapshots=23 cancelled=0`).
 
 Не выполнялось по решению владельца: полный/частичный `cargo test`,
 `cargo test --list`, Clippy, `cargo audit`, Fleet Lab, Vinteo smoke.
