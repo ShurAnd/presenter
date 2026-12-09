@@ -379,6 +379,29 @@ impl MaterialService {
         true
     }
 
+    /// Terminal result подготовки не пришёл за deadline. Это не успех и не
+    /// отмена: материал получает явную ошибку, а slot освобождается для
+    /// следующих материалов.
+    pub(crate) fn preparation_timed_out(&mut self, id: MaterialId, generation: u64) -> bool {
+        let Some(record) = self.record_mut(id) else {
+            return false;
+        };
+        if record.prep_generation != generation
+            || record.status == PreparationStatus::Cancelled
+            || record.status == PreparationStatus::Ready
+        {
+            return false;
+        }
+        record.status = PreparationStatus::Error(
+            "результат подготовки не получен; повторите подготовку".into(),
+        );
+        record.prep_queued = false;
+        record.native_ready = false;
+        record.revision = record.revision.saturating_add(1);
+        self.touch();
+        true
+    }
+
     pub(crate) fn update_pages(&mut self, id: MaterialId, pages: usize) -> bool {
         let Some(record) = self.record_mut(id) else {
             return false;
@@ -429,6 +452,7 @@ impl MaterialService {
     pub(crate) fn observe_identity(
         &mut self,
         id: MaterialId,
+        generation: u64,
         sha256: String,
         size: u64,
     ) -> bool {
@@ -438,6 +462,12 @@ impl MaterialService {
         let Some(record) = self.record_mut(id) else {
             return false;
         };
+        // Наблюдение Fleet sync относится только к текущему поколению hash.
+        // После Retry/замены файла старый observation не восстанавливает
+        // SHA-256 предыдущей подготовки.
+        if record.hash_generation != generation {
+            return false;
+        }
         if record
             .sha256
             .as_deref()
@@ -559,6 +589,7 @@ impl MaterialService {
                 linked: record.linked.clone(),
                 sha256: record.sha256.clone(),
                 size: record.size,
+                hash_generation: record.hash_generation,
                 native_ready: record.native_ready,
                 raster_ready: record.raster_ready,
                 raster_slides: record.raster_slides,

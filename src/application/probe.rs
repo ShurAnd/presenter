@@ -836,6 +836,46 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         {
             return Err("новый generation подготовки не применился".into());
         }
+        // IdentityObserved старого поколения не восстанавливает SHA-256
+        // предыдущей подготовки после Retry.
+        let current_hash_generation = handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .map(|material| material.hash_generation)
+            .ok_or_else(|| "нет hash_generation после Retry".to_string())?;
+        let _ = handle.submit(AppCommand::Material(MaterialCommand::IdentityObserved {
+            id: ids[1],
+            generation: current_hash_generation.saturating_sub(1),
+            sha256: "d".repeat(64),
+            size: 1,
+        }));
+        if handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .is_some_and(|material| material.sha256.is_some())
+        {
+            return Err("старый IdentityObserved восстановил SHA-256".into());
+        }
+        match handle.submit(AppCommand::Material(MaterialCommand::IdentityObserved {
+            id: ids[1],
+            generation: current_hash_generation,
+            sha256: "f".repeat(64),
+            size: 2,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("current IdentityObserved: {other:?}")),
+        }
+        if handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .and_then(|material| material.sha256.clone())
+            != Some("f".repeat(64))
+        {
+            return Err("актуальный IdentityObserved не применился".into());
+        }
         let transfer_sha = handle
             .snapshot()
             .materials
@@ -1331,6 +1371,21 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }) {
             return Err("video Start не применил video capabilities из registry".into());
         }
+        if video_active.playback.engine != crate::application::playback::EngineKind::Video
+            || !video_active.playback.capabilities.video_playback
+            || !video_active.playback.capabilities.seek
+            || !video_active.playback.capabilities.mute
+            || video_active.playback.capabilities.navigation
+            || video_active.playback.desired.slide.is_some()
+        {
+            return Err(format!(
+                "video playback contract имеет slide semantics: engine={} desired={:?} nav={} seek={}",
+                video_active.playback.engine.label(),
+                video_active.playback.desired,
+                video_active.playback.capabilities.navigation,
+                video_active.playback.capabilities.seek
+            ));
+        }
         // Seek разрешён только после фактического Ready и совпадения материала.
         for (agent_id, session_id, show_id) in [
             ("video-a", 21u64, 2021u64),
@@ -1576,6 +1631,168 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }) {
             return Err("runtime participants не подтвердили Shown slide 1".into());
         }
+        // Operator authority: локальный движок сообщает фактическую позицию,
+        // а запоздалое подтверждение Agent не имеет права вернуть target назад.
+        match handle.submit(AppCommand::Show(ShowCommand::LocalEngine(
+            crate::application::playback::LocalEngineObservation {
+                group_id: 4242,
+                material_sha256: "c".repeat(64),
+                generation: crate::application::playback::EngineGeneration(7),
+                kind: crate::application::playback::EngineKind::NativePowerPoint,
+                phase: crate::application::playback::PlaybackPhase::Active,
+                position: Some(crate::application::playback::PlaybackPosition {
+                    slide: Some(1),
+                    click: Some(0),
+                    click_count: Some(1),
+                }),
+            },
+        ))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("LocalEngine observation: {other:?}")),
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::LocalNativeObservation {
+            slide: 2,
+            click: Some(0),
+            click_count: Some(1),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("operator LocalNativeObservation: {other:?}")),
+        }
+        let authority = handle.snapshot().show.playback.clone();
+        if authority.target_origin != crate::application::playback::TargetOrigin::LocalObservation
+            || authority.desired.slide != Some(2)
+            || authority.desired.click != Some(0)
+            || authority.desired.click_count != Some(1)
+            || authority.operator_observed.and_then(|position| position.slide) != Some(2)
+            || authority.operator_observed.and_then(|position| position.click) != Some(0)
+            || authority.operator_observed.and_then(|position| position.click_count) != Some(1)
+            || authority.authority != crate::application::playback::PlaybackAuthority::Operator
+            || authority.engine_generation
+                != crate::application::playback::EngineGeneration(7)
+            || authority.group_id != 4242
+            || !authority.material_sha256.eq_ignore_ascii_case(&"c".repeat(64))
+            || authority.kind != Some(MaterialKind::PowerPoint)
+            || authority.engine != crate::application::playback::EngineKind::NativePowerPoint
+            || authority.phase != crate::application::playback::PlaybackPhase::Active
+            || authority.engine_error.is_some()
+            || authority.target_changed_at.is_none()
+            || authority.operator_observed_at.is_none()
+            || authority.animation_step != (Some(0), Some(1))
+            || authority.intent_seq == 0
+            || authority.revision == 0
+            || !authority.capabilities.navigation
+            || !authority.capabilities.animation_step
+            || !authority.capabilities.embedded_media
+            || authority.capabilities.video_playback
+            || authority.capabilities.seek
+            || authority.capabilities.mute
+            || authority.capabilities.raster
+        {
+            return Err(format!(
+                "operator authority не совпала: origin={} desired={:?} observed={:?} authority={} engine={} phase={} generation={:?} revision={}",
+                authority.target_origin.label(),
+                authority.desired,
+                authority.operator_observed,
+                authority.authority.label(),
+                authority.engine.label(),
+                authority.phase.label(),
+                authority.engine_generation,
+                authority.revision
+            ));
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::NativeAction(
+            crate::fleet::protocol::NativeAction::Next,
+        ))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("authority NativeAction: {other:?}")),
+        }
+        let action_operation = handle
+            .snapshot()
+            .show
+            .playback
+            .pending
+            .iter()
+            .find(|operation| {
+                operation.kind == crate::application::playback::PlaybackOperationKind::NativeNext
+            })
+            .map(|operation| operation.operation_id)
+            .ok_or_else(|| "NativeAction не оставил pending operation".to_string())?;
+        match handle.submit(AppCommand::Show(ShowCommand::LocalNativeObservation {
+            slide: 3,
+            click: Some(0),
+            click_count: Some(1),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("operator local advance: {other:?}")),
+        }
+        let stale = crate::fleet::protocol::PresentationStatus {
+            session_id: 11,
+            operation_id: action_operation,
+            show_id: 1011,
+            phase: crate::fleet::protocol::PresentationPhase::Shown,
+            file: Some(crate::fleet::protocol::FileMeta {
+                sha256: "c".repeat(64),
+                size: std::fs::metadata(&material_path)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0),
+                name: "runtime-probe.pptx".into(),
+            }),
+            error: None,
+            focus: crate::fleet::protocol::PresentationFocus::Confirmed,
+            confirmed: true,
+            current_slide: Some(1),
+            total_slides: Some(3),
+            click_index: Some(0),
+            click_count: Some(1),
+            media: None,
+            state_seq: 11,
+            display_mode: DisplayMode::Native,
+            video: None,
+        };
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::PresentationState {
+                agent_id: "runtime-a".into(),
+                status: stale.clone(),
+            })
+            .map_err(|error| format!("stale authority status: {error}"))?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            handle
+                .snapshot()
+                .show
+                .participants
+                .get("runtime-a")
+                .is_some_and(|participant| participant.state_seq == 11)
+        }) {
+            return Err("stale Agent status не дошёл до ShowCoordinator".into());
+        }
+        let after_stale = handle.snapshot().show.playback.clone();
+        if after_stale.desired.slide != Some(3) {
+            return Err(format!(
+                "устаревшее NativeAction-подтверждение вернуло desired {:?}",
+                after_stale.desired
+            ));
+        }
+        if after_stale
+            .pending
+            .iter()
+            .any(|operation| operation.operation_id == action_operation)
+        {
+            return Err("terminal NativeAction не удалил pending operation".into());
+        }
+        // Повторное terminal completion не исполняет действие второй раз.
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::PresentationState {
+                agent_id: "runtime-a".into(),
+                status: stale,
+            })
+            .map_err(|error| format!("duplicate authority status: {error}"))?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            handle.snapshot().show.playback.desired.slide == Some(3)
+        }) {
+            return Err("duplicate stale status изменил desired".into());
+        }
         let start_operation = started
             .operations
             .iter()
@@ -1642,6 +1859,12 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         // Повторный completion не должен повторно исполнять effect.
         let _ = handle.submit(AppCommand::Show(ShowCommand::EffectResult(completion)));
+        // Возвращаемся на первый слайд после проверки operator authority,
+        // чтобы проверить animation-step на известной позиции.
+        match handle.submit(AppCommand::Show(ShowCommand::GoToSlide(1))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("authority reset GoToSlide: {other:?}")),
+        }
         match handle.submit(AppCommand::Show(ShowCommand::Next)) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime Next: неожиданный ответ {other:?}")),
@@ -1680,6 +1903,349 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     "runtime NativeAction при известных capabilities: {other:?}"
                 ))
             }
+        }
+        // Десять быстрых Next сохраняют порядок; очередь ограничена и
+        // переполнение отклоняется явно, а не теряет действие молча.
+        let before_fast = handle.snapshot().show.playback.pending.len();
+        for _ in 0..10 {
+            match handle.submit(AppCommand::Show(ShowCommand::NativeAction(
+                crate::fleet::protocol::NativeAction::Next,
+            ))) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("fast Next: {other:?}")),
+            }
+        }
+        let after_fast = handle.snapshot().show.playback.clone();
+        if after_fast.pending.len() != before_fast + 10 {
+            return Err(format!(
+                "десять быстрых Next потерялись: was={before_fast} now={}",
+                after_fast.pending.len()
+            ));
+        }
+        let mut operation_ids = std::collections::HashSet::new();
+        for operation in &after_fast.pending {
+            if !operation_ids.insert(operation.operation_id) {
+                return Err("NativeAction operation_id повторился".into());
+            }
+            if operation.kind.label().is_empty()
+                || operation.requested_at.elapsed() > Duration::from_secs(60)
+            {
+                return Err("NativeAction pending metadata повреждена".into());
+            }
+        }
+        let tail = &after_fast.pending[before_fast..];
+        if tail.iter().any(|operation| {
+            operation.kind != crate::application::playback::PlaybackOperationKind::NativeNext
+        }) {
+            return Err("быстрые Next переставлены или заменены Previous".into());
+        }
+        let mut alternating = 0usize;
+        while handle.snapshot().show.playback.pending.len()
+            < crate::show_coordinator::MAX_NATIVE_ACTIONS
+        {
+            let action = if alternating % 2 == 0 {
+                crate::fleet::protocol::NativeAction::Previous
+            } else {
+                crate::fleet::protocol::NativeAction::Next
+            };
+            match handle.submit(AppCommand::Show(ShowCommand::NativeAction(action))) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("alternating NativeAction: {other:?}")),
+            }
+            alternating += 1;
+            if alternating > crate::show_coordinator::MAX_NATIVE_ACTIONS {
+                return Err("не удалось заполнить ограниченную NativeAction-очередь".into());
+            }
+        }
+        let full = handle.snapshot().show.playback.clone();
+        if full.pending.len() != crate::show_coordinator::MAX_NATIVE_ACTIONS
+            || full.pending_capacity != crate::show_coordinator::MAX_NATIVE_ACTIONS
+        {
+            return Err(format!(
+                "NativeAction capacity не совпала: pending={} capacity={}",
+                full.pending.len(),
+                full.pending_capacity
+            ));
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::NativeAction(
+            crate::fleet::protocol::NativeAction::Next,
+        ))) {
+            CommandReply::Rejected(error) if error.message.contains("очередь") => {}
+            other => return Err(format!("переполнение NativeAction-очереди: {other:?}")),
+        }
+        // Подтверждение из середины очереди удаляет только свою операцию и не
+        // откатывает актуальный desired. Повторное completion игнорируется.
+        let out_of_order = full
+            .pending
+            .get(1)
+            .map(|operation| operation.operation_id)
+            .ok_or_else(|| "в очереди нет второй операции".to_string())?;
+        let out_of_order_status = crate::fleet::protocol::PresentationStatus {
+            session_id: 11,
+            operation_id: out_of_order,
+            show_id: 1011,
+            phase: crate::fleet::protocol::PresentationPhase::Shown,
+            file: Some(crate::fleet::protocol::FileMeta {
+                sha256: "c".repeat(64),
+                size: std::fs::metadata(&material_path)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0),
+                name: "runtime-probe.pptx".into(),
+            }),
+            error: None,
+            focus: crate::fleet::protocol::PresentationFocus::Confirmed,
+            confirmed: true,
+            current_slide: Some(1),
+            total_slides: Some(3),
+            click_index: Some(0),
+            click_count: Some(1),
+            media: None,
+            state_seq: 12,
+            display_mode: DisplayMode::Native,
+            video: None,
+        };
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::PresentationState {
+                agent_id: "runtime-a".into(),
+                status: out_of_order_status.clone(),
+            })
+            .map_err(|error| format!("out-of-order status: {error}"))?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            snapshot.show.playback.pending.len()
+                == crate::show_coordinator::MAX_NATIVE_ACTIONS - 1
+                && snapshot.show.playback.desired.slide == Some(3)
+        }) {
+            return Err("out-of-order completion изменил очередь или desired".into());
+        }
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::PresentationState {
+                agent_id: "runtime-a".into(),
+                status: out_of_order_status,
+            })
+            .map_err(|error| format!("duplicate out-of-order status: {error}"))?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            snapshot.show.playback.pending.len()
+                == crate::show_coordinator::MAX_NATIVE_ACTIONS - 1
+                && snapshot.show.playback.desired.slide == Some(3)
+        }) {
+            return Err("duplicate completion повторно изменил состояние".into());
+        }
+        // Завершаем оставшиеся прямые действия перед передачей полномочий:
+        // кандидат с незавершённой навигацией не может стать председателем.
+        if let Some((operation_id, slide, click)) = handle
+            .snapshot()
+            .show
+            .participants
+            .get("runtime-a")
+            .and_then(|participant| {
+                participant
+                    .pending
+                    .as_ref()
+                    .map(|pending| {
+                        (
+                            pending.operation_id,
+                            pending.target_slide,
+                            pending.target_click,
+                        )
+                    })
+                    .or_else(|| {
+                        participant
+                            .inflight
+                            .map(|(operation_id, slide)| (operation_id, slide, None))
+                    })
+            })
+        {
+            let status = crate::fleet::protocol::PresentationStatus {
+                session_id: 11,
+                operation_id,
+                show_id: 1011,
+                phase: crate::fleet::protocol::PresentationPhase::Shown,
+                file: Some(crate::fleet::protocol::FileMeta {
+                    sha256: "c".repeat(64),
+                    size: std::fs::metadata(&material_path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0),
+                    name: "runtime-probe.pptx".into(),
+                }),
+                error: None,
+                focus: crate::fleet::protocol::PresentationFocus::Confirmed,
+                confirmed: true,
+                current_slide: Some(slide),
+                total_slides: Some(3),
+                click_index: click.or(Some(0)),
+                click_count: Some(1),
+                media: None,
+                state_seq: 31,
+                display_mode: DisplayMode::Native,
+                video: None,
+            };
+            cap_event_tx
+                .send(crate::fleet::FleetEvent::PresentationState {
+                    agent_id: "runtime-a".into(),
+                    status,
+                })
+                .map_err(|error| format!("complete pending navigation: {error}"))?;
+            handle.fleet_wake().wake();
+            if !wait_until(Duration::from_secs(2), || {
+                handle
+                    .snapshot()
+                    .show
+                    .participants
+                    .get("runtime-a")
+                    .is_some_and(|participant| {
+                        participant.pending.is_none() && participant.inflight.is_none()
+                    })
+            }) {
+                return Err("pending navigation кандидата не завершилась".into());
+            }
+        }
+        let pending_to_clear = handle.snapshot().show.playback.pending.clone();
+        for (index, operation) in pending_to_clear.iter().enumerate() {
+            let status = crate::fleet::protocol::PresentationStatus {
+                session_id: 11,
+                operation_id: operation.operation_id,
+                show_id: 1011,
+                phase: crate::fleet::protocol::PresentationPhase::Shown,
+                file: Some(crate::fleet::protocol::FileMeta {
+                    sha256: "c".repeat(64),
+                    size: std::fs::metadata(&material_path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0),
+                    name: "runtime-probe.pptx".into(),
+                }),
+                error: None,
+                focus: crate::fleet::protocol::PresentationFocus::Confirmed,
+                confirmed: true,
+                current_slide: Some(3),
+                total_slides: Some(3),
+                click_index: Some(0),
+                click_count: Some(1),
+                media: None,
+                state_seq: 32 + index as u64,
+                display_mode: DisplayMode::Native,
+                video: None,
+            };
+            cap_event_tx
+                .send(crate::fleet::FleetEvent::PresentationState {
+                    agent_id: "runtime-a".into(),
+                    status,
+                })
+                .map_err(|error| format!("drain native action: {error}"))?;
+        }
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            handle.snapshot().show.playback.pending.is_empty()
+        }) {
+            return Err("не удалось завершить pending NativeAction перед chairman".into());
+        }
+        // Chairman authority: явная передача, законная команда, возврат
+        // оператору и запоздалое действие старого authority.
+        match handle.submit(AppCommand::Show(ShowCommand::SetChairman("runtime-a".into()))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("chairman handshake SetChairman: {other:?}")),
+        }
+        let transfer = wait_for(Duration::from_secs(3), || {
+            handle
+                .snapshot()
+                .show
+                .chairman_transfer
+                .clone()
+                .filter(|transfer| transfer.authority_epoch != 0)
+        })
+        .ok_or_else(|| {
+            format!(
+                "chairman transfer не получил authority epoch: {:?}",
+                handle.snapshot().show.chairman_transfer
+            )
+        })?;
+        let chairman_state = crate::fleet::protocol::ChairmanAuthorityState {
+            show_id: transfer.show_id,
+            presentation_sha256: transfer.material_sha256.clone(),
+            authority_epoch: transfer.authority_epoch,
+        };
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::ChairmanAuthorityDelivery {
+                agent_id: "runtime-a".into(),
+                session_id: 11,
+                state: Some(chairman_state.clone()),
+                result: Ok(()),
+            })
+            .map_err(|error| format!("chairman delivery event: {error}"))?;
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::ChairmanAuthorityAck {
+                agent_id: "runtime-a".into(),
+                session_id: 11,
+                ack: crate::fleet::protocol::ChairmanAuthorityAck {
+                    state: Some(chairman_state.clone()),
+                    applied: true,
+                    slide: Some(3),
+                    sequence: 1,
+                    error: None,
+                },
+            })
+            .map_err(|error| format!("chairman ack event: {error}"))?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(3), || {
+            handle.snapshot().show.control_source
+                == crate::show_coordinator::ControlSource::Chairman("runtime-a".into())
+        }) {
+            return Err(format!(
+                "chairman authority не активировалась: transfer={:?}",
+                handle.snapshot().show.chairman_transfer
+            ));
+        }
+        let chairman_playback = handle.snapshot().show.playback.clone();
+        if chairman_playback.authority
+            != crate::application::playback::PlaybackAuthority::Chairman("runtime-a".into())
+            || chairman_playback.desired.slide != Some(3)
+        {
+            return Err(format!(
+                "playback authority Chairman не совпала: {:?} desired={:?}",
+                chairman_playback.authority, chairman_playback.desired
+            ));
+        }
+        let old_epoch = transfer.authority_epoch;
+        match handle.submit(AppCommand::Show(ShowCommand::CaptureControl)) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("chairman CaptureControl: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(1), || {
+            handle.snapshot().show.control_source
+                == crate::show_coordinator::ControlSource::Operator
+        }) {
+            return Err(format!(
+                "возврат управления оператору не произошёл: {:?}",
+                handle.snapshot().show.control_source
+            ));
+        }
+        // Запоздалое действие предыдущего authority не меняет новую цель.
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::ChairmanNavigation {
+                agent_id: "runtime-a".into(),
+                session_id: 11,
+                event: crate::fleet::protocol::ChairmanNavigationEvent {
+                    show_id: 1011,
+                    presentation_sha256: "c".repeat(64),
+                    slide: 1,
+                    click_index: Some(0),
+                    click_count: Some(1),
+                    authority_epoch: old_epoch,
+                    sequence: 2,
+                    goto_operation_id: 0,
+                },
+            })
+            .map_err(|error| format!("late chairman navigation: {error}"))?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(1), || {
+            let snapshot = handle.snapshot();
+            snapshot.show.control_source == crate::show_coordinator::ControlSource::Operator
+                && snapshot.show.playback.desired.slide == Some(3)
+        }) {
+            return Err("запоздалое действие старого chairman изменило цель".into());
         }
         // Замена группы: Close предыдущих участников не должен маскировать
         // неуспешные Open новой группы.
@@ -2188,6 +2754,20 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     predicate()
+}
+
+fn wait_for<T>(
+    timeout: Duration,
+    mut value: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(value) = value() {
+            return Some(value);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    value()
 }
 
 fn probe_state() -> SavedActiveShow {

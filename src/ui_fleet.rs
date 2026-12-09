@@ -929,6 +929,7 @@ impl App {
                     identity_updates.push(
                         crate::application::material_runtime::MaterialCommand::IdentityObserved {
                             id: material.id,
+                            generation: material.hash_generation,
                             sha256: file.sha256.clone(),
                             size: file.size,
                         },

@@ -85,6 +85,7 @@ pub(crate) enum MaterialCommand {
     /// наблюдение adapter'а, а не выбор материала GUI.
     IdentityObserved {
         id: MaterialId,
+        generation: u64,
         sha256: String,
         size: u64,
     },
@@ -134,6 +135,10 @@ pub(crate) enum EventCommand {
 /// не блокируют друг друга: очередь выбирает первый доступный материал, а
 /// PDFium/Hayro/COM workers сохраняют собственные ограничения.
 const MAX_ACTIVE_PREPARATIONS: usize = 4;
+/// Ограниченное время жизни preparation slot. Если terminal result потерян
+/// (переполнение канала, упавший worker, отменённый GUI frame), слот
+/// освобождается и материал получает явный статус неизвестного результата.
+const PREPARATION_DEADLINE: Duration = Duration::from_secs(120);
 
 pub(crate) struct MaterialRuntime {
     service: MaterialService,
@@ -143,7 +148,7 @@ pub(crate) struct MaterialRuntime {
     last_sync: Vec<MaterialSyncSource>,
     save_retry_at: Option<Instant>,
     dirty: bool,
-    active_preparations: BTreeMap<MaterialId, u64>,
+    active_preparations: BTreeMap<MaterialId, (u64, Instant)>,
 }
 
 impl MaterialRuntime {
@@ -277,7 +282,7 @@ impl MaterialRuntime {
                 if self
                     .active_preparations
                     .get(&id)
-                    .is_some_and(|active| *active == generation)
+                    .is_some_and(|(active, _)| *active == generation)
                 {
                     self.active_preparations.remove(&id);
                 }
@@ -297,8 +302,13 @@ impl MaterialRuntime {
             } => {
                 self.dirty |= self.service.update_identity(id, generation, sha256, size);
             }
-            MaterialCommand::IdentityObserved { id, sha256, size } => {
-                self.dirty |= self.service.observe_identity(id, sha256, size);
+            MaterialCommand::IdentityObserved {
+                id,
+                generation,
+                sha256,
+                size,
+            } => {
+                self.dirty |= self.service.observe_identity(id, generation, sha256, size);
             }
             MaterialCommand::IdentityFailed { id, generation } => {
                 self.service.hash_failed(id, generation);
@@ -405,6 +415,7 @@ impl MaterialRuntime {
     /// Периодическая прикладная работа: durable save и повторная публикация
     /// effects, если ограниченная очередь была занята. Не зависит от repaint.
     pub(crate) fn tick(&mut self, now: Instant) {
+        self.expire_preparations(now);
         self.emit_preparations();
         self.emit_hashes();
         self.emit_sync();
@@ -452,6 +463,26 @@ impl MaterialRuntime {
             .collect()
     }
 
+    fn expire_preparations(&mut self, now: Instant) {
+        let expired: Vec<(MaterialId, u64)> = self
+            .active_preparations
+            .iter()
+            .filter(|(_, (_, started))| {
+                now.saturating_duration_since(*started) >= PREPARATION_DEADLINE
+            })
+            .map(|(id, (generation, _))| (*id, *generation))
+            .collect();
+        for (id, generation) in expired {
+            self.active_preparations.remove(&id);
+            if self.service.preparation_timed_out(id, generation) {
+                crate::jlog!(
+                    "[Materials] preparation_timeout id={id} generation={generation}; slot released"
+                );
+                self.dirty = true;
+            }
+        }
+    }
+
     fn emit_preparations(&mut self) {
         while self.active_preparations.len() < MAX_ACTIVE_PREPARATIONS {
             let Some((id, generation)) = self.service.next_queued_preparation() else {
@@ -468,7 +499,7 @@ impl MaterialRuntime {
             };
             match self.effects.try_send(effect) {
                 Ok(()) => {
-                    self.active_preparations.insert(id, generation);
+                    self.active_preparations.insert(id, (generation, Instant::now()));
                 }
                 Err(TrySendError::Full(_)) => {
                     self.service.requeue_preparation(id);

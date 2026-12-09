@@ -42,6 +42,10 @@ pub(crate) struct MaterialView {
     pub(crate) linked: Vec<String>,
     pub(crate) sha256: Option<String>,
     pub(crate) size: Option<u64>,
+    /// Поколение hash/identity, к которому относится `sha256`. Adapter
+    /// обязан вернуть наблюдение с этим поколением, иначе старый результат
+    /// после Retry/замены файла будет отвергнут.
+    pub(crate) hash_generation: u64,
     pub(crate) native_ready: bool,
     pub(crate) raster_ready: bool,
     pub(crate) raster_slides: u32,
