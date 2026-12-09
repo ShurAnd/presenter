@@ -153,6 +153,7 @@ pub(crate) struct LocalEngineObservation {
     pub(crate) kind: EngineKind,
     pub(crate) phase: PlaybackPhase,
     pub(crate) position: Option<PlaybackPosition>,
+    pub(crate) authority_epoch: u64,
 }
 
 /// Application-visible position. `None` means "not applicable/unknown"; it is
@@ -244,6 +245,7 @@ pub(crate) struct PendingPlaybackOperation {
     pub(crate) operation_id: u64,
     pub(crate) kind: PlaybackOperationKind,
     pub(crate) requested_at: Instant,
+    pub(crate) deadline: Instant,
 }
 
 /// Read-only application snapshot for the local playback control loop.
@@ -262,6 +264,7 @@ pub(crate) struct PlaybackSnapshot {
     pub(crate) phase: PlaybackPhase,
     pub(crate) engine_error: Option<String>,
     pub(crate) authority: PlaybackAuthority,
+    pub(crate) authority_epoch: u64,
     pub(crate) target_origin: TargetOrigin,
     pub(crate) desired: PlaybackPosition,
     pub(crate) target_changed_at: Option<Instant>,
@@ -269,6 +272,7 @@ pub(crate) struct PlaybackSnapshot {
     pub(crate) operator_observed_at: Option<Instant>,
     pub(crate) pending: Vec<PendingPlaybackOperation>,
     pub(crate) pending_capacity: usize,
+    pub(crate) last_operation_outcome: Option<String>,
     pub(crate) animation_step: (Option<i32>, Option<i32>),
     pub(crate) intent_seq: u64,
     pub(crate) revision: u64,

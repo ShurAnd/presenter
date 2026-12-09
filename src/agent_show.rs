@@ -187,6 +187,7 @@ struct GotoFlight {
 /// отклоняется с диагностируемой ошибкой, а уже принятые шаги сохраняются.
 /// Молчаливое превращение переполнения в абсолютный переход запрещено.
 const MAX_GOTO_SEQUENCE: usize = 32;
+const MAX_NATIVE_ACTION_SEQUENCE: usize = 32;
 
 /// Последовательные Next/Previous, которые ещё не были отправлены в COM.
 /// Отдельная очередь нужна потому, что новая цель другого слайда не должна
@@ -429,7 +430,8 @@ pub(crate) struct AgentShow {
     /// подтвердил следующий шаг последовательности.
     goto_request_seq: u64,
     /// 6.6.4: подтверждение прямого Native-действия текущего поколения.
-    native_action_inflight: Option<(u64, u64)>,
+    /// Ограниченная FIFO подтверждений прямых Native-действий.
+    native_action_inflight: std::collections::VecDeque<(u64, u64)>,
     status: PresentationStatus,
     dirty: bool,
     stopping: bool,
@@ -1015,7 +1017,7 @@ impl AgentShow {
             releases: Vec::new(),
             com_seq: 0,
             goto_request_seq: 0,
-            native_action_inflight: None,
+            native_action_inflight: std::collections::VecDeque::new(),
             status: PresentationStatus::idle(),
             dirty: true,
             stopping: false,
@@ -1630,6 +1632,18 @@ impl AgentShow {
             );
             return;
         }
+        if self.native_action_inflight.len() >= MAX_NATIVE_ACTION_SEQUENCE {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                "очередь прямых Native-действий заполнена".into(),
+            );
+            jlog!(
+                "[AgentShow] NATIVE_NAV_SEQUENCE_OVERFLOW operation={operation_id} show={show_id} limit={MAX_NATIVE_ACTION_SEQUENCE}"
+            );
+            return;
+        }
         let gen = current.com_gen;
         let request_id = self.next_goto_request_id();
         let nav = match action {
@@ -1641,7 +1655,8 @@ impl AgentShow {
                 if let Some(current) = self.current.as_mut() {
                     current.native_action_last_operation = operation_id;
                 }
-                self.native_action_inflight = Some((request_id, operation_id));
+                self.native_action_inflight
+                    .push_back((request_id, operation_id));
                 self.status.operation_id = operation_id;
                 self.status.show_id = show_id;
                 self.status.error = None;
@@ -1736,7 +1751,7 @@ impl AgentShow {
         // Новый материал не наследует незавершённую последовательность
         // предыдущего показа и ранние команды прежнего видео.
         self.reset_sequence();
-        self.native_action_inflight = None;
+        self.native_action_inflight.clear();
         self.pending_video_command = None;
         self.pending_video_mute = None;
         self.video_position_published = None;
@@ -1799,7 +1814,7 @@ impl AgentShow {
         self.pending_scene_ack = None;
         self.scene_closed_notice = None;
         self.esc_at = None;
-        self.native_action_inflight = None;
+        self.native_action_inflight.clear();
         self.pending_video_command = None;
         self.pending_video_mute = None;
         self.video_position_published = None;
@@ -4571,18 +4586,30 @@ impl AgentShow {
         executed: bool,
         result: Result<(), String>
     ) {
-        let Some((pending_request, operation_id)) = self.native_action_inflight else {
-            return;
-        };
-        if pending_request != request_id
-            || self.current.as_ref().is_none_or(|current| current.com_gen != gen)
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|current| current.com_gen != gen)
         {
             jlog!(
                 "[AgentShow] NATIVE_NAV_ACTION_COMPLETION_STALE gen={gen} request={request_id} action={action:?}"
             );
             return;
         }
-        self.native_action_inflight = None;
+        let Some(index) = self
+            .native_action_inflight
+            .iter()
+            .position(|(pending_request, _)| *pending_request == request_id)
+        else {
+            jlog!(
+                "[AgentShow] NATIVE_NAV_ACTION_COMPLETION_STALE gen={gen} request={request_id} action={action:?}"
+            );
+            return;
+        };
+        let (_, operation_id) = self
+            .native_action_inflight
+            .remove(index)
+            .expect("position checked");
         match result {
             Ok(()) if executed => {
                 jlog!(

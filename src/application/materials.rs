@@ -59,6 +59,9 @@ pub(crate) struct MaterialRecord {
     pub(crate) transfer_error: Option<String>,
     pub(crate) prep_generation: u64,
     pub(crate) prep_queued: bool,
+    /// Поколение, для которого terminal result уже применён/истёк.
+    /// Повторная доставка того же результата не исполняется второй раз.
+    pub(crate) prep_terminal_generation: u64,
     pub(crate) hash_generation: u64,
     pub(crate) hash_queued: bool,
 }
@@ -196,6 +199,7 @@ impl MaterialService {
             transfer_error: None,
             prep_generation: 1,
             prep_queued: true,
+            prep_terminal_generation: 0,
             hash_generation: 1,
             hash_queued: true,
         });
@@ -303,6 +307,7 @@ impl MaterialService {
     pub(crate) fn queue_preparation(&mut self, id: MaterialId) -> Option<u64> {
         let record = self.record_mut(id)?;
         record.prep_generation = record.prep_generation.wrapping_add(1).max(1);
+        record.prep_terminal_generation = 0;
         record.status = PreparationStatus::Preparing;
         record.prep_queued = true;
         // Повторная подготовка могла быть вызвана заменой файла по тому же
@@ -327,6 +332,7 @@ impl MaterialService {
             return false;
         };
         record.prep_generation = record.prep_generation.wrapping_add(1).max(1);
+        record.prep_terminal_generation = record.prep_generation;
         record.status = PreparationStatus::Cancelled;
         record.prep_queued = false;
         record.revision = record.revision.saturating_add(1);
@@ -358,9 +364,11 @@ impl MaterialService {
         };
         if record.prep_generation != generation
             || record.status == PreparationStatus::Cancelled
+            || record.prep_terminal_generation == generation
         {
             return false;
         }
+        record.prep_terminal_generation = generation;
         match result {
             Ok((pdf, pages)) => {
                 record.pdf = pdf;
@@ -389,9 +397,11 @@ impl MaterialService {
         if record.prep_generation != generation
             || record.status == PreparationStatus::Cancelled
             || record.status == PreparationStatus::Ready
+            || record.prep_terminal_generation == generation
         {
             return false;
         }
+        record.prep_terminal_generation = generation;
         record.status = PreparationStatus::Error(
             "результат подготовки не получен; повторите подготовку".into(),
         );

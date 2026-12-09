@@ -306,10 +306,10 @@ use super::*;
                 .map(|current| current.native_action_last_operation),
             Some(5)
         );
-        assert!(show.native_action_inflight.is_some());
+        assert!(!show.native_action_inflight.is_empty());
 
         // Повтор operation_id не создаёт вторую команду.
-        let request = show.native_action_inflight;
+        let request = show.native_action_inflight.clone();
         show.native_action(
             1,
             5,

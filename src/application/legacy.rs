@@ -775,7 +775,7 @@ impl App {
     pub(crate) fn queue_material_command(&mut self, command: crate::application::material_runtime::MaterialCommand) {
         const MATERIAL_RESULT_QUEUE_CAPACITY: usize = 64;
         let command = AppCommand::Material(command);
-        match self.application.try_submit_retain(command) {
+        match self.application.try_submit_material_result(command) {
             Ok(_) => {}
             Err((error, command)) if error.code == "runtime_busy" => {
                 if self.pending_material_commands.len() >= MATERIAL_RESULT_QUEUE_CAPACITY {
@@ -826,7 +826,7 @@ impl App {
 
     fn flush_material_commands(&mut self) {
         while let Some(command) = self.pending_material_commands.pop_front() {
-            match self.application.try_submit_retain(command) {
+            match self.application.try_submit_material_result(command) {
                 Ok(_) => {}
                 Err((error, command)) if error.code == "runtime_busy" => {
                     self.pending_material_commands.push_front(command);

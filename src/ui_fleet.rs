@@ -857,6 +857,7 @@ impl App {
 
     /// Остановить менеджер синхронизации и запомнить флаг фактического завершения.
     fn fleet_sync_stop(&mut self) {
+        self.fleet.controller.sync_material_generations.clear();
         if let Some(sync) = self.fleet.controller.sync.take() {
             let done = sync.done_flag();
             self.fleet.controller.sync_closing.push(done);
@@ -905,6 +906,14 @@ impl App {
             });
         }
         if materials != self.fleet_last_materials {
+            // Generation фиксируется в момент запуска sync-набора. Поздний
+            // результат не получит поколение, появившееся после Retry.
+            self.fleet.controller.sync_material_generations = self
+                .material_snapshot
+                .materials
+                .iter()
+                .map(|material| (format!("i:{}", material.id), material.hash_generation))
+                .collect();
             sync.set_materials(materials.clone());
             self.fleet_last_materials = materials;
         }
@@ -926,10 +935,19 @@ impl App {
                     .as_deref()
                     .is_none_or(|sha| !sha.eq_ignore_ascii_case(&file.sha256))
                 {
+                    let Some(generation) = self
+                        .fleet
+                        .controller
+                        .sync_material_generations
+                        .get(&key)
+                        .copied()
+                    else {
+                        continue;
+                    };
                     identity_updates.push(
                         crate::application::material_runtime::MaterialCommand::IdentityObserved {
                             id: material.id,
-                            generation: material.hash_generation,
+                            generation,
                             sha256: file.sha256.clone(),
                             size: file.size,
                         },
@@ -2243,10 +2261,18 @@ impl App {
         // Закрытие инвалидирует отложенный Start: его поздний результат не
         // должен открыть локальный материал уже закрытой группы. Если Start
         // ещё не применён, он отменяется авторитетно до обработки Close.
-        if let Some(pending) = self.pending_show_start.take() {
+        let invalidated_pending_start = if let Some(pending) = self.pending_show_start.take() {
             self.application.cancel_command(pending.command);
-        }
-        if self.show.active().is_none() && self.show.retired().next().is_none() {
+            true
+        } else {
+            false
+        };
+        let application_active = self.application.snapshot().show.active().is_some();
+        if self.show.active().is_none()
+            && !application_active
+            && self.show.retired().next().is_none()
+            && !invalidated_pending_start
+        {
             if self.operator_runtime.has_backend()
                 || self.operator_runtime.material.is_some()
                 || self.operator_runtime.is_closing()
@@ -2321,10 +2347,40 @@ impl App {
     /// принудительное завершение отменяется и группа остаётся рабочей.
     pub(crate) fn fleet_force_finish_presentations(&mut self) -> bool {
         // Принудительное завершение также инвалидирует отложенный Start.
-        if let Some(pending) = self.pending_show_start.take() {
+        let invalidated_pending_start = if let Some(pending) = self.pending_show_start.take() {
             self.application.cancel_command(pending.command);
-        }
+            true
+        } else {
+            false
+        };
         let Some(active) = self.show.active() else {
+            if invalidated_pending_start
+                || self.application.snapshot().show.active().is_some()
+            {
+                // Поздний Start мог уже примениться в runtime, хотя GUI ещё
+                // не увидел новый snapshot. Авторитетный Close встанет в
+                // очередь после Start и не даст ему остаться открытым.
+                match self.submit_show(crate::application::commands::ShowCommand::Close {
+                    saved: None,
+                }) {
+                    crate::application::commands::CommandReply::ShowAccepted { .. }
+                    | crate::application::commands::CommandReply::Accepted { .. }
+                    | crate::application::commands::CommandReply::Pending { .. } => {
+                        // Close встаёт в очередь сразу после позднего Start;
+                        // ForceFinish завершает уже начатое закрытие.
+                        let _ = self.submit_show(
+                            crate::application::commands::ShowCommand::ForceFinish { saved: None },
+                        );
+                        self.ui.status =
+                            "Отложенный Start отменён; поздний показ закрывается runtime".into();
+                    }
+                    other => {
+                        self.ui.status =
+                            format!("Не удалось закрыть поздний Start: {other:?}");
+                    }
+                }
+                return true;
+            }
             self.ui.status = "Нет активного мероприятия для принудительного завершения".into();
             return true;
         };

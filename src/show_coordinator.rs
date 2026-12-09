@@ -20,6 +20,9 @@ pub const LOCAL_TARGET: &str = "controller-local";
 /// Ограниченная последовательность прямых Native-действий. Переполнение
 /// отклоняется явно: молча потерять Next/Previous нельзя.
 pub const MAX_NATIVE_ACTIONS: usize = 32;
+/// Прямое действие не повторяется автоматически: если подтверждение не
+/// пришло, результат считается неизвестным, а операция освобождает очередь.
+pub const NATIVE_ACTION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
 /// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
@@ -819,6 +822,7 @@ pub struct NativeActionTracking {
     pub baseline_slide: Option<u32>,
     pub baseline_click: Option<i32>,
     pub since: Instant,
+    pub deadline: Instant,
     /// Поколение намерения, к которому относится действие. Подтверждение
     /// старого действия не имеет права менять более новую цель.
     pub intent_seq: u64,
@@ -916,7 +920,10 @@ pub struct ActiveShow {
     /// Ограниченная FIFO-последовательность прямых Native-действий. Каждое
     /// действие имеет свой operation id и intent_seq; подтверждения
     /// обрабатываются по идентичности, а не по порядку поступления.
-    pub native_actions: VecDeque<NativeActionTracking>
+    pub native_actions: VecDeque<NativeActionTracking>,
+    /// Последний terminal outcome прямого действия (таймаут, offline,
+    /// смена authority). Позднее подтверждение его не переписывает.
+    pub native_action_outcome: Option<String>,
 }
 
 /// Прогнозируемый target_click не может быть больше подтверждённого
@@ -1018,6 +1025,7 @@ impl ShowCoordinator {
                 .sha256
                 .eq_ignore_ascii_case(&observation.material_sha256)
             || observation.generation < active.local_engine_generation
+            || observation.authority_epoch != self.authority_epoch
         {
             return;
         }
@@ -1081,6 +1089,7 @@ impl ShowCoordinator {
             phase: active.local_engine_phase,
             engine_error: active.local_engine_error.clone(),
             authority,
+            authority_epoch: self.authority_epoch,
             target_origin: active.target_origin,
             desired,
             target_changed_at: active.target_changed_at,
@@ -1098,9 +1107,11 @@ impl ShowCoordinator {
                         }
                     },
                     requested_at: tracking.since,
+                    deadline: tracking.deadline,
                 })
                 .collect(),
             pending_capacity: MAX_NATIVE_ACTIONS,
+            last_operation_outcome: active.native_action_outcome.clone(),
             animation_step: (active.target_click, active.target_click_count),
             intent_seq: active.intent_seq,
             revision,
@@ -1312,6 +1323,7 @@ impl ShowCoordinator {
         let had_appointment = self.chairman_appointment.take().is_some();
         if had_transfer || had_chairman || had_appointment {
             self.chairman_intent_seq = self.chairman_intent_seq.saturating_add(1).max(1);
+            self.cancel_native_actions(reason, None);
         }
         self.revoke_authority(reason);
     }
@@ -1629,6 +1641,7 @@ impl ShowCoordinator {
     }
 
     fn activate_chairman(&mut self, transfer: &ChairmanTransfer, last_sequence: u64) {
+        self.cancel_native_actions("chairman authority activated", None);
         self.chairman = Some(ChairmanAuthority {
             agent_id: transfer.candidate.clone(),
             session_id: transfer.session_id,
@@ -1998,6 +2011,13 @@ impl ShowCoordinator {
 
     /// Текущая авторизованная сессия Agent из реестра Controller.
     pub fn authorize_session(&mut self, agent_id: &str, session_id: u64) {
+        let session_changed = self
+            .authorized
+            .get(agent_id)
+            .is_some_and(|previous| *previous != session_id);
+        if session_changed {
+            self.cancel_native_actions("session changed", Some(agent_id));
+        }
         self.authorized.insert(agent_id.to_string(), session_id);
         let authority_changed = self.chairman.as_ref().is_some_and(|chairman| {
             chairman.agent_id == agent_id && chairman.session_id != session_id
@@ -2234,6 +2254,13 @@ impl ShowCoordinator {
         self.revoke_authority("материал или мероприятие изменены");
         self.chairman_appointment = preserve.clone();
         if let Some(old) = self.active.take() {
+            if !old.native_actions.is_empty() {
+                crate::jlog!(
+                    "[ShowCoordinator] NATIVE_NAV_ACTION_CANCELLED reason=group_replacement group={} pending={} action_repeated=false",
+                    old.group_id,
+                    old.native_actions.len()
+                );
+            }
             for (agent_id, mut participant) in old.participants {
                 // Open восстановления уже отправлен, но Agent ещё не подтвердил
                 // Shown. При завершении/замене мероприятия его нужно закрыть,
@@ -2311,7 +2338,8 @@ impl ShowCoordinator {
             operator_observed: None,
             operator_observed_at: None,
             video_seek: None,
-            native_actions: VecDeque::new()
+            native_actions: VecDeque::new(),
+            native_action_outcome: None,
         });
         if let Some(agent_id) = preserve {
             let kind = self
@@ -4979,8 +5007,10 @@ impl ShowCoordinator {
             baseline_slide,
             baseline_click,
             since: now,
+            deadline: now + NATIVE_ACTION_CONFIRM_TIMEOUT,
             intent_seq: active.intent_seq,
         });
+        active.native_action_outcome = None;
         if skipped > 0 {
             plan.notice = Some(format!(
                 "Прямое Native-действие пропущено для {skipped} участников без подтверждённой готовности или capability"
@@ -5908,6 +5938,19 @@ impl ShowCoordinator {
             return plan;
         }
         let tracking = active.native_actions[tracking_index].clone();
+        if now >= tracking.deadline {
+            active.native_actions.remove(tracking_index);
+            active.native_action_outcome = Some(format!(
+                "NativeAction {:?} operation={} agent={agent_id} не подтверждено; результат неизвестен",
+                tracking.action, tracking.operation_id
+            ));
+            crate::jlog!(
+                "[ShowCoordinator] NATIVE_NAV_ACTION_LATE_CONFIRMATION_IGNORED action={:?} operation={} authority={agent_id}",
+                tracking.action,
+                tracking.operation_id
+            );
+            return plan;
+        }
         let Some(participant) = active.participants.get(agent_id) else { return plan };
         if participant.session_id != status.session_id
             || status.show_id != participant.show_id
@@ -7103,6 +7146,7 @@ impl ShowCoordinator {
     }
 
     pub fn on_offline(&mut self, agent_id: &str, session_id: u64) {
+        self.cancel_native_actions("agent offline", Some(agent_id));
         let authority = self.chairman.as_ref().is_some_and(|chairman| {
             chairman.agent_id == agent_id && chairman.session_id == session_id
         });
@@ -7163,6 +7207,65 @@ impl ShowCoordinator {
         }
         if let Some(seek) = active.video_seek.as_mut() {
             seek.expire(now);
+        }
+        self.expire_native_actions(now);
+    }
+
+    fn expire_native_actions(&mut self, now: Instant) {
+        let Some(active) = self.active.as_mut() else { return };
+        let expired: Vec<_> = active
+            .native_actions
+            .iter()
+            .filter(|tracking| now >= tracking.deadline)
+            .map(|tracking| {
+                (
+                    tracking.action,
+                    tracking.operation_id,
+                    tracking.authority_agent.clone(),
+                    tracking.deadline,
+                )
+            })
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        active
+            .native_actions
+            .retain(|tracking| now < tracking.deadline);
+        for (action, operation_id, authority_agent, deadline) in &expired {
+            let waited_ms = now.saturating_duration_since(*deadline).as_millis();
+            active.native_action_outcome = Some(format!(
+                "NativeAction {action:?} operation={operation_id} agent={authority_agent} не подтверждено; результат неизвестен"
+            ));
+            crate::jlog!(
+                "[ShowCoordinator] NATIVE_NAV_ACTION_EXPIRED action={action:?} operation={operation_id} authority={authority_agent} waited_past_deadline_ms={waited_ms} action_repeated=false"
+            );
+        }
+    }
+
+    /// Отменить ожидания, которые больше не могут быть подтверждены
+    /// (offline/reconnect/authority change). Само действие не повторяется.
+    fn cancel_native_actions(&mut self, reason: &str, agent_id: Option<&str>) {
+        let Some(active) = self.active.as_mut() else { return };
+        let cancelled: Vec<_> = active
+            .native_actions
+            .iter()
+            .filter(|tracking| agent_id.is_none_or(|id| tracking.authority_agent == id))
+            .map(|tracking| (tracking.action, tracking.operation_id, tracking.authority_agent.clone()))
+            .collect();
+        if cancelled.is_empty() {
+            return;
+        }
+        active.native_actions.retain(|tracking| {
+            !agent_id.is_none_or(|id| tracking.authority_agent == id)
+        });
+        for (action, operation_id, authority_agent) in &cancelled {
+            active.native_action_outcome = Some(format!(
+                "NativeAction {action:?} operation={operation_id} agent={authority_agent} отменено: {reason}"
+            ));
+            crate::jlog!(
+                "[ShowCoordinator] NATIVE_NAV_ACTION_CANCELLED action={action:?} operation={operation_id} authority={authority_agent} reason={reason}"
+            );
         }
     }
 

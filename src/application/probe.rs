@@ -836,6 +836,28 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         {
             return Err("новый generation подготовки не применился".into());
         }
+        let ready_revision = handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .map(|material| material.revision)
+            .unwrap_or(0);
+        let _ = handle.submit(AppCommand::Material(MaterialCommand::PreparationFinished {
+            id: ids[1],
+            generation: retry_generation.saturating_add(1),
+            result: Ok((Some(image_path.clone()), 1)),
+            linked: Vec::new(),
+        }));
+        if handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .is_none_or(|material| {
+                material.status != PreparationStatus::Ready || material.revision != ready_revision
+            })
+        {
+            return Err("повторный terminal result подготовки применился второй раз".into());
+        }
         // IdentityObserved старого поколения не восстанавливает SHA-256
         // предыдущей подготовки после Retry.
         let current_hash_generation = handle
@@ -1633,6 +1655,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         // Operator authority: локальный движок сообщает фактическую позицию,
         // а запоздалое подтверждение Agent не имеет права вернуть target назад.
+        let operator_epoch = handle.snapshot().show.playback.authority_epoch;
         match handle.submit(AppCommand::Show(ShowCommand::LocalEngine(
             crate::application::playback::LocalEngineObservation {
                 group_id: 4242,
@@ -1645,12 +1668,17 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     click: Some(0),
                     click_count: Some(1),
                 }),
+                authority_epoch: operator_epoch,
             },
         ))) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("LocalEngine observation: {other:?}")),
         }
         match handle.submit(AppCommand::Show(ShowCommand::LocalNativeObservation {
+            group_id: 4242,
+            material_sha256: "c".repeat(64),
+            engine_generation: 7,
+            authority_epoch: operator_epoch,
             slide: 2,
             click: Some(0),
             click_count: Some(1),
@@ -1718,6 +1746,10 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .map(|operation| operation.operation_id)
             .ok_or_else(|| "NativeAction не оставил pending operation".to_string())?;
         match handle.submit(AppCommand::Show(ShowCommand::LocalNativeObservation {
+            group_id: 4242,
+            material_sha256: "c".repeat(64),
+            engine_generation: 7,
+            authority_epoch: operator_epoch,
             slide: 3,
             click: Some(0),
             click_count: Some(1),
@@ -1929,6 +1961,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             }
             if operation.kind.label().is_empty()
                 || operation.requested_at.elapsed() > Duration::from_secs(60)
+                || operation.deadline <= operation.requested_at
             {
                 return Err("NativeAction pending metadata повреждена".into());
             }
@@ -2103,44 +2136,23 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 return Err("pending navigation кандидата не завершилась".into());
             }
         }
-        let pending_to_clear = handle.snapshot().show.playback.pending.clone();
-        for (index, operation) in pending_to_clear.iter().enumerate() {
-            let status = crate::fleet::protocol::PresentationStatus {
-                session_id: 11,
-                operation_id: operation.operation_id,
-                show_id: 1011,
-                phase: crate::fleet::protocol::PresentationPhase::Shown,
-                file: Some(crate::fleet::protocol::FileMeta {
-                    sha256: "c".repeat(64),
-                    size: std::fs::metadata(&material_path)
-                        .map(|meta| meta.len())
-                        .unwrap_or(0),
-                    name: "runtime-probe.pptx".into(),
-                }),
-                error: None,
-                focus: crate::fleet::protocol::PresentationFocus::Confirmed,
-                confirmed: true,
-                current_slide: Some(3),
-                total_slides: Some(3),
-                click_index: Some(0),
-                click_count: Some(1),
-                media: None,
-                state_seq: 32 + index as u64,
-                display_mode: DisplayMode::Native,
-                video: None,
-            };
-            cap_event_tx
-                .send(crate::fleet::FleetEvent::PresentationState {
-                    agent_id: "runtime-a".into(),
-                    status,
-                })
-                .map_err(|error| format!("drain native action: {error}"))?;
-        }
-        handle.fleet_wake().wake();
-        if !wait_until(Duration::from_secs(2), || {
+        // Ни одно подтверждение не приходит: Application Scheduler обязан
+        // освободить очередь по deadline, не повторяя действие.
+        if !wait_until(Duration::from_secs(7), || {
             handle.snapshot().show.playback.pending.is_empty()
         }) {
-            return Err("не удалось завершить pending NativeAction перед chairman".into());
+            return Err("NativeAction deadline не освободил очередь".into());
+        }
+        let expired = handle.snapshot().show.playback.clone();
+        if expired.desired.slide != Some(3) {
+            return Err("истечение NativeAction изменило desired position".into());
+        }
+        if expired
+            .last_operation_outcome
+            .as_deref()
+            .is_none_or(|outcome| !outcome.contains("не подтверждено"))
+        {
+            return Err("у истёкшей NativeAction нет terminal outcome".into());
         }
         // Chairman authority: явная передача, законная команда, возврат
         // оператору и запоздалое действие старого authority.
@@ -2247,6 +2259,76 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }) {
             return Err("запоздалое действие старого chairman изменило цель".into());
         }
+        // Старое локальное наблюдение не применяется после смены authority
+        // или engine generation.
+        let current_epoch = handle.snapshot().show.playback.authority_epoch;
+        for (generation, epoch) in [(7u64, old_epoch), (6u64, current_epoch)] {
+            match handle.submit(AppCommand::Show(ShowCommand::LocalNativeObservation {
+                group_id: 4242,
+                material_sha256: "c".repeat(64),
+                engine_generation: generation,
+                authority_epoch: epoch,
+                slide: 1,
+                click: Some(0),
+                click_count: Some(1),
+            })) {
+                CommandReply::Rejected(_) => {}
+                other => {
+                    return Err(format!(
+                        "устаревшее local observation не отклонено gen={generation} epoch={epoch}: {other:?}"
+                    ))
+                }
+            }
+        }
+        // Disconnect при ожидающем NativeAction: операция не остаётся
+        // бесконечно pending и получает terminal outcome.
+        match handle.submit(AppCommand::Show(ShowCommand::NativeAction(
+            crate::fleet::protocol::NativeAction::Next,
+        ))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("disconnect NativeAction: {other:?}")),
+        }
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::AgentOffline {
+                agent_id: "runtime-a".into(),
+                session_id: 11,
+                error: "probe disconnect".into(),
+            })
+            .map_err(|error| format!("probe AgentOffline: {error}"))?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            snapshot.show.playback.pending.is_empty()
+                && snapshot
+                    .show
+                    .playback
+                    .last_operation_outcome
+                    .as_deref()
+                    .is_some_and(|outcome| outcome.contains("отменено"))
+        }) {
+            return Err("AgentOffline не завершил ожидающую NativeAction".into());
+        }
+        // Повторное подключение возвращает Online-запись registry, но не
+        // resurrects отменённую операцию.
+        cap_event_tx
+            .send(crate::fleet::FleetEvent::AgentUpsert(probe_agent_record(
+                "runtime-a", 11, true,
+            )))
+            .map_err(|error| format!("probe reconnect upsert: {error}"))?;
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            handle
+                .snapshot()
+                .fleet
+                .registry
+                .get("runtime-a")
+                .is_some_and(|record| {
+                    record.state == crate::fleet::registry::AgentConnectionState::Online
+                        && record.session_id == 11
+                })
+        }) {
+            return Err("reconnect registry не восстановил runtime-a".into());
+        }
         // Замена группы: Close предыдущих участников не должен маскировать
         // неуспешные Open новой группы.
         let replace_seeds: Vec<_> = seeds
@@ -2301,6 +2383,22 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             !caps.video_seek || !caps.animation_sync || !caps.native_action
         }) {
             return Err("повторный Start без reconnect сбросил capabilities".into());
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::LocalNativeObservation {
+            group_id: 4242,
+            material_sha256: "c".repeat(64),
+            engine_generation: 9,
+            authority_epoch: replaced.show.playback.authority_epoch,
+            slide: 2,
+            click: Some(0),
+            click_count: Some(1),
+        })) {
+            CommandReply::Rejected(_) => {}
+            other => {
+                return Err(format!(
+                    "наблюдение прежней группы не отклонено после Start B: {other:?}"
+                ))
+            }
         }
         match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
@@ -2438,6 +2536,69 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("fallback ForceFinish: {other:?}")),
+        }
+        // Start A → Close → Start B: поздний Start не должен вернуть A или
+        // закрыть B. Команды применяются в порядке поступления.
+        let sequence_modes = std::collections::BTreeMap::from([
+            ("sequence-a".into(), DisplayMode::Native),
+            ("sequence-b".into(), DisplayMode::Native),
+        ]);
+        let sequence_seeds = |base: u64| {
+            vec![
+                crate::show_coordinator::ParticipantSeed {
+                    agent_id: "sequence-a".into(),
+                    session_id: base,
+                    show_id: base + 1000,
+                    slide_sync: true,
+                    chairman_control: false,
+                    raster_show: false,
+                    chairman_ack: false,
+                },
+                crate::show_coordinator::ParticipantSeed {
+                    agent_id: "sequence-b".into(),
+                    session_id: base + 1,
+                    show_id: base + 1001,
+                    slide_sync: true,
+                    chairman_control: false,
+                    raster_show: false,
+                    chairman_ack: false,
+                },
+            ]
+        };
+        match handle.submit(AppCommand::Show(ShowCommand::Start {
+            group_id: 4301,
+            material_id,
+            seeds: sequence_seeds(51),
+            modes: sequence_modes.clone(),
+            recovery_hint: None,
+        })) {
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Start A: {other:?}")),
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Close A: {other:?}")),
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::Start {
+            group_id: 4302,
+            material_id,
+            seeds: sequence_seeds(61),
+            modes: sequence_modes,
+            recovery_hint: None,
+        })) {
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Start B: {other:?}")),
+        }
+        let sequenced = handle.snapshot();
+        if sequenced.show.group_id != 4302 || sequenced.show.closing {
+            return Err(format!(
+                "Start A → Close → Start B дал group={} closing={}",
+                sequenced.show.group_id, sequenced.show.closing
+            ));
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            other => return Err(format!("sequenced ForceFinish: {other:?}")),
         }
         match handle.submit(AppCommand::Event(
             crate::application::material_runtime::EventCommand::Close,

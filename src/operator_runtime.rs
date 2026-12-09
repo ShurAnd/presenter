@@ -19,6 +19,9 @@ const OPERATOR_PPT_MAX_NO_PROGRESS: u8 = 3;
 const OPERATOR_PPT_MAX_CORRECTIONS: u32 = 12;
 const OPERATOR_PPT_CORRECTION_BUDGET: Duration = Duration::from_secs(12);
 const OPERATOR_MAX_SEQUENCE: usize = 32;
+/// Отдельная очередь фактического исполнения NativeAction локальным COM
+/// worker. Несколько быстрых действий не перезаписывают одно Option.
+const OPERATOR_MAX_NATIVE_INFLIGHT: usize = 32;
 const OPERATOR_VISIBILITY_RETRY: Duration = Duration::from_millis(400);
 const OPERATOR_VISIBILITY_MAX_BACKOFF: Duration = Duration::from_secs(8);
 const OPERATOR_VISIBILITY_MAX_FAILURES: u32 = 6;
@@ -184,6 +187,7 @@ struct PendingOperatorIntent {
     group_id: u64,
     sha256: String,
     ppt_gen: u64,
+    authority_epoch: u64,
     /// Групповая цель на момент появления самостоятельного действия.
     group_target: (u32, Option<i32>),
     slide: u32,
@@ -236,8 +240,10 @@ struct OperatorPpt {
     /// Позиция, для которой уже отправлено локальное намерение. Повторные
     /// Click/Pos того же положения не создают циклическую групповую команду.
     intent_sent_for: Option<(u32, Option<i32>)>,
-    /// 6.6.4: подтверждение прямого Native-действия текущего runtime.
-    native_action_inflight: Option<(u64, ppt::NavAction)>,
+    /// 6.6.4: подтверждения прямых Native-действий текущего runtime.
+    /// Ограниченная FIFO, чтобы быстрые Next/Previous не перезаписывали
+    /// единственный Option.
+    native_action_inflight: VecDeque<(u64, ppt::NavAction)>,
 }
 
 pub(crate) struct OperatorPdf {
@@ -313,6 +319,7 @@ struct PublishedEngine {
     kind: crate::application::playback::EngineKind,
     phase: crate::application::playback::PlaybackPhase,
     position: Option<crate::application::playback::PlaybackPosition>,
+    authority_epoch: u64,
 }
 
 /// Принятая runtime, но ещё не подтверждённая LocalOperatorClick. Пока
@@ -326,6 +333,7 @@ pub(crate) struct PendingLocalOperatorClick {
     /// Authority, при которой было отправлено локальное намерение. Смена
     /// Chairman/Operator делает ожидание неактуальным.
     authority: crate::show_coordinator::ControlSource,
+    authority_epoch: u64,
     ppt_gen: u64,
     slide: u32,
     click: i32,
@@ -1443,7 +1451,7 @@ impl App {
             blocked_notice_at: None,
             blocked_position: None,
             intent_sent_for: None,
-        native_action_inflight: None,
+            native_action_inflight: VecDeque::new(),
         });
         Ok(())
     }
@@ -2164,6 +2172,7 @@ impl App {
             kind,
             phase,
             position: if phase == PlaybackPhase::Active { position } else { None },
+            authority_epoch: self.show.playback.authority_epoch,
         };
         let published = PublishedEngine {
             group_id: observation.group_id,
@@ -2172,6 +2181,7 @@ impl App {
             kind: observation.kind,
             phase: observation.phase,
             position: observation.position,
+            authority_epoch: observation.authority_epoch,
         };
         if self.operator_runtime.published_engine.as_ref() == Some(&published) {
             return;
@@ -2209,6 +2219,7 @@ impl App {
             return;
         }
         let same_group = self.show.control_source() == pending.authority
+            && self.show.playback.authority_epoch == pending.authority_epoch
             && self.show.active().is_some_and(|active| {
                 active.group_id == pending.group_id
                     && active
@@ -3099,6 +3110,15 @@ impl App {
         ) {
             return false;
         }
+        if self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {
+            ppt.native_action_inflight.len() >= OPERATOR_MAX_NATIVE_INFLIGHT
+        }) {
+            self.operator_runtime.nav_problem = Some("Очередь прямых действий заполнена");
+            jlog!(
+                "[OperatorRuntime] NATIVE_NAV_SEQUENCE_OVERFLOW limit={OPERATOR_MAX_NATIVE_INFLIGHT}"
+            );
+            return false;
+        }
         let telemetry_seq = self.operator_runtime.last_telemetry_seq;
         let action_started = Instant::now();
         let wait_baseline = self.operator_runtime.ppt.as_ref().and_then(|ppt| {
@@ -3129,7 +3149,7 @@ impl App {
             ppt.corrections = 0;
             ppt.suppressed = None;
             ppt.suppress_until = now + OPERATOR_PPT_ECHO;
-            ppt.native_action_inflight = Some((request_id, action));
+            ppt.native_action_inflight.push_back((request_id, action));
             (ppt.gen, request_id)
         };
         self.operator_runtime.standalone_pending.clear();
@@ -3150,7 +3170,9 @@ impl App {
             }
             Err(error) => {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
-                    ppt.native_action_inflight = None;
+                    if ppt.native_action_inflight.back() == Some(&(request_id, action)) {
+                        ppt.native_action_inflight.pop_back();
+                    }
                 }
                 self.operator_runtime.native_action_wait_seq = None;
                 self.operator_runtime.native_action_wait_baseline = None;
@@ -3524,6 +3546,7 @@ impl App {
         // блокируются: проверяются group_id и SHA-256 материала.
         if self.pending_local_operator_click.as_ref().is_some_and(|pending| {
             pending.authority == self.show.control_source()
+                && pending.authority_epoch == self.show.playback.authority_epoch
                 && pending.group_id == active.group_id
                 && pending.sha256.eq_ignore_ascii_case(&active.material.sha256)
         }) {
@@ -3545,12 +3568,24 @@ impl App {
                         != crate::application::playback::PlaybackPhase::Active
                         && active.playback.operator_observed.is_none()
                 }
-                // Явные команды оператора, Chairman, Restore и Synchronize
-                // должны доходить до локального движка.
+                // Chairman, Restore и Synchronize всегда являются внешней
+                // авторитетной коррекцией.
                 crate::application::playback::TargetOrigin::Chairman
                 | crate::application::playback::TargetOrigin::Recovery
-                | crate::application::playback::TargetOrigin::Synchronization
-                | crate::application::playback::TargetOrigin::OperatorCommand => true,
+                | crate::application::playback::TargetOrigin::Synchronization => true,
+                // Явная команда оператора доходит до движка только если она
+                // новее последнего локального наблюдения. Иначе старый target
+                // после исчерпания очереди снова откатил бы PowerPoint.
+                crate::application::playback::TargetOrigin::OperatorCommand => {
+                    match (
+                        active.playback.target_changed_at,
+                        active.playback.operator_observed_at,
+                    ) {
+                        (_, None) => true,
+                        (None, Some(_)) => false,
+                        (Some(target_at), Some(observed_at)) => target_at > observed_at,
+                    }
+                }
             };
             if !follow_allowed {
                 return;
@@ -3806,12 +3841,17 @@ impl App {
         } = event
         {
             let matches = self.operator_runtime.ppt.as_mut().is_some_and(|ppt| {
-                if ppt.native_action_inflight == Some((*request_id, *action)) {
-                    ppt.native_action_inflight = None;
-                    true
-                } else {
-                    false
-                }
+                let Some(index) = ppt
+                    .native_action_inflight
+                    .iter()
+                    .position(|(id, queued_action)| {
+                        *id == *request_id && *queued_action == *action
+                    })
+                else {
+                    return false;
+                };
+                ppt.native_action_inflight.remove(index);
+                true
             });
             if matches {
                 match result {
@@ -4433,6 +4473,7 @@ impl App {
             .show
             .control_source()
             != crate::show_coordinator::ControlSource::Operator;
+        let authority_epoch = self.show.playback.authority_epoch;
         let follow_error = self.operator_runtime.error.is_some();
         let state_allows_intent = matches!(
             self.operator_runtime.state,
@@ -4521,6 +4562,7 @@ impl App {
                             .map(|active| active.material.sha256.clone())
                             .unwrap_or_default(),
                         ppt_gen: ppt.gen,
+                        authority_epoch,
                         group_target: group_target.unwrap_or((0, None)),
                         slide,
                         click,
@@ -4584,7 +4626,10 @@ impl App {
         let Some(active) = self.show.active() else {
             return;
         };
-        if active.kind != Some(MaterialKind::PowerPoint) {
+        if active.kind != Some(MaterialKind::PowerPoint)
+            || self.show.control_source()
+                != crate::show_coordinator::ControlSource::Operator
+        {
             return;
         }
         if self.operator_runtime.material.as_ref().is_none_or(|material| {
@@ -4593,8 +4638,20 @@ impl App {
         }) {
             return;
         }
+        let group_id = active.group_id;
+        let material_sha256 = active.material.sha256.clone();
+        let authority_epoch = active.playback.authority_epoch;
+        let engine_generation = self
+            .operator_runtime
+            .ppt
+            .as_ref()
+            .map_or(0, |ppt| ppt.gen);
         match self.submit_show(
             crate::application::commands::ShowCommand::LocalNativeObservation {
+                group_id,
+                material_sha256,
+                engine_generation,
+                authority_epoch,
                 slide,
                 click,
                 click_count,
@@ -4730,6 +4787,10 @@ impl App {
         }
         match self.submit_show(
             crate::application::commands::ShowCommand::LocalOperatorClick {
+                group_id: intent.group_id,
+                material_sha256: intent.sha256.clone(),
+                engine_generation: intent.ppt_gen,
+                authority_epoch: intent.authority_epoch,
                 slide: intent.slide,
                 click: intent.click,
                 click_count: intent.click_count,
@@ -4767,6 +4828,7 @@ impl App {
                     group_id: intent.group_id,
                     sha256: intent.sha256.clone(),
                     authority: self.show.control_source(),
+                    authority_epoch: intent.authority_epoch,
                     ppt_gen: intent.ppt_gen,
                     slide: intent.slide,
                     click: intent.click,

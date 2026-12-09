@@ -181,6 +181,10 @@ pub(crate) enum ShowCommand {
         selected: bool,
     },
     LocalNativeObservation {
+        group_id: u64,
+        material_sha256: String,
+        engine_generation: u64,
+        authority_epoch: u64,
         slide: u32,
         click: Option<i32>,
         click_count: Option<i32>,
@@ -189,6 +193,10 @@ pub(crate) enum ShowCommand {
     /// generation, фаза и позиция. Не является командой движку.
     LocalEngine(crate::application::playback::LocalEngineObservation),
     LocalOperatorClick {
+        group_id: u64,
+        material_sha256: String,
+        engine_generation: u64,
+        authority_epoch: u64,
         slide: u32,
         click: i32,
         click_count: Option<i32>,

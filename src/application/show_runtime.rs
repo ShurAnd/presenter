@@ -828,14 +828,58 @@ impl ShowRuntime {
         self.service.request_display_mode(agent_id, mode, now)
     }
 
+    fn local_observation_current(
+        &self,
+        group_id: u64,
+        material_sha256: &str,
+        engine_generation: u64,
+        authority_epoch: u64,
+    ) -> Result<(), String> {
+        let snapshot = self.service.snapshot();
+        if snapshot.control_source != crate::show_coordinator::ControlSource::Operator {
+            return Err("локальное наблюдение оператора при чужом authority".into());
+        }
+        let active = snapshot
+            .active()
+            .ok_or("нет активной группы показа")?;
+        if active.group_id != group_id {
+            return Err("локальное наблюдение относится к прежней группе".into());
+        }
+        if !active
+            .material
+            .sha256
+            .eq_ignore_ascii_case(material_sha256)
+        {
+            return Err("локальное наблюдение относится к прежнему материалу".into());
+        }
+        if snapshot.playback.authority_epoch != authority_epoch {
+            return Err("локальное наблюдение относится к прежнему authority".into());
+        }
+        let expected_generation = snapshot.playback.engine_generation.0;
+        if expected_generation != 0 && expected_generation != engine_generation {
+            return Err("локальное наблюдение относится к прежнему engine generation".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn local_observation(
         &mut self,
+        group_id: u64,
+        material_sha256: &str,
+        engine_generation: u64,
+        authority_epoch: u64,
         slide: u32,
         click: Option<i32>,
         count: Option<i32>,
         now: Instant,
         registry: &AgentRegistry,
     ) -> Result<NavigationPlan, String> {
+        self.local_observation_current(
+            group_id,
+            material_sha256,
+            engine_generation,
+            authority_epoch,
+        )?;
         let mut next = || next_presentation_id();
         let plan = self
             .service
@@ -846,14 +890,26 @@ impl ShowRuntime {
 
     pub(crate) fn local_click(
         &mut self,
+        group_id: u64,
+        material_sha256: &str,
+        engine_generation: u64,
+        authority_epoch: u64,
         number: u32,
         click: i32,
         count: Option<i32>,
         now: Instant,
         registry: &AgentRegistry,
     ) -> Result<NavigationPlan, String> {
+        self.local_observation_current(
+            group_id,
+            material_sha256,
+            engine_generation,
+            authority_epoch,
+        )?;
         let mut next = || next_presentation_id();
-        let plan = self.service.local_operator_click(number, click, count, now, &mut next)?;
+        let plan = self
+            .service
+            .local_operator_click(number, click, count, now, &mut next)?;
         self.dispatch_plan(plan.clone(), registry, now, &mut next);
         Ok(plan)
     }

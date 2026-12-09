@@ -113,6 +113,9 @@ pub struct ControllerUi {
     pub replace_identity_armed: bool,
     /// Менеджер автоматической передачи материалов (этап 3).
     pub sync: Option<sync::Handle>,
+    /// Hash generation, зафиксированная в момент запуска sync-набора.
+    /// Результат старого sync не может получить новую generation задним числом.
+    pub sync_material_generations: HashMap<String, u64>,
     /// Остановленные менеджеры, ещё завершающие worker-потоки.
     pub sync_closing: Vec<Arc<AtomicBool>>,
     /// Последнее фактическое состояние PowerPoint по AgentId.
@@ -192,6 +195,7 @@ impl Default for ControllerUi {
             control_pending: HashSet::new(),
             replace_identity_armed: false,
             sync: None,
+            sync_material_generations: HashMap::new(),
             sync_closing: Vec::new(),
             presentations: HashMap::new(),
             pending_presentations: HashMap::new(),

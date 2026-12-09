@@ -31,6 +31,9 @@ use super::show_runtime::ShowRuntime;
 use super::snapshot::{ApplicationSnapshot, RuntimeMetrics, ShutdownReport};
 
 const INPUT_CAPACITY: usize = 256;
+/// Отдельный резерв доставки terminal/observation результатов материалов.
+/// GUI-команды не могут вытеснить terminal result из этого канала.
+const MATERIAL_RESULT_CAPACITY: usize = 128;
 const EVENT_CAPACITY: usize = 512;
 const EFFECT_CAPACITY: usize = 64;
 const COMMAND_HISTORY_CAPACITY: usize = 256;
@@ -113,6 +116,7 @@ impl FleetWake {
 pub(crate) struct ApplicationHandle {
     instance_id: u64,
     tx: SyncSender<RuntimeInput>,
+    material_tx: SyncSender<RuntimeInput>,
     events: Receiver<ApplicationEvent>,
     fleet_events: Receiver<FleetForward>,
     platform_effects: Receiver<PlatformEffect>,
@@ -152,6 +156,7 @@ impl ApplicationHandle {
             recovery.view(),
         ))));
         let (tx, rx) = sync_channel(INPUT_CAPACITY);
+        let (material_tx, material_rx) = sync_channel(MATERIAL_RESULT_CAPACITY);
         let (event_tx, events) = sync_channel(EVENT_CAPACITY);
         let (effect_tx, platform_effects) = sync_channel(EFFECT_CAPACITY);
         let (material_effect_tx, material_effects) = sync_channel(EFFECT_CAPACITY);
@@ -173,6 +178,7 @@ impl ApplicationHandle {
                     fleet,
                     thread_snapshot,
                     rx,
+                    material_rx,
                     event_tx,
                     effect_tx,
                     material_effect_tx,
@@ -196,6 +202,7 @@ impl ApplicationHandle {
         Self {
             instance_id,
             tx,
+            material_tx,
             events,
             fleet_events,
             platform_effects,
@@ -305,6 +312,41 @@ impl ApplicationHandle {
     }
     /// Send+Sync-пробуждение для callback сетевого worker. Сеть уже работает
     /// в своём worker; это только ускоряет прикладной loop.
+    /// Доставить terminal/observation материала по отдельному резервному
+    /// каналу. Обычные GUI-команды не могут занять это место.
+    pub(crate) fn try_submit_material_result(
+        &self,
+        command: AppCommand,
+    ) -> Result<CommandId, (AppError, AppCommand)> {
+        if self.done.load(Ordering::SeqCst) {
+            return Err((AppError::stopped(), command));
+        }
+        if self.stop.load(Ordering::SeqCst) {
+            return Err((AppError::shutting_down(), command));
+        }
+        let id = CommandId(self.next_command.fetch_add(1, Ordering::SeqCst));
+        let (reply_tx, _reply_rx) = sync_channel(1);
+        match self.material_tx.try_send(RuntimeInput::Command {
+            id,
+            command,
+            reply: reply_tx,
+        }) {
+            Ok(()) => {
+                let _ = self.tx.try_send(RuntimeInput::Wake);
+                Ok(id)
+            }
+            Err(TrySendError::Full(RuntimeInput::Command { command, .. })) => {
+                Err((AppError::busy(), command))
+            }
+            Err(TrySendError::Disconnected(RuntimeInput::Command { command, .. })) => {
+                Err((AppError::stopped(), command))
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                unreachable!("material result always sends a Command")
+            }
+        }
+    }
+
     pub(crate) fn fleet_wake(&self) -> FleetWake {
         FleetWake { tx: self.tx.clone(), stop: self.stop.clone() }
     }
@@ -543,6 +585,7 @@ fn run_runtime(
     fleet: FleetService,
     snapshot_cell: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     input: Receiver<RuntimeInput>,
+    material_input: Receiver<RuntimeInput>,
     events: SyncSender<ApplicationEvent>,
     effects: SyncSender<PlatformEffect>,
     material_effects: SyncSender<MaterialEffect>,
@@ -580,7 +623,18 @@ fn run_runtime(
         let mut immediate = false;
         let timeout = scheduler.wait_timeout(now, IDLE_WAIT);
         let mut processed = 0usize;
-        match input.recv_timeout(timeout) {
+        // Terminal/observation материалов имеет приоритет и отдельный резерв
+        // канала: GUI-команды не могут занять это место.
+        while !stop.load(Ordering::SeqCst) && processed < MAX_INPUTS_PER_ITERATION {
+            match material_input.try_recv() {
+                Ok(message) => {
+                    processed += 1;
+                    handle_input(message, &mut runtime, &events, &wake, &snapshot_cell, &stop);
+                }
+                Err(_) => break,
+            }
+        }
+        match input.recv_timeout(if processed > 0 { Duration::ZERO } else { timeout }) {
             Ok(message) => {
                 processed += 1;
                 handle_input(message, &mut runtime, &events, &wake, &snapshot_cell, &stop);
@@ -725,6 +779,11 @@ fn run_runtime(
         }
     }
 
+    // Terminal results, уже доставленные в резервный канал, применяются до
+    // финального сохранения материалов. Это не запускает worker повторно.
+    while let Ok(message) = material_input.try_recv() {
+        handle_input(message, &mut runtime, &events, &wake, &snapshot_cell, &stop);
+    }
     runtime.shutting_down = true;
     let cancelled_commands = cancel_pending_commands(&input, &mut runtime);
     let unflushed_forward_events = runtime.fleet.pending_len();
@@ -1154,24 +1213,46 @@ fn handle_show_command(
             CommandReply::Accepted { operation: None }
         }
         ShowCommand::LocalNativeObservation {
+            group_id,
+            material_sha256,
+            engine_generation,
+            authority_epoch,
             slide,
             click,
             click_count,
-        } => match runtime
-            .show
-            .local_observation(slide, click, click_count, now, &registry)
-        {
+        } => match runtime.show.local_observation(
+            group_id,
+            &material_sha256,
+            engine_generation,
+            authority_epoch,
+            slide,
+            click,
+            click_count,
+            now,
+            &registry,
+        ) {
             Ok(_) => CommandReply::Accepted { operation: None },
             Err(error) => reject(error),
         },
         ShowCommand::LocalOperatorClick {
+            group_id,
+            material_sha256,
+            engine_generation,
+            authority_epoch,
             slide,
             click,
             click_count,
-        } => match runtime
-            .show
-            .local_click(slide, click, click_count, now, &registry)
-        {
+        } => match runtime.show.local_click(
+            group_id,
+            &material_sha256,
+            engine_generation,
+            authority_epoch,
+            slide,
+            click,
+            click_count,
+            now,
+            &registry,
+        ) {
             Ok(_) => CommandReply::Accepted { operation: None },
             Err(error) => reject(error),
         },

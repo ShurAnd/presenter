@@ -32,7 +32,7 @@ use super::*;
             blocked_notice_at: None,
             blocked_position: None,
             intent_sent_for: None,
-        native_action_inflight: None,
+            native_action_inflight: VecDeque::new(),
         }
     }
 
