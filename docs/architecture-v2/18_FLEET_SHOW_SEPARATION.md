@@ -11,7 +11,7 @@ GUI-наблюдения; полный перенос материалов — �
 PowerPoint/Fleet, реальный WSS/TLS и несколько физических Agent — **PENDING**.
 
 Исходный HEAD пакета: `8a97bab5c1eb91b13d050ce101a437cc5a5d2ac8`.
-Итоговый HEAD кода 5.3.4: `18c8c92`.
+Итоговый HEAD кода 5.3.4: `2765715`.
 
 Коммиты 5.3.4:
 
@@ -23,7 +23,8 @@ PowerPoint/Fleet, реальный WSS/TLS и несколько физичес�
 - `85f5604` — `fix(application): classify pending show commands`;
 - `ed269b7` — `refactor(application): remove test-only show mutability from production`;
 - `fa55c02` — `fix(application): publish show view revisions with effect state`;
-- `18c8c92` — `fix(application): notify show owner on Controller disconnect`.
+- `18c8c92` — `fix(application): notify show owner on Controller disconnect`;
+- `2765715` — `fix(application): pass material slide count to initial raster open`.
 
 ## 0. Пакет №5.3.4
 
@@ -84,13 +85,13 @@ Restore/Chairman/Video/Media/display mode/local observation командами. 
 | Поле `App.show_service` | есть | удалено |
 | Прямые ShowService/ShowCoordinator API вызовы GUI | ~176 | 0 mutable; чтение через ShowSnapshot |
 | `src/application` файлов | 13 | 15 |
-| `src/application` строк | 4 156 | 7 402 |
+| `src/application` строк | 4 156 | 7 406 |
 | Новые модули | — | `show_runtime.rs`, `effects.rs` |
 
-Release EXE: `target/release/presentator.exe`, **82 938 880 байт**, SHA-256
-`0BC8ACC5C00EBB0D80770E451C7D5AB432630AEC6EA3357CDC2001979D64EC7E`.
+Release EXE: `target/release/presentator.exe`, **82 993 664 байта**, SHA-256
+`4C02D7A80BB692A47917F1FA75C0302E1AB674B2FE35319B31C18C4B887A4AEF`.
 Release probe: exit 0,
-`APPLICATION_PROBE OK ... revision=23 commands=17 deadlines=6 snapshots=23
+`APPLICATION_PROBE OK ... revision=22 commands=17 deadlines=6 snapshots=22
 cancelled=0 state_removed=true`. SHA-256 review-архива — в итоговом отчёте и
 `hashes.txt`.
 
