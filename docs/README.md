@@ -52,6 +52,8 @@
   пакеты №2.1/FIX №2.1.1, step state, Next/Previous и lifecycle.
 - [`15_CLEANUP_RESULTS.md`](architecture-v2/15_CLEANUP_RESULTS.md) — фактические
   результаты пакета №3, метрики и отложенные кандидаты.
+- [`16_TEST_REORGANIZATION.md`](architecture-v2/16_TEST_REORGANIZATION.md) —
+  структура тестов, реестр покрытия и результаты пакета №4.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

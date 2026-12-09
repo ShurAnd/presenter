@@ -6,6 +6,17 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №4 — реорганизация тестов
+
+- Крупные suites разнесены по функциональным модулям; добавлены только небольшие
+  общие App/temp builders. Перемещены 1084 функции, 316 получили функциональные имена.
+- Доказанные повторы Host Open, pinned alias, Esc и Shutdown объединены без
+  ослабления assertions; уникальные и 47 ignored/native-сценарии сохранены.
+- Test-only wrappers переведены на `cfg(test)` или удалены при доказанной
+  невызываемости; `dead_code` сокращён с 74 до 46.
+- `cargo check --all-targets` PASS; тесты, native, Clippy, audit и Release не
+  запускались. Реестр и метрики: `docs/architecture-v2/16_TEST_REORGANIZATION.md`.
+
 ### Пакет №3 — очистка проекта
 
 - Удалён невызываемый `src/ui_net.rs` и старые сетевые окна/баннера из `ui.rs`.

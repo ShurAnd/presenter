@@ -75,6 +75,13 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ### 4. Реорганизация тестов
 
+- **Статус:** **ТЕХНИЧЕСКИ ЗАВЕРШЁН.** Тесты разнесены по функциональным
+  модулям, общие builders ограничены, доказанные повторы параметризованы,
+  уникальные и native сценарии сохранены. Реестр и метрики:
+  [16_TEST_REORGANIZATION.md](16_TEST_REORGANIZATION.md).
+- **Проверки:** `cargo check --all-targets` PASS; тесты, Clippy, audit,
+  Fleet Lab, Vinteo smoke, native и Release не запускались по ограничениям пакета.
+- **Следующий пакет:** №5 не начинался и требует отдельного задания.
 - **Объём:** test_support, thematic suites, table-driven reconnect/navigation/
   transfer/preview, native-windows runner, явные stress/bench/hardware suites.
 - **Зависимости:** №1, безопасная часть №3. **Компоненты:** все test-only и inline tests.
