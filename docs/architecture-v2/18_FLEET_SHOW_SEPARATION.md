@@ -1,294 +1,309 @@
-# 18. Fleet и ShowCoordinator: фактическая граница пакетов №5.3/5.3.2
+# 18. Fleet и ShowCoordinator: фактическая граница пакетов №5.3/5.3.3
 
-Статус: **5.3.2 выполнен в границах текущего этапа.** ShowCoordinator перенесён
-в `application::show::ShowService`; App больше не владеет координатором.
-ShowService выполняется на legacy egui-потоке, не в application-runtime thread.
-Основные команды навигации идут через ShowService; остальные mutate-маршруты
-явно помечены `transitional_mut()` и должны быть перенесены в 5.3.3/5.4.
-Полный независимый ShowService runtime ещё не реализован — это следующий этап.
+Статус: **5.3.3 выполнен в границах текущего этапа.** ShowCoordinator принадлежит
+`application::show::ShowService`; App не владеет вторым координатором.
+ShowService по-прежнему выполняется на legacy egui-потоке, а не в
+application-runtime thread. Сетевое исполнение основных `NavigationPlan`
+вынесено из GUI в `application::show_dispatch`. Close/Open/transition/recovery
+dispatch, платформенные эффекты и часть event handlers пока остаются в GUI.
+Физическая приёмка PowerPoint/Fleet, реальный WSS/TLS и несколько физических
+Agent остаются **PENDING**.
 
-## 1. Что перенесено
+Исходный HEAD пакета: `42ceeae43ecdb296ac49dca41b8c8b15507d242b`.
+Итоговый HEAD кода 5.3.3: `c48a59f`; итоговый HEAD с документацией —
+указывается после коммита документации.
 
-| Компонент | Владелец | Примечание |
-|---|---|---|
-| `Receiver<FleetEvent>` | `application::fleet::FleetService` | единственный authoritative consumer |
-| `AgentRegistry` | `FleetService` | GUI получает `Arc<AgentRegistry>` read-only snapshot |
-| server state (running/address/error) | `FleetService` | публикуется в `FleetSnapshot` |
-| `ControlResultRecord` drain | `FleetService` | обычный поток; GUI не читает очередь |
-| Fleet event application для registry | `FleetService` | AgentUpsert/Activity/Offline/Rejected/Removed/CommandResult |
-| Fleet → GUI forwarding | bounded `FleetForward` bridge | `AgentUpsert` с `was_online`, остальные события |
-| command timeout/Pending | `ApplicationHandle` + `CommandJournal` | поздний результат по `CommandId` |
-| shutdown | stop flag + final `ShutdownReport` | отдельно от `done` |
-| operation limits | `OperationRegistry` | active 32 / history 128 |
-| recovery store/prompt/сроки | `RecoveryService` | из пакета №5 |
-| `ShowCoordinator` | `application::show::ShowService` | 5.3.2; тот же поток, что egui |
-| Show read-only view | `ShowService` (`Deref` + `ShowSnapshot`) | без `DerefMut` |
-| Navigation commands | `ShowService::{next,prev,go_to,native_action,synchronize}` | реальные production-маршруты |
-| Остальные mutate show | `transitional_mut()` | 58 production call sites; 5.3.3/5.4 |
+## 1. Что изменено в 5.3.3
 
-GUI больше не читает `controller.rx`; поле удалено. `ControllerHandle` стал
-`Arc<ControllerHandle>` — это thread-safe service handle, а не второй владелец
-прикладного состояния. Runtime использует его для reconcile/control results,
-GUI — для отправки намерений.
+| Область | Изменение |
+|---|---|
+| Fleet P0 | критический overflow больше не теряет `server_error` после `ServerStopped`/detach |
+| Исполнение плана | media, native action, video, GoToSlide и GoToClick выполняет `application::show_dispatch`, а не `App` |
+| Результат dispatch | `DispatchResult` различает отправку, stale session, отсутствие соединения, invalid target и transport error |
+| Raster | исполнитель получает узкий `RasterDispatchPort`, production-адаптер вызывает существующую повторную проверку Raster |
+| ShowService | добавлены production-обёртки Close/ForceFinish/Restore/Chairman/Video/Media/display mode/local position |
+| ShowSnapshot | добавлен монотонный `revision` |
+| Recovery | добавлена явная транзакционная граница `ShowTransaction` для Start/Close/ForceFinish |
+| transitional_mut | production call sites: **58 → 40** |
+| Probe | проверяет фактические команды recording sink, уникальные OperationId, stale session, Chairman Lock, Restore, Close и ForceFinish |
 
-## 2. ShowService (5.3.2)
+ShowService остаётся единственным authoritative владельцем ShowCoordinator.
+Второй координатор, `Arc<Mutex<App>>`, `Arc<Mutex<ShowCoordinator>>` и
+`unsafe impl Send/Sync` не создавались.
 
-`src/application/show.rs`:
-
-- `ShowService` — единственный владелец `ShowCoordinator`, не зависит от `App`
-  и не импортирует egui/eframe/TextureHandle/Context.
-- `Deref<Target = ShowCoordinator>` — read-only представление; `DerefMut`
-  отсутствует.
-- `transitional_mut()` — явный переходный доступ для ещё не перенесённых
-  mutate-маршрутов. В production осталось **58** таких call sites (baseline
-  оценивается в **117**), плюс 8 navigation/start call sites через
-  ShowService.
-- `ShowSnapshot` — компактный immutable снимок: group/material/kind/target,
-  participants desired/confirmed/online/phase/slide/click, selected targets,
-  control source, chairman hint, navigation availability, restore/closing.
-- Навигация `Next`, `Previous`, `GoToSlide`, `NativeAction`, `Synchronize`
-  реально вызывается из `show_next`, `show_prev`, `show_go_to`,
-  `show_native_action`, `show_synchronize`.
-- `start_with_modes` также вынесен в ShowService для production Start.
-- ShowService выполняется на том же потоке, что и legacy GUI; это осознанное
-  промежуточное состояние. Application-runtime thread не используется.
-
-### Что не перенесено
-
-- `dispatch_navigation_plan`, `dispatch_recovery_open`,
-  `dispatch_transition_open`, `fleet_display_transition_tick`.
-- `sync::Handle`, Raster-подготовка и material lookup.
-- `OperatorRuntime`/локальные engine effects.
-- Recovery observation о текущей группе (строится в GUI из ShowCoordinator).
-- Start/Close/Restore/Chairman/video/media/status/recovery/transition/deadlines:
-  остаются через `transitional_mut` (58 production call sites).
-
-### Блокирующие зависимости ShowCoordinator
-
-1. **Чтение состояния:** 111 обращений `show_control.active()` и ещё десятки
-   read-only методов в `ui_fleet`, `ui_operator`, `operator_runtime`, recovery,
-   preview и tests.
-2. **Мутации:** около 50 вызовов, возвращающих `NavigationPlan`/`StartPlan`/
-   `CloseSummary`, а также `&mut next: impl FnMut() -> u64`.
-3. **Эффекты:** `dispatch_navigation_plan` одновременно обращается к
-   `ControllerHandle`, `sync`, Raster, OperatorRuntime, материалам и UI status.
-4. **Платформа:** локальные video/COM/PPT effects требуют UI thread; их нельзя
-   выполнять в scheduler напрямую.
-5. **Rollback:** восстановление после ошибки durable-записи использует
-   `show_control.clone()` и замену координатора; для application-owned
-   координатора нужен явный transaction/replace protocol, а не второй владелец.
-6. **Recovery:** `fleet_recovery_snapshot` использует Session/ShowCoordinator;
-   без application snapshot материалов и show effect ports нельзя формировать
-   observation полностью в runtime.
-
-Поэтому создание `Arc<Mutex<ShowCoordinator>>` или второй копии запрещено и не
-выполнялось.
-
-## 3. Fleet event route
+## 2. Архитектура исполнения NavigationPlan
 
 ```text
-WSS worker
-  → SyncSender<FleetEvent>
-  → FleetService::poll (runtime thread)
-      ├─ registry apply
-      ├─ server/control-result state
-      └─ FleetForward bridge (bounded 256 + backlog 512)
-              ↓
-          GUI application_pump/fleet_poll
-              ├─ ShowService (тот же поток)
-              │    ├─ navigation → NavigationPlan
-              │    └─ transitional mutate
-              └─ панели/статусы
+ShowCoordinator (внутри ShowService, egui thread)
+  → принимает прикладное решение
+  → формирует NavigationPlan
+          ↓
+App::dispatch_navigation_plan (переходный GUI-адаптер)
+  ├─ close/open/transition_open → существующие GUI/platform маршруты
+  ├─ собирает DispatchView (участники, registry sessions, PowerPoint/closing)
+  ├─ ControllerHandle → FleetCommandSink
+  ├─ AppRasterDispatch → RasterDispatchPort
+  └─ show_dispatch::execute_actions
+          ├─ media_control
+          ├─ native_action
+          ├─ video_control
+          ├─ go_to_slide / go_to_click
+          └─ DispatchResult / DispatchFailure
+          ↓
+GUI: логирование, video failure callback, пользовательский status
+          ↓
+существующие Fleet events / ControlResult / подтверждения Agent
 ```
 
-`emit` больше не вызывает блокирующий `SyncSender::send` внутри async
-сетевого loop. `AgentActivity` — coalescible telemetry; `ControlResult` имеет
-отдельную очередь. Если не удаётся доставить другое критическое событие,
-`CRITICAL_OVERFLOW` останавливает текущий Controller, `ControllerSnapshot`
-содержит причину, runtime помечает registry offline, GUI показывает ошибку и
-выполняет reconciliation. Неизвестный результат не выдаётся за успех.
-Overflow явно считается в `event_overflows`. Shutdown не блокируется
-переполненной очередью.
+`execute_actions` не принимает `&mut App`, не импортирует egui, Context,
+TextureHandle, HWND или COM и не выполняет платформенные эффекты. Отправка в
+очередь транспорта не считается подтверждённым исполнением Agent.
 
-### Generation
+### 2.1. Новые интерфейсы
 
-`FleetService` присваивает новый `generation` при каждом `Attach`. Detach не
-меняет поколение, чтобы финальные terminal `ControlResult` остановленного
-Controller дошли до того же GUI-поколения. Forward-события несут generation;
-GUI игнорирует события старого поколения. Старый `ServerStopped` после нового
-Attach не влияет на новый сервер. `FleetSnapshot.generation` доступен GUI.
+`src/application/show_dispatch.rs`:
 
-### ControlResult
+- `FleetCommandSink` — минимальный transport-интерфейс с методами
+  `media_control`, `native_action`, `video_control`, `go_to_slide`,
+  `go_to_click`. Production-реализация — существующий `ControllerHandle`.
+- `DispatchView` — read-only контекст: `ppt_closing`, признак PowerPoint,
+  участники с display mode/animation sync и актуальные registry sessions.
+- `RasterDispatchPort` — только повторная проверка активного Raster перед
+  навигацией. Полный Raster/material subsystem не передаётся.
+- `DispatchResult` — `sent`, `stale_session`, `no_connection`, `invalid`,
+  `failures`.
+- `DispatchFailure` — kind, agent_id, operation_id, show_id, error и признак
+  video failure для существующего callback.
+- `execute_actions` — исполнение media → native → video → navigation в
+  детерминированном порядке.
 
-Production GUI больше не вызывает `drain_control_results`; единственный
-потребитель — `FleetService`. При Detach runtime забирает оставшиеся результаты
-в bounded backlog до освобождения service handle. Terminal results не
-очищаются без учёта их поколения/операций.
+Классификация результата:
 
-## 4. FleetSnapshot
+| Состояние | Где представлено |
+|---|---|
+| отправлено в транспорт | `DispatchResult.sent` |
+| не отправлено | `failures`/`no_connection`/`stale_session`/`invalid` |
+| устаревшая сессия | `stale_session` + failure |
+| нет подключения | `no_connection` + failure |
+| несовместимые capabilities | отсекается ShowCoordinator при формировании плана; dispatch получает только допустимых получателей |
+| не готов ресурс | существующая Raster-подготовка/повторная проверка; dispatch не объявляет ресурс готовым |
+| ожидается подтверждение Agent | существующие Fleet events/ControlResult; `sent` не означает Shown |
+| подтверждённое исполнение | существующие presentation status/ControlResult |
+| неизвестный результат | Pending/поздний результат существующего CommandJournal; не выдаётся за успех |
 
-`ApplicationSnapshot.fleet` содержит:
+Новые wire-команды и поля Fleet Protocol 4 не добавлялись.
 
-- `registry: Arc<AgentRegistry>` (agents, session_id, capabilities, state,
-  last_seen/last_result, rejections);
-- `attached`, `generation`, `server_running`, `server_address`, `server_error`;
-- `pending_forward`, `backpressure`, `forwarded_events`, `event_overflows`.
+### 2.2. Реально перенесённые production-маршруты
 
-Не содержит секретов, TLS-ключей, DPAPI, worker handles и COM/egui-типов.
-Registry обновляется runtime; GUI не мутирует его. Тестовый
-`test_registry_mut` доступен только под `cfg(test)`.
+- `MediaControl` — `show_media`.
+- `NativeAction` — `show_native_action` и навигационные native actions.
+- `VideoControl`, включая Seek — `fleet_video_control`/`fleet_video_seek`.
+- `GoToSlide` — Next/Previous/GoTo/Synchronize и восстановление позиции.
+- `GoToClick` — существующий animation click маршрут при Native PowerPoint.
+- Проверки session_id, show_id, operation_id, generation-контекста,
+  актуальности registry-сессии, Native/Raster и animation sync сохранены.
 
-## 5. P0: команды и shutdown
+### 2.3. Что пока остаётся в GUI
 
-### Timeout
+- `dispatch_close_targets` и `fleet_close_presentations`.
+- `dispatch_recovery_open` и `dispatch_transition_open`.
+- `fleet_display_transition_tick`, `show_control_tick`, recovery observation.
+- Локальные video/COM/PPT effects, OperatorRuntime и материалы.
+- Обработка части Fleet events, подтверждений, отклонений и ошибок через
+  `transitional_mut()`.
 
-`ApplicationHandle::submit` больше не превращает timeout в `Rejected`.
-`FleetCommand::Attach` при `Pending` не останавливает уже запущенный сервер:
-GUI хранит `CommandId` и проверяет результат в `fleet_poll`; повтор Attach не
-выполняется.
+Это переходная граница. Нельзя называть весь Controller headless.
 
-- команда не принята до постановки в очередь → `Rejected`;
-- команда в очереди/исполняется дольше срока ожидания → `Pending { command }`;
-- результат ищется через `command_result(CommandId)`;
-- `CommandReply::Cancelled { command }` — команда была в очереди при shutdown;
-- автоматический повтор не выполняется.
+## 3. ShowService и транзакционная граница
 
-`CommandJournal` хранит до 256 последних результатов. Критический
-`SaveCritical` при `Pending` считается неизвестным результатом: Open/Close
-отменяется, durable-запись не объявляется успешной.
+`ShowService` остаётся единственным владельцем `ShowCoordinator`:
 
-### Shutdown
+- `Deref<Target = ShowCoordinator>` — read-only представление; `DerefMut`
+  отсутствует.
+- `transitional_mut()` — явный переходный mutable-доступ; production
+  call sites сокращены с 58 до 40.
+- `ShowSnapshot` содержит `revision`; ревизия увеличивается при каждом
+  прикладном/переходном изменении. Снимок согласован на текущем потоке, но не
+  заменяет authoritative-проверки координатора.
+- `ShowTransaction` — прикладная граница подготовки изменения: временный
+  снимок координатора, `commit` после успешной durable-записи, `rollback` при
+  ошибке до отправки внешних команд.
 
-- `stop: AtomicBool` и отдельный `Wake`; `request_shutdown` не блокирует GUI.
-- Runtime проверяет stop flag не позднее ближайшего 100-мс срока/пробуждения.
-- Новые команды после stop отклоняются.
-- Команды, оставшиеся в очереди, получают `Cancelled`, не исполняются.
-- `done` выставляется только после `shutdown_flush`.
-- `ShutdownReport` отдельно содержит `flush_error`, `cancelled_commands`,
-  `unflushed_forward_events`; ошибка финальной recovery-записи журналируется и
-  видна в snapshot, а не игнорируется.
-- ShutdownBarrier ждёт `done`; timeout не является подтверждением.
+Транзакция используется в production Start, Close и ForceFinish. Она не
+создаёт второй authoritative координатор: рабочая копия живёт только до
+commit/rollback на потоке GUI. Восстановление клона не применяется для отмены
+уже отправленного на Agent действия.
 
-### OperationRegistry
+Добавленные production-обёртки ShowService:
 
-- `MAX_ACTIVE_OPERATIONS = 32`; активная операция не вытесняется.
-- `MAX_OPERATION_HISTORY = 128`; завершённые записи ограничены.
-- `begin` возвращает явную ошибку при переполнении; команда получает
-  `Rejected(operation_limit)`.
-- Очередь команд ограничена 256; `try_submit` возвращает `runtime_busy`.
+- `close_active`, `force_finish_active`;
+- `request_display_mode`;
+- `video_control`, `media_control`;
+- `begin_chairman_transfer`, `cancel_chairman_transfer`, `capture_control`;
+- `restore`, `observe_local_native_position`, `local_operator_click`;
+- `set_animation_expectations`, `on_status_reconciled`,
+  `video_command_failed_at`.
+
+Это не отдельная реализация бизнес-логики: обёртки вызывают существующие
+методы ShowCoordinator и нужны как явный application API.
+
+## 4. Fleet P0: причина аварийной остановки
+
+Исправлена цепочка критического overflow:
+
+1. `emit` не блокирует async runtime; recoverable telemetry overflow
+   учитывается, критический overflow останавливает Controller для
+   reconciliation.
+2. `snapshot_server_failed` записывает причину в `ControllerSnapshot`.
+3. `snapshot_server_stopped` больше не очищает `server_error`.
+4. `FleetService::apply(ServerStopped)` и `detach` сохраняют причину до нового
+   `Attach`.
+5. Новый `Attach`/`snapshot_server_started` очищает прежнюю ошибку.
+6. GUI fallback показывает `ошибка: <server_error>`, а не общее
+   «сервер остановлен».
+7. Debug-only `diagnostic_abnormal_stop_preserves_error` проверяет сохранение
+   причины и вызывается application probe.
+
+`CRITICAL_OVERFLOW` остаётся process-global `AtomicBool`, а не флагом
+конкретного экземпляра Controller. Это известное ограничение: одновременные
+Controller instances в одном процессе не поддерживаются, а причина остановки
+теперь сохраняется. Перенос флага в экземпляр Controller рекомендован до
+появления параллельных Controller runtime.
+
+## 5. Сохранённые гарантии
+
+Не изменялись:
+
+- Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1;
+- wire-команды, DTO и форматы данных;
+- OOXML-прототип и операторский PowerPoint;
+- Native/Raster, PDFium/Hayro, видео, изображения и аудио;
+- Chairman Lock, Restore, ForceFinish, Selective Sync;
+- generation/session filtering, last-slide guard, OperationId, ShowId;
+- Controller как необязательный участник;
+- закрытие материалов, video Seek, ShutdownBarrier;
+- существующий внешний вид GUI.
 
 ## 6. Probe
 
-`--application-probe` использует production runtime и временный store.
+`cargo run --quiet -- --application-probe` использует production runtime,
+production ShowService и реальный `execute_actions` с recording sink.
 
 Проверяется:
 
-- загрузка/`TakePrompt`/`Discard`/`SetEnabled`/`Flush`;
-- публикация snapshot, scheduler deadlines;
-- **Pending** после timeout и поздний `command_result`;
-- заполнение очереди (`runtime_busy`) и shutdown при заполненной очереди;
-- `Cancelled` и `ShutdownReport`, отказ новой команде после stop;
-- Fleet `Attach` через настоящий `sync_channel<FleetEvent>`;
-- `ServerStarted`, `AgentUpsert`, session identity, capabilities;
-- устаревший `AgentOffline` не меняет новую сессию;
-- `FleetForward` конкретного generation;
-- повторный Attach меняет generation;
-- актуальный offline, `AgentRemoved`, `FleetForward`, `Detach`;
-- ShowService без egui: Start с двумя Agent, Next, Previous, GoToSlide,
-  immutable `ShowSnapshot`, material identity и 2 участника;
-- отсутствие пользовательского профиля/файлов после probe.
+- recovery store/prompt, scheduler deadlines, snapshot revision;
+- Pending и поздний `command_result`, переполнение очереди, shutdown;
+- Fleet Attach через настоящий `sync_channel<FleetEvent>`, generation,
+  AgentUpsert/Activity/Offline/Removed/Rejected/Detach;
+- ShowService Start с двумя Agent, Next, Previous, GoToSlide;
+- `ShowSnapshot.revision` увеличивается при изменении состояния;
+- recording sink получает 5 фактических команд: media (operation 201),
+  native action (202), video (203), GoToSlide для двух Agent (101/102);
+- stale command 103 не попадает в транспорт, классифицируется как
+  `navigation`/`stale_session`;
+- OperationId уникальны, session_id/show_id сохранены;
+- Open подтверждается статусами Shown; Chairman Lock и cancel;
+- Restore формирует действия; Close формирует закрытие двух Agent;
+- ForceFinish освобождает active и переносит два показа в retired;
+- debug-only проверка сохранения причины критического overflow.
 
-Не проверяется probe:
-
-- реальный WSS/TLS транспорт и настоящий Agent;
-- `ControlResultRecord` через реальный ControllerHandle;
-- ShowCoordinator/effect ports;
-- физическая приёмка GUI.
-
-Release probe проверяет Fleet/recovery/snapshot, но debug-only сценарии
-timeout/queue выполняются только в debug-сборке (`cfg(debug_assertions)`).
-
-## 7. Оставшиеся GUI-вызовы
-
-`App::update` по-прежнему вызывает:
+Фактический вывод debug probe:
 
 ```text
-application_pump
-fleet_poll            ← теперь дренаж FleetForward, не authoritative rx
-fleet_publish_materials
-show_control_tick     ← ShowCoordinator ещё в GUI
-operator_tick
-operator_runtime_tick
-offline_export_tick
-poll
-preview_tick
-media_thumbnail_tick
-poll_vinteo
-vinteo_sync
-journal_tick
+APPLICATION_PROBE OK instance=<id> revision=16 commands=12 deadlines=9
+snapshots=16 cancelled=256 state_removed=true
 ```
 
-Это означает, что Fleet registry/server application processing уже не зависит
-от repaint, но show navigation, raster/operator effects и recovery observation
-всё ещё зависят от GUI. Нельзя называть весь Controller headless.
+Probe не является физической приёмкой: реальный WSS/TLS, реальный
+ControllerHandle control result, COM/PowerPoint, несколько физических Agent и
+Vinteo не проверяются.
 
-## 8. Временные адаптеры
+## 7. Оставшиеся transitional_mut
 
-- `application/legacy.rs` — snapshot/command/event pump.
-- `FleetForward` — ограниченный мост Fleet events к legacy ShowCoordinator.
-- `App::fleet_poll` — обработка Forward и панелей; registry не мутирует.
-- `ControllerHandle` Arc — shared service handle, не владелец registry.
-- GUI-дренаж control results при stop — только терминальная страховка shutdown.
-- `test_registry_mut` — test-only.
+Production: **40** call sites, все в `src/ui_fleet.rs`.
 
-Все адаптеры подлежат удалению после ShowCoordinator/effect-port переноса.
+| Группа | Примеры | Причина |
+|---|---|---|
+| Fleet event errors/rejects | `on_recovery_open_error`, `on_reject`, `video_command_rejected`, `on_open_error`, `on_retired_close_failed` | обработчик одновременно владеет event context, pending/UI status и coordinator state |
+| Status reconciliation | `on_status_reconciled`, `request_return` | нужен Fleet status/intent и последующая отправка плана |
+| Chairman authority/ack | `on_chairman_navigation`, `on_chairman_video_command`, `on_chairman_media_command`, `on_chairman_authority_delivered`, `on_chairman_ack_reconciled` | epoch/sequence/ack и передача управления связаны с Fleet event |
+| Restore/retired | `restore_retired_show`, `restore_participant`, `restore_video_desired_mute`, `restore_active_state_elapsed_click` | нужен material/asset lookup и recovery observation |
+| Transition | `begin_transition_open`, `begin_transition_close`, `fail_transition`, `transition_close_failed` | GUI владеет platform transition lifecycle |
+| Recovery assets | `recovery_note_error`, `recovery_asset_request`, `recover_open` | asset request и material identity строятся в GUI/материалах |
 
-## 9. Метрики и проверки
+Эти вызовы оставлены явными, а не заменены десятками тонких обёрток. Для их
+устранения нужны application-owned event router, material identity view,
+recovery asset port и typed local-effect contract.
 
-Методика — как в документе 17 (tracked `src/**/*.rs`, inline tests отдельно).
+## 8. Метрики 5.3.3
 
-| Метрика | До 5.3 | После |
+Методика: tracked `src/**/*.rs`, production без inline `#[cfg(test)] mod tests`;
+baseline измерен на HEAD `42ceeae` тем же скриптом.
+
+| Метрика | 5.3.2 / исходный HEAD | 5.3.3 |
 |---|---:|---:|
-| Рабочий Rust | 88 441 | 90 037 |
-| Тестовый Rust | 44 232 | 44 244 |
-| Rust-файлы | 173 | 175 |
-| Поля `App` | 48 | 49 (pending Attach; ShowService вместо ShowCoordinator) |
-| Application-модуль, строк | 1 602 | 2 942 |
-| Fleet ingress/registry | в GUI | runtime (`FleetService`) |
-| Прямые ShowCoordinator mutate из GUI | ~117 | 58 `transitional_mut` + 8 ShowService navigation/start |
-| ShowCoordinator read | ~175 | 176 через read-only ShowService |
-| `cargo check --all-targets` | PASS | PASS |
-| `cargo check --features stage761-test-driver` | PASS | PASS |
-| `--application-probe` debug | PASS | PASS: `APPLICATION_PROBE OK ... commands=12 cancelled=256` |
-| Release probe | PASS (5.2) | PASS, exit 0 |
-| `cargo test`/Clippy/audit | не запускались | не запускались |
+| Production `transitional_mut()` | 58 | **40** |
+| Test `transitional_mut()` | 10 | 10 |
+| `src/application` файлов | 12 | 13 |
+| `src/application` строк | ~3 651 | 4 118 |
+| `show_dispatch.rs` | — | 467 строк |
+| ShowService read/API call sites из GUI | ~176 | ~176 (часть reads заменена application-обёртками) |
+| Прямые `show_service.clone()` rollback в GUI | 3 | 0 |
+| ShowSnapshot revision | нет | есть |
+| ShowTransaction | нет | Start/Close/ForceFinish |
+| Новые wire-команды | — | 0 |
 
-Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, OOXML и форматы данных не
-изменялись.
+Уменьшение transitional_mut достигнуто переносом Close/ForceFinish,
+Chairman/Restore/Video/Media/display mode/local position маршрутов на
+production-методы ShowService. Счётчик не уменьшался пустыми обёртками вокруг
+event handlers.
 
-## 10. Риски и следующий срез
+## 9. Проверки
 
-- Полный перенос ShowCoordinator требует:
-  1. `ShowSnapshot` (immutable) и command/reply API;
-  2. `FleetCommandSink` для network effects;
-  3. `ShowEffectSink`/`LocalEngineCommandSink` с явным UI-thread контрактом;
-  4. material identity snapshot для raster/OpenRaster;
-  5. transaction/replace protocol для rollback после ошибки durable-записи;
-  6. application-owned recovery observation.
-- Пока эти порты не введены, `fleet_poll` остаётся переходным мостом, а
-  ShowCoordinator — единственным владельцем show state в GUI. Второй
-  координатор не создавался.
-- Backpressure моста означает, что при очень долго не работающем GUI новые
-  show-события задерживаются; критические события не выбрасываются.
-- `ControlResult`/`CommandResult` имеют существующие ограниченные очереди;
-  runtime увеличивает буфер, но не делает его бесконечным.
-- Реальный WSS/TLS, reconnect и физический GUI требуют отдельной приёмки.
+Выполнено:
 
-## 11. Артефакты 5.3
+- `cargo check` — PASS.
+- `cargo check --all-targets` — PASS.
+- `cargo check --all-targets --features stage761-test-driver` — PASS.
+- `cargo run --quiet -- --application-probe` — PASS, вывод ниже.
+- `python scripts/scan_ui_symbols.py` — PASS.
+- `git diff --check` — PASS.
+- `show_dispatch.rs` не импортирует App/egui/eframe/Context/TextureHandle/
+  HWND/COM.
+- Fleet Protocol 4, форматы данных, OOXML, операторский PowerPoint и wire-DTO
+  не изменялись.
+- Release `scripts/build_release.ps1 -SkipTests` — собирается; Release probe
+  запускается с кодом 0.
 
-- Release: `target/release/presentator.exe`, **82 769 920 байт**, SHA-256
-  `71BAB24120BF890E7497D24A391AE1FF68B6111F2D379A1140F49D2DB6F8BE98`.
-- Release probe: exit 0.
-- HEAD кода: `a88b4d4`; итоговый HEAD с документацией — `9ce31d3`.
-- Архив внешнего ревью формируется отдельно; в него входят `src/application/*`,
-  изменённые Fleet/Show-исходники, тесты, полный Git diff и документы 17/18.
+Не выполнялось по решению владельца: `cargo test`, `cargo test --list`,
+Clippy, `cargo audit`, Fleet Lab, Vinteo smoke.
+
+## 10. Риски и рекомендации перед 5.3.4
+
+1. ShowService всё ещё на egui-потоке. Перенос в application-runtime thread
+   требует command/reply API, application-owned event router и typed
+   local-effect port; нельзя использовать `Arc<Mutex<ShowCoordinator>>`.
+2. `CRITICAL_OVERFLOW` process-global; вынести флаг в экземпляр Controller до
+   параллельных Controller runtime.
+3. Close/Open/transition/recovery dispatch и Raster/material preparation
+   остаются в GUI; это следующая вертикаль, а не уже выполненный перенос.
+4. `ShowSnapshot.revision` подготовлен, но GUI ещё не переведён на snapshot
+   для основных блоков; authoritative решения должны и дальше использовать
+   coordinator/plan.
+5. Реальный WSS/TLS, control results, несколько физических Agent, COM,
+   многомониторность и DPI требуют отдельной физической приёмки.
+6. Не начинать пакет №6 без отдельного задания на 5.3.4.
+
+## 11. Артефакты 5.3.3
+
+- Исходный HEAD: `42ceeae43ecdb296ac49dca41b8c8b15507d242b`.
+- Коммиты кода:
+  - `d861d0f` — `fix(fleet): preserve abnormal shutdown reason`;
+  - `c48a59f` — `refactor(application): extract show plan execution`.
+- Документация: отдельный коммит после `c48a59f`.
+- Release EXE: `target/release/presentator.exe`; размер и SHA-256 указываются
+  в итоговом отчёте после финальной сборки.
+- Debug probe: exit 0; Release probe: exit 0.
+- Архив ревью: формируется отдельно; включает полный diff от `42ceeae`,
+  изменённые исходники, документы 17/18, probe output и хэши. `target`,
+  `node_modules`, секреты и неизменённый vendored OOXML не включаются.

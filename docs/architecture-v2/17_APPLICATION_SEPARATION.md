@@ -15,6 +15,15 @@
 > ShowService, остальные **58** mutate call sites используют явный
 > `transitional_mut()`. Подробности —
 > [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
+>
+> **Обновление пакета №5.3.3.** Исполнение media/native/video/GoTo/GoToClick
+> вынесено в `application::show_dispatch` с `FleetCommandSink`,
+> `RasterDispatchPort` и структурированным `DispatchResult`. Причина
+> аварийной остановки Fleet сохраняется после `ServerStopped`/detach.
+> ShowSnapshot получил `revision`, Start/Close/ForceFinish используют
+> `ShowTransaction`. Production `transitional_mut()` сокращены с 58 до 40.
+> ShowService по-прежнему выполняется на legacy egui-потоке; перенос в
+> application-runtime — следующий пакет.
 
 ## 1. Исходное состояние
 
@@ -230,7 +239,7 @@ GUI update
 | Подсистема | Состояние | Причина | Следующий шаг |
 |---|---|---|---|
 | `fleet_poll`, Fleet events, registry | **5.3: receiver+registry в runtime**, `fleet_poll` только Forward | `FleetSnapshot` и bounded bridge | №6–8 |
-| `show_control_tick`, navigation, restore | **5.3.2: ShowService владеет координатором**; navigation через ShowService, остальное transitional | App не владеет ShowCoordinator; 58 transitional call sites | 5.3.3/5.4 |
+| `show_control_tick`, navigation, restore | **5.3.3: ShowService владеет координатором; navigation и media/native/video dispatch — в application**; Close/Open/transition/recovery и event handlers transitional | App не владеет ShowCoordinator; 40 transitional call sites | 5.3.4/5.4 |
 | `Session`/материалы | в `App` | `Item` смешивает domain, статусы подготовки и engine ids; `add_local` запускает renderer/PPT worker | 5.4 |
 | `Offline` export/import | в `App`/`ui_operator` | оркестрация Raster, `PreviewEngine` и file dialogs; сам worker уже фоновый | 5.6 |
 | `OperatorRuntime` | в `App` | COM/окно/сцена/PPT worker и UI-thread ownership | 5.6 + №8 |
@@ -294,6 +303,18 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 Дополнительно: 9 полей удалено из `App` (10 recovery-полей, 1 `application`);
 новых `unsafe` нет; `allow(dead_code)` не добавлены.
 
+### 11.1. Пакет №5.3.3
+
+| Метрика | 5.3.2 | 5.3.3 |
+|---|---:|---:|
+| Production `transitional_mut()` | 58 | 40 |
+| Прямые `show_service.clone()` rollback в GUI | 3 | 0 |
+| `src/application` файлов | 12 | 13 |
+| `src/application` строк | ~3 651 | 4 118 |
+| Новый независимый модуль | — | `application/show_dispatch.rs`, 467 строк |
+| ShowSnapshot revision | нет | есть |
+| ShowTransaction | нет | Start/Close/ForceFinish |
+
 ## 12. Проверки пакета
 
 Выполнено:
@@ -302,10 +323,13 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 - `cargo check --all-targets` — PASS.
 - `cargo check --all-targets --features stage761-test-driver` — PASS.
 - `cargo run --quiet -- --application-probe` — PASS, вывод:
-  `APPLICATION_PROBE OK ... commands=5 deadlines>=1 snapshots>=4 state_removed=true`.
+  `APPLICATION_PROBE OK ... revision=16 commands=12 deadlines=9 snapshots=16 cancelled=256 state_removed=true`.
 - `git diff --check` — PASS.
 - Проверка module declarations/dependency direction — `application` не содержит
-  egui/eframe/COM/HWND; `legacy.rs` — единственный адаптер к `App`.
+  egui/eframe/COM/HWND; `legacy.rs` — единственный адаптер к `App`;
+  `show_dispatch.rs` не импортирует App/egui/Context/TextureHandle/HWND/COM.
+- Production `transitional_mut()` измерены тем же скриптом: 58 на `42ceeae`,
+  40 после 5.3.3; изменений Fleet Protocol 4 и форматов данных нет.
 - Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, форматы мероприятий,
   OOXML-прототип и старый операторский PowerPoint не изменялись.
 - Release `presentator.exe` собран `scripts/build_release.ps1 -SkipTests`
@@ -318,8 +342,14 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 
 ## 13. Риски и ограничения
 
-- Перенесён только recovery; основная show/Fleet логика всё ещё в GUI. Нельзя
-  называть всё ядро headless или кроссплатформенным.
+- Перенесён только recovery и сетевое исполнение основных NavigationPlan;
+  Close/Open/transition/recovery dispatch, платформенные эффекты и часть
+  Fleet event handlers всё ещё в GUI. Нельзя называть всё ядро headless или
+  кроссплатформенным.
+- ShowService выполняется на egui-потоке; `ShowSnapshot.revision` и
+  `ShowTransaction` подготовлены, но не заменяют будущий command/reply API.
+- `CRITICAL_OVERFLOW` остаётся process-global; причина остановки сохраняется,
+  но флаг не привязан к экземпляру Controller.
 - `SaveCritical` синхронно ждёт disk-ack; это сохраняет прежнюю семантику
   отмены Open/Close, но GUI-поток может ждать записи.
 - `--application-probe` проверяет инфраструктуру восстановления, а не
