@@ -115,7 +115,10 @@ Registry обновляется runtime; GUI не мутирует его. Те�
 
 ### Timeout
 
-`ApplicationHandle::submit` больше не превращает timeout в `Rejected`:
+`ApplicationHandle::submit` больше не превращает timeout в `Rejected`.
+`FleetCommand::Attach` при `Pending` не останавливает уже запущенный сервер:
+GUI хранит `CommandId` и проверяет результат в `fleet_poll`; повтор Attach не
+выполняется.
 
 - команда не принята до постановки в очередь → `Rejected`;
 - команда в очереди/исполняется дольше срока ожидания → `Pending { command }`;
@@ -217,10 +220,10 @@ journal_tick
 
 | Метрика | До 5.3 | После |
 |---|---:|---:|
-| Рабочий Rust | 88 441 | 89 563 |
-| Тестовый Rust | 44 232 | 44 243 |
+| Рабочий Rust | 88 441 | 89 605 |
+| Тестовый Rust | 44 232 | 44 244 |
 | Rust-файлы | 173 | 174 |
-| Поля `App` | 48 | 48 |
+| Поля `App` | 48 | 49 (pending Attach) |
 | Application-модуль, строк | 1 602 | 2 567 |
 | Fleet ingress/registry | в GUI | runtime (`FleetService`) |
 | `cargo check --all-targets` | PASS | PASS |
@@ -252,10 +255,10 @@ Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, OOXML и форматы да
 
 ## 11. Артефакты 5.3
 
-- Release: `target/release/presentator.exe`, **82 739 712 байт**, SHA-256
-  `3FABE4A7C37C8D1D4F62EBA7DC57C25726326FDCD7A5AE907D33DDD4A3C36D8F`.
+- Release: `target/release/presentator.exe`, **82 743 296 байт**, SHA-256
+  `149C78755DD3CB6D0F476AB01335710EFEB456CCCA10D5769618773A734A6D5E`.
 - Release probe: exit 0.
-- HEAD кода: `c8c9cb2`; итоговый HEAD с документацией и `--application-probe`
-  фиксируется в ответе пакета.
+- HEAD кода: `7087cf8`; итоговый HEAD с документацией фиксируется в ответе
+  пакета.
 - Архив внешнего ревью формируется отдельно; в него входят `src/application/*`,
   изменённые Fleet/Show-исходники, тесты, полный Git diff и документы 17/18.
