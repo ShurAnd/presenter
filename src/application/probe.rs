@@ -290,27 +290,28 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         let first = initial
             .participants
-            .first()
+            .values()
+            .next()
             .ok_or_else(|| "ShowSnapshot без участников".to_string())?;
         if first.session_id == 0
             || !first.online
             || first.agent_id.is_empty()
-            || first.desired_mode != DisplayMode::Native
+            || first.display_mode != DisplayMode::Native
         {
             return Err("ShowSnapshot participant identity/mode повреждён".into());
         }
         let _participant_details = (
             first.show_id,
-            first.confirmed_mode,
+            first.actual_display_mode,
             first.phase,
-            first.slide,
-            first.click,
+            first.current_position.and_then(|position| position.index()),
+            first.current_click,
             first.locally_closed,
             first.error.as_deref(),
         );
         let _initial_details = (
             initial.kind,
-            initial.target,
+            initial.target_slide,
             initial.target_click,
             initial.total_slides,
             initial.closing,
@@ -326,7 +327,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .next(Instant::now(), &mut next)
             .map_err(|error| format!("ShowService Next: {error}"))?;
         let after_next = show.snapshot();
-        if after_next.target.and_then(|position| position.index()) != Some(2) {
+        if after_next.target_slide.index() != Some(2) {
             return Err("ShowService Next не изменил target slide на 2".into());
         }
         if after_next.revision <= initial.revision {
@@ -337,7 +338,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .prev(Instant::now(), &mut prev_next)
             .map_err(|error| format!("ShowService Previous: {error}"))?;
         let after_prev = show.snapshot();
-        if after_prev.target.and_then(|position| position.index()) != Some(1) {
+        if after_prev.target_slide.index() != Some(1) {
             return Err("ShowService Previous не вернул target slide на 1".into());
         }
         if after_prev.revision <= after_next.revision {
@@ -348,7 +349,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .go_to(3, Instant::now(), &mut goto_next)
             .map_err(|error| format!("ShowService GoTo: {error}"))?;
         let after_goto = show.snapshot();
-        if after_goto.target.and_then(|position| position.index()) != Some(3) {
+        if after_goto.target_slide.index() != Some(3) {
             return Err("ShowService GoTo не установил target slide 3".into());
         }
         if after_goto.revision <= after_prev.revision {
@@ -367,16 +368,16 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             powerpoint: true,
             participants: after_goto
                 .participants
-                .iter()
+                .values()
                 .map(|participant| crate::application::show_dispatch::DispatchParticipant {
                     agent_id: participant.agent_id.clone(),
-                    display_mode: participant.desired_mode,
-                    animation_sync: false,
+                    display_mode: participant.display_mode,
+                    animation_sync: participant.animation_sync,
                 })
                 .collect(),
             sessions: after_goto
                 .participants
-                .iter()
+                .values()
                 .map(|participant| (participant.agent_id.clone(), participant.session_id))
                 .collect(),
         };

@@ -366,38 +366,7 @@ impl App {
                     if self.fleet.controller.chairman_deliveries.get(&rec.agent_id).is_some_and(|pending| pending.session_id != rec.session_id) {
                         self.fleet.controller.chairman_deliveries.remove(&rec.agent_id);
                     }
-                    self.show_service.authorize_session(&rec.agent_id, rec.session_id);
-                    self.show_service.update_remote_capabilities(
-                        &rec.agent_id,
-                        rec.capabilities.slide_sync,
-                        rec.capabilities.supports_chairman_control(),
-                        rec.capabilities.supports_raster_show(),
-                        rec.capabilities.supports_chairman_ack()
-                    );
-                    self.show_service.update_video_chairman_capability(
-                        &rec.agent_id,
-                        rec.capabilities.supports_video_chairman(),
-                    );
-                    self.show_service.update_video_seek_capability(
-                        &rec.agent_id,
-                        rec.capabilities.supports_video_seek(),
-                    );
-                    self.show_service.update_slide_animation_capability(
-                        &rec.agent_id,
-                        rec.capabilities.supports_slide_animations(),
-                    );
-                    self.show_service.update_native_action_capability(
-                        &rec.agent_id,
-                        rec.capabilities.supports_native_action(),
-                    );
-                    self.show_service.update_absolute_click_capability(
-                        &rec.agent_id,
-                        rec.capabilities.absolute_click,
-                    );
-                    self.show_service.update_embedded_media_capability(
-                        &rec.agent_id,
-                        rec.capabilities.supports_embedded_media(),
-                    );
+                    self.apply_show_event(&fleet::FleetEvent::AgentUpsert(rec.clone()));
                     // Ожидание прошлой сессии не должно перекрывать фактическое
                     // состояние после reconnect; ожидания новой сессии сохраняются.
                     self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
@@ -424,6 +393,7 @@ impl App {
                     event
                 }
             };
+            let show_outcome = self.apply_show_event(&ev);
             match ev {
                 // Runtime всегда присылает AgentUpsert обёрнутым с was_online;
                 // raw-вариант оставлен для исчерпывающего match.
@@ -441,7 +411,6 @@ impl App {
                     self.fleet.controller.pending_presentations.clear();
                     self.fleet.controller.chairman_states.clear();
                     self.fleet.controller.chairman_deliveries.clear();
-                    self.show_service.revoke_sessions();
                     self.fleet.controller.handle = None;
                     let _ = self.application.submit(
                         crate::application::commands::AppCommand::Fleet(
@@ -460,7 +429,6 @@ impl App {
                     self.fleet.controller.pending_presentations.clear();
                     self.fleet.controller.chairman_states.clear();
                     self.fleet.controller.chairman_deliveries.clear();
-                    self.show_service.revoke_sessions();
                     self.fleet.controller.handle = None;
                     let _ = self.application.submit(
                         crate::application::commands::AppCommand::Fleet(
@@ -468,9 +436,8 @@ impl App {
                         ),
                     );
                 }
-                FleetEvent::AgentActivity { agent_id, session_id, heartbeat } => {
+                FleetEvent::AgentActivity { heartbeat, .. } => {
                     let _ = heartbeat;
-                    self.show_service.authorize_session(&agent_id, session_id);
                 }
                 FleetEvent::AgentOffline { agent_id, session_id, error } => {
                     self.fleet.controller.control_pending.remove(&format!("disconnect:{agent_id}"));
@@ -482,7 +449,6 @@ impl App {
                             pending.error.get_or_insert_with(|| "соединение прервано до подтверждения".into());
                         }
                     }
-                    self.show_service.on_offline(&agent_id, session_id);
                     self.fleet.controller.chairman_states.remove(&agent_id);
                     self.fleet.controller.chairman_deliveries.remove(&agent_id);
                     jlog!("[FleetController] REGISTRY_OFFLINE id={agent_id} session={session_id} reason={error}");
@@ -493,7 +459,6 @@ impl App {
                     jlog!("[FleetController] Отклонено подключение {agent_id}: {reason}");
                 }
                 FleetEvent::AgentRemoved { agent_id } => {
-                    self.show_service.remove_agent(&agent_id);
                     self.fleet.controller.selected.remove(&agent_id);
                     self.fleet.controller.presentations.remove(&agent_id);
                     self.fleet.controller.pending_presentations.retain(|(id, _), _| id != &agent_id);
@@ -511,57 +476,21 @@ impl App {
                         .find(|a| a.agent_id == agent_id)
                         .map(|a| a.session_id);
                     if current == Some(session_id) {
-                        let mut open_rejected = false;
                         let key = (agent_id.clone(), operation_id);
                         if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&key) {
                             if pending_matches(pending, session_id, operation_id, show_id) {
-                                open_rejected = pending.kind == fleet::PendingPresentationKind::Open;
                                 pending.accepted = false;
                                 pending.error = Some(error.clone());
                             }
                         }
-                        if open_rejected {
-                            self.show_service.transitional_mut().on_recovery_open_error(&agent_id, session_id, show_id, operation_id, error.clone());
-                        }
-                        let transition_open = self.show_service.active().is_some_and(|active| {
-                            active.participants.get(&agent_id).is_some_and(|participant| {
-                                participant.display_transition.as_ref().is_some_and(|transition| {
-                                    transition.phase == show_coordinator::DisplayTransitionPhase::OpeningNew
-                                        && transition.open_operation == operation_id
-                                })
-                            })
-                        });
-                        if transition_open {
-                            self.show_service.transitional_mut().fail_transition(&agent_id, error.clone());
-                        }
-                        let transition_close = self.show_service.active().is_some_and(|active| {
-                            active.participants.get(&agent_id).is_some_and(|participant| {
-                                participant.display_transition.as_ref().is_some_and(|transition| {
-                                    transition.phase == show_coordinator::DisplayTransitionPhase::ClosingOld
-                                        && transition.close_operation == operation_id
-                                })
-                            })
-                        });
-                        if transition_close {
-                            self.show_service.transitional_mut().transition_close_failed(&agent_id, error.clone());
-                        }
-                        self.show_service.transitional_mut().video_command_rejected(&agent_id, operation_id, error.clone());
-                        self.show_service.transitional_mut().on_reject(&agent_id, session_id, operation_id, error.clone());
                         jlog!(
                             "[FleetController] PRESENTATION_REJECTED_UI agent={agent_id} operation={operation_id} show={show_id} reason={error}"
                         );
                     }
                 }
                 FleetEvent::ShowReturnRequest { agent_id, session_id, show_id, intent_seq } => {
-                    match self.show_service.transitional_mut().request_return(&agent_id, session_id, show_id, intent_seq) {
-                        Ok(plan) => {
-                            self.dispatch_navigation_plan(plan);
-                            self.ui.status = format!("Возврат в активный показ запрошен: {agent_id}");
-                        }
-                        Err(error) => {
-                            self.ui.status = format!("Возврат отклонён: {error}");
-                            jlog!("[FleetController] SHOW_RETURN_REJECTED agent={agent_id} session={session_id} show={show_id} intent={intent_seq} reason={error}");
-                        }
+                    if let Some(error) = &show_outcome.error {
+                        jlog!("[FleetController] SHOW_RETURN_REJECTED agent={agent_id} session={session_id} show={show_id} intent={intent_seq} reason={error}");
                     }
                 }
                 FleetEvent::ChairmanNavigation { agent_id, session_id, event } => {
@@ -572,37 +501,17 @@ impl App {
                         .iter()
                         .find(|agent| agent.agent_id == agent_id)
                         .map(|agent| agent.session_id);
-                    if current == Some(session_id) {
-                        let now = Instant::now();
-                        let mut next = || next_presentation_id();
-                        match self.show_service.transitional_mut().on_chairman_navigation(
-                            &agent_id,
-                            session_id,
-                            &event,
-                            now,
-                            &mut next
-                        ) {
-                            Ok(plan) => {
-                                self.dispatch_navigation_plan(plan);
-                                self.ui.status = format!(
-                                    "Председатель: слайд {}",
-                                    event.slide
-                                );
-                            }
-                            Err(error) => {
-                                jlog!(
-                                    "[FleetController] CHAIRMAN_NAV_REJECTED agent={agent_id} session={session_id} show={} slide={} epoch={} seq={} reason={error}",
-                                    event.show_id,
-                                    event.slide,
-                                    event.authority_epoch,
-                                    event.sequence
-                                );
-                                self.ui.status = format!("Навигация председателя отклонена: {error}");
-                            }
-                        }
-                    } else {
+                    if current != Some(session_id) {
                         jlog!(
                             "[FleetController] STALE_CHAIRMAN_NAV agent={agent_id} session={session_id} current={current:?}"
+                        );
+                    } else if let Some(error) = &show_outcome.error {
+                        jlog!(
+                            "[FleetController] CHAIRMAN_NAV_REJECTED agent={agent_id} session={session_id} show={} slide={} epoch={} seq={} reason={error}",
+                            event.show_id,
+                            event.slide,
+                            event.authority_epoch,
+                            event.sequence
                         );
                     }
                 }
@@ -614,54 +523,35 @@ impl App {
                         .iter()
                         .find(|agent| agent.agent_id == agent_id)
                         .map(|agent| agent.session_id);
-                    if current == Some(session_id) {
-                        let mut next = || next_presentation_id();
-                        match self.show_service.transitional_mut().on_chairman_video_command(
-                            &agent_id,
-                            session_id,
-                            &command,
-                            &mut next
-                        ) {
-                            Ok(plan) => {
-                                let sent = plan.video.len();
-                                self.dispatch_navigation_plan(plan);
-                                let local = match command.control {
-                                    fleet::protocol::ChairmanVideoControl::Start => {
-                                        fleet::protocol::VideoControl::Start
-                                    }
-                                    fleet::protocol::ChairmanVideoControl::Pause => {
-                                        fleet::protocol::VideoControl::Pause
-                                    }
-                                    fleet::protocol::ChairmanVideoControl::Resume => {
-                                        fleet::protocol::VideoControl::Resume
-                                    }
-                                    fleet::protocol::ChairmanVideoControl::Stop => {
-                                        fleet::protocol::VideoControl::Stop
-                                    }
-                                    fleet::protocol::ChairmanVideoControl::Restart => {
-                                        fleet::protocol::VideoControl::Restart
-                                    }
-                                };
-                                self.operator_runtime_video_control(local);
-                                self.ui.status = format!(
-                                    "Председатель видео: {:?}; команд отправлено: {sent}",
-                                    command.control
-                                );
-                            }
-                            Err(error) => {
-                                jlog!(
-                                    "[FleetController] CHAIRMAN_VIDEO_REJECTED agent={agent_id} session={session_id} show={} epoch={} seq={} reason={error}",
-                                    command.show_id,
-                                    command.authority_epoch,
-                                    command.sequence
-                                );
-                                self.ui.status =
-                                    format!("Команда председателя видео отклонена: {error}");
-                            }
-                        }
-                    } else {
+                    if current != Some(session_id) {
                         jlog!(
                             "[FleetController] STALE_CHAIRMAN_VIDEO agent={agent_id} session={session_id} current={current:?}"
+                        );
+                    } else if show_outcome.changed && show_outcome.error.is_none() {
+                        let local = match command.control {
+                            fleet::protocol::ChairmanVideoControl::Start => {
+                                fleet::protocol::VideoControl::Start
+                            }
+                            fleet::protocol::ChairmanVideoControl::Pause => {
+                                fleet::protocol::VideoControl::Pause
+                            }
+                            fleet::protocol::ChairmanVideoControl::Resume => {
+                                fleet::protocol::VideoControl::Resume
+                            }
+                            fleet::protocol::ChairmanVideoControl::Stop => {
+                                fleet::protocol::VideoControl::Stop
+                            }
+                            fleet::protocol::ChairmanVideoControl::Restart => {
+                                fleet::protocol::VideoControl::Restart
+                            }
+                        };
+                        self.operator_runtime_video_control(local);
+                    } else if let Some(error) = &show_outcome.error {
+                        jlog!(
+                            "[FleetController] CHAIRMAN_VIDEO_REJECTED agent={agent_id} session={session_id} show={} epoch={} seq={} reason={error}",
+                            command.show_id,
+                            command.authority_epoch,
+                            command.sequence
                         );
                     }
                 }
@@ -673,37 +563,17 @@ impl App {
                         .iter()
                         .find(|agent| agent.agent_id == agent_id)
                         .map(|agent| agent.session_id);
-                    if current == Some(session_id) {
-                        let mut next = || next_presentation_id();
-                        match self.show_service.transitional_mut().on_chairman_media_command(
-                            &agent_id,
-                            session_id,
-                            &command,
-                            &mut next
-                        ) {
-                            Ok(plan) => {
-                                let sent = plan.media.len();
-                                self.dispatch_navigation_plan(plan);
-                                self.ui.status = format!(
-                                    "Председатель: медиа {:?}; команд отправлено: {sent}",
-                                    command.control
-                                );
-                            }
-                            Err(error) => {
-                                jlog!(
-                                    "[FleetController] CHAIRMAN_MEDIA_REJECTED agent={agent_id} session={session_id} show={} slide={} shape={} seq={} reason={error}",
-                                    command.show_id,
-                                    command.slide,
-                                    command.shape_id,
-                                    command.sequence
-                                );
-                                self.ui.status =
-                                    format!("Команда медиа председателя отклонена: {error}");
-                            }
-                        }
-                    } else {
+                    if current != Some(session_id) {
                         jlog!(
                             "[FleetController] STALE_CHAIRMAN_MEDIA agent={agent_id} session={session_id} current={current:?}"
+                        );
+                    } else if let Some(error) = &show_outcome.error {
+                        jlog!(
+                            "[FleetController] CHAIRMAN_MEDIA_REJECTED agent={agent_id} session={session_id} show={} slide={} shape={} seq={} reason={error}",
+                            command.show_id,
+                            command.slide,
+                            command.shape_id,
+                            command.sequence
                         );
                     }
                 }
@@ -724,22 +594,8 @@ impl App {
                                     agent_id.clone(),
                                     (session_id, state.clone()),
                                 );
-                                self.show_service.transitional_mut().on_chairman_authority_delivered(
-                                    &agent_id,
-                                    session_id,
-                                    &state,
-                                    &Ok(()),
-                                    now
-                                );
                             }
                             Err(error) => {
-                                self.show_service.transitional_mut().on_chairman_authority_delivered(
-                                    &agent_id,
-                                    session_id,
-                                    &state,
-                                    &Err(error.clone()),
-                                    now
-                                );
                                 self.ui.status = format!("Доставка полномочий: {error}");
                                 if let Some(pending) =
                                     self.fleet.controller.chairman_deliveries.get_mut(&agent_id)
@@ -765,32 +621,13 @@ impl App {
                         .find(|agent| agent.agent_id == agent_id)
                         .map(|agent| agent.session_id);
                     if current == Some(session_id) {
-                        let now = Instant::now();
-                        let mut next = || next_presentation_id();
-                        match self.show_service.transitional_mut().on_chairman_ack_reconciled(
-                            &agent_id,
-                            session_id,
-                            &ack,
-                            now,
-                            &mut next
-                        ) {
-                            Ok((true, plan)) => {
-                                if let Some(state) = &ack.state {
-                                    self.fleet.controller.chairman_states.insert(
-                                        agent_id.clone(),
-                                        (session_id, Some(state.clone())),
-                                    );
-                                    self.fleet.controller.chairman_deliveries.remove(&agent_id);
-                                }
-                                self.dispatch_navigation_plan(plan);
-                                self.ui.status =
-                                    "Председатель подтвердил управление показом".into();
-                            }
-                            Ok((false, plan)) => {
-                                self.dispatch_navigation_plan(plan);
-                            }
-                            Err(error) => {
-                                self.ui.status = format!("Подтверждение председателя: {error}");
+                        if show_outcome.error.is_none() && show_outcome.notice.is_some() {
+                            if let Some(state) = &ack.state {
+                                self.fleet.controller.chairman_states.insert(
+                                    agent_id.clone(),
+                                    (session_id, Some(state.clone())),
+                                );
+                                self.fleet.controller.chairman_deliveries.remove(&agent_id);
                             }
                         }
                         self.fleet_chairman_tick();
@@ -824,10 +661,6 @@ impl App {
                         .find(|a| a.agent_id == agent_id)
                         .map(|a| a.session_id);
                     if current == Some(status.session_id) {
-                        let now = Instant::now();
-                        let mut next = || next_presentation_id();
-                        let navigation = self.show_service.transitional_mut().on_status_reconciled(&agent_id, &status, now, &mut next);
-                        self.dispatch_navigation_plan(navigation);
                         let pending_key = (agent_id.clone(), status.operation_id);
                         let mut resolve_pending = false;
                         if let Some(pending) = self.fleet.controller.pending_presentations.get_mut(&pending_key) {
@@ -1621,13 +1454,16 @@ impl App {
             .group_id
             .max(saved.retired.iter().map(|retired| retired.show_id).max().unwrap_or(0));
         reserve_presentation_id_above(max_id);
-        for retired in &saved.retired {
-            self.show_service.transitional_mut().restore_retired_show(
-                &retired.agent_id,
-                retired.show_id,
-                retired.material.file_meta()
-            );
-        }
+        let retired: Vec<_> = saved
+            .retired
+            .iter()
+            .map(|retired| crate::application::show::RestoreRetiredShow {
+                agent_id: retired.agent_id.clone(),
+                show_id: retired.show_id,
+                material: retired.material.file_meta(),
+            })
+            .collect();
+        self.show_service.restore_retired_shows(&retired);
         self.recovery_set_enabled(true);
         self.recovery_set_finish_pending(false);
         self.recovery_set_material_hint(None, None);
@@ -1727,26 +1563,28 @@ impl App {
             &modes
         );
         self.refresh_animation_expectations_for_sha(&saved.material.file_meta().sha256);
-        for participant in &saved_participants {
-            self.show_service.transitional_mut().restore_participant(
-                &participant.agent_id,
-                participant.show_id,
-                participant.locally_closed
-            );
-            if saved.material.kind == crate::material::MaterialKind::Video {
-                self.show_service.transitional_mut().restore_video_desired_mute(
-                    &participant.agent_id,
-                    participant.muted
-                );
-            }
-        }
-        for retired in saved_retired {
-            self.show_service.transitional_mut().restore_retired_show(
-                &retired.agent_id,
-                retired.show_id,
-                retired.material.file_meta()
-            );
-        }
+        let restore_participants: Vec<_> = saved_participants
+            .iter()
+            .map(|participant| crate::application::show::RestoreParticipant {
+                agent_id: participant.agent_id.clone(),
+                show_id: participant.show_id,
+                locally_closed: participant.locally_closed,
+                muted: (saved.material.kind == crate::material::MaterialKind::Video)
+                    .then(|| participant.muted)
+                    .flatten(),
+            })
+            .collect();
+        self.show_service
+            .restore_saved_participants(&restore_participants);
+        let restore_retired: Vec<_> = saved_retired
+            .iter()
+            .map(|retired| crate::application::show::RestoreRetiredShow {
+                agent_id: retired.agent_id.clone(),
+                show_id: retired.show_id,
+                material: retired.material.file_meta(),
+            })
+            .collect();
+        self.show_service.restore_retired_shows(&restore_retired);
         let total = saved
             .total
             .or_else(|| item_info.as_ref().and_then(|(_, _, pages)| *pages));
@@ -1757,7 +1595,7 @@ impl App {
                     .min(u64::MAX)
             )
         });
-        self.show_service.transitional_mut().restore_active_state_elapsed_click(
+        self.show_service.restore_active_state(
             saved.show_position(),
             total,
             elapsed.map(|_| Instant::now()),
@@ -2208,7 +2046,6 @@ impl App {
         let previous_source_error = previous_recovery.source_error.clone();
         let plan = self.show_service.start_with_modes(group_id, file.clone(), seeds.clone(), &modes);
         self.refresh_animation_expectations_for_sha(&file.sha256);
-        self.scene_material_started(&seeds);
         for seed in &seeds {
             if seed.agent_id == show_coordinator::LOCAL_TARGET {
                 continue;
@@ -2266,6 +2103,8 @@ impl App {
             return;
         }
         self.show_service.commit(transaction);
+        // Сцена запускается только после подтверждённой durable-записи.
+        self.scene_material_started(&seeds);
         if kind == crate::material::MaterialKind::PowerPoint
             && self.show_service.active().is_some_and(|active| {
                 active
@@ -2370,7 +2209,12 @@ impl App {
                 }
                 Err(error) => {
                     skipped += 1;
-                    self.show_service.transitional_mut().on_open_error(&seed.agent_id, seed.session_id, seed.show_id, error.clone());
+                    self.show_service.on_open_error(
+                        &seed.agent_id,
+                        seed.session_id,
+                        seed.show_id,
+                        error.clone(),
+                    );
                     jlog!("[FleetController] PRESENTATION_OPEN_FAILED agent={} reason={error}", seed.agent_id);
                 }
             }
@@ -2550,7 +2394,7 @@ impl App {
                     // Автоматическое закрытие retired-показа допускает
                     // ограниченный повтор; ручное закрытие можно повторить
                     // отдельной командой.
-                    self.show_service.transitional_mut().on_retired_close_failed(&target, now);
+                    self.show_service.on_retired_close_failed(&target, now);
                     jlog!("[FleetController] PRESENTATION_CLOSE_FAILED agent={} show={} reason={error}", target.agent_id, target.show_id);
                 }
             }
@@ -2576,9 +2420,6 @@ impl App {
         let closing_group = self.show_service.active().map(|active| active.group_id);
         let transaction = self.show_service.begin_transaction();
         let plan = self.show_service.close_active();
-        if let Some(group_id) = closing_group {
-            self.operator_runtime_close_for_group(group_id);
-        }
         if let Err(error) = self.fleet_recovery_save_critical(true) {
             // Ни local Close, ни команды Agent не отправлены: старая группа
             // остаётся рабочей, а сохранённое состояние — прежним.
@@ -2592,6 +2433,12 @@ impl App {
             return false;
         }
         self.show_service.commit(transaction);
+        // Локальный движок закрывается только после подтверждённой durable
+        // записи. Ошибка записи выше сохраняет прежнюю группу и не трогает
+        // операторский runtime.
+        if let Some(group_id) = closing_group {
+            self.operator_runtime_close_for_group(group_id);
+        }
         self.recovery_set_chairman_hint(None);
         let now = Instant::now();
         let dispatch = self.dispatch_close_targets(plan.close, now);
@@ -2808,6 +2655,30 @@ impl App {
     }
 
 
+    /// Переходный адаптер: GUI передаёт show-событие прикладному владельцу,
+    /// исполняет возвращённые планы и обновляет только визуальный status.
+    fn apply_show_event(
+        &mut self,
+        event: &fleet::FleetEvent,
+    ) -> crate::application::show::ShowEventOutcome {
+        let mut next = || next_presentation_id();
+        let mut outcome = self.show_service.handle_fleet_event(
+            event,
+            &self.fleet.registry,
+            Instant::now(),
+            &mut next,
+        );
+        for plan in outcome.plans.drain(..) {
+            self.dispatch_navigation_plan(plan);
+        }
+        if let Some(error) = outcome.error.clone() {
+            self.ui.status = error;
+        } else if let Some(notice) = outcome.notice.clone() {
+            self.ui.status = notice;
+        }
+        outcome
+    }
+
     pub(crate) fn dispatch_navigation_plan(
         &mut self,
         plan: show_coordinator::NavigationPlan
@@ -2993,7 +2864,7 @@ impl App {
                 jlog!("[FleetController] RECOVERY_OPEN agent={} session={} show={} operation={} mode={:?} slide={:?} sha={}", command.agent_id, command.session_id, command.show_id, command.operation_id, command.display_mode, command.slide, command.file.sha256);
             }
             Err(error) => {
-                self.show_service.transitional_mut().on_recovery_open_error(
+                self.show_service.recovery_open_failed(
                     &command.agent_id,
                     command.session_id,
                     command.show_id,
@@ -3007,7 +2878,8 @@ impl App {
 
     fn dispatch_transition_open(&mut self, command: show_coordinator::OpenCommand, now: Instant) {
         let Some(handle) = self.fleet.controller.handle.as_ref() else {
-            self.show_service.transitional_mut().fail_transition(&command.agent_id, "Fleet-сервер не запущен".into());
+            self.show_service
+                .transition_failed(&command.agent_id, "Fleet-сервер не запущен".into());
             return;
         };
         let record = self.fleet.registry.get(&command.agent_id);
@@ -3015,7 +2887,7 @@ impl App {
             record.state == AgentConnectionState::Online && record.session_id == command.session_id
         });
         if !session_ok {
-            self.show_service.transitional_mut().fail_transition(
+            self.show_service.transition_failed(
                 &command.agent_id,
                 "Сессия Agent изменилась до открытия нового runtime".into(),
             );
@@ -3024,7 +2896,7 @@ impl App {
         if command.display_mode == crate::material::DisplayMode::Raster
             && !record.is_some_and(|record| record.capabilities.supports_raster_show())
         {
-            self.show_service.transitional_mut().fail_transition(
+            self.show_service.transition_failed(
                 &command.agent_id,
                 "Agent не поддерживает RasterRuntime".into(),
             );
@@ -3086,7 +2958,7 @@ impl App {
                 );
             }
             Err(error) => {
-                self.show_service.transitional_mut().fail_transition(&command.agent_id, error.clone());
+                self.show_service.transition_failed(&command.agent_id, error.clone());
                 jlog!(
                     "[FleetController] DISPLAY_OPEN_FAILED agent={} reason={error}",
                     command.agent_id
@@ -3115,7 +2987,7 @@ impl App {
                 .map(|participant| participant.agent_id.clone())
                 .collect();
             for agent_id in ids {
-                self.show_service.transitional_mut().fail_transition(
+                self.show_service.transition_failed(
                     &agent_id,
                     "Материал текущего показа не найден в списке Controller".into(),
                 );
@@ -3202,28 +3074,26 @@ impl App {
             }
         }
         for (agent_id, error) in failures {
-            self.show_service.transitional_mut().fail_transition(&agent_id, error);
+            self.show_service.transition_failed(&agent_id, error);
         }
         for agent_id in idle {
             let mut next = || next_presentation_id();
             match self
                 .show_service
-                .transitional_mut().begin_transition_open(&agent_id, Instant::now(), &mut next)
+                .transition_open_plan(&agent_id, Instant::now(), &mut next)
             {
-                Ok(Some(command)) => {
-                    let mut plan = show_coordinator::NavigationPlan::default();
-                    plan.transition_open.push(command);
+                Ok(Some(plan)) => {
                     self.dispatch_navigation_plan(plan);
                 }
                 Ok(None) => {}
-                Err(error) => self.show_service.transitional_mut().fail_transition(&agent_id, error),
+                Err(error) => self.show_service.transition_failed(&agent_id, error),
             }
         }
         for agent_id in ready {
             let mut next = || next_presentation_id();
             match self
                 .show_service
-                .transitional_mut().begin_transition_close(&agent_id, Instant::now(), &mut next)
+                .transition_close_command(&agent_id, Instant::now(), &mut next)
             {
                 Ok(Some(command)) => {
                     let result = self.fleet.controller.handle.as_ref().map_or_else(
@@ -3237,7 +3107,7 @@ impl App {
                         },
                     );
                     if let Err(error) = result {
-                        self.show_service.transitional_mut().transition_close_failed(&agent_id, error.clone());
+                        self.show_service.transition_close_failed(&agent_id, error.clone());
                         jlog!(
                             "[FleetController] DISPLAY_CLOSE_FAILED agent={agent_id} reason={error}"
                         );
@@ -3245,7 +3115,7 @@ impl App {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.show_service.transitional_mut().transition_close_failed(&agent_id, error.clone());
+                    self.show_service.transition_close_failed(&agent_id, error.clone());
                     jlog!(
                         "[FleetController] DISPLAY_CLOSE_FAILED agent={agent_id} reason={error}"
                     );
@@ -4093,11 +3963,11 @@ impl App {
                 ) {
                     Some(crate::fleet::sync::RasterSlideTransferState::Ready) => {}
                     Some(crate::fleet::sync::RasterSlideTransferState::Failed(error)) => {
-                        self.show_service.transitional_mut().recovery_note_error(
+                        self.show_service.recovery_note_error(
                             &request.agent_id,
                             format!("PNG слайда {slide} не готов: {error}"),
                         );
-                        if let Some(asset) = self.show_service.transitional_mut().recovery_asset_request(&request.agent_id) {
+                        if let Some(asset) = self.show_service.recovery_asset_request(&request.agent_id) {
                             if let Some(sync) = self.fleet.controller.sync.as_ref() {
                                 sync.recheck_raster_slide(
                                     request.agent_id.clone(),
@@ -4112,7 +3982,7 @@ impl App {
                     }
                     _ => continue,
                 }
-                if let Some(asset) = self.show_service.transitional_mut().recovery_asset_request(&request.agent_id) {
+                if let Some(asset) = self.show_service.recovery_asset_request(&request.agent_id) {
                     // Ранее полученный Ready не считается вечной гарантией:
                     // существующий Transfer заново проверит файл на Agent.
                     if let Some(sync) = self.fleet.controller.sync.as_ref() {
@@ -4139,7 +4009,9 @@ impl App {
                 }
             }
             let mut next = || next_presentation_id();
-            let plan = self.show_service.transitional_mut().recover_open(&request, Instant::now(), &mut next);
+            let plan = self
+                .show_service
+                .recovery_open_plan(&request, Instant::now(), &mut next);
             self.dispatch_navigation_plan(plan);
         }
     }
@@ -4276,11 +4148,11 @@ impl App {
                 }
             }
             if attempts > 3 {
-                self.show_service.transitional_mut().on_chairman_authority_delivered(
+                self.show_service.chairman_authority_delivery_failed(
                     &record.agent_id,
                     record.session_id,
                     &state,
-                    &Err("нет подтверждения доставки полномочий".into()),
+                    "нет подтверждения доставки полномочий".into(),
                     now
                 );
                 self.ui.status = "Нет подтверждения доставки полномочий Agent".into();
@@ -4305,11 +4177,11 @@ impl App {
                 }
                 Err(error) => {
                     if attempts >= 3 {
-                        self.show_service.transitional_mut().on_chairman_authority_delivered(
+                        self.show_service.chairman_authority_delivery_failed(
                             &record.agent_id,
                             record.session_id,
                             &state,
-                            &Err(error.clone()),
+                            error.clone(),
                             now
                         );
                         self.ui.status = format!("Не удалось отправить полномочия: {error}");
@@ -4342,20 +4214,13 @@ impl App {
             }
         }
         for (agent_id, session_id, show_id, operation_id, error) in timed_out {
-            if self.show_service.recovery_open_matches(&agent_id, session_id, show_id, operation_id) {
-                self.show_service.transitional_mut().on_recovery_open_error(&agent_id, session_id, show_id, operation_id, error.into());
-            }
-            let transition_open = self.show_service.active().is_some_and(|active| {
-                active.participants.get(&agent_id).is_some_and(|participant| {
-                    participant.display_transition.as_ref().is_some_and(|transition| {
-                        transition.phase == show_coordinator::DisplayTransitionPhase::OpeningNew
-                            && transition.open_operation == operation_id
-                    })
-                })
-            });
-            if transition_open {
-                self.show_service.transitional_mut().fail_transition(&agent_id, error.into());
-            }
+            self.show_service.recovery_open_timeout(
+                &agent_id,
+                session_id,
+                show_id,
+                operation_id,
+                error.into(),
+            );
         }
     }
 
