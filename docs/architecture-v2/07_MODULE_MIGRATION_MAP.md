@@ -24,7 +24,7 @@
 | `src/ui_fleet_agent.rs`: AgentApp poll/connect/cache | `application::agent` | Независимый loop, events и jobs |
 | `ui_fleet_agent.rs`: panels/update | `apps/agent-ui` | Сохранить egui Agent |
 | `src/ui_player.rs`, `src/ui_preview.rs`, `src/ui_settings.rs`, `src/ui_vinteo.rs` | `legacy-ui::*` | Временно сохранить; Controller заменяется после соответствующих API |
-| `src/ui_net.rs` | Нет | SAFE_DELETE в №3 после исключения из `main.rs`; не переносить вкладку «Сеть» |
+| `src/ui_net.rs` | Нет | **Удалён в №3** вместе с объявлением из `main.rs`; вкладку «Сеть» не переносить |
 | `src/theme.rs`, `src/dashboard.rs` | `legacy-ui`; дизайн-токены React отдельно | Не переносить egui Painter в TypeScript; визуальные контракты переписать |
 | `src/stage.rs` | `apps/agent-ui::stage` + `application::stage` | Сохранить фон/TopMost/minimize/Escape; Win32 за platform port |
 | `src/screen.rs`: Timer/LocalTime | `core::scene` | Монотонная логика отделена от отрисовки |

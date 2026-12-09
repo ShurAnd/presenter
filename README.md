@@ -1,105 +1,119 @@
 # Presentator
 
-Программа для показа презентаций. Controller — полноценное рабочее место:
-локальный показ PDF, PowerPoint, видео и картинок, Vinteo и управление парком
-Agent. Agent — облегчённое приложение компьютера показа или планшета, которое
-подключается к Controller по защищённому Fleet WSS/TLS. Один exe, без установки
-и без Python.
+Presentator — Windows-приложение для показа PowerPoint, PDF, изображений, видео
+и локального аудио. Controller объединяет рабочее место оператора, Vinteo и
+управление парком Agent. Agent получает материалы по защищённому Fleet WSS/TLS
+и показывает их из проверенного локального кэша.
 
-- **Версия:** 3.2.0 (ветка `v3.2`). Стабильная v2.5.4 — тег `v2.5.4`, ветка `v2-stable`.
-- **Платформа:** Windows 10/11 x64 (PowerPoint через COM, libmpv, PDFium).
-- **Сборка:** `cargo build --release` → `target/release/presentator.exe`.
-- **Fleet:** автоматическая передача материалов Controller → Agent, локальный
-  кэш, удалённый PowerPoint, PDF и изображения, выбор «этот компьютер»/отдельных/
-  всех Agent и групповые Next/Prev/GoTo с фактическими позициями и ручной
-  синхронизацией. Этапы 4–6.3 и сокращённый 6.6 реализованы:
-  **IMPLEMENTATION COMPLETE — HARDWARE ACCEPTANCE PENDING**; приёмка на
-  физических компьютерах и планшетах отложена. Синхронизация шагов анимации,
-  удалённые видео/аудио (отложены) и независимые группы пока не реализованы.
-- **Навигация для ИИ-агентов:** [`AGENTS.md`](AGENTS.md).
+- **Версия:** 3.2.0, ветка `v3.2`.
+- **Платформа:** Windows 10/11 x64.
+- **Развертывание:** один `presentator.exe`, без установки и Python.
+- **Удалённые материалы:** Native/Raster PowerPoint, PDF, изображения и видео;
+  удалённое аудио не реализовано.
+- **Форматы совместимости:** Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1.
 
-## ВКС Vinteo
-
-Вкладка «ВКС», настройки подключения, вызовы, завершение участника и разовая
-диагностика реализованы; протокол проверен на физическом Vinteo ГТ2-1080
-(ПО 2.9.7.1). Интеграция выключена по умолчанию; перед рабочим использованием
-учитывать ограничения из [дизайна](docs/design/VINTEO_INTEGRATION.md) и
-[проверок](docs/testing/VINTEO_TESTING.md).
-
-## Быстрый старт
-
-```powershell
-# PDFium не хранится в git; скрипт скачает его и вошьёт в exe вместе с иконкой
-powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
-
-# либо обычная сборка, если vendor\pdfium\pdfium.dll уже на месте
-cargo build --release
-```
-
-Запуск:
+## Запуск
 
 ```text
-presentator.exe                 # Controller (полный Presentator и Fleet)
+presentator.exe                         # Controller
 presentator.exe --mode controller
-presentator.exe --mode agent    # облегчённый Agent управляемого устройства
-presentator.exe --mode classic  # устаревший алиас Controller
-presentator.exe --add file.pdf  # добавить файл в локальный список
+presentator.exe --mode agent            # управляемое устройство
+presentator.exe --mode classic          # совместимый alias Controller
+presentator.exe --add file.pdf          # добавить файл в локальный список
+presentator.exe --profile work          # изолированный профиль
 ```
 
-Классические `--server`, `--connect`, `--net` и `--watchdog --server` больше не
-запускают старую сеть. Удалённые устройства подключаются только как Fleet Agent.
-Старые сетевые записи автозапуска удаляются при обновлении, если принадлежат
-текущему EXE.
+Controller и Agent можно переключать в работающем приложении после подтверждения
+освобождения активных ресурсов. `--lab` включает локальный стенд; параметры
+приведены в `src/profile.rs` и `docs/testing/FLEET_LAB.md`.
 
-Режимы Controller и Agent переключаются в работающем окне: Controller — выбор в
-«Настройках», Agent — кнопка «Перейти в Controller». Перезапуск EXE не нужен;
-при активных подсистемах запрашивается подтверждение.
+Старые `--server`, `--connect`, `--net` и `--watchdog --server` не запускают
+прежнюю сеть. Удалённые устройства подключаются только как Fleet Agent.
 
-## Документация
+## Сборка
 
-- [`PROJECT.md`](PROJECT.md) — полная сводка: цель, архитектура, протокол, решения,
-  что проверено и что осталось.
-- [`docs/README.md`](docs/README.md) — индекс документации.
-- [`docs/releases/3.1.0.md`](docs/releases/3.1.0.md) — текущий релиз с интеграцией Vinteo.
-- [`docs/backlog.md`](docs/backlog.md) — открытые задачи, включая Vinteo.
-- [`tests/fixtures/3.0/README.md`](tests/fixtures/3.0/README.md) — тестовые файлы
-  и чек-лист ручной проверки.
+В полном репозитории на Windows x64:
 
-## Структура
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
+```
 
-| Папка | Что внутри |
-|---|---|
-| `src/` | исходники программы и тесты |
-| `docs/` | релизы, тесты, история этапов, снимки |
-| `scripts/` | сборка, проверки, генерация тестовых файлов |
-| `tests/fixtures/` | тестовые медиафайлы (PDF, PPTX, видео, звук, картинки) |
-| `vendor/` | вшитые libmpv и PDFium |
-| `assets/` | иконка и стандартный фон |
+Результат: `target\release\presentator.exe`. Скрипт подготавливает PDFium и
+встраивает PDFium/libmpv в EXE. Если `vendor\pdfium\pdfium.dll` уже подготовлен,
+возможен обычный `cargo build --release`.
 
-Историю изменений по этапам смотрите в `docs/history/`; это архивные отчёты,
-их команды и пути могут относиться к старым версиям.
-
-## Проверки
+На согласованной контрольной точке разработки используется:
 
 ```powershell
 cargo check --all-targets
-cargo test                       # нативные/e2e — вручную
-cargo test vinteo                # новые тесты ВКС
-cargo clippy --all-targets
+git diff --check
 ```
 
-Релиз 3.1.0: 540 passed, 0 failed, 29 ignored (включая 139 тестов Vinteo).
-Автоматические тесты не заменяют испытания на физическом оборудовании: протокол
-Vinteo проверен на ГТ2-1080 ПО 2.9.7.1 (16/16 и 28/28 ручных испытаний).
+Полный `cargo test`, Clippy, audit и Release не запускаются без отдельного
+разрешения владельца. Правила и допустимые целевые проверки описаны в
+[`AGENTS.md`](AGENTS.md). Автоматические проверки не заменяют физическую приёмку
+PowerPoint, Vinteo, мониторов и Agent.
 
-Нативные тесты PowerPoint, видео и реестра запускаются скриптами
-`scripts/verify_*.ps1` на тестовом рабочем столе.
+## Основные возможности
+
+- локальный и удалённый показ, предпросмотр и миниатюры;
+- одна управляемая группа Agent с фактическими позициями;
+- Native-анимации, встроенные медиа, Native/Raster по устройству;
+- Next/Previous/GoTo, групповой видеопульт и Seek;
+- Restore, Chairman Lock, Force Finish и Selective Sync;
+- SHA-256 кэш, докачка, офлайн-пакеты и recovery;
+- фон, таймер, часы, выбор монитора и отдельное окно оператора;
+- ВКС Vinteo ГТ2-1080, включая DPAPI-хранение пароля.
+
+Актуальные ограничения: [`PROJECT.md`](PROJECT.md). Открытый долг:
+[`docs/backlog.md`](docs/backlog.md).
+
+## Architecture v2
+
+Пакеты аудита и проверки OOXML/Tauri 2/WebView2 завершены. Изолированный
+прототип находится в `prototypes/ooxml-controller/` и не подключён к production.
+Решение — контролируемый пилот; немедленная замена операторского PowerPoint
+не разрешена результатами проверки.
+
+Пакет №3 удалил доказанно мёртвый старый сетевой GUI и сократил документацию.
+Следующий пакет №4 не начинается без отдельного задания.
+
+- [`docs/architecture-v2/README.md`](docs/architecture-v2/README.md) — входная точка.
+- [`docs/architecture-v2/11_ROADMAP.md`](docs/architecture-v2/11_ROADMAP.md) — Roadmap.
+- [`docs/architecture-v2/15_CLEANUP_RESULTS.md`](docs/architecture-v2/15_CLEANUP_RESULTS.md) —
+  результаты очистки.
+
+## Документация
+
+- [`PROJECT.md`](PROJECT.md) — актуальное описание продукта и архитектуры.
+- [`CHANGELOG.md`](CHANGELOG.md) — краткая история.
+- [`docs/README.md`](docs/README.md) — индекс специализированных и исторических
+  документов.
+- [`docs/design/SINGLE_EXE_BUILD.md`](docs/design/SINGLE_EXE_BUILD.md) — одно-EXE сборка.
+- [`docs/design/VINTEO_INTEGRATION.md`](docs/design/VINTEO_INTEGRATION.md) — Vinteo.
+- [`docs/testing/FLEET_LAB.md`](docs/testing/FLEET_LAB.md) — локальный Fleet Lab.
+- [`tests/fixtures/3.0/README.md`](tests/fixtures/3.0/README.md) — fixtures.
+
+## Каталоги
+
+| Путь | Назначение |
+|---|---|
+| `src/` | Rust production-код и тесты одного binary crate |
+| `prototypes/ooxml-controller/` | изолированный OOXML/Tauri/React spike |
+| `docs/` | архитектура, дизайн, испытания, история и релизы |
+| `scripts/` | сборка, проверки, стенд и генерация fixtures |
+| `tests/fixtures/` | проверочные медиафайлы |
+| `assets/` | иконка и стандартный фон |
+| `vendor/` | упаковка PDFium/libmpv |
+
+`target/`, `node_modules/`, review-архивы и локальные профили не являются
+исходниками и не включаются в Git.
 
 ## Сторонние компоненты
 
-- **libmpv / FFmpeg** — динамически загружаемая DLL, вшита в exe
-  (`vendor/libmpv`). Сборка shinchiro распространяется по GPL; при передаче
-  программы третьим лицам учитывайте требования лицензии.
-- **PDFium** — BSD-3-Clause, DLL вшита в exe (`vendor/pdfium`).
-- **egui / eframe**, **tokio**, **pdfium-render**, **hayro** и остальные крейты —
-  см. `Cargo.toml` и лицензии соответствующих проектов.
+- libmpv/FFmpeg — динамически загружаемая встроенная DLL; сборка shinchiro/GPL.
+- PDFium — BSD-3-Clause, встроенная DLL.
+- ChristopherVR/ooxml — Apache-2.0; закреплённые лицензии и NOTICE находятся в
+  `prototypes/ooxml-controller/licenses/` и vendored viewer.
+- Остальные Rust/npm зависимости и версии указаны в манифестах, lock-файлах и
+  `prototypes/ooxml-controller/THIRD_PARTY.md`.
