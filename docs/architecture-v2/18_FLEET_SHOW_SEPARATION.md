@@ -97,7 +97,7 @@ cancelled=0 state_removed=true`. SHA-256 review-архива — в итогов
 Выполнено: `cargo check`, `cargo check --all-targets`,
 `cargo check --all-targets --features stage761-test-driver`, debug probe,
 `git diff --check`, `scan_ui_symbols.py`. Debug probe:
-`APPLICATION_PROBE OK ... revision=27 commands=19 deadlines=17 snapshots=27
+`APPLICATION_PROBE OK ... revision=27 commands=19 deadlines=18 snapshots=27
 cancelled=256 state_removed=true`. Probe проверяет сквозной runtime-маршрут
 StartShow/Next/GoTo/Chairman/Close/ForceFinish и direct recording sink для
 фактических команд. Не выполнялись: cargo test, Clippy, audit, Fleet Lab,

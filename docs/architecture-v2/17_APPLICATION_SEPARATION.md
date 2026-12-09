@@ -350,7 +350,7 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 - `cargo check --all-targets` — PASS.
 - `cargo check --all-targets --features stage761-test-driver` — PASS.
 - `cargo run --quiet -- --application-probe` — PASS, вывод:
-  `APPLICATION_PROBE OK ... revision=27 commands=19 deadlines=17 snapshots=27 cancelled=256 state_removed=true`.
+  `APPLICATION_PROBE OK ... revision=27 commands=19 deadlines=18 snapshots=27 cancelled=256 state_removed=true`.
 - Сквозной runtime-маршрут probe: StartShow → Next → GoTo → Chairman →
   Close → ForceFinish через `AppCommand::Show`; snapshot содержит ShowSnapshot.
 - `App` не содержит поля ShowService; production `transitional_mut()` из GUI
