@@ -625,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn stage84_window_priority_survives_ready_pause_stop_restart_and_ended() {
+    fn window_priority_survives_ready_pause_stop_restart_and_ended() {
         let mut t = runtime(false);
         t.events.send(VideoEvent::Window(100)).unwrap();
         t.runtime.poll();
@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn stage84_error_releases_window_only_after_actual_closed() {
+    fn error_releases_window_only_after_actual_closed() {
         let mut t = runtime(false);
         t.events.send(VideoEvent::Window(300)).unwrap();
         t.events.send(VideoEvent::Error("decoder failed".into())).unwrap();

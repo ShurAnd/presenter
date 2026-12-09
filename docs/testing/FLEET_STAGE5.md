@@ -68,13 +68,13 @@
   локально. Group-кнопки навигации отделены от локальных. `fleet_close_presentations`
   и старт новой группы не закрывают посторонний локальный показ. Замена локального
   участника независимым материалом удаляет его из группы без закрытия нового.
-- **Тесты:** `stage51_independent_local_pdf_is_not_captured_by_remote_group`,
-  `stage51_independent_local_video_is_not_captured_by_remote_group`,
-  `stage51_independent_local_powerpoint_is_not_captured_by_remote_group`,
-  `stage51_group_close_does_not_close_independent_local_show`,
-  `stage51_local_close_does_not_close_remote_group`,
-  `stage51_replaced_local_member_becomes_independent_show`,
-  `stage51_plain_local_mode_without_fleet_still_navigates`.
+- **Тесты:** `independent_local_pdf_is_not_captured_by_remote_group`,
+  `independent_local_video_is_not_captured_by_remote_group`,
+  `independent_local_powerpoint_is_not_captured_by_remote_group`,
+  `group_close_does_not_close_independent_local_show`,
+  `local_close_does_not_close_remote_group`,
+  `replaced_local_member_becomes_independent_show`,
+  `plain_local_mode_without_fleet_still_navigates`.
 - **Ограничение:** одновременный локальный и удалённый показ на физических
   компьютерах не проверялся; двойной клик/Drag & Drop и локальные анимации
   покрыты прежними тестами.
@@ -126,8 +126,8 @@
   группы; при неизвестном количестве показывается явное сообщение. Номер
   проверяется через `u32::try_from`/`checked_add`; нулевой слайд не адресуется.
   Вне группы Home/End сохраняют прежнее локальное поведение.
-- **Тесты:** `stage51_group_home_end_unknown_total_and_range_are_safe`,
-  `stage51_local_home_end_outside_group_keep_previous_behavior`,
+- **Тесты:** `group_home_end_unknown_total_and_range_are_safe`,
+  `local_home_end_outside_group_keep_previous_behavior`,
   `ui_remote_only_group_supports_next_prev_goto_and_typed_navigation`.
 - **Ограничение:** реальные Home/End добавлены в PowerPoint-сценарий, но новый
   физический прогон 5.1 не выполнялся.
@@ -230,8 +230,8 @@ REVIEW06 — идентичность локального участника: *
   `host_close_generation_addresses_old_show_without_changing_current_b`,
   `end_guard_does_not_accept_release_of_previous_generation_for_new_show`,
   `shutdown_barrier_needs_release_of_the_same_generation`,
-  `stage512_com_error_does_not_confirm_document_release`,
-  `stage512_new_generation_open_does_not_confirm_previous_document`.
+  `com_error_does_not_confirm_document_release`,
+  `new_generation_open_does_not_confirm_previous_document`.
 - **Ограничение:** поздний реальный `Closed`, `CloseFailed` и замена A→B под
   настоящим PowerPoint остаются в аппаратной приёмке.
 

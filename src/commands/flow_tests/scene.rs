@@ -237,7 +237,7 @@ fn command_timer_switching_modes_resets_elapsed_and_keeps_duration() {
 }
 
 #[test]
-fn stage84_fast_reopen_stale_runtime_and_error_release_only_their_generation() {
+fn fast_reopen_stale_runtime_and_error_release_only_their_generation() {
     let mut a = test_app();
     stage8_video(&mut a, 8402);
     let first = a.session.show_gen;
@@ -263,7 +263,7 @@ fn stage84_fast_reopen_stale_runtime_and_error_release_only_their_generation() {
 }
 
 #[test]
-fn stage8_image_failure_preserves_show_and_reports_error() {
+fn image_failure_preserves_show_and_reports_error() {
     let mut a = test_app();
     a.session.show_gen += 1;
     a.session.show = Some(Show { id: 2, page: 0, pages: 1, gen: a.session.show_gen,
@@ -275,7 +275,7 @@ fn stage8_image_failure_preserves_show_and_reports_error() {
 }
 
 #[test]
-fn stage8_background_accepts_current_generation_and_ignores_old() {
+fn background_accepts_current_generation_and_ignores_old() {
     let mut a = test_app(); a.stage.bg_gen = 4;
     let frames = vec![(Arc::new(stage8_img()), Duration::ZERO)];
     stage8_out(&mut a, Out::Background { gen: 3, result: Ok(frames.clone()) });
@@ -287,7 +287,7 @@ fn stage8_background_accepts_current_generation_and_ignores_old() {
 }
 
 #[test]
-fn stage8_page_event_populates_only_current_pdf_cache() {
+fn page_event_populates_only_current_pdf_cache() {
     let mut a = test_app(); open_pdf(&mut a, 9, 20);
     let key = PageKey { id: 9, page: 0, w: 100, h: 100, thumb: false, view: FULL_VIEW };
     stage8_out(&mut a, Out::Page { key, image: stage8_img() });
@@ -298,7 +298,7 @@ fn stage8_page_event_populates_only_current_pdf_cache() {
 }
 
 #[test]
-fn stage8_page_error_reports_only_active_page() {
+fn page_error_reports_only_active_page() {
     let mut a = test_app(); open_pdf(&mut a, 9, 20);
     let key = PageKey { id: 9, page: 1, w: 100, h: 100, thumb: false, view: FULL_VIEW };
     stage8_out(&mut a, Out::PageErr { key, msg: "other page".into() });
@@ -310,7 +310,7 @@ fn stage8_page_error_reports_only_active_page() {
 }
 
 #[test]
-fn stage8_thumbnail_near_current_slide_is_retained() {
+fn thumbnail_near_current_slide_is_retained() {
     let mut a = test_app(); open_pdf(&mut a, 9, 20);
     a.render.thumb_busy.insert((9, 1));
     stage8_out(&mut a, Out::Thumb { id: 9, page: 1, image: stage8_img(), jpg: vec![1, 2, 3] });
@@ -320,14 +320,14 @@ fn stage8_thumbnail_near_current_slide_is_retained() {
 }
 
 #[test]
-fn stage8_thumbnail_far_from_current_slide_is_not_cached() {
+fn thumbnail_far_from_current_slide_is_not_cached() {
     let mut a = test_app(); open_pdf(&mut a, 9, 20);
     stage8_out(&mut a, Out::Thumb { id: 9, page: 12, image: stage8_img(), jpg: vec![1] });
     assert!(!a.render.previews.contains_key(&(9, 12)));
 }
 
 #[test]
-fn stage8_thumbnail_failure_clears_pending_but_remembers_error() {
+fn thumbnail_failure_clears_pending_but_remembers_error() {
     let mut a = test_app(); a.render.thumb_busy.insert((9, 4));
     stage8_out(&mut a, Out::ThumbErr { id: 9, page: 4 });
     assert!(!a.render.thumb_busy.contains(&(9, 4)));
@@ -335,7 +335,7 @@ fn stage8_thumbnail_failure_clears_pending_but_remembers_error() {
 }
 
 #[test]
-fn stage8_health_event_replaces_local_snapshot() {
+fn health_event_replaces_local_snapshot() {
     let mut a = test_app();
     let h = health::HealthInfo { cpu: 71.0, monitors: vec!["screen".into()], ..Default::default() };
     stage8_out(&mut a, Out::Health(h));
@@ -343,7 +343,7 @@ fn stage8_health_event_replaces_local_snapshot() {
 }
 
 #[test]
-fn stage8_prepared_event_marks_file_ready_and_keeps_page_count() {
+fn prepared_event_marks_file_ready_and_keeps_page_count() {
     let mut a = test_app(); a.session.items.push(Item { status: Status::Preparing, ..pdf_item(12, 0) });
     stage8_out(&mut a, Out::Prepared { id: 12, result: Ok((Some(PathBuf::from("ready.pdf")), 23)), linked: vec![] });
     assert_eq!(a.session.items[0].pages, 23);
@@ -352,14 +352,14 @@ fn stage8_prepared_event_marks_file_ready_and_keeps_page_count() {
 }
 
 #[test]
-fn stage8_prepared_event_for_deleted_file_is_ignored() {
+fn prepared_event_for_deleted_file_is_ignored() {
     let mut a = test_app();
     stage8_out(&mut a, Out::Prepared { id: 999, result: Ok((None, 55)), linked: vec![] });
     assert!(a.session.items.is_empty());
 }
 
 #[test]
-fn stage8_role_change_resets_show_cursor() {
+fn role_change_resets_show_cursor() {
     let mut a = test_app();
     a.apply(Cmd::Cursor { on: true });
     assert!(a.stage.show_cursor);
@@ -373,7 +373,7 @@ fn stage8_role_change_resets_show_cursor() {
 }
 
 #[test]
-fn stage8_trim_pages_retains_only_adjacent_cached_pages() {
+fn trim_pages_retains_only_adjacent_cached_pages() {
     let mut a = test_app();
     for page in 0..12 {
         let key = PageKey { id: 1, page, w: 3, h: 3, thumb: false, view: FULL_VIEW };
@@ -386,7 +386,7 @@ fn stage8_trim_pages_retains_only_adjacent_cached_pages() {
 }
 
 #[test]
-fn stage8_reset_pages_clears_cache_failures_and_render_error() {
+fn reset_pages_clears_cache_failures_and_render_error() {
     let mut a = test_app();
     let key = PageKey { id: 1, page: 2, w: 3, h: 3, thumb: false, view: FULL_VIEW };
     a.render.failed.insert(key); a.render.render_error = Some("failure".into());
@@ -396,7 +396,7 @@ fn stage8_reset_pages_clears_cache_failures_and_render_error() {
 }
 
 #[test]
-fn stage8_add_local_routes_music_and_rejects_unsupported_formats() {
+fn add_local_routes_music_and_rejects_unsupported_formats() {
     let mut a = test_app(); let ctx = a.ctx.clone();
     a.add_local(PathBuf::from("song.flac"), Some("track".into()), &ctx);
     assert!(a.session.items.is_empty());
@@ -407,7 +407,7 @@ fn stage8_add_local_routes_music_and_rejects_unsupported_formats() {
 }
 
 #[test]
-fn stage8_file_paths_include_normalized_port_and_hash_slides() {
+fn file_paths_include_normalized_port_and_hash_slides() {
     let mut a = test_app(); a.cfg.port = " 9201 ".into();
     assert!(a.list_path().ends_with("list_9201.json"));
     assert!(a.audio_path().ends_with("audio_9201.json"));
@@ -417,7 +417,7 @@ fn stage8_file_paths_include_normalized_port_and_hash_slides() {
 }
 
 #[test]
-fn stage8_previews_prunes_far_thumbnail_entries_even_when_connected() {
+fn previews_prunes_far_thumbnail_entries_even_when_connected() {
     let mut a = test_app(); open_pdf(&mut a, 4, 12);
     for page in [0usize, 1, 6] {
         a.render.previews.insert((4, page), a.ctx.load_texture(format!("stage8_thumb_{page}"), stage8_img(), egui::TextureOptions::LINEAR));
@@ -432,7 +432,7 @@ fn stage8_previews_prunes_far_thumbnail_entries_even_when_connected() {
 }
 
 #[test]
-fn stage8_out_show_escape_arms_double_press_without_hiding_stage() {
+fn out_show_escape_arms_double_press_without_hiding_stage() {
     let mut a = test_app(); a.stage.visible = true;
     stage8_out(&mut a, Out::ShowEsc);
     assert!(a.stage.visible);
@@ -440,7 +440,7 @@ fn stage8_out_show_escape_arms_double_press_without_hiding_stage() {
 }
 
 #[test]
-fn stage8_prepared_background_failed_generation_does_not_change_current_background() {
+fn prepared_background_failed_generation_does_not_change_current_background() {
     let mut a = test_app();
     a.stage.bg_gen = 5;
     stage8_out(&mut a, Out::Background { gen: 2, result: Err("old failure".into()) });
@@ -448,7 +448,7 @@ fn stage8_prepared_background_failed_generation_does_not_change_current_backgrou
 }
 
 #[test]
-fn stage9_scene_windowed_background_keeps_scene_alive_without_native_window() {
+fn scene_windowed_background_keeps_scene_alive_without_native_window() {
     let mut a = test_app();
     stage9_scene_frame(&mut a);
     assert!(a.stage.visible);
@@ -459,7 +459,7 @@ fn stage9_scene_windowed_background_keeps_scene_alive_without_native_window() {
 }
 
 #[test]
-fn stage9_scene_draws_clock_and_timer_as_separate_modes() {
+fn scene_draws_clock_and_timer_as_separate_modes() {
     for screen in [Screen::Clock, Screen::Timer] {
         let mut a = test_app();
         a.stage.screen = screen;
@@ -471,7 +471,7 @@ fn stage9_scene_draws_clock_and_timer_as_separate_modes() {
 }
 
 #[test]
-fn stage9_scene_pdf_handles_unrendered_page_without_blank_window_crash() {
+fn scene_pdf_handles_unrendered_page_without_blank_window_crash() {
     let mut a = test_app();
     open_pdf(&mut a, 907, 3);
     stage9_scene_frame(&mut a);
@@ -480,7 +480,7 @@ fn stage9_scene_pdf_handles_unrendered_page_without_blank_window_crash() {
 }
 
 #[test]
-fn stage9_scene_renders_static_background_texture() {
+fn scene_renders_static_background_texture() {
     let mut a = test_app();
     a.stage.bg = Some(background::Background::new(
         &a.ctx, vec![(Arc::new(stage8_img()), Duration::ZERO)],
@@ -490,7 +490,7 @@ fn stage9_scene_renders_static_background_texture() {
 }
 
 #[test]
-fn stage9_scene_pdf_can_display_previous_texture_while_page_is_prepared() {
+fn scene_pdf_can_display_previous_texture_while_page_is_prepared() {
     let mut a = test_app();
     open_pdf(&mut a, 911, 2);
     a.session.show.as_mut().unwrap().opened = Instant::now() - SWITCH_BG - Duration::from_secs(1);
@@ -503,7 +503,7 @@ fn stage9_scene_pdf_can_display_previous_texture_while_page_is_prepared() {
 }
 
 #[test]
-fn stage19_operator_pdf_setting_does_not_change_local_renderer() {
+fn operator_pdf_setting_does_not_change_local_renderer() {
     let mut a = test_app();
     a.net.connected = true;
     a.net.remote.pdf_engine = Some("pdfium".into());
@@ -514,7 +514,7 @@ fn stage19_operator_pdf_setting_does_not_change_local_renderer() {
 }
 
 #[test]
-fn stage19_pdf_engine_change_publishes_actual_result_and_preserves_show() {
+fn pdf_engine_change_publishes_actual_result_and_preserves_show() {
     let mut a = test_app();
     open_pdf(&mut a, 994, 4);
     let generation = a.session.show_gen;
@@ -534,7 +534,7 @@ fn stage19_pdf_engine_change_publishes_actual_result_and_preserves_show() {
 }
 
 #[test]
-fn stage20_long_row_text_is_single_line_and_clipped_to_its_column() {
+fn long_row_text_is_single_line_and_clipped_to_its_column() {
     let ctx = egui::Context::default();
     let target = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(160.0, 34.0));
     let frame = ctx.run(egui::RawInput::default(), |ctx| {
@@ -563,7 +563,7 @@ fn successful_com_completion_allows_win32_stage() {
 }
 
 #[test]
-fn stage51_group_close_does_not_close_independent_local_show() {
+fn group_close_does_not_close_independent_local_show() {
     let mut a = test_app();
     a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     open_pdf(&mut a, 24, 5);
@@ -573,7 +573,7 @@ fn stage51_group_close_does_not_close_independent_local_show() {
 }
 
 #[test]
-fn stage51_replaced_local_member_becomes_independent_show() {
+fn replaced_local_member_becomes_independent_show() {
     let mut a = test_app();
     a.show_control.start(1, stage51_group_file(), vec![
         stage51_remote_seed(),
@@ -588,7 +588,7 @@ fn stage51_replaced_local_member_becomes_independent_show() {
 }
 
 #[test]
-fn stage51_group_home_end_unknown_total_and_range_are_safe() {
+fn group_home_end_unknown_total_and_range_are_safe() {
     let mut a = test_app();
     a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     a.act(Cmd::GoTo { page: usize::MAX });
@@ -608,7 +608,7 @@ fn stage51_group_home_end_unknown_total_and_range_are_safe() {
 }
 
 #[test]
-fn stage51_local_home_end_outside_group_keep_previous_behavior() {
+fn local_home_end_outside_group_keep_previous_behavior() {
     let mut a = test_app();
     open_pdf(&mut a, 28, 5);
     a.act(Cmd::GoTo { page: usize::MAX });
@@ -618,7 +618,7 @@ fn stage51_local_home_end_outside_group_keep_previous_behavior() {
 }
 
 #[test]
-fn stage512_com_error_does_not_confirm_document_release() {
+fn com_error_does_not_confirm_document_release() {
     let mut a = test_app();
     stage8_ppt(&mut a, 41);
     let gen = a.session.show_gen;
@@ -629,7 +629,7 @@ fn stage512_com_error_does_not_confirm_document_release() {
 }
 
 #[test]
-fn stage512_new_generation_open_does_not_confirm_previous_document() {
+fn new_generation_open_does_not_confirm_previous_document() {
     let mut a = test_app();
     stage8_ppt(&mut a, 42);
     let gen_a = a.session.show_gen;

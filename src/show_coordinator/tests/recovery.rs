@@ -29,7 +29,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_online_excluded_agent_close_is_not_duplicated_by_recovery_tick() {
+    fn online_excluded_agent_close_is_not_duplicated_by_recovery_tick() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 2, 0, 1), now);
@@ -50,7 +50,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_return_all_local_exits_preserve_event_until_operator_close() {
+    fn return_all_local_exits_preserve_event_until_operator_close() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -66,7 +66,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_return_material_change_and_close_cancel_stale_requests() {
+    fn return_material_change_and_close_cancel_stale_requests() {
         let mut c = coordinator(false);
         let now = Instant::now();
         let mut id = 1600;
@@ -91,7 +91,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_return_escape_during_recovery_cancels_open_cycle() {
+    fn return_escape_during_recovery_cancels_open_cycle() {
         let mut c = coordinator(false);
         let now = Instant::now();
         let mut id = 1800;
@@ -112,7 +112,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_return_material_change_closes_already_sent_return_open() {
+    fn return_material_change_closes_already_sent_return_open() {
         let mut c = coordinator(false);
         let now = Instant::now();
         let mut id = 1900;
@@ -130,7 +130,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_raster_return_after_escape_uses_open_raster() {
+    fn raster_return_after_escape_uses_open_raster() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -158,7 +158,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_mode_and_target_changes_during_recovery_use_latest_intent() {
+    fn mode_and_target_changes_during_recovery_use_latest_intent() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -184,7 +184,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_unconfirmed_recovery_shown_is_ignored() {
+    fn unconfirmed_recovery_shown_is_ignored() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -212,7 +212,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_material_change_cancels_sent_raster_recovery_open() {
+    fn material_change_cancels_sent_raster_recovery_open() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -241,7 +241,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_04_wrong_material_uses_existing_recovery_open() {
+    fn wrong_material_uses_existing_recovery_open() {
         let mut c = coordinator(false);
         let now = Instant::now();
         {
@@ -263,7 +263,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_runtime_lost_during_navigation_escalates_to_existing_recovery() {
+    fn runtime_lost_during_navigation_escalates_to_existing_recovery() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);

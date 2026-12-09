@@ -79,7 +79,7 @@ use super::*;
     }
 
     #[test]
-    fn stage664_native_action_sequence_keeps_every_intent() {
+    fn native_action_sequence_keeps_every_intent() {
         use crate::fleet::protocol::NativeAction;
         let mut c = coordinator(false);
         let now = Instant::now();
@@ -106,7 +106,7 @@ use super::*;
     }
 
     #[test]
-    fn stage664_native_action_syncs_raster_only_after_slide_change() {
+    fn native_action_syncs_raster_only_after_slide_change() {
         use crate::fleet::protocol::NativeAction;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -525,7 +525,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_stale_session_and_duplicate_status_do_not_repeat_commands() {
+    fn stale_session_and_duplicate_status_do_not_repeat_commands() {
         let mut c = ShowCoordinator::default();
         c.start(1, pdf_file(), vec![seed("a", 10)]);
         let now = Instant::now();
@@ -549,7 +549,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_raster_asset_recheck_is_bounded_and_reset_after_error() {
+    fn raster_asset_recheck_is_bounded_and_reset_after_error() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -578,7 +578,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_unconfirmed_and_error_statuses_do_not_complete_operations() {
+    fn unconfirmed_and_error_statuses_do_not_complete_operations() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
@@ -604,7 +604,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_unconfirmed_transition_status_does_not_open_new_runtime() {
+    fn unconfirmed_transition_status_does_not_open_new_runtime() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
@@ -636,7 +636,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_running_native_and_raster_are_accepted_without_open() {
+    fn running_native_and_raster_are_accepted_without_open() {
         let (mut c, now) = restored_group();
         let mut next = || 9000;
         let native = c.on_status_reconciled("a", &status(10, 3, 0, 1), now, &mut next);
@@ -651,7 +651,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_running_runtime_with_changed_position_gets_absolute_goto() {
+    fn running_runtime_with_changed_position_gets_absolute_goto() {
         let (mut c, now) = restored_group();
         let mut id = 9100;
         let mut next = || {
@@ -666,7 +666,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_missing_runtime_allocates_new_show_id_and_opens() {
+    fn missing_runtime_allocates_new_show_id_and_opens() {
         let (mut c, now) = restored_group();
         let mut id = 9200;
         let mut next = || {
@@ -687,7 +687,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_saved_local_exit_is_not_reopened() {
+    fn saved_local_exit_is_not_reopened() {
         let mut c = ShowCoordinator::default();
         c.start_with_modes(
             7_401,
@@ -711,7 +711,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_local_exit_while_controller_absent_is_not_reopened() {
+    fn local_exit_while_controller_absent_is_not_reopened() {
         let (mut c, now) = restored_group();
         let mut idle = status(10, 0, 0, 2);
         idle.phase = PresentationPhase::Idle;
@@ -727,7 +727,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_open_in_flight_is_not_repeated() {
+    fn open_in_flight_is_not_repeated() {
         let (mut c, now) = restored_group();
         let mut preparing = status(10, 3, 0, 1);
         preparing.phase = PresentationPhase::Preparing;
@@ -742,7 +742,7 @@ use super::*;
     }
 
     #[test]
-    fn stage674_default_native_and_explicit_raster_persist_between_presentations() {
+    fn default_native_and_explicit_raster_persist_between_presentations() {
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![seed("a", 10), seed("b", 20)]);
         assert_eq!(
@@ -779,7 +779,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_02_healthy_show_is_not_reopened_or_navigated() {
+    fn healthy_show_is_not_reopened_or_navigated() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, pdf_file(), vec![seed("a", 10)]);
@@ -795,7 +795,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_03_lagging_agent_gets_absolute_goto_without_open() {
+    fn lagging_agent_gets_absolute_goto_without_open() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -810,7 +810,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_05_missing_runtime_is_opened_once_at_current_target() {
+    fn missing_runtime_is_opened_once_at_current_target() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -825,7 +825,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_14_stale_response_does_not_complete_new_target_generation() {
+    fn stale_response_does_not_complete_new_target_generation() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -847,7 +847,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_15_unconfirmed_old_runtime_release_blocks_new_open() {
+    fn unconfirmed_old_runtime_release_blocks_new_open() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &raster_status(10, 1, 0, 1), now);
@@ -863,7 +863,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_18_windows_focus_denial_is_not_reported_as_success() {
+    fn windows_focus_denial_is_not_reported_as_success() {
         let mut c = coordinator(false);
         let now = Instant::now();
         let mut initial = status(10, 1, 0, 1);

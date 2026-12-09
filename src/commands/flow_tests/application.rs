@@ -423,7 +423,7 @@ fn ui_keyboard_navigation_works_for_remote_group_without_local_show() {
 }
 
 #[test]
-fn stage8_ppt_focus_expired_restore_reports_failure_without_valid_window() {
+fn ppt_focus_expired_restore_reports_failure_without_valid_window() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.ppt.focus = PptFocus::Restoring { window: "other".into() };
     a.ppt.focus_restore_deadline = Some(Instant::now() - Duration::from_secs(1));
@@ -434,7 +434,7 @@ fn stage8_ppt_focus_expired_restore_reports_failure_without_valid_window() {
 }
 
 #[test]
-fn stage8_client_rtt_and_health_restore_live_telemetry() {
+fn client_rtt_and_health_restore_live_telemetry() {
     let mut a = test_app();
     stage8_client(&mut a, CliEvent::Rtt(88));
     assert_eq!(a.net.rtt, Some(88)); assert!(a.net.remote_live);
@@ -444,7 +444,7 @@ fn stage8_client_rtt_and_health_restore_live_telemetry() {
 }
 
 #[test]
-fn stage8_client_state_updates_active_item_and_last_show() {
+fn client_state_updates_active_item_and_last_show() {
     let mut a = test_app(); a.net.connected = true;
     let remote = StateMsg {
         items: vec![ItemInfo { id: 51, name: "music.pdf".into(), kind: "PDF".into(), ready: true, ..Default::default() }],
@@ -458,7 +458,7 @@ fn stage8_client_state_updates_active_item_and_last_show() {
 }
 
 #[test]
-fn stage8_client_close_after_connection_schedules_reconnect() {
+fn client_close_after_connection_schedules_reconnect() {
     let mut a = test_app(); a.net.connected = true;
     stage8_client(&mut a, CliEvent::Closed("connection lost".into()));
     assert!(!a.net.connected);
@@ -469,7 +469,7 @@ fn stage8_client_close_after_connection_schedules_reconnect() {
 }
 
 #[test]
-fn stage8_client_bad_password_disables_retries() {
+fn client_bad_password_disables_retries() {
     let mut a = test_app(); a.net.connected = true;
     stage8_client(&mut a, CliEvent::Closed("Неверный пароль".into()));
     assert!(a.net.reconnect.is_none());
@@ -477,7 +477,7 @@ fn stage8_client_bad_password_disables_retries() {
 }
 
 #[test]
-fn stage8_client_voluntary_disconnect_leaves_no_alarm() {
+fn client_voluntary_disconnect_leaves_no_alarm() {
     let mut a = test_app(); a.net.connected = true;
     stage8_client(&mut a, CliEvent::Closed(String::new()));
     assert!(a.net.lost.is_none());
@@ -486,7 +486,7 @@ fn stage8_client_voluntary_disconnect_leaves_no_alarm() {
 }
 
 #[test]
-fn stage8_client_thumbnail_is_accepted_only_for_current_remote_show() {
+fn client_thumbnail_is_accepted_only_for_current_remote_show() {
     let mut a = test_app(); a.net.connected = true;
     a.net.remote.active = Some(7);
     stage8_client(&mut a, CliEvent::Thumb { id: 8, page: 0, image: stage8_img() });
@@ -496,7 +496,7 @@ fn stage8_client_thumbnail_is_accepted_only_for_current_remote_show() {
 }
 
 #[test]
-fn stage8_server_failed_and_client_count_are_reported() {
+fn server_failed_and_client_count_are_reported() {
     let mut a = test_app();
     stage8_server(&mut a, SrvEvent::Clients(4));
     assert_eq!(a.net.clients, 4);
@@ -506,7 +506,7 @@ fn stage8_server_failed_and_client_count_are_reported() {
 }
 
 #[test]
-fn stage8_server_detects_old_protocol_client() {
+fn server_detects_old_protocol_client() {
     let mut a = test_app();
     stage8_server(&mut a, SrvEvent::Hello { version: String::new() });
     assert!(a.ui.status.contains("обновите"));
@@ -516,14 +516,14 @@ fn stage8_server_detects_old_protocol_client() {
 }
 
 #[test]
-fn stage8_server_does_not_execute_commands_without_server() {
+fn server_does_not_execute_commands_without_server() {
     let mut a = test_app(); a.session.items.push(pdf_item(1, 3));
     stage8_server(&mut a, SrvEvent::Cmd(Cmd::Clear));
     assert_eq!(a.session.items.len(), 1);
 }
 
 #[test]
-fn stage19_focus_loss_and_recovery_cover_pdf_video_and_image() {
+fn focus_loss_and_recovery_cover_pdf_video_and_image() {
     for kind in ["PDF", "VIDEO", "IMAGE"] {
         let mut a = test_app();
         open_pdf(&mut a, 991, 4);
@@ -552,7 +552,7 @@ fn stage19_focus_loss_and_recovery_cover_pdf_video_and_image() {
 }
 
 #[test]
-fn stage19_restore_timeout_is_reported_and_unknown_is_not_ok() {
+fn restore_timeout_is_reported_and_unknown_is_not_ok() {
     let mut a = test_app();
     open_pdf(&mut a, 992, 3);
     a.apply(Cmd::RestoreFocus);
@@ -563,7 +563,7 @@ fn stage19_restore_timeout_is_reported_and_unknown_is_not_ok() {
 }
 
 #[test]
-fn stage19_operator_focus_poll_preserves_remote_server_state() {
+fn operator_focus_poll_preserves_remote_server_state() {
     let mut a = test_app();
     a.net.connected = true;
     a.net.remote.active = Some(993);
@@ -577,7 +577,7 @@ fn stage19_operator_focus_poll_preserves_remote_server_state() {
 }
 
 #[test]
-fn stage19_pdf_engine_invalid_request_keeps_server_renderer() {
+fn pdf_engine_invalid_request_keeps_server_renderer() {
     let mut a = test_app();
     let before = a.local_state().pdf_engine;
     a.apply(Cmd::SetPdfEngine { engine: "invalid".into() });
@@ -831,7 +831,7 @@ fn paused_or_zoomed_show_does_not_auto_restore() {
 }
 
 #[test]
-fn stage51_independent_local_pdf_is_not_captured_by_remote_group() {
+fn independent_local_pdf_is_not_captured_by_remote_group() {
     let mut a = test_app();
     a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     open_pdf(&mut a, 21, 5);
@@ -841,7 +841,7 @@ fn stage51_independent_local_pdf_is_not_captured_by_remote_group() {
 }
 
 #[test]
-fn stage51_independent_local_video_is_not_captured_by_remote_group() {
+fn independent_local_video_is_not_captured_by_remote_group() {
     let mut a = test_app();
     a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     stage8_video(&mut a, 22);
@@ -851,7 +851,7 @@ fn stage51_independent_local_video_is_not_captured_by_remote_group() {
 }
 
 #[test]
-fn stage51_independent_local_powerpoint_is_not_captured_by_remote_group() {
+fn independent_local_powerpoint_is_not_captured_by_remote_group() {
     let mut a = test_app();
     a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     stage8_ppt(&mut a, 23);
@@ -862,7 +862,7 @@ fn stage51_independent_local_powerpoint_is_not_captured_by_remote_group() {
 }
 
 #[test]
-fn stage51_local_close_does_not_close_remote_group() {
+fn local_close_does_not_close_remote_group() {
     let mut a = test_app();
     a.show_control.start(1, stage51_group_file(), vec![stage51_remote_seed()]);
     open_pdf(&mut a, 25, 5);
@@ -873,7 +873,7 @@ fn stage51_local_close_does_not_close_remote_group() {
 }
 
 #[test]
-fn stage51_plain_local_mode_without_fleet_still_navigates() {
+fn plain_local_mode_without_fleet_still_navigates() {
     let mut a = test_app();
     open_pdf(&mut a, 27, 5);
     a.act(Cmd::GoTo { page: 3 });

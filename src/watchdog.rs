@@ -240,7 +240,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stage13_fast_crash_restart_uses_two_seconds_until_threshold() {
+    fn fast_crash_restart_uses_two_seconds_until_threshold() {
         for previous in 0..(FAST_CRASHES - 1) {
             let (next, wait) = restart_backoff(previous, Duration::from_secs(5));
             assert_eq!(next, previous + 1);
@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn stage13_fifth_fast_crash_causes_long_pause() {
+    fn fifth_fast_crash_causes_long_pause() {
         assert_eq!(restart_backoff(4, Duration::from_secs(29)),
             (5, Duration::from_secs(60)));
         assert_eq!(restart_backoff(5, Duration::ZERO),
@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn stage13_long_running_server_breaks_crash_streak_at_boundary() {
+    fn long_running_server_breaks_crash_streak_at_boundary() {
         assert_eq!(restart_backoff(17, Duration::from_secs(30)),
             (1, Duration::from_secs(2)));
         assert_eq!(restart_backoff(17, Duration::from_secs(3600)),
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn stage13_crash_counter_cannot_overflow_or_disable_throttling() {
+    fn crash_counter_cannot_overflow_or_disable_throttling() {
         assert_eq!(restart_backoff(u32::MAX, Duration::ZERO),
             (u32::MAX, Duration::from_secs(60)));
     }
@@ -312,20 +312,20 @@ mod tests {
     }
 
     #[test]
-    fn stage13_autostart_command_quotes_executable_with_spaces_and_unicode() {
+    fn autostart_command_quotes_executable_with_spaces_and_unicode() {
         let exe = std::path::Path::new(r"C:\Test Files\Презентатор\presentator.exe");
         assert_eq!(autostart_command(exe),
             r#""C:\Test Files\Презентатор\presentator.exe" --watchdog --server"#);
     }
 
     #[test]
-    fn stage13_log_location_is_under_presenter_directory() {
+    fn log_location_is_under_presenter_directory() {
         assert!(log_path().ends_with(std::path::Path::new("presenter").join("watchdog.log")));
     }
 
     #[cfg(windows)]
     #[test]
-    fn stage13_unknown_process_cannot_be_mistaken_for_hung_server() {
+    fn unknown_process_cannot_be_mistaken_for_hung_server() {
         // Enumerates real windows but does not modify or message any known process.
         assert!(!win::is_hung(u32::MAX));
     }

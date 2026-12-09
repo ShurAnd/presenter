@@ -33,7 +33,7 @@ async fn stress_loopback_repeated_connect_and_ping() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stage19_loopback_focus_and_pdf_settings_roundtrip() {
+async fn loopback_focus_and_pdf_settings_roundtrip() {
     let server = Sandbox::new().await;
     let mut ws = server.connect(false).await;
     assert!(matches!(server.event().await, SrvEvent::Hello { .. }));

@@ -5543,7 +5543,7 @@ mod pdf_lifecycle_tests {
     }
 
     #[test]
-    fn stage84_agent_show_tracks_video_hwnd_until_release() {
+    fn agent_show_tracks_video_hwnd_until_release() {
         let mut show = AgentShow::new(0, None);
         let file = FileMeta { sha256: "8".repeat(64), size: 1, name: "clip.mp4".into() };
         let mut current = video_presentation(file.clone());

@@ -260,7 +260,7 @@ fn command_audio_transport_is_harmless_with_empty_playlist() {
 }
 
 #[test]
-fn stage8_video_loading_ignores_playing_flag_until_armed() {
+fn video_loading_ignores_playing_flag_until_armed() {
     let mut a = test_app(); stage8_video(&mut a, 22);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Pos { pos: 4.0, dur: 40.0, playing: true } });
@@ -268,7 +268,7 @@ fn stage8_video_loading_ignores_playing_flag_until_armed() {
 }
 
 #[test]
-fn stage8_image_event_uploads_only_current_show() {
+fn image_event_uploads_only_current_show() {
     let mut a = test_app();
     a.session.show_gen += 1;
     a.session.show = Some(Show { id: 2, page: 0, pages: 1, gen: a.session.show_gen,
@@ -282,7 +282,7 @@ fn stage8_image_event_uploads_only_current_show() {
 }
 
 #[test]
-fn stage8_prepared_failure_and_missing_links_produce_visible_errors() {
+fn prepared_failure_and_missing_links_produce_visible_errors() {
     let mut a = test_app(); a.session.items.push(Item { status: Status::Preparing, ..pdf_item(12, 0) });
     stage8_out(&mut a, Out::Prepared { id: 12, result: Err("damaged".into()), linked: vec!["a.mp4".into()] });
     assert!(matches!(&a.session.items[0].status, Status::Error(s) if s == "damaged"));
@@ -290,7 +290,7 @@ fn stage8_prepared_failure_and_missing_links_produce_visible_errors() {
 }
 
 #[test]
-fn stage8_ppt_tick_times_out_stuck_loading_without_opening_com() {
+fn ppt_tick_times_out_stuck_loading_without_opening_com() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.session.show.as_mut().unwrap().opened = Instant::now() - PPT_TIMEOUT - Duration::from_secs(1);
     let ctx = a.ctx.clone(); a.tick_ppt(&ctx);
@@ -299,7 +299,7 @@ fn stage8_ppt_tick_times_out_stuck_loading_without_opening_com() {
 }
 
 #[test]
-fn stage8_client_replies_update_status_for_upload_success_and_error() {
+fn client_replies_update_status_for_upload_success_and_error() {
     let mut a = test_app();
     stage8_client(&mut a, CliEvent::UploadOk("slides.pdf".into()));
     assert!(a.ui.status.contains("slides.pdf"));
@@ -308,7 +308,7 @@ fn stage8_client_replies_update_status_for_upload_success_and_error() {
 }
 
 #[test]
-fn stage8_client_upload_progress_handles_empty_and_nonempty_totals() {
+fn client_upload_progress_handles_empty_and_nonempty_totals() {
     let mut a = test_app();
     stage8_client(&mut a, CliEvent::Progress { name: "x.zip".into(), sent: 1, total: 4 });
     assert!(a.ui.status.contains("25%"));
@@ -318,7 +318,7 @@ fn stage8_client_upload_progress_handles_empty_and_nonempty_totals() {
 }
 
 #[test]
-fn stage8_mirror_upload_success_and_error_have_distinct_messages() {
+fn mirror_upload_success_and_error_have_distinct_messages() {
     let mut a = test_app();
     a.net.mirror_tx.send(CliEvent::UploadOk("x.pdf".into())).unwrap();
     let ctx = a.ctx.clone(); a.poll(&ctx);
@@ -329,7 +329,7 @@ fn stage8_mirror_upload_success_and_error_have_distinct_messages() {
 }
 
 #[test]
-fn stage8_save_list_writes_locally_and_deduplicates() {
+fn save_list_writes_locally_and_deduplicates() {
     let scratch = Stage8Scratch::new();
     let mut a = test_app(); a.work_dir = scratch.0.clone();
     a.player.engine.add(scratch.path("a.mp3"), "sample".into());
@@ -342,7 +342,7 @@ fn stage8_save_list_writes_locally_and_deduplicates() {
 }
 
 #[test]
-fn stage8_load_list_restores_tracks_and_reports_missing_files() {
+fn load_list_restores_tracks_and_reports_missing_files() {
     let scratch = Stage8Scratch::new();
     let present = scratch.path("present.mp3");
     let missing = scratch.path("missing.mp3");
@@ -438,7 +438,7 @@ fn repeated_controller_creation_preserves_materials_and_list() {
 }
 
 #[test]
-fn stage8_delete_files_never_removes_non_owned_source() {
+fn delete_files_never_removes_non_owned_source() {
     let owned = Stage8Scratch::new();
     let external = Stage8Scratch::new();
     let src = external.path("external.pdf");
@@ -450,7 +450,7 @@ fn stage8_delete_files_never_removes_non_owned_source() {
 }
 
 #[test]
-fn stage8_delete_files_removes_owned_copy_and_unused_slide_directory() {
+fn delete_files_removes_owned_copy_and_unused_slide_directory() {
     let scratch = Stage8Scratch::new();
     let src = scratch.path("uploaded.pptx");
     let dir = scratch.path("slides_cache");
@@ -464,7 +464,7 @@ fn stage8_delete_files_removes_owned_copy_and_unused_slide_directory() {
 }
 
 #[test]
-fn stage8_add_files_local_iterates_music_and_unsupported_entries() {
+fn add_files_local_iterates_music_and_unsupported_entries() {
     let mut a = test_app(); let ctx = a.ctx.clone();
     a.add_files(vec![PathBuf::from("song.mp3"), PathBuf::from("invalid.dat")], &ctx);
     assert_eq!(a.player.engine.tracks.len(), 1);
@@ -472,7 +472,7 @@ fn stage8_add_files_local_iterates_music_and_unsupported_entries() {
 }
 
 #[test]
-fn stage9_scene_pdf_zoom_handles_missing_zoom_texture() {
+fn scene_pdf_zoom_handles_missing_zoom_texture() {
     let mut a = test_app();
     open_pdf(&mut a, 908, 2);
     a.session.show.as_mut().unwrap().zoom = 2.5;
@@ -483,7 +483,7 @@ fn stage9_scene_pdf_zoom_handles_missing_zoom_texture() {
 }
 
 #[test]
-fn stage9_scene_ppt_loading_keeps_show_while_stage_is_drawn() {
+fn scene_ppt_loading_keeps_show_while_stage_is_drawn() {
     let mut a = test_app();
     stage8_ppt(&mut a, 909);
     stage9_scene_frame(&mut a);
@@ -492,7 +492,7 @@ fn stage9_scene_ppt_loading_keeps_show_while_stage_is_drawn() {
 }
 
 #[test]
-fn stage9_scene_displays_loaded_image_presentation() {
+fn scene_displays_loaded_image_presentation() {
     let mut a = test_app();
     let img = background::Background::new(
         &a.ctx, vec![(Arc::new(stage8_img()), Duration::ZERO)],

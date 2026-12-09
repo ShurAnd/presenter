@@ -386,7 +386,7 @@ use super::*;
     }
 
     #[test]
-    fn stage672_click_status_matches_absolute_step_without_fake_zero() {
+    fn click_status_matches_absolute_step_without_fake_zero() {
         let mut show = empty_show();
         let file = file("deck.pptx", 'a');
         show.current = Some(current(1, 10, file.clone()));

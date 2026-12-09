@@ -177,7 +177,7 @@ use super::*;
     }
 
     #[test]
-    fn stage644_video_space_is_absolute_and_never_toggle() {
+    fn video_space_is_absolute_and_never_toggle() {
         use crate::fleet::protocol::{ChairmanVideoControl, VideoPhase};
         assert_eq!(
             video_space_action(VideoPhase::Playing),

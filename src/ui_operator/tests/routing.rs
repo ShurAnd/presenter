@@ -32,7 +32,7 @@ use super::*;
     }
 
     #[test]
-    fn stage673_operator_media_view_clears_on_slide_change() {
+    fn operator_media_view_clears_on_slide_change() {
         use crate::fleet::protocol::{MediaObjectStatus, MediaPlaybackState};
         let mut app = app();
         let handles = start_group(&mut app, &["agent-a"]);
@@ -81,7 +81,7 @@ use super::*;
     }
 
     #[test]
-    fn stage672_operator_view_shows_step_only_for_native_animation() {
+    fn operator_view_shows_step_only_for_native_animation() {
         let mut app = app();
         let handles = start_group(&mut app, &["agent-a"]);
         app.show_control

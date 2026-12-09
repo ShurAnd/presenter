@@ -783,7 +783,7 @@ use super::*;
     }
 
     #[test]
-    fn stage673_media_status_does_not_turn_unknown_into_zero() {
+    fn media_status_does_not_turn_unknown_into_zero() {
         let known = ppt::Media {
             id: 4,
             name: "clip".into(),

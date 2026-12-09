@@ -45,7 +45,7 @@ fn host_open_forwards_cursor_and_all_options() {
 }
 
 #[test]
-fn stage9_host_show_close_then_open_reuses_fake_worker() {
+fn host_show_close_then_open_reuses_fake_worker() {
     let (host, rx) = fake_host();
     host.current.store(12, Ordering::SeqCst);
     host.close();

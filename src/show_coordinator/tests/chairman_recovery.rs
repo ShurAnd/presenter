@@ -16,7 +16,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_chair2_capture_during_preparation_cancels_and_ignores_ack() {
+    fn chairman_capture_during_preparation_cancels_and_ignores_ack() {
         let (mut c, now) = chairman_group();
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         force_all_ready(&mut c);
@@ -37,7 +37,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_chair2_candidate_offline_and_native_error_clear_appointment() {
+    fn chairman_candidate_offline_and_native_error_clear_appointment() {
         let (mut c, now) = chairman_group();
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         c.on_offline("a", 1);
@@ -58,7 +58,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_chair2_reconnect_does_not_restore_authority_or_appointment() {
+    fn chairman_reconnect_does_not_restore_authority_or_appointment() {
         let (mut c, now) = chairman_group();
         let epoch = complete_assignment(&mut c, "a", now).unwrap();
         c.authorize_session("a", 2);
@@ -74,7 +74,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_restored_chairman_authority_is_not_restored() {
+    fn restored_chairman_authority_is_not_restored() {
         let (c, _) = restored_group();
         assert_eq!(c.control_source(), ControlSource::Operator);
         assert!(c.chairman_state_for_agent("a").is_none());
@@ -82,7 +82,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_chair2_capture_restores_operator_navigation_and_epoch_is_monotonic() {
+    fn chairman_capture_restores_operator_navigation_and_epoch_is_monotonic() {
         let (mut c, now) = chairman_group();
         let mut id = 4200;
         let mut next = || { id += 1; id };
@@ -106,7 +106,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_chair2_revokes_on_offline_error_local_exit_material_and_close() {
+    fn chairman_revokes_on_offline_error_local_exit_material_and_close() {
         let (mut c, now) = chairman_group();
         complete_assignment(&mut c, "a", now).unwrap();
         c.on_offline("a", 1);
@@ -141,7 +141,7 @@ use super::*;
     }
 
     #[test]
-    fn stage644_video_chairman_assigns_controls_and_revokes() {
+    fn video_chairman_assigns_controls_and_revokes() {
         use crate::fleet::protocol::{
             ChairmanVideoCommand, ChairmanVideoControl, VideoControl, VideoPhase
         };
@@ -209,7 +209,7 @@ use super::*;
     }
 
     #[test]
-    fn stage644_video_chairman_is_revoked_on_offline_and_not_restored_by_reconnect() {
+    fn video_chairman_is_revoked_on_offline_and_not_restored_by_reconnect() {
         use crate::fleet::protocol::VideoPhase;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();

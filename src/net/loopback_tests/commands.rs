@@ -269,7 +269,7 @@ async fn loopback_server_breaks_silent_client_connection() {
 }
 
 #[test]
-fn stage19_older_server_state_has_no_remote_pdf_capability() {
+fn older_server_state_has_no_remote_pdf_capability() {
     let state: StateMsg = serde_json::from_str(r#"{"items":[],"active":7,"page":0,"pages":1}"#).unwrap();
     assert_eq!(state.pdf_engine, None);
     assert_eq!(state.pdf_engine_error, None);

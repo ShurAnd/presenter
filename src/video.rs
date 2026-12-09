@@ -690,7 +690,7 @@ mod win {
         }
 
         #[test]
-        fn stage84_stage_policy_uses_live_window_in_every_video_state() {
+        fn stage_policy_uses_live_window_in_every_video_state() {
             use crate::fleet::protocol::VideoPhase;
             for state in [
                 VideoPhase::Preparing,
@@ -715,7 +715,7 @@ mod win {
         }
 
         #[test]
-        fn stage84_stale_window_cannot_mask_current_or_closing_window() {
+        fn stale_window_cannot_mask_current_or_closing_window() {
             assert_eq!(
                 super::super::first_valid_window([71, 72, 73], |hwnd| hwnd != 71),
                 Some(72)

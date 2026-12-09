@@ -1,7 +1,7 @@
 use super::*;
 
     #[test]
-    fn stage673_media_control_targets_selected_shape_and_skips_unavailable() {
+    fn media_control_targets_selected_shape_and_skips_unavailable() {
         use crate::fleet::protocol::MediaControl;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -63,7 +63,7 @@ use super::*;
     }
 
     #[test]
-    fn stage663_video_seek_requires_every_recipient_operation_and_session() {
+    fn video_seek_requires_every_recipient_operation_and_session() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -116,7 +116,7 @@ use super::*;
     }
 
     #[test]
-    fn stage663_video_seek_confirms_only_after_all_recipients_report_target() {
+    fn video_seek_confirms_only_after_all_recipients_report_target() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -182,7 +182,7 @@ use super::*;
     }
 
     #[test]
-    fn stage661_video_seek_requires_all_online_agents_and_preserves_absolute_target() {
+    fn video_seek_requires_all_online_agents_and_preserves_absolute_target() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -208,7 +208,7 @@ use super::*;
     }
 
     #[test]
-    fn stage661_video_seek_waits_for_all_online_agents() {
+    fn video_seek_waits_for_all_online_agents() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         for bad_state in [
             VideoPhase::Preparing,
@@ -248,7 +248,7 @@ use super::*;
     }
 
     #[test]
-    fn stage642_video_group_prepares_and_controls_all_ready_participants() {
+    fn video_group_prepares_and_controls_all_ready_participants() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -293,7 +293,7 @@ use super::*;
     }
 
     #[test]
-    fn stage642_video_partial_ready_and_reconnect_apply_only_latest_mute() {
+    fn video_partial_ready_and_reconnect_apply_only_latest_mute() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -318,7 +318,7 @@ use super::*;
     }
 
     #[test]
-    fn stage643_video_start_waits_for_confirmed_mute() {
+    fn video_start_waits_for_confirmed_mute() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -345,7 +345,7 @@ use super::*;
     }
 
     #[test]
-    fn stage644_video_reconnect_reopens_missing_runtime_ready_without_start() {
+    fn video_reconnect_reopens_missing_runtime_ready_without_start() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -402,7 +402,7 @@ use super::*;
     }
 
     #[test]
-    fn stage644_restore_video_keeps_states_and_prepares_missing_without_start() {
+    fn restore_video_keeps_states_and_prepares_missing_without_start() {
         use crate::fleet::protocol::VideoPhase;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -452,7 +452,7 @@ use super::*;
     }
 
     #[test]
-    fn stage644_restore_video_partial_offline_and_existing_open_are_not_duplicated() {
+    fn restore_video_partial_offline_and_existing_open_are_not_duplicated() {
         use crate::fleet::protocol::VideoPhase;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -486,7 +486,7 @@ use super::*;
     }
 
     #[test]
-    fn stage642_video_close_and_stale_video_status_are_bounded() {
+    fn video_close_and_stale_video_status_are_bounded() {
         use crate::fleet::protocol::VideoPhase;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();

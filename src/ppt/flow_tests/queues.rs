@@ -108,7 +108,7 @@ fn host_lag_probe_is_none_until_show_is_active() {
 }
 
 #[test]
-fn stage9_host_monotonic_clock_is_nonzero() {
+fn host_monotonic_clock_is_nonzero() {
     let first = now_ms();
     let second = now_ms();
     assert!(first >= 1);

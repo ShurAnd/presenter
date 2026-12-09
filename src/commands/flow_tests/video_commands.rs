@@ -92,7 +92,7 @@ fn local_image_and_standalone_video_do_not_offer_arrows() {
 }
 
 #[test]
-fn stage84_local_video_window_owns_stage_until_confirmed_close() {
+fn local_video_window_owns_stage_until_confirmed_close() {
     let mut a = test_app();
     stage8_video(&mut a, 8401);
     let gen = a.session.show_gen;
@@ -127,7 +127,7 @@ fn stage84_local_video_window_owns_stage_until_confirmed_close() {
 }
 
 #[test]
-fn stage8_video_ready_transitions_to_armed() {
+fn video_ready_transitions_to_armed() {
     let mut a = test_app(); stage8_video(&mut a, 22);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(85.0) });
@@ -137,7 +137,7 @@ fn stage8_video_ready_transitions_to_armed() {
 }
 
 #[test]
-fn stage8_video_playing_and_paused_follow_position_events() {
+fn video_playing_and_paused_follow_position_events() {
     let mut a = test_app(); stage8_video(&mut a, 22);
     let gen = a.session.show_gen;
     a.apply(Cmd::Play); // loading: ignored
@@ -152,7 +152,7 @@ fn stage8_video_playing_and_paused_follow_position_events() {
 }
 
 #[test]
-fn stage642_video_status_distinguishes_ready_stopped_and_ended() {
+fn video_status_distinguishes_ready_stopped_and_ended() {
     let mut a = test_app();
     stage8_video(&mut a, 22);
     let gen = a.session.show_gen;
@@ -173,7 +173,7 @@ fn stage642_video_status_distinguishes_ready_stopped_and_ended() {
 }
 
 #[test]
-fn stage642_local_video_mute_event_is_kept_for_group_status() {
+fn local_video_mute_event_is_kept_for_group_status() {
     let mut a = test_app();
     stage8_video(&mut a, 22);
     let gen = a.session.show_gen;
@@ -192,7 +192,7 @@ fn stage642_local_video_mute_event_is_kept_for_group_status() {
 }
 
 #[test]
-fn stage8_video_end_arms_again_without_closing_file() {
+fn video_end_arms_again_without_closing_file() {
     let mut a = test_app(); stage8_video(&mut a, 22);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(30.0) });
@@ -206,7 +206,7 @@ fn stage8_video_end_arms_again_without_closing_file() {
 }
 
 #[test]
-fn stage8_video_error_closes_only_current_generation() {
+fn video_error_closes_only_current_generation() {
     let mut a = test_app(); stage8_video(&mut a, 22);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Video { gen: gen + 1, ev: video::VideoEvent::Error("stale".into()) });
@@ -217,7 +217,7 @@ fn stage8_video_error_closes_only_current_generation() {
 }
 
 #[test]
-fn stage8_video_events_do_not_turn_pdf_into_video() {
+fn video_events_do_not_turn_pdf_into_video() {
     let mut a = test_app(); open_pdf(&mut a, 22, 4);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(100.0) });
@@ -226,7 +226,7 @@ fn stage8_video_events_do_not_turn_pdf_into_video() {
 }
 
 #[test]
-fn stage8_video_navigation_commands_keep_video_item_open() {
+fn video_navigation_commands_keep_video_item_open() {
     let mut a = test_app(); stage8_video(&mut a, 41);
     let id = a.session.show.as_ref().unwrap().id;
     for cmd in [Cmd::Next, Cmd::Prev, Cmd::GoTo { page: 0 }, Cmd::GoTo { page: 99 }] {
@@ -236,7 +236,7 @@ fn stage8_video_navigation_commands_keep_video_item_open() {
 }
 
 #[test]
-fn stage8_video_transport_toggles_armed_playing_and_paused() {
+fn video_transport_toggles_armed_playing_and_paused() {
     let mut a = test_app(); stage8_video(&mut a, 41);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Video { gen, ev: video::VideoEvent::Ready(50.0) });
@@ -249,7 +249,7 @@ fn stage8_video_transport_toggles_armed_playing_and_paused() {
 }
 
 #[test]
-fn stage9_scene_video_armed_does_not_start_native_decoder() {
+fn scene_video_armed_does_not_start_native_decoder() {
     let mut a = test_app();
     stage8_video(&mut a, 910);
     let gen = a.session.show_gen;
@@ -259,7 +259,7 @@ fn stage9_scene_video_armed_does_not_start_native_decoder() {
 }
 
 #[test]
-fn stage20_video_status_never_overlaps_controls_at_narrow_widths() {
+fn video_status_never_overlaps_controls_at_narrow_widths() {
     for width in [520.0, 750.0, 1000.0] {
         for state in [VideoState::Loading, VideoState::Armed, VideoState::Playing, VideoState::Paused] {
             let mut app = test_app();

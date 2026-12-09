@@ -326,7 +326,7 @@ mod stage9_tests {
     };
 
     #[test]
-    fn stage9_mpv_properties_commands_events_errors_and_drop() {
+    fn mpv_properties_commands_events_errors_and_drop() {
         SET_COUNT.store(0, Ordering::SeqCst);
         CMD_COUNT.store(0, Ordering::SeqCst);
         DESTROY_COUNT.store(0, Ordering::SeqCst);
@@ -353,7 +353,7 @@ mod stage9_tests {
     }
 
     #[test]
-    fn stage9_mpv_cstring_removes_embedded_nul_bytes() {
+    fn mpv_cstring_removes_embedded_nul_bytes() {
         let text = cstr("a\0b\0c");
         assert_eq!(text.to_bytes(), b"abc");
         assert_eq!(cstr("").to_bytes(), b"");

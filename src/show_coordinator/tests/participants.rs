@@ -1,7 +1,7 @@
 use super::*;
 
     #[test]
-    fn stage672_old_agent_without_capability_gets_only_slide_navigation() {
+    fn old_agent_without_capability_gets_only_slide_navigation() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10)]);
@@ -529,7 +529,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_target_change_while_waiting_material_is_applied_after_actual_shown() {
+    fn target_change_while_waiting_material_is_applied_after_actual_shown() {
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![seed("a", 10)]);
         let now = Instant::now();
@@ -583,7 +583,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_multiple_close_commands_for_one_agent_keep_separate_operations() {
+    fn multiple_close_commands_for_one_agent_keep_separate_operations() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 4, 0, 1), now);
@@ -627,7 +627,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_manual_sync_reconciles_wrong_display_mode() {
+    fn manual_sync_reconciles_wrong_display_mode() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -647,7 +647,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_foreign_runtime_is_conflict_without_close_or_open() {
+    fn foreign_runtime_is_conflict_without_close_or_open() {
         let (mut c, now) = restored_group();
         let mut foreign = status(30, 2, 0, 1);
         foreign.file = Some(other_file());
@@ -662,7 +662,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_sync_requires_actual_material_and_show_identity() {
+    fn sync_requires_actual_material_and_show_identity() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
@@ -684,7 +684,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_01_no_active_show_does_not_start_event() {
+    fn no_active_show_does_not_start_event() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let mut id = 8000;
@@ -696,7 +696,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_16_native_and_raster_keep_assigned_modes() {
+    fn native_and_raster_keep_assigned_modes() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let modes = BTreeMap::from([("a".into(), DisplayMode::Native), ("b".into(), DisplayMode::Raster)]);

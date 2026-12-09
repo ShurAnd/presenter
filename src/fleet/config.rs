@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn stage2_agent_profile_is_inferred_trusted_and_new_defaults_are_auto() {
+    fn agent_profile_is_inferred_trusted_and_new_defaults_are_auto() {
         let dir = std::env::temp_dir().join(format!("presentator_fleet_trusted_migrate_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

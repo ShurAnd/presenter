@@ -82,7 +82,7 @@ PowerPoint/Presentator не завершались. Перед native PowerPoint
 | A08 | Разрыв при Close | Подтверждение по актуальной сессии, без воскрешения | Close после reconnect, отдельные show_id и ограниченные повторы; UNIT | PASS | — |
 | A09 | Быстрые разрывы/восстановления | Backoff, нет цикла и stale session | Существующий reconnect/backoff и фильтрация сессий; INTEGRATION | PASS | — |
 | A10 | Один из двух Agent offline | Другой продолжает работу | Lifecycle и fan-out подтверждают независимость; REAL PROCESS/UNIT | PASS | — |
-| A11 | Все Agent offline | Последняя цель каждому после reconnect | `stage751_two_offline_agents_get_latest_target_after_reconnect`; UNIT | PASS | — |
+| A11 | Все Agent offline | Последняя цель каждому после reconnect | `two_offline_agents_get_latest_target_after_reconnect`; UNIT | PASS | — |
 | A12 | Agent после пропущенных команд | Не исполнять историю, применить актуальное состояние | Материал/show/режим/позиция согласованы по последнему intent; UNIT | PASS | — |
 
 ## Матрица B — передача и Fleet Cache
@@ -256,7 +256,7 @@ Native серии завершались с кодом 0; лимит корре�
 | ID | Результат | Статус |
 |---|---|---|
 | O75-01 | Исходный FAIL сохранён. Фактическая цепочка: `stage ← IME ← video`, TopMost у stage снят. Относительный порядок правильный, соседство не гарантировано. После исправления 3/3 isolated PASS. Production z-order не ослаблен | FIXED |
-| Vinteo/PDFium | Исходный Vinteo FAIL сохранён. В 7.6 FIX подтверждён `WSAEWOULDBLOCK` (10035) на принятом неблокирующем сокете; сервер и синхронизация исправлены, 20/20 повторов и 139/139 Vinteo PASS. Новый полный прогон прошёл для Vinteo, но упал на `stage87_pdfium_cancel_allows_rename_and_reopen` | VINTEO FIXED / FULL FAIL PDFium |
+| Vinteo/PDFium | Исходный Vinteo FAIL сохранён. В 7.6 FIX подтверждён `WSAEWOULDBLOCK` (10035) на принятом неблокирующем сокете; сервер и синхронизация исправлены, 20/20 повторов и 139/139 Vinteo PASS. Новый полный прогон прошёл для Vinteo, но упал на `pdfium_cancel_allows_rename_and_reopen` | VINTEO FIXED / FULL FAIL PDFium |
 
 ## Полная регрессия исходного 7.6
 
@@ -306,7 +306,7 @@ Native серии завершались с кодом 0; лимит корре�
 - один полный `cargo test` со стандартным параллелизмом — **FAILED: 1421 passed,
   1 failed, 47 ignored**, 165,34 с. Оба проверенных HTTP-теста отмены прошли;
   единственный FAIL — не связанный с правкой
-  `render::stage8_tests::stage87_pdfium_cancel_allows_rename_and_reopen` на
+  `render::stage8_tests::pdfium_cancel_allows_rename_and_reopen` на
   ожидании `Out::Page` (`src/render.rs:1601`). Полный журнал —
   `target/stage76-fix-full-regression.log`; полный прогон не объявляется успешным;
 - `cargo check --all-targets`, `git diff --check`,
@@ -328,7 +328,7 @@ Native серии завершались с кодом 0; лимит корре�
 ## Оставшиеся проблемы и риски
 
 - Полный `cargo test` после Vinteo FIX не зелёный из-за PDFium-теста
-  `stage87_pdfium_cancel_allows_rename_and_reopen`; Vinteo 20/20 и 139/139 PASS,
+  `pdfium_cancel_allows_rename_and_reopen`; Vinteo 20/20 и 139/139 PASS,
   но общий FAILED не скрывается. PDFium в другие подсистемы этого FIX не входит.
 
 - Нет доказательства REAL PROCESS crash Controller с независимым Agent для C01–C12.
@@ -441,7 +441,7 @@ Push, merge и tag не выполняются.
   `target\release\presentator.exe`, **80 266 240 байт**, 03.12.2026 14:37,
   SHA-256 **1C684744165F6C9DD39C3AE003A894FE8B1FEB3A2FFF147E91E9A675782E8A6B**.
 - Полная регрессия не запускалась; известный PDFium FAIL
-  `stage87_pdfium_cancel_allows_rename_and_reopen` остаётся вне 7.6.1.
+  `pdfium_cancel_allows_rename_and_reopen` остаётся вне 7.6.1.
 - Временные профили `stage761*` удалены; тестовые процессы завершены.
   Копии журналов и recovery-файла сохранены в
   `target/stage761-evidence/` (не в Git).

@@ -1339,7 +1339,7 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn stage17_hwnd_fallback_excludes_editor_and_other_processes() {
+    fn hwnd_fallback_excludes_editor_and_other_processes() {
         let windows = vec![
             window(10, 42, "PPTFrameClass", "deck.pptx - PowerPoint"),
             window(20, 99, "screenClass", ""),
@@ -1351,7 +1351,7 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn stage17_hwnd_fallback_rejects_ambiguous_or_invalid_windows() {
+    fn hwnd_fallback_rejects_ambiguous_or_invalid_windows() {
         assert_eq!(unique_slideshow_window(42, "deck.pptx", &[
             window(30, 42, "screenClass", ""), window(31, 42, "screenClass", "")
         ]), 0);
@@ -1517,7 +1517,7 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn stage17_hwnd_fallback_finds_russian_windowed_show_from_real_diagnostic() {
+    fn hwnd_fallback_finds_russian_windowed_show_from_real_diagnostic() {
         let windows = vec![
             window(1640224, 16636, "HardwareMonitorWindowClass", "HardwareMonitorWindow"),
             window(2688882, 16636, "PPTFrameClass", "Демонстрация PowerPoint - [stage12_three_slides.pptx [Нередактируемый]] - PowerPoint"),
@@ -1528,7 +1528,7 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn stage17_hwnd_fallback_checks_windowed_show_filename_and_ambiguity() {
+    fn hwnd_fallback_checks_windowed_show_filename_and_ambiguity() {
         let show = window(30, 42, "PPTFrameClass", "PowerPoint Slide Show - [DECK.PPTX] - PowerPoint");
         assert_eq!(unique_slideshow_window(42, "deck.pptx", &[show.clone()]), 30);
         assert_eq!(unique_slideshow_window(42, "other.pptx", &[show.clone()]), 0);
@@ -1726,7 +1726,7 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn stage17_stage_z_order_targets_only_the_current_process() {
+    fn stage_z_order_targets_only_the_current_process() {
         let windows = vec![
             (11, 100, STAGE_TITLE.into()),
             (22, 200, STAGE_TITLE.into()),
@@ -1739,7 +1739,7 @@ mod slideshow_handle_tests {
     }
 
     #[test]
-    fn stage17_stage_z_order_ignores_ambiguous_duplicate_windows() {
+    fn stage_z_order_ignores_ambiguous_duplicate_windows() {
         let windows = vec![
             (11, 100, STAGE_TITLE.into()),
             (12, 100, STAGE_TITLE.into()),
@@ -4540,7 +4540,7 @@ mod com {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[test]
-        fn stage12_com_retries_rejected_calls_and_preserves_result() {
+        fn com_retries_rejected_calls_and_preserves_result() {
             let calls = AtomicUsize::new(0);
             let result: R<usize> = retry(|| {
                 let attempt = calls.fetch_add(1, Ordering::SeqCst);
@@ -4552,7 +4552,7 @@ mod com {
         }
 
         #[test]
-        fn stage12_com_retries_server_call_later() {
+        fn com_retries_server_call_later() {
             let mut calls = 0;
             let result: R<i32> = retry(|| {
                 calls += 1;
@@ -4564,7 +4564,7 @@ mod com {
         }
 
         #[test]
-        fn stage12_com_nonretryable_error_fails_immediately() {
+        fn com_nonretryable_error_fails_immediately() {
             let mut calls = 0;
             let result: R<()> = retry(|| {
                 calls += 1;
@@ -4575,7 +4575,7 @@ mod com {
         }
 
         #[test]
-        fn stage16_com_busy_retry_stops_at_time_limit_and_returns_last_error() {
+        fn com_busy_retry_stops_at_time_limit_and_returns_last_error() {
             use std::sync::atomic::{AtomicUsize, Ordering};
             let calls = AtomicUsize::new(0);
             let started = Instant::now();
@@ -4593,13 +4593,13 @@ mod com {
         }
 
         #[test]
-        fn stage12_com_rejects_null_or_scalar_as_dispatch() {
+        fn com_rejects_null_or_scalar_as_dispatch() {
             assert_eq!(to_disp(&VARIANT::new()).err().unwrap().code(), E_POINTER);
             assert_eq!(to_disp(&i(17)).err().unwrap().code(), E_POINTER);
         }
 
         #[test]
-        fn stage12_com_unicode_names_and_variant_values_roundtrip() {
+        fn com_unicode_names_and_variant_values_roundtrip() {
             let text = "Слайд — тест 🦊";
             let encoded = wide(text);
             assert_eq!(encoded.last().copied(), Some(0));
@@ -4609,7 +4609,7 @@ mod com {
         }
 
         #[test]
-        fn stage12_com_io_error_keeps_message_and_hresult() {
+        fn com_io_error_keeps_message_and_hresult() {
             let e = io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied-for-test"));
             assert_eq!(e.code(), E_FAIL);
             assert!(e.message().to_string().contains("denied-for-test"));

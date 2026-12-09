@@ -32,7 +32,7 @@ fn command_audio_volume_clamps_without_needing_audio_engine() {
 }
 
 #[test]
-fn stage8_video_repeat_updates_open_player_and_item() {
+fn video_repeat_updates_open_player_and_item() {
     let mut a = test_app(); stage8_video(&mut a, 41);
     a.session.items.push(Item { kind: "ВИДЕО".into(), pdf: None, ..pdf_item(41, 0) });
     a.apply(Cmd::VideoRepeat { id: 41, on: true });

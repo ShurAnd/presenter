@@ -300,12 +300,12 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_invalid_background_bytes_return_decode_error() {
+    fn invalid_background_bytes_return_decode_error() {
         assert!(decode(b"broken image data", 1024).is_err());
     }
 
     #[test]
-    fn stage8_static_background_respects_small_texture_limit() {
+    fn static_background_respects_small_texture_limit() {
         let frames = decode(include_bytes!("../assets/icon_256.png"), 32).unwrap();
         assert_eq!(frames.len(), 1);
         assert!(frames[0].0.size[0] <= 32);
@@ -313,13 +313,13 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_missing_background_file_reports_readable_error() {
+    fn missing_background_file_reports_readable_error() {
         let path = std::env::temp_dir().join(format!("presentator_stage8_no_image_{}.png", crate::net::unique_prefix()));
         assert!(load_file(&path, 1024).err().unwrap().contains("не удалось прочитать"));
     }
 
     #[test]
-    fn stage8_static_background_stays_on_single_texture() {
+    fn static_background_stays_on_single_texture() {
         let ctx = egui::Context::default();
         let mut bg = Background::new(&ctx, vec![(frame(egui::Color32::RED), Duration::ZERO)]);
         assert!(!bg.animated());
@@ -329,7 +329,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_background_animation_selects_next_frame_on_tick() {
+    fn background_animation_selects_next_frame_on_tick() {
         let ctx = egui::Context::default();
         let mut bg = Background::new(&ctx, vec![
             (frame(egui::Color32::RED), Duration::from_secs(5)),
@@ -343,7 +343,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_background_anim_with_zero_duration_does_not_spin() {
+    fn background_anim_with_zero_duration_does_not_spin() {
         let ctx = egui::Context::default();
         let mut bg = Background::new(&ctx, vec![
             (frame(egui::Color32::RED), Duration::ZERO),

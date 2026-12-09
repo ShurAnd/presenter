@@ -324,7 +324,7 @@ Vinteo и GUI не изменялись. Чужие документы и про
 
 ### BUG-87-01 — документы PDF оставались в локальном Renderer после Close
 
-**Воспроизведение.** Новый regression-тест `stage87_cancel_releases_hayro_document_cache`
+**Воспроизведение.** Новый regression-тест `cancel_releases_hayro_document_cache`
 до исправления падал: после фактического рендера и `Renderer::cancel()` в
 `shared.hayro_doc` оставался `Arc<Pdf>`. В коде PDFium также сохранял последний
 `PdfDocument` до другого файла или остановки worker. Поэтому `close_show()`
@@ -344,9 +344,9 @@ Vinteo и GUI не изменялись. Чужие документы и про
 
 Новые проверки:
 
-- `stage87_cancel_releases_hayro_document_cache` — непосредственно подтверждает
+- `cancel_releases_hayro_document_cache` — непосредственно подтверждает
   освобождение сильной ссылки;
-- `stage87_pdfium_cancel_allows_rename_and_reopen` — Close, переименование и
+- `pdfium_cancel_allows_rename_and_reopen` — Close, переименование и
   успешный повторный рендер того же содержимого по новому пути.
 
 ### BUG-87-02 — Close не отменял начатую подготовку видео

@@ -86,7 +86,7 @@ async fn loopback_invalid_json_does_not_disconnect_authorized_client() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stage10_wrong_password_cannot_create_files_or_publish_events() {
+async fn wrong_password_cannot_create_files_or_publish_events() {
     let server = Sandbox::new().await;
     let mut ws = server.connect_raw().await;
     ws.send(js(&C2S::Hello {
@@ -101,7 +101,7 @@ async fn stage10_wrong_password_cannot_create_files_or_publish_events() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stage11_zero_length_upload_rejects_bytes_but_accepts_real_empty_file() {
+async fn zero_length_upload_rejects_bytes_but_accepts_real_empty_file() {
     let server = Sandbox::new().await;
     let mut ws = server.connect(true).await;
     ws.send(js(&C2S::UploadBegin {

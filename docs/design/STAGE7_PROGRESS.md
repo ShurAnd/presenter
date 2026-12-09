@@ -261,7 +261,7 @@ Protocol 4 / `.fleet` 2 нет.
 - `cargo test ui_fleet::tests` — **14 passed**, включая отмену закрытия при
   недоступной записи, запись Closing при `finish=true` и перенос
   восстановленной группы без команд.
-- `cargo test stage51_group_close_does_not_close_independent_local_show` —
+- `cargo test group_close_does_not_close_independent_local_show` —
   **1 passed**.
 - `git diff --check` — PASS.
 - Полная регрессия, Clippy, audit, Vinteo и Fleet Lab не запускались по
@@ -335,16 +335,16 @@ timeout, backoff+jitter, ограниченные очереди Controller/Agen
 
 Добавлены регрессионные тесты для ранее непокрытых комбинаций:
 
-- `stage751_two_offline_agents_get_latest_target_after_reconnect` — два Agent
+- `two_offline_agents_get_latest_target_after_reconnect` — два Agent
   одновременно offline, смена цели не ставится в очередь, после reconnect
   каждый получает последнюю абсолютную позицию без Open;
-- `stage751_mixed_native_raster_group_restores_modes_after_reconnect` — Native и
+- `mixed_native_raster_group_restores_modes_after_reconnect` — Native и
   Raster участники одновременно теряют связь; после reconnect сохраняются
   назначенные режимы, отправляется только актуальный `GoToSlide`;
-- `stage751_offline_during_restore_is_reported_without_open_or_second_operation`
+- `offline_during_restore_is_reported_without_open_or_second_operation`
   — отключение во время Restore All даёт `Unavailable` без Open и без второго
   конкурирующего перехода; повторное ручное восстановление не дублирует Open;
-- `stage751_manual_restore_and_auto_recovery_share_one_open` — ручной Restore All
+- `manual_restore_and_auto_recovery_share_one_open` — ручной Restore All
   и автоматический recovery после нового процесса Agent используют один Open,
   не создавая второй операции.
 

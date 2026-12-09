@@ -13,7 +13,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
 }
 
     #[test]
-    fn stage898_group_raster_pdf_and_chairman_keep_expected_availability() {
+    fn group_raster_pdf_and_chairman_keep_expected_availability() {
         // Смешанная группа: Native-анимации ведут кнопки, Raster не мешает.
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -99,7 +99,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_assignment_does_not_switch_other_participants() {
+    fn chairman_assignment_does_not_switch_other_participants() {
         let mut c = ShowCoordinator::default();
         c.start_with_modes(
             1,
@@ -125,7 +125,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_switch_a_to_b_does_not_restart_third_participant() {
+    fn chairman_switch_a_to_b_does_not_restart_third_participant() {
         let mut c = ShowCoordinator::default();
         c.start_with_modes(
             1,
@@ -167,7 +167,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_target_change_during_preparation_uses_latest() {
+    fn chairman_target_change_during_preparation_uses_latest() {
         let (mut c, now) = chairman_group();
         let mut next_id = 5000;
         let mut next = || {
@@ -192,7 +192,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_fast_a_b_c_uses_last_intent_and_ignores_stale_ack() {
+    fn chairman_fast_a_b_c_uses_last_intent_and_ignores_stale_ack() {
         let mut c = ShowCoordinator::default();
         c.start_with_modes(
             1,
@@ -238,7 +238,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_delivery_failures_are_bounded() {
+    fn chairman_delivery_failures_are_bounded() {
         let (mut c, now) = chairman_group();
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         force_all_ready(&mut c);
@@ -267,7 +267,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_ack_timeout_issues_new_epoch_and_ignores_old_ack() {
+    fn chairman_ack_timeout_issues_new_epoch_and_ignores_old_ack() {
         let (mut c, now) = chairman_group();
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         force_all_ready(&mut c);
@@ -298,7 +298,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_pptx_replacement_preserves_device_with_new_epoch() {
+    fn chairman_pptx_replacement_preserves_device_with_new_epoch() {
         let (mut c, now) = chairman_group();
         let old_epoch = complete_assignment(&mut c, "a", now).unwrap();
         let modes = BTreeMap::from([
@@ -330,7 +330,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_close_during_transfer_clears_everything() {
+    fn chairman_close_during_transfer_clears_everything() {
         let (mut c, now) = chairman_group();
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         c.close_active();
@@ -341,7 +341,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_legacy_chairman_without_ack_activates_after_delivery() {
+    fn chairman_legacy_chairman_without_ack_activates_after_delivery() {
         let mut c = ShowCoordinator::default();
         c.start_with_modes(
             1,
@@ -367,7 +367,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_navigation_does_not_clear_pending_controller_command() {
+    fn chairman_navigation_does_not_clear_pending_controller_command() {
         let (mut c, now) = chairman_group();
         complete_assignment(&mut c, "a", now).unwrap();
         let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
@@ -413,7 +413,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_invalid_ack_does_not_activate_or_change_target() {
+    fn chairman_invalid_ack_does_not_activate_or_change_target() {
         let (mut c, now) = chairman_group();
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         force_all_ready(&mut c);
@@ -443,7 +443,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_ack_position_change_without_operator_intent_is_adopted() {
+    fn chairman_ack_position_change_without_operator_intent_is_adopted() {
         let (mut c, now) = chairman_group();
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         force_all_ready(&mut c);
@@ -470,7 +470,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_operator_target_change_during_ack_reissues_authority() {
+    fn chairman_operator_target_change_during_ack_reissues_authority() {
         let (mut c, now) = chairman_group();
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         force_all_ready(&mut c);
@@ -503,7 +503,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_navigation_updates_group_without_reverse_goto() {
+    fn chairman_navigation_updates_group_without_reverse_goto() {
         let (mut c, now) = chairman_group();
         complete_assignment(&mut c, "a", now).unwrap();
         let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
@@ -526,7 +526,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage674_chairman_click_updates_native_steps_and_raster_slide_only() {
+    fn chairman_click_updates_native_steps_and_raster_slide_only() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let modes = BTreeMap::from([
@@ -594,7 +594,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage674_chairman_media_targets_selected_shape_without_loop() {
+    fn chairman_media_targets_selected_shape_without_loop() {
         use crate::fleet::protocol::{ChairmanMediaCommand, MediaControl};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -691,7 +691,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage674_chairman_media_executes_on_single_native_and_skips_raster() {
+    fn chairman_media_executes_on_single_native_and_skips_raster() {
         use crate::fleet::protocol::{ChairmanMediaCommand, MediaControl};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -737,7 +737,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_ordinary_agent_and_stale_epoch_do_not_change_target() {
+    fn chairman_ordinary_agent_and_stale_epoch_do_not_change_target() {
         let (mut c, now) = chairman_group();
         let mut id = 4100;
         let mut next = || { id += 1; id };
@@ -768,7 +768,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage7_chair2_arbitrary_slide_jump_and_fast_changes_use_latest_target() {
+    fn chairman_arbitrary_slide_jump_and_fast_changes_use_latest_target() {
         let (mut c, now) = chairman_group();
         complete_assignment(&mut c, "a", now).unwrap();
         let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
@@ -791,7 +791,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage644_video_chairman_assignment_rejects_missing_runtime_and_reissues_for_new_material() {
+    fn video_chairman_assignment_rejects_missing_runtime_and_reissues_for_new_material() {
         use crate::fleet::protocol::VideoPhase;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -841,7 +841,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn stage644_video_chairman_appointment_survives_ppt_video_ppt_without_old_epoch() {
+    fn video_chairman_appointment_survives_ppt_video_ppt_without_old_epoch() {
         let (mut c, now) = chairman_group();
         let first_epoch = complete_assignment(&mut c, "a", now).unwrap();
         let video = FileMeta {

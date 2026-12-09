@@ -306,7 +306,7 @@ async fn known_issue_upload_must_not_exceed_declared_size_on_disk() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stage10_failed_upload_does_not_poison_next_upload_on_same_connection() {
+async fn failed_upload_does_not_poison_next_upload_on_same_connection() {
     let server = Sandbox::new().await;
     let mut ws = server.connect(true).await;
 
@@ -350,7 +350,7 @@ async fn stage10_failed_upload_does_not_poison_next_upload_on_same_connection() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stage10_path_traversal_upload_is_sanitized_and_confined_to_test_directory() {
+async fn path_traversal_upload_is_sanitized_and_confined_to_test_directory() {
     let server = Sandbox::new().await;
     let mut ws = server.connect(true).await;
     let payload = b"inside sandbox only";
@@ -382,7 +382,7 @@ async fn stage10_path_traversal_upload_is_sanitized_and_confined_to_test_directo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stage11_overrun_on_second_chunk_aborts_and_recovers_on_same_socket() {
+async fn overrun_on_second_chunk_aborts_and_recovers_on_same_socket() {
     let server = Sandbox::new().await;
     let mut ws = server.connect(true).await;
 
@@ -423,7 +423,7 @@ async fn stage11_overrun_on_second_chunk_aborts_and_recovers_on_same_socket() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stage11_repeated_upload_begin_deletes_old_partial_file() {
+async fn repeated_upload_begin_deletes_old_partial_file() {
     let server = Sandbox::new().await;
     let mut ws = server.connect(true).await;
 
@@ -460,7 +460,7 @@ async fn stage11_repeated_upload_begin_deletes_old_partial_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stage11_oversize_background_upload_does_not_publish_background_event() {
+async fn oversize_background_upload_does_not_publish_background_event() {
     let server = Sandbox::new().await;
     let mut ws = server.connect(true).await;
     ws.send(js(&C2S::UploadBegin {

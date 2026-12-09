@@ -247,7 +247,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_reconnect_with_correct_position_creates_no_commands() {
+    fn reconnect_with_correct_position_creates_no_commands() {
         let mut c = ShowCoordinator::default();
         c.start(1, pdf_file(), vec![seed("a", 10)]);
         let now = Instant::now();
@@ -264,7 +264,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_reconnect_restores_latest_target_changed_while_offline() {
+    fn reconnect_restores_latest_target_changed_while_offline() {
         let mut c = ShowCoordinator::default();
         c.start(1, pdf_file(), vec![seed("a", 10)]);
         let now = Instant::now();
@@ -282,7 +282,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_material_change_while_offline_opens_only_new_material() {
+    fn material_change_while_offline_opens_only_new_material() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -320,7 +320,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_close_cancels_deferred_open_and_reconnect_close_is_not_repeated() {
+    fn close_cancels_deferred_open_and_reconnect_close_is_not_repeated() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -350,7 +350,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_close_after_offline_material_change_waits_for_both_show_ids() {
+    fn close_after_offline_material_change_waits_for_both_show_ids() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -380,7 +380,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_image_single_reconnect_needs_no_navigation_and_can_reopen() {
+    fn image_single_reconnect_needs_no_navigation_and_can_reopen() {
         let material = FileMeta { sha256: "d".repeat(64), size: 1, name: "photo.png".into() };
         let mut c = ShowCoordinator::default();
         c.start(1, material.clone(), vec![seed("a", 10)]);
@@ -419,7 +419,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_excluded_offline_agent_closes_retired_show_without_reopening() {
+    fn excluded_offline_agent_closes_retired_show_without_reopening() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 3, 0, 1), now);
@@ -452,7 +452,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_restarted_agent_opens_current_material_and_restores_latest_target() {
+    fn restarted_agent_opens_current_material_and_restores_latest_target() {
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![seed("a", 10)]);
         let now = Instant::now();
@@ -492,7 +492,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_return_local_exit_survives_reconnect_without_automatic_open() {
+    fn return_local_exit_survives_reconnect_without_automatic_open() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 3, 0, 1), now);
@@ -512,7 +512,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_raster_reconnect_with_running_runtime_needs_no_open() {
+    fn raster_reconnect_with_running_runtime_needs_no_open() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -532,7 +532,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_raster_restart_restores_latest_target() {
+    fn raster_restart_restores_latest_target() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -560,7 +560,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_controller_restore_and_sync_use_raster_and_do_not_restart_others() {
+    fn controller_restore_and_sync_use_raster_and_do_not_restart_others() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_modes(
@@ -745,7 +745,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_06_offline_agent_is_unavailable_without_queued_open() {
+    fn offline_agent_is_unavailable_without_queued_open() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -759,7 +759,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_07_partial_group_success_does_not_hide_offline_agent() {
+    fn partial_group_success_does_not_hide_offline_agent() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -774,7 +774,7 @@ use super::*;
     }
 
     #[test]
-    fn stage751_two_offline_agents_get_latest_target_after_reconnect() {
+    fn two_offline_agents_get_latest_target_after_reconnect() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -805,7 +805,7 @@ use super::*;
     }
 
     #[test]
-    fn stage751_mixed_native_raster_group_restores_modes_after_reconnect() {
+    fn mixed_native_raster_group_restores_modes_after_reconnect() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let modes = BTreeMap::from([
@@ -844,7 +844,7 @@ use super::*;
     }
 
     #[test]
-    fn stage751_offline_during_restore_is_reported_without_open_or_second_operation() {
+    fn offline_during_restore_is_reported_without_open_or_second_operation() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -872,7 +872,7 @@ use super::*;
     }
 
     #[test]
-    fn stage644_restart_respects_latest_mute_policy() {
+    fn restart_respects_latest_mute_policy() {
         use crate::fleet::protocol::{VideoControl, VideoPhase};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();

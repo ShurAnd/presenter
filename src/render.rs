@@ -1235,7 +1235,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_prepare_image_reports_one_page() {
+    fn prepare_image_reports_one_page() {
         let scratch = Scratch::new();
         let path = scratch.file("slide.png");
         std::fs::write(&path, include_bytes!("../assets/icon_256.png")).unwrap();
@@ -1246,7 +1246,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_prepare_image_invalid_pixels_are_rejected() {
+    fn prepare_image_invalid_pixels_are_rejected() {
         let scratch = Scratch::new();
         let path = scratch.file("broken.png");
         std::fs::write(&path, b"not an image").unwrap();
@@ -1254,7 +1254,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_prepare_ppt_and_video_only_need_readable_files() {
+    fn prepare_ppt_and_video_only_need_readable_files() {
         let scratch = Scratch::new();
         for name in ["legacy.ppt", "legacy.pps", "movie.mp4", "movie.webm"] {
             let path = scratch.file(name);
@@ -1264,14 +1264,14 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_prepare_missing_video_and_unknown_extension_rejected() {
+    fn prepare_missing_video_and_unknown_extension_rejected() {
         let scratch = Scratch::new();
         assert!(prepare_inner(&scratch.file("missing.mp4")).is_err());
         assert!(prepare_inner(&scratch.file("unsupported.xyz")).is_err());
     }
 
     #[test]
-    fn stage8_prepare_invalid_pptx_and_pdf_report_errors() {
+    fn prepare_invalid_pptx_and_pdf_report_errors() {
         let scratch = Scratch::new();
         for name in ["invalid.pptx", "invalid.pdf"] {
             let path = scratch.file(name);
@@ -1281,7 +1281,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_background_preparation_reports_result_from_thread() {
+    fn background_preparation_reports_result_from_thread() {
         let scratch = Scratch::new();
         let path = scratch.file("unreadable.png");
         let (tx, rx) = mpsc::channel();
@@ -1293,7 +1293,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_background_preparation_valid_image_returns_ready_page() {
+    fn background_preparation_valid_image_returns_ready_page() {
         let scratch = Scratch::new();
         let path = scratch.file("valid.png");
         std::fs::write(&path, include_bytes!("../assets/icon_256.png")).unwrap();
@@ -1306,7 +1306,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_load_image_returns_frames_and_thumbnail() {
+    fn load_image_returns_frames_and_thumbnail() {
         let scratch = Scratch::new();
         let path = scratch.file("photo.png");
         std::fs::write(&path, include_bytes!("../assets/icon_256.png")).unwrap();
@@ -1327,7 +1327,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_load_image_failure_emits_no_thumbnail() {
+    fn load_image_failure_emits_no_thumbnail() {
         let scratch = Scratch::new();
         let (tx, rx) = mpsc::channel();
         load_image(81, 12, scratch.file("missing.png"), 1024, tx, || {});
@@ -1336,7 +1336,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_load_thumb_supports_valid_bytes_without_extension_assumption() {
+    fn load_thumb_supports_valid_bytes_without_extension_assumption() {
         let scratch = Scratch::new();
         let path = scratch.file("slide.jpg");
         std::fs::write(&path, include_bytes!("../assets/icon_256.png")).unwrap();
@@ -1352,7 +1352,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_load_thumb_reports_error_for_missing_file() {
+    fn load_thumb_reports_error_for_missing_file() {
         let scratch = Scratch::new();
         let (tx, rx) = mpsc::channel();
         load_thumb(17, 4, scratch.file("missing.jpg"), tx, || {});
@@ -1360,7 +1360,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_load_ppt_zoom_can_decode_png_image() {
+    fn load_ppt_zoom_can_decode_png_image() {
         let scratch = Scratch::new();
         let path = scratch.file("zoom.png");
         std::fs::write(&path, include_bytes!("../assets/icon_256.png")).unwrap();
@@ -1373,7 +1373,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_load_ppt_zoom_reports_missing_file() {
+    fn load_ppt_zoom_reports_missing_file() {
         let scratch = Scratch::new();
         let (tx, rx) = mpsc::channel();
         load_ppt_zoom(19, 1, scratch.file("missing.jpg"), tx, || {});
@@ -1381,7 +1381,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_thumbnail_encoding_and_resize_preserve_dimensions() {
+    fn thumbnail_encoding_and_resize_preserve_dimensions() {
         let thumb = thumb_of(&small_img()).unwrap();
         assert_eq!(thumb.0.size, [2, 2]);
         assert!(!thumb.1.is_empty());
@@ -1389,7 +1389,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_thumbnail_large_image_is_downscaled() {
+    fn thumbnail_large_image_is_downscaled() {
         let img = ColorImage::from_rgba_unmultiplied([1000, 500], &vec![255; 1000 * 500 * 4]);
         let (thumb, jpg) = thumb_of(&img).unwrap();
         assert!(thumb.size[0] <= THUMB_W as usize);
@@ -1398,7 +1398,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_deliver_page_event_only_for_current_epoch() {
+    fn deliver_page_event_only_for_current_epoch() {
         let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None), prepare_workers: Mutex::new(Vec::new()) };
         let path = PathBuf::from("stage8.pdf");
         {
@@ -1415,7 +1415,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_deliver_page_failure_keeps_key_and_message() {
+    fn deliver_page_failure_keeps_key_and_message() {
         let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None), prepare_workers: Mutex::new(Vec::new()) };
         let path = PathBuf::from("stage8.pdf");
         shared.queue.lock().unwrap().pdf = Some(path.clone());
@@ -1426,7 +1426,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_deliver_drops_result_not_requested_anymore() {
+    fn deliver_drops_result_not_requested_anymore() {
         let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None), prepare_workers: Mutex::new(Vec::new()) };
         let path = PathBuf::from("stage8.pdf");
         {
@@ -1440,7 +1440,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_deliver_thumbnail_on_success_and_error() {
+    fn deliver_thumbnail_on_success_and_error() {
         let shared = Shared { queue: Mutex::new(Queue::default()), cv: Condvar::new(), stop: AtomicBool::new(false), hayro_doc: Mutex::new(None), prepare_workers: Mutex::new(Vec::new()) };
         let path = PathBuf::from("stage8.pdf");
         shared.queue.lock().unwrap().pdf = Some(path.clone());
@@ -1453,14 +1453,14 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_relative_links_decode_utf8_and_reject_bad_escapes() {
+    fn relative_links_decode_utf8_and_reject_bad_escapes() {
         let target = crate::pptx_analysis::resolve_local_target(Path::new("deck/one.pptx"), "../media/%D1%82%D0%B5%D1%81%D1%82%20clip.mp4").unwrap();
         assert_eq!(target.file_name().unwrap().to_string_lossy(), "тест clip.mp4");
         assert!(crate::pptx_analysis::resolve_local_target(Path::new("deck/one.pptx"), "a%Q2.mp4").is_err());
     }
 
     #[test]
-    fn stage8_linked_media_missing_archive_returns_empty_list() {
+    fn linked_media_missing_archive_returns_empty_list() {
         let scratch = Scratch::new();
         assert!(linked_media(&scratch.file("gone.pptx")).is_empty());
         let invalid = scratch.file("invalid.pptx");
@@ -1469,7 +1469,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_viewport_rejects_nan_aspect_and_tiny_screens() {
+    fn viewport_rejects_nan_aspect_and_tiny_screens() {
         let view = viewport(f32::NAN, (0.0, 0.0), 2.0, (0.5, 0.5));
         assert!(view.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
         let key = view_key([-1.0, 0.49999, 2.0, 1.0]);
@@ -1477,7 +1477,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage8_pdf_engine_labels_match_serialized_preference() {
+    fn pdf_engine_labels_match_serialized_preference() {
         assert_eq!(PdfEngine::Pdfium.label(), "PDFium");
         assert_eq!(PdfEngine::Hayro.label(), "Hayro");
         assert_eq!(PdfEngine::Hayro.as_str(), "hayro");
@@ -1516,7 +1516,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage14_hayro_render_recovers_after_corrupt_pdf() {
+    fn hayro_render_recovers_after_corrupt_pdf() {
         use std::sync::mpsc;
 
         let scratch = Scratch::new();
@@ -1553,7 +1553,7 @@ mod stage8_tests {
         renderer.cancel();
     }
     #[test]
-    fn stage87_cancel_releases_hayro_document_cache() {
+    fn cancel_releases_hayro_document_cache() {
         let scratch = Scratch::new();
         let path = scratch.file("cancel.pdf");
         std::fs::write(&path, minimal_test_pdf()).unwrap();
@@ -1568,7 +1568,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage87_pdfium_cancel_allows_rename_and_reopen() {
+    fn pdfium_cancel_allows_rename_and_reopen() {
         let scratch = Scratch::new();
         let path = scratch.file("cancel.pdf");
         std::fs::write(&path, minimal_test_pdf()).unwrap();
@@ -1603,7 +1603,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage15_hayro_bad_page_then_crop_and_full_render_on_same_renderer() {
+    fn hayro_bad_page_then_crop_and_full_render_on_same_renderer() {
         let scratch = Scratch::new();
         let path = scratch.file("recovery.pdf");
         std::fs::write(&path, minimal_test_pdf()).unwrap();
@@ -1635,7 +1635,7 @@ mod stage8_tests {
     }
 
     #[test]
-    fn stage15_hayro_thumbnail_error_then_jpeg_delivery() {
+    fn hayro_thumbnail_error_then_jpeg_delivery() {
         let scratch = Scratch::new();
         let path = scratch.file("thumbnail.pdf");
         std::fs::write(&path, minimal_test_pdf()).unwrap();

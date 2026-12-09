@@ -1197,7 +1197,7 @@ SKIP:
 - Дополнительно два полных `cargo test` (регламентом не требовались): по
   1395 passed и одному нестабильному тесту вне изменённых подсистем — Vinteo
   `cancel_during_main_prevents_params` и PDFium
-  `stage87_pdfium_cancel_allows_rename_and_reopen`; оба прошли изолированный
+  `pdfium_cancel_allows_rename_and_reopen`; оба прошли изолированный
   повтор. Это не выдаётся за стабильный полный прогон.
 - Реальный GUI smoke: см. раздел ниже; multi-device и физическая приёмка не
   выдаются за выполненные.

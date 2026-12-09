@@ -280,7 +280,7 @@ mod stage9_tests {
     use std::time::Duration;
 
     #[test]
-    fn stage9_audio_worker_routes_empty_deck_commands_without_audio_device() {
+    fn audio_worker_routes_empty_deck_commands_without_audio_device() {
         let (tx, rx) = channel::<AudioEvent>();
         let audio = Audio::start(55, move |ev| { let _ = tx.send(ev); });
         audio.pause(Deck::Main, true);

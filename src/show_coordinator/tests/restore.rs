@@ -103,7 +103,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_excluded_agent_retired_close_works_while_active_group_is_closing() {
+    fn excluded_agent_retired_close_works_while_active_group_is_closing() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 2, 0, 1), now);
@@ -124,7 +124,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_failed_retired_close_send_has_limited_retry() {
+    fn failed_retired_close_send_has_limited_retry() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 2, 0, 1), now);
@@ -156,7 +156,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_return_agent_request_reopens_once_and_restores_latest_target() {
+    fn return_agent_request_reopens_once_and_restores_latest_target() {
         let mut c = coordinator(true);
         let now = Instant::now();
         let mut id = 1500;
@@ -194,7 +194,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_return_controller_restore_and_sync_only_affect_participants() {
+    fn return_controller_restore_and_sync_only_affect_participants() {
         let mut c = coordinator(true);
         let now = Instant::now();
         let mut id = 1700;
@@ -240,7 +240,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_loss_during_native_to_raster_restores_desired_raster() {
+    fn loss_during_native_to_raster_restores_desired_raster() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
@@ -267,7 +267,7 @@ use super::*;
     }
 
     #[test]
-    fn stage7_img5_loss_during_raster_to_native_restores_desired_native() {
+    fn loss_during_raster_to_native_restores_desired_native() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
@@ -290,7 +290,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_restored_retired_runtime_is_closed_after_authorization() {
+    fn restored_retired_runtime_is_closed_after_authorization() {
         let mut c = ShowCoordinator::default();
         c.start_with_modes(
             7_402,
@@ -316,7 +316,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_restored_timer_keeps_elapsed_across_reboot() {
+    fn restored_timer_keeps_elapsed_across_reboot() {
         let mut c = ShowCoordinator::default();
         c.start_with_modes(
             7_403,
@@ -337,7 +337,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_restored_mode_mismatch_uses_display_transition_without_open() {
+    fn restored_mode_mismatch_uses_display_transition_without_open() {
         let (mut c, now) = restored_group();
         let mut next = || 9700;
         let plan = c.on_status_reconciled("b", &status(20, 3, 0, 1), now, &mut next);
@@ -352,7 +352,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_saved_material_change_replaces_known_retired_runtime() {
+    fn saved_material_change_replaces_known_retired_runtime() {
         let mut c = ShowCoordinator::default();
         c.start_with_modes(
             7_404,
@@ -379,7 +379,7 @@ use super::*;
     }
 
     #[test]
-    fn stage74_restored_closing_group_sends_close_without_open() {
+    fn restored_closing_group_sends_close_without_open() {
         let (mut c, now) = restored_group();
         c.restore_active_state(
             ShowPosition::Indexed(3),
@@ -399,7 +399,7 @@ use super::*;
     }
 
     #[test]
-    fn stage674_restored_animation_waits_for_explicit_operator_step() {
+    fn restored_animation_waits_for_explicit_operator_step() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10)]);
@@ -432,7 +432,7 @@ use super::*;
     }
 
     #[test]
-    fn stage674_restore_8_8_applies_saved_click_without_full_slide_reset() {
+    fn restore_8_8_applies_saved_click_without_full_slide_reset() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10)]);
@@ -462,7 +462,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_08_individual_restore_does_not_touch_other_participant() {
+    fn individual_restore_does_not_touch_other_participant() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -477,7 +477,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_10_excluded_agent_never_receives_restore_open() {
+    fn excluded_agent_never_receives_restore_open() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.start(2, file(), vec![seed("a", 30)]);
@@ -492,7 +492,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_12_material_change_invalidates_restore_operation() {
+    fn material_change_invalidates_restore_operation() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -507,7 +507,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_13_close_during_restore_cancels_operation_without_reopen() {
+    fn close_during_restore_cancels_operation_without_reopen() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -521,7 +521,7 @@ use super::*;
     }
 
     #[test]
-    fn stage751_manual_restore_and_auto_recovery_share_one_open() {
+    fn manual_restore_and_auto_recovery_share_one_open() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);

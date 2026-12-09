@@ -1,7 +1,7 @@
 use super::*;
 
     #[test]
-    fn stage672_steps_follow_three_click_animations_and_slide_boundaries() {
+    fn steps_follow_three_click_animations_and_slide_boundaries() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10), seed("b", 20)]);
@@ -62,7 +62,7 @@ use super::*;
     }
 
     #[test]
-    fn stage672_direct_goto_resets_animation_and_mixed_raster_gets_slide_only() {
+    fn direct_goto_resets_animation_and_mixed_raster_gets_slide_only() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let mut modes = BTreeMap::new();
@@ -101,7 +101,7 @@ use super::*;
     }
 
     #[test]
-    fn stage898_group_native_buttons_follow_animation_steps_on_boundaries() {
+    fn group_native_buttons_follow_animation_steps_on_boundaries() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10)]);
@@ -138,7 +138,7 @@ use super::*;
     }
 
     #[test]
-    fn stage898_group_single_slide_and_unknown_step_are_not_zero() {
+    fn group_single_slide_and_unknown_step_are_not_zero() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10)]);
@@ -177,7 +177,7 @@ use super::*;
     }
 
     #[test]
-    fn stage898_group_pending_target_prevents_skipping_animations() {
+    fn group_pending_target_prevents_skipping_animations() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10)]);
@@ -213,7 +213,7 @@ use super::*;
     }
 
     #[test]
-    fn stage672_missing_animation_data_waits_instead_of_skipping_slide() {
+    fn missing_animation_data_waits_instead_of_skipping_slide() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10)]);
@@ -234,7 +234,7 @@ use super::*;
     }
 
     #[test]
-    fn stage664_native_action_is_not_a_click_target_and_updates_authority() {
+    fn native_action_is_not_a_click_target_and_updates_authority() {
         use crate::fleet::protocol::NativeAction;
         let mut c = coordinator(true);
         let now = Instant::now();
@@ -391,7 +391,7 @@ use super::*;
     }
 
     #[test]
-    fn stage674_partial_animation_capability_does_not_block_native_steps() {
+    fn partial_animation_capability_does_not_block_native_steps() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(1, file(), vec![seed("a", 10), seed("b", 20)]);
@@ -413,7 +413,7 @@ use super::*;
     }
 
     #[test]
-    fn stage88_11_repeated_click_does_not_create_competing_operation() {
+    fn repeated_click_does_not_create_competing_operation() {
         let mut c = coordinator(false);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);

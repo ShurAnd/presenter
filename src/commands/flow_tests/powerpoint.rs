@@ -164,7 +164,7 @@ fn ui_draw_ppt_focus_info_for_unknown_lost_restoring_failed() {
 }
 
 #[test]
-fn stage8_ppt_ready_updates_phase_handle_and_slide_count() {
+fn ppt_ready_updates_phase_handle_and_slide_count() {
     let mut a = test_app();
     stage8_ppt(&mut a, 7);
     a.ui.status = "loading".into();
@@ -177,7 +177,7 @@ fn stage8_ppt_ready_updates_phase_handle_and_slide_count() {
 }
 
 #[test]
-fn stage8_ppt_ready_sanitizes_zero_slide_count() {
+fn ppt_ready_sanitizes_zero_slide_count() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Ready(0, 0) });
@@ -185,7 +185,7 @@ fn stage8_ppt_ready_sanitizes_zero_slide_count() {
 }
 
 #[test]
-fn stage8_ppt_position_resets_zoom_only_on_page_change() {
+fn ppt_position_resets_zoom_only_on_page_change() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.session.show.as_mut().unwrap().page = 2;
     a.session.show.as_mut().unwrap().zoom = 2.0;
@@ -199,7 +199,7 @@ fn stage8_ppt_position_resets_zoom_only_on_page_change() {
 }
 
 #[test]
-fn stage8_ppt_zero_based_position_never_underflows() {
+fn ppt_zero_based_position_never_underflows() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Pos(0, 0) });
@@ -207,7 +207,7 @@ fn stage8_ppt_zero_based_position_never_underflows() {
 }
 
 #[test]
-fn stage8_ppt_stale_generation_does_not_change_newer_show() {
+fn ppt_stale_generation_does_not_change_newer_show() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let stale = a.session.show_gen + 2;
     stage8_out(&mut a, Out::Ppt { gen: stale, ev: ppt::PptEvent::Error("old".into()) });
@@ -216,7 +216,7 @@ fn stage8_ppt_stale_generation_does_not_change_newer_show() {
 }
 
 #[test]
-fn stage8_ppt_slide_event_clears_only_matching_failed_thumbnail() {
+fn ppt_slide_event_clears_only_matching_failed_thumbnail() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.render.thumb_failed.insert((7, 1)); a.render.thumb_failed.insert((7, 3));
     let gen = a.session.show_gen;
@@ -226,7 +226,7 @@ fn stage8_ppt_slide_event_clears_only_matching_failed_thumbnail() {
 }
 
 #[test]
-fn stage8_ppt_media_event_reaches_current_slide() {
+fn ppt_media_event_reaches_current_slide() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let gen = a.session.show_gen;
     let media = ppt::Media { id: 18, name: "sound".into(), video: false, state: 3,
@@ -240,7 +240,7 @@ fn stage8_ppt_media_event_reaches_current_slide() {
 }
 
 #[test]
-fn stage8_ppt_zoom_failure_clears_busy_and_reports_reason() {
+fn ppt_zoom_failure_clears_busy_and_reports_reason() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind { p.zoom_busy = Some(2); }
     let gen = a.session.show_gen;
@@ -250,7 +250,7 @@ fn stage8_ppt_zoom_failure_clears_busy_and_reports_reason() {
 }
 
 #[test]
-fn stage8_ppt_zoom_texture_matches_generation() {
+fn ppt_zoom_texture_matches_generation() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::PptZoom { gen: gen + 1, page: 0, image: Ok(stage8_img()) });
@@ -260,7 +260,7 @@ fn stage8_ppt_zoom_texture_matches_generation() {
 }
 
 #[test]
-fn stage8_ppt_zoom_read_error_keeps_show_open() {
+fn ppt_zoom_read_error_keeps_show_open() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let gen = a.session.show_gen;
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind { p.zoom_busy = Some(0); }
@@ -271,7 +271,7 @@ fn stage8_ppt_zoom_read_error_keeps_show_open() {
 }
 
 #[test]
-fn stage8_ppt_error_closes_show_and_preserves_error_message() {
+fn ppt_error_closes_show_and_preserves_error_message() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Error("COM unavailable".into()) });
@@ -280,7 +280,7 @@ fn stage8_ppt_error_closes_show_and_preserves_error_message() {
 }
 
 #[test]
-fn stage8_ppt_ended_closes_show_without_touching_items() {
+fn ppt_ended_closes_show_without_touching_items() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     let gen = a.session.show_gen;
     stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Ended });
@@ -289,7 +289,7 @@ fn stage8_ppt_ended_closes_show_without_touching_items() {
 }
 
 #[test]
-fn stage8_ppt_waits_for_slideshow_then_returns_to_background_on_timeout() {
+fn ppt_waits_for_slideshow_then_returns_to_background_on_timeout() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.session.show.as_mut().unwrap().opened = Instant::now() - SWITCH_BG - Duration::from_secs(1);
     if let ShowKind::Ppt(p) = &mut a.session.show.as_mut().unwrap().kind {
@@ -302,7 +302,7 @@ fn stage8_ppt_waits_for_slideshow_then_returns_to_background_on_timeout() {
 }
 
 #[test]
-fn stage8_ppt_focus_poll_without_valid_window_resets_focus_state() {
+fn ppt_focus_poll_without_valid_window_resets_focus_state() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.ppt.focus = PptFocus::Lost { window: "other".into() };
     a.ppt.focus_candidate = Some(123);
@@ -315,14 +315,14 @@ fn stage8_ppt_focus_poll_without_valid_window_resets_focus_state() {
 }
 
 #[test]
-fn stage8_ppt_zoom_filename_uses_one_based_slide_and_subfolder() {
+fn ppt_zoom_filename_uses_one_based_slide_and_subfolder() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.session.items[0].slides = Some(PathBuf::from("slides_test"));
     assert_eq!(a.ppt_zoom_file(3), Some(PathBuf::from("slides_test").join("zoom_4.jpg")));
 }
 
 #[test]
-fn stage8_ppt_zoom_requests_image_only_once_while_busy() {
+fn ppt_zoom_requests_image_only_once_while_busy() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.session.items[0].slides = Some(std::env::temp_dir().join(format!("stage8_no_zoom_{}", net::unique_prefix())));
     a.session.show.as_mut().unwrap().zoom = 2.0;
@@ -334,7 +334,7 @@ fn stage8_ppt_zoom_requests_image_only_once_while_busy() {
 }
 
 #[test]
-fn stage8_ppt_zoom_not_requested_until_show_is_visible() {
+fn ppt_zoom_not_requested_until_show_is_visible() {
     let mut a = test_app(); stage8_ppt(&mut a, 7);
     a.session.items[0].slides = Some(std::env::temp_dir().join(format!("stage8_missing_zoom_{}", net::unique_prefix())));
     a.session.show.as_mut().unwrap().zoom = 2.0;
@@ -343,7 +343,7 @@ fn stage8_ppt_zoom_not_requested_until_show_is_visible() {
 }
 
 #[test]
-fn stage8_ppt_media_commands_keep_show_active() {
+fn ppt_media_commands_keep_show_active() {
     let mut a = test_app(); stage8_ppt(&mut a, 88);
     for action in [MediaAction::Play, MediaAction::Pause, MediaAction::Stop] {
         a.apply(Cmd::PptMedia { id: 25, action });
@@ -352,7 +352,7 @@ fn stage8_ppt_media_commands_keep_show_active() {
 }
 
 #[test]
-fn stage8_ppt_position_only_changes_after_bridge_event() {
+fn ppt_position_only_changes_after_bridge_event() {
     let mut a = test_app(); stage8_ppt(&mut a, 88);
     a.apply(Cmd::GoTo { page: 5 });
     assert_eq!(a.session.show.as_ref().unwrap().page, 0);
@@ -362,7 +362,7 @@ fn stage8_ppt_position_only_changes_after_bridge_event() {
 }
 
 #[test]
-fn stage8_ppt_focus_state_does_not_reset_on_identical_update() {
+fn ppt_focus_state_does_not_reset_on_identical_update() {
     let mut a = test_app();
     a.ppt.focus = PptFocus::Unknown;
     a.session.dirty = false;
@@ -374,7 +374,7 @@ fn stage8_ppt_focus_state_does_not_reset_on_identical_update() {
 }
 
 #[test]
-fn stage9_scene_ppt_zoom_draws_a_prepared_zoom_texture() {
+fn scene_ppt_zoom_draws_a_prepared_zoom_texture() {
     let mut a = test_app();
     stage8_ppt(&mut a, 912);
     let texture = a.ctx.load_texture(
