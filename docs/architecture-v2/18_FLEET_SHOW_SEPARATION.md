@@ -1,9 +1,11 @@
-# 18. Fleet и ShowCoordinator: фактическая граница пакета №5.3
+# 18. Fleet и ShowCoordinator: фактическая граница пакетов №5.3/5.3.2
 
-Статус: **частично реализован**. Выполнены P0-исправления Application Runtime,
-приём Fleet-событий и владение Agent registry. **ShowCoordinator пока остаётся
-в legacy-адаптере egui**; полный перенос заблокирован effect-портами и
-UI-связанностью. Пакет №5.3 не объявляется завершённым.
+Статус: **5.3.2 выполнен в границах текущего этапа.** ShowCoordinator перенесён
+в `application::show::ShowService`; App больше не владеет координатором.
+ShowService выполняется на legacy egui-потоке, не в application-runtime thread.
+Основные команды навигации идут через ShowService; остальные mutate-маршруты
+явно помечены `transitional_mut()` и должны быть перенесены в 5.3.3/5.4.
+Полный независимый ShowService runtime ещё не реализован — это следующий этап.
 
 ## 1. Что перенесено
 
@@ -19,22 +21,47 @@ UI-связанностью. Пакет №5.3 не объявляется за�
 | shutdown | stop flag + final `ShutdownReport` | отдельно от `done` |
 | operation limits | `OperationRegistry` | active 32 / history 128 |
 | recovery store/prompt/сроки | `RecoveryService` | из пакета №5 |
+| `ShowCoordinator` | `application::show::ShowService` | 5.3.2; тот же поток, что egui |
+| Show read-only view | `ShowService` (`Deref` + `ShowSnapshot`) | без `DerefMut` |
+| Navigation commands | `ShowService::{next,prev,go_to,native_action,synchronize}` | реальные production-маршруты |
+| Остальные mutate show | `transitional_mut()` | 58 production call sites; 5.3.3/5.4 |
 
 GUI больше не читает `controller.rx`; поле удалено. `ControllerHandle` стал
 `Arc<ControllerHandle>` — это thread-safe service handle, а не второй владелец
 прикладного состояния. Runtime использует его для reconcile/control results,
 GUI — для отправки намерений.
 
-## 2. Что не перенесено
+## 2. ShowService (5.3.2)
 
-- `ShowCoordinator` и `show_control_tick`.
+`src/application/show.rs`:
+
+- `ShowService` — единственный владелец `ShowCoordinator`, не зависит от `App`
+  и не импортирует egui/eframe/TextureHandle/Context.
+- `Deref<Target = ShowCoordinator>` — read-only представление; `DerefMut`
+  отсутствует.
+- `transitional_mut()` — явный переходный доступ для ещё не перенесённых
+  mutate-маршрутов. В production осталось **58** таких call sites (baseline
+  оценивается в **117**), плюс 8 navigation/start call sites через
+  ShowService.
+- `ShowSnapshot` — компактный immutable снимок: group/material/kind/target,
+  participants desired/confirmed/online/phase/slide/click, selected targets,
+  control source, chairman hint, navigation availability, restore/closing.
+- Навигация `Next`, `Previous`, `GoToSlide`, `NativeAction`, `Synchronize`
+  реально вызывается из `show_next`, `show_prev`, `show_go_to`,
+  `show_native_action`, `show_synchronize`.
+- `start_with_modes` также вынесен в ShowService для production Start.
+- ShowService выполняется на том же потоке, что и legacy GUI; это осознанное
+  промежуточное состояние. Application-runtime thread не используется.
+
+### Что не перенесено
+
 - `dispatch_navigation_plan`, `dispatch_recovery_open`,
   `dispatch_transition_open`, `fleet_display_transition_tick`.
 - `sync::Handle`, Raster-подготовка и material lookup.
 - `OperatorRuntime`/локальные engine effects.
 - Recovery observation о текущей группе (строится в GUI из ShowCoordinator).
-- Основные команды группового показа: Next/Previous/GoTo/Start/Close/Restore/
-  Chairman/ForceFinish по-прежнему идут через существующий `Cmd`/App/ShowCoordinator.
+- Start/Close/Restore/Chairman/video/media/status/recovery/transition/deadlines:
+  остаются через `transitional_mut` (58 production call sites).
 
 ### Блокирующие зависимости ShowCoordinator
 
@@ -68,20 +95,20 @@ WSS worker
       └─ FleetForward bridge (bounded 256 + backlog 512)
               ↓
           GUI application_pump/fleet_poll
-              ├─ ShowCoordinator legacy handling
+              ├─ ShowService (тот же поток)
+              │    ├─ navigation → NavigationPlan
+              │    └─ transitional mutate
               └─ панели/статусы
 ```
 
-При заполнении визуального канала runtime **не теряет** управляющие события:
-сетевой worker применяет backpressure для невосстановимых событий, а runtime
-перестаёт забирать новые события из receiver до освобождения backlog.
-`ControlResult` имеет отдельный backlog и не вытесняется progress/telemetry.
-Восстановимые высокочастотные `AgentActivity`, `PresentationState` и
-`ControlResult` могут быть coalesced; их overflow явно считается в
-`event_overflows` и восстанавливается из `ControllerSnapshot`/control queue.
-Это ограниченная, но не бесконечная очередь. Если GUI не работает длительное
-время, show-события задерживаются; это осознанное ограничение до полного
-переноса ShowCoordinator.
+`emit` больше не вызывает блокирующий `SyncSender::send` внутри async
+сетевого loop. `AgentActivity` — coalescible telemetry; `ControlResult` имеет
+отдельную очередь. Если не удаётся доставить другое критическое событие,
+`CRITICAL_OVERFLOW` останавливает текущий Controller, `ControllerSnapshot`
+содержит причину, runtime помечает registry offline, GUI показывает ошибку и
+выполняет reconciliation. Неизвестный результат не выдаётся за успех.
+Overflow явно считается в `event_overflows`. Shutdown не блокируется
+переполненной очередью.
 
 ### Generation
 
@@ -89,7 +116,7 @@ WSS worker
 меняет поколение, чтобы финальные terminal `ControlResult` остановленного
 Controller дошли до того же GUI-поколения. Forward-события несут generation;
 GUI игнорирует события старого поколения. Старый `ServerStopped` после нового
-Attach не влияет на новый сервер.
+Attach не влияет на новый сервер. `FleetSnapshot.generation` доступен GUI.
 
 ### ControlResult
 
@@ -167,6 +194,8 @@ GUI хранит `CommandId` и проверяет результат в `fleet_
 - `FleetForward` конкретного generation;
 - повторный Attach меняет generation;
 - актуальный offline, `AgentRemoved`, `FleetForward`, `Detach`;
+- ShowService без egui: Start с двумя Agent, Next, Previous, GoToSlide,
+  immutable `ShowSnapshot`, material identity и 2 участника;
 - отсутствие пользовательского профиля/файлов после probe.
 
 Не проверяется probe:
@@ -220,12 +249,14 @@ journal_tick
 
 | Метрика | До 5.3 | После |
 |---|---:|---:|
-| Рабочий Rust | 88 441 | 89 605 |
+| Рабочий Rust | 88 441 | 90 037 |
 | Тестовый Rust | 44 232 | 44 244 |
-| Rust-файлы | 173 | 174 |
-| Поля `App` | 48 | 49 (pending Attach) |
-| Application-модуль, строк | 1 602 | 2 567 |
+| Rust-файлы | 173 | 175 |
+| Поля `App` | 48 | 49 (pending Attach; ShowService вместо ShowCoordinator) |
+| Application-модуль, строк | 1 602 | 2 942 |
 | Fleet ingress/registry | в GUI | runtime (`FleetService`) |
+| Прямые ShowCoordinator mutate из GUI | ~117 | 58 `transitional_mut` + 8 ShowService navigation/start |
+| ShowCoordinator read | ~175 | 176 через read-only ShowService |
 | `cargo check --all-targets` | PASS | PASS |
 | `cargo check --features stage761-test-driver` | PASS | PASS |
 | `--application-probe` debug | PASS | PASS: `APPLICATION_PROBE OK ... commands=12 cancelled=256` |
@@ -255,8 +286,8 @@ Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, OOXML и форматы да
 
 ## 11. Артефакты 5.3
 
-- Release: `target/release/presentator.exe`, **82 743 296 байт**, SHA-256
-  `149C78755DD3CB6D0F476AB01335710EFEB456CCCA10D5769618773A734A6D5E`.
+- Release: `target/release/presentator.exe`, **82 769 920 байт**, SHA-256
+  `71BAB24120BF890E7497D24A391AE1FF68B6111F2D379A1140F49D2DB6F8BE98`.
 - Release probe: exit 0.
 - HEAD кода: `7087cf8`; итоговый HEAD с документацией фиксируется в ответе
   пакета.
