@@ -659,3 +659,24 @@ Release EXE: **83 159 552 байта**, SHA-256
 Probe проверяет timeout очереди, offline, reconnect, stale local observation,
 10 быстрых Next, out-of-order/duplicate completion, chairman authority,
 Start A → Close → Start B, stale hash generation и duplicate preparation result.
+
+
+## 0.12. Пакет №5.6.1 — local engine и correlation
+
+Application Runtime теперь назначает generation локального движка и передаёт
+её через `LocalOpen`; adapter подтверждает identity, а не выбирает
+актуальность. `LocalEngine(Idle)` закрытого поколения не уничтожает новый
+движок, `Active` старого поколения не открывает его повторно.
+
+В AgentShow `status.operation_id` публикуется только terminal completion
+конкретного `request_id`. Промежуточная позиция предыдущего действия больше
+не может подтвердить новое. OperatorPpt и AgentShow имеют bounded FIFO по 32
+записи с индивидуальным deadline 5 с и явным `Unconfirmed`; слепой повтор
+Next/Previous запрещён.
+
+`ShowCoordinator::on_offline` отменяет NativeAction только для текущего
+participant/authorized session. Поздний Offline старой сессии не затрагивает
+новое подключение.
+
+Fleet Protocol 4, WSS/TLS и форматы не менялись. Полный Fleet material
+publication/sync handle остаётся в №5.6.2.

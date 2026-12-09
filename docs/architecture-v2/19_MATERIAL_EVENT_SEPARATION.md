@@ -189,3 +189,27 @@ coalescing и deadline 120 с. `MaterialRecord.prep_terminal_generation`
 запрещает повторное применение одного terminal result. `IdentityObserved`
 привязывается к generation, зафиксированной в момент запуска sync-набора.
 Worker повторно не запускается, GUI не блокируется.
+
+
+## 12. Пакет №5.6.1 — terminal results и sync generation
+
+Material result contract усилен без изменения форматов:
+
+- legacy coalescing использует `MaterialId + вид + generation`; результат
+  старого поколения не заменяет новый;
+- terminal preparation/identity results имеют резерв 32 записи и не
+  вытесняются progress/transfer-обновлениями;
+- при исчерпании hard cap фиксируется явная ошибка доставки с id/видом/
+  generation в журнале; очередь остаётся bounded;
+- fallback-канал Application Runtime на 128 записей сохранён, worker повторно
+  не запускается;
+- `MaterialEffect::SyncMaterials` публикует generation вместе с набором и
+  обновляет `sync_material_generations` тем же effect; GUI заполняет только
+  отсутствующие ключи;
+- Retry/замена файла публикует новый набор, старый sync/hash result
+  отвергается; окончательное объединение Fleet material publication, audio и
+  sync handle — №5.6.2.
+
+Подготовка активного материала получает приоритет над фоновой FIFO-очередью.
+Readiness/transfer строки Agent и PreviewEngine остаются GUI/platform
+наблюдениями, но не дают GUI права открывать/закрывать движок.

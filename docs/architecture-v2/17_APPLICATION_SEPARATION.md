@@ -480,3 +480,23 @@ NativeAction ordering и engine identity/generation перенесены в
 ShowCoordinator/PlaybackSnapshot. OperatorRuntime остаётся платформенным
 adapter'ом для COM/HWND/PDF/video/image/texture и фактического open/close;
 его application-lifecycle перенос — пакет №5.6. `App` не получил новых полей.
+
+
+## 5.6.1. Граница OperatorRuntime
+
+`operator_runtime.rs` больше не владеет прикладным решением об
+open/close/замене материала. Его production-роль — платформенный adapter:
+
+- исполняет `LocalOpen`/`LocalClose` на UI-потоке;
+- подтверждает application-assigned `generation` в `PendingOpen`;
+- публикует `LocalEngineObservation` только как факт;
+- по-прежнему владеет COM/HWND/PDF/video/image worker'ами и их release.
+
+`PlaybackRuntime` живёт в Application Runtime, входит в существующий
+Scheduler (`PlaybackTick`) и публикует lifecycle snapshot без GUI repaint.
+GUI-вызовы `operator_runtime_open_current`/`close_material` в production
+отсутствуют; остались тестовые обёртки. `App` не вырос (62 поля).
+
+Границы, которые ещё не перенесены: PreviewEngine/TextureHandle/viewport,
+standalone NativeAction, standalone video transport, sync handle и строка
+Agent readiness (№5.6.2). Подробности: документ 20.

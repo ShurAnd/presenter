@@ -253,3 +253,42 @@ operator-observed position, bounded pending NativeAction и revision. Это
 read-only контракт для локального adapter'а и будущего OOXML; HWND, COM,
 textures и video buffers в snapshot не входят. Команда
 `ShowCommand::LocalEngine` передаёт только identity/phase/position наблюдения.
+
+
+## 5.6.1. PlaybackCommand и LocalOpen/LocalClose
+
+Application API получил application-owned lifecycle локального движка:
+
+```text
+AppCommand::Playback(PlaybackCommand)
+  OpenStandalone { item_id }
+  CloseCurrent { reason }
+  ReopenCurrent
+  SetEnabled(bool)
+```
+
+`PlaybackCommand` проверяет авторитетный `ShowSnapshot`/`MaterialSnapshot` и
+возвращает `Accepted` либо `Rejected`. GUI не открывает движок самостоятельно
+после `Rejected`.
+
+Платформенные эффекты:
+
+```text
+PlatformEffect::LocalOpen {
+  id, generation, group_id, material_id, material_sha256,
+  source, kind, total_hint, standalone, target_slide, target_click,
+  expires_at
+}
+PlatformEffect::LocalClose {
+  id, generation, group_id, material_sha256, kind, reason, expires_at
+}
+```
+
+`PlaybackLifecycleSnapshot` публикуется в `ApplicationSnapshot.show.
+playback_lifecycle`: generation, phase (`Preparing/Opening/Active/Closing/
+Failed/Unconfirmed`), группа/SHA/kind, standalone, pending open/generation,
+closing, retired, error и последний effect status. Adapter подтверждает
+выданную generation; completion коррелируется по глобальному effect id.
+
+Standalone video/NativeAction transport и PreviewEngine остаются
+GUI/platform-маршрутами и перечислены в документе 20.

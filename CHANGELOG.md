@@ -6,6 +6,24 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5.6.1 — application-owned playback lifecycle
+
+- `PlaybackRuntime` перенёс из egui App решения об открытии, закрытии и замене
+  локального движка: generation, pending open, Close A → Open B, failed/
+  unconfirmed, retired, deadlines и shutdown. GUI использует
+  `AppCommand::Playback`, `PlatformEffect::LocalOpen`/`LocalClose` и
+  `PlaybackLifecycleSnapshot`; production-вызовы прямого open/close из GUI
+  отсутствуют.
+- Закрыты замечания FIX №5.5.1: индивидуальные deadline OperatorPpt/AgentShow
+  NativeAction, terminal correlation `status.operation_id`, stale Offline,
+  application-assigned generation, generation-aware material coalescing,
+  резерв terminal results и публикация sync generation вместе с набором.
+- `cargo check`, `cargo check --all-targets`, feature `stage761-test-driver`,
+  application probe, `scan_ui_symbols.py` и `git diff --check` PASS. Тесты,
+  Clippy, audit, Fleet Lab, Vinteo smoke и Release не запускались; физическая
+  приёмка отложена до №5.7. Подробности:
+  `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`.
+
 ### Пакет №5 — отделение прикладной логики (частично)
 
 - **5.3:** `FleetService` стал единственным потребителем authoritative

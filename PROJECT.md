@@ -196,12 +196,20 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 - Пакет №4 реорганизовал тесты по функциональным модулям, параметризовал
   доказанные повторы и сохранил уникальные/native-регрессии. Автоматические
   тесты не запускались; компиляция всех targets проверена.
-- Пакет №5 частично отделил прикладную логику: `src/application/` владеет
-  восстановлением мероприятия, его сроками, authoritative Fleet ingress и
-  `AgentRegistry`, имеет команды/события/snapshot, независимый scheduler и
-  `--application-probe`. ShowCoordinator, материалы, Vinteo и операторские
-  движки пока остаются в legacy-адаптере egui; полное разделение не
-  объявляется выполненным.
+- Пакеты №5.1–5.5 перевели в `src/application/` восстановление мероприятия,
+  его сроки, authoritative Fleet ingress, `AgentRegistry`, ShowRuntime,
+  материалы и application-owned playback authority; появились
+  команды/события/snapshot, независимый scheduler и `--application-probe`.
+  Vinteo, Preview, часть операторских transport-команд и Fleet sync handle
+  оставались GUI/platform-маршрутами.
+- Пакет №5.6.1 перенёс прикладной lifecycle локального движка в
+  `PlaybackRuntime`: open/close/замена материала, generation, pending open,
+  handoff и retired. GUI открывает и закрывает движок только через
+  `AppCommand::Playback` и `LocalOpen`/`LocalClose` effects. Полная Preview-
+  оркестрация, standalone NativeAction/video transport, Raster/sync readiness
+  и Fleet material publication/sync handle остаются на №5.6.2; физическая
+  приёмка — на №5.7. Документ:
+  `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

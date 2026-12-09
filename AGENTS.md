@@ -23,10 +23,16 @@
   desired/observed position, TargetOrigin, bound NativeAction sequence,
   `PlaybackSnapshot`, `LocalEngine` observation, preparation deadline/identity
   и coalescing результатов. `App` не вырос; единственный ShowCoordinator
-  сохранён. Платформенный жизненный цикл OperatorRuntime (COM/HWND/PDF/video/
-  textures и open/close) и полная preview-оркестрация остаются adapter'ом egui
-  до пакета №5.6; пакет №6 без него не начинать. Roadmap:
-  `docs/architecture-v2/11_ROADMAP.md`, границы:
+  сохранён.
+- Пакет №5.6.1 выполнен в проверенном объёме: `PlaybackRuntime` владеет
+  открытием, закрытием, заменой материала, generation, pending open, handoff
+  и retired локального движка; производственные GUI-вызовы прямого
+  open/close отсутствуют. `operator_runtime.rs` остаётся платформенным
+  adapter'ом COM/HWND/PDF/video/image. Полная preview-оркестрация,
+  standalone NativeAction/video transport, Raster/sync readiness и
+  объединение Fleet material publication/audio/sync handle остаются на
+  №5.6.2; физическая приёмка — на №5.7. Пакет №6 без этого не начинать.
+  Roadmap: `docs/architecture-v2/11_ROADMAP.md`, границы:
   `docs/architecture-v2/17_APPLICATION_SEPARATION.md`,
   `docs/architecture-v2/18_FLEET_SHOW_SEPARATION.md`,
   `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`.

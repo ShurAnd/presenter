@@ -345,3 +345,25 @@ LocalEngine observations, preparation deadline/identity checks и coalescing
 material results. Физическая приёмка быстрых кликов и анимаций — PENDING.
 Platform lifecycle OperatorRuntime и полная preview orchestration остаются
 следующим срезом (№5.6); пакет №6 не начат. HEAD кода: `e321afd`.
+
+
+## Пакет №5.6.1 — выполнен в проверенном объёме
+
+Перенесён прикладной playback lifecycle локального движка: `PlaybackRuntime`
+владеет открытием, закрытием, заменой материала, generation, pending open,
+handoff Close A → Open B, failed/unconfirmed и retired. GUI использует
+`AppCommand::Playback`, `PlatformEffect::LocalOpen/LocalClose` и
+`PlaybackLifecycleSnapshot`; production-вызовы прямого open/close из GUI
+отсутствуют.
+
+Исправлены замечания FIX №5.5.1: индивидуальные deadline OperatorPpt/AgentShow
+NativeAction, terminal correlation `status.operation_id`, stale Offline,
+application-assigned generation, generation-aware material coalescing и
+резерв terminal results. Sync generation публикуется вместе с набором
+`SyncMaterials`.
+
+Код HEAD: `8889562`. Документация: `20_ENGINE_OPERATOR_SEPARATION.md`.
+Физическая приёмка COM/WSS/GPU/PPTX остаётся PENDING до №5.7. Полная Preview-
+оркестрация, standalone NativeAction/video transport, Raster/sync readiness
+из GUI и окончательное объединение Fleet material publication/audio/sync
+handle относятся к №5.6.2. Пакет №6 не начат.

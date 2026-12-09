@@ -157,3 +157,26 @@ bounded NativeAction sequence. Operator остаётся владельцем de
 adapter'ы (COM/HWND, PDFium, mpv/MFPlay, GPU, preview workers) не переносились.
 Полный жизненный цикл OperatorRuntime остаётся adapter'ом egui до пакета №5.6.
 HEAD кода: `e321afd`.
+
+
+## 5.6.1. Application-owned playback lifecycle
+
+Пакет №5.6.1 завершил перенос прикладного жизненного цикла локального движка
+из egui App в Application Runtime.
+
+| Было | Стало |
+|---|---|
+| `operator_runtime_tick` решал `group_changed`/`no_active_group` и вызывал open/close | `PlaybackRuntime::tick` сравнивает `ShowSnapshot` с текущей identity и отправляет `LocalOpen`/`LocalClose` |
+| `operator_runtime_open_current`/`close_material` вызывались из GUI | production-вызовов 0; методы сохранены только как `#[cfg(test)]` |
+| `operator_runtime_open_material_now` сам назначал generation | `PlaybackRuntime` назначает generation; adapter подтверждает `PendingOpen.generation` |
+| standalone показ открывался GUI | `PlaybackCommand::OpenStandalone` → runtime → effect |
+| Close A мог конкурировать с Open B | runtime сохраняет pending B и открывает его только после `Idle` A |
+| timeout считался завершением | `Unconfirmed`; отправка Close не равна освобождению |
+
+Код HEAD: `8889562`. Полные маршруты и ограничения:
+[20_ENGINE_OPERATOR_SEPARATION.md](20_ENGINE_OPERATOR_SEPARATION.md).
+
+Остаются платформенными: COM/HWND/PDF/video/image/GPU, PreviewEngine и
+thumbnail workers, Raster export, Fleet sync handle/audio, offline import/export.
+Standalone NativeAction и локальный video transport всё ещё идут через
+`OperatorRuntime`; групповые команды уже используют `ShowRuntime`/effects.
