@@ -2635,7 +2635,7 @@ enum DocumentState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // классификация используется проверками и будущими путями
+#[cfg(test)]
 enum DocumentProbeError {
     Missing,
     Busy,
@@ -2649,6 +2649,7 @@ fn poll_confirms_end(document: DocumentState, process: ProcessState) -> bool {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn document_state_from_probe<T>(probe: Result<T, DocumentProbeError>) -> DocumentState {
     match probe {
         Ok(_) => DocumentState::Alive,
@@ -3524,7 +3525,7 @@ impl Host {
     }
 
     /// Ноль только после подтверждённого Closed, а не после команды закрытия из GUI.
-    #[allow(dead_code)] // используется тестами жизненного цикла
+    #[cfg(test)]
     pub fn current_generation(&self) -> u64 {
         self.current.load(Ordering::SeqCst)
     }

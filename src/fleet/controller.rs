@@ -724,7 +724,7 @@ impl Drop for ControllerHandle {
 }
 
 /// Запустить сервер. Ошибка привязки порта приходит событием `ServerError`.
-#[allow(dead_code)] // используется тестами; UI запускает сервер с менеджером синхронизации
+#[cfg(test)]
 pub fn start(
     settings: ControllerSettings,
     identity: ControllerIdentity,

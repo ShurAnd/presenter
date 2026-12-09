@@ -186,13 +186,7 @@ pub(crate) fn load_from(path: &std::path::Path) -> VinteoConfig {
         .unwrap_or_default()
 }
 
-/// Сохранить (атомарно, через временный файл с номером процесса — как основные настройки).
-#[allow(dead_code)] // полная запись нужна тестам и будущим ручным операциям
-pub(crate) fn save(cfg: &VinteoConfig) -> Result<(), String> {
-    save_to(&settings_path(), cfg)
-}
-
-#[allow(dead_code)] // полная запись нужна тестам; рабочий код пишет через `update`
+#[cfg(test)]
 pub(crate) fn save_to(path: &Path, cfg: &VinteoConfig) -> Result<(), String> {
     let _lock = FileLock::acquire(path)?;
     write_file(path, cfg)

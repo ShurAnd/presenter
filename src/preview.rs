@@ -38,9 +38,9 @@ pub const MAX_TEXTURES: usize = 40;
 /// Ограничение памяти текстур (RGBA, приблизительно).
 pub const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
 /// Ограничение дискового кэша предпросмотра Controller.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const MAX_CACHE_FILES: usize = 5000;
 /// Сколько файлов максимум удаляем за один тик GUI, чтобы не блокировать кадр.
 pub const CACHE_EVICT_PER_TICK: usize = 4;
@@ -363,7 +363,7 @@ struct CacheFile {
 }
 
 impl PreviewCache {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, String> {
         Self::open_with_limits(root, MAX_CACHE_BYTES, MAX_CACHE_FILES)
     }
@@ -582,7 +582,7 @@ impl PreviewCache {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn contains(&mut self, key: &PreviewKey) -> bool {
         self.lookup(key).is_some()
     }
@@ -595,7 +595,7 @@ impl PreviewCache {
 
     /// Удалить самые старые файлы, кроме защищённых (текущий/следующий).
     /// Возвращает число удалённых файлов.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn enforce_limits(&mut self, protected: &HashSet<PathBuf>) -> usize {
         self.enforce_limits_bounded(protected, usize::MAX)
     }
@@ -637,7 +637,7 @@ impl PreviewCache {
         self.total_bytes > self.max_bytes || self.files.len() > self.max_files
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_limits(&mut self, max_bytes: u64, max_files: usize) {
         self.max_bytes = max_bytes;
         self.max_files = max_files;
@@ -1146,7 +1146,7 @@ impl PreviewEngine {
         self.textures.get(key).map(|entry| &entry.handle)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn texture_count(&self) -> usize {
         self.textures.len()
     }
@@ -1251,7 +1251,7 @@ impl PreviewEngine {
     }
 
     /// Текущий видимый диапазон ленты (для виртуализации и диагностики).
-    #[allow(dead_code)] // используется тестами окна оператора
+    #[cfg(test)]
     pub fn thumbnail_range(&self) -> Option<(u32, u32)> {
         self.thumbnail_range
     }
@@ -1368,7 +1368,7 @@ impl PreviewEngine {
 
     /// Отложить COM-экспорт необязательных превью на время навигации.
     /// Обязательный Raster и изображения без COM не затрагиваются.
-    #[allow(dead_code)] // зарезервировано для будущего операторского окна
+    #[cfg(test)]
     pub fn set_defer_optional_exports(&mut self, defer: bool) {
         if self.defer_optional_exports != defer {
             self.defer_optional_exports = defer;
@@ -2603,7 +2603,6 @@ enum WorkerJob {
         expected_size: (u32, u32),
         total_slides: u32,
     },
-    #[allow(dead_code)] // используется unit-тестами отмены worker
     Hash { request_id: u64, path: PathBuf, cancel: Arc<AtomicBool> },
     Snapshot {
         request_id: u64,
@@ -2913,7 +2912,6 @@ impl PreviewWorker {
         })
     }
 
-    #[allow(dead_code)] // используется unit-тестами отмены worker
     pub fn hash(&mut self, request_id: u64, path: PathBuf, cancel: Arc<AtomicBool>) -> bool {
         self.ensure();
         *self

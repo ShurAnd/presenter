@@ -3732,7 +3732,7 @@ impl AgentShow {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn video_status(&self) -> Option<agent_video::VideoRuntimeStatus> {
         self.video.as_ref().map(|video| video.status().clone())
     }

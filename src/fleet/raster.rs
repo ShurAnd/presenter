@@ -132,7 +132,6 @@ pub struct RasterSlideQuery {
 }
 
 impl RasterSlideQuery {
-    #[allow(dead_code)] // API 7.IMG.3
     pub fn new(
         presentation_sha256: impl Into<String>,
         slide: u32,

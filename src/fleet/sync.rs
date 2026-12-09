@@ -429,7 +429,7 @@ pub struct Handle {
 }
 
 impl Handle {
-    #[allow(dead_code)] // сохранён для тестовых сценариев с обычными лимитами
+    #[cfg(test)]
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Handle {
         Self::start_with_limits(wake, MAX_ACTIVE_TRANSFERS as u8, 0)
     }

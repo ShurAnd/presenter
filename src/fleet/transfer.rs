@@ -345,7 +345,7 @@ pub struct Cache {
 impl Cache {
     /// Открыть кэш с обычными лимитами (используется тестами и как значения
     /// по умолчанию для профиля без лабораторных ограничений).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn open(root: &Path) -> Result<Self, String> {
         Self::open_with_limits(root, MAX_CACHE_BYTES, MAX_FILE_BYTES)
     }
@@ -593,7 +593,7 @@ impl Cache {
 
     /// Фактически сохранённое непрерывное смещение пригодной частичной копии.
     /// Не использует metadata.len(): файл заранее расширен до полного размера.
-    #[allow(dead_code)] // используется тестами и будущим офлайн-импортом 6.9
+    #[cfg(test)]
     pub fn partial_offset(&self, sha: &str, size: u64) -> Option<u64> {
         let sha = sha.to_ascii_lowercase();
         let (part, sidecar) = partial_paths(&self.incoming, &sha, size);
@@ -642,7 +642,6 @@ impl Cache {
 
     /// Индекс остаётся частичным, если часть объектов вытеснена или ещё не
     /// получена. Полная готовность определяется только `RasterManifest::is_complete`.
-    #[allow(dead_code)] // API чтения индекса для 7.IMG.3
     pub fn raster_manifest(
         &self,
         presentation_sha256: &str,
@@ -924,7 +923,7 @@ impl Cache {
         }
     }
 
-    #[allow(dead_code)] // тесты и будущий офлайн-импорт; worker использует partial_parts
+    #[cfg(test)]
     pub fn begin_resume(
         &mut self,
         sha: &str,

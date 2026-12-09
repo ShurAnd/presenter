@@ -218,11 +218,6 @@ pub fn load_from(path: &std::path::Path) -> FleetConfig {
         .unwrap_or_default()
 }
 
-#[allow(dead_code)] // удобная точка для будущих режимов; сейчас путь задаётся явно
-pub fn load() -> FleetConfig {
-    load_from(&settings_path())
-}
-
 pub fn save_to(path: &std::path::Path, cfg: &FleetConfig) -> Result<(), String> {
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
@@ -331,11 +326,6 @@ pub fn load_for_profile(path: &std::path::Path, controller_mode: bool) -> FleetC
         }
     }
     cfg
-}
-
-#[allow(dead_code)] // удобная точка для тестов и ручных операций
-pub fn save(cfg: &FleetConfig) -> Result<(), String> {
-    save_to(&settings_path(), cfg)
 }
 
 #[cfg(test)]

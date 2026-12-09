@@ -107,6 +107,7 @@ impl SavedServer {
 
 /// Добавить сервер в список сохранённых, не меняя порядок остальных. Такой адрес уже есть —
 /// обновить его на том же месте; список переполнен — уходит самый давний, но не только что добавленный.
+#[cfg(test)]
 pub(crate) fn upsert_server(list: &mut Vec<SavedServer>, srv: SavedServer) {
     let key = srv.key();
     match list.iter_mut().find(|s| s.key() == key) {

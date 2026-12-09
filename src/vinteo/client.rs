@@ -121,7 +121,7 @@ pub(crate) struct HttpApi {
 }
 
 impl HttpApi {
-    #[allow(dead_code)] // используется тестами; боевой путь — new_with_cancel
+    #[cfg(test)]
     pub(crate) fn new(cfg: &VinteoConfig) -> Result<Self, String> {
         Self::new_with_cancel(cfg, Arc::new(AtomicBool::new(false)))
     }
