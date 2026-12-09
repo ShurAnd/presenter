@@ -1115,7 +1115,7 @@ impl App {
     // ------------------------------------------------------------ Controller
 
     pub(crate) fn fleet_controller_start(&mut self, ctx: &egui::Context) {
-        if self.recovery_prompt.is_some() || self.recovery_load_error.is_some() {
+        if self.recovery_blocks_show() {
             self.ui.status =
                 "Сначала продолжите или завершите обнаруженное незавершённое мероприятие".into();
             return;
@@ -1228,48 +1228,6 @@ impl App {
 
     // ---------------------------------------------------------- 7.4 recovery
 
-    /// Загрузить сохранённое мероприятие. До решения оператора команды не
-    /// отправляются. Повреждённый файл не удаляется автоматически.
-    pub(crate) fn fleet_recovery_load_prompt(&mut self) {
-        let path = self.active_show_store.path().to_path_buf();
-        if self.active_show_store.write_disabled() {
-            self.recovery_load_error = self
-                .active_show_store
-                .last_error()
-                .map(|error| format!("состояние недоступно: {error}"))
-                .or_else(|| Some("состояние используется другим Controller".into()));
-            self.recovery_enabled = false;
-            return;
-        }
-        match fleet::recovery::load(&path) {
-            fleet::recovery::LoadOutcome::Missing => {
-                self.recovery_enabled = true;
-            }
-            fleet::recovery::LoadOutcome::Loaded(saved) => {
-                self.recovery_material_source = saved.material.source.clone();
-                self.recovery_material_item_id = saved.material.item_id;
-                self.recovery_prompt = Some(*saved);
-                self.recovery_enabled = false;
-            }
-            fleet::recovery::LoadOutcome::Completed => {
-                let _ = self.active_show_store.clear_completed();
-                self.recovery_enabled = true;
-            }
-            fleet::recovery::LoadOutcome::Unsupported(version) => {
-                self.recovery_load_error = Some(format!(
-                    "Файл состояния создан другой версией (формат {version}); восстановление не выполнено"
-                ));
-                self.recovery_enabled = false;
-            }
-            fleet::recovery::LoadOutcome::Invalid(error) => {
-                self.recovery_load_error = Some(format!(
-                    "Не удалось прочитать состояние мероприятия: {error}"
-                ));
-                self.recovery_enabled = false;
-            }
-        }
-    }
-
     fn fleet_recovery_item_by_saved(
         &self,
         material: &fleet::recovery::SavedMaterial
@@ -1374,6 +1332,7 @@ impl App {
             fleet::recovery::now_unix_ms()
                 .saturating_sub(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
         });
+        let recovery = self.recovery_view();
         let material = fleet::recovery::SavedMaterial {
             sha256: active.material.sha256.clone(),
             size: active.material.size,
@@ -1381,8 +1340,8 @@ impl App {
             kind,
             source: item
                 .map(|item| item.src.to_string_lossy().into_owned())
-                .or_else(|| self.recovery_material_source.clone()),
-            item_id: item.map(|item| item.id).or(self.recovery_material_item_id)
+                .or_else(|| recovery.material_source.clone()),
+            item_id: item.map(|item| item.id).or(recovery.material_item_id)
         };
         let participants: Vec<fleet::recovery::SavedParticipant> = active
             .participants
@@ -1449,8 +1408,17 @@ impl App {
                 .show_control
                 .chairman_appointment()
                 .map(str::to_string)
-                .or_else(|| self.recovery_chairman_hint.clone())
+                .or_else(|| recovery.chairman_hint.clone())
         })
+    }
+
+    /// Снимок для observation runtime. Приватный `fleet_recovery_snapshot`
+    /// остаётся здесь, потому что ему нужны Session/ShowCoordinator.
+    pub(crate) fn recovery_snapshot_for_observation(
+        &self,
+        force_closing: bool,
+    ) -> Option<fleet::recovery::SavedActiveShow> {
+        self.fleet_recovery_snapshot(force_closing)
     }
 
     /// 7.6.3: после принудительного завершения мероприятия в памяти остаются
@@ -1515,62 +1483,49 @@ impl App {
         &mut self,
         force_closing: bool
     ) -> Result<(), String> {
-        if self.recovery_prompt.is_some() {
-            return Err("решение о восстановлении ещё не принято".into());
-        }
-        if !self.recovery_enabled {
-            return if self.recovery_load_error.is_some() {
-                Err("сохранение состояния восстановления недоступно".into())
-            } else {
-                // Восстановление не инициализировано (например, в тестах):
-                // отдельного сохранения нет, команды можно выполнять.
-                Ok(())
-            };
-        }
-        if let Some(snapshot) = self.fleet_recovery_snapshot(force_closing) {
-            self.active_show_store.request_critical(&snapshot)
-        } else if self.show_control.active().is_none() && self.active_show_store.tracking() {
-            self.active_show_store.clear_completed()
-        } else {
-            Err("нет активного мероприятия для сохранения".into())
+        let saved = self.fleet_recovery_snapshot(force_closing).map(std::sync::Arc::new);
+        let active = self.show_control.active().is_some();
+        match self.application.submit(crate::application::commands::AppCommand::Recovery(
+            crate::application::commands::RecoveryCommand::SaveCritical { saved, active },
+        )) {
+            crate::application::commands::CommandReply::Saved(result) => result,
+            crate::application::commands::CommandReply::Rejected(error) => Err(error.message),
+            other => Err(format!("неожиданный ответ runtime: {other:?}")),
         }
     }
 
     pub(crate) fn fleet_recovery_flush(&mut self) {
-        if !self.recovery_enabled || self.recovery_prompt.is_some() {
-            return;
-        }
-        if let Some(snapshot) = self.fleet_recovery_snapshot(self.recovery_finish_pending) {
-            let _ = self.active_show_store.flush(Some(&snapshot));
-        } else if self.show_control.active().is_none() && self.active_show_store.tracking() {
-            let _ = self.active_show_store.clear_completed();
-        } else {
-            let _ = self.active_show_store.flush(None);
-        }
+        let finish = self.recovery_finish_pending();
+        let saved = self.fleet_recovery_snapshot(finish).map(std::sync::Arc::new);
+        let active = self.show_control.active().is_some();
+        let _ = self.application.submit(crate::application::commands::AppCommand::Recovery(
+            crate::application::commands::RecoveryCommand::Flush { saved, active },
+        ));
     }
 
     pub(crate) fn fleet_recovery_discard(&mut self) {
-        if self.active_show_store.write_disabled() {
-            self.ui.status =
-                "Состояние занято другим экземпляром Controller; очистка не выполнена".into();
-            return;
+        match self.application.submit(crate::application::commands::AppCommand::Recovery(
+            crate::application::commands::RecoveryCommand::Discard,
+        )) {
+            crate::application::commands::CommandReply::Discarded(Ok(())) => {
+                self.ui.status = "Сохранённое состояние мероприятия очищено".into();
+            }
+            crate::application::commands::CommandReply::Discarded(Err(error)) => {
+                self.ui.status = error;
+            }
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
+            }
+            other => {
+                self.ui.status = format!("Очистка состояния не подтверждена: {other:?}");
+            }
         }
-        let _ = self.active_show_store.clear_completed();
-        self.recovery_prompt = None;
-        self.recovery_load_error = None;
-        self.recovery_enabled = true;
-        self.recovery_finish_pending = false;
-        self.recovery_source_error = None;
-        self.recovery_chairman_hint = None;
-        self.recovery_material_source = None;
-        self.recovery_material_item_id = None;
-        self.ui.status = "Сохранённое состояние мероприятия очищено".into();
     }
 
     /// 7.6.3: восстановить только обязательства закрытия, не создавая активное
     /// мероприятие. Повторная авторизация Agent обновит retired-сессии и
     /// позволит отправить Close конкретным show_id.
-    fn fleet_recovery_continue_cleanup(&mut self, saved: fleet::recovery::SavedActiveShow) {
+    fn fleet_recovery_continue_cleanup(&mut self, saved: std::sync::Arc<fleet::recovery::SavedActiveShow>) {
         let pending = saved.retired.len();
         // Старые show_id не должны быть переиспользованы новым мероприятием
         // даже после отката системного времени.
@@ -1585,12 +1540,10 @@ impl App {
                 retired.material.file_meta()
             );
         }
-        self.recovery_enabled = true;
-        self.recovery_finish_pending = false;
-        self.recovery_load_error = None;
-        self.recovery_material_source = None;
-        self.recovery_material_item_id = None;
-        self.recovery_chairman_hint = None;
+        self.recovery_set_enabled(true);
+        self.recovery_set_finish_pending(false);
+        self.recovery_set_material_hint(None, None);
+        self.recovery_set_chairman_hint(None);
         self.ui.status = format!(
             "Мероприятие завершено; закрытие прежних показов: {pending} (ожидается подтверждение)"
         );
@@ -1606,7 +1559,7 @@ impl App {
     /// Восстановить желаемую группу в существующем ShowCoordinator. Никакие
     /// Open/GoTo здесь не отправляются: статусы придут после авторизации Agent.
     pub(crate) fn fleet_recovery_continue(&mut self, finish: bool) {
-        let Some(saved) = self.recovery_prompt.take() else { return };
+        let Some(saved) = self.recovery_take_prompt() else { return };
         if saved.is_cleanup() {
             self.fleet_recovery_continue_cleanup(saved);
             return;
@@ -1640,11 +1593,9 @@ impl App {
             // Старое мероприятие содержало только локальный показ Controller.
             // Не подменяем его показом на всех подключённых Agent и не
             // открываем локальное слайд-шоу: оператор запускает материал заново.
-            self.recovery_prompt = None;
-            self.recovery_load_error = None;
-            self.recovery_enabled = true;
-            self.recovery_finish_pending = false;
-            self.active_show_store.cancel_pending();
+            self.recovery_set_enabled(true);
+            self.recovery_set_finish_pending(false);
+            self.recovery_cancel_pending();
             self.ui.status =
                 "В сохранённом мероприятии не было удалённых устройств; локальный показ не восстанавливается. Выберите Agent и запустите материал заново"
                     .into();
@@ -1727,14 +1678,12 @@ impl App {
             saved.click_index,
             saved.click_count
         );
-        self.recovery_chairman_hint = saved.chairman_appointment.clone();
-        self.recovery_material_source = saved.material.source.clone();
-        self.recovery_material_item_id = saved.material.item_id;
-        self.recovery_finish_pending = closing;
-        self.recovery_source_error = None;
+        self.recovery_set_chairman_hint(saved.chairman_appointment.clone());
+        self.recovery_set_material_hint(saved.material.source.clone(), saved.material.item_id);
+        self.recovery_set_finish_pending(closing);
+        self.recovery_set_source_error(None);
         if let Some((item_id, path, _)) = &item_info {
-            self.recovery_material_item_id = Some(*item_id);
-            self.recovery_material_source = Some(path.to_string_lossy().into_owned());
+            self.recovery_set_material_hint(Some(path.to_string_lossy().into_owned()), Some(*item_id));
             if saved.material.kind == crate::material::MaterialKind::Video {
                 self.preview_group_source = None;
                 self.preview_material_error = None;
@@ -1760,9 +1709,7 @@ impl App {
                 self.raster.prepare_all(*item_id);
             }
         }
-        self.recovery_enabled = true;
-        self.recovery_prompt = None;
-        self.recovery_load_error = None;
+        self.recovery_set_enabled(true);
         // Если сервер уже был запущен до решения (например, из CLI), текущие
         // авторизованные сессии должны быть привязаны к восстановленной группе.
         for record in self.fleet.registry.agents().to_vec() {
@@ -1821,38 +1768,6 @@ impl App {
         );
     }
 
-    pub(crate) fn fleet_recovery_state_tick(&mut self, now: Instant) {
-        self.active_show_store.tick(now);
-        if !self.recovery_enabled
-            || self.recovery_prompt.is_some()
-            || self.recovery_load_error.is_some()
-        {
-            return;
-        }
-        if self.recovery_finish_pending && self.fleet.controller.handle.is_some() {
-            if self.fleet_close_presentations() {
-                self.recovery_finish_pending = false;
-            }
-        }
-        if now.duration_since(self.recovery_snapshot_at) < Duration::from_millis(250) {
-            return;
-        }
-        self.recovery_snapshot_at = now;
-        if self.show_control.active().is_some() {
-            if let Some(snapshot) = self.fleet_recovery_snapshot(self.recovery_finish_pending) {
-                let _ = self.active_show_store.request(&snapshot);
-            }
-        } else if self.show_control.retired().next().is_some() {
-            if let Some(snapshot) = self.fleet_recovery_snapshot(true) {
-                let _ = self.active_show_store.request(&snapshot);
-            }
-        } else if self.show_control.retired().next().is_none()
-            && self.active_show_store.tracking()
-        {
-            let _ = self.active_show_store.clear_completed();
-        }
-    }
-
     fn recovery_age_label(saved_at_unix_ms: u64) -> String {
         let age = fleet::recovery::now_unix_ms().saturating_sub(saved_at_unix_ms);
         if age < 60_000 {
@@ -1867,9 +1782,12 @@ impl App {
     }
 
     pub(crate) fn fleet_recovery_window(&mut self, ctx: &egui::Context) {
-        if self.recovery_prompt.is_none() && self.recovery_load_error.is_none() {
+        let recovery = self.recovery_view();
+        if recovery.prompt.is_none() && recovery.load_error.is_none() {
             return;
         }
+        let prompt = recovery.prompt.clone();
+        let load_error = recovery.load_error.clone();
         let mut continue_action = None;
         let mut finish_action = false;
         let mut discard_action = false;
@@ -1880,7 +1798,7 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_max_width(520.0);
-                if let Some(error) = &self.recovery_load_error {
+                if let Some(error) = &load_error {
                     ui.label(RichText::new(error).size(13.0).color(RED));
                     ui.label(
                         RichText::new(
@@ -1889,12 +1807,19 @@ impl App {
                         .size(11.0)
                         .color(ui_muted())
                     );
+                    if ui.add(cbutton("Перечитать состояние", GRAY)).clicked() {
+                        let _ = self.application.submit(
+                            crate::application::commands::AppCommand::Recovery(
+                                crate::application::commands::RecoveryCommand::Reload,
+                            ),
+                        );
+                    }
                     if ui.add(cbutton("Сбросить состояние", GRAY)).clicked() {
                         discard_action = true;
                     }
                     return;
                 }
-                let Some(saved) = &self.recovery_prompt else { return };
+                let Some(saved) = &prompt else { return };
                 if saved.is_cleanup() {
                     ui.label(
                         RichText::new("Мероприятие завершено")
@@ -2004,7 +1929,7 @@ impl App {
     }
 
     pub(crate) fn fleet_open_selected_presentation(&mut self) {
-        if self.recovery_prompt.is_some() || self.recovery_load_error.is_some() {
+        if self.recovery_blocks_show() {
             self.ui.status =
                 "Сначала продолжите или завершите обнаруженное незавершённое мероприятие".into();
             return;
@@ -2021,7 +1946,7 @@ impl App {
     /// Запуск выбранного материала на выбранных устройствах. Используется
     /// основным интерфейсом и окном оператора; отдельных Open/Close команд нет.
     pub(crate) fn fleet_start_presentation(&mut self, id: u64) {
-        if self.recovery_prompt.is_some() || self.recovery_load_error.is_some() {
+        if self.recovery_blocks_show() {
             self.ui.status =
                 "Сначала продолжите или завершите обнаруженное незавершённое мероприятие".into();
             return;
@@ -2188,10 +2113,11 @@ impl App {
         }
         let group_id = next_presentation_id();
         let previous_control = self.show_control.clone();
-        let previous_chairman_hint = self.recovery_chairman_hint.clone();
-        let previous_material_source = self.recovery_material_source.clone();
-        let previous_material_item_id = self.recovery_material_item_id;
-        let previous_source_error = self.recovery_source_error.clone();
+        let previous_recovery = self.recovery_view();
+        let previous_chairman_hint = previous_recovery.chairman_hint.clone();
+        let previous_material_source = previous_recovery.material_source.clone();
+        let previous_material_item_id = previous_recovery.material_item_id;
+        let previous_source_error = previous_recovery.source_error.clone();
         let plan = self.show_control.start_with_modes(group_id, file.clone(), seeds.clone(), &modes);
         self.refresh_animation_expectations_for_sha(&file.sha256);
         self.scene_material_started(&seeds);
@@ -2226,22 +2152,24 @@ impl App {
                 );
             }
         }
-        self.recovery_chairman_hint = None;
-        self.recovery_source_error = None;
-        self.recovery_material_item_id = Some(id);
-        self.recovery_material_source =
-            self.session.items.iter().find(|item| item.id == id)
-                .map(|item| item.src.to_string_lossy().into_owned());
+        let material_source = self
+            .session
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.src.to_string_lossy().into_owned());
+        self.recovery_set_chairman_hint(None);
+        self.recovery_set_source_error(None);
+        self.recovery_set_material_hint(material_source, Some(id));
         if let Err(error) = self.fleet_recovery_save_critical(false) {
             // Команды ещё не отправлены. Возвращаем координатор к прежней
             // группе, чтобы неудачная запись не потеряла её и не оставила
             // новую группу без сохранённого намерения.
             self.show_control = previous_control;
-            self.recovery_chairman_hint = previous_chairman_hint;
-            self.recovery_material_source = previous_material_source;
-            self.recovery_material_item_id = previous_material_item_id;
-            self.recovery_source_error = previous_source_error;
-            self.active_show_store.cancel_pending();
+            self.recovery_set_chairman_hint(previous_chairman_hint);
+            self.recovery_set_material_hint(previous_material_source, previous_material_item_id);
+            self.recovery_set_source_error(previous_source_error);
+            self.recovery_cancel_pending();
             let _ = self.fleet_recovery_save_critical(false);
             self.ui.status = format!(
                 "Запуск отменён: не удалось сохранить состояние восстановления ({error}); прежняя группа сохранена"
@@ -2568,7 +2496,7 @@ impl App {
             // Ни local Close, ни команды Agent не отправлены: старая группа
             // остаётся рабочей, а сохранённое состояние — прежним.
             self.show_control = previous_control;
-            self.active_show_store.cancel_pending();
+            self.recovery_cancel_pending();
             let _ = self.fleet_recovery_save_critical(false);
             self.ui.status = format!(
                 "Завершение мероприятия отменено: не удалось сохранить состояние ({error}); группа продолжает работу"
@@ -2576,7 +2504,7 @@ impl App {
             jlog!("[FleetController] CLOSE_ABORTED reason=state_save {error}");
             return false;
         }
-        self.recovery_chairman_hint = None;
+        self.recovery_set_chairman_hint(None);
         let now = Instant::now();
         let dispatch = self.dispatch_close_targets(plan.close, now);
         self.ui.status = if dispatch.failed == 0 {
@@ -2623,7 +2551,7 @@ impl App {
         let pending_runtime = self.show_control.retired().count();
         if let Err(error) = self.fleet_recovery_save_critical(true) {
             self.show_control = previous_control;
-            self.active_show_store.cancel_pending();
+            self.recovery_cancel_pending();
             let _ = self.fleet_recovery_save_critical(true);
             self.ui.status = format!(
                 "Принудительное завершение отменено: не удалось сохранить состояние ({error}); мероприятие продолжает закрываться"
@@ -2631,7 +2559,7 @@ impl App {
             jlog!("[FleetController] FORCE_FINISH_ABORTED reason=state_save {error}");
             return false;
         }
-        self.recovery_chairman_hint = None;
+        self.recovery_set_chairman_hint(None);
         self.operator_runtime_close_for_group(group_id);
         let now = Instant::now();
         let dispatch = self.dispatch_close_targets(plan.close, now);
@@ -2676,7 +2604,8 @@ impl App {
         // сохраняется при запуске группы/восстановлении, и проверяется по
         // точной записи i:<id>, а не поиском среди одинаковых SHA-256.
         let candidate = self
-            .recovery_material_item_id
+            .recovery_view()
+            .material_item_id
             .or_else(|| self.session.show.as_ref().map(|show| show.id));
         let snapshot = self.fleet.controller.sync.as_ref()?.snapshot();
         active_item_from_materials(
@@ -5664,8 +5593,14 @@ impl App {
     }
 
     fn fleet_recovery_diagnostics(&self, ui: &mut egui::Ui) {
+        let recovery = self.recovery_view();
         let mut shown = false;
-        if let Some(error) = self.active_show_store.last_error() {
+        ui.label(
+            RichText::new(self.application_runtime_label())
+                .size(9.5)
+                .color(ui_muted()),
+        );
+        if let Some(error) = &recovery.store_error {
             ui.label(
                 RichText::new(format!("Состояние восстановления: {error}"))
                     .size(10.5)
@@ -5673,7 +5608,7 @@ impl App {
             );
             shown = true;
         }
-        if let Some(saved_at) = self.active_show_store.last_saved_at() {
+        if let Some(saved_at) = recovery.last_saved_at {
             ui.label(
                 RichText::new(format!(
                     "Состояние мероприятия сохранено {}",
@@ -5684,11 +5619,11 @@ impl App {
             );
             shown = true;
         }
-        if let Some(error) = &self.recovery_source_error {
+        if let Some(error) = &recovery.source_error {
             ui.label(RichText::new(error).size(10.5).color(RED));
             shown = true;
         }
-        if let Some(hint) = &self.recovery_chairman_hint {
+        if let Some(hint) = &recovery.chairman_hint {
             ui.label(
                 RichText::new(format!(
                     "Прежний председатель: {hint}; полномочия не восстановлены"
@@ -6772,9 +6707,9 @@ mod tests {
         opened_rx.recv().unwrap();
 
         let mut app = crate::test_support::test_app();
-        app.active_show_store = fleet::recovery::ActiveShowStore::open(path.clone());
-        assert!(app.active_show_store.write_disabled());
-        app.recovery_enabled = true;
+        let view = app.application.test_replace_store(path.clone());
+        assert!(view.write_disabled);
+        app.application.test_set_enabled(true);
         app.show_control.start(
             700,
             fleet::protocol::FileMeta {
@@ -6819,8 +6754,8 @@ mod tests {
             "presentator_recovery_finish_{}.json",
             crate::net::unique_prefix()
         ));
-        app.active_show_store = fleet::recovery::ActiveShowStore::open(path.clone());
-        app.recovery_enabled = true;
+        app.application.test_replace_store(path.clone());
+        app.application.test_set_enabled(true);
         let source = std::env::temp_dir().join(format!(
             "presentator_recovery_finish_{}.pptx",
             crate::net::unique_prefix()
@@ -6839,7 +6774,7 @@ mod tests {
             repeat: false,
             linked: Vec::new()
         });
-        app.recovery_prompt = Some(fleet::recovery::SavedActiveShow {
+        app.application.test_set_prompt(fleet::recovery::SavedActiveShow {
             version: fleet::recovery::STATE_VERSION,
             phase: fleet::recovery::SavedPhase::Active,
             group_id: 800,
@@ -6870,7 +6805,7 @@ mod tests {
         });
 
         app.fleet_recovery_continue(true);
-        assert!(app.recovery_finish_pending);
+        assert!(app.recovery_finish_pending());
         assert!(app.show_control.active().unwrap().closing);
         match fleet::recovery::load(&path) {
             fleet::recovery::LoadOutcome::Loaded(saved) => {
@@ -6904,7 +6839,7 @@ mod tests {
             repeat: false,
             linked: Vec::new()
         });
-        app.recovery_prompt = Some(fleet::recovery::SavedActiveShow {
+        app.application.test_set_prompt(fleet::recovery::SavedActiveShow {
             version: fleet::recovery::STATE_VERSION,
             phase: fleet::recovery::SavedPhase::Active,
             group_id: 700,
@@ -7013,7 +6948,7 @@ mod tests {
     #[test]
     fn video_fleet_recovery_continue_restores_group_and_mute_without_start() {
         let mut app = crate::test_support::test_app();
-        app.recovery_prompt = Some(fleet::recovery::SavedActiveShow {
+        app.application.test_set_prompt(fleet::recovery::SavedActiveShow {
             version: fleet::recovery::STATE_VERSION,
             phase: fleet::recovery::SavedPhase::Active,
             group_id: 700,
@@ -7064,8 +6999,8 @@ mod tests {
             retired.participant.show_id == 702
         }));
         assert!(app.show_control.video_status("agent-a").is_none());
-        assert!(app.recovery_prompt.is_none());
-        assert!(!app.recovery_finish_pending);
+        assert!(app.recovery_prompt().is_none());
+        assert!(!app.recovery_finish_pending());
         // Agent подключился и прислал исходный Idle: отсутствующий VideoRuntime
         // готовится заново, воспроизведение не запускается.
         app.show_control.authorize_session("agent-a", 1);
@@ -7096,7 +7031,7 @@ mod tests {
     #[test]
     fn force_finish_releases_group_and_keeps_retired_runtime() {
         let mut app = crate::test_support::test_app();
-        app.recovery_enabled = false;
+        app.application.test_set_enabled(false);
         app.show_control.start(
             900,
             fleet::protocol::FileMeta {
@@ -7134,8 +7069,8 @@ mod tests {
             crate::net::unique_prefix()
         ));
         let mut app = crate::test_support::test_app();
-        app.active_show_store = fleet::recovery::ActiveShowStore::open(path.clone());
-        app.recovery_enabled = true;
+        app.application.test_replace_store(path.clone());
+        app.application.test_set_enabled(true);
         app.show_control.start(
             910,
             fleet::protocol::FileMeta {
@@ -7164,10 +7099,10 @@ mod tests {
         assert!(saved.is_cleanup(), "мероприятие не восстанавливается");
         assert!(saved.participants.is_empty());
         assert_eq!(saved.retired.len(), 1, "обязательство закрытия сохранено");
-        app.recovery_prompt = Some(saved);
-        app.recovery_enabled = false;
-        let retired_show_id = app
-            .recovery_prompt
+        app.application.test_set_prompt(saved);
+        app.application.test_set_enabled(false);
+        let prompt = app.recovery_prompt();
+        let retired_show_id = prompt
             .as_ref()
             .and_then(|saved| saved.retired.first().map(|retired| retired.show_id))
             .unwrap_or(0);

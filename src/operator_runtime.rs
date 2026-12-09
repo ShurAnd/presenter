@@ -625,7 +625,8 @@ impl App {
                 active.total_slides.filter(|total| *total > 0),
             )
         };
-        let source = self.recovery_material_item_id.and_then(|id| {
+        let recovery = self.recovery_view();
+        let source = recovery.material_item_id.and_then(|id| {
             self.session
                 .items
                 .iter()
@@ -640,7 +641,8 @@ impl App {
                     .map(|source| source.path.clone())
             })
             .or_else(|| {
-                self.recovery_material_source
+                recovery
+                    .material_source
                     .as_ref()
                     .filter(|source| !source.trim().is_empty())
                     .map(PathBuf::from)

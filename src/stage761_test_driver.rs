@@ -94,7 +94,7 @@ fn execute(app: &mut App, line: &str) -> String {
             format!("added={argument:?}")
         }
         "open" => {
-            if app.recovery_prompt.is_some() {
+            if app.recovery_blocks_show() {
                 return "rejected=recovery_prompt".into();
             }
             let Some(item) = app
@@ -117,7 +117,7 @@ fn execute(app: &mut App, line: &str) -> String {
             )
         }
         "continue" => {
-            if app.recovery_prompt.is_some() {
+            if app.recovery_prompt().is_some() {
                 app.fleet_recovery_continue(false);
                 app.preview_group_source = None;
                 app.preview_selected = None;
@@ -127,7 +127,7 @@ fn execute(app: &mut App, line: &str) -> String {
             }
         }
         "finish_recovery" => {
-            if app.recovery_prompt.is_some() {
+            if app.recovery_prompt().is_some() {
                 app.fleet_recovery_continue(true);
                 app.preview_group_source = None;
                 app.preview_selected = None;
@@ -272,7 +272,7 @@ fn state(app: &App) -> String {
         "retired={} ",
         app.show_control.retired().count()
     ));
-    if let Some(saved) = &app.recovery_prompt {
+    if let Some(saved) = app.recovery_prompt() {
         out.push_str(&format!(
             "recovery[phase={:?} material={:?} sha={} position={:?} click={:?}/{:?} participants={} retired={}] ",
             saved.phase,

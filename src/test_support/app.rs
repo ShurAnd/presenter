@@ -22,6 +22,11 @@ pub(crate) fn test_app() -> App {
     let raster = raster::RasterPreparation::new(preview_cache.root());
     let preview = preview::PreviewEngine::new(preview_cache);
     let preview_worker = preview::PreviewWorker::new(out_tx.clone(), || {});
+    let application = application::runtime::ApplicationHandle::start(
+        fleet::AppMode::Controller,
+        None,
+        Arc::new(|| {}),
+    );
     App {
         cfg,
         ctx: ctx.clone(),
@@ -154,16 +159,7 @@ pub(crate) fn test_app() -> App {
         switch_to: None,
         fleet: fleet::FleetState::default(),
         show_control: show_coordinator::ShowCoordinator::default(),
-        active_show_store: fleet::recovery::ActiveShowStore::inert(),
-        recovery_prompt: None,
-        recovery_load_error: None,
-        recovery_enabled: false,
-        recovery_finish_pending: false,
-        recovery_source_error: None,
-        recovery_chairman_hint: None,
-        recovery_material_source: None,
-        recovery_material_item_id: None,
-        recovery_snapshot_at: Instant::now(),
+        application,
         operator: ui_operator::OperatorState::default(),
         operator_runtime: crate::operator_runtime::OperatorRuntime::default(),
         remote_scene: None,

@@ -1,0 +1,87 @@
+//! Иммутабельный снимок прикладного состояния для GUI.
+//!
+//! Snapshot не содержит egui/COM/HWND/worker handles и секретов. Он заменяется
+//! целиком при изменении ревизии; GUI не изменяет полученные данные.
+
+use std::sync::Arc;
+
+use crate::fleet::AppMode;
+use crate::fleet::recovery::SavedActiveShow;
+
+use super::operations::OperationView;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RuntimeMetrics {
+    pub(crate) iterations: u64,
+    pub(crate) commands: u64,
+    pub(crate) observations: u64,
+    pub(crate) deadline_fires: u64,
+    pub(crate) snapshots: u64,
+    /// Сколько раз очередь событий GUI была переполнена.
+    pub(crate) event_gaps: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveryView {
+    pub(crate) enabled: bool,
+    pub(crate) prompt: Option<Arc<SavedActiveShow>>,
+    pub(crate) load_error: Option<String>,
+    pub(crate) finish_pending: bool,
+    pub(crate) source_error: Option<String>,
+    pub(crate) chairman_hint: Option<String>,
+    pub(crate) material_source: Option<String>,
+    pub(crate) material_item_id: Option<u64>,
+    pub(crate) write_disabled: bool,
+    pub(crate) store_error: Option<String>,
+    pub(crate) last_saved_at: Option<u64>,
+    pub(crate) tracking: bool,
+}
+
+impl Default for RecoveryView {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            prompt: None,
+            load_error: None,
+            finish_pending: false,
+            source_error: None,
+            chairman_hint: None,
+            material_source: None,
+            material_item_id: None,
+            write_disabled: false,
+            store_error: None,
+            last_saved_at: None,
+            tracking: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ApplicationSnapshot {
+    pub(crate) revision: u64,
+    pub(crate) instance_id: u64,
+    pub(crate) mode: AppMode,
+    pub(crate) shutting_down: bool,
+    pub(crate) recovery: RecoveryView,
+    pub(crate) operations: Vec<OperationView>,
+    pub(crate) metrics: RuntimeMetrics,
+}
+
+impl ApplicationSnapshot {
+    pub(crate) fn initial(instance_id: u64, mode: AppMode, recovery: RecoveryView) -> Self {
+        Self {
+            revision: 0,
+            instance_id,
+            mode,
+            shutting_down: false,
+            recovery,
+            operations: Vec::new(),
+            metrics: RuntimeMetrics::default(),
+        }
+    }
+
+    /// Помощник адаптера: показ нельзя запускать до решения о восстановлении.
+    pub(crate) fn recovery_blocks_show(&self) -> bool {
+        self.recovery.prompt.is_some() || self.recovery.load_error.is_some()
+    }
+}

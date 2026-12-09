@@ -356,7 +356,7 @@ use super::*;
                 size: png.len() as u64,
                 name: item.name.clone(),
             };
-            app.recovery_material_item_id = Some(item.id);
+            app.recovery_set_material_hint(None, Some(item.id));
             app.show_control.start(
                 (index + 1) as u64,
                 file,

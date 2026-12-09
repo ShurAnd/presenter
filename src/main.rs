@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod application;
 mod audio;
 mod agent_image;
 mod agent_pdf;
@@ -209,6 +210,24 @@ fn main() -> eframe::Result {
         }
     };
     journal::init();
+    // Headless-проверка прикладного runtime без окна и без пользовательского
+    // профиля восстановления. Не является штатным режимом работы.
+    if args.iter().any(|a| a == "--application-probe") {
+        match application::probe::run() {
+            Ok(message) => {
+                jlog!("{message}");
+                println!("{message}");
+            }
+            Err(error) => {
+                // Headless-режим не должен открывать модальное окно: иначе
+                // автоматическая проверка зависнет без оператора.
+                jlog!("APPLICATION_PROBE FAIL: {error}");
+                eprintln!("APPLICATION_PROBE FAIL: {error}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
     let initial_mode = launch_mode();
     let light_agent = initial_mode == fleet::AppMode::Agent;
     let (w, h) = if light_agent {
@@ -1012,26 +1031,10 @@ struct App {
     fleet: fleet::FleetState,
     /// Выбор целей и активная группа синхронного показа.
     show_control: show_coordinator::ShowCoordinator,
-    /// Долговременное состояние активного мероприятия Fleet (7.4).
-    active_show_store: fleet::recovery::ActiveShowStore,
-    /// Найденное при запуске незавершённое мероприятие до решения оператора.
-    recovery_prompt: Option<fleet::recovery::SavedActiveShow>,
-    /// Ошибка чтения/формата файла состояния.
-    recovery_load_error: Option<String>,
-    /// Разрешено ли сохранять/восстанавливать состояние текущего мероприятия.
-    recovery_enabled: bool,
-    /// Нужно ли после запуска сервера продолжить закрытие восстановленного показа.
-    recovery_finish_pending: bool,
-    /// Ошибка источника/локального восстановления для интерфейса.
-    recovery_source_error: Option<String>,
-    /// Информационное прежнее назначение председателя (не полномочия).
-    recovery_chairman_hint: Option<String>,
-    /// Последний известный локальный источник материала для сохранения даже
-    /// при временно отсутствующем элементе списка.
-    recovery_material_source: Option<String>,
-    recovery_material_item_id: Option<u64>,
-    /// Ограничение частоты фонового сохранения позиции.
-    recovery_snapshot_at: Instant,
+    /// Прикладной runtime: владелец восстановления и его сроков. GUI читает
+    /// snapshot и отправляет команды, но не хранит writer lock и не планирует
+    /// сохранение.
+    application: application::runtime::ApplicationHandle,
     /// Окно оператора (один immediate viewport общего App).
     operator: ui_operator::OperatorState,
     /// FIX №6.4: независимый оконный runtime материала оператора.
@@ -1271,6 +1274,18 @@ impl App {
         } else {
             None
         };
+        // Прикладной runtime создаётся до GUI-структуры: он сразу становится
+        // владельцем восстановления и не зависит от первого кадра.
+        let application = {
+            let wake_ctx = ctx.clone();
+            let store = (mode == fleet::AppMode::Controller)
+                .then(|| fleet::recovery::state_path());
+            application::runtime::ApplicationHandle::start(
+                mode,
+                store,
+                Arc::new(move || wake_ctx.request_repaint()),
+            )
+        };
         let mut app = Self {
             cfg,
             ctx: ctx.clone(),
@@ -1405,16 +1420,7 @@ impl App {
             switch_to: None,
             fleet,
             show_control: show_coordinator::ShowCoordinator::default(),
-            active_show_store: fleet::recovery::ActiveShowStore::open(fleet::recovery::state_path()),
-            recovery_prompt: None,
-            recovery_load_error: None,
-            recovery_enabled: false,
-            recovery_finish_pending: false,
-            recovery_source_error: None,
-            recovery_chairman_hint: None,
-            recovery_material_source: None,
-            recovery_material_item_id: None,
-            recovery_snapshot_at: Instant::now(),
+            application,
             operator: ui_operator::OperatorState::default(),
             operator_runtime: operator_runtime::OperatorRuntime::new(operator_local_muted),
             remote_scene: None,
@@ -1480,7 +1486,6 @@ impl App {
         // Локальный Controller всегда восстанавливает свой список, в том числе
         // после Controller → Agent → Controller.
         app.load_list(&ctx);
-        app.fleet_recovery_load_prompt();
         apply_titlebar(app.stage.main_hwnd, app.cfg.dark);
         if run_startup_cli {
             // Лабораторный Controller: скрипт запускает стенд одним процессом,
@@ -1595,6 +1600,10 @@ impl App {
 
         let t = Instant::now();
         self.fleet_recovery_flush();
+        // Runtime подтверждает выход отдельным флагом после финальной записи;
+        // timeout в барьере не считается завершением.
+        self.application.request_shutdown();
+        barrier.add_flag("ApplicationRuntime", self.application.done_flag());
         self.close_show();
         jlog!("[Shutdown] Show elapsed={}ms", t.elapsed().as_millis());
 
@@ -1691,6 +1700,9 @@ impl App {
         }
         self.offline.pending = None;
         self.fleet_recovery_flush();
+        // Синхронная ветка выхода ждёт фактического подтверждения runtime, а
+        // не только отправки запроса.
+        self.application.shutdown_blocking();
         self.close_show();
         self.act(Cmd::AudioStop);
         // PowerPoint закрываем до выхода: скрытый процесс не должен остаться с файлом.
@@ -1749,10 +1761,13 @@ impl eframe::App for App {
         }
         // Основной режим: события Fleet и классических подсистем разбираются
         // одновременно, независимо от выбранной вкладки.
+        // Сроки восстановления, запись состояния и события runtime идут в
+        // собственном потоке. GUI только забирает события и публикует
+        // наблюдение о показе, когда runtime его запросит.
+        self.application_pump();
         self.fleet_poll(ctx);
         self.fleet_publish_materials();
         self.show_control_tick();
-        self.fleet_recovery_state_tick(Instant::now());
         self.operator_tick(Instant::now());
         self.operator_runtime_tick(Instant::now());
         self.offline_export_tick(ctx);

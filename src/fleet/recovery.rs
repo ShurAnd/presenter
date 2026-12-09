@@ -483,8 +483,9 @@ pub struct ActiveShowStore {
 }
 
 impl ActiveShowStore {
-    #[cfg(test)]
-    pub fn inert() -> Self {
+    /// Store без writer lock: runtime может работать, но восстановление
+    /// отключено. Используется Agent и тестовой средой без файлового профиля.
+    pub fn disabled(reason: &str) -> Self {
         let (_results_tx, results) = std::sync::mpsc::channel();
         Self {
             path: PathBuf::new(),
@@ -503,10 +504,20 @@ impl ActiveShowStore {
             last_content: None,
             ignore_results_before: 0,
             last_saved_at: None,
-            last_error: None,
-            write_disabled: None,
+            last_error: Some(reason.into()),
+            write_disabled: Some(reason.into()),
             tracking: false
         }
+    }
+
+    #[cfg(test)]
+    pub fn inert() -> Self {
+        let mut store = Self::disabled("состояние восстановления отключено");
+        // Inert-режим тестов не должен показывать ошибку: это не отказ записи,
+        // а отсутствие инициализированного профиля.
+        store.last_error = None;
+        store.write_disabled = None;
+        store
     }
 
     pub fn open(path: PathBuf) -> Self {
