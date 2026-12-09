@@ -1044,7 +1044,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "net_loopback_tests.rs"]
 mod loopback_tests;
 
 // Тестовый канал клиента в памяти — без сокета и потока (в release не компилируется).

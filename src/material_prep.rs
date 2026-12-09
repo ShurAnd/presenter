@@ -1981,7 +1981,7 @@ mod tests {
         manifest.complete = true;
         manifest.completed = 1;
         store.save(&manifest).unwrap();
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.thumbnail_store = Some(store);
         app.thumb_prep.startup_cleanup_pending = true;
         app.thumbnail_startup_reconcile();
@@ -2027,7 +2027,7 @@ mod tests {
         std::fs::write(&source, b"pptx").unwrap();
         let active_path = write_thumbnail(&active, 1);
 
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.session.items.push(test_item(1, "deck.pptx", source.clone()));
         assert!(app.material_identity.seed(1, &source, &active, 4));
         app.thumbnail_list_restored();
@@ -2051,7 +2051,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).unwrap();
         let source = source_dir.join("deck.pptx");
         std::fs::write(&source, b"pptx").unwrap();
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.session.items.push(test_item(1, "deck.pptx", source.clone()));
         app.thumbnail_list_restored();
         app.thumbnail_startup_reconcile();
@@ -2096,7 +2096,7 @@ mod tests {
                 .unwrap()
         };
 
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.thumbnail_store = Some(store);
         assert!(!app.thumbnail_remove_sha(&sha, "test_partial"));
         assert!(
@@ -2133,7 +2133,7 @@ mod tests {
         let _guard = thumbnail_cache_guard();
         let _ = std::fs::remove_dir_all(crate::thumbnails::thumbnail_cache_path());
         let sha = "1".repeat(64);
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.thumb_prep.removed_exports.insert(7, sha.clone());
         let path = write_thumbnail(&sha, 3);
         let exported = crate::ppt::PptEvent::PreviewExported {

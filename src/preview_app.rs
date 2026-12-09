@@ -1518,7 +1518,7 @@ mod tests {
     }
 
     fn app_with_item(name: &str, path: &Path) -> (App, u64) {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let id = app.session.next_id;
         app.session.next_id += 1;
         app.session.items.push(Item {
@@ -1834,7 +1834,7 @@ mod tests {
     fn active_video_never_becomes_slide_preview_material() {
         let path = temp_file("clip.mp4", b"not-a-real-video");
         let sha = sha_of(&path);
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.show_control.start(
             8,
             FileMeta {
@@ -1876,7 +1876,7 @@ mod tests {
 
     #[test]
     fn controller_preview_tick_never_requests_fullsize_static_images() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.preview_finish_tick(&egui::Context::default());
         assert!(
             app.preview.is_thumbnail_only(),
@@ -2010,8 +2010,8 @@ mod tests {
 
     #[test]
     fn snapshot_namespaces_differ_for_two_profiles() {
-        let a = crate::commands::flow_tests::test_app();
-        let b = crate::commands::flow_tests::test_app();
+        let a = crate::test_support::test_app();
+        let b = crate::test_support::test_app();
         assert_ne!(
             a.preview_snapshot_namespace(),
             b.preview_snapshot_namespace(),
@@ -2021,7 +2021,7 @@ mod tests {
 
     #[test]
     fn preview_temp_finish_waits_for_confirmed_release() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let data = std::env::temp_dir().join(format!(
             "presentator_preview_temp_gate_{}",
             crate::net::unique_prefix()
@@ -2044,7 +2044,7 @@ mod tests {
 
     #[test]
     fn cleanup_never_removes_foreign_file_or_active_snapshot() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let source = temp_file("deck.pptx", b"bytes");
         let namespace = app.preview_snapshot_namespace();
         let owned = source.parent().unwrap().join(format!(
@@ -2084,7 +2084,7 @@ mod tests {
 
     #[test]
     fn replaced_created_snapshot_is_not_deleted() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let source = temp_file("replaced-own.pptx", b"source");
         let snapshot = source.parent().unwrap().join(".presentator-preview-owned.pptx");
         std::fs::write(&snapshot, b"our snapshot").unwrap();

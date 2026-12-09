@@ -1,0 +1,965 @@
+use super::*;
+
+    #[test]
+    fn failed_launch_keeps_only_already_shown_background() {
+        assert!(keep_background_after_failure(false, false, true));
+        assert!(!keep_background_after_failure(false, false, false), "сцену не выдумываем");
+        assert!(keep_background_after_failure(true, false, false));
+        assert!(keep_background_after_failure(false, true, false));
+    }
+
+    #[test]
+    fn background_requires_two_escape_and_normal_interval() {
+        let mut show = empty_show();
+        show.scene = Some(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 7,
+        });
+        show.scene_revision = 7;
+        show.stage_visible = true;
+        show.esc();
+        assert!(show.stage_visible, "одно нажатие не закрывает фон");
+        show.esc();
+        assert!(!show.stage_visible, "второе нажатие закрывает фон");
+        assert!(show.scene.is_none());
+        assert!(!show.keep_stage_after_close);
+        assert!(show.scene_closed_notice.is_some(), "нужно уведомить Controller");
+        assert!(show.esc_at.is_none());
+
+        let mut late = empty_show();
+        late.scene = Some(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 8,
+        });
+        late.stage_visible = true;
+        late.esc();
+        late.esc_at = Some(Instant::now() - DOUBLE_ESC - Duration::from_millis(1));
+        late.esc();
+        assert!(late.stage_visible, "позднее второе нажатие начинает новый отсчёт");
+    }
+
+    #[test]
+    fn active_material_escape_keeps_existing_close_path() {
+        let mut show = empty_show();
+        let mut active = current(1, 10, file("a.pdf", 'a'));
+        active.open_started = true;
+        show.current = Some(active);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.stage_visible = true;
+        show.esc();
+        show.esc();
+        assert!(show.scene_closed_notice.is_none(), "это не фон без материала");
+        assert!(
+            show.current.as_ref().is_none_or(|current| current.closing),
+            "активный материал проходит прежний close_local"
+        );
+    }
+
+    #[test]
+    fn new_scene_or_material_resets_background_escape_sequence() {
+        let mut show = empty_show();
+        show.stage_visible = true;
+        show.scene = Some(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 12,
+        });
+        show.scene_revision = 12;
+        show.esc();
+        assert!(show.esc_at.is_some());
+        show.apply_scene(
+            13,
+            SceneState {
+                kind: SceneKind::Background,
+                timer: None,
+                revision: 13,
+            },
+        )
+        .unwrap();
+        assert!(show.esc_at.is_none(), "новая сцена сбрасывает ожидание");
+    }
+
+    #[test]
+    fn scene_timer_without_parameters_is_rejected_without_changing_scene() {
+        let mut show = empty_show();
+        let result = show.apply_scene(1, SceneState {
+            kind: SceneKind::Timer,
+            timer: None,
+            revision: 1,
+        });
+        assert!(result.is_err());
+        assert!(show.scene_state().is_none());
+        assert!(!show.stage_visible);
+    }
+
+    #[test]
+    fn scene_ack_waits_for_material_release_and_stage_survives_close() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pdf", 'a')));
+        let scene = SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 21,
+        };
+        show.apply_scene(2, scene).unwrap();
+        assert!(show.pending_scene_ack.is_some());
+        assert!(
+            show.take_scene_ack().is_none(),
+            "applied нельзя подтверждать, пока материал ещё освобождается"
+        );
+        show.stage_visible = false;
+        show.clear_material_keep_stage();
+        assert!(show.stage_visible, "Close оставляет сцену/фон, а не рабочий стол");
+    }
+
+    #[test]
+    fn stale_or_repeated_scene_revision_does_not_close_new_material() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pdf", 'a')));
+        show.scene_revision = 10;
+        let stale = show
+            .apply_scene(
+                2,
+                SceneState {
+                    kind: SceneKind::Background,
+                    timer: None,
+                    revision: 9,
+                },
+            )
+            .unwrap();
+        assert_eq!(stale, SceneApply::IgnoredStale);
+        assert!(
+            show.current.as_ref().is_some_and(|current| !current.closing),
+            "устаревшая сцена не закрывает новый материал"
+        );
+        assert!(show.scene_state().is_none());
+
+        // Уже применённая ревизия идемпотентна и не сбрасывает таймер.
+        show.current = None;
+        let timer = crate::fleet::protocol::SceneTimer {
+            countdown: true,
+            total: 300,
+            elapsed_ms: 7_000,
+            running: true,
+            revision: 11,
+        };
+        show.apply_scene(
+            3,
+            SceneState {
+                kind: SceneKind::Timer,
+                timer: Some(timer.clone()),
+                revision: 11,
+            },
+        )
+        .unwrap();
+        let received = show.scene_received;
+        let repeated = show
+            .apply_scene(
+                4,
+                SceneState {
+                    kind: SceneKind::Timer,
+                    timer: Some(timer),
+                    revision: 11,
+                },
+            )
+            .unwrap();
+        assert_eq!(repeated, SceneApply::IgnoredStale);
+        assert_eq!(show.scene_received, received, "повтор не сбрасывает отсчёт");
+    }
+
+    #[test]
+    fn scene_command_closes_current_material_before_showing_scene() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pdf", 'a')));
+        show.apply_scene(2, SceneState { kind: SceneKind::Background, timer: None, revision: 2 })
+            .unwrap();
+        assert!(show.scene_state().is_some());
+        assert!(
+            show.current.is_none()
+                || show.current.as_ref().is_some_and(|current| current.closing)
+        );
+        assert!(show.stage_visible);
+    }
+
+    #[test]
+    fn clock_and_timer_reload_agent_configured_background() {
+        let mut show = empty_show();
+        show.bg_attempted = true;
+        show.apply_scene(
+            1,
+            SceneState {
+                kind: SceneKind::Clock,
+                timer: None,
+                revision: 1,
+            },
+        )
+        .unwrap();
+        assert!(!show.bg_attempted, "часы заново запрашивают фон Agent");
+        show.bg_attempted = true;
+        let timer = crate::fleet::protocol::SceneTimer {
+            countdown: true,
+            total: 300,
+            elapsed_ms: 0,
+            running: false,
+            revision: 2,
+        };
+        show.apply_scene(
+            2,
+            SceneState {
+                kind: SceneKind::Timer,
+                timer: Some(timer),
+                revision: 2,
+            },
+        )
+        .unwrap();
+        assert!(!show.bg_attempted, "таймер использует тот же фон Agent");
+        assert!(show.stage_visible);
+    }
+
+    #[test]
+    fn scene_background_timer_and_clock_are_independent_of_material() {
+        let mut show = empty_show();
+        assert!(show.scene_state().is_none());
+        show.apply_scene(1, SceneState { kind: SceneKind::Background, timer: None, revision: 1 })
+            .unwrap();
+        assert!(show.stage_visible);
+        assert_eq!(show.scene_state().unwrap().kind, SceneKind::Background);
+        let timer = crate::fleet::protocol::SceneTimer {
+            countdown: true,
+            total: 300,
+            elapsed_ms: 0,
+            running: false,
+            revision: 2,
+        };
+        show.apply_scene(2, SceneState {
+            kind: SceneKind::Timer,
+            timer: Some(timer.clone()),
+            revision: 2,
+        }).unwrap();
+        assert_eq!(show.scene_state().unwrap().timer, Some(timer));
+        show.apply_scene(3, SceneState { kind: SceneKind::Clock, timer: None, revision: 3 })
+            .unwrap();
+        assert_eq!(show.scene_state().unwrap().kind, SceneKind::Clock);
+        assert!(show.current.is_none());
+    }
+
+    #[test]
+    fn accepted_open_is_not_shown_and_repeat_does_not_start_another_open() {
+        let a = current(1, 10, file("a.pptx", 'a'));
+        assert_eq!(open_decision(None, None, None, 1, &file("a.pptx", 'a'), false), OpenDecision::Start);
+        assert_eq!(open_decision(Some(&a), None, None, 1, &file("a.pptx", 'a'), false), OpenDecision::Existing);
+        assert_eq!(open_decision(Some(&a), None, None, 2, &file("a.pptx", 'a'), false), OpenDecision::Existing);
+        let status = PresentationStatus::idle();
+        assert_eq!(status.phase, PresentationPhase::Idle);
+        assert_ne!(PresentationPhase::Preparing, PresentationPhase::Shown);
+    }
+
+    #[test]
+    fn replacement_requires_matching_identity_including_extension() {
+        let a = current(1, 10, file("a.pptx", 'a'));
+        assert_eq!(open_decision(Some(&a), None, None, 2, &file("b.pptx", 'b'), false), OpenDecision::Start);
+        assert_eq!(open_decision(Some(&a), None, None, 2, &file("a.ppsx", 'a'), false), OpenDecision::Start);
+    }
+
+    #[test]
+    fn reused_operation_id_with_another_material_is_not_an_idempotent_repeat() {
+        let a = current(1, 10, file("a.pptx", 'a'));
+        assert_eq!(open_decision(Some(&a), None, None, 1, &file("b.pptx", 'b'), false), OpenDecision::Conflict);
+        let mut show = empty_show();
+        show.current = Some(a);
+        show.reject_new(1, 99, file("b.pptx", 'b'), "conflict".into());
+        assert!(show.current.is_some(), "конфликт не должен вытеснять уже показанный материал");
+    }
+
+    #[test]
+    fn native_action_command_is_direct_and_deduplicated() {
+        let (events_tx, _events_rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events_tx,
+            Arc::new(|| {}),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("deck.pptx", 'a')));
+        show.current.as_mut().unwrap().phase = PptPhase::Shown;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.host.test_set_current_generation(10);
+        show.host.test_allow_native_action();
+
+        show.native_action(
+            1,
+            5,
+            10,
+            crate::fleet::protocol::NativeAction::Next,
+            &agent,
+        );
+        assert_eq!(show.status.operation_id, 5);
+        assert_eq!(
+            show.current
+                .as_ref()
+                .map(|current| current.native_action_last_operation),
+            Some(5)
+        );
+        assert!(show.native_action_inflight.is_some());
+
+        // Повтор operation_id не создаёт вторую команду.
+        let request = show.native_action_inflight;
+        show.native_action(
+            1,
+            5,
+            10,
+            crate::fleet::protocol::NativeAction::Next,
+            &agent,
+        );
+        assert_eq!(show.native_action_inflight, request);
+
+        show.native_action(
+            1,
+            6,
+            10,
+            crate::fleet::protocol::NativeAction::Previous,
+            &agent,
+        );
+        assert_eq!(show.status.operation_id, 6);
+        assert_eq!(
+            show.current
+                .as_ref()
+                .map(|current| current.native_action_last_operation),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn early_mute_and_start_are_independent_intents() {
+        let (events_tx, _events_rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events_tx,
+            Arc::new(|| {}),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        let mut current = current(1, 10, file("clip.mp4", 'a'));
+        current.open_started = true;
+        show.current = Some(current);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Preparing;
+        show.video_control(
+            1,
+            5,
+            10,
+            crate::fleet::protocol::VideoControl::SetMuted(true),
+            &agent,
+        );
+        show.video_control(
+            1,
+            6,
+            10,
+            crate::fleet::protocol::VideoControl::Start,
+            &agent,
+        );
+        assert!(show.pending_video_mute.is_some(), "Mute сохранён отдельно");
+        assert!(show.pending_video_command.is_some(), "Start сохранён отдельно");
+
+        let (runtime, events, commands) = agent_video::test_runtime(10, &"a".repeat(64), false);
+        show.video = Some(runtime);
+        events.send(video::VideoEvent::Ready(10.0)).unwrap();
+        show.poll_video();
+        assert_eq!(commands.lock().unwrap().clone(), vec!["mute", "start"]);
+        assert!(show.pending_video_mute.is_none());
+        assert!(show.pending_video_command.is_none());
+        assert_eq!(
+            show.status.video.as_ref().map(|video| video.operation_id),
+            Some(6)
+        );
+        assert_eq!(
+            show.status.video.as_ref().map(|video| video.muted_desired),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn close_during_preparing_finishes_without_com_and_repeat_is_safe() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Preparing;
+        show.close(2, 10);
+        assert!(show.current.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.operation_id, 2);
+        show.close(3, 10);
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.operation_id, 3);
+    }
+
+    #[test]
+    fn window_changed_updates_only_matching_runtime_hwnd() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.hwnd = 401;
+        presentation.phase = PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.ppt_event(
+            10,
+            ppt::PptEvent::WindowChanged {
+                old: 401,
+                hwnd: 402,
+            },
+        );
+        assert_eq!(show.current.as_ref().unwrap().hwnd, 402);
+        show.ppt_event(
+            11,
+            ppt::PptEvent::WindowChanged {
+                old: 402,
+                hwnd: 403,
+            },
+        );
+        assert_eq!(
+            show.current.as_ref().unwrap().hwnd,
+            402,
+            "чужое поколение не меняет HWND текущего runtime"
+        );
+    }
+
+    #[test]
+    fn close_during_start_waits_for_actual_closed_event() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.open_started = true;
+        presentation.phase = PptPhase::PreparingPowerPoint;
+        show.current = Some(presentation);
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Starting;
+        show.close(2, 10);
+        assert_eq!(show.status.phase, PresentationPhase::Closing);
+        assert!(show.current.is_some());
+        show.close(3, 10);
+        assert_eq!(show.status.phase, PresentationPhase::Closing);
+        assert_eq!(show.status.operation_id, 3, "повторный Close подтверждает новую операцию");
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.current.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.operation_id, 3);
+    }
+
+    #[test]
+    fn stale_generation_cannot_change_or_fail_replacement() {
+        let mut show = empty_show();
+        let mut presentation = current(2, 20, file("b.pptx", 'b'));
+        presentation.phase = PptPhase::PreparingPowerPoint;
+        show.current = Some(presentation);
+        show.status.operation_id = 2;
+        show.status.show_id = 20;
+        show.status.phase = PresentationPhase::Starting;
+        show.ppt_event(10, ppt::PptEvent::Ready(3, 123));
+        show.ppt_event(10, ppt::PptEvent::Error("old failure".into()));
+        assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(20));
+        assert_eq!(show.current.as_ref().map(|c| c.hwnd), Some(0));
+        assert_eq!(show.status.phase, PresentationPhase::Starting);
+    }
+
+    #[test]
+    fn launch_longer_than_diagnostic_timeout_is_still_running() {
+        let now = Instant::now();
+        let input = LaunchInput {
+            now,
+            opened: now - Duration::from_secs(7),
+            background_ready: true,
+            minimize_needed: false,
+            main_minimized: true,
+            slideshow_ready: false,
+            focus_ok: false,
+            background_hold_ok: true,
+        };
+        assert_eq!(launch_step(PptPhase::PreparingPowerPoint, input), LaunchStep::Wait(250));
+    }
+
+    #[test]
+    fn unfinished_com_activation_is_not_retried_or_misreported_as_focused() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.phase = PptPhase::Revealing(Instant::now());
+        show.current = Some(presentation);
+        show.activation_in_flight = Some(77);
+        show.status.phase = PresentationPhase::Shown;
+        show.request_activation(10);
+        assert_eq!(show.status.focus, PresentationFocus::Unconfirmed);
+        assert_eq!(show.current.as_ref().map(|c| c.phase), Some(PptPhase::Shown));
+        show.ppt_event(10, ppt::PptEvent::ActivateCompleted { request_id: 77, result: Ok(()) });
+        assert_eq!(show.activation_in_flight, None);
+        assert_eq!(show.current.as_ref().map(|c| c.phase), Some(PptPhase::Shown));
+    }
+
+    #[test]
+    fn close_failure_keeps_resources_and_does_not_start_queued_replacement() {
+        let mut show = empty_show();
+        let mut a = current(1, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        show.current = Some(a);
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.close(2, 10);
+        test_queue(&mut show, 3, 11, file("b.pptx", 'b'));
+        assert!(show.queued_open.is_some());
+
+        show.ppt_event(10, ppt::PptEvent::CloseFailed("PowerPoint занят".into()));
+        assert!(show.current.is_some(), "при ошибке закрытия показ не освобождён");
+        assert!(show.finishing.is_none());
+        assert!(show.queued_open.is_some(), "B не должен стартовать до подтверждённого закрытия A");
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        assert!(show.is_active(), "незавершённое закрытие блокирует очистку кэша");
+
+        show.close(4, 10);
+        assert!(show.current.as_ref().is_some_and(|c| c.close_posted));
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.current.is_none());
+        assert!(show.status.phase == PresentationPhase::Idle);
+        // Отложенный B начинает подготовку только после подтверждения.
+        show.promote_queued();
+        assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(11));
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+    }
+
+    #[test]
+    fn closing_a_blocks_open_until_closed_and_repeat_open_is_idempotent() {
+        let mut show = empty_show();
+        let mut a = current(5, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        a.closing = true;
+        show.current = Some(a);
+        show.status.operation_id = 5;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Closing;
+
+        // Повторный Open той же операции — идемпотентен.
+        let decision = open_decision(
+            show.current.as_ref(),
+            show.finishing.as_ref(),
+            show.queued_open.as_ref(),
+            5,
+            &file("a.pptx", 'a'),
+            false,
+        );
+        assert_eq!(decision, OpenDecision::Existing);
+
+        // Новая операция того же материала ждёт закрытия.
+        test_queue(&mut show, 6, 11, file("a.pptx", 'a'));
+        assert!(show.queued_open.is_some());
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.current.is_none());
+        show.promote_queued();
+        assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(11), "Open A после Closing перезапускает A");
+    }
+
+    #[test]
+    fn controller_restart_with_new_ids_replaces_old_material_safely() {
+        let mut show = empty_show();
+        let mut a = current(5, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        show.current = Some(a);
+        show.status.operation_id = 5;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.com_seq = 10;
+        // Новый Controller после перезапуска использует практически уникальные
+        // идентификаторы; A и B — разные материалы.
+        let new_operation = 1_795_979_000_000_001u64;
+        let new_show = new_operation + 1;
+        test_open(&mut show, new_operation, new_show, file("b.pptx", 'b'));
+        assert_eq!(show.finishing.as_ref().map(|p| p.show_id), Some(10));
+        assert_eq!(show.current.as_ref().map(|p| p.show_id), Some(new_show));
+        assert!(show.current.as_ref().is_some_and(|p| p.com_gen > 10));
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        assert!(show.finishing.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+    }
+
+    #[test]
+    fn local_com_generation_is_monotonic_when_network_show_id_restarts() {
+        let mut show = empty_show();
+        test_open(&mut show, 1, 10, file("a.pptx", 'a'));
+        let first = show.current.as_ref().unwrap().com_gen;
+        show.close(2, 10);
+        test_open(&mut show, 3, 10, file("b.pptx", 'b'));
+        let second = show.current.as_ref().unwrap().com_gen;
+        assert_eq!(show.current.as_ref().unwrap().show_id, 10);
+        assert_ne!(first, second, "локальное поколение COM не должно повторяться");
+        assert!(second > first);
+    }
+
+    #[test]
+    fn idle_after_close_keeps_monotonic_state_sequence() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.status.phase = PresentationPhase::Shown;
+        show.status.show_id = 10;
+        show.status.state_seq = 7;
+        show.finish_current();
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert!(show.take_dirty());
+        assert_eq!(
+            show.status.state_seq, 8,
+            "Idle не должен откатывать версию состояния"
+        );
+    }
+
+    #[test]
+    fn old_sequence_does_not_overwrite_newer_agent_command() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(2);
+        show.status.click_index = Some(1);
+        show.status.click_count = Some(4);
+        let old = GotoRequest {
+            operation_id: 44,
+            show_id: 10,
+            slide: 2,
+            click: Some(4),
+            absolute: false,
+        };
+        let newer = GotoRequest {
+            operation_id: 45,
+            show_id: 10,
+            slide: 2,
+            click: Some(0),
+            absolute: false,
+        };
+        show.goto_in_flight = Some(GotoFlight {
+            request_id: 44,
+            request: old,
+            com_gen: 10,
+            started_click: Some(0),
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        show.desired_goto = Some(newer);
+        show.status.operation_id = 45;
+        show.goto_completed(10, 44, Ok(()));
+        assert_eq!(
+            show.desired_goto,
+            Some(newer),
+            "старое продолжение не перезаписывает новую команду"
+        );
+        assert_eq!(show.status.operation_id, 45);
+    }
+
+    #[test]
+    fn absolute_transition_cancels_pending_sequence() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(5);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(4);
+        let sequential = |operation_id, click| GotoRequest {
+            operation_id,
+            show_id: 10,
+            slide: 5,
+            click: Some(click),
+            absolute: false,
+        };
+        assert_eq!(show.accept_goto_request(sequential(1, 1)), GotoAccept::Accepted);
+        assert_eq!(show.accept_goto_request(sequential(2, 2)), GotoAccept::Accepted);
+        assert_eq!(show.goto_sequence.len(), 1);
+        let absolute = GotoRequest {
+            operation_id: 3,
+            show_id: 10,
+            slide: 8,
+            click: Some(1),
+            absolute: true,
+        };
+        assert_eq!(show.accept_goto_request(absolute), GotoAccept::Accepted);
+        assert_eq!(show.desired_goto, Some(absolute));
+        assert_eq!(
+            show.goto_sequence.len(),
+            0,
+            "явный переход отменяет незавершённую последовательность"
+        );
+    }
+
+    #[test]
+    fn sequence_queue_overflow_is_reported_and_not_converted_to_absolute() {
+        let mut show = empty_show();
+        let mut presentation = current(10, 10, file("a.pptx", 'a'));
+        presentation.phase = crate::PptPhase::Shown;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(5);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(4);
+        let first = GotoRequest { operation_id: 1, show_id: 10, slide: 5, click: Some(1), absolute: false };
+        assert_eq!(show.accept_goto_request(first), GotoAccept::Accepted);
+        for n in 0..MAX_GOTO_SEQUENCE {
+            let request = GotoRequest {
+                operation_id: 10 + n as u64,
+                show_id: 10,
+                slide: 5,
+                click: Some(1 + (n as i32 % 3)),
+                absolute: false,
+            };
+            assert_eq!(show.accept_goto_request(request), GotoAccept::Accepted);
+        }
+        let overflow = GotoRequest { operation_id: 999, show_id: 10, slide: 6, click: Some(0), absolute: false };
+        assert_eq!(show.accept_goto_request(overflow), GotoAccept::Overflow);
+        assert_eq!(show.goto_sequence.len(), MAX_GOTO_SEQUENCE);
+        assert_eq!(show.desired_goto, Some(first));
+        assert!(show
+            .status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("переполнена")));
+        assert!(
+            show.goto_sequence.queue.iter().all(|request| !request.absolute),
+            "переполнение не создаёт абсолютный переход"
+        );
+    }
+
+    #[test]
+    fn slow_and_fast_native_agents_keep_independent_sequences() {
+        let commands = five_rapid_next_commands();
+        let mut fast = RecordingStepBackend::new(5, 0, 4);
+        let mut slow = RecordingStepBackend::new(5, 0, 4);
+        let mut fast_show = empty_show();
+        let mut slow_show = empty_show();
+        for show in [&mut fast_show, &mut slow_show] {
+            let mut presentation = current(10, 10, file("a.pptx", 'a'));
+            presentation.phase = crate::PptPhase::Shown;
+            show.current = Some(presentation);
+            show.status.show_id = 10;
+            show.status.phase = PresentationPhase::Shown;
+            show.status.current_slide = Some(5);
+            show.status.click_index = Some(0);
+            show.status.click_count = Some(4);
+        }
+        for show in [&mut fast_show, &mut slow_show] {
+            for command in &commands {
+                show.accept_goto_request(GotoRequest {
+                    operation_id: command.operation_id,
+                    show_id: command.show_id,
+                    slide: command.position.index().unwrap(),
+                    click: command.click_index,
+                    absolute: command.absolute_click,
+                });
+            }
+        }
+        // Быстрый Agent выполняет всю очередь; медленный остаётся на первом
+        // шаге, но не откатывает и не блокирует уже выполненный быстрый.
+        for _ in 0..5 {
+            let request = fast_show.desired_goto.take().unwrap();
+            fast.apply(request).unwrap();
+            fast_show.status.current_slide = Some(fast.slide as u32);
+            fast_show.status.click_index = fast.click;
+            fast_show.status.click_count = fast.count;
+            fast_show.goto_in_flight = None;
+            fast_show.pump_sequence();
+        }
+        slow.apply(slow_show.desired_goto.take().unwrap()).unwrap();
+        assert_eq!(fast.slide, 6);
+        assert_eq!(fast.click, Some(0));
+        assert_eq!(slow.slide, 5);
+        assert_eq!(slow.click, Some(1));
+        assert_eq!(fast_show.goto_sequence.len(), 0);
+        assert_eq!(slow_show.goto_sequence.len(), 4);
+    }
+
+    #[test]
+    fn stage673_media_status_does_not_turn_unknown_into_zero() {
+        let known = ppt::Media {
+            id: 4,
+            name: "clip".into(),
+            video: true,
+            state: 0,
+            state_known: true,
+            pos: 3,
+            pos_known: true,
+            dur: 10,
+            dur_known: true,
+            rect: [0.0, 0.0, 1.0, 1.0]
+        };
+        let unknown = ppt::Media {
+            id: 5,
+            name: "sound".into(),
+            video: false,
+            state: 3,
+            state_known: false,
+            pos: 0,
+            pos_known: false,
+            dur: 0,
+            dur_known: false,
+            rect: [0.0, 0.0, 0.0, 0.0]
+        };
+        let mapped = AgentShow::media_protocol_list(&[known, unknown]);
+        assert_eq!(mapped[0].state, Some(crate::fleet::protocol::MediaPlaybackState::Playing));
+        assert_eq!(mapped[0].position, Some(3));
+        assert_eq!(mapped[0].duration, Some(10));
+        assert_eq!(mapped[1].state, None);
+        assert_eq!(mapped[1].position, None);
+        assert_eq!(mapped[1].duration, None);
+    }
+
+    #[test]
+    fn transition_while_starting_is_deferred_and_close_clears_it() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.desired_goto = Some(GotoRequest { operation_id: 7, show_id: 10, slide: 4, click: None, absolute: false });
+        show.poll_goto();
+        assert!(show.desired_goto.is_some(), "Preparing не вызывает COM");
+        show.close(2, 10);
+        assert_eq!(show.desired_goto, None);
+        assert_eq!(show.goto_in_flight, None);
+    }
+
+    #[test]
+    fn release_of_a_while_b_is_current_is_delivered_separately() {
+        let mut show = empty_show();
+        show.current = Some(current(2, 20, file("b.pptx", 'b')));
+        show.finishing = Some(current(1, 10, file("a.pptx", 'a')));
+        show.release_finishing();
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].show_id, 10);
+        assert_eq!(released[0].operation_id, 1);
+        assert_eq!(released[0].phase, PresentationPhase::Idle);
+        assert!(released[0].file.as_ref().is_some_and(|file| file.name == "a.pptx"));
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20, "B остаётся текущей");
+        assert!(show.take_released().is_empty(), "событие забирается один раз");
+    }
+
+    #[test]
+    fn cancelled_queued_b_is_confirmed_while_a_is_still_current() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.queued_open = Some(QueuedOpen {
+            operation_id: 2,
+            show_id: 20,
+            kind: MaterialKind::PowerPoint,
+            display_mode: DisplayMode::Native,
+            file: file("b.pptx", 'b'),
+            resolve: dummy_resolve(),
+            pinned: false,
+            raster: None,
+        });
+        show.close(300, 20);
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].show_id, 20);
+        assert_eq!(released[0].operation_id, 300);
+        assert_eq!(released[0].phase, PresentationPhase::Idle);
+        assert!(show.queued_open.is_none());
+        assert_eq!(show.current.as_ref().unwrap().show_id, 10, "A не закрыта отменой B");
+    }
+
+    #[test]
+    fn rejected_open_b_gets_failed_status_without_replacing_current_a() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.reject_new(500, 20, file("b.pptx", 'b'), "open rejected".into());
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].show_id, 20);
+        assert_eq!(released[0].phase, PresentationPhase::Failed);
+        assert!(released[0].error.as_deref().is_some_and(|error| error.contains("rejected")));
+        assert_eq!(show.status.show_id, 10, "фактическое состояние A не подменено");
+        assert_eq!(show.current.as_ref().unwrap().show_id, 10);
+    }
+
+    #[test]
+    fn close_of_absent_old_show_confirms_absence_without_closing_current_b() {
+        let mut show = empty_show();
+        show.current = Some(current(2, 20, file("b.pptx", 'b')));
+        show.status.operation_id = 2;
+        show.status.show_id = 20;
+        show.status.phase = PresentationPhase::Shown;
+        show.close(901, 10);
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].show_id, 10);
+        assert_eq!(released[0].operation_id, 901);
+        assert_eq!(released[0].phase, PresentationPhase::Idle);
+        assert!(released[0].file.is_none(), "Idle без FileMeta допустим для известного show_id");
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20, "B не закрыта");
+        assert_eq!(show.status.show_id, 20, "текущий статус B не перезаписан");
+        assert_eq!(show.status.phase, PresentationPhase::Shown);
+    }
+
+    #[test]
+    fn repeated_close_after_finished_show_returns_idle_without_resources() {
+        let mut show = empty_show();
+        show.close(700, 10);
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        assert_eq!(show.status.show_id, 10);
+        assert_eq!(show.status.operation_id, 700);
+        assert!(show.take_released().is_empty());
+        assert!(show.current.is_none() && show.finishing.is_none());
+    }
+
+    #[test]
+    fn common_open_dispatches_supported_formats_once_and_rejects_unimplemented_formats() {
+        let (events, _rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events,
+            Arc::new(|| {}),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        show.open(1, 10, file("deck.pptx", 'a'), &agent);
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::PowerPoint);
+        let generation = show.com_seq;
+        show.open(2, 10, file("deck.pptx", 'a'), &agent);
+        assert_eq!(show.com_seq, generation, "повторный Open не создаёт runtime");
+        assert_eq!(show.status.phase, PresentationPhase::Preparing, "отправка не является Shown");
+        show.open(3, 11, file("document.pdf", 'b'), &agent);
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::Pdf);
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+        let generation = show.com_seq;
+        show.open(4, 11, file("document.pdf", 'b'), &agent);
+        assert_eq!(show.com_seq, generation, "повторный PDF Open не создаёт второй runtime");
+
+        show.open(5, 12, file("image.png", 'c'), &agent);
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::Image);
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+        let generation = show.com_seq;
+        show.open(6, 12, file("image.png", 'c'), &agent);
+        assert_eq!(show.com_seq, generation, "повторный Image Open не создаёт второй runtime");
+
+        show.open(7, 13, file("clip.mp4", 'd'), &agent);
+        assert_eq!(show.current.as_ref().unwrap().kind, MaterialKind::Video);
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+        let generation = show.com_seq;
+        show.open(8, 13, file("clip.mp4", 'd'), &agent);
+        assert_eq!(show.com_seq, generation, "повторный Video Open не создаёт второй runtime");
+
+        let mut rejected = empty_show();
+        for name in ["sound.mp3", "unknown.exe"] {
+            rejected.open(3, 20, file(name, 'b'), &agent);
+            assert_eq!(rejected.status.phase, PresentationPhase::Failed, "{name}");
+            assert!(rejected.status.error.is_some(), "{name}");
+            assert!(rejected.current.is_none() && rejected.finishing.is_none() && rejected.queued_open.is_none());
+            assert_eq!(rejected.com_seq, 0, "{name}: runtime не создан");
+        }
+    }

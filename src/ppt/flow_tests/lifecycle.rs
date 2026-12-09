@@ -1,126 +1,4 @@
-//! Stage 4: tests for the PowerPoint Host's actual dispatch and failure guards.
-//! The worker is an in-memory channel; none of these tests start COM or PowerPoint.
 use super::*;
-
-fn fake_host() -> (Host, Receiver<Req>) {
-    let host = Host::new(|_, _| {});
-    let (tx, rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    drop(done_tx); // prevent Host::shutdown waiting four seconds
-    *host.worker.lock().unwrap() = Some(Worker { tx: tx.clone(), priority_tx: tx, epoch: 1, done: done_rx });
-    host.epoch.store(1, Ordering::SeqCst);
-    (host, rx)
-}
-
-fn fake_host_split() -> (Host, Receiver<Req>, Receiver<Req>) {
-    let host = Host::new(|_, _| {});
-    let (tx, rx) = mpsc::channel();
-    let (priority_tx, priority_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    drop(done_tx);
-    *host.worker.lock().unwrap() = Some(Worker {
-        tx: tx.clone(),
-        priority_tx,
-        epoch: 1,
-        done: done_rx,
-    });
-    host.epoch.store(1, Ordering::SeqCst);
-    (host, rx, priority_rx)
-}
-
-#[test]
-fn navigation_uses_separate_priority_queue_ahead_of_preview_export() {
-    let (host, normal, priority) = fake_host_split();
-    host.current.store(1, Ordering::SeqCst);
-    assert!(host.goto_checked(1, 88, 4).is_ok());
-    assert!(host
-        .preview_export(
-            1,
-            89,
-            1,
-            1920,
-            1080,
-            crate::preview::PreviewImageFormat::Jpeg,
-            std::path::Path::new("unused.jpg"),
-        )
-        .is_ok());
-    assert!(matches!(
-        priority.try_recv().unwrap(),
-        Req::GotoChecked { gen: 1, request_id: 88, slide: 4 }
-    ));
-    assert!(matches!(
-        normal.try_recv().unwrap(),
-        Req::PreviewExport { request_id: 89, .. }
-    ));
-    assert!(priority.try_recv().is_err());
-}
-
-#[test]
-fn host_queues_navigation_in_order_without_com() {
-    let (host, rx) = fake_host();
-    host.current.store(1, Ordering::SeqCst);
-    host.next(); host.prev(); host.goto(7);
-    assert!(host.activate(1, 5).is_ok());
-    assert!(matches!(rx.try_recv().unwrap(), Req::Next));
-    assert!(matches!(rx.try_recv().unwrap(), Req::Prev));
-    assert!(matches!(rx.try_recv().unwrap(), Req::Goto(7)));
-    assert!(matches!(rx.try_recv().unwrap(), Req::Activate { gen: 1, request_id: 5 }));
-    assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn host_checked_goto_carries_generation_operation_and_slide() {
-    let (host, rx) = fake_host();
-    host.current.store(7, Ordering::SeqCst);
-    assert!(host.goto_checked(7, 88, 4).is_ok());
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        Req::GotoChecked { gen: 7, request_id: 88, slide: 4 }
-    ));
-    assert!(host.goto_checked(6, 89, 5).is_err());
-    assert!(rx.try_recv().is_err());
-    assert!(activation_request_is_current(7, 7, 7));
-    assert!(!activation_request_is_current(6, 7, 7));
-    assert!(!activation_request_is_current(7, 6, 7));
-    assert!(!activation_request_is_current(7, 7, 6));
-}
-
-#[test]
-fn host_next_checked_carries_request_and_expected_steps() {
-    let (host, rx) = fake_host();
-    host.current.store(7, Ordering::SeqCst);
-    assert!(host.next_checked(7, 88, 2).is_ok());
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        Req::NextChecked { gen: 7, request_id: 88, expected_steps: 2 }
-    ));
-    assert!(host.next_checked(6, 89, 2).is_err());
-    assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn host_sends_media_cursor_and_zoom_parameters_unmodified() {
-    let (host, rx) = fake_host();
-    host.set_cursor(true);
-    host.media("pause", 52);
-    let zoom = PathBuf::from("test_zoom_5.jpg");
-    host.export_zoom(5, 1800, &zoom);
-    host.set_cursor(false);
-    assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(4)));
-    match rx.try_recv().unwrap() {
-        Req::Media(action, id) => { assert_eq!(action, "pause"); assert_eq!(id, 52); }
-        _ => panic!("expected media command"),
-    }
-    match rx.try_recv().unwrap() {
-        Req::Zoom(page, width, path) => {
-            assert_eq!((page, width), (5, 1800));
-            assert_eq!(path, zoom);
-        }
-        _ => panic!("expected zoom command"),
-    }
-    assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(3)));
-    assert!(!host.cursor.load(Ordering::SeqCst));
-}
 
 #[test]
 fn host_close_keeps_generation_until_confirmed_closed_event() {
@@ -173,19 +51,6 @@ fn host_close_with_no_presentation_sends_nothing() {
 }
 
 #[test]
-fn host_lag_probe_is_none_until_show_is_active() {
-    let host = Host::new(|_, _| {});
-    let probe = host.lag_probe();
-    assert_eq!(probe(), None);
-    host.current.store(1, Ordering::SeqCst);
-    assert_eq!(probe(), Some(0));
-    host.waiting.store(u64::MAX, Ordering::SeqCst);
-    assert_eq!(probe(), Some(0)); // saturating arithmetic on inconsistent clock
-    host.current.store(0, Ordering::SeqCst);
-    assert_eq!(probe(), None);
-}
-
-#[test]
 fn host_restart_discards_stale_queue_without_killing_process() {
     let (host, rx) = fake_host();
     host.current.store(42, Ordering::SeqCst);
@@ -197,16 +62,6 @@ fn host_restart_discards_stale_queue_without_killing_process() {
     assert!(host.worker.lock().unwrap().is_none());
     assert!(matches!(rx.try_recv().unwrap(), Req::Next));
     assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn host_does_not_reopen_worker_for_commands_without_open() {
-    let host = Host::new(|_, _| {});
-    host.next(); host.prev(); host.goto(3); host.close();
-    assert!(host.activate(3, 1).is_err(), "закрытый показ не активируется");
-    assert!(host.activate(0, 2).is_err(), "нет канала — запрос не считается успешным");
-    assert!(host.worker.lock().unwrap().is_none());
-    assert_eq!(host.epoch.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -359,39 +214,6 @@ fn end_guard_ignores_stale_worker_after_restart() {
     assert!(event_rx.try_recv().is_err());
 }
 
-// Stage 8: inspect the exact requests the host would send, without starting COM.
-#[test]
-fn stage8_host_open_sends_cursor_and_all_open_parameters() {
-    let (host, rx) = fake_host();
-    let path = PathBuf::from("C:/presentations/demo.pptx");
-    let slides = PathBuf::from("C:/presentations/slides-cache");
-    host.set_cursor(true);
-    assert!(matches!(rx.try_recv(), Ok(Req::Cursor(4))));
-    host.open(72, &path, true, "DISPLAY1", Some(&slides), 800).unwrap();
-    assert_eq!(host.current.load(Ordering::SeqCst), 72);
-    assert!(matches!(rx.try_recv(), Ok(Req::Cursor(4))));
-    match rx.try_recv().unwrap() {
-        Req::Open { sid, path: sent_path, windowed, monitor, slides: sent_slides, width, .. } => {
-            assert_eq!(sid, 72);
-            assert_eq!(sent_path, path);
-            assert!(windowed);
-            assert_eq!(monitor, "DISPLAY1");
-            assert_eq!(sent_slides, Some(slides));
-            assert_eq!(width, 800);
-        }
-        _ => panic!("expected open request"),
-    }
-}
-
-#[test]
-fn stage8_host_open_without_slide_export_retains_none() {
-    let (host, rx) = fake_host();
-    let path = PathBuf::from("deck.pptx");
-    host.open(2, &path, false, "", None, 480).unwrap();
-    assert!(matches!(rx.try_recv(), Ok(Req::Cursor(3))));
-    assert!(matches!(rx.try_recv(), Ok(Req::Open { sid: 2, windowed: false, slides: None, .. })));
-}
-
 #[test]
 fn stage8_host_shutdown_sends_quit_and_discards_mock_worker() {
     let (host, rx) = fake_host();
@@ -399,49 +221,6 @@ fn stage8_host_shutdown_sends_quit_and_discards_mock_worker() {
     assert!(host.worker.lock().unwrap().is_none());
     assert!(matches!(rx.try_recv(), Ok(Req::Quit)));
     assert!(rx.try_recv().is_err());
-}
-
-
-// Stage 9: a fake channel observes the real Host request sequencing.
-#[test]
-fn stage9_host_open_forwards_all_options_and_cursor_setting() {
-    let (host, rx) = fake_host();
-    host.set_cursor(true);
-    let source = PathBuf::from("event_deck.pptx");
-    let slides = PathBuf::from("cache/slides");
-    host.open(101, &source, true, r"\\.\DISPLAY2", Some(&slides), 1280).unwrap();
-    assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(4)));
-    assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(4)));
-    match rx.try_recv().unwrap() {
-        Req::Open { sid, path, windowed, monitor, slides: cache, width, .. } => {
-            assert_eq!(sid, 101);
-            assert_eq!(path, source);
-            assert!(windowed);
-            assert_eq!(monitor, r"\\.\DISPLAY2");
-            assert_eq!(cache.as_deref(), Some(slides.as_path()));
-            assert_eq!(width, 1280);
-        }
-        _ => panic!("expected Open request"),
-    }
-    assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn stage9_host_open_default_cursor_and_no_slide_cache() {
-    let (host, rx) = fake_host();
-    host.open(202, Path::new("no_cache.pptx"), false, "", None, 900).unwrap();
-    assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(3)));
-    match rx.try_recv().unwrap() {
-        Req::Open { sid, path, windowed, monitor, slides, width, .. } => {
-            assert_eq!(sid, 202);
-            assert_eq!(path, PathBuf::from("no_cache.pptx"));
-            assert!(!windowed);
-            assert!(monitor.is_empty());
-            assert!(slides.is_none());
-            assert_eq!(width, 900);
-        }
-        _ => panic!("expected Open request"),
-    }
 }
 
 #[test]
@@ -452,24 +231,4 @@ fn stage9_host_shutdown_sends_quit_and_clears_worker() {
     assert!(matches!(rx.try_recv().unwrap(), Req::Quit));
     host.shutdown(); // idempotent
     assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn stage9_host_show_close_then_open_reuses_fake_worker() {
-    let (host, rx) = fake_host();
-    host.current.store(12, Ordering::SeqCst);
-    host.close();
-    host.open(13, Path::new("second.pptx"), false, "", None, 640).unwrap();
-    assert_eq!(host.current.load(Ordering::SeqCst), 13);
-    assert!(matches!(rx.try_recv().unwrap(), Req::Close(_)));
-    assert!(matches!(rx.try_recv().unwrap(), Req::Cursor(3)));
-    assert!(matches!(rx.try_recv().unwrap(), Req::Open { sid: 13, .. }));
-}
-
-#[test]
-fn stage9_host_monotonic_clock_is_nonzero() {
-    let first = now_ms();
-    let second = now_ms();
-    assert!(first >= 1);
-    assert!(second >= first);
 }

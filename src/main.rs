@@ -55,6 +55,8 @@ mod video;
 mod video_thumb;
 mod vinteo;
 mod watchdog;
+#[cfg(test)]
+mod test_support;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

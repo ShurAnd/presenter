@@ -6392,7 +6392,7 @@ mod tests {
 
     #[test]
     fn scene_targets_freeze_scope_and_ignore_stale_confirmations() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let first = scene_timer(100, 1_000, true);
         assert_eq!(
             app.scene_command(first.clone(), vec![("a".into(), 2), ("b".into(), 1)]),
@@ -6449,7 +6449,7 @@ mod tests {
 
     #[test]
     fn local_background_close_clears_confirmation_and_is_not_reconciled() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let scene = scene_timer(100, 1_000, false);
         app.scene_command(scene.clone(), vec![("a".into(), 2)]);
         app.apply_scene_status("a", 2, 100, true, true, scene.clone(), None);
@@ -6479,7 +6479,7 @@ mod tests {
 
     #[test]
     fn scene_scope_handles_24_agents_and_ignores_outside_status() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let scene = SceneState {
             kind: SceneKind::Clock,
             timer: None,
@@ -6771,7 +6771,7 @@ mod tests {
         });
         opened_rx.recv().unwrap();
 
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.active_show_store = fleet::recovery::ActiveShowStore::open(path.clone());
         assert!(app.active_show_store.write_disabled());
         app.recovery_enabled = true;
@@ -6814,7 +6814,7 @@ mod tests {
 
     #[test]
     fn recovery_finish_true_writes_closing_record() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let path = std::env::temp_dir().join(format!(
             "presentator_recovery_finish_{}.json",
             crate::net::unique_prefix()
@@ -6885,7 +6885,7 @@ mod tests {
 
     #[test]
     fn recovery_continue_restores_group_without_sending_commands() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let path = std::env::temp_dir().join(format!(
             "presentator_recovery_ui_{}.pptx",
             crate::net::unique_prefix()
@@ -6970,7 +6970,7 @@ mod tests {
 
     #[test]
     fn video_fleet_recovery_snapshot_keeps_mute_without_slide_position() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         let file = fleet::protocol::FileMeta {
             sha256: "c".repeat(64),
             size: 4_096,
@@ -7012,7 +7012,7 @@ mod tests {
 
     #[test]
     fn video_fleet_recovery_continue_restores_group_and_mute_without_start() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.recovery_prompt = Some(fleet::recovery::SavedActiveShow {
             version: fleet::recovery::STATE_VERSION,
             phase: fleet::recovery::SavedPhase::Active,
@@ -7095,7 +7095,7 @@ mod tests {
 
     #[test]
     fn force_finish_releases_group_and_keeps_retired_runtime() {
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.recovery_enabled = false;
         app.show_control.start(
             900,
@@ -7133,7 +7133,7 @@ mod tests {
             "presentator_force_finish_{}.json",
             crate::net::unique_prefix()
         ));
-        let mut app = crate::commands::flow_tests::test_app();
+        let mut app = crate::test_support::test_app();
         app.active_show_store = fleet::recovery::ActiveShowStore::open(path.clone());
         app.recovery_enabled = true;
         app.show_control.start(

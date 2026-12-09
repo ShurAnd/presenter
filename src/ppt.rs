@@ -7706,11 +7706,9 @@ mod bridge {
 }
 
 #[cfg(test)]
-#[path = "ppt_flow_tests.rs"]
 mod flow_tests;
 
 #[cfg(all(test, windows))]
-#[path = "ppt_stage12_native_tests.rs"]
 mod stage12_native_tests;
 
 /// HWND сцены только текущего экземпляра приложения.
