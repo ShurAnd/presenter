@@ -1343,6 +1343,7 @@ impl App {
 
     /// Критическое сохранение до отправки Open/Close. `Ok(())` означает, что
     /// байты уже на диске; вызывающий код обязан отменить команды при ошибке.
+    #[cfg(test)]
     pub(crate) fn fleet_recovery_save_critical(
         &mut self,
         force_closing: bool

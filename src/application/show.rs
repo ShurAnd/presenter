@@ -245,13 +245,6 @@ impl Deref for ShowService {
 }
 
 impl ShowService {
-    /// Test-only доступ для существующих unit-тестов координатора. Production
-    /// GUI не получает mutable ShowCoordinator.
-    #[cfg(test)]
-    pub(crate) fn transitional_mut(&mut self) -> &mut ShowCoordinator {
-        self.mutate()
-    }
-
     fn mutate(&mut self) -> &mut ShowCoordinator {
         self.revision = self.revision.wrapping_add(1);
         &mut self.coordinator
