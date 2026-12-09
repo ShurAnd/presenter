@@ -276,9 +276,9 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 | Исходные Rust-файлы | 163 | 173 |
 | Поля `App` | 57 | 48 |
 | Прикладные структуры состояния | 0 | `RecoveryService`, `ApplicationSnapshot`, `OperationRegistry`, `Scheduler`, `RuntimeState` |
-| GUI-зависимые прикладные маршруты | recovery + Fleet/Show/materials/Vinteo/engines | recovery перенесён; остальные явно перечислены |
-| Прикладные вызовы из GUI update | 14 tick-вызовов | 13; recovery tick удалён, добавлен адаптерный `application_pump` |
-| Независимые application workflows | 0 | recovery load/save/flush/prompt/discard + scheduler + shutdown |
+| GUI-зависимые прикладные маршруты | 14 tick-входов | 13; recovery tick удалён, остальные перечислены в §8 |
+| Прикладные вызовы из GUI update | 14 | 13 + адаптерный `application_pump` |
+| Независимые application workflows | 0 | 3: recovery persistence, scheduler, shutdown |
 | Временные legacy adapters | 0 | 1 (`application/legacy.rs`) + 2 тестовых хука |
 | Подавления `dead_code` | 47 | 47 |
 
