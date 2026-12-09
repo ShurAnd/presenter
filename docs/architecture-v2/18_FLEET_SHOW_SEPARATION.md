@@ -289,7 +289,6 @@ Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, OOXML и форматы да
 - Release: `target/release/presentator.exe`, **82 769 920 байт**, SHA-256
   `71BAB24120BF890E7497D24A391AE1FF68B6111F2D379A1140F49D2DB6F8BE98`.
 - Release probe: exit 0.
-- HEAD кода: `7087cf8`; итоговый HEAD с документацией фиксируется в ответе
-  пакета.
+- HEAD кода: `a88b4d4`; итоговый HEAD с документацией — `dd6c4c1`.
 - Архив внешнего ревью формируется отдельно; в него входят `src/application/*`,
   изменённые Fleet/Show-исходники, тесты, полный Git diff и документы 17/18.
