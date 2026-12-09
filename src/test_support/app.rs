@@ -108,7 +108,6 @@ pub(crate) fn test_app() -> App {
             mirror_tx,
             mirror_rx,
             resume: None,
-            autostart: false,
             ui_frames: Arc::new(AtomicU64::new(0)),
         },
         render: RenderState {

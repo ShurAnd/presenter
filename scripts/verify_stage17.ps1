@@ -41,7 +41,7 @@ try {
                 'stage12_native_video_play_end_rearm_and_replay',
                 'stage14_native_video_invalid_media_then_valid_recovery',
                 'stage15_native_video_pause_seek_resume_then_finish',
-                'stage17_native_video_repeat_loops_then_stops_cleanly'
+                'stage16_native_video_repeat_loops_then_stops_cleanly'
             )) {
                 Invoke-Stage13Process -Label $filter -FilePath $cargoPath `
                     -Arguments @('test','--all-targets',$filter,'--','--ignored','--nocapture') `

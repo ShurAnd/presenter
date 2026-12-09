@@ -921,10 +921,6 @@ struct Net {
     mirror_rx: Receiver<CliEvent>,
     /// После переключения на резерв — открыть там ту же презентацию на том же слайде.
     resume: Option<Resume>,
-    /// Автозапуск сервера со сторожем при входе в Windows (состояние читается из реестра при запуске).
-    /// Сохранённая настройка старого автозапуска сервера; больше не используется.
-    #[allow(dead_code)]
-    autostart: bool,
     /// Счётчик кадров интерфейса: по нему сборщик понимает, что программа не зависла.
     ui_frames: Arc<AtomicU64>,
 }
@@ -1361,7 +1357,6 @@ impl App {
                 mirror_tx,
                 mirror_rx,
                 resume: None,
-                autostart: watchdog::autostart_enabled(),
                 ui_frames: Arc::new(AtomicU64::new(0)),
             },
             render: RenderState {

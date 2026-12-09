@@ -383,7 +383,6 @@ fn controller_starts_without_legacy_network_services() {
     a.cfg.port = "15001".into();
     a.cfg.reserve = "10.0.0.2:15001".into();
     a.cfg.servers = vec![saved_server("Старый сервер", "10.0.0.2", "15001", "secret")];
-    a.net.autostart = true;
     assert!(a.net.server.is_none(), "классический сервер не стартует");
     assert!(a.net.client.is_none(), "классический клиент не подключается");
     assert!(!a.net.server_online);
