@@ -72,12 +72,31 @@ WSS worker
               └─ панели/статусы
 ```
 
-При заполнении визуального канала runtime **не теряет** события: он перестаёт
-забирать новые события из сетевого receiver до освобождения backlog
-(backpressure). `ControlResult` имеет отдельный backlog и не вытесняется
-обычными progress/telemetry событиями. Это ограниченная, но не бесконечная
-очередь. Если GUI не работает длительное время, show-события задерживаются;
-это осознанное ограничение до полного переноса ShowCoordinator.
+При заполнении визуального канала runtime **не теряет** управляющие события:
+сетевой worker применяет backpressure для невосстановимых событий, а runtime
+перестаёт забирать новые события из receiver до освобождения backlog.
+`ControlResult` имеет отдельный backlog и не вытесняется progress/telemetry.
+Восстановимые высокочастотные `AgentActivity`, `PresentationState` и
+`ControlResult` могут быть coalesced; их overflow явно считается в
+`event_overflows` и восстанавливается из `ControllerSnapshot`/control queue.
+Это ограниченная, но не бесконечная очередь. Если GUI не работает длительное
+время, show-события задерживаются; это осознанное ограничение до полного
+переноса ShowCoordinator.
+
+### Generation
+
+`FleetService` присваивает новый `generation` при каждом `Attach`. Detach не
+меняет поколение, чтобы финальные terminal `ControlResult` остановленного
+Controller дошли до того же GUI-поколения. Forward-события несут generation;
+GUI игнорирует события старого поколения. Старый `ServerStopped` после нового
+Attach не влияет на новый сервер.
+
+### ControlResult
+
+Production GUI больше не вызывает `drain_control_results`; единственный
+потребитель — `FleetService`. При Detach runtime забирает оставшиеся результаты
+в bounded backlog до освобождения service handle. Terminal results не
+очищаются без учёта их поколения/операций.
 
 ## 4. FleetSnapshot
 
@@ -85,8 +104,8 @@ WSS worker
 
 - `registry: Arc<AgentRegistry>` (agents, session_id, capabilities, state,
   last_seen/last_result, rejections);
-- `attached`, `server_running`, `server_address`, `server_error`;
-- `pending_forward`, `backpressure`, `forwarded_events`.
+- `attached`, `generation`, `server_running`, `server_address`, `server_error`;
+- `pending_forward`, `backpressure`, `forwarded_events`, `event_overflows`.
 
 Не содержит секретов, TLS-ключей, DPAPI, worker handles и COM/egui-типов.
 Registry обновляется runtime; GUI не мутирует его. Тестовый
@@ -142,6 +161,8 @@ Registry обновляется runtime; GUI не мутирует его. Те�
 - Fleet `Attach` через настоящий `sync_channel<FleetEvent>`;
 - `ServerStarted`, `AgentUpsert`, session identity, capabilities;
 - устаревший `AgentOffline` не меняет новую сессию;
+- `FleetForward` конкретного generation;
+- повторный Attach меняет generation;
 - актуальный offline, `AgentRemoved`, `FleetForward`, `Detach`;
 - отсутствие пользовательского профиля/файлов после probe.
 
@@ -196,15 +217,15 @@ journal_tick
 
 | Метрика | До 5.3 | После |
 |---|---:|---:|
-| Рабочий Rust | 88 441 | 89 478 |
+| Рабочий Rust | 88 441 | 89 563 |
 | Тестовый Rust | 44 232 | 44 243 |
 | Rust-файлы | 173 | 174 |
 | Поля `App` | 48 | 48 |
-| Application-модуль, строк | 1 602 | 2 514 |
+| Application-модуль, строк | 1 602 | 2 567 |
 | Fleet ingress/registry | в GUI | runtime (`FleetService`) |
 | `cargo check --all-targets` | PASS | PASS |
 | `cargo check --features stage761-test-driver` | PASS | PASS |
-| `--application-probe` debug | PASS | PASS: `APPLICATION_PROBE OK ... commands=10 cancelled=256` |
+| `--application-probe` debug | PASS | PASS: `APPLICATION_PROBE OK ... commands=12 cancelled=256` |
 | Release probe | PASS (5.2) | PASS, exit 0 |
 | `cargo test`/Clippy/audit | не запускались | не запускались |
 
@@ -231,10 +252,10 @@ Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, OOXML и форматы да
 
 ## 11. Артефакты 5.3
 
-- Release: `target/release/presentator.exe`, **82 737 664 байта**, SHA-256
-  `4358C372EFDE55AE3B92B26E1324E457D0693F178285BA1C0DE3CD76BDA61B12`.
+- Release: `target/release/presentator.exe`, **82 739 712 байт**, SHA-256
+  `3FABE4A7C37C8D1D4F62EBA7DC57C25726326FDCD7A5AE907D33DDD4A3C36D8F`.
 - Release probe: exit 0.
-- Итоговый HEAD на момент отчёта: `94548cf74544f78bb2de776a5813d24d041decd2`
-  (документационный коммит добавляет только этот отчёт).
+- HEAD кода: `c8c9cb2`; итоговый HEAD с документацией и `--application-probe`
+  фиксируется в ответе пакета.
 - Архив внешнего ревью формируется отдельно; в него входят `src/application/*`,
   изменённые Fleet/Show-исходники, тесты, полный Git diff и документы 17/18.
