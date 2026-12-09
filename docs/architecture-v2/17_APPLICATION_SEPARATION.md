@@ -334,7 +334,7 @@ tests` считаются отдельно; baseline измерен на HEAD `7
   OOXML-прототип и старый операторский PowerPoint не изменялись.
 - Release `presentator.exe` собран `scripts/build_release.ps1 -SkipTests`
   (тесты не запускались): `target/release/presentator.exe`, 82 799 616 байт,
-  SHA-256 `1C497FB54EF47F85370D4612399949D02D15E963E742DC8C93D282A20326C157`.
+  SHA-256 `9FB18E999C768544363A3B09F5BEEF4C088F917B62A021DE8ADB20BED36B06AB`.
   Release-EXE с `--application-probe` завершился с кодом 0
   (`revision=15 commands=10 deadlines=3 snapshots=15 cancelled=0`).
 
