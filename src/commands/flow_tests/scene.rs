@@ -77,26 +77,19 @@ fn stage_double_escape_hides_empty_background() {
 }
 
 #[test]
-fn stage_double_escape_returns_clock_to_background_first() {
-    let mut a = test_app();
-    a.stage.visible = true;
-    a.stage.screen = Screen::Clock;
-    a.esc_press();
-    a.esc_press();
-    assert!(a.stage.visible);
-    assert_eq!(a.stage.screen, Screen::Background);
-    assert!(a.session.dirty);
-}
-
-#[test]
-fn stage_double_escape_returns_timer_to_background_first() {
-    let mut a = test_app();
-    a.stage.visible = true;
-    a.stage.screen = Screen::Timer;
-    a.esc_press();
-    a.esc_press();
-    assert!(a.stage.visible);
-    assert_eq!(a.stage.screen, Screen::Background);
+fn double_escape_returns_clock_and_timer_to_background_first() {
+    for (screen, check_dirty) in [(Screen::Clock, true), (Screen::Timer, false)] {
+        let mut a = test_app();
+        a.stage.visible = true;
+        a.stage.screen = screen;
+        a.esc_press();
+        a.esc_press();
+        assert!(a.stage.visible, "{screen:?}: сцена сохранена");
+        assert_eq!(a.stage.screen, Screen::Background, "{screen:?}: сначала фон");
+        if check_dirty {
+            assert!(a.session.dirty, "часы отмечают изменение конфигурации");
+        }
+    }
 }
 
 #[test]

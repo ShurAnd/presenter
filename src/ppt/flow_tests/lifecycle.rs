@@ -215,20 +215,11 @@ fn end_guard_ignores_stale_worker_after_restart() {
 }
 
 #[test]
-fn stage8_host_shutdown_sends_quit_and_discards_mock_worker() {
+fn host_shutdown_sends_quit_once_and_clears_worker() {
     let (host, rx) = fake_host();
     host.shutdown();
     assert!(host.worker.lock().unwrap().is_none());
     assert!(matches!(rx.try_recv(), Ok(Req::Quit)));
-    assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn stage9_host_shutdown_sends_quit_and_clears_worker() {
-    let (host, rx) = fake_host();
     host.shutdown();
-    assert!(host.worker.lock().unwrap().is_none());
-    assert!(matches!(rx.try_recv().unwrap(), Req::Quit));
-    host.shutdown(); // idempotent
-    assert!(rx.try_recv().is_err());
+    assert!(rx.try_recv().is_err(), "повторный Shutdown не создаёт второй Quit");
 }
