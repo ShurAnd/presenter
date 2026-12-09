@@ -176,3 +176,13 @@ PowerPoint, Seek/MFPlay и multi-Agent остаётся **PENDING**. Headless pr
 проверяет authority, stale/duplicate confirmation, очередь NativeAction,
 Chairman handshake, video seek contract и preparation identity, но не заменяет
 COM/WSS/GPU приёмку.
+
+
+## 10. FIX №5.5.1
+
+Стабилизированы NativeAction deadlines, operator/Agent execution FIFO,
+identity локальных наблюдений (GroupId/SHA/engine generation/authority epoch),
+защита оператора после завершения очереди, Close/ForceFinish во время Pending
+Start, generation корреляции IdentityObserved и резервная доставка terminal
+results материалов. HEAD кода: `1a72387`. Физическая приёмка остаётся PENDING;
+Release в FIX не собирался по условию задания.

@@ -178,3 +178,14 @@ MaterialId+вида и не перезапускает worker. Preview/thumbnail
 остаётся платформенной; второй cache не создавался. Fleet material
 publication всё ещё имеет два маршрута из-за audio tracks; объединение
 отложено до №5.6 без изменения transport.
+
+
+## 11. FIX №5.5.1 — доставка terminal results
+
+Application Runtime получил отдельный резервный канал material results
+(`MATERIAL_RESULT_CAPACITY = 128`), который не конкурирует с GUI-командами.
+Legacy adapter использует его первым; при заполнении сохраняются bounded
+coalescing и deadline 120 с. `MaterialRecord.prep_terminal_generation`
+запрещает повторное применение одного terminal result. `IdentityObserved`
+привязывается к generation, зафиксированной в момент запуска sync-набора.
+Worker повторно не запускается, GUI не блокируется.

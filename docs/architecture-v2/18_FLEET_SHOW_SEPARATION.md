@@ -630,3 +630,32 @@ Preparation получила deadline/identity generation/coalescing. Физич
 приёмка PowerPoint/анимаций/Seek/MFPlay остаётся PENDING.
 Release EXE: **83 159 552 байта**, SHA-256
 `900D55C2FD6A4E00710EFA2163EEF5BA6A7D6EE70ED030DD2100850E708742D9`.
+
+
+## 0.12. FIX №5.5.1 — стабилизация управляющего контура
+
+Исходный HEAD: `f13df42`. HEAD кода FIX: `1a72387`.
+
+- Каждая `NativeActionTracking` имеет deadline 5 с. `ShowCoordinator::expire`
+  освобождает очередь, публикует `last_operation_outcome` и не повторяет
+  действие автоматически. Позднее подтверждение игнорируется.
+- Offline Agent, смена session_id, Chairman/CaptureControl и замена группы
+  отменяют относящиеся к ним ожидания.
+- Локальные `LocalNativeObservation`/`LocalOperatorClick` содержат GroupId,
+  SHA-256, engine generation и authority epoch; проверка выполняется в
+  ShowRuntime до применения.
+- `operator_runtime_follow_group` не откатывает локальный PowerPoint по
+  старому target и после исчерпания очереди: явная команда оператора должна
+  быть новее локального наблюдения.
+- Операторский и Agent-side COM tracking используют ограниченные FIFO вместо
+  единственного Option; completion сопоставляется по request/operation id.
+- Close/ForceFinish при Pending Start отправляются в runtime даже при
+  устаревшем GUI snapshot; поздний Start A не остаётся открытым и не закрывает B.
+- `IdentityObserved` получает generation, зафиксированную при запуске
+  sync-набора, а не текущую generation MaterialSnapshot.
+- Terminal results материалов доставляются отдельным резервным каналом
+  Application Runtime; повторный terminal result не применяется второй раз.
+
+Probe проверяет timeout очереди, offline, reconnect, stale local observation,
+10 быстрых Next, out-of-order/duplicate completion, chairman authority,
+Start A → Close → Start B, stale hash generation и duplicate preparation result.
