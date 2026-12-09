@@ -208,6 +208,15 @@ impl ShowRuntime {
                 .participants
                 .get(&seed.agent_id)
                 .map_or(DisplayMode::Native, |participant| participant.display_mode);
+            let kind = MaterialKind::from_name(&material.name);
+            let total_slides = match kind {
+                Some(MaterialKind::PowerPoint | MaterialKind::Pdf) => self
+                    .recovery_hint
+                    .as_ref()
+                    .and_then(|hint| hint.total_slides)
+                    .or_else(|| self.service.snapshot().total_slides),
+                _ => None,
+            };
             let command = OpenCommand {
                 agent_id: seed.agent_id.clone(),
                 session_id: seed.session_id,
@@ -217,12 +226,15 @@ impl ShowRuntime {
                 file: material.clone(),
                 display_mode: mode,
                 slide: (mode == DisplayMode::Raster).then_some(1),
-                total_slides: self
-                    .recovery_hint
-                    .as_ref()
-                    .and_then(|hint| hint.total_slides)
-                    .or_else(|| self.service.snapshot().total_slides),
+                total_slides,
             };
+            crate::jlog!(
+                "[ShowRuntime] OPEN_COMMAND agent={} show={} slide={:?} total_slides={:?}",
+                command.agent_id,
+                command.show_id,
+                command.slide,
+                command.total_slides
+            );
             let mut plan = NavigationPlan::default();
             plan.open.push(command);
             self.dispatch_plan(plan, registry, now, &mut next);
@@ -259,6 +271,11 @@ impl ShowRuntime {
         registry: &AgentRegistry,
         now: Instant,
     ) -> Result<(StartPlan, ShowDispatch), String> {
+        // Close после отменённого Pending Start — идемпотентный no-op: шоу
+        // ещё не стало активным, поэтому durable-запись не требуется.
+        if self.service.active().is_none() && self.service.retired().next().is_none() {
+            return Ok((StartPlan::default(), ShowDispatch::default()));
+        }
         let (group_id, material_sha256) = self
             .service
             .active()
@@ -1327,9 +1344,26 @@ fn recovery_snapshot(
     ) {
         return None;
     }
-    let position = match snapshot.target_slide {
+    let mut position = match snapshot.target_slide {
         ShowPosition::Indexed(slide) => Some(slide.max(1)),
         ShowPosition::Single | ShowPosition::NotApplicable => None,
+    };
+    let (single, total, click_index, click_count) = match kind {
+        // Video не имеет слайдовой позиции даже если старая телеметрия или
+        // damage в предыдущем snapshot содержали total/click.
+        MaterialKind::Video => {
+            position = None;
+            (false, None, None, None)
+        }
+        MaterialKind::Image => (true, Some(1), None, None),
+        MaterialKind::PowerPoint | MaterialKind::Pdf => (
+            false,
+            hint.and_then(|hint| hint.total_slides)
+                .or(snapshot.total_slides),
+            snapshot.target_click.or(snapshot.restore_click),
+            snapshot.target_click_count,
+        ),
+        MaterialKind::Audio => return None,
     };
     let saved_started = snapshot.started_elapsed(Instant::now()).map(|elapsed| {
         now_unix_ms().saturating_sub(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
@@ -1385,13 +1419,10 @@ fn recovery_snapshot(
         group_id: snapshot.group_id,
         material: saved_material,
         position,
-        single: kind == MaterialKind::Image,
-        total: hint
-            .and_then(|hint| hint.total_slides)
-            .or(snapshot.total_slides)
-            .or((kind == MaterialKind::Image).then_some(1)),
-        click_index: snapshot.target_click.or(snapshot.restore_click),
-        click_count: snapshot.target_click_count,
+        single,
+        total,
+        click_index,
+        click_count,
         participants,
         retired,
         started_at_unix_ms: saved_started,

@@ -1868,7 +1868,7 @@ impl App {
             self.ui.status = "Материал ещё не подготовлен: дождитесь вычисления SHA-256".into();
             return;
         };
-        let raster_total = u32::try_from(material_view.pages).unwrap_or(0).max(1);
+        let slide_total = material_view.slide_total();
         let selected = self.show.selected_targets().clone();
         let mut seeds = Vec::new();
         let mut modes = std::collections::BTreeMap::new();
@@ -1970,7 +1970,7 @@ impl App {
             recovery_hint: Some(crate::application::commands::ShowRecoveryHint {
                 source: material_source.clone(),
                 item_id: Some(id),
-                total_slides: Some(raster_total),
+                total_slides: slide_total,
             }),
         };
         let context = StartCommitContext {
@@ -3531,7 +3531,7 @@ impl App {
         } else {
             self.raster.clear_recovery_target();
         }
-        let requests = self.show.recovery_requests();
+        let requests = self.show.recovery_requests().to_vec();
         if requests.is_empty() {
             return;
         }
@@ -3540,7 +3540,7 @@ impl App {
             .show
             .active()
             .and_then(|active| active.target_slide.index());
-        for request in requests {
+        for request in &requests {
             if request.display_mode == crate::material::DisplayMode::Raster {
                 let Some(item_id) = self.active_material_item_id() else { continue };
                 let Some(slide) = raster_slide.or(request.slide) else { continue };

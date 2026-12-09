@@ -187,9 +187,38 @@ impl App {
         )));
     }
 
-    pub(crate) fn submit_show(&self, command: ShowCommand) -> CommandReply {
+    pub(crate) fn submit_show(&mut self, command: ShowCommand) -> CommandReply {
+        let source = match &command {
+            ShowCommand::Start { .. } => "start",
+            ShowCommand::Close { .. } | ShowCommand::ForceFinish { .. } => "close",
+            ShowCommand::LocalOperatorClick { .. } => "operator_click",
+            ShowCommand::LocalNativeObservation { .. } => "local_native_observation",
+            ShowCommand::Next | ShowCommand::Previous | ShowCommand::GoToSlide(_) => {
+                "navigation"
+            }
+            _ => "show_command",
+        };
         let reply = self.application.submit(AppCommand::Show(command));
         self.note_application_reply(reply.clone());
+        // ShowSnapshot в App — только адаптер. После принятой команды runtime
+        // уже опубликовал revision; сразу подтягиваем её, иначе последующий
+        // operator_runtime_follow_group может использовать старую цель и
+        // отправить локальный PowerPoint назад.
+        if matches!(
+            &reply,
+            CommandReply::Accepted { .. } | CommandReply::ShowAccepted { .. }
+        ) {
+            let snapshot = self.application.snapshot();
+            if self.show.revision != snapshot.show.revision {
+                self.show = snapshot.show.clone();
+                crate::jlog!(
+                    "[Application] SHOW_SNAPSHOT_SYNC source={} revision={} target={:?}",
+                    source,
+                    snapshot.show.revision,
+                    snapshot.show.active().map(|active| active.target_slide)
+                );
+            }
+        }
         reply
     }
 
@@ -262,6 +291,7 @@ impl App {
             self.ppt_closing_reported = ppt_closing;
         }
         self.poll_pending_show_start();
+        self.operator_runtime_poll_pending_local_click();
         self.apply_platform_effects();
         self.apply_material_effects();
         self.flush_effect_results();

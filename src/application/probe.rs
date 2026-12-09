@@ -360,6 +360,43 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if after_goto.material.name.as_str() != "show-probe.pptx" {
             return Err("ShowService snapshot потерял material identity".into());
         }
+        // Локальное действие оператора меняет target один раз. Подтверждение
+        // Agent не должно трактоваться как новое пользовательское намерение.
+        let mut local_next = || 41u64;
+        let _ = show
+            .local_operator_click(2, 0, None, Instant::now(), &mut local_next)
+            .map_err(|error| format!("ShowService LocalOperatorClick: {error}"))?;
+        let after_local = show.snapshot();
+        if after_local.target_slide.index() != Some(2) {
+            return Err("LocalOperatorClick не установил target slide 2".into());
+        }
+        let status = crate::fleet::protocol::PresentationStatus {
+            session_id: 1,
+            operation_id: 0,
+            show_id: 11,
+            phase: crate::fleet::protocol::PresentationPhase::Shown,
+            file: Some(material.clone()),
+            error: None,
+            focus: crate::fleet::protocol::PresentationFocus::Confirmed,
+            confirmed: true,
+            current_slide: Some(2),
+            total_slides: Some(3),
+            click_index: None,
+            click_count: None,
+            media: None,
+            state_seq: 2,
+            display_mode: DisplayMode::Native,
+            video: None,
+        };
+        let _ = show.on_status_reconciled(
+            "show-a",
+            &status,
+            Instant::now(),
+            &mut || 0,
+        );
+        if show.snapshot().target_slide.index() != Some(2) {
+            return Err("Agent status изменил пользовательский target slide".into());
+        }
 
         // Реальный сетевой исполнитель с recording sink: проверяем не только
         // target_slide, но и фактически сформированные команды/идентификаторы.
@@ -1110,6 +1147,172 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 return Err("Close во время Pending Start не освободил показ".into());
             }
         }
+        // Видео в том же production runtime: durable recovery не должно
+        // содержать slide position/single/total.
+        let video_seeds = vec![
+            crate::show_coordinator::ParticipantSeed {
+                agent_id: "video-a".into(),
+                session_id: 21,
+                show_id: 2021,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            },
+            crate::show_coordinator::ParticipantSeed {
+                agent_id: "video-b".into(),
+                session_id: 22,
+                show_id: 2022,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: false,
+                chairman_ack: false,
+            },
+        ];
+        let video_modes = std::collections::BTreeMap::from([
+            ("video-a".into(), DisplayMode::Native),
+            ("video-b".into(), DisplayMode::Native),
+        ]);
+        let video_path = dir.join("runtime-video.mp4");
+        std::fs::write(&video_path, b"probe-video")
+            .map_err(|error| format!("probe video write: {error}"))?;
+        match handle.submit(AppCommand::Material(
+            crate::application::material_runtime::MaterialCommand::AddMaterials {
+                materials: vec![crate::application::materials::NewMaterial {
+                    path: video_path.clone(),
+                    name: Some("runtime-video.mp4".into()),
+                }],
+                slides_root: dir.join("slides"),
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Video AddMaterials: {other:?}")),
+        }
+        let video_snapshot = handle.snapshot();
+        let video_id = video_snapshot
+            .materials
+            .materials
+            .iter()
+            .find(|material| material.src == video_path)
+            .map(|material| material.id)
+            .ok_or_else(|| "video material не попал в snapshot".to_string())?;
+        let mut video_prepared = false;
+        let mut video_hashed = false;
+        for effect in handle.drain_material_effects(16) {
+            match effect {
+                crate::application::material_runtime::MaterialEffect::PrepareMaterial {
+                    id,
+                    generation,
+                    ..
+                } if id == video_id => {
+                    match handle.submit(AppCommand::Material(
+                        crate::application::material_runtime::MaterialCommand::PreparationFinished {
+                            id,
+                            generation,
+                            result: Ok((None, 0)),
+                            linked: Vec::new(),
+                        },
+                    )) {
+                        CommandReply::Accepted { .. } => video_prepared = true,
+                        other => return Err(format!("Video PreparationFinished: {other:?}")),
+                    }
+                }
+                crate::application::material_runtime::MaterialEffect::HashMaterial {
+                    id,
+                    generation,
+                    ..
+                } if id == video_id => {
+                    let size = std::fs::metadata(&video_path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0);
+                    match handle.submit(AppCommand::Material(
+                        crate::application::material_runtime::MaterialCommand::IdentityReady {
+                            id,
+                            generation,
+                            sha256: "e".repeat(64),
+                            size,
+                        },
+                    )) {
+                        CommandReply::Accepted { .. } => video_hashed = true,
+                        other => return Err(format!("Video IdentityReady: {other:?}")),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !video_prepared || !video_hashed {
+            return Err(format!(
+                "video effects не полны: prepared={video_prepared} hashed={video_hashed}"
+            ));
+        }
+        match handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(true))) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("video recovery enable: {other:?}")),
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::Start {
+            group_id: 5555,
+            material_id: video_id,
+            seeds: video_seeds,
+            modes: video_modes,
+            recovery_hint: None,
+        })) {
+            CommandReply::ShowAccepted { .. } => {}
+            other => return Err(format!("video StartShow: {other:?}")),
+        }
+        let video_active = handle
+            .snapshot()
+            .show
+            .active()
+            .cloned()
+            .ok_or_else(|| "video StartShow не оставил активную группу".to_string())?;
+        if video_active.kind != Some(MaterialKind::Video)
+            || video_active.target_slide != crate::material::ShowPosition::NotApplicable
+            || video_active.total_slides.is_some()
+        {
+            return Err(format!(
+                "video ShowSnapshot имеет slide semantics: kind={:?} target={:?} total={:?}",
+                video_active.kind, video_active.target_slide, video_active.total_slides
+            ));
+        }
+        if !wait_until(Duration::from_secs(2), || {
+            std::fs::read_to_string(&state_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<SavedActiveShow>(&text).ok())
+                .is_some_and(|saved| {
+                    saved.material.kind == MaterialKind::Video
+                        && saved.material.sha256.eq_ignore_ascii_case(&"e".repeat(64))
+                })
+        }) {
+            return Err("video recovery не записал выбранный материал".into());
+        }
+        let recovery_text = std::fs::read_to_string(&state_path)
+            .map_err(|error| format!("video recovery read: {error}"))?;
+        let recovery: SavedActiveShow = serde_json::from_str(&recovery_text)
+            .map_err(|error| format!("video recovery JSON: {error}"))?;
+        if recovery.material.kind != MaterialKind::Video
+            || recovery.show_position() != crate::material::ShowPosition::NotApplicable
+            || recovery.single
+            || recovery.total.is_some()
+            || recovery.position.is_some()
+            || recovery.click_index.is_some()
+            || recovery.click_count.is_some()
+        {
+            return Err(format!(
+                "video recovery сохранил slide semantics: position={:?} single={} total={:?} click={:?}/{:?}",
+                recovery.position,
+                recovery.single,
+                recovery.total,
+                recovery.click_index,
+                recovery.click_count
+            ));
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            other => return Err(format!("video ForceFinish: {other:?}")),
+        }
+        if handle.snapshot().show.active().is_some() {
+            return Err("video ForceFinish не освободил группу".into());
+        }
         let (start_dispatch, start_revision) =
             match handle.submit(AppCommand::Show(ShowCommand::Start {
                 group_id: 4242,
@@ -1170,11 +1373,18 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             ));
         }
         let effects = handle.drain_platform_effects(8);
-        let Some(effect) = effects
-            .iter()
-            .find(|effect| effect.kind() == "scene_material_started")
-        else {
-            return Err("StartShow не сформировал platform effect".into());
+        let Some(effect) = effects.iter().find(|effect| {
+            matches!(
+                effect,
+                crate::application::effects::PlatformEffect::SceneMaterialStarted {
+                    group_id,
+                    material_sha256,
+                    ..
+                } if *group_id == 4242
+                    && material_sha256.eq_ignore_ascii_case(&"c".repeat(64))
+            )
+        }) else {
+            return Err("StartShow не сформировал platform effect для группы 4242".into());
         };
         if let crate::application::effects::PlatformEffect::SceneMaterialStarted {
             group_id,
@@ -1236,10 +1446,18 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         // Замена группы: Close предыдущих участников не должен маскировать
         // неуспешные Open новой группы.
+        let replace_seeds: Vec<_> = seeds
+            .iter()
+            .cloned()
+            .map(|mut seed| {
+                seed.show_id = seed.show_id.saturating_add(100);
+                seed
+            })
+            .collect();
         let replace_dispatch = match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 4243,
             material_id,
-            seeds: seeds.clone(),
+            seeds: replace_seeds,
             modes: modes.clone(),
             recovery_hint: None,
         })) {
@@ -1299,6 +1517,10 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if handle.snapshot().materials.len() != 0 {
             return Err("Event Close не освободил прикладной список".into());
         }
+        // Probe проверяет, что финальный recovery cleanup не оставляет
+        // пользовательский state file после полностью завершённого прогона.
+        let _ = handle.submit(AppCommand::Recovery(RecoveryCommand::Discard));
+        let _ = handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(false)));
     }
 
     // Pending не должен выдаваться за отказ: команда остаётся в очереди, а

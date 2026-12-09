@@ -79,6 +79,15 @@ impl MaterialRecord {
     pub(crate) fn ready(&self) -> bool {
         self.status == PreparationStatus::Ready
     }
+
+    pub(crate) fn slide_total(&self) -> Option<u32> {
+        match self.kind {
+            MaterialKind::PowerPoint | MaterialKind::Pdf => {
+                u32::try_from(self.pages).ok().filter(|pages| *pages > 0)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]

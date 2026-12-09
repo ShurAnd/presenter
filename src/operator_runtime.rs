@@ -303,6 +303,24 @@ struct PendingOpen {
     requested_at: Instant,
 }
 
+/// Принятая runtime, но ещё не подтверждённая LocalOperatorClick. Пока
+/// command не terminal, follow_group не должен корректировать PowerPoint по
+/// старому ShowSnapshot; после Rejected — наоборот, обязан вернуть групповую цель.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingLocalOperatorClick {
+    command: crate::application::commands::CommandId,
+    group_id: u64,
+    sha256: String,
+    ppt_gen: u64,
+    slide: u32,
+    click: i32,
+    requested_at: Instant,
+}
+
+/// Terminal result LocalOperatorClick должен появиться в bounded journal.
+/// Если journal его уже не содержит, нельзя навсегда блокировать follow_group.
+const PENDING_LOCAL_CLICK_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ReleasePoll {
     Pending,
@@ -2064,6 +2082,109 @@ impl App {
         }
     }
 
+    /// Проверить terminal result ранее принятой LocalOperatorClick. Пока
+    /// результат неизвестен, follow_group не должен использовать старый
+    /// snapshot; после Rejected он снова получает право вернуть групповую цель.
+    pub(crate) fn operator_runtime_poll_pending_local_click(&mut self) {
+        let Some(pending) = self.pending_local_operator_click.clone() else {
+            return;
+        };
+        let result = self.application.command_result(pending.command);
+        if result.is_none()
+            && pending.requested_at.elapsed() >= PENDING_LOCAL_CLICK_TIMEOUT
+        {
+            self.pending_local_operator_click = None;
+            self.operator_runtime.last_group_target = None;
+            self.operator_runtime.notice =
+                Some("Результат локального действия неизвестен; восстановлена групповая цель".into());
+            jlog!(
+                "[OperatorRuntime] OPERATOR_NAV_INTENT_UNCONFIRMED group={} slide={} command={:?} waited_ms={}",
+                pending.group_id,
+                pending.slide,
+                pending.command,
+                pending.requested_at.elapsed().as_millis()
+            );
+            return;
+        }
+        let same_group = self.show.active().is_some_and(|active| {
+            active.group_id == pending.group_id
+                && active
+                    .material
+                    .sha256
+                    .eq_ignore_ascii_case(&pending.sha256)
+        }) && self.operator_runtime.owns_ppt(pending.ppt_gen)
+            && self
+                .operator_runtime
+                .ppt
+                .as_ref()
+                .is_some_and(|ppt| ppt.gen == pending.ppt_gen);
+        match result {
+            Some(crate::application::commands::CommandReply::Accepted { .. })
+            | Some(crate::application::commands::CommandReply::ShowAccepted { .. }) => {
+                self.pending_local_operator_click = None;
+                self.refresh_show_snapshot_from_runtime();
+                let target_matches = self.show.active().is_some_and(|active| {
+                    active.target_slide.index() == Some(pending.slide)
+                        && active.target_click == Some(pending.click)
+                });
+                if same_group && target_matches {
+                    self.operator_runtime.last_group_target =
+                        Some((pending.slide, Some(pending.click)));
+                    self.operator_runtime.catch_up = false;
+                    if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
+                        ppt.suppress_until = Instant::now() + OPERATOR_PPT_ECHO;
+                        operator_ppt_clear_suppression(ppt);
+                    }
+                    jlog!(
+                        "[OperatorRuntime] OPERATOR_NAV_INTENT_CONFIRMED group={} slide={} click={} command={:?} revision={}",
+                        pending.group_id,
+                        pending.slide,
+                        pending.click,
+                        pending.command,
+                        self.show.revision
+                    );
+                } else {
+                    // Более новый target или другое поколение уже выиграли.
+                    // Не возвращаем last_group_target к устаревшему действию.
+                    self.operator_runtime.last_group_target = None;
+                    jlog!(
+                        "[OperatorRuntime] OPERATOR_NAV_INTENT_STALE group={} slide={} command={:?} same_group={same_group} target_match={target_matches}",
+                        pending.group_id,
+                        pending.slide,
+                        pending.command
+                    );
+                }
+            }
+            Some(crate::application::commands::CommandReply::Rejected(error)) => {
+                self.pending_local_operator_click = None;
+                if same_group {
+                    self.operator_runtime.last_group_target = None;
+                }
+                jlog!(
+                    "[OperatorRuntime] OPERATOR_NAV_INTENT_REJECTED group={} slide={} command={:?} reason={}",
+                    pending.group_id,
+                    pending.slide,
+                    pending.command,
+                    error.message
+                );
+            }
+            Some(crate::application::commands::CommandReply::Cancelled { .. }) => {
+                self.pending_local_operator_click = None;
+                if same_group {
+                    self.operator_runtime.last_group_target = None;
+                }
+                jlog!(
+                    "[OperatorRuntime] OPERATOR_NAV_INTENT_CANCELLED group={} slide={} command={:?}",
+                    pending.group_id,
+                    pending.slide,
+                    pending.command
+                );
+            }
+            Some(_) => {}
+            None => {}
+        }
+    }
+
     /// Поддерживает локальные поля самостоятельного показа по фактическим
     /// данным backend. Групповые цели и намерения здесь не участвуют.
     fn operator_runtime_standalone_refresh(&mut self, now: Instant) {
@@ -3283,6 +3404,16 @@ impl App {
         if self.operator_runtime.last_group_target == Some(target) {
             return;
         }
+        let observed = self.operator_runtime.ppt.as_ref().and_then(|ppt| {
+            ppt.slide.map(|slide| (slide, operator_ppt_click(ppt)))
+        });
+        jlog!(
+            "[OperatorRuntime] OPERATOR_FOLLOW_GROUP group={} target={}/{:?} observed={:?}",
+            active.group_id,
+            target.0,
+            target.1,
+            observed
+        );
         self.operator_runtime.last_group_target = Some(target);
         let Some(material) = self.operator_runtime.material.as_ref() else { return };
         match material.kind {
@@ -4347,6 +4478,11 @@ impl App {
 
     fn operator_runtime_process_intent(&mut self, now: Instant) {
         let Some(intent) = self.operator_runtime.pending_intent.take() else { return };
+        if self.pending_local_operator_click.is_some() {
+            self.operator_runtime.notice =
+                Some("Предыдущее локальное действие ещё не подтверждено runtime".into());
+            return;
+        }
         let Some(active) = self.show.active() else {
             self.operator_runtime.notice =
                 Some("Локальное действие отменено: группа уже завершена".into());
@@ -4424,21 +4560,52 @@ impl App {
                 click_count: intent.click_count,
             },
         ) {
-            crate::application::commands::CommandReply::Accepted { .. } => {
+            crate::application::commands::CommandReply::Accepted { .. }
+            | crate::application::commands::CommandReply::ShowAccepted { .. } => {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     ppt.suppress_until = now + OPERATOR_PPT_ECHO;
                     operator_ppt_clear_suppression(ppt);
                 }
                 self.operator_runtime.last_group_target = Some((intent.slide, Some(intent.click)));
                 self.operator_runtime.catch_up = false;
+                let target = self
+                    .show
+                    .active()
+                    .map(|active| active.target_slide);
                 jlog!(
-                    "[OperatorRuntime] OPERATOR_NAV_INTENT slide={} click={} count={:?}",
+                    "[OperatorRuntime] OPERATOR_NAV_INTENT slide={} click={} count={:?} group={} revision={} runtime_target={:?}",
                     intent.slide,
                     intent.click,
-                    intent.click_count
+                    intent.click_count,
+                    intent.group_id,
+                    self.show.revision,
+                    target
+                );
+            }
+            crate::application::commands::CommandReply::Pending { command } => {
+                // Не повторяем команду. До terminal result follow_group не
+                // должен возвращать локальный PowerPoint по старому snapshot.
+                self.operator_runtime.last_group_target =
+                    Some((intent.slide, Some(intent.click)));
+                self.pending_local_operator_click = Some(PendingLocalOperatorClick {
+                    command,
+                    group_id: intent.group_id,
+                    sha256: intent.sha256.clone(),
+                    ppt_gen: intent.ppt_gen,
+                    slide: intent.slide,
+                    click: intent.click,
+                    requested_at: now,
+                });
+                jlog!(
+                    "[OperatorRuntime] OPERATOR_NAV_INTENT_PENDING group={} slide={} click={} command={:?}",
+                    intent.group_id,
+                    intent.slide,
+                    intent.click,
+                    command
                 );
             }
             crate::application::commands::CommandReply::Rejected(error) => {
+                self.operator_runtime.last_group_target = None;
                 self.operator_runtime.notice = Some(format!(
                     "Локальное действие не распространено: {}",
                     error.message
@@ -4448,6 +4615,11 @@ impl App {
                     intent.slide,
                     error.message
                 );
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.operator_runtime.last_group_target = None;
+                self.operator_runtime.notice =
+                    Some("Локальное действие отменено shutdown".into());
             }
             _ => {}
         }

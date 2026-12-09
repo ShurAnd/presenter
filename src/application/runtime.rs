@@ -630,8 +630,7 @@ fn run_runtime(
                                     runtime
                                         .materials
                                         .get(id)
-                                        .and_then(|record| u32::try_from(record.pages).ok())
-                                        .filter(|pages| *pages > 0)
+                                        .and_then(|record| record.slide_total())
                                 }),
                             };
                             runtime
@@ -669,8 +668,7 @@ fn run_runtime(
                                 runtime
                                     .materials
                                     .get(id)
-                                    .and_then(|record| u32::try_from(record.pages).ok())
-                                    .filter(|pages| *pages > 0)
+                                    .and_then(|record| record.slide_total())
                             }),
                         };
                         let saved = runtime
@@ -911,16 +909,21 @@ fn handle_show_command(
                 let Some(material) = record.file_meta() else {
                     return reject("SHA-256 материала ещё не подтверждён".into());
                 };
-                (material, record.pages)
+                (material, record.kind, record.slide_total())
             };
             let mut recovery_hint = recovery_hint;
             if let Some(hint) = recovery_hint.as_mut() {
                 if hint.total_slides.is_none() {
-                    hint.total_slides = u32::try_from(material.1)
-                        .ok()
-                        .filter(|pages| *pages > 0);
+                    hint.total_slides = material.2;
                 }
             }
+            crate::jlog!(
+                "[ShowRuntime] START material={} kind={:?} position={:?} total_slides={:?}",
+                &material.0.sha256[..material.0.sha256.len().min(12)],
+                material.1,
+                material.1.initial_position(),
+                material.2
+            );
             let operation = match runtime.operations.begin(
                 runtime.instance_id,
                 "show_start",

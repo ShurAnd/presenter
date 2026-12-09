@@ -7218,6 +7218,11 @@ fn session_matches(participant: &mut Participant, status: &PresentationStatus, t
 }
 
 fn update_total(group_total: &mut Option<u32>, kind: Option<MaterialKind>, participant: &mut Participant, status: &PresentationStatus) {
+    // Video/Image не имеют группы слайдов; даже если старый Agent прислал
+    // total для совместимости, он не становится desired slide state.
+    if !matches!(kind, Some(MaterialKind::PowerPoint | MaterialKind::Pdf)) {
+        return;
+    }
     let Some(total) = status.total_slides else { return };
     if group_total.is_some_and(|current| current != total) {
         participant.error = Some(if kind == Some(MaterialKind::Pdf) {

@@ -1035,6 +1035,7 @@ struct App {
     ppt_closing_reported: bool,
     pending_effect_results: std::collections::VecDeque<crate::application::effects::PlatformEffectResult>,
     pending_show_start: Option<crate::ui_fleet::PendingShowStart>,
+    pending_local_operator_click: Option<operator_runtime::PendingLocalOperatorClick>,
     /// Read-only MaterialSnapshot/EventSnapshot прикладного runtime.
     material_snapshot: application::material_snapshot::MaterialSnapshot,
     event_snapshot: application::material_snapshot::EventSnapshot,
@@ -1443,6 +1444,7 @@ impl App {
             ppt_closing_reported: false,
             pending_effect_results: std::collections::VecDeque::new(),
             pending_show_start: None,
+            pending_local_operator_click: None,
             material_snapshot: Default::default(),
             event_snapshot: Default::default(),
             material_prep_workers: HashMap::new(),

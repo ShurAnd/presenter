@@ -170,6 +170,7 @@ pub(crate) fn test_app() -> App {
         ppt_closing_reported: false,
         pending_effect_results: std::collections::VecDeque::new(),
         pending_show_start: None,
+        pending_local_operator_click: None,
         material_snapshot: Default::default(),
         event_snapshot: Default::default(),
         material_prep_workers: std::collections::HashMap::new(),
