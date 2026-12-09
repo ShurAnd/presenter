@@ -133,6 +133,51 @@ cancelled=256 state_removed=true`. Probe проверяет runtime-маршру
 остаются GUI-orchestrated; ControlResult для ещё не перенесённых визуальных
 подсистем может ждать GUI backlog; `CRITICAL_OVERFLOW` остаётся process-global.
 
+## 0.7. FIX №5.3.4.2 — стабилизация жизненного цикла показа
+
+Исходный HEAD FIX: `de776fed9667dad9efcf2e1016ecdf02835cd2cf`.
+Итоговый HEAD кода FIX: `8eb3899`.
+
+| Дефект | Причина | Исправление |
+|---|---|---|
+| Close A отменял pending_open B | `operator_runtime_close_for_group` вызывал общий `close_material`, который очищал любое ожидающее открытие и мог закрыть чужой материал | `OperatorClosing` хранит `group_id` и `material_sha256`; Close адресный, pending другой группы сохраняется, повторный Close идемпотентен; retired-ресурс освобождается даже при смене generation/deadline |
+| Effect мог управлять не тем локальным движком | проверялся только активный ShowSnapshot; generation и deadline не проверялись перед исполнением | управляющие effects имеют `expires_at`; legacy adapter проверяет Controller generation, shutdown, deadline, активную группу/материал и фактический локальный видео-движок по `group_id` + SHA-256; `CloseLocalGroup` исполняется независимо от generation и освобождает именно свою группу |
+| Pending Start терял identity запуска | хранились только CommandId и item id; поздний результат мог открыть старый материал | `StartCommitContext` хранит GroupId, SHA-256 материала, item id, generation и параметры запуска; перед post-commit действиями identity сверяется с авторитетным snapshot; new Start/Close/ForceFinish/standalone инвалидируют ожидание |
+| Close старой группы маскировал неудачные Open новой | `ShowRuntime::start()` суммировал Close и Open в одни счётчики | `ShowDispatch` разделяет `open_sent/open_failed` и `close_sent/close_failed`; операция Start оценивается только по Open, локальное открытие следует принятому Start, а не сумме отправок |
+| `Dispatching` противоречил OperationRegistry | состояние не считалось активным, попадало в историю и не могло перейти в Completed | реестр явно обозначен как dispatch-phase registry; терминальное `Dispatched` означает завершённую отправку, но не подтверждение Agent; `Partial`/`Failed` отражают фактический dispatch |
+
+Диагностика:
+
+- Probe Start без Controller: `open_sent=0`, `open_failed=2`, операция `Failed`;
+  замена группы проверяет, что Close прежних участников не превращает
+  неудачные Open в успешный Start.
+- Probe проверяет identity `SceneMaterialStarted` (group + material) и deadline
+  effect, а также completion и повторный completion без повторного действия.
+- Добавлены сфокусированные тесты для Close A/pending B, identity локального
+  видео и терминальной семантики OperationRegistry. Они компилируются в
+  `cargo check --all-targets`; запуск `cargo test` запрещён ограничением задания.
+- Effect statuses остаются `Queued`, `Dispatched`, `Completed`, `Failed`,
+  `Cancelled`, `Unconfirmed`; просроченный или отменённый управляющий effect
+  не исполняется.
+
+Выполнено: `cargo check`, `cargo check --all-targets`,
+`cargo check --all-targets --features stage761-test-driver`, debug probe,
+Release probe, `git diff --check`, `scan_ui_symbols.py`. Debug probe:
+`APPLICATION_PROBE OK ... revision=29 commands=22 deadlines=17 snapshots=29
+cancelled=256 state_removed=true`. Release probe:
+`APPLICATION_PROBE OK ... revision=24 commands=20 deadlines=6 snapshots=24
+cancelled=0 state_removed=true`. Fleet Protocol 4, форматы данных и OOXML не
+менялись. Не выполнялись: `cargo test`, Clippy, `cargo audit`, Fleet Lab,
+Vinteo smoke (ограничение задания).
+
+Release EXE: `target/release/presentator.exe`, **82 898 944 байта**, SHA-256
+`95F5D15B80AB5BBEF0D5195E05B5C05F86767080B95E00AEB1B259CB517B730D`.
+
+Оставшиеся ограничения: material/Raster readiness и Native↔Raster readiness
+по-прежнему GUI-orchestrated; часть ControlResult ждёт GUI backlog;
+`CRITICAL_OVERFLOW` остаётся process-global; физическая приёмка PowerPoint/Fleet,
+реального WSS/TLS и нескольких Agent — **PENDING**.
+
 ## 1. Что изменено в 5.3.3
 
 > Исторический раздел 5.3.3. Актуальное состояние пакета 5.3.4 — в разделе 0.
