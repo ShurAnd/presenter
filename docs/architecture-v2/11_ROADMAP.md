@@ -104,6 +104,15 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   `ShowCoordinator` остаётся единственным; GUI лишь вызывает use cases.
 - **Порядок:** ShowCoordinator boundaries → Fleet dispatcher → application ticks →
   preview/offline/Vinteo → Agent → Classic/local runtime.
+- **Статус на 2026-12-09: частично реализован.** Сделаны `src/application/`
+  (commands/events/snapshot/operations/scheduler/runtime), независимый поток
+  восстановления, перенос `ActiveShowStore`/prompt/сроков, ShutdownBarrier и
+  headless `--application-probe`. Recovery больше не зависит от GUI repaint.
+  Fleet dispatch, ShowCoordinator workflows, материалы, offline, Vinteo,
+  OperatorRuntime, preview и Agent application **ещё не перенесены** и
+  остаются в egui-адаптере. Это не полное выполнение критерия «готово»;
+  следующий срез — Fleet event intake, затем ShowCoordinator через порты.
+  Отчёт: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md).
 
 ### 6. Реорганизация модулей и папок
 

@@ -6,6 +6,20 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5 — отделение прикладной логики (частично)
+
+- Добавлен `src/application/`: bounded command/event queues, snapshot с
+  revision, OperationRegistry, независимый deadline scheduler и runtime-поток.
+- `ActiveShowStore`, prompt восстановления, load/flush/discard, 250-мс
+  observation и finish poll перенесены из GUI в runtime; `App` уменьшился с
+  57 до 48 полей. Fleet, ShowCoordinator, материалы, Vinteo и движки пока
+  остаются в legacy-адаптере egui.
+- Runtime подтверждает остановку отдельным флагом ShutdownBarrier; timeout не
+  считается завершением. Добавлен headless `--application-probe`.
+- `cargo check`, `cargo check --all-targets`, feature `stage761-test-driver` и
+  probe PASS; тесты, Clippy, audit и полный Release не запускались. Границы и
+  метрики: `docs/architecture-v2/17_APPLICATION_SEPARATION.md`.
+
 ### Пакет №4 — реорганизация тестов
 
 - Крупные suites разнесены по функциональным модулям; добавлены только небольшие

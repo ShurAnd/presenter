@@ -54,6 +54,9 @@
   результаты пакета №3, метрики и отложенные кандидаты.
 - [`16_TEST_REORGANIZATION.md`](architecture-v2/16_TEST_REORGANIZATION.md) —
   структура тестов, реестр покрытия и результаты пакета №4.
+- [`17_APPLICATION_SEPARATION.md`](architecture-v2/17_APPLICATION_SEPARATION.md) —
+  фактическая граница GUI/application, runtime, scheduler и оставшиеся
+  зависимости пакета №5.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

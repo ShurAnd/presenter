@@ -5,6 +5,14 @@
 файлы остаются до переноса их уникальных assertions. Пути назначения соответствуют
 документу 06.
 
+## 0. Фактически выполнено в пакете №5
+
+`src/application/` уже содержит `commands`, `events`, `snapshot`, `operations`,
+`scheduler`, `runtime`, `recovery` и переходный `legacy`. `RecoveryService`
+владеет `ActiveShowStore` и сроками; `ui_fleet` только читает snapshot и
+отправляет команды. Остальные строки карты ниже остаются **планом**, а не
+выполненным переносом. Подробности: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md).
+
 ## 1. Корень приложения, Classic и GUI
 
 | Текущий файл / блок | Целевое расположение | Действие |

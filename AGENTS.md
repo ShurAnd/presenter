@@ -18,8 +18,13 @@
 - Пакет №4 реорганизовал тесты по функциональным модулям, сохранил уникальные и
   native-регрессии, сократил test-only wrappers. Результаты:
   `docs/architecture-v2/16_TEST_REORGANIZATION.md`.
-- Следующий пакет — №5, отделение основной логики от GUI. Не начинать его без
-  отдельного задания. Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
+- Пакет №5 частично реализован: `src/application/` владеет восстановлением
+  мероприятия и сроками, есть команды/события/snapshot, независимый scheduler,
+  ShutdownBarrier и `--application-probe`. Fleet, ShowCoordinator, материалы,
+  Vinteo, операторские движки и preview пока остаются в legacy-адаптере egui.
+  Следующий срез — отдельное задание; пакет №6 без него не начинать.
+  Roadmap: `docs/architecture-v2/11_ROADMAP.md`, фактическая граница:
+  `docs/architecture-v2/17_APPLICATION_SEPARATION.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
@@ -90,6 +95,7 @@ Classic — локальная функциональность Controller, а �
 | Восстановление после аварии | `src/fleet/recovery.rs` |
 | Vinteo | `src/vinteo/`, `src/ui_vinteo.rs` |
 | Профили и конфигурация | `src/profile.rs`, `src/config.rs`, `src/fleet/config.rs` |
+| Прикладной runtime, команды, snapshot, recovery | `src/application/` |
 | Платформа Windows | `src/display.rs`, `src/registry.rs`, `src/watchdog.rs`, `src/mpv.rs` |
 
 Полная карта и границы будущего переноса:

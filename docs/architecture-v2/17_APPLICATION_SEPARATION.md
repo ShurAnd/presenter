@@ -1,0 +1,364 @@
+# 17. Отделение прикладной логики от GUI (пакет №5)
+
+Статус: **частично реализован, компиляция и headless-probe PASS; физическая
+приёмка PENDING.** Пакет №5 не объявляется полностью завершённым: перенесена
+одна законченная вертикаль (восстановление мероприятия) и создан независимый
+прикладной runtime, но Fleet/ShowCoordinator, материалы, Vinteo, операторские
+движки и предпросмотр пока остаются в legacy-адаптере egui. Причины и точные
+границы перечислены ниже.
+
+## 1. Исходное состояние
+
+- Ветка `v3.2`, исходный HEAD `79cb29380d3684f8fdd2793a3c2c90f5c6897b8a`.
+- Один binary crate, `eframe::App::update` вызывал все прикладные tick'и.
+- `App` содержал 57 полей, включая `ActiveShowStore`, prompt восстановления,
+  `ShowCoordinator`, `FleetState`, `OperatorRuntime`, `VinteoState`, движки и
+  визуальное состояние.
+- `ActiveShowStore` создавался в GUI, его writer lock и 250-мс расписание
+  принадлежали `ui_fleet`; без перерисовки окна запись и обработка сроков
+  останавливались.
+
+## 2. Фактически реализованная архитектура
+
+```text
+egui App (legacy adapter)
+  ├─ application_pump(): события runtime, только адаптер
+  ├─ recovery_observation(): снимок показа по запросу runtime
+  ├─ команды Recovery*: submit → CommandReply
+  └─ snapshot: readonly RecoveryView / operations / metrics
+          │
+          ▼
+Application Runtime (поток `application-runtime`)
+  ├─ RecoveryService  ← единственный владелец ActiveShowStore и prompt
+  ├─ Scheduler        ← 100 мс store tick, 250 мс observation, 500/1000 мс finish
+  ├─ Command queue    ← ограниченная, FIFO, CommandId
+  ├─ Event queue      ← ограниченная, EventGap, snapshot авторитетен
+  ├─ OperationRegistry← Accepted → Running → Completed/Failed
+  └─ Snapshot cell    ← RwLock<Arc<ApplicationSnapshot>>, revision
+          │
+          ▼
+платформенный wake callback → egui Context::request_repaint()
+```
+
+Runtime не импортирует `egui`, `eframe`, `TextureHandle`, `Context`, HWND, COM
+или worker handles. `application/legacy.rs` — единственный переходный файл,
+которому разрешено знать про `App`; он будет удалён после подключения нового
+Controller GUI.
+
+### 2.1. Владение состоянием
+
+| Состояние | Прежний владелец | Новый владелец | Примечание |
+|---|---|---|---|
+| `ActiveShowStore`, writer lock | `App.active_show_store` | `application::recovery::RecoveryService` | перемещено |
+| prompt восстановления, load error | поля `App` | `RecoveryService` + `RecoveryView` | перемещено |
+| `finish_pending`, material/chairman hint, source error | поля `App` | `RecoveryService` | перемещено |
+| расписание сохранения 250 мс / store tick | `eframe::update` | `application::scheduler` | перемещено |
+| операции восстановления | не было | `OperationRegistry` | новое |
+| `ShowCoordinator` | `App.show_control` | пока `App` (legacy) | не перемещён |
+| `FleetState`, Controller/Agent handles | `App.fleet` | пока `App` | не перемещён |
+| `Session.items`, `Show`, `PptState` | `App` | пока `App` | см. §5 |
+| `OperatorRuntime`, `VinteoState` | `App` | пока `App` | см. §5 |
+| preview/render/player/textures | `App` | пока `App` | GUI/engine слой |
+
+`App` уменьшился с 57 до 48 полей: удалены 10 полей восстановления, добавлено
+одно поле `application`.
+
+## 3. Модель потоков
+
+- Один поток `application-runtime` — единственный писатель прикладного
+  состояния восстановления.
+- GUI остаётся владельцем egui/окон/COM/движков; он не получает mutable
+  references на runtime state.
+- Все команды идут через ограниченный `SyncSender` (256 сообщений).
+- Наблюдения о показе идут тем же каналом, но при заполнении безопасно
+  пропускаются: следующий срок попросит новое.
+- `snapshot` публикуется как `Arc<ApplicationSnapshot>` под коротким
+  `RwLock`; GUI читает копию указателя, а не mutable state.
+- `wake` — это только `Context::request_repaint()`. Он не вычисляет сроки и не
+  выполняет прикладную логику.
+- COM, HWND, PowerPoint worker, video surface и texture upload остаются на
+  своих существующих потоках. Runtime не делает `unsafe impl Send/Sync` и не
+  перемещает `App` целиком.
+
+## 4. Команды, события и snapshot
+
+### 4.1. Команды
+
+Реализованный предварительный контракт:
+
+```rust
+AppCommand::Recovery(RecoveryCommand)
+
+RecoveryCommand::Reload
+RecoveryCommand::SaveCritical { saved, active }
+RecoveryCommand::Flush { saved, active }
+RecoveryCommand::TakePrompt
+RecoveryCommand::Discard
+RecoveryCommand::CancelPending
+RecoveryCommand::SetEnabled(bool)
+RecoveryCommand::SetFinishPending(bool)
+RecoveryCommand::SetMaterialHint { source, item_id }
+RecoveryCommand::SetChairmanHint(Option<String>)
+RecoveryCommand::SetSourceError(Option<String>)
+```
+
+`CommandReply` различает `Accepted`, `Rejected`, `Prompt`, `Saved` и
+`Discarded`. `Accepted` не означает завершение длительной операции.
+`SaveCritical` синхронно возвращает результат записи, потому что вызывающий
+код обязан отменить Open/Close при ошибке; это существующая семантика, а не
+новая блокировка GUI.
+
+`CommandId` присваивается runtime-клиентом. Сетевые `operation_id`, `show_id`,
+`session_id`, `generation` и `transfer_id` не заменяются и не переупаковываются.
+
+### 4.2. События
+
+`ApplicationEvent`: `CommandRejected`, `StateChanged`, `RecoveryObservationDue`,
+`RecoveryFinishDue`, `OperationFinished`, `EventGap`, `RuntimeStopped`.
+
+Очередь событий ограничена 512 сообщениями. При переполнении ставится
+`EventGap`; терминальные результаты операций остаются в snapshot, поэтому
+критическое подтверждение не теряется в визуальном канале. GUI всегда может
+перечитать snapshot по revision.
+
+### 4.3. Snapshot
+
+`ApplicationSnapshot` содержит:
+
+- `revision`, `instance_id`, `mode`, `shutting_down`;
+- `RecoveryView`: prompt/load error/finish pending/hints/write disabled/store
+  error/last saved/tracking;
+- `OperationView`: id, kind, label, state, message;
+- `RuntimeMetrics`: iterations, commands, observations, deadline fires,
+  snapshots, event gaps.
+
+Snapshot не содержит COM/HWND/egui textures/worker handles/секретов. Он
+заменяется целиком; revision монотонна в пределах runtime instance. Метрики
+могут отставать до 1 секунды, если состояние не менялось; команда, меняющая
+состояние, публикует snapshot до ответа.
+
+## 5. Scheduler и независимость от перерисовки
+
+`application::scheduler::Scheduler` — `BTreeMap<(Instant, seq), Task>`.
+`run_runtime` ждёт `recv_timeout` до ближайшего срока или до 1 с без сроков;
+busy loop и минимальный sleep отсутствуют. За одну итерацию обрабатывается не
+более 32 входов и 64 сроков; при переполненной очереди итерация не спит, чтобы
+сохранить справедливость.
+
+Сроки:
+
+| Срок | Интервал | Что делает |
+|---|---:|---|
+| `RecoveryTick` | 100 мс | `store.tick`, результат фоновой записи, 250-мс observation, ошибки store |
+| `RecoveryObservationDue` | 250 мс, только active/retired | просит адаптер прислать новый снимок показа |
+| `RecoveryFinishPoll` | 500 мс | при `finish_pending` и активном Controller просит адаптер повторить Close |
+
+Частота `eframe::update` не участвует в этих интервалах. Если окно не
+перерисовывается, store продолжает забирать результаты записи и хранить
+последнее наблюдение; GUI догоняет состояние по snapshot/EventGap. Полное
+прикладное восстановление ShowCoordinator по-прежнему требует GUI-адаптера,
+потому что ShowCoordinator ещё не перемещён.
+
+Headless-проверка без окна:
+
+```powershell
+cargo run --quiet -- --application-probe
+# APPLICATION_PROBE OK instance=... revision=4 commands=5 deadlines>=1 snapshots>=4 state_removed=true
+```
+
+Probe пишет только во временный каталог, не использует профиль пользователя и
+проверяет загрузку prompt, `TakePrompt`, `Discard`, `SetEnabled`, `Flush`,
+публикацию snapshot, сроки и подтверждённую остановку.
+
+## 6. Shutdown lifecycle
+
+Порядок для Controller:
+
+1. `begin_shutdown_controller` запрещает новые действия и запускает остановку
+   preview/thumbnail/operator/Vinteo/Fleet.
+2. `fleet_recovery_flush` отправляет финальный `Flush` в runtime и ждёт
+   подтверждения записи.
+3. `application.request_shutdown()` ставит `Shutdown` в очередь;
+   `barrier.add_flag("ApplicationRuntime", done_flag)`.
+4. Runtime завершает цикл, делает `shutdown_flush`, публикует финальный
+   snapshot, ставит `done` и только затем поток выходит.
+5. Барьер считает runtime завершённым только по `done`. Timeout не является
+   подтверждением и не разрешает новый runtime.
+6. Синхронная ветка `shutdown_controller` вызывает `shutdown_blocking`, который
+   ждёт `done` (не более 8 с) и join; timeout считается FAIL, а не успехом.
+
+`Drop` runtime использует неблокирующую доставку `Shutdown`, чтобы не
+задерживать GUI, если поток занят диском.
+
+## 7. Маршруты восстановления
+
+```text
+Старт Controller
+  → ApplicationHandle::start
+  → RecoveryService::open + recovery::load
+  → snapshot.recovery.prompt
+
+GUI update
+  → application_pump
+      → RecoveryObservationDue → recovery_snapshot_for_observation → observe
+      → RecoveryFinishDue     → fleet_close_presentations → SetFinishPending(false)
+      → CommandRejected/EventGap/RuntimeStopped → journal/status
+
+Оператор: «Продолжить/Завершить»
+  → recovery_take_prompt (runtime очищает prompt)
+  → существующий fleet_recovery_continue восстанавливает ShowCoordinator
+  → SetEnabled(true), SetFinishPending, hints
+  → SaveCritical
+
+Закрытие/запуск группы
+  → fleet_recovery_save_critical требует disk-ack
+  → при ошибке ShowCoordinator откатывается, команды Agent не отправляются
+```
+
+## 8. Что осталось в GUI и почему
+
+| Подсистема | Состояние | Причина | Следующий шаг |
+|---|---|---|---|
+| `fleet_poll`, Fleet events, registry | в `ui_fleet`/`App` | тесно связаны с `FleetState`, `ControllerHandle`, `ShowCoordinator`; перенос требует портов и разделения `ui_fleet` | пакеты №5.3/№6–8 |
+| `show_control_tick`, navigation, restore | в `ui_fleet`/`App` | `ShowCoordinator` единственный владелец; нельзя создать второй координатор; часть методов синхронно возвращает планы для Fleet | 5.3 после Fleet port |
+| `Session`/материалы | в `App` | `Item` смешивает domain, статусы подготовки и engine ids; `add_local` запускает renderer/PPT worker | 5.4 |
+| `Offline` export/import | в `App`/`ui_operator` | оркестрация Raster, `PreviewEngine` и file dialogs; сам worker уже фоновый | 5.6 |
+| `OperatorRuntime` | в `App` | COM/окно/сцена/PPT worker и UI-thread ownership | 5.6 + №8 |
+| `Vinteo` | в `App`/`vinteo` | worker уже независим, но state/форма/секреты и UI сильно связаны | 5.6 |
+| preview/render/player | в `App` | egui textures, PDFium/mpv/COM, GPU resources | №8 |
+| `journal_tick`/health/keep_awake | в `ui` | Win32-политика и отображаемые строки | 5.7 |
+
+`fleet_recovery_state_tick` удалён из `update`; его работу выполняет runtime.
+Остальные перечисленные tick'и пока вызываются из GUI и не выдаются за
+перенесённые.
+
+## 9. Смешанные структуры и карта переноса
+
+| Структура | Категории | Решение пакета №5 |
+|---|---|---|
+| `Session` | domain (items, next_id), application (dirty, saved_list), engine (show, show_gen) | не переносить целиком; items/next_id — кандидат 5.4 |
+| `StageState` | platform (HWND/visible), domain (screen, timer), GUI (cursor, focus) | оставить; №8 |
+| `PptState` | engine/platform (COM, HWND, phases), application (pending_open) | оставить; №8 |
+| `Net` | infrastructure/legacy transport | не трогать; legacy |
+| `RenderState` | engine + GPU textures | GUI/engine adapter; №8 |
+| `PlayerState` | engine/audio | оставить; №8 |
+| `Ui` | GUI (tab, hover, dialogs, status) | остаётся в GUI |
+| `FleetState` | infrastructure + application registry/UI status | разделять после Fleet port |
+| `OperatorState` | GUI (layout/selection) | остаётся в GUI |
+| `OperatorRuntime` | engine/platform + application intents | не переносить без UI-thread контракта |
+| `ShowCoordinator` | domain/application | единственный владелец; не дублировать |
+| `PreviewEngine` | engine + cache | оставить; №8 |
+
+## 10. Временные адаптеры
+
+- `src/application/legacy.rs` — `impl App` для snapshot, команд, observation и
+  pump. Явно помечен как переходный; удалить после подключения нового GUI.
+- `App::application_pump` — вызов из `eframe::update`; это адаптер доставки
+  событий, а не прикладной tick.
+- `ApplicationHandle::test_*` (`#[cfg(test)]`) — детерминированная подмена
+  store/prompt/enabled для существующих recovery-тестов. В production
+  недоступны и не являются вторым владельцем.
+- `ActiveShowStore::disabled` — явный runtime без writer lock для Agent/тестов;
+  не маскирует ошибку: `write_disabled` и причина видны в snapshot.
+
+## 11. Метрики
+
+Методика: tracked `src/**/*.rs`; test-only файлы и inline `#[cfg(test)] mod
+tests` считаются отдельно; baseline измерен на HEAD `79cb293` тем же скриптом.
+Абсолютные значения отличаются от таблицы пакета №4 примерно на 578 строк из-за
+границы inline test regions; сравнение «до/после» выполнено одной методикой.
+
+| Метрика | До | После |
+|---|---:|---:|
+| Строки рабочего Rust-кода | 86 738 | 88 412 |
+| Строки тестового Rust-кода | 44 236 | 44 232 |
+| Исходные Rust-файлы | 163 | 173 |
+| Поля `App` | 57 | 48 |
+| Прикладные структуры состояния | 0 | `RecoveryService`, `ApplicationSnapshot`, `OperationRegistry`, `Scheduler`, `RuntimeState` |
+| GUI-зависимые прикладные маршруты | recovery + Fleet/Show/materials/Vinteo/engines | recovery перенесён; остальные явно перечислены |
+| Прикладные вызовы из GUI update | 14 tick-вызовов | 13; recovery tick удалён, добавлен адаптерный `application_pump` |
+| Независимые application workflows | 0 | recovery load/save/flush/prompt/discard + scheduler + shutdown |
+| Временные legacy adapters | 0 | 1 (`application/legacy.rs`) + 2 тестовых хука |
+| Подавления `dead_code` | 47 | 47 |
+
+Дополнительно: 9 полей удалено из `App` (10 recovery-полей, 1 `application`);
+новых `unsafe` нет; `allow(dead_code)` не добавлены.
+
+## 12. Проверки пакета
+
+Выполнено:
+
+- `cargo check` — PASS.
+- `cargo check --all-targets` — PASS.
+- `cargo check --all-targets --features stage761-test-driver` — PASS.
+- `cargo run --quiet -- --application-probe` — PASS, вывод:
+  `APPLICATION_PROBE OK ... commands=5 deadlines>=1 snapshots>=4 state_removed=true`.
+- `git diff --check` — PASS.
+- Проверка module declarations/dependency direction — `application` не содержит
+  egui/eframe/COM/HWND; `legacy.rs` — единственный адаптер к `App`.
+- Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, форматы мероприятий,
+  OOXML-прототип и старый операторский PowerPoint не изменялись.
+
+Не выполнялось по решению владельца: полный/частичный `cargo test`,
+`cargo test --list`, Clippy, `cargo audit`, Fleet Lab, Vinteo smoke, полный
+Release `presentator.exe`.
+
+## 13. Риски и ограничения
+
+- Перенесён только recovery; основная show/Fleet логика всё ещё в GUI. Нельзя
+  называть всё ядро headless или кроссплатформенным.
+- `SaveCritical` синхронно ждёт disk-ack; это сохраняет прежнюю семантику
+  отмены Open/Close, но GUI-поток может ждать записи.
+- `--application-probe` проверяет инфраструктуру восстановления, а не
+  физический показ, COM, Agent, Vinteo или сеть.
+- Snapshot recovery содержит локальный путь материала (`material_source`) как
+  и прежний recovery-файл; это не секрет, но путь не должен попадать в
+  публичный API без решения пакета №9.
+- При переполнении event-канала GUI получает `EventGap`; обязательный переход
+  на snapshot реализован, но полноценный EventSeq/reconnect — пакет №9.
+- Runtime не переживает падение процесса; durable state остаётся в
+  `fleet_active_show.json` с прежним форматом.
+- Расхождение пакета №4: отчёт содержит 68 DEFER_DELETE, машинный реестр — 59;
+  списки не являются разрешением на удаление. Зафиксировано в `docs/backlog.md`.
+
+## 14. Физическая приёмка пакета №5
+
+Проверить вручную (PENDING):
+
+1. Запуск Controller и Agent, подключение Agent.
+2. Синхронизация материалов и запуск PPTX Native/Raster.
+3. PDF, изображения, видео и Seek.
+4. Фон, таймер, часы.
+5. Restore, reconnect, Chairman Lock, Force Finish.
+6. Vinteo: подключение, вызов, завершение, отсутствие автоподключения.
+7. Сохранение мероприятия, закрытие приложения, смена режима.
+8. Свёрнутое окно: сетевые события и recovery-сроки продолжают обрабатываться.
+9. Фоновые операции без непрерывной перерисовки.
+10. Повторный запуск `--application-probe` и отсутствие пользовательских
+    файлов после него.
+
+Критерий независимости runtime от GUI: при свёрнутом/неперерисовываемом окне
+recovery store продолжает `tick`, а после возобновления GUI получает
+актуальный snapshot и `EventGap`, если события были пропущены. Полный перенос
+Fleet/ShowCoordinator ещё не выполнен и отдельно проверяется в следующих
+пакетах.
+
+## 15. Рекомендации перед пакетом №6
+
+1. Не считать `application/legacy.rs` постоянной архитектурой; удалить после
+   появления Tauri-адаптера.
+2. Следующим вертикальным срезом сделать **Fleet transport event intake**:
+   вынести приём `ControllerEvent`/`AgentEvent` и registry в application, а
+   GUI оставить отображение и отправку intents. Без этого ShowCoordinator
+   нельзя безопасно переносить.
+3. Для ShowCoordinator сначала определить `FleetCommandSink`/`ShowEffectSink`
+   порты и синхронные use cases; не создавать второй координатор и не
+   копировать generation/show_id.
+4. Материалы переносить вместе с `Out::Prepared` и engine ids, но без
+   `TextureHandle`; preview описывать `ResourceId + revision`.
+5. Vinteo переносить только после отделения формы/секретов; сохранить
+   `DPAPI`, отсутствие автоподключения и «не трогать разговор на кодеке».
+6. Пакет №6 (папки/модули) начинать после стабилизации этих портов; не
+   смешивать его с изменением semantics.
+7. Для пакета №9 добавить EventSeq/reconnect, snapshot materials/devices,
+   явный `Accepted != Completed` и отмену длительных операций.

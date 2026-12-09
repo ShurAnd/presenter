@@ -1,5 +1,16 @@
 # 08. Независимый Application API
 
+> **Статус документа.** Это целевой контракт. Реализация пакета №5 вводит
+> только предварительный внутренний слой; полная стабилизация — пакет №9.
+>
+> **Фактически реализовано:** `AppCommand::Recovery(RecoveryCommand)`,
+> `CommandReply` (`Accepted`/`Rejected`/`Prompt`/`Saved`/`Discarded`),
+> `ApplicationEvent`, `ApplicationSnapshot`, `OperationRegistry`, `Scheduler`,
+> `ApplicationHandle` и headless `--application-probe`.
+> `ShowCoordinator`/Fleet/материалы/Vinteo/движки ещё не проходят через этот
+> API. Точный список команд и полей snapshot —
+> [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md), §4.
+
 ## 1. Граница ответственности
 
 GUI отображает `AppSnapshot`, отправляет `AppCommand`, подписывается на `AppEvent`

@@ -33,7 +33,25 @@
 Выполнены только доказанные удаления старого сетевого GUI, Base64 helper и
 сокращение основной документации. Оставшиеся legacy/test candidates и предварительный
 список OOXML Player Only: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.
-Пакет №4 не начат; полный тестовый прогон не запускался.
+Пакет №4 завершён отдельно; полный тестовый прогон не запускался.
+
+## Architecture v2, пакет №5 — граница GUI/application
+
+Отчёт: `docs/architecture-v2/17_APPLICATION_SEPARATION.md`. Создан
+`src/application/` с командами/событиями/snapshot/scheduler/runtime;
+восстановление мероприятия и его сроки перенесены из GUI. Остальные
+подсистемы пока остаются в egui-адаптере.
+
+| ID | Тема | Статус/ограничение |
+|---|---|---|
+| AV2-05-01 | Прикладной runtime и scheduler | **PASS по компиляции/probe:** отдельный поток, bounded queues, deadline scheduler, `--application-probe`; полный soak и GUI-приёмка PENDING |
+| AV2-05-02 | Восстановление мероприятия | **Перенесено:** `ActiveShowStore`, prompt, load/flush/discard, 250-мс observation и finish poll принадлежат runtime; реальный reconnect/restore PENDING |
+| AV2-05-03 | Fleet dispatch/events | **Не перенесено:** `fleet_poll`, registry, control results и ShowCoordinator остаются в `ui_fleet`/`App`; следующий срез |
+| AV2-05-04 | Материалы и подготовка | **Не перенесено:** `Session.items`, `Out::Prepared`, renderer/PPT worker и thumbnails остаются в GUI/движках |
+| AV2-05-05 | Vinteo/offline/operator engines | **Не перенесено:** worker'ы уже фоновые, но state machines и UI-форма связаны с `App` |
+| AV2-05-06 | Snapshot для нового GUI | **PARTIAL:** есть recovery/operations/metrics; materials/devices/show/preview/Vinteo — пакет №9 |
+| AV2-05-07 | Полный Application API | **Отложено до №9:** EventSeq/reconnect, отмена длительных операций, стабильные ResourceId |
+| AV2-05-08 | DEFER_DELETE реестр | **Расхождение:** отчёт №4 содержит 68, машинный реестр — 59 записей. Списки не являются разрешением на удаление; нужна сверка перед №6 |
 
 | ID | Тема | Статус/ограничение |
 |---|---|---|

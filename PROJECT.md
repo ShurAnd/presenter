@@ -195,11 +195,17 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   набор тестов и функциональная приёмка не запускались.
 - Пакет №4 реорганизовал тесты по функциональным модулям, параметризовал
   доказанные повторы и сохранил уникальные/native-регрессии. Автоматические
-  тесты не запускались; компиляция всех targets проверена. Пакет №5 не начат.
+  тесты не запускались; компиляция всех targets проверена.
+- Пакет №5 частично отделил прикладную логику: `src/application/` владеет
+  восстановлением мероприятия и его сроками, имеет команды/события/snapshot,
+  независимый scheduler и `--application-probe`. Fleet, ShowCoordinator,
+  материалы, Vinteo и операторские движки пока остаются в legacy-адаптере
+  egui; полное разделение не объявляется выполненным.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.
 Реорганизация тестов: `docs/architecture-v2/16_TEST_REORGANIZATION.md`.
+Граница GUI/application: `docs/architecture-v2/17_APPLICATION_SEPARATION.md`.
 
 ### Стратегические решения
 
