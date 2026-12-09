@@ -83,19 +83,50 @@ pub(crate) enum RecoveryCommand {
     TestSetEnabled(bool),
 }
 
+/// Прикладные команды Fleet Controller. `Attach` переносит единственный
+/// authoritative receiver; `handle` — thread-safe service handle, а не второй
+/// владелец registry.
+pub(crate) enum FleetCommand {
+    Attach {
+        receiver: std::sync::mpsc::Receiver<crate::fleet::FleetEvent>,
+        handle: Option<Arc<crate::fleet::ControllerHandle>>,
+        reset: bool,
+    },
+    Detach { clear: bool },
+    Reset,
+    /// Удалить запись из прикладного registry после локального удаления
+    /// устройства из trust store.
+    ForgetAgent(String),
+    RenameAgent { agent_id: String, name: String },
+}
+
 /// Прикладные команды пакета №5. Остальные намерения пока исполняет
 /// legacy-адаптер egui; они не объявляются здесь, чтобы не создавать второй
 /// набор бизнес-правил.
-#[derive(Clone, Debug)]
+///
+/// Команда не обязана быть `Clone`: `FleetCommand::Attach` переносит
+/// единственный receiver транспортных событий и shared service handle.
 pub(crate) enum AppCommand {
     Recovery(RecoveryCommand),
+    Fleet(FleetCommand),
+    /// Диагностическая пауза runtime. Компилируется только в debug-сборке,
+    /// чтобы probe мог проверить timeout принятой команды без второго runtime.
+    #[cfg(debug_assertions)]
+    DiagnosticHold(std::time::Duration),
 }
 
 /// Ответ runtime на команду. `Accepted` означает только приём и исполнение
 /// применения команды, но не завершение длительной операции.
 #[derive(Clone, Debug)]
 pub(crate) enum CommandReply {
+    /// Команда принята и исполнена runtime. Для длительной операции это не
+    /// означает её завершение.
     Accepted { operation: Option<OperationId> },
+    /// Команда уже находится в очереди, но не подтвердила результат за срок
+    /// ожидания GUI. Не является отказом и не должна повторяться автоматически.
+    Pending { command: CommandId },
+    /// Команда была в очереди на момент начала shutdown и не исполнялась.
+    Cancelled { command: CommandId },
     Rejected(AppError),
     /// Ответ на `TakePrompt`.
     Prompt {
@@ -123,17 +154,31 @@ impl AppError {
         }
     }
 
-    pub(crate) fn timeout() -> Self {
-        Self {
-            code: "runtime_timeout",
-            message: "прикладной runtime не подтвердил команду за отведённое время".into(),
-        }
-    }
-
     pub(crate) fn stopped() -> Self {
         Self {
             code: "runtime_stopped",
             message: "прикладной runtime остановлен".into(),
+        }
+    }
+
+    pub(crate) fn shutting_down() -> Self {
+        Self {
+            code: "runtime_shutting_down",
+            message: "прикладной runtime завершает работу; новые команды не принимаются".into(),
+        }
+    }
+
+    pub(crate) fn operation_limit(message: impl Into<String>) -> Self {
+        Self {
+            code: "operation_limit",
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn rejected_fleet(message: impl Into<String>) -> Self {
+        Self {
+            code: "fleet_attach_rejected",
+            message: message.into(),
         }
     }
 }

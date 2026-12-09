@@ -25,6 +25,11 @@ pub(crate) struct OperationView {
     pub(crate) message: String,
 }
 
+/// Жёсткие пределы реестра. Активная операция не вытесняется никогда:
+/// переполнение возвращает явную ошибку до начала работы.
+pub(crate) const MAX_ACTIVE_OPERATIONS: usize = 32;
+pub(crate) const MAX_OPERATION_HISTORY: usize = 128;
+
 #[derive(Default)]
 pub(crate) struct OperationRegistry {
     next: u64,
@@ -32,7 +37,22 @@ pub(crate) struct OperationRegistry {
 }
 
 impl OperationRegistry {
-    pub(crate) fn begin(&mut self, instance: u64, kind: &'static str, label: impl Into<String>) -> OperationId {
+    pub(crate) fn begin(
+        &mut self,
+        instance: u64,
+        kind: &'static str,
+        label: impl Into<String>,
+    ) -> Result<OperationId, String> {
+        let active = self
+            .entries
+            .values()
+            .filter(|view| view.state == OperationState::Running)
+            .count();
+        if active >= MAX_ACTIVE_OPERATIONS {
+            return Err(format!(
+                "активных операций уже {active}; предел {MAX_ACTIVE_OPERATIONS}"
+            ));
+        }
         self.next = self.next.saturating_add(1).max(1);
         let id = OperationId { instance, sequence: self.next };
         self.entries.insert(
@@ -45,14 +65,34 @@ impl OperationRegistry {
                 message: String::new(),
             },
         );
-        // История ограничена: старые завершённые записи не растут бесконечно.
-        while self.entries.len() > 64 {
-            let Some(oldest) = self.entries.values().find(|view| view.state != OperationState::Running).map(|view| view.id) else {
-                break;
-            };
-            self.entries.remove(&oldest);
+        self.prune_finished();
+        Ok(id)
+    }
+
+    fn prune_finished(&mut self) {
+        let finished = self
+            .entries
+            .values()
+            .filter(|view| view.state != OperationState::Running)
+            .count();
+        if finished <= MAX_OPERATION_HISTORY {
+            return;
         }
-        id
+        let mut remove = finished - MAX_OPERATION_HISTORY;
+        let ids: Vec<OperationId> = self
+            .entries
+            .values()
+            .filter(|view| view.state != OperationState::Running)
+            .map(|view| view.id)
+            .take(remove)
+            .collect();
+        for id in ids {
+            self.entries.remove(&id);
+            remove = remove.saturating_sub(1);
+            if remove == 0 {
+                break;
+            }
+        }
     }
 
     pub(crate) fn finish(&mut self, id: OperationId, outcome: OperationOutcome, message: impl Into<String>) -> bool {

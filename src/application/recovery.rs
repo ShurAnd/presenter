@@ -360,17 +360,19 @@ impl RecoveryService {
     }
 
     /// Перенести последнее наблюдение в store при остановке runtime.
-    pub(crate) fn shutdown_flush(&mut self) {
+    /// Ошибка возвращается вызывающему и попадает в `ShutdownReport`, а не
+    /// игнорируется.
+    pub(crate) fn shutdown_flush(&mut self) -> Result<(), String> {
         if !self.enabled || self.prompt.is_some() {
-            return;
+            return Ok(());
         }
         let saved = self.last_observation.as_ref().and_then(|observation| observation.saved.clone());
         let active = self.last_observation.as_ref().is_some_and(|observation| observation.active);
-        let _ = match saved {
+        match saved {
             Some(saved) => self.store.flush(Some(&saved)),
             None if !active && self.store.tracking() => self.store.clear_completed(),
             None => self.store.flush(None),
-        };
+        }
     }
 
     pub(crate) fn take_dirty(&mut self) -> bool {

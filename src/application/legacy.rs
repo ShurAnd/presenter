@@ -62,14 +62,41 @@ impl App {
         } else {
             "нет сохранённого состояния"
         };
+        let fleet = &snapshot.fleet;
+        let shutdown = snapshot
+            .shutdown
+            .as_ref()
+            .map(|report| {
+                format!(
+                    " · shutdown: cancelled {}, backlog {}, flush {}",
+                    report.cancelled_commands,
+                    report.unflushed_forward_events,
+                    report.flush_error.as_deref().unwrap_or("ok")
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "Application runtime: {} · rev {} · instance {} · режим {} · {} · операция: {} · циклов {}, команд {}, наблюдений {}, сроков {}, snapshot {}, gap {}",
+            "Application runtime: {} · rev {} · instance {} · режим {} · {} · операция: {} · fleet attached={} server={} pending={} backpressure={} forwarded={}{} · циклов {}, команд {}, наблюдений {}, сроков {}, snapshot {}, gap {}",
             if snapshot.shutting_down { "останов" } else { "работает" },
             snapshot.revision,
             self.application.instance_id() % 1_000_000,
             snapshot.mode.label(),
             store,
             running,
+            fleet.attached,
+            if fleet.server_address.is_empty() {
+                fleet.server_running.to_string()
+            } else {
+                format!("{} ({})", fleet.server_running, fleet.server_address)
+            },
+            fleet.pending_forward,
+            fleet.backpressure,
+            fleet.forwarded_events,
+            if fleet.server_error.is_empty() {
+                shutdown
+            } else {
+                format!(" · fleet error: {}{shutdown}", fleet.server_error)
+            },
             snapshot.metrics.iterations,
             snapshot.metrics.commands,
             snapshot.metrics.observations,
@@ -166,6 +193,12 @@ impl App {
     /// Обработать события прикладного runtime. Вызывается из GUI, но только
     /// как адаптер: сроки и запись уже выполнены потоком runtime.
     pub(crate) fn application_pump(&mut self) {
+        // Registry — read-only snapshot application runtime. GUI никогда не
+        // изменяет его напрямую.
+        let snapshot = self.application.snapshot();
+        if !Arc::ptr_eq(&self.fleet.registry, &snapshot.fleet.registry) {
+            self.fleet.registry = snapshot.fleet.registry.clone();
+        }
         for event in self.application.drain_events(64) {
             match event {
                 ApplicationEvent::RecoveryObservationDue => {
@@ -200,7 +233,17 @@ impl App {
                     crate::jlog!("[Application] EVENT_GAP snapshot_authoritative");
                 }
                 ApplicationEvent::RuntimeStopped => {
-                    crate::jlog!("[Application] runtime stopped");
+                    let snapshot = self.application.snapshot();
+                    if let Some(report) = &snapshot.shutdown {
+                        crate::jlog!(
+                            "[Application] runtime stopped cancelled={} backlog={} flush={:?}",
+                            report.cancelled_commands,
+                            report.unflushed_forward_events,
+                            report.flush_error
+                        );
+                    } else {
+                        crate::jlog!("[Application] runtime stopped without shutdown report");
+                    }
                 }
             }
         }

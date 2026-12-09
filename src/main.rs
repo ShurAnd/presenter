@@ -1722,7 +1722,14 @@ impl App {
         self.fleet_stop_all();
         // Синхронная ветка выхода ждёт фактического подтверждения runtime, а
         // не только отправки запроса. Runtime останавливается последним.
-        self.application.shutdown_blocking();
+        match self.application.shutdown_blocking() {
+            Some(report) => {
+                if let Some(error) = report.flush_error {
+                    jlog!("[Shutdown] Application final recovery flush failed: {error}");
+                }
+            }
+            None => jlog!("[Shutdown] ApplicationRuntime did not confirm stop within timeout"),
+        }
         self.save_cfg();
         self.save_list();
         // События Esc старого Controller больше не должны попадать в новый режим.

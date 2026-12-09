@@ -5,27 +5,31 @@
 //! флагом `done` только после фактического выхода цикла и финальной записи;
 //! timeout сам по себе не считается завершением.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::fleet::AppMode;
 
 use super::commands::{
-    AppCommand, AppError, CommandId, CommandReply, RecoveryCommand, RecoveryObservation,
-    COMMAND_REPLY_TIMEOUT,
+    AppCommand, AppError, CommandId, CommandReply, FleetCommand, RecoveryCommand,
+    RecoveryObservation, COMMAND_REPLY_TIMEOUT,
 };
 use super::events::{ApplicationEvent, OperationOutcome};
+use super::fleet::{FleetForward, FleetService};
 use super::operations::OperationRegistry;
 use super::recovery::RecoveryService;
 use super::scheduler::{ScheduledTask, Scheduler};
-use super::snapshot::{ApplicationSnapshot, RuntimeMetrics};
+use super::snapshot::{ApplicationSnapshot, RuntimeMetrics, ShutdownReport};
 
 const INPUT_CAPACITY: usize = 256;
 const EVENT_CAPACITY: usize = 512;
+const COMMAND_HISTORY_CAPACITY: usize = 256;
+const MAX_CANCELLED_DRAIN: usize = 256;
 const MAX_INPUTS_PER_ITERATION: usize = 32;
 const MAX_DEADLINES_PER_ITERATION: usize = 64;
 /// Верхняя граница ожидания без сроков: поток просыпается только по команде,
@@ -38,18 +42,64 @@ const FINISH_POLL: Duration = Duration::from_millis(500);
 enum RuntimeInput {
     Command { id: CommandId, command: AppCommand, reply: SyncSender<CommandReply> },
     Observation(RecoveryObservation),
-    Shutdown { ack: SyncSender<()> },
+    /// Пробуждение scheduler после shutdown flag или внешнего события. Не
+    /// является командой и не меняет прикладное состояние.
+    Wake,
+}
+
+/// Ограниченная история результатов команд. Позволяет после `Pending`
+/// определить фактический результат, не повторяя потенциально выполненную
+/// команду.
+#[derive(Default)]
+struct CommandJournal {
+    order: VecDeque<CommandId>,
+    replies: BTreeMap<CommandId, CommandReply>,
+}
+
+impl CommandJournal {
+    fn record(&mut self, id: CommandId, reply: CommandReply) {
+        if self.replies.insert(id, reply).is_none() {
+            self.order.push_back(id);
+        }
+        while self.order.len() > COMMAND_HISTORY_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.replies.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, id: CommandId) -> Option<CommandReply> {
+        self.replies.get(&id).cloned()
+    }
+}
+
+/// Мини-адаптер для callback сетевого worker: не владеет состоянием, только
+/// просит runtime проснуться.
+pub(crate) struct FleetWake {
+    tx: SyncSender<RuntimeInput>,
+    stop: Arc<AtomicBool>,
+}
+
+impl FleetWake {
+    pub(crate) fn wake(&self) {
+        if !self.stop.load(Ordering::SeqCst) {
+            let _ = self.tx.try_send(RuntimeInput::Wake);
+        }
+    }
 }
 
 pub(crate) struct ApplicationHandle {
     instance_id: u64,
     tx: SyncSender<RuntimeInput>,
     events: Receiver<ApplicationEvent>,
+    fleet_events: Receiver<FleetForward>,
     snapshot: Arc<RwLock<Arc<ApplicationSnapshot>>>,
+    stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     done_rx: Receiver<()>,
     join: Option<JoinHandle<()>>,
     next_command: AtomicU64,
+    journal: Arc<Mutex<CommandJournal>>,
 }
 
 impl ApplicationHandle {
@@ -70,17 +120,23 @@ impl ApplicationHandle {
             Some(path) => RecoveryService::open(path),
             None => RecoveryService::disabled("состояние восстановления отключено для этого режима"),
         };
+        let (mut fleet, fleet_events) = FleetService::new();
         let snapshot = Arc::new(RwLock::new(Arc::new(ApplicationSnapshot::initial(
             instance_id,
             mode,
+            fleet.snapshot(),
             recovery.view(),
         ))));
         let (tx, rx) = sync_channel(INPUT_CAPACITY);
         let (event_tx, events) = sync_channel(EVENT_CAPACITY);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let journal = Arc::new(Mutex::new(CommandJournal::default()));
         let thread_snapshot = snapshot.clone();
         let thread_done = done.clone();
+        let thread_stop = stop.clone();
+        let thread_journal = journal.clone();
         let join = thread::Builder::new()
             .name("application-runtime".into())
             .spawn(move || {
@@ -88,12 +144,15 @@ impl ApplicationHandle {
                     instance_id,
                     mode,
                     recovery,
+                    fleet,
                     thread_snapshot,
                     rx,
                     event_tx,
+                    thread_stop,
                     thread_done,
                     done_tx,
                     wake,
+                    thread_journal,
                 );
             })
             .map_err(|error| {
@@ -110,11 +169,14 @@ impl ApplicationHandle {
             instance_id,
             tx,
             events,
+            fleet_events,
             snapshot,
+            stop,
             done,
             done_rx,
             join,
             next_command: AtomicU64::new(1),
+            journal,
         }
     }
 
@@ -133,6 +195,9 @@ impl ApplicationHandle {
         if self.done.load(Ordering::SeqCst) {
             return CommandReply::Rejected(AppError::stopped());
         }
+        if self.stop.load(Ordering::SeqCst) {
+            return CommandReply::Rejected(AppError::shutting_down());
+        }
         let id = CommandId(self.next_command.fetch_add(1, Ordering::SeqCst));
         let (reply_tx, reply_rx) = sync_channel(1);
         // Команда пользователя не должна теряться молча. Очередь ограничена;
@@ -146,12 +211,64 @@ impl ApplicationHandle {
         }
         match reply_rx.recv_timeout(COMMAND_REPLY_TIMEOUT) {
             Ok(reply) => reply,
-            Err(_) => CommandReply::Rejected(AppError::timeout()),
+            // Команда уже в очереди и может исполниться. Не выдаём её за
+            // отклонённую: GUI обязан запомнить CommandId и позднее запросить
+            // фактический результат.
+            Err(_) => CommandReply::Pending { command: id },
         }
     }
 
-    /// Наблюдение не является пользовательской командой: при заполненной
-    /// очереди оно безопасно пропускается, следующий срок попросит новое.
+    /// Фактический результат ранее принятой команды, включая случай, когда
+    /// `submit` вернул `Pending`.
+    pub(crate) fn command_result(&self, command: CommandId) -> Option<CommandReply> {
+        self.journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(command)
+    }
+
+    /// Поставить команду без ожидания ответа. Нужна диагностике и будущим
+    /// пакетным операциям; `Accepted` здесь означает только доставку в очередь.
+    pub(crate) fn try_submit(&self, command: AppCommand) -> Result<CommandId, AppError> {
+        if self.done.load(Ordering::SeqCst) {
+            return Err(AppError::stopped());
+        }
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(AppError::shutting_down());
+        }
+        let id = CommandId(self.next_command.fetch_add(1, Ordering::SeqCst));
+        let (reply_tx, _reply_rx) = sync_channel(1);
+        match self.tx.try_send(RuntimeInput::Command { id, command, reply: reply_tx }) {
+            Ok(()) => Ok(id),
+            Err(TrySendError::Full(_)) => Err(AppError::busy()),
+            Err(TrySendError::Disconnected(_)) => Err(AppError::stopped()),
+        }
+    }
+    /// Send+Sync-пробуждение для callback сетевого worker. Сеть уже работает
+    /// в своём worker; это только ускоряет прикладной loop.
+    pub(crate) fn fleet_wake(&self) -> FleetWake {
+        FleetWake { tx: self.tx.clone(), stop: self.stop.clone() }
+    }
+
+    // (drain_fleet_events ниже)
+
+    /// Забрать не более `limit` событий для legacy ShowCoordinator/панелей.
+    pub(crate) fn drain_fleet_events(&self, limit: usize) -> Vec<FleetForward> {
+        let mut events = Vec::new();
+        while events.len() < limit {
+            match self.fleet_events.try_recv() {
+                Ok(event) => events.push(event),
+                Err(_) => break,
+            }
+        }
+        if !events.is_empty() {
+            // Освободили визуальный backlog — просим runtime продолжить приём
+            // сетевых событий без ожидания следующего 100-мс срока.
+            let _ = self.tx.try_send(RuntimeInput::Wake);
+        }
+        events
+    }
+
     pub(crate) fn observe(&self, observation: RecoveryObservation) {
         if self.done.load(Ordering::SeqCst) {
             return;
@@ -176,28 +293,36 @@ impl ApplicationHandle {
         self.done.clone()
     }
 
-    /// Попросить runtime завершиться; подтверждение придёт в `done_flag`.
+    /// Попросить runtime завершиться. Никогда не блокирует GUI: stop flag
+    /// проверяется циклом, а `Wake` лишь ускоряет пробуждение. Подтверждением
+    /// является только `done_flag` после финальной записи.
     pub(crate) fn request_shutdown(&self) {
         if self.done.load(Ordering::SeqCst) {
             return;
         }
-        let (ack, _rx) = sync_channel(1);
-        // Остановка должна быть доставлена даже при заполненной очереди команд.
-        // Runtime разбирает ограниченные пачки, поэтому ожидание ограничено.
-        let _ = self.tx.send(RuntimeInput::Shutdown { ack });
+        self.stop.store(true, Ordering::SeqCst);
+        // Если очередь заполнена, сам stop flag всё равно будет замечен не
+        // позднее ближайшего deadline (100 мс).
+        let _ = self.tx.try_send(RuntimeInput::Wake);
     }
 
     /// Синхронная ветка выхода: дождаться подтверждения, но не считать timeout
-    /// успехом.
-    pub(crate) fn shutdown_blocking(&mut self) -> bool {
+    /// успехом. Результат финальной записи читается из snapshot отдельно.
+    pub(crate) fn shutdown_blocking(&mut self) -> Option<ShutdownReport> {
         self.request_shutdown();
+        if self.done.load(Ordering::SeqCst) && self.join.is_none() {
+            // Повторный вызов после уже подтверждённой остановки не должен
+            // ждать второй сигнал канала.
+            return self.snapshot().shutdown.clone();
+        }
         let confirmed = self.done_rx.recv_timeout(Duration::from_secs(8)).is_ok();
         if confirmed {
             if let Some(join) = self.join.take() {
                 let _ = join.join();
             }
+            return self.snapshot().shutdown.clone();
         }
-        confirmed
+        None
     }
 
     #[cfg(test)]
@@ -222,10 +347,9 @@ impl ApplicationHandle {
         if self.done.load(Ordering::SeqCst) {
             return;
         }
-        // Drop не должен блокировать GUI, если runtime занят диском. Явная
-        // остановка использует гарантированную доставку и ShutdownBarrier.
-        let (ack, _rx) = sync_channel(1);
-        let _ = self.tx.try_send(RuntimeInput::Shutdown { ack });
+        // Drop не должен блокировать GUI, если runtime занят диском.
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.tx.try_send(RuntimeInput::Wake);
     }
 }
 
@@ -288,11 +412,14 @@ struct RuntimeState {
     instance_id: u64,
     mode: AppMode,
     recovery: RecoveryService,
+    fleet: FleetService,
     operations: OperationRegistry,
     metrics: RuntimeMetrics,
     revision: u64,
     shutting_down: bool,
+    shutdown: Option<ShutdownReport>,
     gap_pending: bool,
+    journal: Arc<Mutex<CommandJournal>>,
 }
 
 impl RuntimeState {
@@ -304,6 +431,8 @@ impl RuntimeState {
             instance_id: self.instance_id,
             mode: self.mode,
             shutting_down: self.shutting_down,
+            shutdown: self.shutdown.clone(),
+            fleet: self.fleet.snapshot(),
             recovery: self.recovery.view(),
             operations: self.operations.view(),
             metrics: self.metrics,
@@ -321,34 +450,40 @@ impl RuntimeState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_runtime(
     instance_id: u64,
     mode: AppMode,
     recovery: RecoveryService,
+    fleet: FleetService,
     snapshot_cell: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     input: Receiver<RuntimeInput>,
     events: SyncSender<ApplicationEvent>,
+    stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     done_tx: Sender<()>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    journal: Arc<Mutex<CommandJournal>>,
 ) {
     let mut runtime = RuntimeState {
         instance_id,
         mode,
         recovery,
+        fleet,
         operations: OperationRegistry::default(),
         metrics: RuntimeMetrics::default(),
         revision: 0,
         shutting_down: false,
+        shutdown: None,
         gap_pending: false,
+        journal,
     };
     let mut scheduler = Scheduler::new();
     scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
     let mut last_metrics_publish = Instant::now();
-    let mut stop = false;
 
-    while !stop {
+    while !stop.load(Ordering::SeqCst) {
         runtime.metrics.iterations = runtime.metrics.iterations.saturating_add(1);
         let now = Instant::now();
         let mut immediate = false;
@@ -357,16 +492,16 @@ fn run_runtime(
         match input.recv_timeout(timeout) {
             Ok(message) => {
                 processed += 1;
-                stop = handle_input(message, &mut runtime, &events, &wake, &snapshot_cell);
+                handle_input(message, &mut runtime, &events, &wake, &snapshot_cell, &stop);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        while !stop && processed < MAX_INPUTS_PER_ITERATION {
+        while !stop.load(Ordering::SeqCst) && processed < MAX_INPUTS_PER_ITERATION {
             match input.try_recv() {
                 Ok(message) => {
                     processed += 1;
-                    stop = handle_input(message, &mut runtime, &events, &wake, &snapshot_cell);
+                    handle_input(message, &mut runtime, &events, &wake, &snapshot_cell, &stop);
                 }
                 Err(_) => break,
             }
@@ -374,7 +509,7 @@ fn run_runtime(
         if processed == MAX_INPUTS_PER_ITERATION {
             immediate = true;
         }
-        if stop {
+        if stop.load(Ordering::SeqCst) {
             break;
         }
 
@@ -400,8 +535,12 @@ fn run_runtime(
             runtime.metrics.deadline_fires = runtime.metrics.deadline_fires.saturating_add(1);
         }
 
+        runtime.fleet.poll(Instant::now());
+
         let metrics_due = last_metrics_publish.elapsed() >= METRICS_PUBLISH_INTERVAL;
-        if runtime.recovery.take_dirty() || metrics_due {
+        let recovery_dirty = runtime.recovery.take_dirty();
+        let fleet_dirty = runtime.fleet.take_dirty();
+        if recovery_dirty || fleet_dirty || metrics_due {
             runtime.publish(&snapshot_cell);
             runtime.event(&events, &wake, ApplicationEvent::StateChanged { revision: runtime.revision });
             last_metrics_publish = Instant::now();
@@ -412,11 +551,44 @@ fn run_runtime(
     }
 
     runtime.shutting_down = true;
-    runtime.recovery.shutdown_flush();
+    let cancelled_commands = cancel_pending_commands(&input, &mut runtime);
+    let unflushed_forward_events = runtime.fleet.pending_len();
+    runtime.fleet.detach(true);
+    let flush_error = runtime.recovery.shutdown_flush().err();
+    if let Some(error) = &flush_error {
+        crate::jlog!("[Application] shutdown_flush_failed: {error}");
+    }
+    runtime.shutdown = Some(ShutdownReport {
+        flush_error,
+        cancelled_commands,
+        unflushed_forward_events,
+    });
     runtime.publish(&snapshot_cell);
     done.store(true, Ordering::SeqCst);
     let _ = done_tx.send(());
     let _ = events.try_send(ApplicationEvent::RuntimeStopped);
+    wake();
+}
+
+fn cancel_pending_commands(input: &Receiver<RuntimeInput>, runtime: &mut RuntimeState) -> usize {
+    let mut cancelled = 0usize;
+    while cancelled < MAX_CANCELLED_DRAIN {
+        match input.try_recv() {
+            Ok(RuntimeInput::Command { id, reply, .. }) => {
+                let result = CommandReply::Cancelled { command: id };
+                runtime
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .record(id, result.clone());
+                let _ = reply.send(result);
+                cancelled = cancelled.saturating_add(1);
+            }
+            Ok(RuntimeInput::Observation(_)) | Ok(RuntimeInput::Wake) => {}
+            Err(_) => break,
+        }
+    }
+    cancelled
 }
 
 fn handle_input(
@@ -425,11 +597,27 @@ fn handle_input(
     events: &SyncSender<ApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     snapshot_cell: &Arc<RwLock<Arc<ApplicationSnapshot>>>,
-) -> bool {
+    stop: &AtomicBool,
+) {
     match message {
         RuntimeInput::Command { id, command, reply } => {
+            if stop.load(Ordering::SeqCst) {
+                let result = CommandReply::Cancelled { command: id };
+                runtime
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .record(id, result.clone());
+                let _ = reply.send(result);
+                return;
+            }
             runtime.metrics.commands = runtime.metrics.commands.saturating_add(1);
             let result = handle_command(command, runtime, events, wake);
+            runtime
+                .journal
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .record(id, result.clone());
             if let CommandReply::Rejected(error) = &result {
                 runtime.event(
                     events,
@@ -443,25 +631,20 @@ fn handle_input(
             }
             // Команда, меняющая состояние, публикует snapshot до ответа: GUI
             // получает согласованный результат, а не прошлую ревизию.
-            if runtime.recovery.take_dirty() {
+            let recovery_dirty = runtime.recovery.take_dirty();
+            let fleet_dirty = runtime.fleet.take_dirty();
+            if recovery_dirty || fleet_dirty {
                 runtime.publish(snapshot_cell);
                 let revision = runtime.revision;
                 runtime.event(events, wake, ApplicationEvent::StateChanged { revision });
             }
             let _ = reply.send(result);
-            false
         }
         RuntimeInput::Observation(observation) => {
             runtime.metrics.observations = runtime.metrics.observations.saturating_add(1);
             runtime.recovery.observe(observation);
-            false
         }
-        RuntimeInput::Shutdown { ack } => {
-            runtime.shutting_down = true;
-            let _ = ack.send(());
-            let _ = snapshot_cell;
-            true
-        }
+        RuntimeInput::Wake => {}
     }
 }
 
@@ -472,17 +655,51 @@ fn handle_command(
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> CommandReply {
     match command {
+        AppCommand::Fleet(command) => match command {
+            FleetCommand::Attach { receiver, handle, reset } => {
+                match runtime.fleet.attach(receiver, handle, reset) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => CommandReply::Rejected(AppError::rejected_fleet(error)),
+                }
+            }
+            FleetCommand::Detach { clear } => {
+                runtime.fleet.detach(clear);
+                CommandReply::Accepted { operation: None }
+            }
+            FleetCommand::Reset => {
+                runtime.fleet.detach(true);
+                CommandReply::Accepted { operation: None }
+            }
+            FleetCommand::ForgetAgent(agent_id) => {
+                runtime.fleet.forget(&agent_id);
+                CommandReply::Accepted { operation: None }
+            }
+            FleetCommand::RenameAgent { agent_id, name } => {
+                runtime.fleet.rename(&agent_id, &name);
+                CommandReply::Accepted { operation: None }
+            }
+        },
+        #[cfg(debug_assertions)]
+        AppCommand::DiagnosticHold(duration) => {
+            // Только диагностика probe: имитирует занятый runtime, чтобы
+            // проверить `Pending` и последующее определение результата.
+            std::thread::sleep(duration);
+            CommandReply::Accepted { operation: None }
+        }
         AppCommand::Recovery(command) => match command {
             RecoveryCommand::Reload => {
                 runtime.recovery.reload_for_command();
                 CommandReply::Accepted { operation: None }
             }
             RecoveryCommand::SaveCritical { saved, active } => {
-                let operation = runtime.operations.begin(
+                let operation = match runtime.operations.begin(
                     runtime.instance_id,
                     "recovery_save",
                     "сохранение состояния мероприятия",
-                );
+                ) {
+                    Ok(operation) => operation,
+                    Err(error) => return CommandReply::Rejected(AppError::operation_limit(error)),
+                };
                 let result = runtime.recovery.save_critical(saved.as_deref(), active);
                 let outcome = if result.is_ok() {
                     OperationOutcome::Completed

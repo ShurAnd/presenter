@@ -310,66 +310,12 @@ impl App {
         if self.fleet.controller.closing.is_empty() && self.fleet.controller.status == "остановка сервера…" {
             self.fleet.controller.status = "сервер остановлен".into();
         }
-        // Отдельная очередь подтверждений не зависит от переполнения общего
-        // канала событий: результат принятой операции всегда доходит до GUI.
-        let ready: Vec<fleet::controller::ControlResultRecord> = self
-            .fleet
-            .controller
-            .handle
-            .as_ref()
-            .map(|h| h.drain_control_results())
-            .unwrap_or_default();
-        for r in ready {
-            jlog!(
-                "[FleetController] CONTROL_RESULT op={} action={} agent={} ok={}",
-                r.op_id,
-                r.action,
-                r.agent_id,
-                r.ok
-            );
-            self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
-        }
-        let mut n = 0;
+        // Прикладной runtime — единственный потребитель authoritative Fleet
+        // receiver. GUI получает ограниченный поток событий и read-only registry.
         let mut spawn_after_events = 0usize;
-        while n < 128 {
-            let ev = self.fleet.controller.rx.as_ref().and_then(|r| r.try_recv().ok());
-            let Some(ev) = ev else { break };
-            n += 1;
-            match ev {
-                FleetEvent::ServerStarted { address } => {
-                    self.fleet.controller.status = "сервер работает".into();
-                    self.fleet.controller.address = address;
-                    if self.fleet.controller.lab_pending_spawn > 0 {
-                        spawn_after_events = std::mem::take(&mut self.fleet.controller.lab_pending_spawn);
-                    }
-                }
-                FleetEvent::ServerError { message } => {
-                    self.fleet.controller.status = format!("ошибка: {message}");
-                    self.fleet.registry.mark_all_offline("сервер недоступен");
-                    self.fleet.controller.control_pending.clear();
-                    self.fleet.controller.pending_presentations.clear();
-                    self.fleet.controller.chairman_states.clear();
-                    self.fleet.controller.chairman_deliveries.clear();
-                    self.show_control.revoke_sessions();
-                    self.fleet.controller.handle = None;
-                    self.fleet.controller.rx = None;
-                }
-                FleetEvent::ServerStopped => {
-                    self.fleet.controller.status = "сервер остановлен".into();
-                    self.fleet.registry.mark_all_offline("сервер остановлен");
-                    self.fleet.controller.control_pending.clear();
-                    self.fleet.controller.pending_presentations.clear();
-                    self.fleet.controller.chairman_states.clear();
-                    self.fleet.controller.chairman_deliveries.clear();
-                    self.show_control.revoke_sessions();
-                    self.fleet.controller.handle = None;
-                    self.fleet.controller.rx = None;
-                }
-                FleetEvent::AgentUpsert(rec) => {
-                    let was_online = self.fleet.registry.get(&rec.agent_id).is_some_and(|old| {
-                        old.state == AgentConnectionState::Online
-                            && old.session_id == rec.session_id
-                    });
+        for forward in self.application.drain_fleet_events(128) {
+            let ev = match forward {
+                crate::application::fleet::FleetForward::AgentUpsert { record: rec, was_online } => {
                     if self.fleet.controller.chairman_states.get(&rec.agent_id).is_some_and(|(session, _)| *session != rec.session_id) {
                         self.fleet.controller.chairman_states.remove(&rec.agent_id);
                     }
@@ -419,17 +365,57 @@ impl App {
                         rec.state == AgentConnectionState::Online,
                         rec.capabilities.supports_scene_control(),
                     );
-                    self.fleet.registry.upsert(rec);
                     if online && !was_online && scene_capable {
                         self.scene_reconcile_agent(&agent_id, session_id);
                     }
+                    continue;
+                }
+                crate::application::fleet::FleetForward::Event(ev) => ev,
+            };
+            match ev {
+                // Runtime всегда присылает AgentUpsert обёрнутым с was_online;
+                // raw-вариант оставлен для исчерпывающего match.
+                FleetEvent::AgentUpsert(_) => {}
+                FleetEvent::ServerStarted { address } => {
+                    self.fleet.controller.status = "сервер работает".into();
+                    self.fleet.controller.address = address;
+                    if self.fleet.controller.lab_pending_spawn > 0 {
+                        spawn_after_events = std::mem::take(&mut self.fleet.controller.lab_pending_spawn);
+                    }
+                }
+                FleetEvent::ServerError { message } => {
+                    self.fleet.controller.status = format!("ошибка: {message}");
+                    self.fleet.controller.control_pending.clear();
+                    self.fleet.controller.pending_presentations.clear();
+                    self.fleet.controller.chairman_states.clear();
+                    self.fleet.controller.chairman_deliveries.clear();
+                    self.show_control.revoke_sessions();
+                    self.fleet.controller.handle = None;
+                    let _ = self.application.submit(
+                        crate::application::commands::AppCommand::Fleet(
+                            crate::application::commands::FleetCommand::Detach { clear: true },
+                        ),
+                    );
+                }
+                FleetEvent::ServerStopped => {
+                    self.fleet.controller.status = "сервер остановлен".into();
+                    self.fleet.controller.control_pending.clear();
+                    self.fleet.controller.pending_presentations.clear();
+                    self.fleet.controller.chairman_states.clear();
+                    self.fleet.controller.chairman_deliveries.clear();
+                    self.show_control.revoke_sessions();
+                    self.fleet.controller.handle = None;
+                    let _ = self.application.submit(
+                        crate::application::commands::AppCommand::Fleet(
+                            crate::application::commands::FleetCommand::Detach { clear: true },
+                        ),
+                    );
                 }
                 FleetEvent::AgentActivity { agent_id, session_id, heartbeat } => {
+                    let _ = heartbeat;
                     self.show_control.authorize_session(&agent_id, session_id);
-                    self.fleet.registry.apply_activity(&agent_id, session_id, heartbeat);
                 }
                 FleetEvent::AgentOffline { agent_id, session_id, error } => {
-                    self.fleet.registry.offline(&agent_id, session_id, &error);
                     self.fleet.controller.control_pending.remove(&format!("disconnect:{agent_id}"));
                     if let Some(status) = self.fleet.controller.presentations.get_mut(&agent_id) {
                         status.confirmed = false;
@@ -445,15 +431,12 @@ impl App {
                     jlog!("[FleetController] REGISTRY_OFFLINE id={agent_id} session={session_id} reason={error}");
                 }
                 FleetEvent::AgentRejected { agent_id, name, address, reason, incompatible } => {
-                    // История отказов остаётся только для диагностики и журнала;
-                    // в основном списке агентов она не отображается.
-                    self.fleet.registry.note_rejection_history(&agent_id, &name, &address, &reason);
-                    let _ = incompatible;
+                    // История отказов уже записана application runtime в registry.
+                    let _ = (name, address, incompatible);
                     jlog!("[FleetController] Отклонено подключение {agent_id}: {reason}");
                 }
                 FleetEvent::AgentRemoved { agent_id } => {
                     self.show_control.remove_agent(&agent_id);
-                    self.fleet.registry.remove(&agent_id);
                     self.fleet.controller.selected.remove(&agent_id);
                     self.fleet.controller.presentations.remove(&agent_id);
                     self.fleet.controller.pending_presentations.retain(|(id, _), _| id != &agent_id);
@@ -855,7 +838,7 @@ impl App {
                             self.fleet.controller.results.retain(|id, _| known.contains(id));
                         }
                     }
-                    self.fleet.registry.apply_result(&agent_id, session_id, command_id, &text, outcome, rtt_ms);
+                    let _ = (command_id, rtt_ms);
                 }
             }
         }
@@ -871,7 +854,6 @@ impl App {
             .as_ref()
             .map(|h| (h.snapshot(), h.finished()));
         if let Some((snap, finished)) = snap {
-            self.fleet.registry.reconcile(snap.agents.into_values().collect());
             self.fleet.controller.results = snap.results;
             self.fleet.controller.presentations = snap.presentations;
             if snap.running {
@@ -885,7 +867,11 @@ impl App {
             }
             if finished {
                 self.fleet.controller.handle = None;
-                self.fleet.controller.rx = None;
+                let _ = self.application.submit(
+                    crate::application::commands::AppCommand::Fleet(
+                        crate::application::commands::FleetCommand::Detach { clear: true },
+                    ),
+                );
                 if snap.server_error.is_empty() {
                     self.fleet.controller.status = "сервер остановлен".into();
                 }
@@ -1025,7 +1011,11 @@ impl App {
                 self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
             }
         }
-        self.fleet.controller.rx = None;
+        let _ = self.application.submit(
+            crate::application::commands::AppCommand::Fleet(
+                crate::application::commands::FleetCommand::Reset,
+            ),
+        );
         if let Some(h) = self.fleet.agent.handle.take() {
             h.stop();
         }
@@ -1165,8 +1155,11 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(fleet::controller::EVENT_QUEUE);
         let c = ctx.clone();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
-        self.fleet.registry.clear();
+        let app_wake = self.application.fleet_wake();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            app_wake.wake();
+            c.request_repaint();
+        });
         self.fleet.controller.results.clear();
         self.fleet.controller.selected.clear();
         let sync = fleet::sync::Handle::start_with_limits(
@@ -1177,7 +1170,7 @@ impl App {
         let sync_tx = sync.sender();
         self.fleet.controller.sync = Some(sync);
         self.raster.reset_transport();
-        self.fleet.controller.handle = Some(fleet::controller::start_with_sync(
+        let handle = Arc::new(fleet::controller::start_with_sync(
             self.fleet.controller.cfg.clone(),
             identity,
             security,
@@ -1185,8 +1178,27 @@ impl App {
             wake,
             Some(sync_tx),
         ));
-        self.fleet.controller.rx = Some(rx);
-        self.fleet.controller.status = "запуск WSS-сервера…".into();
+        match self.application.submit(
+            crate::application::commands::AppCommand::Fleet(
+                crate::application::commands::FleetCommand::Attach {
+                    receiver: rx,
+                    handle: Some(handle.clone()),
+                    reset: true,
+                },
+            ),
+        ) {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.fleet.controller.handle = Some(handle);
+                self.fleet.controller.status = "запуск WSS-сервера…".into();
+            }
+            other => {
+                handle.stop();
+                self.fleet_sync_stop();
+                self.fleet.controller.status =
+                    format!("Fleet runtime не принял события: {other:?}");
+                return;
+            }
+        }
         // Списки Controller — источник истины; менеджер сразу получает их.
         self.fleet_last_materials.clear();
         self.fleet_publish_materials();
@@ -1197,13 +1209,18 @@ impl App {
         self.fleet_sync_stop();
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
+            // Последний дренаж терминальных control-подтверждений до detach;
+            // обычный поток обрабатывает runtime.
             for r in h.drain_control_results() {
                 self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
             }
             self.fleet.controller.closing.push(h);
         }
-        self.fleet.controller.rx = None;
-        self.fleet.registry.clear();
+        let _ = self.application.submit(
+            crate::application::commands::AppCommand::Fleet(
+                crate::application::commands::FleetCommand::Detach { clear: true },
+            ),
+        );
         self.fleet.controller.status = "остановка сервера…".into();
         jlog!("[FleetController] Оператор остановил сервер");
     }
@@ -1489,6 +1506,16 @@ impl App {
             crate::application::commands::RecoveryCommand::SaveCritical { saved, active },
         )) {
             crate::application::commands::CommandReply::Saved(result) => result,
+            crate::application::commands::CommandReply::Pending { command } => {
+                jlog!(
+                    "[Application] SaveCritical pending command={} result will be checked by id",
+                    command.0
+                );
+                Err("запись состояния не подтверждена за отведённое время; Open/Close отменён".into())
+            }
+            crate::application::commands::CommandReply::Cancelled { command } => {
+                Err(format!("команда #{} отменена shutdown", command.0))
+            }
             crate::application::commands::CommandReply::Rejected(error) => Err(error.message),
             other => Err(format!("неожиданный ответ runtime: {other:?}")),
         }
@@ -5464,7 +5491,19 @@ impl App {
                             }
                             let result = match &self.fleet.controller.handle {
                                 Some(h) => h.remove(id.clone()),
-                                None => store.delete_device(&id).map(|_| self.fleet.registry.remove(&id)),
+                                None => {
+                                    let result = store.delete_device(&id);
+                                    if result.is_ok() {
+                                        let _ = self.application.submit(
+                                            crate::application::commands::AppCommand::Fleet(
+                                                crate::application::commands::FleetCommand::ForgetAgent(
+                                                    id.clone(),
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    result
+                                }
                             };
                             self.fleet.controller.security_message = match result {
                                 Ok(()) if via_server => "Удаление выполняется…".into(),
@@ -5487,7 +5526,20 @@ impl App {
                             }
                             let result = match &self.fleet.controller.handle {
                                 Some(h) => h.rename(id.clone(), name.clone()),
-                                None => store.rename_device(&id, &name).map(|_| self.fleet.registry.rename(&id, &name)),
+                                None => match store.rename_device(&id, &name) {
+                                    Ok(_) => {
+                                        let _ = self.application.submit(
+                                            crate::application::commands::AppCommand::Fleet(
+                                                crate::application::commands::FleetCommand::RenameAgent {
+                                                    agent_id: id.clone(),
+                                                    name: name.clone(),
+                                                },
+                                            ),
+                                        );
+                                        Ok(())
+                                    }
+                                    Err(error) => Err(error),
+                                },
                             };
                             match result {
                                 Ok(()) => {
@@ -5517,9 +5569,20 @@ impl App {
                             }
                             let result = match &self.fleet.controller.handle {
                                 Some(h) => h.reset_name(id.clone()),
-                                None => store
-                                    .reset_device_name(&id)
-                                    .map(|s| self.fleet.registry.rename(&id, &s.name)),
+                                None => match store.reset_device_name(&id) {
+                                    Ok(summary) => {
+                                        let _ = self.application.submit(
+                                            crate::application::commands::AppCommand::Fleet(
+                                                crate::application::commands::FleetCommand::RenameAgent {
+                                                    agent_id: id.clone(),
+                                                    name: summary.name,
+                                                },
+                                            ),
+                                        );
+                                        Ok(())
+                                    }
+                                    Err(error) => Err(error),
+                                },
                             };
                             match result {
                                 Ok(()) => {

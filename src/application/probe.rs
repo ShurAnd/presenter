@@ -14,7 +14,7 @@ use crate::fleet::recovery::{
 use crate::fleet::AppMode;
 use crate::material::{DisplayMode, MaterialKind};
 
-use super::commands::{AppCommand, CommandReply, RecoveryCommand};
+use super::commands::{AppCommand, CommandReply, FleetCommand, RecoveryCommand};
 use super::runtime::ApplicationHandle;
 
 pub(crate) fn run() -> Result<String, String> {
@@ -74,6 +74,19 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         other => return Err(format!("Flush: неожиданный ответ {other:?}")),
     }
 
+    // Асинхронная постановка команды и подтверждение через CommandJournal.
+    let async_id = handle
+        .try_submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(false)))
+        .map_err(|error| format!("try_submit: {error:?}"))?;
+    if !wait_until(Duration::from_secs(1), || {
+        matches!(
+            handle.command_result(async_id),
+            Some(CommandReply::Accepted { .. })
+        )
+    }) {
+        return Err("try_submit не подтвердил результат команды".into());
+    }
+
     // Сроки исполняет поток runtime. Небольшое ожидание здесь — часть
     // диагностического прогона, а не рабочая задержка показа.
     std::thread::sleep(Duration::from_millis(300));
@@ -88,25 +101,215 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         return Err("snapshot не публиковался".into());
     }
 
-    let done = handle.done_flag();
+    // Fleet transport ingress: production runtime принимает настоящий
+    // sync_channel событий, владеет registry и публикует read-only snapshot.
+    {
+        let (event_tx, event_rx) = std::sync::mpsc::sync_channel(16);
+        match handle.submit(AppCommand::Fleet(FleetCommand::Attach {
+            receiver: event_rx,
+            handle: None,
+            reset: true,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Fleet Attach: неожиданный ответ {other:?}")),
+        }
+        let wake = handle.fleet_wake();
+        event_tx
+            .send(crate::fleet::FleetEvent::ServerStarted {
+                address: "127.0.0.1:1".into(),
+            })
+            .map_err(|error| format!("probe fleet server send: {error}"))?;
+        wake.wake();
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            snapshot.fleet.server_running && snapshot.fleet.server_address == "127.0.0.1:1"
+        }) {
+            return Err("Fleet ServerStarted не отразился в snapshot".into());
+        }
+        let mut record = crate::fleet::registry::AgentRecord::new("probe-agent", "Probe Agent");
+        record.state = crate::fleet::registry::AgentConnectionState::Online;
+        record.session_id = 42;
+        record.capabilities.slide_sync = true;
+        record.capabilities.remote_show = true;
+        event_tx
+            .send(crate::fleet::FleetEvent::AgentUpsert(record.clone()))
+            .map_err(|error| format!("probe fleet upsert send: {error}"))?;
+        wake.wake();
+        if !wait_until(Duration::from_secs(2), || {
+            handle.snapshot().fleet.registry.get("probe-agent").is_some_and(|agent| {
+                agent.state == crate::fleet::registry::AgentConnectionState::Online
+                    && agent.session_id == 42
+                    && agent.capabilities.slide_sync
+            })
+        }) {
+            return Err("Fleet AgentUpsert не попал в application registry".into());
+        }
+
+        // Новая сессия 43; запоздалый offline старой сессии 42 не должен
+        // перевести агент в Offline.
+        let mut newer = record.clone();
+        newer.session_id = 43;
+        event_tx
+            .send(crate::fleet::FleetEvent::AgentUpsert(newer))
+            .map_err(|error| format!("probe fleet reconnect send: {error}"))?;
+        event_tx
+            .send(crate::fleet::FleetEvent::AgentOffline {
+                agent_id: "probe-agent".into(),
+                session_id: 42,
+                error: "stale".into(),
+            })
+            .map_err(|error| format!("probe fleet stale offline send: {error}"))?;
+        wake.wake();
+        if !wait_until(Duration::from_secs(2), || {
+            handle.snapshot().fleet.registry.get("probe-agent").is_some_and(|agent| {
+                agent.state == crate::fleet::registry::AgentConnectionState::Online
+                    && agent.session_id == 43
+            })
+        }) {
+            return Err("устаревший AgentOffline изменил новую сессию registry".into());
+        }
+
+        event_tx
+            .send(crate::fleet::FleetEvent::AgentOffline {
+                agent_id: "probe-agent".into(),
+                session_id: 43,
+                error: "probe".into(),
+            })
+            .map_err(|error| format!("probe fleet offline send: {error}"))?;
+        wake.wake();
+        if !wait_until(Duration::from_secs(2), || {
+            handle.snapshot().fleet.registry.get("probe-agent").is_some_and(|agent| {
+                agent.state == crate::fleet::registry::AgentConnectionState::Offline
+                    && agent.session_id == 0
+            })
+        }) {
+            return Err("актуальный AgentOffline не применился к registry".into());
+        }
+
+        let forwarded = handle.drain_fleet_events(16);
+        if !forwarded.iter().any(|event| {
+            matches!(
+                event,
+                crate::application::fleet::FleetForward::AgentUpsert { .. }
+            )
+        }) {
+            return Err("GUI не получил FleetForward::AgentUpsert".into());
+        }
+
+        event_tx
+            .send(crate::fleet::FleetEvent::AgentRemoved { agent_id: "probe-agent".into() })
+            .map_err(|error| format!("probe fleet remove send: {error}"))?;
+        wake.wake();
+        if !wait_until(Duration::from_secs(2), || {
+            handle.snapshot().fleet.registry.get("probe-agent").is_none()
+        }) {
+            return Err("AgentRemoved не удалил запись из registry".into());
+        }
+        match handle.submit(AppCommand::Fleet(FleetCommand::Detach { clear: true })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Fleet Detach: неожиданный ответ {other:?}")),
+        }
+        if handle.snapshot().fleet.attached {
+            return Err("Fleet receiver остался привязан после Detach".into());
+        }
+    }
+
+    // Pending не должен выдаваться за отказ: команда остаётся в очереди, а
+    // поздний результат находится по CommandId.
+    #[cfg(debug_assertions)]
+    {
+        let started = Instant::now();
+        let reply = handle.submit(AppCommand::DiagnosticHold(Duration::from_millis(6_000)));
+        if started.elapsed() < Duration::from_secs(4) {
+            return Err("DiagnosticHold не удержал runtime достаточно долго".into());
+        }
+        let command = match reply {
+            CommandReply::Pending { command } => command,
+            other => return Err(format!("timeout команды вернул не Pending: {other:?}")),
+        };
+        std::thread::sleep(Duration::from_millis(1_500));
+        match handle.command_result(command) {
+            Some(CommandReply::Accepted { .. }) => {}
+            other => return Err(format!("результат принятой команды не найден: {other:?}")),
+        }
+    }
+
+    // Заполнение очереди и shutdown при занятом runtime. Stop flag должен
+    // остановить цикл без блокировки GUI; queued-команды получают Cancelled.
+    #[cfg(debug_assertions)]
+    {
+        let _ = handle.try_submit(AppCommand::DiagnosticHold(Duration::from_millis(500)));
+        let mut accepted = 0usize;
+        let mut busy = 0usize;
+        for index in 0..400usize {
+            match handle.try_submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(index % 2 == 0))) {
+                Ok(_) => accepted += 1,
+                Err(error) if error.code == "runtime_busy" => busy += 1,
+                Err(error) => return Err(format!("неожиданная ошибка очереди: {error:?}")),
+            }
+        }
+        if accepted == 0 || busy == 0 {
+            return Err(format!(
+                "очередь команд не переполнилась: accepted={accepted} busy={busy}"
+            ));
+        }
+        let started = Instant::now();
+        handle.request_shutdown();
+        if started.elapsed() > Duration::from_millis(100) {
+            return Err("request_shutdown заблокировал GUI".into());
+        }
+    }
+    #[cfg(not(debug_assertions))]
     handle.request_shutdown();
-    let deadline = Instant::now() + Duration::from_secs(2);
+
+    let done = handle.done_flag();
+    let deadline = Instant::now() + Duration::from_secs(4);
     while !done.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     if !done.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("runtime не подтвердил остановку".into());
     }
+    let final_snapshot = handle.snapshot();
+    let report = final_snapshot
+        .shutdown
+        .clone()
+        .ok_or_else(|| "ShutdownReport не опубликован".to_string())?;
+    if let Some(error) = &report.flush_error {
+        return Err(format!("финальная recovery-запись завершилась ошибкой: {error}"));
+    }
+    #[cfg(debug_assertions)]
+    if report.cancelled_commands == 0 {
+        return Err("queued-команды не были отменены при shutdown".into());
+    }
+    if !matches!(
+        handle.submit(AppCommand::Recovery(RecoveryCommand::CancelPending)),
+        CommandReply::Rejected(_)
+    ) {
+        return Err("после shutdown runtime принял новую команду".into());
+    }
 
     Ok(format!(
-        "APPLICATION_PROBE OK instance={} revision={} commands={} deadlines={} snapshots={} state_removed={}",
+        "APPLICATION_PROBE OK instance={} revision={} commands={} deadlines={} snapshots={} cancelled={} state_removed={}",
         handle.instance_id(),
-        snapshot.revision,
-        snapshot.metrics.commands,
-        snapshot.metrics.deadline_fires,
-        snapshot.metrics.snapshots,
+        final_snapshot.revision,
+        final_snapshot.metrics.commands,
+        final_snapshot.metrics.deadline_fires,
+        final_snapshot.metrics.snapshots,
+        report.cancelled_commands,
         !state_path.exists()
     ))
+}
+
+fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    predicate()
 }
 
 fn probe_state() -> SavedActiveShow {

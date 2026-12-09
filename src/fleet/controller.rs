@@ -632,11 +632,18 @@ impl ControllerHandle {
     /// Забрать все готовые подтверждения управляющих операций. Отдельная
     /// очередь не зависит от переполнения `FleetEvent`.
     pub fn drain_control_results(&self) -> Vec<ControlResultRecord> {
+        self.drain_control_results_limit(usize::MAX)
+    }
+
+    /// Дренаж не более `limit` записей. Нужен application runtime, чтобы не
+    /// вынимать из очереди больше, чем помещается в его bounded backlog.
+    pub fn drain_control_results_limit(&self, limit: usize) -> Vec<ControlResultRecord> {
         let mut q = self
             .control_results
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        q.drain(..).collect()
+        let count = limit.min(q.len());
+        q.drain(..count).collect()
     }
 
     /// Обновить политику приёма новых устройств без перезапуска сервера.

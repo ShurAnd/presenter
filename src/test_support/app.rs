@@ -1,5 +1,14 @@
 use crate::*;
 
+#[cfg(test)]
+impl App {
+    /// Управляемая тестовая мутация read-only registry snapshot. В production
+    /// registry принадлежит application runtime и через этот путь недоступен.
+    pub(crate) fn test_registry_mut(&mut self) -> &mut fleet::AgentRegistry {
+        std::sync::Arc::make_mut(&mut self.fleet.registry)
+    }
+}
+
 /// Тестовый App: без окна, PowerPoint, сети и — с 3.1 — с выключенной ВКС.
 pub(crate) fn test_app() -> App {
     let cfg = Config { pdf_engine: "hayro".into(), ..Config::default() };

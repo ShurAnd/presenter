@@ -96,7 +96,7 @@ pub struct Rejection {
     pub at: Instant,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AgentRegistry {
     agents: Vec<AgentRecord>,
     rejections: Vec<Rejection>,

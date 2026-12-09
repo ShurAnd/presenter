@@ -72,10 +72,11 @@ impl AppMode {
 /// Оперативное состояние управляющего сервера (соединения в JSON не пишутся).
 pub struct ControllerUi {
     pub cfg: ControllerSettings,
-    pub handle: Option<ControllerHandle>,
-    pub rx: Option<Receiver<FleetEvent>>,
+    /// Thread-safe service handle. Application runtime получает его Arc-копию
+    /// для reconcile/control results; владельцем registry остаётся runtime.
+    pub handle: Option<Arc<ControllerHandle>>,
     /// Остановленные серверы, ещё освобождающие порт.
-    pub closing: Vec<ControllerHandle>,
+    pub closing: Vec<Arc<ControllerHandle>>,
     pub status: String,
     pub address: String,
     pub selected: HashSet<String>,
@@ -161,7 +162,6 @@ impl Default for ControllerUi {
         Self {
             cfg: ControllerSettings::default(),
             handle: None,
-            rx: None,
             closing: Vec::new(),
             status: "сервер не запущен".into(),
             address: String::new(),
@@ -240,7 +240,9 @@ pub struct FleetState {
     pub cfg_path: Option<PathBuf>,
     pub controller: ControllerUi,
     pub agent: AgentUi,
-    pub registry: AgentRegistry,
+    /// Read-only snapshot, публикуемый application runtime. GUI не изменяет
+    /// registry; источник истины — `application::fleet::FleetService`.
+    pub registry: Arc<AgentRegistry>,
 }
 
 impl FleetState {
@@ -256,7 +258,7 @@ impl FleetState {
             agent: AgentUi { cfg: agent_cfg, ..Default::default() },
             cfg,
             cfg_path,
-            registry: AgentRegistry::default(),
+            registry: Arc::new(AgentRegistry::default()),
         }
     }
 

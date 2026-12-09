@@ -449,7 +449,7 @@ use super::*;
         record.capabilities.video = true;
         record.capabilities.video_show = true;
         record.capabilities.file_transfer = true;
-        app.fleet.registry.upsert(record);
+        app.test_registry_mut().upsert(record);
         let mut snapshot = Snapshot::default();
         let mut agents = HashMap::new();
         agents.insert("agent-a".into(), MaterialAgentStatus { ready: true, ..Default::default() });

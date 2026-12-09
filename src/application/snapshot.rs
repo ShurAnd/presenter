@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::fleet::AppMode;
 use crate::fleet::recovery::SavedActiveShow;
 
+use super::fleet::FleetSnapshot;
 use super::operations::OperationView;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,24 +57,42 @@ impl Default for RecoveryView {
     }
 }
 
+/// Итог остановки runtime. Ошибка финальной recovery-записи не скрывается и
+/// не превращается в подтверждённую остановку.
+#[derive(Clone, Debug)]
+pub(crate) struct ShutdownReport {
+    pub(crate) flush_error: Option<String>,
+    pub(crate) cancelled_commands: usize,
+    pub(crate) unflushed_forward_events: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ApplicationSnapshot {
     pub(crate) revision: u64,
     pub(crate) instance_id: u64,
     pub(crate) mode: AppMode,
     pub(crate) shutting_down: bool,
+    pub(crate) shutdown: Option<ShutdownReport>,
+    pub(crate) fleet: FleetSnapshot,
     pub(crate) recovery: RecoveryView,
     pub(crate) operations: Vec<OperationView>,
     pub(crate) metrics: RuntimeMetrics,
 }
 
 impl ApplicationSnapshot {
-    pub(crate) fn initial(instance_id: u64, mode: AppMode, recovery: RecoveryView) -> Self {
+    pub(crate) fn initial(
+        instance_id: u64,
+        mode: AppMode,
+        fleet: FleetSnapshot,
+        recovery: RecoveryView,
+    ) -> Self {
         Self {
             revision: 0,
             instance_id,
             mode,
             shutting_down: false,
+            shutdown: None,
+            fleet,
             recovery,
             operations: Vec::new(),
             metrics: RuntimeMetrics::default(),

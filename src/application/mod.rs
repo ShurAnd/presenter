@@ -10,6 +10,7 @@
 
 pub(crate) mod commands;
 pub(crate) mod events;
+pub(crate) mod fleet;
 pub(crate) mod legacy;
 pub(crate) mod operations;
 pub(crate) mod probe;

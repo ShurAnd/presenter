@@ -54,7 +54,7 @@ fn local_list_survives_without_old_network_and_reloads() {
 #[test]
 fn rejection_history_is_not_rendered_in_agent_list() {
     let mut a = test_app();
-    a.fleet.registry.note_rejection_history(
+    a.test_registry_mut().note_rejection_history(
         "dup",
         "Планшет",
         "127.0.0.1:1",
@@ -162,7 +162,7 @@ fn list_double_click_without_selected_devices_does_not_open_local_show() {
     let mut app = test_app();
     let mut agent = fleet::registry::AgentRecord::new("agent-a", "Agent A");
     agent.state = fleet::registry::AgentConnectionState::Online;
-    app.fleet.registry.upsert(agent);
+    app.test_registry_mut().upsert(agent);
     app.session.items.push(pdf_item(41, 5));
     app.launch_material_from_list(41);
     assert!(
