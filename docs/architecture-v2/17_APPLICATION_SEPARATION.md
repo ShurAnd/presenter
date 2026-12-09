@@ -175,16 +175,17 @@ Probe пишет только во временный каталог, не ис�
 Порядок для Controller:
 
 1. `begin_shutdown_controller` запрещает новые действия и запускает остановку
-   preview/thumbnail/operator/Vinteo/Fleet.
-2. `fleet_recovery_flush` отправляет финальный `Flush` в runtime и ждёт
-   подтверждения записи.
-3. `application.request_shutdown()` ставит `Shutdown` в очередь;
-   `barrier.add_flag("ApplicationRuntime", done_flag)`.
-4. Runtime завершает цикл, делает `shutdown_flush`, публикует финальный
+   preview/thumbnail/operator/Vinteo/Fleet; `fleet_recovery_flush` отправляет
+   финальный `Flush` в runtime и ждёт подтверждения записи.
+2. После остановки Fleet/движков `application.request_shutdown()` ставит
+   `Shutdown` в очередь; `barrier.add_flag("ApplicationRuntime", done_flag)`.
+   Runtime останавливается последним, чтобы поздние события закрытия уже не
+   меняли восстановимое состояние.
+3. Runtime завершает цикл, делает `shutdown_flush`, публикует финальный
    snapshot, ставит `done` и только затем поток выходит.
-5. Барьер считает runtime завершённым только по `done`. Timeout не является
+4. Барьер считает runtime завершённым только по `done`. Timeout не является
    подтверждением и не разрешает новый runtime.
-6. Синхронная ветка `shutdown_controller` вызывает `shutdown_blocking`, который
+5. Синхронная ветка `shutdown_controller` вызывает `shutdown_blocking`, который
    ждёт `done` (не более 8 с) и join; timeout считается FAIL, а не успехом.
 
 `Drop` runtime использует неблокирующую доставку `Shutdown`, чтобы не

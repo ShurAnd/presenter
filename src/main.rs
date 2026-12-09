@@ -1600,10 +1600,6 @@ impl App {
 
         let t = Instant::now();
         self.fleet_recovery_flush();
-        // Runtime подтверждает выход отдельным флагом после финальной записи;
-        // timeout в барьере не считается завершением.
-        self.application.request_shutdown();
-        barrier.add_flag("ApplicationRuntime", self.application.done_flag());
         self.close_show();
         jlog!("[Shutdown] Show elapsed={}ms", t.elapsed().as_millis());
 
@@ -1657,6 +1653,12 @@ impl App {
         }
         jlog!("[Shutdown] Fleet posted elapsed={}ms", t.elapsed().as_millis());
 
+        // Runtime останавливается последним среди подсистем: поздние события
+        // закрытия уже не могут изменить восстановимое состояние. Подтверждение
+        // приходит только после финальной записи.
+        self.application.request_shutdown();
+        barrier.add_flag("ApplicationRuntime", self.application.done_flag());
+
         let t = Instant::now();
         if let Some(done) = self.render.engine.stop_async() {
             barrier.add_done("Renderer", done);
@@ -1700,9 +1702,6 @@ impl App {
         }
         self.offline.pending = None;
         self.fleet_recovery_flush();
-        // Синхронная ветка выхода ждёт фактического подтверждения runtime, а
-        // не только отправки запроса.
-        self.application.shutdown_blocking();
         self.close_show();
         self.act(Cmd::AudioStop);
         // PowerPoint закрываем до выхода: скрытый процесс не должен остаться с файлом.
@@ -1721,6 +1720,9 @@ impl App {
         }
         jlog!("[FleetLab] FLEET_LAB_CLOSE_ALL");
         self.fleet_stop_all();
+        // Синхронная ветка выхода ждёт фактического подтверждения runtime, а
+        // не только отправки запроса. Runtime останавливается последним.
+        self.application.shutdown_blocking();
         self.save_cfg();
         self.save_list();
         // События Esc старого Controller больше не должны попадать в новый режим.
