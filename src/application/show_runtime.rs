@@ -191,7 +191,11 @@ impl ShowRuntime {
                 file: material.clone(),
                 display_mode: mode,
                 slide: (mode == DisplayMode::Raster).then_some(1),
-                total_slides: self.service.snapshot().total_slides,
+                total_slides: self
+                    .recovery_hint
+                    .as_ref()
+                    .and_then(|hint| hint.total_slides)
+                    .or_else(|| self.service.snapshot().total_slides),
             };
             let mut plan = NavigationPlan::default();
             plan.open.push(command);
