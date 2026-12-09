@@ -255,6 +255,69 @@ Release probe: `revision=61 commands=55 deadlines=13 snapshots=61 cancelled=0`.
 Подробности и итоговые артефакты — в отчёте FIX и
 [19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
 
+## 0.10. FIX №5.4.2 — capabilities при создании группы
+
+Исходный HEAD: `76d95c22e5f9a4dda4431c8347a1cf2511b41c71` (код `8c87327`).
+
+### Причина
+
+`ShowRuntime::start` вызывал `start_with_modes` и `authorize_session`, но не
+применял расширенные capabilities из авторитетного `AgentRegistry`.
+`authorize_registry` с нужным набором обновлений существовал только для
+Restore. Поэтому новый `Participant` сохранял безопасные значения по умолчанию
+(`chairman_video`, `video_seek`, `animation_sync`, `absolute_click`,
+`native_action`, `embedded_media` = false) до следующего `AgentUpsert`.
+Отсюда отказ группового Seek, слайдовый fallback вместо NativeAction и потеря
+шага анимации.
+
+### Исправление
+
+Выделен единый `ShowRuntime::apply_agent_capabilities`; `authorize_registry`
+переиспользует его. При обычном Start capabilities применяются после создания
+участников и до durable recovery save, публикации ShowSnapshot и dispatch.
+Применяются только реальные значения `supports_*` для записи registry, которая
+одновременно `Online` и имеет тот же `session_id`, что и `ParticipantSeed`.
+Устаревшая сессия, Offline-запись, отсутствующая запись и действительно
+несовместимый Agent сохраняют прежний fallback. Повторный Start без
+переподключения не сбрасывает capabilities, пока актуальная запись registry
+доступна. Добавлены `SHOW_PARTICIPANT_CAPABILITIES` (один раз на участника при
+Start) и `SHOW_CAPABILITIES_SKIPPED` с конкретной причиной.
+
+Для Pending `LocalOperatorClick` `operator_runtime_follow_group` теперь явно не
+применяет старый target того же group/material до terminal result. Chairman,
+Restore и смена группы/материала не блокируются; искусственных задержек нет.
+
+### Диагностика
+
+Application probe использует production `ShowRuntime` и настоящий registry:
+полный набор capabilities до Start, значения в ShowSnapshot, animation-step
+Next, прямой `NativeAction::Next`, повторный Start без reconnect, устаревший
+`session_id`, несовместимый Agent, Native/Raster и групповой
+`VideoControl::Seek` после подтверждённого `Ready`. Debug probe:
+`revision=78 commands=64 deadlines=31 snapshots=78 cancelled=256
+state_removed=true`. Release probe: `revision=72 commands=60 deadlines=15
+snapshots=72 cancelled=0 state_removed=true`. Probe не является физической
+приёмкой PowerPoint.
+
+### libmpv / MFPlay
+
+Встроенный ZIP проверен: DLL `120 797 184` байта, SHA-256
+`d2d081547efea8a1530f4ba0bf58a0d72069b25c40d8b2a7071cea5aa82381c6`
+совпадает с константой; рабочий кэш Controller также проходит проверку.
+Ошибка Agent `corrupt deflate stream` не воспроизведена. Такая ошибка возникает
+при чтении уже повреждённых байтов встроенного архива (например, усечённого
+EXE), а не из-за корректного cache-файла: валидный кэш проверяется по SHA-256
+до распаковки и не удаляется. Распаковка усилена: временный файл проверяется по
+размеру и SHA-256 до atomic rename, а при ошибке copy удаляется. Движок и
+зависимость libmpv не менялись. Fallback на MFPlay сохранён; его Seek использует
+`SetPosition`, но фактическая перемотка MFPlay требует отдельной физической
+проверки.
+
+Release EXE FIX: `target/release/presentator.exe`, **83 219 456 байт**,
+SHA-256 `8A8EAB87264DDA69BB09D1C3CFA5E36C1B2BE3AA888E3127DF6A4B84BFF04440`.
+Итоговый HEAD кода FIX: `b9a592c`. Физическая приёмка анимаций, NativeAction,
+Seek и MFPlay — **PENDING**; протокол Fleet 4 и форматы не изменялись.
+
 ## 1. Что изменено в 5.3.3
 
 > Исторический раздел 5.3.3. Актуальное состояние пакета 5.3.4 — в разделе 0.
