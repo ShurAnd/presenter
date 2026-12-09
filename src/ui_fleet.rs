@@ -1900,6 +1900,11 @@ impl App {
                 );
                 false
             }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status =
+                    "Запуск принят runtime; подтверждение выполнения ожидается".into();
+                true
+            }
             other => {
                 self.ui.status = format!("Запуск не подтверждён runtime: {other:?}");
                 false
@@ -2046,6 +2051,11 @@ impl App {
                 );
                 false
             }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status =
+                    "Закрытие принято runtime; ожидается подтверждение состояния".into();
+                true
+            }
             other => {
                 self.ui.status = format!("Закрытие не подтверждено runtime: {other:?}");
                 false
@@ -2086,6 +2096,11 @@ impl App {
                     error.message
                 );
                 false
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status =
+                    "Принудительное завершение принято runtime; ожидается подтверждение".into();
+                true
             }
             other => {
                 self.ui.status = format!("Принудительное завершение не подтверждено: {other:?}");

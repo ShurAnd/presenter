@@ -827,10 +827,12 @@ impl ShowRuntime {
             // Поздний результат старого Controller не применяется к новому.
             return;
         }
-        if !result.ok {
+        if result.ok {
+            self.last_effect_error = None;
+        } else {
             self.last_effect_error = result.error;
-            self.dirty = true;
         }
+        self.dirty = true;
     }
 
     fn send_return_states(&mut self, registry: &AgentRegistry, _now: Instant) {
@@ -889,21 +891,23 @@ impl ShowRuntime {
             let error = "истёк срок подтверждения Agent".to_string();
             match kind {
                 PendingKind::Open => {
-                    self.service.recovery_open_timeout(
+                    let recovery = self.service.recovery_open_timeout(
                         &agent_id,
                         session_id,
                         show_id,
                         operation_id,
                         error.clone(),
                     );
-                    if let Some(record) = registry.get(&agent_id) {
-                        if record.session_id == session_id {
-                            self.service.on_open_error(
-                                &agent_id,
-                                session_id,
-                                show_id,
-                                error,
-                            );
+                    if !recovery {
+                        if let Some(record) = registry.get(&agent_id) {
+                            if record.session_id == session_id {
+                                self.service.on_open_error(
+                                    &agent_id,
+                                    session_id,
+                                    show_id,
+                                    error,
+                                );
+                            }
                         }
                     }
                 }
