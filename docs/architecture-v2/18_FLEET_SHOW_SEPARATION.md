@@ -11,7 +11,19 @@ GUI-наблюдения; полный перенос материалов — �
 PowerPoint/Fleet, реальный WSS/TLS и несколько физических Agent — **PENDING**.
 
 Исходный HEAD пакета: `8a97bab5c1eb91b13d050ce101a437cc5a5d2ac8`.
-Итоговый HEAD кода 5.3.4: указывается в итоговом отчёте после коммита.
+Итоговый HEAD кода 5.3.4: `18c8c92`.
+
+Коммиты 5.3.4:
+
+- `22e1713` — `refactor(application): finish show application boundary`
+  (контрольная точка A);
+- `e2e1999` — `refactor(application): move show service into runtime`
+  (контрольная точка B);
+- `dbbca31` — `docs(architecture-v2): document show runtime ownership`;
+- `85f5604` — `fix(application): classify pending show commands`;
+- `ed269b7` — `refactor(application): remove test-only show mutability from production`;
+- `fa55c02` — `fix(application): publish show view revisions with effect state`;
+- `18c8c92` — `fix(application): notify show owner on Controller disconnect`.
 
 ## 0. Пакет №5.3.4
 
@@ -72,8 +84,15 @@ Restore/Chairman/Video/Media/display mode/local observation командами. 
 | Поле `App.show_service` | есть | удалено |
 | Прямые ShowService/ShowCoordinator API вызовы GUI | ~176 | 0 mutable; чтение через ShowSnapshot |
 | `src/application` файлов | 13 | 15 |
-| `src/application` строк | 4 156 | 7 397 |
+| `src/application` строк | 4 156 | 7 402 |
 | Новые модули | — | `show_runtime.rs`, `effects.rs` |
+
+Release EXE: `target/release/presentator.exe`, **82 938 880 байт**, SHA-256
+`0BC8ACC5C00EBB0D80770E451C7D5AB432630AEC6EA3357CDC2001979D64EC7E`.
+Release probe: exit 0,
+`APPLICATION_PROBE OK ... revision=23 commands=17 deadlines=6 snapshots=23
+cancelled=0 state_removed=true`. SHA-256 review-архива — в итоговом отчёте и
+`hashes.txt`.
 
 Выполнено: `cargo check`, `cargo check --all-targets`,
 `cargo check --all-targets --features stage761-test-driver`, debug probe,

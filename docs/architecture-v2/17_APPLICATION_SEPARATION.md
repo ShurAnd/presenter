@@ -337,6 +337,11 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 | Платформенные effects | прямые UI-вызовы | `PlatformEffect` + completion |
 | ShowSnapshot | отдельный | внутри `ApplicationSnapshot` |
 
+Коммиты 5.3.4: `22e1713` (граница A), `e2e1999` (владелец B),
+`dbbca31` (документация), `85f5604` (pending/timeout fix),
+`ed269b7` (test-only mutability cleanup), `fa55c02` (effect view revision),
+`18c8c92` (disconnect notification). Итоговый HEAD кода: `18c8c92`.
+
 ## 12. Проверки пакета
 
 Выполнено:
@@ -359,10 +364,10 @@ tests` считаются отдельно; baseline измерен на HEAD `7
 - Fleet Protocol 4, `.fleet` 2, `.presentatorpack` 1, форматы мероприятий,
   OOXML-прототип и старый операторский PowerPoint не изменялись.
 - Release `presentator.exe` собран `scripts/build_release.ps1 -SkipTests`
-  (тесты не запускались): `target/release/presentator.exe`, 82 799 616 байт,
-  SHA-256 `9FB18E999C768544363A3B09F5BEEF4C088F917B62A021DE8ADB20BED36B06AB`.
+  (тесты не запускались): `target/release/presentator.exe`, 82 938 880 байт,
+  SHA-256 `0BC8ACC5C00EBB0D80770E451C7D5AB432630AEC6EA3357CDC2001979D64EC7E`.
   Release-EXE с `--application-probe` завершился с кодом 0
-  (`revision=15 commands=10 deadlines=3 snapshots=15 cancelled=0`).
+  (`revision=23 commands=17 deadlines=6 snapshots=23 cancelled=0`).
 
 Не выполнялось по решению владельца: полный/частичный `cargo test`,
 `cargo test --list`, Clippy, `cargo audit`, Fleet Lab, Vinteo smoke.
