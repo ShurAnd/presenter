@@ -178,6 +178,32 @@ Release EXE: `target/release/presentator.exe`, **82 898 944 байта**, SHA-25
 `CRITICAL_OVERFLOW` остаётся process-global; физическая приёмка PowerPoint/Fleet,
 реального WSS/TLS и нескольких Agent — **PENDING**.
 
+## 0.8. Пакет №5.4 — материалы в ShowRuntime и Pending Start
+
+Исходный HEAD №5.4: `4b74722b96a824d235f857eda5d9de77c0f07564`.
+Итоговый HEAD кода: `334c329`.
+
+- `ShowCommand::Start` больше не принимает GUI-копию `FileMeta`. Он содержит
+  `MaterialId`, а `RuntimeState` разрешает SHA-256, имя, kind и slide count из
+  `MaterialService`; Start отклоняется без `Ready` и подтверждённой identity.
+- Recovery observation/finish предпочитают source/pages материала из
+  `MaterialService`, а GUI-наблюдение остаётся fallback для ещё не перенесённых
+  asset lookups.
+- `MaterialRuntime` отдаёт authoritative slide count для Raster Open через
+  recovery hint/runtime; readiness конкретного Agent по-прежнему проверяет GUI
+  по Fleet sync snapshot перед dispatch.
+- Pending Start: `ShowAccepted` содержит revision опубликованного snapshot;
+  journal пишется после публикации. `cancel_command` отменяет ещё не применённую
+  Start-команду до авторитетного Close. Поздний Start не открывает материал,
+  а Start A → Close → Start B не затрагивает B благодаря group-targeted Close.
+- Ошибка сохранения материалов входит в `ShutdownReport.material_save_error`.
+
+Release EXE №5.4: `target/release/presentator.exe`, **83 135 488 байт**,
+SHA-256 `E92B5ECDD3A77FE90E0D0AC378C2DA0C8C6272249A741D5B5F137212B741B972`;
+Release probe `revision=52 commands=47 deadlines=13 snapshots=52 cancelled=0`.
+Подробная карта владельцев, команд и metrics — в
+[19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
+
 ## 1. Что изменено в 5.3.3
 
 > Исторический раздел 5.3.3. Актуальное состояние пакета 5.3.4 — в разделе 0.

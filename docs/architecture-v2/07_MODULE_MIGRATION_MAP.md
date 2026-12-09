@@ -8,22 +8,26 @@
 ## 0. Фактически выполнено в пакетах №5/5.3
 
 `src/application/` уже содержит `commands`, `events`, `fleet`, `snapshot`,
-`operations`, `scheduler`, `runtime`, `recovery` и переходный `legacy`.
+`operations`, `scheduler`, `runtime`, `recovery`, `materials`,
+`material_runtime`, `material_snapshot`, `event_session` и переходный `legacy`.
 `RecoveryService` владеет `ActiveShowStore` и сроками; `FleetService` — authoritative
-`Receiver<FleetEvent>` и `AgentRegistry`. `ui_fleet` читает `FleetSnapshot` и
-bounded `FleetForward`, но `ShowCoordinator`, материалы, raster/sync и
-операторские движки ещё остаются в GUI. Остальные строки карты ниже — **план**.
+`Receiver<FleetEvent>` и `AgentRegistry`; `MaterialService`/`EventService` —
+авторитетным списком материалов и состоянием мероприятия. `ShowRuntime` получает
+материал по `MaterialId`. `ui_fleet` читает snapshots и bounded `FleetForward`.
+Preview/thumbnail workers, Raster export, COM, offline и операторские движки пока
+остаются платформенными адаптерами GUI. Остальные строки карты ниже — **план**.
 Подробности: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md),
-[18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
+[18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md),
+[19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
 
 ## 1. Корень приложения, Classic и GUI
 
 | Текущий файл / блок | Целевое расположение | Действие |
 |---|---|---|
 | `src/main.rs`: `main`, CLI, AppShell | `apps/desktop/src/main.rs` | Сохранить режимы/ShutdownBarrier; eframe/Tauri lifecycle проверить в №2 |
-| `main.rs`: `App`, Session, Show, Ui, Net, PptState | `application`, `engines`, `legacy-ui` | Split по пяти категориям состояния; не переносить монолит |
-| `main.rs`: PreviewHashJob/Verified/GroupSource | `application::preview` | Сохранить SHA и snapshot ownership |
-| `src/commands.rs`: act/apply, Classic show, list | `application::classic`, `application::catalog` | GUI-independent use cases; Cmd маппить на AppCommand |
+| `main.rs`: `App`, Session, Show, Ui, Net, PptState | `application`, `engines`, `legacy-ui` | Split выполняется: materials/event в `application`; `Session.items` — проекция; Classic/Ui/engines остаются |
+| `main.rs`: PreviewHashJob/Verified/GroupSource | `application::preview` | Сохранить SHA и snapshot ownership; preview пока GUI/platform |
+| `src/commands.rs`: act/apply, Classic show, list | `application::classic`, `application::catalog` | Список и event routes уже через MaterialCommand/EventCommand; Classic show остаётся |
 | `commands.rs`: tick_ppt/focus/zoom | `application::classic_show` + `engines::powerpoint` | Сохранить локальную демонстрацию, не смешивать с operator A |
 | `src/operator_runtime.rs`: generic lifecycle | `application::local_show` | Сохранить release/pending latest material для всех движков |
 | `operator_runtime.rs`: OperatorPpt/suppression/HWND | `engines::powerpoint::legacy_operator`, затем удалить | DEFER_DELETE №17; общие generation правила вынести заранее |
@@ -76,11 +80,11 @@ bounded `FleetForward`, но `ShowCoordinator`, материалы, raster/sync 
 | `src/pptx_analysis_app.rs` | `crates/application/src/pptx_analysis.rs` | Worker scheduling/cache events; без egui |
 | `src/preview.rs`: cache/queue/worker/decode | `crates/materials/src/preview.rs` | Разделить диск/RGBA и presentation; сохранить request identity |
 | `preview.rs`: TextureHandle/LRU | `legacy-ui` или отдельный UI render adapter | Не переносить GPU типы в core |
-| `src/preview_app.rs` | `crates/application/src/preview.rs` | Active material policy и snapshot lifecycle |
-| `src/material_prep.rs` | `crates/materials/src/preparation.rs` + `application::material_prep` | Отдельно задача, очередь, COM/PDF/video implementation |
+| `src/preview_app.rs` | `crates/application/src/preview.rs` | Active material policy и snapshot lifecycle; projection разрешена, preview engine позже |
+| `src/material_prep.rs` | `crates/materials/src/preparation.rs` + `application::material_prep` | Прикладная очередь/status уже в `material_runtime`; COM/PDF/video workers пока adapter |
 | `src/thumbnails.rs` | `crates/materials/src/thumbnails.rs` + `storage::thumbnail_manifest` | Сохранить SHA identity и cleanup |
 | `src/preview_temp.rs` | `crates/storage/src/preview_temp.rs` + platform file adapter | Сохранить reparse/ownership правила |
-| `src/raster.rs` | `crates/materials/src/raster_preparation.rs` + `application::raster` | Сохранить profile/version/readiness |
+| `src/raster.rs` | `crates/materials/src/raster_preparation.rs` + `application::raster` | Сохранить profile/version/readiness; readiness observation идёт в MaterialService |
 | `src/ppt.rs`: Host/bridge/COM | `crates/engines/src/powerpoint.rs` + `platform-windows::com` | Сохранить B/C, удалить A только после OOXML |
 | `ppt.rs`: Win32/HWND/focus/Esc | `crates/platform-windows/src/{window,powerpoint}.rs` | Разделить Agent/Classic и operator-only |
 | `src/agent_show.rs` | `crates/application/src/agent_show.rs` + engine registry | Командная машина и статусы отдельно от egui scene |

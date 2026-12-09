@@ -3,15 +3,18 @@
 > **Статус документа.** Это целевой контракт. Реализация пакета №5 вводит
 > только предварительный внутренний слой; полная стабилизация — пакет №9.
 >
-> **Фактически реализовано:** `AppCommand::Recovery(RecoveryCommand)` и
-> `AppCommand::Fleet(FleetCommand::Attach/Detach/Reset/ForgetAgent/RenameAgent)`,
-> `CommandReply` (`Accepted`/`Pending`/`Cancelled`/`Rejected`/`Prompt`/`Saved`/
-> `Discarded`), `ApplicationEvent`, `ApplicationSnapshot` с `FleetSnapshot`,
+> **Фактически реализовано:** `AppCommand::Recovery(RecoveryCommand)`,
+> `AppCommand::Fleet(...)`, `AppCommand::Show(...)`,
+> `AppCommand::Material(MaterialCommand)` и `AppCommand::Event(EventCommand)`.
+> `CommandReply` (`Accepted`/`ShowAccepted`/`Pending`/`Cancelled`/`Rejected`/
+> `Prompt`/`Saved`/`Discarded`), `ApplicationEvent`, `ApplicationSnapshot` с
+> `FleetSnapshot`/`ShowSnapshot`/`MaterialSnapshot`/`EventSnapshot`,
 > `OperationRegistry`, `Scheduler`, `ApplicationHandle` и headless
-> `--application-probe`. `ShowCoordinator`, материалы, Vinteo и движки ещё не
-> проходят через этот API. Точные границы —
-> [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md), §4 и
-> [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
+> `--application-probe`. `MaterialService`/`EventService` уже авторитетны;
+> Vinteo, Classic и платформенные движки ещё не проходят через этот API полностью.
+> Точные границы — [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md),
+> §4, [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md) и
+> [19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
 
 ## 1. Граница ответственности
 
@@ -76,48 +79,17 @@ GUI от поздних событий прошлого процесса, `seque
 
 ```rust
 enum AppCommand {
-    AddMaterials { paths: Vec<PathBuf> },
-    RemoveMaterials { ids: Vec<MaterialId>, delete_generated: bool },
-    PrepareMaterial { id: MaterialId },
-    CancelPreparation { id: MaterialId },
-
-    StartShow { material: MaterialId, targets: BTreeMap<AgentId, DisplayMode> },
-    OpenLocalMaterial { material: MaterialId },
-    CloseShow { scope: ShowScope },
-    ForceFinish { group: GroupId },
-    Navigate { target: NavigationTarget, action: NavigationAction },
-    Synchronize { agents: Selection<AgentId> },
-    Restore { agents: Selection<AgentId> },
-
-    SetTargetSelected { agent: AgentId, selected: bool },
-    SetDisplayMode { agent: AgentId, mode: DisplayMode },
-    AssignChairman { agent: AgentId },
-    CancelChairman,
-    CaptureControl,
-    EmbeddedMedia { target: MediaTarget, control: MediaControl },
-    Video { target: VideoTarget, control: VideoControl },
-
-    StartFleetController,
-    StopFleetController,
-    ConnectAgent,
-    DisconnectAgent { keep_show: bool },
-    DeviceAdmin { agent: AgentId, action: DeviceAdminAction },
-    Scene { agents: Selection<AgentId>, state: SceneState },
-
-    ExportPack { destination: PathBuf, request: PackSelection },
-    ImportPack { paths: Vec<PathBuf> },
-    ClearAgentCache,
-    CancelOperation { id: OperationId },
-
-    UpdateConfig { change: ConfigChange },
-    ContinueRecovery { finish: bool },
-    DiscardRecovery,
-    Vinteo(VinteoCommand),
-
-    SwitchMode { target: AppMode },
-    Shutdown,
+    Material(MaterialCommand),
+    Event(EventCommand),
+    Show(ShowCommand), // Start содержит MaterialId, runtime разрешает FileMeta/SHA/pages
+    Recovery(RecoveryCommand),
+    Fleet(FleetCommand),
 }
 ```
+
+Целевые группы вне текущего среза (Vinteo, offline, config, shut down) остаются
+в Roadmap; фактические варианты перечислены в `src/application/commands.rs` и
+`src/application/material_runtime.rs`.
 
 `Navigate` использует `Next`, `Previous`, `GoToSlide`, `AnimationStep` только если
 соответствующая capability доступна. Не следует заранее вычислять ClickIndex в GUI.
@@ -136,7 +108,8 @@ struct AppSnapshot {
     revision: SnapshotRevision,
     instance_id: u64,
     mode: AppMode,
-    materials: Vec<MaterialView>,
+    materials: MaterialSnapshot,
+    event: EventSnapshot,
     active_show: Option<ActiveShowView>,
     local_show: Option<LocalShowView>,
     preview: PreviewView,

@@ -104,21 +104,19 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   `ShowCoordinator` остаётся единственным; GUI лишь вызывает use cases.
 - **Порядок:** ShowCoordinator boundaries → Fleet dispatcher → application ticks →
   preview/offline/Vinteo → Agent → Classic/local runtime.
-- **Статус на 2026-12-09: частично реализован.** Сделаны `src/application/`
-  (commands/events/snapshot/operations/scheduler/runtime), независимый поток
-  восстановления, перенос `ActiveShowStore`/prompt/сроков, ShutdownBarrier и
-  headless `--application-probe`. Recovery больше не зависит от GUI repaint.
-  Fleet dispatch, ShowCoordinator workflows, материалы, offline, Vinteo,
-  OperatorRuntime, preview и Agent application **ещё не перенесены** и
-  остаются в egui-адаптере. Это не полное выполнение критерия «готово»;
-  следующий срез — Fleet event intake, затем ShowCoordinator через порты.
-  Отчёт: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md).
-- **5.3 (частично):** `FleetService` владеет authoritative `Receiver<FleetEvent>`
-  и `AgentRegistry`, публикует `FleetSnapshot`; GUI получает bounded
-  `FleetForward`. P0 timeout/shutdown/operation limits и probe расширены.
-  `ShowCoordinator` **не перенесён**: нужны effect ports, raster/operator
-  контракты и ShowSnapshot. Это не полное завершение пакета №5.3.
-  Отчёт: [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md).
+- **Статус на 2026-12-09: частично реализован, 5.3/5.4 завершены в своих
+  границах.** Сделаны `src/application/` (commands/events/snapshot/operations/
+  scheduler/runtime), независимый поток восстановления, перенос
+  `ActiveShowStore`/prompt/сроков, ShutdownBarrier и headless
+  `--application-probe`. Recovery больше не зависит от GUI repaint.
+  `FleetService` владеет authoritative ingress/registry, `ShowRuntime` —
+  ShowCoordinator, `MaterialService`/`EventService` — списком материалов и
+  мероприятием. GUI читает snapshots и отправляет команды; preview/thumbnail
+  workers, Raster export, COM, offline, Vinteo и Agent application остаются
+  платформенными адаптерами. Следующие срезы — №5.5/5.6 по Roadmap.
+  Отчёт: [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md),
+  [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md),
+  [19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
 
 ### 6. Реорганизация модулей и папок
 

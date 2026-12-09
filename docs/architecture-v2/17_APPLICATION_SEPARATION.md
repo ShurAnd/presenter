@@ -1,11 +1,12 @@
 # 17. Отделение прикладной логики от GUI (пакет №5)
 
-Статус: **частично реализован, компиляция и headless-probe PASS; физическая
-приёмка PENDING.** Пакет №5 не объявляется полностью завершённым: перенесена
-одна законченная вертикаль (восстановление мероприятия) и создан независимый
-прикладной runtime, но Fleet/ShowCoordinator, материалы, Vinteo, операторские
-движки и предпросмотр пока остаются в legacy-адаптере egui. Причины и точные
-границы перечислены ниже.
+Статус: **5.3 и 5.4 реализованы в согласованных границах; компиляция и
+headless-probe PASS; физическая приёмка PENDING.** Авторитетный список материалов
+и состояние мероприятия перенесены в Application Runtime; GUI читает snapshots
+и отправляет команды. Preview/thumbnail workers, COM, Raster export, offline,
+Vinteo и операторские движки пока остаются платформенными адаптерами egui.
+Причины и точные границы перечислены ниже и в
+[19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
 
 > **Обновление пакетов №5.3/5.3.2.** Приём Fleet events и Agent registry
 > принадлежат `application::fleet::FleetService`; GUI получает read-only
@@ -40,6 +41,16 @@
 > запускает локальные действия до `ShowAccepted`; Chairman video исполняется
 > только через application effect. Операции различают Dispatching/Partial/
 > Failed. Итоговый HEAD кода FIX: `5eeb609`.
+>
+> **Обновление пакета №5.4.** `MaterialService`/`EventService` стали
+> авторитетными владельцами списка материалов и мероприятия; `App.session.items`
+> — только проекция `MaterialSnapshot`. ShowRuntime получает материал по
+> `MaterialId` и authoritative SHA/pages. Подготовка имеет generation/очередь и
+> terminal effects; Fleet sync публикует desired set из snapshot, а transfer/
+> identity observations идут в MaterialService. Pending Start дополнительно
+> связан с revision snapshot и может быть авторитетно отменён до Close.
+> Итоговый HEAD кода: `334c329`. Подробности —
+> [19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
 
 ## 1. Исходное состояние
 
@@ -449,3 +460,14 @@ Fleet/ShowCoordinator ещё не выполнен и отдельно пров�
    смешивать его с изменением semantics.
 7. Для пакета №9 добавить EventSeq/reconnect, snapshot materials/devices,
    явный `Accepted != Completed` и отмену длительных операций.
+
+## 16. Обновление пакета №5.4
+
+Пункты 2–4 предыдущего раздела частично выполнены: Fleet ingress уже в
+`FleetService`, ShowCoordinator — в `ShowRuntime`, авторитетные материалы — в
+`MaterialService`/`MaterialRuntime`, мероприятие — в `EventService`.
+`Session.items` — проекция `MaterialSnapshot`. Оставшиеся платформенные
+зависимости (preview/thumbnail/COM/Raster workers, offline, sync Handle) явно
+перечислены в [19_MATERIAL_EVENT_SEPARATION.md](19_MATERIAL_EVENT_SEPARATION.md).
+Перед №6 следует стабилизировать эффекты этих workers и физическую приёмку
+5.3/5.4, а не создавать второй runtime.

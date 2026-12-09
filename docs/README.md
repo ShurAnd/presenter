@@ -59,7 +59,10 @@
   зависимости пакета №5.
 - [`18_FLEET_SHOW_SEPARATION.md`](architecture-v2/18_FLEET_SHOW_SEPARATION.md) —
   Fleet ingress/registry, P0 command/shutdown и фактическая граница
-  ShowCoordinator в 5.3.
+  ShowCoordinator в 5.3/5.4.
+- [`19_MATERIAL_EVENT_SEPARATION.md`](architecture-v2/19_MATERIAL_EVENT_SEPARATION.md) —
+  MaterialService/EventService, preparation lifecycle, cache/sync readiness,
+  MaterialSnapshot/EventSnapshot и метрики пакета №5.4.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 
