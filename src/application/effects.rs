@@ -1,4 +1,4 @@
-//! Типизированные эффекты, которые Application Runtime не может исполнить
+﻿//! Типизированные эффекты, которые Application Runtime не может исполнить
 //! в своём потоке: COM, HWND, локальные движки, GPU/Raster preparation.
 //!
 //! Effect не считается исполненным после отправки. Legacy adapter выполняет
@@ -15,6 +15,29 @@ use crate::fleet::protocol::VideoControl;
 use crate::material::MaterialKind;
 
 pub(crate) type EffectId = u64;
+
+/// Отменённые application-owned эффекты, которые adapter ещё может получить
+/// из очереди. Adapter обязан проверить id до начала внешней операции.
+pub(crate) type CancelledEffectSet =
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<EffectId>>>;
+
+pub(crate) fn new_cancelled_effect_set() -> CancelledEffectSet {
+    std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+
+pub(crate) fn mark_effect_cancelled(set: &CancelledEffectSet, id: EffectId) {
+    let Ok(mut set) = set.lock() else { return };
+    if set.len() >= 128 {
+        if let Some(oldest) = set.iter().next().copied() {
+            set.remove(&oldest);
+        }
+    }
+    set.insert(id);
+}
+
+pub(crate) fn take_effect_cancelled(set: &CancelledEffectSet, id: EffectId) -> bool {
+    set.lock().map(|mut set| set.remove(&id)).unwrap_or(false)
+}
 
 static NEXT_EFFECT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -117,6 +140,25 @@ pub(crate) enum PlatformEffect {
         reason: String,
         expires_at: Instant,
     },
+    /// Семантическое действие локального Native PowerPoint.
+    LocalStep {
+        id: EffectId,
+        generation: u64,
+        group_id: u64,
+        material_sha256: String,
+        kind: MaterialKind,
+        action: super::playback::PlaybackNavAction,
+        expires_at: Instant,
+    },
+    /// Транспортная команда самостоятельного локального видео.
+    LocalVideoControl {
+        id: EffectId,
+        generation: u64,
+        group_id: u64,
+        material_sha256: String,
+        control: VideoControl,
+        expires_at: Instant,
+    },
 }
 
 impl PlatformEffect {
@@ -127,7 +169,9 @@ impl PlatformEffect {
             | Self::RasterRecheck { id, .. }
             | Self::SceneMaterialStarted { id, .. }
             | Self::LocalOpen { id, .. }
-            | Self::LocalClose { id, .. } => *id,
+            | Self::LocalClose { id, .. }
+            | Self::LocalStep { id, .. }
+            | Self::LocalVideoControl { id, .. } => *id,
         }
     }
 
@@ -138,7 +182,9 @@ impl PlatformEffect {
             | Self::RasterRecheck { generation, .. }
             | Self::SceneMaterialStarted { generation, .. }
             | Self::LocalOpen { generation, .. }
-            | Self::LocalClose { generation, .. } => *generation,
+            | Self::LocalClose { generation, .. }
+            | Self::LocalStep { generation, .. }
+            | Self::LocalVideoControl { generation, .. } => *generation,
         }
     }
 
@@ -149,7 +195,9 @@ impl PlatformEffect {
             | Self::RasterRecheck { expires_at, .. }
             | Self::SceneMaterialStarted { expires_at, .. }
             | Self::LocalOpen { expires_at, .. }
-            | Self::LocalClose { expires_at, .. } => *expires_at,
+            | Self::LocalClose { expires_at, .. }
+            | Self::LocalStep { expires_at, .. }
+            | Self::LocalVideoControl { expires_at, .. } => *expires_at,
         }
     }
 
@@ -161,6 +209,8 @@ impl PlatformEffect {
             Self::SceneMaterialStarted { .. } => "scene_material_started",
             Self::LocalOpen { .. } => "local_open",
             Self::LocalClose { .. } => "local_close",
+            Self::LocalStep { .. } => "local_native_action",
+            Self::LocalVideoControl { .. } => "local_video_control",
         }
     }
 }

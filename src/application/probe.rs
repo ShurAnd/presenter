@@ -1038,6 +1038,65 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
     }
 
+    // Audio: прикладной владелец списка и playback policy находится в Runtime;
+    // audio worker (mpv) не запускается без Play.
+    {
+        use crate::application::audio::AudioCommand;
+        let path = std::env::temp_dir().join(format!(
+            "presenter_probe_audio_{}.mp3",
+            std::process::id()
+        ));
+        match handle.submit(AppCommand::Audio(AudioCommand::Add {
+            src: path.clone(),
+            name: "probe-track.mp3".into(),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("audio Add: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(2), || {
+            let audio = handle.snapshot().audio.clone();
+            audio.tracks.len() == 1 && audio.revision > 0
+        }) {
+            return Err("audio track не появился в ApplicationSnapshot".into());
+        }
+        let audio_id = handle.snapshot().audio.tracks[0].id;
+        match handle.submit(AppCommand::Audio(AudioCommand::SetVolume {
+            volume: 33,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("audio SetVolume: {other:?}")),
+        }
+        if handle.snapshot().audio.info.volume != 33 {
+            return Err("audio volume не принадлежит ApplicationSnapshot".into());
+        }
+        let effects = handle.drain_material_effects(32);
+        let combined = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                crate::application::material_runtime::MaterialEffect::SyncMaterials {
+                    materials,
+                    ..
+                } if materials
+                    .iter()
+                    .any(|source| source.key == format!("a:{audio_id}"))
+            )
+        });
+        if !combined {
+            return Err("единый SyncMaterials не содержит audio source".into());
+        }
+        match handle.submit(AppCommand::Audio(AudioCommand::Remove {
+            id: audio_id,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("audio Remove: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(2), || {
+            handle.snapshot().audio.tracks.is_empty()
+        }) {
+            return Err("audio Remove не обновил ApplicationSnapshot".into());
+        }
+    }
+
     // Сквозной application-маршрут: ApplicationCommand → runtime →
     // production ShowService → snapshot. Сетевые команды без ControllerHandle
     // классифицируются как no_connection и не объявляются исполненными.
@@ -1894,6 +1953,35 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         service_playback_effects(&handle, &effects)?;
         wait_playback_group(&handle, 4242, Duration::from_secs(2))?;
         let old_lifecycle_generation = handle.snapshot().show.playback_lifecycle.generation.0;
+        // Явный CloseCurrent при продолжающемся групповом показе не должен
+        // самопроизвольно открывать тот же материал снова.
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::CloseCurrent {
+                reason: "probe_group_close_current".into(),
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("group CloseCurrent: {other:?}")),
+        }
+        wait_playback_idle(&handle, Duration::from_secs(3))?;
+        std::thread::sleep(Duration::from_millis(250));
+        let suppressed = handle.snapshot().show.playback_lifecycle.clone();
+        if suppressed.phase != crate::application::playback::PlaybackPhase::Idle
+            || !suppressed.suppressed
+        {
+            return Err(format!(
+                "CloseCurrent при активной группе открыл материал повторно: phase={} suppressed={}",
+                suppressed.phase.label(),
+                suppressed.suppressed
+            ));
+        }
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::ReopenCurrent,
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("group ReopenCurrent: {other:?}")),
+        }
+        wait_playback_group(&handle, 4242, Duration::from_secs(3))?;
         // Возвращаемся на первый слайд после проверки operator authority,
         // чтобы проверить animation-step на известной позиции.
         match handle.submit(AppCommand::Show(ShowCommand::GoToSlide(1))) {
@@ -2646,6 +2734,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         // Самостоятельный показ без Fleet-группы идёт через тот же
         // PlaybackRuntime.
+        wait_playback_idle(&handle, Duration::from_secs(3))?;
         match handle.submit(AppCommand::Playback(
             crate::application::playback::PlaybackCommand::OpenStandalone {
                 item_id: material_id,
@@ -2653,6 +2742,35 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         )) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("standalone Open: {other:?}")),
+        }
+        // LocalOpen ещё в очереди, но пользователь уже закрыл показ.
+        if !wait_until(Duration::from_secs(2), || {
+            let lifecycle = handle.snapshot().show.playback_lifecycle.clone();
+            lifecycle.phase == crate::application::playback::PlaybackPhase::Opening
+                && !lifecycle.pending_open
+        }) {
+            return Err("standalone LocalOpen не был поставлен в очередь".into());
+        }
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::CloseCurrent {
+                reason: "probe_cancel_queued_open".into(),
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("cancel queued standalone Open: {other:?}")),
+        }
+        wait_playback_idle(&handle, Duration::from_secs(3))?;
+        let cancelled_open = handle.snapshot().show.playback_lifecycle.clone();
+        if cancelled_open.phase == crate::application::playback::PlaybackPhase::Active {
+            return Err("отменённый LocalOpen активировал материал".into());
+        }
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::OpenStandalone {
+                item_id: material_id,
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("standalone Open after cancel: {other:?}")),
         }
         wait_playback_group(&handle, 0, Duration::from_secs(3))?;
         let standalone = handle.snapshot().show.playback_lifecycle.clone();
@@ -2662,6 +2780,36 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 standalone.phase.label(),
                 standalone.standalone
             ));
+        }
+        if matches!(
+            standalone.kind,
+            Some(
+                crate::material::MaterialKind::PowerPoint
+                    | crate::material::MaterialKind::Pdf
+                    | crate::material::MaterialKind::Image
+            )
+        ) {
+            match handle.submit(AppCommand::Playback(
+                crate::application::playback::PlaybackCommand::Step {
+                    action: crate::application::playback::PlaybackNavAction::Next,
+                },
+            )) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("standalone Step: {other:?}")),
+            }
+            if !wait_until(Duration::from_secs(2), || {
+                let effects = handle.drain_platform_effects(16);
+                let _ = service_playback_effects(&handle, &effects);
+                handle
+                    .snapshot()
+                    .show
+                    .playback_lifecycle
+                    .last_effect_status
+                    .as_deref()
+                    == Some("local_step: dispatched")
+            }) {
+                return Err("standalone Step не дошёл до adapter completion".into());
+            }
         }
         match handle.submit(AppCommand::Playback(
             crate::application::playback::PlaybackCommand::CloseCurrent {
@@ -2683,6 +2831,26 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }) {
             return Err("standalone lifecycle не освободил движок".into());
         }
+        // Оставляем активный playback до shutdown, чтобы проверить
+        // неподтверждённое освобождение в ShutdownReport.
+        match handle.submit(AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::OpenStandalone {
+                item_id: material_id,
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("standalone reopen before shutdown: {other:?}")),
+        }
+        wait_playback_group(&handle, 0, Duration::from_secs(3))?;
+        let _ = handle.submit(AppCommand::Audio(
+            crate::application::audio::AudioCommand::Add {
+                src: std::env::temp_dir().join(format!(
+                    "presenter_probe_audio_shutdown_{}.mp3",
+                    std::process::id()
+                )),
+                name: "probe-shutdown.mp3".into(),
+            },
+        ));
         match handle.submit(AppCommand::Event(
             crate::application::material_runtime::EventCommand::Close,
         )) {
@@ -2764,6 +2932,33 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     }
     if let Some(error) = &report.material_save_error {
         return Err(format!("финальное сохранение материалов завершилось ошибкой: {error}"));
+    }
+    if report.audio.tracks == 0
+        || !report.audio.stop_posted
+        || report.audio.state != crate::net::AudioState::Stopped
+        || report.audio.message.is_some()
+    {
+        return Err(format!(
+            "ShutdownReport не отразил audio outcome: tracks={} stop_posted={} state={:?} message={:?}",
+            report.audio.tracks,
+            report.audio.stop_posted,
+            report.audio.state,
+            report.audio.message
+        ));
+    }
+    if !report.playback.active_retired
+        || !report.playback.unconfirmed
+        || report.playback.last_error.is_none()
+    {
+        return Err(format!(
+            "ShutdownReport не отразил active/unconfirmed playback: retired={} pending={} closing={} effects={} confirmed={} error={:?}",
+            report.playback.active_retired,
+            report.playback.pending_open_cancelled,
+            report.playback.closing_retired,
+            report.playback.pending_effects_cancelled,
+            report.playback.confirmed_retired,
+            report.playback.last_error
+        ));
     }
     #[cfg(debug_assertions)]
     if report.cancelled_commands == 0 {
@@ -3014,6 +3209,22 @@ fn service_playback_effects(
                 target_click,
                 ..
             } => {
+                if handle.take_effect_cancelled(*id) {
+                    let result = PlatformEffectResult {
+                        id: *id,
+                        generation: *generation,
+                        status: EffectStatus::Cancelled,
+                        error: Some("probe stale LocalOpen cancelled".into()),
+                    };
+                    if !matches!(
+                        handle.submit(AppCommand::Show(ShowCommand::EffectResult(result))),
+                        CommandReply::Accepted { .. }
+                    ) {
+                        return Err("probe cancelled LocalOpen EffectResult rejected".into());
+                    }
+                    serviced += 1;
+                    continue;
+                }
                 let result = PlatformEffectResult {
                     id: *id,
                     generation: *generation,
@@ -3045,6 +3256,30 @@ fn service_playback_effects(
                     CommandReply::Accepted { .. }
                 ) {
                     return Err("probe LocalOpen observation rejected".into());
+                }
+                serviced += 1;
+            }
+            PlatformEffect::LocalStep {
+                id,
+                generation,
+                ..
+            }
+            | PlatformEffect::LocalVideoControl {
+                id,
+                generation,
+                ..
+            } => {
+                let result = PlatformEffectResult {
+                    id: *id,
+                    generation: *generation,
+                    status: EffectStatus::Dispatched,
+                    error: None,
+                };
+                if !matches!(
+                    handle.submit(AppCommand::Show(ShowCommand::EffectResult(result))),
+                    CommandReply::Accepted { .. }
+                ) {
+                    return Err("probe local control EffectResult rejected".into());
                 }
                 serviced += 1;
             }
@@ -3123,6 +3358,36 @@ fn wait_playback_group(
                 lifecycle.pending_open,
                 lifecycle.closing,
                 lifecycle.retired,
+                lifecycle.error
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_playback_idle(
+    handle: &ApplicationHandle,
+    timeout: Duration,
+) -> Result<(), String> {
+    use crate::application::playback::PlaybackPhase;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let effects = handle.drain_platform_effects(32);
+        service_playback_effects(handle, &effects)?;
+        let lifecycle = handle.snapshot().show.playback_lifecycle.clone();
+        if lifecycle.phase == PlaybackPhase::Idle
+            && !lifecycle.pending_open
+            && !lifecycle.closing
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "playback lifecycle не освободил движок: phase={} pending={} closing={} suppressed={} error={:?}",
+                lifecycle.phase.label(),
+                lifecycle.pending_open,
+                lifecycle.closing,
+                lifecycle.suppressed,
                 lifecycle.error
             ));
         }

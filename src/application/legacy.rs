@@ -1,4 +1,4 @@
-//! Переходный адаптер между egui `App` и прикладным runtime.
+﻿//! Переходный адаптер между egui `App` и прикладным runtime.
 //!
 //! Здесь сосредоточены только чтение snapshot, публикация наблюдения и приём
 //! событий. Доменные решения ShowCoordinator/Fleet не переносятся сюда и не
@@ -280,6 +280,19 @@ impl App {
             self.show = snapshot.show.clone();
         }
         self.apply_material_snapshot(&snapshot);
+        if snapshot.audio.removal_revision != self.applied_audio_removal {
+            for path in &snapshot.audio.removed_paths {
+                if path.starts_with(&self.work_dir) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            self.applied_audio_removal = snapshot.audio.removal_revision;
+        }
+        if let Some(message) = &snapshot.audio.message {
+            if self.ui.status != *message {
+                self.ui.status = message.clone();
+            }
+        }
         let ppt_closing = self.ppt.closing.is_some();
         if ppt_closing != self.ppt_closing_reported
             && self
@@ -484,7 +497,12 @@ impl App {
                     target_click,
                     expires_at: _,
                 } => {
-                    if shutting_down || now >= expires_at {
+                    if self.application.take_effect_cancelled(id) {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("local open effect отменён прикладным lifecycle".into()),
+                        )
+                    } else if shutting_down || now >= expires_at {
                         (
                             EffectStatus::Cancelled,
                             Some("local open effect не исполнен: deadline/shutdown".into()),
@@ -507,6 +525,85 @@ impl App {
                             Ok(()) => (EffectStatus::Dispatched, None),
                             Err(error) => (EffectStatus::Failed, Some(error)),
                         }
+                    }
+                }
+                PlatformEffect::LocalStep {
+                    generation,
+                    group_id,
+                    material_sha256,
+                    kind,
+                    action,
+                    ..
+                } => {
+                    if self.application.take_effect_cancelled(id)
+                        || shutting_down
+                        || now >= expires_at
+                    {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("local step не исполнен: deadline/shutdown".into()),
+                        )
+                    } else if !self
+                        .operator_runtime_matches_engine(generation, group_id, &material_sha256)
+                    {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("local step относится к другому движку".into()),
+                        )
+                    } else {
+                        let direction = match action {
+                            crate::application::playback::PlaybackNavAction::Next => 1,
+                            crate::application::playback::PlaybackNavAction::Previous => -1,
+                        };
+                        let accepted = if kind == crate::material::MaterialKind::PowerPoint {
+                            let action = match action {
+                                crate::application::playback::PlaybackNavAction::Next => {
+                                    crate::ppt::NavAction::Next
+                                }
+                                crate::application::playback::PlaybackNavAction::Previous => {
+                                    crate::ppt::NavAction::Previous
+                                }
+                            };
+                            self.operator_runtime_native_action(action)
+                        } else {
+                            self.operator_runtime_standalone_nav(direction);
+                            true
+                        };
+                        if accepted {
+                            (EffectStatus::Dispatched, None)
+                        } else {
+                            (
+                                EffectStatus::Failed,
+                                Some("локальный шаг отклонён adapter'ом".into()),
+                            )
+                        }
+                    }
+                }
+                PlatformEffect::LocalVideoControl {
+                    generation,
+                    group_id,
+                    material_sha256,
+                    control,
+                    ..
+                } => {
+                    if self.application.take_effect_cancelled(id)
+                        || shutting_down
+                        || now >= expires_at
+                    {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("local video control не исполнен: deadline/shutdown".into()),
+                        )
+                    } else if !self
+                        .operator_runtime_matches_engine(generation, group_id, &material_sha256)
+                    {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("local video control относится к другому движку".into()),
+                        )
+                    } else {
+                        self.operator_runtime_video_control(control);
+                        (EffectStatus::Dispatched, None)
                     }
                 }
                 PlatformEffect::LocalClose {

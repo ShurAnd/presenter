@@ -23,6 +23,7 @@ const OPERATOR_MAX_SEQUENCE: usize = 32;
 /// worker. Несколько быстрых действий не перезаписывают одно Option.
 const OPERATOR_MAX_NATIVE_INFLIGHT: usize = 32;
 const OPERATOR_NATIVE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_ENGINE_OBSERVATIONS: usize = 8;
 const OPERATOR_VISIBILITY_RETRY: Duration = Duration::from_millis(400);
 const OPERATOR_VISIBILITY_MAX_BACKOFF: Duration = Duration::from_secs(8);
 const OPERATOR_VISIBILITY_MAX_FAILURES: u32 = 6;
@@ -422,6 +423,10 @@ pub(crate) struct OperatorRuntime {
     catch_up_since: Instant,
     last_video_group: Option<(VideoPhase, Option<f64>)>,
     published_engine: Option<PublishedEngine>,
+    /// Terminal observations, которые ещё не приняты Application Runtime.
+    /// Ограничены: повторяется только доставка уже сформированного результата,
+    /// платформенный эффект заново не исполняется.
+    pending_engine_observations: VecDeque<crate::application::playback::LocalEngineObservation>,
     /// Самостоятельный оконный показ без Fleet-группы.
     pub(crate) standalone: bool,
     local_target: (u32, Option<i32>),
@@ -516,6 +521,7 @@ impl Default for OperatorRuntime {
             catch_up_since: Instant::now(),
             last_video_group: None,
             published_engine: None,
+            pending_engine_observations: VecDeque::new(),
             standalone: false,
             local_target: (1, Some(0)),
             local_total: None,
@@ -793,6 +799,40 @@ impl App {
             }
             other => {
                 self.ui.status = format!("Самостоятельный показ: {other:?}");
+                false
+            }
+        }
+    }
+
+    /// GUI intent для локального шага. Решение об исполнимости принимает
+    /// PlaybackRuntime; adapter получает уже проверенную identity.
+    pub(crate) fn operator_runtime_step_intent(
+        &mut self,
+        action: crate::application::playback::PlaybackNavAction,
+    ) -> bool {
+        let command = crate::application::commands::AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::Step { action },
+        );
+        match self.application.try_submit(command) {
+            Ok(_) => true,
+            Err(error) => {
+                self.ui.status = error.message;
+                false
+            }
+        }
+    }
+
+    pub(crate) fn operator_runtime_video_control_intent(
+        &mut self,
+        control: crate::fleet::protocol::VideoControl,
+    ) -> bool {
+        let command = crate::application::commands::AppCommand::Playback(
+            crate::application::playback::PlaybackCommand::VideoControl { control },
+        );
+        match self.application.try_submit(command) {
+            Ok(_) => true,
+            Err(error) => {
+                self.ui.status = error.message;
                 false
             }
         }
@@ -1121,6 +1161,16 @@ impl App {
                 self.operator_runtime.state = OperatorRuntimeState::Failed;
                 self.operator_runtime.error =
                     Some("размер локального файла не совпадает с проверенным материалом".into());
+                let gen = generation
+                    .unwrap_or_else(|| self.operator_runtime.next_generation());
+                self.operator_runtime.generation = gen;
+                self.operator_runtime_queue_release_terminal(
+                    material.group_id,
+                    &material.file.sha256,
+                    gen,
+                    material.kind,
+                    crate::application::playback::PlaybackPhase::Failed,
+                );
                 return;
             }
             Err(error) => {
@@ -1128,6 +1178,16 @@ impl App {
                 self.operator_runtime.state = OperatorRuntimeState::Failed;
                 self.operator_runtime.error =
                     Some(format!("локальный материал недоступен: {error}"));
+                let gen = generation
+                    .unwrap_or_else(|| self.operator_runtime.next_generation());
+                self.operator_runtime.generation = gen;
+                self.operator_runtime_queue_release_terminal(
+                    material.group_id,
+                    &material.file.sha256,
+                    gen,
+                    material.kind,
+                    crate::application::playback::PlaybackPhase::Failed,
+                );
                 return;
             }
         }
@@ -1338,6 +1398,9 @@ impl App {
         let wait_ppt = closing.wait_ppt;
         let waited_ms = now.duration_since(closing.started).as_millis();
         let close_reason = closing.reason.clone();
+        let terminal_group = closing.group_id;
+        let terminal_sha = closing.material_sha256.clone();
+        let terminal_kind = closing.kind;
         let poll = if closing.confirmed {
             ReleasePoll::Confirmed
         } else {
@@ -1349,6 +1412,15 @@ impl App {
             )
         };
         if poll == ReleasePoll::Confirmed {
+            // Terminal Idle отправляется адресно в момент подтверждения
+            // release, а не только из периодического ветки tick.
+            self.operator_runtime_queue_release_terminal(
+                terminal_group,
+                &terminal_sha,
+                gen,
+                terminal_kind,
+                crate::application::playback::PlaybackPhase::Idle,
+            );
             self.operator_runtime.closing = None;
             self.operator_runtime.state = if self.cfg.operator_show_material {
                 OperatorRuntimeState::Idle
@@ -1365,6 +1437,13 @@ impl App {
             return;
         }
         if let ReleasePoll::Failed(reason) = poll {
+            self.operator_runtime_queue_release_terminal(
+                terminal_group,
+                &terminal_sha,
+                gen,
+                terminal_kind,
+                crate::application::playback::PlaybackPhase::Failed,
+            );
             let first = self.operator_runtime.state != OperatorRuntimeState::Failed;
             self.operator_runtime.state = OperatorRuntimeState::Failed;
             self.operator_runtime.error = Some(reason.clone());
@@ -1675,6 +1754,23 @@ impl App {
     /// Фактически открытый локальный видео-движок принадлежит именно этой
     /// группе и материалу. Проверка активного ShowSnapshot сама по себе
     /// недостаточна: локальный runtime может ещё не успеть переключиться.
+    pub(crate) fn operator_runtime_matches_engine(
+        &self,
+        generation: u64,
+        group_id: u64,
+        material_sha256: &str,
+    ) -> bool {
+        self.operator_runtime.generation == generation
+            && self.operator_runtime.closing.is_none()
+            && self.operator_runtime.material.as_ref().is_some_and(|material| {
+                material.group_id == group_id
+                    && material
+                        .file
+                        .sha256
+                        .eq_ignore_ascii_case(material_sha256)
+            })
+    }
+
     pub(crate) fn operator_runtime_video_matches(
         &self,
         group_id: u64,
@@ -2012,6 +2108,11 @@ impl App {
     }
 
     pub(crate) fn operator_runtime_tick(&mut self, now: Instant) {
+        // Terminal observations доставляются до любых ранних выходов:
+        // Disabled/Closing/standalone/отсутствие Fleet-группы не должны
+        // скрывать подтверждение освобождения или ошибку открытия.
+        self.operator_runtime_flush_engine_observations();
+        self.operator_runtime_publish_engine_state(now);
         self.operator_runtime_expire_native_actions(now);
         if self.mode != fleet::AppMode::Controller {
             self.operator_runtime_poll_release(now);
@@ -2193,24 +2294,106 @@ impl App {
             position: if phase == PlaybackPhase::Active { position } else { None },
             authority_epoch: self.show.playback.authority_epoch,
         };
-        let published = PublishedEngine {
-            group_id: observation.group_id,
-            material_sha256: observation.material_sha256.clone(),
-            generation: observation.generation.0,
-            kind: observation.kind,
-            phase: observation.phase,
-            position: observation.position,
-            authority_epoch: observation.authority_epoch,
+        self.operator_runtime_queue_engine_observation(observation);
+    }
+
+    fn operator_runtime_queue_engine_observation(
+        &mut self,
+        observation: crate::application::playback::LocalEngineObservation,
+    ) {
+        if let Some(last) = self.operator_runtime.pending_engine_observations.back() {
+            if last.group_id == observation.group_id
+                && last.generation == observation.generation
+                && last.phase == observation.phase
+                && last
+                    .material_sha256
+                    .eq_ignore_ascii_case(&observation.material_sha256)
+            {
+                return;
+            }
+        }
+        if self.operator_runtime.pending_engine_observations.len()
+            >= MAX_PENDING_ENGINE_OBSERVATIONS
+        {
+            self.operator_runtime.pending_engine_observations.pop_front();
+            jlog!(
+                "[OperatorRuntime] ENGINE_OBSERVATION_OVERFLOW gen={} phase={}",
+                observation.generation.0,
+                observation.phase.label()
+            );
+        }
+        self.operator_runtime
+            .pending_engine_observations
+            .push_back(observation);
+        self.operator_runtime_flush_engine_observations();
+    }
+
+    fn operator_runtime_flush_engine_observations(&mut self) {
+        while let Some(observation) = self
+            .operator_runtime
+            .pending_engine_observations
+            .front()
+            .cloned()
+        {
+            let published = PublishedEngine {
+                group_id: observation.group_id,
+                material_sha256: observation.material_sha256.clone(),
+                generation: observation.generation.0,
+                kind: observation.kind,
+                phase: observation.phase,
+                position: observation.position,
+                authority_epoch: observation.authority_epoch,
+            };
+            if self.operator_runtime.published_engine.as_ref() == Some(&published) {
+                self.operator_runtime.pending_engine_observations.pop_front();
+                continue;
+            }
+            let command = crate::application::commands::AppCommand::Show(
+                crate::application::commands::ShowCommand::LocalEngine(observation),
+            );
+            match self.application.try_submit_material_result(command) {
+                Ok(_) => {
+                    self.operator_runtime.published_engine = Some(published);
+                    self.operator_runtime.pending_engine_observations.pop_front();
+                }
+                Err((error, _)) if error.code == "runtime_busy" => break,
+                Err((error, _)) => {
+                    jlog!(
+                        "[OperatorRuntime] ENGINE_OBSERVATION_DELIVERY_FAILED code={} message={}",
+                        error.code,
+                        error.message
+                    );
+                    self.operator_runtime.pending_engine_observations.pop_front();
+                }
+            }
+        }
+    }
+
+    fn operator_runtime_queue_release_terminal(
+        &mut self,
+        group_id: u64,
+        material_sha256: &str,
+        generation: u64,
+        kind: MaterialKind,
+        phase: crate::application::playback::PlaybackPhase,
+    ) {
+        use crate::application::playback::{
+            EngineGeneration, EngineKind, LocalEngineObservation,
         };
-        if self.operator_runtime.published_engine.as_ref() == Some(&published) {
-            return;
-        }
-        let command = crate::application::commands::AppCommand::Show(
-            crate::application::commands::ShowCommand::LocalEngine(observation),
-        );
-        if self.application.try_submit(command).is_ok() {
-            self.operator_runtime.published_engine = Some(published);
-        }
+
+        let observation = LocalEngineObservation {
+            group_id,
+            material_sha256: material_sha256.to_ascii_lowercase(),
+            generation: EngineGeneration(generation),
+            kind: EngineKind::from_material(
+                Some(kind),
+                crate::material::DisplayMode::Native,
+            ),
+            phase,
+            position: None,
+            authority_epoch: self.show.playback.authority_epoch,
+        };
+        self.operator_runtime_queue_engine_observation(observation);
     }
 
     /// Проверить terminal result ранее принятой LocalOperatorClick. Пока

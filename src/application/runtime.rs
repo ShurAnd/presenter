@@ -121,6 +121,7 @@ pub(crate) struct ApplicationHandle {
     fleet_events: Receiver<FleetForward>,
     platform_effects: Receiver<PlatformEffect>,
     material_effects: Receiver<MaterialEffect>,
+    cancelled_effects: super::effects::CancelledEffectSet,
     snapshot: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -164,10 +165,12 @@ impl ApplicationHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let journal = Arc::new(Mutex::new(CommandJournal::default()));
+        let cancelled_effects = super::effects::new_cancelled_effect_set();
         let thread_snapshot = snapshot.clone();
         let thread_done = done.clone();
         let thread_stop = stop.clone();
         let thread_journal = journal.clone();
+        let thread_cancelled_effects = cancelled_effects.clone();
         let join = thread::Builder::new()
             .name("application-runtime".into())
             .spawn(move || {
@@ -187,6 +190,7 @@ impl ApplicationHandle {
                     done_tx,
                     wake,
                     thread_journal,
+                    thread_cancelled_effects,
                 );
             })
             .map_err(|error| {
@@ -207,6 +211,7 @@ impl ApplicationHandle {
             fleet_events,
             platform_effects,
             material_effects,
+            cancelled_effects,
             snapshot,
             stop,
             done,
@@ -383,6 +388,10 @@ impl ApplicationHandle {
         effects
     }
 
+    pub(crate) fn take_effect_cancelled(&self, id: super::effects::EffectId) -> bool {
+        super::effects::take_effect_cancelled(&self.cancelled_effects, id)
+    }
+
     /// Effects подготовки/identity/синхронизации материалов. GUI исполняет их
     /// существующими workers и возвращает terminal result с generation.
     pub(crate) fn drain_material_effects(&self, limit: usize) -> Vec<MaterialEffect> {
@@ -536,6 +545,7 @@ struct RuntimeState {
     fleet: FleetService,
     show: ShowRuntime,
     playback: super::playback_runtime::PlaybackRuntime,
+    audio: super::audio::AudioService,
     materials: MaterialRuntime,
     operations: OperationRegistry,
     metrics: RuntimeMetrics,
@@ -562,6 +572,7 @@ impl RuntimeState {
             fleet: self.fleet.snapshot(),
             recovery: self.recovery.view(),
             show,
+            audio: self.audio.snapshot(),
             materials,
             event,
             operations: self.operations.view(),
@@ -597,6 +608,7 @@ fn run_runtime(
     done_tx: Sender<()>,
     wake: Arc<dyn Fn() + Send + Sync>,
     journal: Arc<Mutex<CommandJournal>>,
+    cancelled_effects: super::effects::CancelledEffectSet,
 ) {
     let playback_effects = effects.clone();
     let mut runtime = RuntimeState {
@@ -605,7 +617,11 @@ fn run_runtime(
         recovery,
         fleet,
         show: ShowRuntime::new(effects),
-        playback: super::playback_runtime::PlaybackRuntime::new(playback_effects),
+        playback: super::playback_runtime::PlaybackRuntime::new(
+            playback_effects,
+            cancelled_effects,
+        ),
+        audio: super::audio::AudioService::new(true, false, 74),
         materials: MaterialRuntime::new(material_effects),
         operations: OperationRegistry::default(),
         metrics: RuntimeMetrics::default(),
@@ -619,6 +635,7 @@ fn run_runtime(
     scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::PlaybackTick);
+    scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::AudioTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
     let mut last_metrics_publish = Instant::now();
@@ -767,6 +784,11 @@ fn run_runtime(
                     );
                     scheduler.schedule_after(SHOW_TICK, ScheduledTask::PlaybackTick);
                 }
+                ScheduledTask::AudioTick => {
+                    runtime.audio.tick();
+                    runtime.materials.set_audio_sources(runtime.audio.sync_sources());
+                    scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::AudioTick);
+                }
                 ScheduledTask::MaterialTick => {
                     runtime.materials.tick(Instant::now());
                     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
@@ -787,11 +809,13 @@ fn run_runtime(
         let fleet_dirty = runtime.fleet.take_dirty();
         let show_dirty = runtime.show.take_dirty();
         let playback_dirty = runtime.playback.take_dirty();
+        let audio_dirty = runtime.audio.take_dirty();
         let material_dirty = runtime.materials.take_dirty();
         if recovery_dirty
             || fleet_dirty
             || show_dirty
             || playback_dirty
+            || audio_dirty
             || material_dirty
             || metrics_due
         {
@@ -814,7 +838,8 @@ fn run_runtime(
     let unflushed_forward_events = runtime.fleet.pending_len();
     runtime.fleet.detach(true);
     runtime.show.set_handle(None, runtime.fleet.generation());
-    runtime.playback.shutdown();
+    let playback_shutdown = runtime.playback.shutdown();
+    let audio_shutdown = runtime.audio.shutdown();
     runtime.show.shutdown_effects();
     let material_save_error = runtime.materials.shutdown(Instant::now()).err();
     if let Some(error) = &material_save_error {
@@ -829,6 +854,8 @@ fn run_runtime(
         material_save_error,
         cancelled_commands,
         unflushed_forward_events,
+        playback: playback_shutdown,
+        audio: audio_shutdown,
     });
     runtime.publish(&snapshot_cell);
     done.store(true, Ordering::SeqCst);
@@ -913,8 +940,16 @@ fn handle_input(
             let recovery_dirty = runtime.recovery.take_dirty();
             let fleet_dirty = runtime.fleet.take_dirty();
             let show_dirty = runtime.show.take_dirty();
+            let playback_dirty = runtime.playback.take_dirty();
+            let audio_dirty = runtime.audio.take_dirty();
             let material_dirty = runtime.materials.take_dirty();
-            if recovery_dirty || fleet_dirty || show_dirty || material_dirty {
+            if recovery_dirty
+                || fleet_dirty
+                || show_dirty
+                || playback_dirty
+                || audio_dirty
+                || material_dirty
+            {
                 runtime.publish(snapshot_cell);
                 let revision = runtime.revision;
                 runtime.event(events, wake, ApplicationEvent::StateChanged { revision });
@@ -1421,6 +1456,20 @@ fn handle_command(
                 Ok(()) => CommandReply::Accepted { operation: None },
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "playback_rejected",
+                    message: error,
+                }),
+            }
+        }
+        AppCommand::Audio(command) => {
+            match runtime.audio.handle(command, Instant::now()) {
+                Ok(_removed) => {
+                    runtime
+                        .materials
+                        .set_audio_sources(runtime.audio.sync_sources());
+                    CommandReply::Accepted { operation: None }
+                }
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "audio_rejected",
                     message: error,
                 }),
             }

@@ -45,7 +45,7 @@ impl App {
             video: self.session.show.as_ref().and_then(Show::video).map(|v| VideoInfo { state: v.state, pos: v.pos as u32, dur: v.dur as u32 }),
             screen: self.stage.screen,
             timer: self.stage.timer.info(),
-            audio: self.player.engine.info(),
+            audio: self.application.snapshot().audio.info.clone(),
             background: self.cfg.background.clone(),
             zoom: self.session.show.as_ref().map_or(1.0, |s| s.zoom),
             view: self.slide_view(),
@@ -433,19 +433,54 @@ impl App {
             | Cmd::AudioRemove { .. }
             | Cmd::AudioMove { .. }
             | Cmd::AudioClear) => {
-                let mode = matches!(c, Cmd::AudioMode { .. } | Cmd::AudioVolume { .. });
-                for f in self.player.engine.apply(c) {
-                    if f.starts_with(&self.work_dir) {
-                        let _ = std::fs::remove_file(f);
+                use crate::application::audio::AudioCommand;
+                let command = match &c {
+                    Cmd::AudioPlay { id } => AudioCommand::Play { id: *id },
+                    Cmd::AudioInsert { id } => AudioCommand::Insert { id: *id },
+                    Cmd::AudioEndInsert => AudioCommand::EndInsert,
+                    Cmd::AudioToggle => AudioCommand::Toggle,
+                    Cmd::AudioStop => AudioCommand::Stop,
+                    Cmd::AudioNext => AudioCommand::Next,
+                    Cmd::AudioPrev => AudioCommand::Prev,
+                    Cmd::AudioSeek { secs } => AudioCommand::Seek { secs: *secs },
+                    Cmd::AudioMode { list, repeat } => AudioCommand::SetMode {
+                        list: *list,
+                        repeat: *repeat,
+                    },
+                    Cmd::AudioVolume { volume } => AudioCommand::SetVolume {
+                        volume: (*volume).min(100),
+                    },
+                    Cmd::AudioRemove { id } => AudioCommand::Remove { id: *id },
+                    Cmd::AudioMove { id, up } => AudioCommand::Move {
+                        id: *id,
+                        up: *up,
+                    },
+                    Cmd::AudioClear => AudioCommand::Clear,
+                    _ => return,
+                };
+                let mode = matches!(&c, Cmd::AudioMode { .. } | Cmd::AudioVolume { .. });
+                match self.application.submit(
+                    crate::application::commands::AppCommand::Audio(command),
+                ) {
+                    crate::application::commands::CommandReply::Accepted { .. } => {}
+                    crate::application::commands::CommandReply::Rejected(error) => {
+                        self.ui.status = error.message;
                     }
+                    other => self.ui.status = format!("Аудио: {other:?}"),
                 }
-                // Режим и громкость плеера запоминаются (записываются при смене режима и при выходе).
+                // Режим и громкость запоминаются; авторитетное состояние
+                // списка находится в Application Runtime.
                 if mode {
-                    let changed = (self.cfg.audio_list, self.cfg.audio_repeat) != (self.player.engine.list, self.player.engine.repeat);
-                    (self.cfg.audio_list, self.cfg.audio_repeat, self.cfg.audio_volume) = (self.player.engine.list, self.player.engine.repeat, self.player.engine.volume);
-                    if changed {
-                        self.save_cfg();
+                    match c {
+                        Cmd::AudioMode { list, repeat } => {
+                            (self.cfg.audio_list, self.cfg.audio_repeat) = (list, repeat);
+                        }
+                        Cmd::AudioVolume { volume } => {
+                            self.cfg.audio_volume = volume.min(100);
+                        }
+                        _ => {}
                     }
+                    self.save_cfg();
                 }
             }
             Cmd::BackgroundReset => {
@@ -1644,9 +1679,9 @@ impl App {
     }
 
     fn save_audio_list(&mut self) {
-        let audio: Vec<SavedItem> = self
-            .player
-            .engine
+        let snapshot = self.application.snapshot();
+        let audio: Vec<SavedItem> = snapshot
+            .audio
             .tracks
             .iter()
             .map(|track| SavedItem {
@@ -1738,11 +1773,25 @@ impl App {
             Err(_) => Vec::new(),
         };
         let mut missing = 0usize;
+        let mut tracks = Vec::new();
         for item in audio {
             if item.src.is_file() {
-                self.player.engine.add(item.src, item.name);
+                tracks.push((item.src, item.name));
             } else {
                 missing += 1;
+            }
+        }
+        if !tracks.is_empty() {
+            match self.application.submit(
+                crate::application::commands::AppCommand::Audio(
+                    crate::application::audio::AudioCommand::AddMany { tracks },
+                ),
+            ) {
+                crate::application::commands::CommandReply::Accepted { .. } => {}
+                crate::application::commands::CommandReply::Rejected(error) => {
+                    self.ui.status = error.message;
+                }
+                other => self.ui.status = format!("Аудиосписок: {other:?}"),
             }
         }
         if missing > 0 {
@@ -1797,8 +1846,12 @@ impl App {
                 missing += 1;
             }
         }
-        if !self.session.items.is_empty() || !self.player.engine.tracks.is_empty() {
-            self.ui.status = format!("Список восстановлен (файлов: {}", self.session.items.len() + self.player.engine.tracks.len());
+        let audio_tracks = self.application.snapshot().audio.tracks.len();
+        if !self.session.items.is_empty() || audio_tracks != 0 {
+            self.ui.status = format!(
+                "Список восстановлен (файлов: {})",
+                self.session.items.len() + audio_tracks
+            );
             if missing > 0 {
                 self.ui.status += &format!(", не найдено: {missing}");
             }
@@ -1844,7 +1897,17 @@ impl App {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default()
         });
-        self.player.engine.add(path, name);
+        match self.application.submit(
+            crate::application::commands::AppCommand::Audio(
+                crate::application::audio::AudioCommand::Add { src: path, name },
+            ),
+        ) {
+            crate::application::commands::CommandReply::Accepted { .. } => {}
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
+            }
+            other => self.ui.status = format!("Аудио: {other:?}"),
+        }
         self.session.dirty = true;
     }
 
@@ -2404,12 +2467,17 @@ impl App {
                         }
                     }
                 }
+                #[cfg(test)]
                 Out::Audio(ev) => {
                     self.session.dirty |= self.player.engine.on_event(ev);
                     if let Some(m) = self.player.engine.message.take() {
                         self.ui.status = m;
                         self.session.dirty = true;
                     }
+                }
+                #[cfg(not(test))]
+                Out::Audio(_) => {
+                    // Аудиособытия принимает Application Runtime.
                 }
                 Out::Health(h) => self.net.local_health = Some(h),
                 Out::Video { gen, ev } => {
@@ -2592,7 +2660,9 @@ impl App {
                     // с другого сеанса этого окна — сбрасываем, как при запуске программы.
                     self.reset_show_cursor();
                     // Сервер восстанавливает свой список (если в окне ещё ничего нет).
-                    if self.session.items.is_empty() && self.player.engine.tracks.is_empty() {
+                    if self.session.items.is_empty()
+                        && self.application.snapshot().audio.tracks.is_empty()
+                    {
                         self.load_list(ctx);
                     }
                     // Файлы из `--add` — после восстановления списка (иначе он не восстановился бы).

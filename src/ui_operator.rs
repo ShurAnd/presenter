@@ -4112,10 +4112,14 @@ impl App {
                 self.operator_runtime.video.is_some(),
             ) == VideoRoute::LocalOperator
         {
-            self.operator_runtime_video_control(control);
-            self.ui.status = format!("Видео оператора: {}", video_control_label(control));
+            let accepted = self.operator_runtime_video_control_intent(control);
+            self.ui.status = if accepted {
+                format!("Видео оператора: {}", video_control_label(control))
+            } else {
+                "Видео оператора: команда отклонена".into()
+            };
             jlog!(
-                "[OperatorRuntime] OPERATOR_VIDEO_INTENT_ROUTED context=standalone source=controls command={:?}",
+                "[OperatorRuntime] OPERATOR_VIDEO_INTENT_ROUTED context=standalone source=controls command={:?} accepted={accepted}",
                 control
             );
             return;
@@ -4130,7 +4134,8 @@ impl App {
         let Some(video) = self.operator_runtime.video.as_ref() else {
             return false;
         };
-        if !video_seek_phase_allowed(video.phase) {
+        let phase = video.phase;
+        if !video_seek_phase_allowed(phase) {
             return false;
         }
         let target = video
@@ -4140,12 +4145,11 @@ impl App {
         if !target.is_finite() || target < 0.0 {
             return false;
         }
-        video.player.seek_to(target);
+        let accepted = self.operator_runtime_video_control_intent(VideoControl::Seek(target));
         jlog!(
-            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_TO position={target:.3} phase={:?}",
-            video.phase
+            "[OperatorRuntime] OPERATOR_VIDEO_SEEK_TO position={target:.3} phase={phase:?} accepted={accepted}"
         );
-        true
+        accepted
     }
 
     /// Одно намерение Space из активного окна/главного Controller. Возвращает

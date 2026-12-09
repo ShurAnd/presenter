@@ -116,6 +116,9 @@ pub(crate) enum MaterialCommand {
     SetActiveMaterial {
         id: Option<MaterialId>,
     },
+    /// Повторно опубликовать полный material+audio desired set после старта
+    /// или перезапуска Fleet sync handle.
+    RepublishSync,
     ClearMaterials,
 }
 
@@ -149,6 +152,7 @@ pub(crate) struct MaterialRuntime {
     effects: SyncSender<MaterialEffect>,
     next_worker_token: u64,
     last_sync: Vec<MaterialSyncSource>,
+    audio_sources: Vec<MaterialSyncSource>,
     save_retry_at: Option<Instant>,
     dirty: bool,
     active_preparations: BTreeMap<MaterialId, (u64, Instant)>,
@@ -162,6 +166,7 @@ impl MaterialRuntime {
             effects,
             next_worker_token: 1,
             last_sync: Vec::new(),
+            audio_sources: Vec::new(),
             save_retry_at: None,
             dirty: true,
             active_preparations: BTreeMap::new(),
@@ -340,6 +345,10 @@ impl MaterialRuntime {
             }
             MaterialCommand::SetActiveMaterial { id } => {
                 self.dirty |= self.service.set_active(id);
+            }
+            MaterialCommand::RepublishSync => {
+                self.last_sync.clear();
+                self.emit_sync();
             }
             MaterialCommand::ClearMaterials => {
                 self.service.clear();
@@ -532,8 +541,19 @@ impl MaterialRuntime {
         }
     }
 
+    /// Прикладной audio owner передаёт сюда только стабильные дескрипторы
+    /// треков. Publication всегда содержит полный набор material+audio.
+    pub(crate) fn set_audio_sources(&mut self, sources: Vec<MaterialSyncSource>) {
+        if self.audio_sources == sources {
+            return;
+        }
+        self.audio_sources = sources;
+        self.emit_sync();
+    }
+
     fn emit_sync(&mut self) {
-        let materials = self.sync_sources();
+        let mut materials = self.sync_sources();
+        materials.extend(self.audio_sources.iter().cloned());
         if materials == self.last_sync {
             return;
         }

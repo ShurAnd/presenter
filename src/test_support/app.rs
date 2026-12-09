@@ -140,6 +140,7 @@ pub(crate) fn test_app() -> App {
             selected: None,
             seek: None,
         },
+        applied_audio_removal: 0,
         ui: Ui {
             nav_compact: None,
             settings_page: 0,

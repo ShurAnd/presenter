@@ -1,0 +1,211 @@
+//! Application-owned audio playlist and playback policy.
+//!
+//! `audio::Audio`/libmpv remains the platform engine. `player::Player` is the
+//! existing policy object; this service owns it inside Application Runtime so
+//! the GUI cannot maintain a second authoritative track list.
+
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+
+use crate::audio::AudioEvent;
+use crate::net::{AudioInfo, Cmd};
+
+#[derive(Clone, Debug)]
+pub(crate) enum AudioCommand {
+    Add { src: PathBuf, name: String },
+    AddMany { tracks: Vec<(PathBuf, String)> },
+    Remove { id: u64 },
+    Move { id: u64, up: bool },
+    Clear,
+    Play { id: u64 },
+    Insert { id: u64 },
+    EndInsert,
+    Toggle,
+    Stop,
+    Next,
+    Prev,
+    Seek { secs: u32 },
+    SetMode { list: bool, repeat: bool },
+    SetVolume { volume: u8 },
+    Initialize { list: bool, repeat: bool, volume: u8 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AudioTrackView {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) src: PathBuf,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AudioSnapshot {
+    pub(crate) revision: u64,
+    pub(crate) info: AudioInfo,
+    pub(crate) message: Option<String>,
+    pub(crate) tracks: Vec<AudioTrackView>,
+    pub(crate) removal_revision: u64,
+    pub(crate) removed_paths: Vec<PathBuf>,
+}
+
+pub(crate) struct AudioService {
+    player: crate::player::Player,
+    events: Receiver<AudioEvent>,
+    revision: u64,
+    removal_revision: u64,
+    last_removed: Vec<PathBuf>,
+    dirty: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AudioShutdownReport {
+    pub(crate) tracks: usize,
+    pub(crate) state: crate::net::AudioState,
+    pub(crate) stop_posted: bool,
+    pub(crate) message: Option<String>,
+}
+
+impl AudioService {
+    pub(crate) fn new(list: bool, repeat: bool, volume: u8) -> Self {
+        let (tx, events) = std::sync::mpsc::channel();
+        let player = crate::player::Player::new(
+            list,
+            repeat,
+            volume,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        );
+        Self {
+            player,
+            events,
+            revision: 1,
+            removal_revision: 0,
+            last_removed: Vec::new(),
+            dirty: true,
+        }
+    }
+
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub(crate) fn sync_sources(&self) -> Vec<super::material_runtime::MaterialSyncSource> {
+        self.player
+            .tracks
+            .iter()
+            .filter_map(|track| {
+                let name = if crate::fleet::transfer::is_supported_name(&track.name) {
+                    track.name.clone()
+                } else {
+                    track.src.file_name()?.to_string_lossy().to_string()
+                };
+                Some(super::material_runtime::MaterialSyncSource {
+                    key: format!("a:{}", track.id),
+                    name,
+                    path: track.src.clone(),
+                    generation: 0,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn snapshot(&self) -> AudioSnapshot {
+        AudioSnapshot {
+            revision: self.revision,
+            info: self.player.info(),
+            message: self.player.message.clone(),
+            tracks: self
+                .player
+                .tracks
+                .iter()
+                .map(|track| AudioTrackView {
+                    id: track.id,
+                    name: track.name.clone(),
+                    src: track.src.clone(),
+                })
+                .collect(),
+            removal_revision: self.removal_revision,
+            removed_paths: self.last_removed.clone(),
+        }
+    }
+
+    pub(crate) fn handle(
+        &mut self,
+        command: AudioCommand,
+        _now: std::time::Instant,
+    ) -> Result<Vec<PathBuf>, String> {
+        let cmd = match command {
+            AudioCommand::Add { src, name } => {
+                self.player.add(src, name);
+                self.touch();
+                return Ok(Vec::new());
+            }
+            AudioCommand::AddMany { tracks } => {
+                for (src, name) in tracks {
+                    self.player.add(src, name);
+                }
+                self.touch();
+                return Ok(Vec::new());
+            }
+            AudioCommand::Initialize {
+                list,
+                repeat,
+                volume,
+            } => {
+                self.player.list = list;
+                self.player.repeat = repeat;
+                self.player.volume = volume.min(100);
+                self.touch();
+                return Ok(Vec::new());
+            }
+            AudioCommand::Remove { id } => Cmd::AudioRemove { id },
+            AudioCommand::Move { id, up } => Cmd::AudioMove { id, up },
+            AudioCommand::Clear => Cmd::AudioClear,
+            AudioCommand::Play { id } => Cmd::AudioPlay { id },
+            AudioCommand::Insert { id } => Cmd::AudioInsert { id },
+            AudioCommand::EndInsert => Cmd::AudioEndInsert,
+            AudioCommand::Toggle => Cmd::AudioToggle,
+            AudioCommand::Stop => Cmd::AudioStop,
+            AudioCommand::Next => Cmd::AudioNext,
+            AudioCommand::Prev => Cmd::AudioPrev,
+            AudioCommand::Seek { secs } => Cmd::AudioSeek { secs },
+            AudioCommand::SetMode { list, repeat } => Cmd::AudioMode { list, repeat },
+            AudioCommand::SetVolume { volume } => Cmd::AudioVolume { volume: volume.min(100) },
+        };
+        let removed = self.player.apply(cmd);
+        if !removed.is_empty() {
+            self.removal_revision = self.removal_revision.saturating_add(1);
+            self.last_removed = removed.clone();
+        }
+        self.touch();
+        Ok(removed)
+    }
+
+    pub(crate) fn tick(&mut self) {
+        let mut changed = false;
+        while let Ok(event) = self.events.try_recv() {
+            changed |= self.player.on_event(event);
+        }
+        if changed {
+            self.touch();
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) -> AudioShutdownReport {
+        let info_before = self.player.info();
+        let _ = self.player.apply(Cmd::AudioStop);
+        self.touch();
+        AudioShutdownReport {
+            tracks: info_before.tracks.len(),
+            // Stop posted не считается физическим завершением mpv.
+            state: info_before.state,
+            stop_posted: true,
+            message: self.player.message.clone(),
+        }
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        self.dirty = true;
+    }
+}

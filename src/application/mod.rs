@@ -8,6 +8,7 @@
 //! исполняет GUI на допустимом потоке. Runtime не импортирует egui и не зависит
 //! от перерисовки окна.
 
+pub(crate) mod audio;
 pub(crate) mod commands;
 pub(crate) mod effects;
 pub(crate) mod event_session;

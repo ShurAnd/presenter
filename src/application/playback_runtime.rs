@@ -1,4 +1,4 @@
-//! Application-owned local playback lifecycle.
+﻿//! Application-owned local playback lifecycle.
 //!
 //! The GUI/platform adapter owns COM/HWND/PDFium/mpv/GPU resources. This
 //! runtime owns the decisions: which material should be open, which generation
@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 use crate::fleet::protocol::FileMeta;
 use crate::material::MaterialKind;
 
-use super::effects::{next_effect_id, EffectId, EffectStatus, PlatformEffect, PlatformEffectResult};
+use super::effects::{
+    mark_effect_cancelled, next_effect_id, CancelledEffectSet, EffectId, EffectStatus,
+    PlatformEffect, PlatformEffectResult,
+};
 use super::material_snapshot::{MaterialSnapshot, MaterialView};
 use super::playback::{
     EngineGeneration, LocalEngineObservation, PlaybackCommand, PlaybackLifecycleSnapshot,
@@ -24,6 +27,7 @@ use super::show::ShowSnapshot;
 
 const OPEN_DEADLINE: Duration = Duration::from_secs(120);
 const CLOSE_DEADLINE: Duration = Duration::from_secs(45);
+const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_PENDING_EFFECTS: usize = 32;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -76,6 +80,23 @@ struct ClosingLease {
     unconfirmed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenSuppression {
+    group_id: u64,
+    material_sha256: String,
+    standalone: bool,
+}
+
+impl OpenSuppression {
+    fn matches(&self, identity: &EngineIdentity) -> bool {
+        self.group_id == identity.group_id
+            && self.standalone == identity.standalone
+            && self
+                .material_sha256
+                .eq_ignore_ascii_case(&identity.file.sha256)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingPlaybackEffect {
     generation: EngineGeneration,
@@ -85,10 +106,12 @@ struct PendingPlaybackEffect {
 
 pub(crate) struct PlaybackRuntime {
     effects: SyncSender<PlatformEffect>,
+    cancelled_effects: CancelledEffectSet,
     current: Option<EngineLease>,
     pending_open: Option<OpenIntent>,
     closing: Option<ClosingLease>,
     standalone: Option<OpenIntent>,
+    suppression: Option<OpenSuppression>,
     enabled: bool,
     retired: usize,
     pending_effects: BTreeMap<EffectId, PendingPlaybackEffect>,
@@ -98,13 +121,18 @@ pub(crate) struct PlaybackRuntime {
 }
 
 impl PlaybackRuntime {
-    pub(crate) fn new(effects: SyncSender<PlatformEffect>) -> Self {
+    pub(crate) fn new(
+        effects: SyncSender<PlatformEffect>,
+        cancelled_effects: CancelledEffectSet,
+    ) -> Self {
         Self {
             effects,
+            cancelled_effects,
             current: None,
             pending_open: None,
             closing: None,
             standalone: None,
+            suppression: None,
             enabled: true,
             retired: 0,
             pending_effects: BTreeMap::new(),
@@ -164,6 +192,7 @@ impl PlaybackRuntime {
             pending_open: self.pending_open.is_some(),
             pending_generation: self.pending_open.as_ref().and_then(|pending| pending.generation),
             closing: self.closing.is_some(),
+            suppressed: self.suppression.is_some(),
             retired: self.retired,
             error: self.last_error.clone(),
             last_effect_status: self.last_effect_status.clone(),
@@ -188,12 +217,53 @@ impl PlaybackRuntime {
                     return Err("материал самостоятельного показа не найден".into());
                 };
                 let intent = self.standalone_intent(material)?;
+                self.suppression = None;
                 self.standalone = Some(intent.clone());
                 self.ensure_open(intent, Instant::now());
                 self.dirty = true;
                 Ok(())
             }
+            PlaybackCommand::Step { action } => {
+                let current = self.active_control_lease(show, None)?;
+                let (generation, group_id, material_sha256, kind) = (
+                    current.generation,
+                    current.identity.group_id,
+                    current.identity.file.sha256.clone(),
+                    current.identity.kind,
+                );
+                let id = next_effect_id();
+                let effect = PlatformEffect::LocalStep {
+                    id,
+                    generation: generation.0,
+                    group_id,
+                    material_sha256,
+                    kind,
+                    action,
+                    expires_at: Instant::now() + CONTROL_DEADLINE,
+                };
+                self.push_local_control_effect(id, generation, "local_step", effect)
+            }
+            PlaybackCommand::VideoControl { control } => {
+                let current = self.active_control_lease(show, Some(MaterialKind::Video))?;
+                let (generation, group_id, material_sha256) = (
+                    current.generation,
+                    current.identity.group_id,
+                    current.identity.file.sha256.clone(),
+                );
+                let id = next_effect_id();
+                let effect = PlatformEffect::LocalVideoControl {
+                    id,
+                    generation: generation.0,
+                    group_id,
+                    material_sha256,
+                    control,
+                    expires_at: Instant::now() + CONTROL_DEADLINE,
+                };
+                self.push_local_control_effect(id, generation, "local_video_control", effect)
+            }
             PlaybackCommand::ReopenCurrent => {
+                self.suppression = None;
+                let standalone = self.standalone.clone();
                 self.standalone = None;
                 if let Some(active) = show.active() {
                     if !active.closing {
@@ -201,7 +271,8 @@ impl PlaybackRuntime {
                             self.queue_pending(intent);
                         }
                     }
-                } else if let Some(intent) = self.standalone.clone() {
+                } else if let Some(intent) = standalone {
+                    self.standalone = Some(intent.clone());
                     self.queue_pending(intent);
                 }
                 if self.current.is_some() {
@@ -213,6 +284,9 @@ impl PlaybackRuntime {
             }
             PlaybackCommand::SetEnabled(enabled) => {
                 self.enabled = enabled;
+                if enabled {
+                    self.suppression = None;
+                }
                 if !enabled {
                     self.standalone = None;
                     self.pending_open = None;
@@ -228,6 +302,20 @@ impl PlaybackRuntime {
                 Ok(())
             }
             PlaybackCommand::CloseCurrent { reason } => {
+                // Явный CloseCurrent удерживает ту же identity от
+                // самопроизвольного повторного open со стороны tick.
+                if let Some(identity) = self
+                    .current
+                    .as_ref()
+                    .map(|current| &current.identity)
+                    .or_else(|| self.pending_open.as_ref().map(|pending| &pending.identity))
+                {
+                    self.suppression = Some(OpenSuppression {
+                        group_id: identity.group_id,
+                        material_sha256: identity.file.sha256.clone(),
+                        standalone: identity.standalone,
+                    });
+                }
                 self.standalone = None;
                 self.pending_open = None;
                 self.request_close(&reason, Instant::now());
@@ -281,6 +369,13 @@ impl PlaybackRuntime {
             match self.active_intent(active, materials) {
                 Ok(Some(intent)) => {
                     self.standalone = None;
+                    if self.suppression_matches(&intent.identity) {
+                        if self.current.is_some() && self.closing.is_none() {
+                            self.request_close("close_current", now);
+                        }
+                        return;
+                    }
+                    self.suppression = None;
                     self.ensure_open(intent, now);
                 }
                 Ok(None) => {}
@@ -292,6 +387,13 @@ impl PlaybackRuntime {
                 }
             }
         } else if let Some(intent) = self.standalone.clone() {
+            if self.suppression_matches(&intent.identity) {
+                if self.current.is_some() && self.closing.is_none() {
+                    self.request_close("close_current", now);
+                }
+                return;
+            }
+            self.suppression = None;
             self.ensure_open(intent, now);
         } else if self.current.is_some() || self.pending_open.is_some() {
             self.pending_open = None;
@@ -360,12 +462,19 @@ impl PlaybackRuntime {
     }
 
     pub(crate) fn complete_effect(&mut self, result: &PlatformEffectResult) {
-        let Some(pending) = self.pending_effects.remove(&result.id) else {
+        let Some(pending) = self.pending_effects.get(&result.id).cloned() else {
             return;
         };
+        // Identity результата проверяется до удаления pending effect.
         if result.generation != pending.generation.0 {
+            self.last_effect_status = Some(format!(
+                "{}: ignored (result generation {})",
+                pending.kind, result.generation
+            ));
+            self.dirty = true;
             return;
         }
+        self.pending_effects.remove(&result.id);
         match result.status {
             EffectStatus::Failed | EffectStatus::Cancelled | EffectStatus::Unconfirmed => {
                 self.last_error = result
@@ -403,9 +512,18 @@ impl PlaybackRuntime {
         }
     }
 
-    pub(crate) fn shutdown(&mut self) {
-        self.pending_open = None;
+    pub(crate) fn shutdown(&mut self) -> crate::application::playback::PlaybackShutdownReport {
+        let pending_open_cancelled = self.pending_open.take().is_some();
         self.standalone = None;
+        let open_ids: Vec<EffectId> = self
+            .pending_effects
+            .iter()
+            .filter(|(_, pending)| pending.kind == "local_open")
+            .map(|(id, _)| *id)
+            .collect();
+        for id in open_ids {
+            mark_effect_cancelled(&self.cancelled_effects, id);
+        }
         let had_current = self.current.take().is_some();
         let had_closing = self.closing.take().is_some();
         if had_current || had_closing {
@@ -416,10 +534,20 @@ impl PlaybackRuntime {
                 Some("playback shutdown: освобождение движка не подтверждено".into());
             self.last_effect_status = Some("shutdown: active/closing retired".into());
         }
+        let pending_effects_cancelled = self.pending_effects.len();
         for (_, pending) in std::mem::take(&mut self.pending_effects) {
             self.last_effect_status = Some(format!("{}: cancelled (shutdown)", pending.kind));
         }
         self.dirty = true;
+        crate::application::playback::PlaybackShutdownReport {
+            pending_open_cancelled,
+            active_retired: had_current,
+            closing_retired: had_closing,
+            pending_effects_cancelled,
+            confirmed_retired: self.retired,
+            unconfirmed: had_current || had_closing || pending_effects_cancelled > 0,
+            last_error: self.last_error.clone(),
+        }
     }
 
     fn active_intent(
@@ -490,6 +618,87 @@ impl PlaybackRuntime {
         })
     }
 
+    fn active_control_lease(
+        &self,
+        show: &ShowSnapshot,
+        expected: Option<MaterialKind>,
+    ) -> Result<&EngineLease, String> {
+        let Some(current) = self.current.as_ref() else {
+            return Err("локальный движок не открыт".into());
+        };
+        if current.phase != PlaybackPhase::Active {
+            return Err("локальный движок ещё не активен".into());
+        }
+        if expected.is_some_and(|expected| current.identity.kind != expected) {
+            return Err("команда не применима к открытому материалу".into());
+        }
+        if expected.is_none()
+            && !matches!(
+                current.identity.kind,
+                MaterialKind::PowerPoint | MaterialKind::Pdf | MaterialKind::Image
+            )
+        {
+            return Err("шаг доступен только Native/PDF/Image".into());
+        }
+        if let Some(active) = show.active() {
+            if active.closing
+                || active.group_id != current.identity.group_id
+                || !active
+                    .material
+                    .sha256
+                    .eq_ignore_ascii_case(&current.identity.file.sha256)
+            {
+                return Err("команда относится к другому показу".into());
+            }
+        } else if !current.identity.standalone {
+            return Err("самостоятельный движок уже закрыт".into());
+        }
+        Ok(current)
+    }
+
+    fn push_local_control_effect(
+        &mut self,
+        id: EffectId,
+        generation: EngineGeneration,
+        kind: &'static str,
+        effect: PlatformEffect,
+    ) -> Result<(), String> {
+        if self.pending_effects.len() >= MAX_PENDING_EFFECTS {
+            self.last_error = Some("очередь playback effects заполнена".into());
+            return Err("очередь platform effects заполнена".into());
+        }
+        match self.effects.try_send(effect) {
+            Ok(()) => {
+                self.pending_effects.insert(
+                    id,
+                    PendingPlaybackEffect {
+                        generation,
+                        kind,
+                        deadline: Instant::now() + CONTROL_DEADLINE,
+                    },
+                );
+                self.last_effect_status = Some(format!("{kind}: queued"));
+                self.last_error = None;
+                self.dirty = true;
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => {
+                self.last_error = Some(format!("очередь platform effects заполнена при {kind}"));
+                Err("очередь platform effects заполнена".into())
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.last_error = Some(format!("канал platform effects закрыт при {kind}"));
+                Err("канал platform effects закрыт".into())
+            }
+        }
+    }
+
+    fn suppression_matches(&self, identity: &EngineIdentity) -> bool {
+        self.suppression
+            .as_ref()
+            .is_some_and(|suppressed| suppressed.matches(identity))
+    }
+
     /// Поставить open в pending и сразу назначить поколение. Adapter обязан
     /// подтвердить именно эту identity, а не выбрать поколение сам.
     fn queue_pending(&mut self, mut intent: OpenIntent) {
@@ -518,6 +727,11 @@ impl PlaybackRuntime {
             .as_ref()
             .is_some_and(|pending| pending.identity.same_content(&intent.identity))
         {
+            // Повторная доставка Close после временной перегрузки канала:
+            // pending B уже существует, но A всё ещё открыт.
+            if self.current.is_some() && self.closing.is_none() {
+                self.request_close("material_change", now);
+            }
             return;
         }
         self.queue_pending(intent);
@@ -560,16 +774,32 @@ impl PlaybackRuntime {
             target_click: intent.target.click,
             expires_at: now + OPEN_DEADLINE,
         };
-        if self.effects.try_send(effect).is_err() {
-            self.current = Some(EngineLease {
-                identity: intent.identity,
-                generation,
-                phase: PlaybackPhase::Failed,
-                target: intent.target,
-            });
-            self.last_error = Some("очередь platform effects заполнена при open".into());
-            self.dirty = true;
-            return;
+        match self.effects.try_send(effect) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                // Эффект не доставлен: возвращаем намерение в pending и
+                // повторим отправку при освобождении очереди.
+                self.pending_open = Some(OpenIntent {
+                    identity: intent.identity,
+                    target: intent.target,
+                    generation: Some(generation),
+                });
+                self.last_error = Some("очередь platform effects заполнена при open".into());
+                self.dirty = true;
+                return;
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.current = Some(EngineLease {
+                    identity: intent.identity,
+                    generation,
+                    phase: PlaybackPhase::Failed,
+                    target: intent.target,
+                });
+                self.last_error =
+                    Some("канал platform effects закрыт: open не исполнен".into());
+                self.dirty = true;
+                return;
+            }
         }
         self.current = Some(EngineLease {
             identity: intent.identity,
@@ -590,10 +820,28 @@ impl PlaybackRuntime {
         self.dirty = true;
     }
 
+    fn cancel_open_effects(&mut self, generation: EngineGeneration) {
+        let ids: Vec<EffectId> = self
+            .pending_effects
+            .iter()
+            .filter(|(_, pending)| {
+                pending.kind == "local_open" && pending.generation == generation
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            mark_effect_cancelled(&self.cancelled_effects, id);
+            self.pending_effects.remove(&id);
+        }
+    }
+
     fn request_close(&mut self, reason: &str, now: Instant) {
         let Some(current) = self.current.take() else {
             return;
         };
+        // Пока LocalClose не исполнен, открытие этого поколения уже не
+        // является актуальным намерением.
+        self.cancel_open_effects(current.generation);
         if self
             .closing
             .as_ref()
@@ -617,11 +865,23 @@ impl PlaybackRuntime {
             reason: reason.to_string(),
             expires_at: now + CLOSE_DEADLINE,
         };
-        if let Err(TrySendError::Full(_)) = self.effects.try_send(effect) {
-            self.last_error = Some("очередь platform effects заполнена при close".into());
-            self.current = Some(current);
-            self.dirty = true;
-            return;
+        match self.effects.try_send(effect) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.last_error = Some("очередь platform effects заполнена при close".into());
+                self.current = Some(current);
+                self.dirty = true;
+                return;
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                let mut current = current;
+                current.phase = PlaybackPhase::Unconfirmed;
+                self.current = Some(current);
+                self.last_error =
+                    Some("канал platform effects закрыт: close не доставлен".into());
+                self.dirty = true;
+                return;
+            }
         }
         self.closing = Some(ClosingLease {
             identity: current.identity,

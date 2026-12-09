@@ -961,8 +961,11 @@ struct RenderState {
     thumb_failed: HashSet<(u64, usize)>,
 }
 
-/// Плеер: движок и состояние выбора в интерфейсе.
+/// Плеер: состояние выбора в интерфейсе. Авторитетный список и playback
+/// policy принадлежат Application Runtime (`application::audio`).
 struct PlayerState {
+    /// Test-only legacy policy object; production GUI к нему не обращается.
+    #[cfg(test)]
     engine: player::Player,
     /// Что последний раз записано в audio_<порт>.json.
     saved_audio: String,
@@ -1020,6 +1023,8 @@ struct App {
     net: Net,
     render: RenderState,
     player: PlayerState,
+    /// Последняя обработанная revision удалённых аудиофайлов.
+    applied_audio_removal: u64,
     ui: Ui,
     /// ВКС Vinteo: управление кодеком через его веб-интерфейс — отдельно от показа.
     vinteo: vinteo::VinteoState,
@@ -1254,13 +1259,8 @@ impl App {
                 ctx.request_repaint();
             })
         };
-        let player = {
-            let (tx, ctx) = (out_tx.clone(), ctx.clone());
-            player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, move |ev| {
-                let _ = tx.send(Out::Audio(ev));
-                ctx.request_repaint();
-            })
-        };
+        #[cfg(test)]
+        let player = player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, |_| {});
         // Предпросмотр оператора: отдельный дисковый кэш профиля, не кэш Agent.
         let (preview_cache, preview_cache_error) = match preview::PreviewCache::open_unbounded(preview::cache_dir_for_profile()) {
             Ok(cache) => (cache, None),
@@ -1407,11 +1407,13 @@ impl App {
                 thumb_failed: HashSet::new(),
             },
             player: PlayerState {
+                #[cfg(test)]
                 engine: player,
                 saved_audio: String::new(),
                 selected: None,
                 seek: None,
             },
+            applied_audio_removal: 0,
             ui: Ui {
                 nav_compact: None,
                 settings_page: 0,
@@ -1492,6 +1494,15 @@ impl App {
                 application::playback::PlaybackCommand::SetEnabled(
                     app.cfg.operator_show_material,
                 ),
+            ),
+        );
+        let _ = app.application.submit(
+            application::commands::AppCommand::Audio(
+                application::audio::AudioCommand::Initialize {
+                    list: app.cfg.audio_list,
+                    repeat: app.cfg.audio_repeat,
+                    volume: app.cfg.audio_volume,
+                },
             ),
         );
         // Постоянная TLS-идентичность и реестр доверия нужны только Controller.
@@ -1577,7 +1588,7 @@ impl App {
             || self.fleet.controller.handle.is_some()
             || !self.fleet.controller.lab.agents().is_empty()
             || self.vinteo.handle.is_some()
-            || self.player.engine.info().state != AudioState::Stopped
+            || self.application.snapshot().audio.info.state != AudioState::Stopped
     }
 
     /// PPTX и видео получают Esc через глобальный обработчик; PDF/изображения —

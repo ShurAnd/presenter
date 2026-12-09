@@ -886,39 +886,9 @@ impl App {
     /// Списки презентаций и аудио остаются единственным источником истины.
     pub(crate) fn fleet_publish_materials(&mut self) {
         let Some(sync) = &self.fleet.controller.sync else { return };
-        let mut materials: Vec<fleet::sync::MaterialSource> = Vec::new();
-        for material in self.material_snapshot.materials.iter() {
-            let Some(name) = material_name(&material.name, &material.src) else {
-                continue;
-            };
-            materials.push(fleet::sync::MaterialSource {
-                key: format!("i:{}", material.id),
-                name,
-                path: material.src.clone(),
-            });
-        }
-        for t in &self.player.engine.tracks {
-            let Some(name) = material_name(&t.name, &t.src) else { continue };
-            materials.push(fleet::sync::MaterialSource {
-                key: format!("a:{}", t.id),
-                name,
-                path: t.src.clone(),
-            });
-        }
-        if materials != self.fleet_last_materials {
-            // Обычно generation уже зафиксирован application-owned
-            // SyncMaterials effect. Заполняем только отсутствующие ключи:
-            // GUI не должен перезаписывать более точную публикацию runtime.
-            for material in self.material_snapshot.materials.iter() {
-                self.fleet
-                    .controller
-                    .sync_material_generations
-                    .entry(format!("i:{}", material.id))
-                    .or_insert(material.hash_generation);
-            }
-            sync.set_materials(materials.clone());
-            self.fleet_last_materials = materials;
-        }
+        // Единственный desired set публикует application-owned
+        // MaterialEffect::SyncMaterials (материалы + аудио). GUI здесь только
+        // переносит наблюдения sync handle в MaterialService.
         // Прикладное состояние transfer публикуется в MaterialService как
         // наблюдение adapter'а. Решения о дальнейшей синхронизации остаются
         // за runtime/sync worker, GUI ничего не запускает повторно.
@@ -1113,6 +1083,13 @@ impl App {
         let sync_tx = sync.sender();
         self.fleet.controller.sync = Some(sync);
         self.raster.reset_transport();
+        // Новый sync handle не имеет желаемого набора: application публикует
+        // полный material+audio set заново.
+        let _ = self.application.submit(
+            crate::application::commands::AppCommand::Material(
+                crate::application::material_runtime::MaterialCommand::RepublishSync,
+            ),
+        );
         let handle = Arc::new(fleet::controller::start_with_sync(
             self.fleet.controller.cfg.clone(),
             identity,
@@ -3280,21 +3257,19 @@ impl App {
             .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::PowerPoint))
         {
             if self.show_native_action(crate::fleet::protocol::NativeAction::Previous) {
-                self.operator_runtime_native_action(crate::ppt::NavAction::Previous);
+                let _ = self.operator_runtime_step_intent(
+                    crate::application::playback::PlaybackNavAction::Previous,
+                );
             }
         } else if self.show.active().is_some() {
             self.show_prev();
         } else if self.operator_runtime.standalone {
-            if self
-                .operator_runtime
-                .material
-                .as_ref()
-                .is_some_and(|material| material.kind == crate::material::MaterialKind::PowerPoint)
-                && self.operator_runtime_native_action(crate::ppt::NavAction::Previous)
-            {
-                return;
+            if !self.operator_runtime_step_intent(
+                crate::application::playback::PlaybackNavAction::Previous,
+            ) {
+                self.ui.status = "Локальный шаг назад отклонён".into();
             }
-            self.operator_runtime_standalone_nav(-1);
+            return;
         } else if self.session.show.is_some() {
             self.act(Cmd::Prev);
         }
@@ -3316,21 +3291,19 @@ impl App {
             .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::PowerPoint))
         {
             if self.show_native_action(crate::fleet::protocol::NativeAction::Next) {
-                self.operator_runtime_native_action(crate::ppt::NavAction::Next);
+                let _ = self.operator_runtime_step_intent(
+                    crate::application::playback::PlaybackNavAction::Next,
+                );
             }
         } else if self.show.active().is_some() {
             self.show_next();
         } else if self.operator_runtime.standalone {
-            if self
-                .operator_runtime
-                .material
-                .as_ref()
-                .is_some_and(|material| material.kind == crate::material::MaterialKind::PowerPoint)
-                && self.operator_runtime_native_action(crate::ppt::NavAction::Next)
-            {
-                return;
+            if !self.operator_runtime_step_intent(
+                crate::application::playback::PlaybackNavAction::Next,
+            ) {
+                self.ui.status = "Локальный шаг вперёд отклонён".into();
             }
-            self.operator_runtime_standalone_nav(1);
+            return;
         } else if self.session.show.is_some() {
             self.act(Cmd::Next);
         }

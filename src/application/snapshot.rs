@@ -66,6 +66,8 @@ pub(crate) struct ShutdownReport {
     pub(crate) material_save_error: Option<String>,
     pub(crate) cancelled_commands: usize,
     pub(crate) unflushed_forward_events: usize,
+    pub(crate) playback: super::playback::PlaybackShutdownReport,
+    pub(crate) audio: super::audio::AudioShutdownReport,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +80,7 @@ pub(crate) struct ApplicationSnapshot {
     pub(crate) fleet: FleetSnapshot,
     pub(crate) recovery: RecoveryView,
     pub(crate) show: ShowSnapshot,
+    pub(crate) audio: super::audio::AudioSnapshot,
     pub(crate) materials: super::material_snapshot::MaterialSnapshot,
     pub(crate) event: super::material_snapshot::EventSnapshot,
     pub(crate) operations: Vec<OperationView>,
@@ -100,6 +103,7 @@ impl ApplicationSnapshot {
             fleet,
             recovery,
             show: ShowSnapshot::default(),
+            audio: Default::default(),
             materials: Default::default(),
             event: Default::default(),
             operations: Vec::new(),

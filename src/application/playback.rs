@@ -1,4 +1,4 @@
-//! Read-only playback contract and application-owned position authority.
+﻿//! Read-only playback contract and application-owned position authority.
 //!
 //! Platform adapters (COM/PowerPoint, PDFium, mpv/MFPlay, windows and GPU
 //! resources) remain in the GUI thread. This module contains only serialisable
@@ -302,15 +302,39 @@ pub(crate) struct PlaybackLifecycleSnapshot {
     pub(crate) pending_open: bool,
     pub(crate) pending_generation: Option<EngineGeneration>,
     pub(crate) closing: bool,
+    /// Явно принятый CloseCurrent удерживает повторное открытие той же
+    /// identity до нового пользовательского намерения.
+    pub(crate) suppressed: bool,
     pub(crate) retired: usize,
     pub(crate) error: Option<String>,
     pub(crate) last_effect_status: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackNavAction {
+    Next,
+    Previous,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlaybackShutdownReport {
+    pub(crate) pending_open_cancelled: bool,
+    pub(crate) active_retired: bool,
+    pub(crate) closing_retired: bool,
+    pub(crate) pending_effects_cancelled: usize,
+    pub(crate) confirmed_retired: usize,
+    pub(crate) unconfirmed: bool,
+    pub(crate) last_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum PlaybackCommand {
     /// Открыть самостоятельный локальный показ выбранного материала.
     OpenStandalone { item_id: u64 },
+    /// Семантическое действие локального Native PowerPoint.
+    Step { action: PlaybackNavAction },
+    /// Транспортная команда самостоятельного локального видео.
+    VideoControl { control: crate::fleet::protocol::VideoControl },
     /// Закрыть текущий локальный движок без выбора нового материала.
     CloseCurrent { reason: String },
     /// Повторное открытие после Failed/Idle/потери окна.
