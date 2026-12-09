@@ -114,6 +114,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             other => return Err(format!("Fleet Attach: неожиданный ответ {other:?}")),
         }
         let wake = handle.fleet_wake();
+        let attach_generation = handle.snapshot().fleet.generation;
         event_tx
             .send(crate::fleet::FleetEvent::ServerStarted {
                 address: "127.0.0.1:1".into(),
@@ -190,10 +191,13 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if !forwarded.iter().any(|event| {
             matches!(
                 event,
-                crate::application::fleet::FleetForward::AgentUpsert { .. }
+                crate::application::fleet::FleetForward::AgentUpsert {
+                    generation,
+                    ..
+                } if *generation == attach_generation
             )
         }) {
-            return Err("GUI не получил FleetForward::AgentUpsert".into());
+            return Err("GUI не получил FleetForward::AgentUpsert своего поколения".into());
         }
 
         event_tx
@@ -212,6 +216,24 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if handle.snapshot().fleet.attached {
             return Err("Fleet receiver остался привязан после Detach".into());
         }
+        let detached_generation = handle.snapshot().fleet.generation;
+        if detached_generation != attach_generation {
+            return Err("Detach не должен инвалидировать финальные результаты поколения".into());
+        }
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(4);
+        match handle.submit(AppCommand::Fleet(FleetCommand::Attach {
+            receiver: second_rx,
+            handle: None,
+            reset: true,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("повторный Fleet Attach: {other:?}")),
+        }
+        if handle.snapshot().fleet.generation == detached_generation {
+            return Err("повторный Attach не сменил generation Controller".into());
+        }
+        let _ = second_tx.send(crate::fleet::FleetEvent::ServerStopped);
+        let _ = handle.submit(AppCommand::Fleet(FleetCommand::Detach { clear: true }));
     }
 
     // Pending не должен выдаваться за отказ: команда остаётся в очереди, а

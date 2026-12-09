@@ -313,9 +313,16 @@ impl App {
         // Прикладной runtime — единственный потребитель authoritative Fleet
         // receiver. GUI получает ограниченный поток событий и read-only registry.
         let mut spawn_after_events = 0usize;
+        let active_generation = self.application.snapshot().fleet.generation;
         for forward in self.application.drain_fleet_events(128) {
             let ev = match forward {
-                crate::application::fleet::FleetForward::AgentUpsert { record: rec, was_online } => {
+                crate::application::fleet::FleetForward::AgentUpsert { generation, record: rec, was_online } => {
+                    if generation != active_generation {
+                        jlog!(
+                            "[FleetController] STALE_FORWARD generation={generation} current={active_generation}"
+                        );
+                        continue;
+                    }
                     if self.fleet.controller.chairman_states.get(&rec.agent_id).is_some_and(|(session, _)| *session != rec.session_id) {
                         self.fleet.controller.chairman_states.remove(&rec.agent_id);
                     }
@@ -370,7 +377,15 @@ impl App {
                     }
                     continue;
                 }
-                crate::application::fleet::FleetForward::Event(ev) => ev,
+                crate::application::fleet::FleetForward::Event { generation, event } => {
+                    if generation != active_generation {
+                        jlog!(
+                            "[FleetController] STALE_FORWARD_EVENT generation={generation} current={active_generation}"
+                        );
+                        continue;
+                    }
+                    event
+                }
             };
             match ev {
                 // Runtime всегда присылает AgentUpsert обёрнутым с was_online;
@@ -1007,9 +1022,6 @@ impl App {
         self.fleet_sync_stop();
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
-            for r in h.drain_control_results() {
-                self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
-            }
         }
         let _ = self.application.submit(
             crate::application::commands::AppCommand::Fleet(
@@ -1209,11 +1221,6 @@ impl App {
         self.fleet_sync_stop();
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
-            // Последний дренаж терминальных control-подтверждений до detach;
-            // обычный поток обрабатывает runtime.
-            for r in h.drain_control_results() {
-                self.fleet_apply_control_result(&r.agent_id, &r.action, r.ok, r.message);
-            }
             self.fleet.controller.closing.push(h);
         }
         let _ = self.application.submit(

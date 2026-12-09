@@ -381,11 +381,36 @@ fn snapshot_ping(shared: &SharedSnapshot, agent_id: &str, session_id: u64, rtt_m
 
 /// Ограниченная доставка в GUI: критические состояния всё равно доступны через
 /// `ControllerSnapshot`, поэтому переполнение не теряет итоговый статус.
+static EVENT_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
+
+/// Явный счётчик событий, не поместившихся в ограниченный канал. Overflow
+/// виден в FleetSnapshot и журнале; snapshot остаётся механизмом reconciliation.
+pub fn event_overflows() -> u64 {
+    EVENT_OVERFLOWS.load(Ordering::SeqCst)
+}
+
 fn emit(ev: &SyncSender<FleetEvent>, wake: &Arc<dyn Fn() + Send + Sync>, event: FleetEvent) {
-    match ev.try_send(event) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => jlog!("[FleetController] Очередь событий GUI переполнена; состояние доступно в снимке"),
-        Err(TrySendError::Disconnected(_)) => {}
+    // Высокочастотная telemetry и presentation state могут быть восстановлены
+    // из ControllerSnapshot; для них допустим coalescing с явным overflow.
+    // Управляющие события и подтверждения не теряются: bounded sync channel
+    // оказывает backpressure сетевому worker, а не GUI.
+    let recoverable = matches!(
+        &event,
+        FleetEvent::AgentActivity { .. }
+            | FleetEvent::PresentationState { .. }
+            | FleetEvent::ControlResult { .. }
+    );
+    if recoverable {
+        match ev.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                EVENT_OVERFLOWS.fetch_add(1, Ordering::SeqCst);
+                jlog!("[FleetController] Восстановимое событие пропущено; overflow зафиксирован, snapshot восстанавливает состояние");
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    } else if ev.send(event).is_err() {
+        // Runtime остановлен: сетевой worker завершает работу.
     }
     (wake)();
 }

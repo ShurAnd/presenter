@@ -76,7 +76,7 @@ impl App {
             })
             .unwrap_or_default();
         format!(
-            "Application runtime: {} · rev {} · instance {} · режим {} · {} · операция: {} · fleet attached={} server={} pending={} backpressure={} forwarded={}{} · циклов {}, команд {}, наблюдений {}, сроков {}, snapshot {}, gap {}",
+            "Application runtime: {} · rev {} · instance {} · режим {} · {} · операция: {} · fleet attached={} server={} pending={} backpressure={} forwarded={} overflow={}{} · циклов {}, команд {}, наблюдений {}, сроков {}, snapshot {}, gap {}",
             if snapshot.shutting_down { "останов" } else { "работает" },
             snapshot.revision,
             self.application.instance_id() % 1_000_000,
@@ -92,6 +92,7 @@ impl App {
             fleet.pending_forward,
             fleet.backpressure,
             fleet.forwarded_events,
+            fleet.event_overflows,
             if fleet.server_error.is_empty() {
                 shutdown
             } else {

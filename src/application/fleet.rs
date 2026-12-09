@@ -24,14 +24,21 @@ use crate::fleet::{AgentRegistry, FleetEvent};
 
 pub(crate) const FORWARD_CAPACITY: usize = 256;
 pub(crate) const MAX_PENDING_FORWARD: usize = 512;
-const MAX_EVENTS_PER_POLL: usize = 64;
+const MAX_EVENTS_PER_POLL: usize = 256;
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Событие для GUI. `was_online` вычисляется runtime до применения registry,
 /// чтобы legacy-адаптер не зависел от уже обновлённого snapshot.
 pub(crate) enum FleetForward {
-    AgentUpsert { record: crate::fleet::registry::AgentRecord, was_online: bool },
-    Event(FleetEvent),
+    AgentUpsert {
+        generation: u64,
+        record: crate::fleet::registry::AgentRecord,
+        was_online: bool,
+    },
+    Event {
+        generation: u64,
+        event: FleetEvent,
+    },
 }
 
 /// Read-only снимок прикладной части Fleet Controller.
@@ -39,12 +46,14 @@ pub(crate) enum FleetForward {
 pub(crate) struct FleetSnapshot {
     pub(crate) registry: Arc<AgentRegistry>,
     pub(crate) attached: bool,
+    pub(crate) generation: u64,
     pub(crate) server_running: bool,
     pub(crate) server_address: String,
     pub(crate) server_error: String,
     pub(crate) pending_forward: usize,
     pub(crate) backpressure: bool,
     pub(crate) forwarded_events: u64,
+    pub(crate) event_overflows: u64,
 }
 
 impl Default for FleetSnapshot {
@@ -52,12 +61,14 @@ impl Default for FleetSnapshot {
         Self {
             registry: Arc::new(AgentRegistry::default()),
             attached: false,
+            generation: 0,
             server_running: false,
             server_address: String::new(),
             server_error: String::new(),
             pending_forward: 0,
             backpressure: false,
             forwarded_events: 0,
+            event_overflows: 0,
         }
     }
 }
@@ -74,6 +85,7 @@ pub(crate) struct FleetService {
     /// пережидают заполненный визуальный канал в отдельном backlog.
     control_backlog: VecDeque<FleetForward>,
     attached: bool,
+    generation: u64,
     server_running: bool,
     server_address: String,
     server_error: String,
@@ -96,6 +108,7 @@ impl FleetService {
             pending: VecDeque::new(),
             control_backlog: VecDeque::new(),
             attached: false,
+            generation: 0,
             server_running: false,
             server_address: String::new(),
             server_error: String::new(),
@@ -120,6 +133,7 @@ impl FleetService {
             self.registry.clear();
             self.snapshot_dirty = true;
         }
+        self.generation = self.generation.wrapping_add(1).max(1);
         self.pending.clear();
         self.control_backlog.clear();
         self.backpressure = false;
@@ -134,13 +148,20 @@ impl FleetService {
     }
 
     pub(crate) fn detach(&mut self, clear: bool) {
+        // Generation меняется только на Attach: финальные ControlResult
+        // остановленного Controller должны дойти до того же поколения GUI.
+        // Новый Attach инвалидирует всё, что осталось в forward channel.
         self.receiver = None;
+        // Терминальные ControlResult принадлежат runtime и на остановке:
+        // забираем их до освобождения service handle. Pending/backlog не
+        // очищаем — generation отфильтрует их в GUI, а snapshot сохранит
+        // диагностику; события не пропадают молча.
+        self.drain_control_results();
+        self.flush_forward();
         self.handle = None;
         self.attached = false;
         self.server_running = false;
         self.server_error.clear();
-        self.pending.clear();
-        self.control_backlog.clear();
         self.backpressure = false;
         if clear {
             self.registry.clear();
@@ -157,12 +178,14 @@ impl FleetService {
         FleetSnapshot {
             registry: self.snapshot.clone(),
             attached: self.attached,
+            generation: self.generation,
             server_running: self.server_running,
             server_address: self.server_address.clone(),
             server_error: self.server_error.clone(),
             pending_forward: self.pending_len(),
             backpressure: self.backpressure,
             forwarded_events: self.forwarded_events,
+            event_overflows: crate::fleet::controller::event_overflows(),
         }
     }
 
@@ -214,9 +237,10 @@ impl FleetService {
             match receiver.try_recv() {
                 Ok(event) => {
                     processed += 1;
-                    let forward = self
-                        .apply(&event)
-                        .unwrap_or(FleetForward::Event(event));
+                    let forward = self.apply(&event).unwrap_or(FleetForward::Event {
+                    generation: self.generation,
+                    event,
+                });
                     self.enqueue(forward);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -261,14 +285,16 @@ impl FleetService {
         let results: Vec<ControlResultRecord> =
             handle.drain_control_results_limit(room.min(MAX_EVENTS_PER_POLL));
         for record in results {
-            self.control_backlog
-                .push_back(FleetForward::Event(FleetEvent::ControlResult {
+            self.control_backlog.push_back(FleetForward::Event {
+                generation: self.generation,
+                event: FleetEvent::ControlResult {
                     op_id: record.op_id,
                     agent_id: record.agent_id,
                     action: record.action,
                     ok: record.ok,
                     message: record.message,
-                }));
+                },
+            });
         }
     }
 
@@ -308,7 +334,11 @@ impl FleetService {
                         && old.session_id == record.session_id
                 });
                 self.registry.upsert(record.clone());
-                forward = Some(FleetForward::AgentUpsert { record: record.clone(), was_online });
+                forward = Some(FleetForward::AgentUpsert {
+                    generation: self.generation,
+                    record: record.clone(),
+                    was_online,
+                });
             }
             FleetEvent::AgentActivity { agent_id, session_id, heartbeat } => {
                 self.registry.apply_activity(agent_id, *session_id, *heartbeat);
