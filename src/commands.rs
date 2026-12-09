@@ -2,6 +2,7 @@
 //! список файлов (добавление, сохранение, восстановление), превью и увеличение слайда.
 
 use super::*;
+use crate::application::commands::AppCommand;
 
 /// Тип материала по нейтральному описанию `StateMsg`, включая удалённый
 /// сервер. Основной источник — вид элемента, имя с расширением — запасной.
@@ -332,6 +333,13 @@ impl App {
                     }
                 };
                 self.session.show = Some(Show { id, page: 0, pages, kind, gen: self.session.show_gen, opened: Instant::now(), zoom: 1.0, center: (0.5, 0.5) });
+                if self.show.active().is_none() {
+                    self.queue_material_command(
+                        crate::application::material_runtime::MaterialCommand::SetActiveMaterial {
+                            id: Some(id),
+                        },
+                    );
+                }
                 // При переходе с PPTX окно PowerPoint может остаться поверх сцены.
                 // Новая PDF-сцена должна повторно запросить фокус у своего viewport,
                 // даже если окно сцены уже существовало до переключения.
@@ -463,20 +471,31 @@ impl App {
                 {
                     return;
                 }
-                if let Some(pos) = self.session.items.iter().position(|i| i.id == id) {
-                    let identity = self
-                        .material_identity
-                        .get(id, &self.session.items[pos].src)
-                        .map(|identity| identity.sha256);
-                    self.raster.remove_item(
-                        id,
-                        &mut self.preview,
-                        self.fleet.controller.sync.as_ref(),
-                    );
-                    let it = self.session.items.remove(pos);
-                    self.thumbnail_prep_remove_item(id, identity.as_deref());
-                    self.delete_files(&it);
+                let Some(item) = self
+                    .session
+                    .items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .cloned()
+                else {
+                    return;
+                };
+                let identity = self
+                    .material_identity
+                    .get(id, &item.src)
+                    .map(|identity| identity.sha256);
+                if !self.apply_material_command(
+                    crate::application::material_runtime::MaterialCommand::RemoveMaterial { id },
+                ) {
+                    return;
                 }
+                self.raster.remove_item(
+                    id,
+                    &mut self.preview,
+                    self.fleet.controller.sync.as_ref(),
+                );
+                self.thumbnail_prep_remove_item(id, identity.as_deref());
+                self.delete_files(&item);
             }
             Cmd::Zoom { step } if self.zoomable() && self.ppt.closing.is_none() => {
                 let view = self.slide_view();
@@ -552,31 +571,35 @@ impl App {
                 }
             }
             Cmd::VideoRepeat { id, on } => {
-                if let Some(it) = self.session.items.iter_mut().find(|i| i.id == id) {
-                    it.repeat = on;
-                }
-                // Видео уже открыто — повтор меняется сразу, без перезапуска.
-                if let Some(ShowKind::Video(v)) = self.session.show.as_ref().filter(|s| s.id == id).map(|s| &s.kind) {
-                    v.player.set_repeat(on);
+                if self.apply_material_command(
+                    crate::application::material_runtime::MaterialCommand::SetRepeat {
+                        id,
+                        repeat: on,
+                    },
+                ) {
+                    // Видео уже открыто — повтор меняется сразу, без перезапуска.
+                    if let Some(ShowKind::Video(v)) = self
+                        .session
+                        .show
+                        .as_ref()
+                        .filter(|s| s.id == id)
+                        .map(|s| &s.kind)
+                    {
+                        v.player.set_repeat(on);
+                    }
                 }
             }
             Cmd::Move { id, up } => {
-                if let Some(pos) = self.session.items.iter().position(|i| i.id == id) {
-                    if up && pos > 0 {
-                        self.session.items.swap(pos, pos - 1);
-                    } else if !up && pos + 1 < self.session.items.len() {
-                        self.session.items.swap(pos, pos + 1);
-                    }
-                }
+                self.apply_material_command(
+                    crate::application::material_runtime::MaterialCommand::MoveMaterial { id, up },
+                );
             }
             Cmd::Clear => {
                 if !self.close_show() {
                     return;
                 }
-                let ids: Vec<u64> = self.session.items.iter().map(|item| item.id).collect();
-                let identities: Vec<(u64, Option<String>)> = self
-                    .session
-                    .items
+                let items: Vec<Item> = self.session.items.clone();
+                let identities: Vec<(u64, Option<String>)> = items
                     .iter()
                     .map(|item| {
                         (
@@ -587,15 +610,18 @@ impl App {
                         )
                     })
                     .collect();
-                for id in ids {
+                if !self.apply_material_command(
+                    crate::application::material_runtime::MaterialCommand::ClearMaterials,
+                ) {
+                    return;
+                }
+                for item in items {
                     self.raster.remove_item(
-                        id,
+                        item.id,
                         &mut self.preview,
                         self.fleet.controller.sync.as_ref(),
                     );
-                }
-                for it in std::mem::take(&mut self.session.items) {
-                    self.delete_files(&it);
+                    self.delete_files(&item);
                 }
                 for (id, sha) in identities {
                     self.thumbnail_prep_remove_item(id, sha.as_deref());
@@ -785,6 +811,13 @@ impl App {
             self.ppt.goto_in_flight = None;
             self.ppt.pos = None;
             self.ppt.click = None;
+            if self.show.active().is_none() {
+                self.queue_material_command(
+                    crate::application::material_runtime::MaterialCommand::SetActiveMaterial {
+                        id: None,
+                    },
+                );
+            }
         }
         self.ui.goto_buf.clear();
         self.render.thumb_failed.clear();
@@ -1565,41 +1598,159 @@ impl App {
     }
 
     /// Сохранить список (порядок, имена, файлы) — он переживает перезапуск программы и сбой.
+    #[cfg(test)]
     pub(crate) fn save_list(&mut self) {
-        let list: Vec<SavedItem> = self.session.items.iter().map(|i| SavedItem { name: i.name.clone(), src: i.src.clone(), repeat: i.repeat }).collect();
-        let audio: Vec<SavedItem> = self.player.engine.tracks.iter().map(|t| SavedItem { name: t.name.clone(), src: t.src.clone(), repeat: false }).collect();
-        let (list_path, audio_path) = (self.list_path(), self.audio_path());
-        for (list, path, saved) in [(list, list_path, &mut self.session.saved_list), (audio, audio_path, &mut self.player.saved_audio)] {
-            let Ok(text) = serde_json::to_string_pretty(&list) else { continue };
-            if text == *saved {
-                continue;
-            }
-            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if let Err(e) = std::fs::create_dir_all(&self.work_dir) {
-                jlog!("Не удалось создать папку списка: {e}");
-                self.ui.status = format!("Не удалось сохранить список ({name}): {e}");
-                continue;
-            }
-            // Через временный файл: при сбое посреди записи старый список останется целым.
-            let tmp = path.with_extension("json.tmp");
-            match std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)) {
-                Ok(()) => *saved = text,
-                Err(e) => {
+        self.save_list_legacy();
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn save_list(&mut self) {
+        // Материалы сохраняет application runtime (autosave/ShutdownBarrier);
+        // GUI сохраняет только прежний аудиоплеер.
+        self.save_audio_list();
+    }
+
+    #[cfg(test)]
+    fn save_list_legacy(&mut self) {
+        let list: Vec<SavedItem> = self
+            .session
+            .items
+            .iter()
+            .map(|item| SavedItem {
+                name: item.name.clone(),
+                src: item.src.clone(),
+                repeat: item.repeat,
+            })
+            .collect();
+        let path = self.list_path();
+        if let Ok(text) = serde_json::to_string_pretty(&list) {
+            if std::fs::create_dir_all(&self.work_dir).is_ok() {
+                let tmp = path.with_extension("json.tmp");
+                if std::fs::write(&tmp, text)
+                    .and_then(|_| std::fs::rename(&tmp, &path))
+                    .is_err()
+                {
                     let _ = std::fs::remove_file(&tmp);
-                    jlog!("Не удалось сохранить список {name}: {e}");
-                    self.ui.status = format!("Не удалось сохранить список ({name}): {e}. Проверьте свободное место на диске.");
                 }
+            }
+        }
+        self.save_audio_list();
+    }
+
+    fn save_audio_list(&mut self) {
+        let audio: Vec<SavedItem> = self
+            .player
+            .engine
+            .tracks
+            .iter()
+            .map(|track| SavedItem {
+                name: track.name.clone(),
+                src: track.src.clone(),
+                repeat: false,
+            })
+            .collect();
+        let Ok(text) = serde_json::to_string_pretty(&audio) else { return };
+        if text == self.player.saved_audio {
+            return;
+        }
+        let path = self.audio_path();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Err(error) = std::fs::create_dir_all(&self.work_dir) {
+            self.ui.status = format!("Не удалось сохранить список ({name}): {error}");
+            return;
+        }
+        let tmp = path.with_extension("json.tmp");
+        match std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)) {
+            Ok(()) => self.player.saved_audio = text,
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                self.ui.status = format!(
+                    "Не удалось сохранить список ({name}): {error}. Проверьте свободное место на диске."
+                );
             }
         }
     }
 
     /// Восстановить список при запуске сервера.
     ///
-    /// Только читает сохранённые списки и возвращает материалы в сессию. Ничего в рабочей
-    /// папке не удаляет: load_list вызывается при каждом создании Controller (в том числе
-    /// при переключении Agent → Controller), а файлы пользователя удалять нельзя. Управляемая
-    /// очистка кэша будет отдельным этапом.
+    /// Материалы читает application runtime; GUI восстанавливает только прежний
+    /// аудиоплеер. Ничего в рабочей папке не удаляется.
+    #[cfg(not(test))]
+    pub(crate) fn load_list(&mut self, _ctx: &egui::Context) {
+        self.load_audio_list();
+        let reply = self
+            .application
+            .submit(AppCommand::Event(
+                crate::application::material_runtime::EventCommand::Load {
+                    path: self.list_path(),
+                    fallback: Some(self.work_dir.join("list.json")),
+                    slides_root: self.work_dir.join(SLIDES_DIR),
+                },
+            ));
+        match reply {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.refresh_material_snapshot_from_runtime();
+                if !self.material_snapshot.materials.is_empty() {
+                    self.thumbnail_list_restored();
+                }
+                self.ui.status = format!(
+                    "Список восстановлен (материалов: {})",
+                    self.material_snapshot.len()
+                );
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status =
+                    "Список материалов восстанавливается application runtime".into();
+            }
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status =
+                    format!("Список не прочитан; рабочее состояние сохранено: {}", error.message);
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Загрузка списка отменена shutdown".into();
+            }
+            other => {
+                self.ui.status = format!("Загрузка списка: неожиданный ответ {other:?}");
+            }
+        }
+    }
+
+    fn load_audio_list(&mut self) {
+        let path = self.audio_path();
+        let audio: Vec<SavedItem> = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(audio) => audio,
+                Err(error) => {
+                    jlog!("Не удалось прочитать аудиосписок: {error}");
+                    self.ui.status = "Аудиосписок не прочитан (повреждён).".into();
+                    Vec::new()
+                }
+            },
+            Err(_) => Vec::new(),
+        };
+        let mut missing = 0usize;
+        for item in audio {
+            if item.src.is_file() {
+                self.player.engine.add(item.src, item.name);
+            } else {
+                missing += 1;
+            }
+        }
+        if missing > 0 {
+            self.ui.status = format!("Аудиосписок: не найдено файлов: {missing}");
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn load_list(&mut self, ctx: &egui::Context) {
+        self.load_list_legacy(ctx);
+    }
+
+    #[cfg(test)]
+    fn load_list_legacy(&mut self, ctx: &egui::Context) {
         // list.json — файл первой сборки с сохранением списка (до раздельных файлов по портам).
         let mut list_restored = false;
         let list: Vec<SavedItem> = match std::fs::read_to_string(self.list_path())
@@ -1669,6 +1820,7 @@ impl App {
 
     /// Папка для слайдов PPTX в картинках: своя для каждого файла (по пути, размеру и времени
     /// изменения). Картинки переживают перезапуск — PowerPoint второй раз их не делает.
+    #[cfg(test)]
     pub(crate) fn slides_dir(&self, src: &Path) -> PathBuf {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1680,6 +1832,17 @@ impl App {
         self.work_dir.join(SLIDES_DIR).join(format!("{:016x}", h.finish()))
     }
 
+    fn add_audio_track(&mut self, path: PathBuf, name: Option<String>) {
+        let name = name.unwrap_or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
+        self.player.engine.add(path, name);
+        self.session.dirty = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn add_local(&mut self, path: PathBuf, name: Option<String>, ctx: &egui::Context) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         // Звук — в плеер, а не в список презентаций.
@@ -1713,19 +1876,77 @@ impl App {
         self.session.dirty = true;
     }
 
-    /// Добавление файлов: клиент отправляет их на сервер, иначе добавляем к себе.
-    pub(crate) fn add_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        for p in paths {
+    /// Добавление файлов: музыка идёт в существующий аудиоплеер, остальные
+    /// материалы — прикладной команде списка.
+    pub(crate) fn add_files(&mut self, paths: Vec<PathBuf>, _ctx: &egui::Context) {
+        let mut materials = Vec::new();
+        let mut audio = Vec::new();
+        for path in paths {
             if self.net.connected {
-                if let Some(c) = &self.net.client {
-                    c.send(CliReq::Upload(p.clone()));
+                if let Some(client) = &self.net.client {
+                    client.send(CliReq::Upload(path.clone()));
                 }
                 // Тот же файл — и на резервный сервер, чтобы на нём было всё для переключения.
-                if let Some(m) = self.mirror_uploader() {
-                    m.send(p);
+                if let Some(mirror) = self.mirror_uploader() {
+                    mirror.send(path);
                 }
+                continue;
+            }
+            let extension = path
+                .extension()
+                .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if AUDIO_EXTS.contains(&extension.as_str()) {
+                audio.push(path);
             } else {
-                self.add_local(p, None, ctx);
+                materials.push(crate::application::materials::NewMaterial {
+                    path,
+                    name: None,
+                });
+            }
+        }
+        for path in audio {
+            self.add_audio_track(path, None);
+        }
+        if !materials.is_empty() {
+            self.apply_material_command(
+                crate::application::material_runtime::MaterialCommand::AddMaterials {
+                    materials,
+                    slides_root: self.work_dir.join(SLIDES_DIR),
+                },
+            );
+        }
+    }
+
+    /// Отправить прикладную команду материалов и обновить read-only проекцию
+    /// без ожидания следующего кадра. Список остаётся собственностью runtime.
+    pub(crate) fn apply_material_command(
+        &mut self,
+        command: crate::application::material_runtime::MaterialCommand,
+    ) -> bool {
+        match self.application.submit(AppCommand::Material(command)) {
+            crate::application::commands::CommandReply::Accepted { .. }
+            | crate::application::commands::CommandReply::ShowAccepted { .. } => {
+                self.refresh_material_snapshot_from_runtime();
+                true
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.ui.status =
+                    "Команда материалов принята runtime; состояние обновится после подтверждения"
+                        .into();
+                false
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.ui.status = "Команда материалов отменена shutdown".into();
+                false
+            }
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.ui.status = error.message;
+                false
+            }
+            other => {
+                self.ui.status = format!("Команда материалов: неожиданный ответ {other:?}");
+                false
             }
         }
     }
@@ -1736,25 +1957,48 @@ impl App {
         while let Ok(out) = self.bus.rx.try_recv() {
             match out {
                 Out::Prepared { id, result, linked } => {
-                    if let Some(it) = self.session.items.iter_mut().find(|i| i.id == id) {
-                        match result {
-                            Ok((pdf, pages)) => {
-                                it.pdf = pdf;
-                                it.pages = pages;
-                                it.status = Status::Ready;
-                            }
-                            Err(e) => {
-                                jlog!("Файл «{}» не подготовлен: {e}", it.name);
-                                it.status = Status::Error(e);
-                            }
-                        }
-                        // Видео по ссылке — предупредить сразу, при загрузке, а не на мероприятии.
+                    if let Some((material_id, generation)) =
+                        self.material_prep_workers.remove(&id)
+                    {
                         if !linked.is_empty() {
-                            jlog!("В «{}» видео по ссылке, файлов нет: {}", it.name, linked.join(", "));
-                            self.ui.status = format!("Внимание: в «{}» {} — их не будет на экране. Вставьте видео в саму презентацию", it.name, linked_text(&linked));
+                            jlog!(
+                                "[Materials] prepared material={material_id} linked={}",
+                                linked.join(", ")
+                            );
                         }
-                        it.linked = linked;
-                        self.session.dirty = true;
+                        self.queue_material_command(
+                            crate::application::material_runtime::MaterialCommand::PreparationFinished {
+                                id: material_id,
+                                generation,
+                                result,
+                                linked,
+                            },
+                        );
+                    } else {
+                        // До перевода production-маршрута на MaterialService
+                        // тесты могли запускать render.engine.prepare напрямую.
+                        #[cfg(test)]
+                        if let Some(it) = self.session.items.iter_mut().find(|i| i.id == id) {
+                            match result {
+                                Ok((pdf, pages)) => {
+                                    it.pdf = pdf;
+                                    it.pages = pages;
+                                    it.status = Status::Ready;
+                                }
+                                Err(e) => {
+                                    jlog!("Файл «{}» не подготовлен: {e}", it.name);
+                                    it.status = Status::Error(e);
+                                }
+                            }
+                            if !linked.is_empty() {
+                                jlog!("В «{}» видео по ссылке, файлов нет: {}", it.name, linked.join(", "));
+                                self.ui.status = format!("Внимание: в «{}» {} — их не будет на экране. Вставьте видео в саму презентацию", it.name, linked_text(&linked));
+                            }
+                            it.linked = linked;
+                            self.session.dirty = true;
+                        }
+                        #[cfg(not(test))]
+                        crate::jlog!("[Materials] orphan_preparation_result token={id}");
                     }
                 }
                 Out::Ppt { gen, ev } => {
@@ -2289,16 +2533,39 @@ impl App {
                     self.preview_worker_unavailable(&reason);
                 }
                 Out::PreviewHash { request_id, path, result } => {
-                    if let Some(item_id) = self
+                    let tracked = self.material_hash_requests.remove(&request_id);
+                    let hashed = self
                         .material_identity
-                        .on_hash(request_id, &path, result)
-                    {
+                        .on_hash(request_id, &path, result);
+                    if let Some(item_id) = hashed {
+                        if let Some((material_id, generation)) = tracked {
+                            if let Some(identity) =
+                                self.material_identity.get(item_id, &path)
+                            {
+                                self.queue_material_command(
+                                    crate::application::material_runtime::MaterialCommand::IdentityReady {
+                                        id: material_id,
+                                        generation,
+                                        sha256: identity.sha256,
+                                        size: identity.size,
+                                    },
+                                );
+                            }
+                        }
                         if self.thumb_prep.pending_operator_open == Some(item_id) {
                             self.thumb_prep.pending_operator_open = None;
                             self.operator_runtime_open_standalone(item_id);
                         }
                         self.thumbnail_prep_sync_queue();
+                    } else if let Some((material_id, generation)) = tracked {
+                        self.queue_material_command(
+                            crate::application::material_runtime::MaterialCommand::IdentityFailed {
+                                id: material_id,
+                                generation,
+                            },
+                        );
                     }
+                    self.flush_pending_material_hashes();
                 }
             }
         }
@@ -2362,7 +2629,15 @@ impl App {
                 SrvEvent::File { name, path } => {
                     if self.net.server.is_some() {
                         self.ui.status = format!("Получен файл: {name}");
-                        self.add_local(path, Some(name), ctx);
+                        self.apply_material_command(
+                            crate::application::material_runtime::MaterialCommand::AddMaterials {
+                                materials: vec![crate::application::materials::NewMaterial {
+                                    path,
+                                    name: Some(name),
+                                }],
+                                slides_root: self.work_dir.join(SLIDES_DIR),
+                            },
+                        );
                     }
                 }
             }

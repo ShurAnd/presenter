@@ -1,17 +1,22 @@
 //! Прикладной слой Controller: команды, события, snapshot и независимый
 //! runtime.
 //!
-//! Runtime владеет RecoveryService, FleetService, AgentRegistry и ShowService.
+//! Runtime владеет RecoveryService, FleetService, AgentRegistry, ShowService
+//! и прикладным списком материалов/мероприятия.
 //! Legacy GUI получает immutable snapshots и отправляет типизированные команды;
-//! платформенные effects (COM/HWND/локальные движки/Raster) исполняет GUI на
-//! допустимом потоке. Runtime не импортирует egui и не зависит от перерисовки
-//! окна.
+//! платформенные effects (COM/HWND/локальные движки/Raster/preparation workers)
+//! исполняет GUI на допустимом потоке. Runtime не импортирует egui и не зависит
+//! от перерисовки окна.
 
 pub(crate) mod commands;
 pub(crate) mod effects;
+pub(crate) mod event_session;
 pub(crate) mod events;
 pub(crate) mod fleet;
 pub(crate) mod legacy;
+pub(crate) mod material_runtime;
+pub(crate) mod material_snapshot;
+pub(crate) mod materials;
 pub(crate) mod operations;
 pub(crate) mod probe;
 pub(crate) mod recovery;

@@ -4,8 +4,12 @@
 //! событий. Доменные решения ShowCoordinator/Fleet не переносятся сюда и не
 //! дублируются. Адаптер будет удалён после подключения нового Controller GUI.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+
+use crate::fleet;
+use crate::{Item, Status};
 
 use crate::application::commands::{
     AppCommand, CommandReply, RecoveryCommand, ShowCommand,
@@ -245,6 +249,7 @@ impl App {
         if self.show.revision != snapshot.show.revision {
             self.show = snapshot.show.clone();
         }
+        self.apply_material_snapshot(&snapshot);
         let ppt_closing = self.ppt.closing.is_some();
         if ppt_closing != self.ppt_closing_reported
             && self
@@ -258,7 +263,10 @@ impl App {
         }
         self.poll_pending_show_start();
         self.apply_platform_effects();
+        self.apply_material_effects();
         self.flush_effect_results();
+        self.flush_material_commands();
+        self.flush_pending_material_hashes();
         for event in self.application.drain_events(64) {
             match event {
                 ApplicationEvent::StateChanged { revision } => {
@@ -310,7 +318,16 @@ impl App {
             return;
         };
         match self.application.command_result(pending.command) {
-            Some(CommandReply::ShowAccepted { dispatch, .. }) => {
+            Some(CommandReply::ShowAccepted {
+                dispatch,
+                revision,
+                ..
+            }) => {
+                // Результат уже записан в журнал, но GUI обязан дождаться
+                // snapshot не ниже указанной ревизии. Это не повторяет Start.
+                if self.application.snapshot().revision < revision {
+                    return;
+                }
                 self.pending_show_start = None;
                 if let Err(reason) = self.pending_start_is_current(&pending) {
                     self.ui.status = format!(
@@ -559,4 +576,242 @@ impl App {
         }
     }
 
+    /// Обновить GUI-проекцию авторитетного MaterialSnapshot/EventSnapshot.
+    /// `Session.items` остаётся только представлением для существующего egui.
+    pub(crate) fn apply_material_snapshot(
+        &mut self,
+        snapshot: &crate::application::snapshot::ApplicationSnapshot,
+    ) {
+        let materials_changed =
+            self.material_snapshot.revision != snapshot.materials.revision;
+        self.material_snapshot = snapshot.materials.clone();
+        self.event_snapshot = snapshot.event.clone();
+        self.session.dirty = snapshot.event.dirty;
+        if !materials_changed {
+            return;
+        }
+        self.session.items = snapshot
+            .materials
+            .materials
+            .iter()
+            .map(item_from_material)
+            .collect();
+        self.session.next_id = self
+            .material_snapshot
+            .materials
+            .iter()
+            .map(|material| material.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let alive: std::collections::HashSet<u64> = self
+            .material_snapshot
+            .materials
+            .iter()
+            .map(|material| material.id)
+            .collect();
+        self.material_prep_workers
+            .retain(|_, (id, _)| alive.contains(id));
+        self.material_hash_requests
+            .retain(|_, (id, _)| alive.contains(id));
+        self.pending_material_hashes
+            .retain(|(id, _, _)| alive.contains(id));
+    }
+
+    /// Исполнить material effects существующими platform workers. Это adapter:
+    /// решение о подготовке, identity и наборе синхронизации уже принято
+    /// application runtime.
+    fn apply_material_effects(&mut self) {
+        use crate::application::material_runtime::MaterialEffect;
+
+        for effect in self.application.drain_material_effects(32) {
+            match effect {
+                MaterialEffect::PrepareMaterial {
+                    id,
+                    generation,
+                    worker_token,
+                    path,
+                } => {
+                    if self.material_snapshot.get(id).is_none() {
+                        continue;
+                    }
+                    if self
+                        .material_snapshot
+                        .get(id)
+                        .is_some_and(|material| {
+                            material.kind == crate::material::MaterialKind::PowerPoint
+                        })
+                    {
+                        // Сохраняем прежнюю подготовку COM без запуска второго
+                        // PowerPoint-показа.
+                        self.ppt.host.prewarm();
+                    }
+                    self.material_prep_workers
+                        .insert(worker_token, (id, generation));
+                    let ctx = self.ctx.clone();
+                    self.render.engine.prepare(
+                        worker_token,
+                        path,
+                        self.bus.tx.clone(),
+                        move || ctx.request_repaint(),
+                    );
+                }
+                MaterialEffect::HashMaterial {
+                    id,
+                    generation,
+                    path,
+                } => {
+                    self.start_material_hash(id, generation, path);
+                }
+                MaterialEffect::SyncMaterials {
+                    revision,
+                    materials,
+                } => {
+                    let _ = revision;
+                    let sources: Vec<fleet::sync::MaterialSource> = materials
+                        .into_iter()
+                        .map(|material| fleet::sync::MaterialSource {
+                            key: material.key,
+                            name: material.name,
+                            path: material.path,
+                        })
+                        .collect();
+                    if let Some(sync) = &self.fleet.controller.sync {
+                        if sources != self.fleet_last_materials {
+                            sync.set_materials(sources.clone());
+                            self.fleet_last_materials = sources;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_material_hash(&mut self, id: u64, generation: u64, path: PathBuf) {
+        use crate::application::material_runtime::MaterialCommand;
+
+        if let Some(identity) = self.material_identity.get(id, &path) {
+            self.queue_material_command(MaterialCommand::IdentityReady {
+                id,
+                generation,
+                sha256: identity.sha256,
+                size: identity.size,
+            });
+            return;
+        }
+        if let Some(request_id) = self
+            .material_identity
+            .request_tracked(&mut self.preview_worker, id, &path)
+        {
+            self.material_hash_requests
+                .insert(request_id, (id, generation));
+        } else {
+            self.pending_material_hashes.push_back((id, generation, path));
+        }
+    }
+
+    pub(crate) fn flush_pending_material_hashes(&mut self) {
+        use crate::application::material_runtime::MaterialCommand;
+
+        let mut remaining = std::collections::VecDeque::new();
+        while let Some((id, generation, path)) = self.pending_material_hashes.pop_front() {
+            if let Some(identity) = self.material_identity.get(id, &path) {
+                self.queue_material_command(MaterialCommand::IdentityReady {
+                    id,
+                    generation,
+                    sha256: identity.sha256,
+                    size: identity.size,
+                });
+                continue;
+            }
+            if let Some(request_id) = self
+                .material_identity
+                .request_tracked(&mut self.preview_worker, id, &path)
+            {
+                self.material_hash_requests
+                    .insert(request_id, (id, generation));
+                continue;
+            }
+            remaining.push_back((id, generation, path));
+            break;
+        }
+        while let Some(item) = self.pending_material_hashes.pop_front() {
+            remaining.push_back(item);
+        }
+        self.pending_material_hashes = remaining;
+    }
+
+    pub(crate) fn queue_material_command(&mut self, command: crate::application::material_runtime::MaterialCommand) {
+        let command = AppCommand::Material(command);
+        match self.application.try_submit_retain(command) {
+            Ok(_) => {}
+            Err((error, command)) if error.code == "runtime_busy" => {
+                if self.pending_material_commands.len() >= 64 {
+                    crate::jlog!(
+                        "[Application] material result queue overflow; terminal result dropped"
+                    );
+                } else {
+                    self.pending_material_commands.push_back(command);
+                }
+            }
+            Err((error, _)) => {
+                crate::jlog!(
+                    "[Application] material command delivery failed code={} message={}",
+                    error.code,
+                    error.message
+                );
+            }
+        }
+    }
+
+    pub(crate) fn refresh_material_snapshot_from_runtime(&mut self) {
+        let snapshot = self.application.snapshot();
+        self.apply_material_snapshot(&snapshot);
+    }
+
+    fn flush_material_commands(&mut self) {
+        while let Some(command) = self.pending_material_commands.pop_front() {
+            match self.application.try_submit_retain(command) {
+                Ok(_) => {}
+                Err((error, command)) if error.code == "runtime_busy" => {
+                    self.pending_material_commands.push_front(command);
+                    break;
+                }
+                Err((error, _)) => {
+                    crate::jlog!(
+                        "[Application] material result dropped code={} message={}",
+                        error.code,
+                        error.message
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn item_from_material(material: &crate::application::material_snapshot::MaterialView) -> Item {
+    let status = match &material.status {
+        crate::application::material_snapshot::PreparationStatus::Preparing => {
+            Status::Preparing
+        }
+        crate::application::material_snapshot::PreparationStatus::Ready => Status::Ready,
+        crate::application::material_snapshot::PreparationStatus::Error(error) => {
+            Status::Error(error.clone())
+        }
+        crate::application::material_snapshot::PreparationStatus::Cancelled => {
+            Status::Error("подготовка отменена".into())
+        }
+    };
+    Item {
+        id: material.id,
+        name: material.name.clone(),
+        kind: crate::application::materials::kind_label(material.kind).into(),
+        src: material.src.clone(),
+        pdf: material.pdf.clone(),
+        pages: material.pages,
+        status,
+        slides: material.slides.clone(),
+        repeat: material.repeat,
+        linked: material.linked.clone(),
+    }
 }

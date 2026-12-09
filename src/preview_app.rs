@@ -391,6 +391,29 @@ impl App {
             &mut self.preview,
             self.fleet.controller.sync.as_ref(),
         );
+        if let Some(id) = item_id {
+            let readiness = self.raster.readiness(
+                id,
+                &self.preview,
+                self.fleet.controller.sync.as_ref(),
+            );
+            let total = u32::try_from(readiness.total).unwrap_or(0);
+            let slides = u32::try_from(readiness.controller_ready).unwrap_or(0);
+            let ready = total > 0 && slides >= total;
+            let sha256 = self
+                .material_snapshot
+                .get(id)
+                .and_then(|material| material.sha256.clone())
+                .unwrap_or_default();
+            self.queue_material_command(
+                crate::application::material_runtime::MaterialCommand::UpdateRasterReadiness {
+                    id,
+                    sha256,
+                    ready,
+                    slides,
+                },
+            );
+        }
     }
 
     fn raster_current_item(&self) -> Option<u64> {

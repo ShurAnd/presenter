@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::fleet::protocol::{FileMeta, MediaControl, NativeAction, VideoControl};
+use crate::fleet::protocol::{MediaControl, NativeAction, VideoControl};
 use crate::fleet::recovery::SavedActiveShow;
 use crate::material::DisplayMode;
 use crate::show_coordinator::{OpenCommand, ParticipantSeed};
 
 use super::effects::PlatformEffectResult;
+use super::material_runtime::{EventCommand, MaterialCommand};
 
 /// Идентификатор команды в пределах одного экземпляра runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -134,7 +135,9 @@ pub(crate) struct ShowRecoveryHint {
 pub(crate) enum ShowCommand {
     Start {
         group_id: u64,
-        material: FileMeta,
+        /// Материал берётся из авторитетного MaterialService runtime, а не из
+        /// GUI-копии. FileMeta/SHA/kind/pages разрешаются внутри runtime.
+        material_id: u64,
         seeds: Vec<ParticipantSeed>,
         modes: BTreeMap<String, DisplayMode>,
         recovery_hint: Option<ShowRecoveryHint>,
@@ -225,6 +228,8 @@ pub(crate) enum AppCommand {
     Recovery(RecoveryCommand),
     Fleet(FleetCommand),
     Show(ShowCommand),
+    Material(MaterialCommand),
+    Event(EventCommand),
     /// Диагностическая пауза runtime. Компилируется только в debug-сборке,
     /// чтобы probe мог проверить timeout принятой команды без второго runtime.
     #[cfg(debug_assertions)]
@@ -244,6 +249,10 @@ pub(crate) enum CommandReply {
     ShowAccepted {
         operation: Option<OperationId>,
         dispatch: ShowDispatch,
+        /// Ревизия ApplicationSnapshot, в которой уже видно применённый
+        /// результат команды. GUI не должен считать результат поздним, пока
+        /// snapshot ниже этой ревизии.
+        revision: u64,
     },
     /// Команда уже находится в очереди, но не подтвердила результат за срок
     /// ожидания GUI. Не является отказом и не должна повторяться автоматически.

@@ -23,6 +23,7 @@ use super::commands::{
 use super::effects::PlatformEffect;
 use super::events::{ApplicationEvent, OperationOutcome};
 use super::fleet::{FleetForward, FleetService};
+use super::material_runtime::{MaterialEffect, MaterialRuntime};
 use super::operations::OperationRegistry;
 use super::recovery::RecoveryService;
 use super::scheduler::{ScheduledTask, Scheduler};
@@ -42,6 +43,7 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 const METRICS_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 const STORE_TICK: Duration = Duration::from_millis(100);
 const SHOW_TICK: Duration = Duration::from_millis(100);
+const MATERIAL_TICK: Duration = Duration::from_millis(250);
 const FINISH_POLL: Duration = Duration::from_millis(500);
 
 enum RuntimeInput {
@@ -58,10 +60,14 @@ enum RuntimeInput {
 struct CommandJournal {
     order: VecDeque<CommandId>,
     replies: BTreeMap<CommandId, CommandReply>,
+    /// Команда ещё не исполнена, но GUI уже отменил намерение (например,
+    /// Close во время Pending Start). Runtime проверяет набор до применения.
+    cancelled: std::collections::HashSet<CommandId>,
 }
 
 impl CommandJournal {
     fn record(&mut self, id: CommandId, reply: CommandReply) {
+        self.cancelled.remove(&id);
         if self.replies.insert(id, reply).is_none() {
             self.order.push_back(id);
         }
@@ -74,6 +80,18 @@ impl CommandJournal {
 
     fn get(&self, id: CommandId) -> Option<CommandReply> {
         self.replies.get(&id).cloned()
+    }
+
+    fn request_cancel(&mut self, id: CommandId) -> bool {
+        if self.replies.contains_key(&id) {
+            return false;
+        }
+        self.cancelled.insert(id);
+        true
+    }
+
+    fn take_cancel(&mut self, id: CommandId) -> bool {
+        self.cancelled.remove(&id)
     }
 }
 
@@ -98,6 +116,7 @@ pub(crate) struct ApplicationHandle {
     events: Receiver<ApplicationEvent>,
     fleet_events: Receiver<FleetForward>,
     platform_effects: Receiver<PlatformEffect>,
+    material_effects: Receiver<MaterialEffect>,
     snapshot: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -135,6 +154,7 @@ impl ApplicationHandle {
         let (tx, rx) = sync_channel(INPUT_CAPACITY);
         let (event_tx, events) = sync_channel(EVENT_CAPACITY);
         let (effect_tx, platform_effects) = sync_channel(EFFECT_CAPACITY);
+        let (material_effect_tx, material_effects) = sync_channel(EFFECT_CAPACITY);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -155,6 +175,7 @@ impl ApplicationHandle {
                     rx,
                     event_tx,
                     effect_tx,
+                    material_effect_tx,
                     thread_stop,
                     thread_done,
                     done_tx,
@@ -178,6 +199,7 @@ impl ApplicationHandle {
             events,
             fleet_events,
             platform_effects,
+            material_effects,
             snapshot,
             stop,
             done,
@@ -235,21 +257,50 @@ impl ApplicationHandle {
             .get(command)
     }
 
+    /// Отменить ещё не применённую команду. Уже исполненная команда не
+    /// отменяется; для показа в этом случае вызывается обычный Close.
+    pub(crate) fn cancel_command(&self, command: CommandId) -> bool {
+        if self.done.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .request_cancel(command)
+    }
+
     /// Поставить команду без ожидания ответа. Нужна диагностике и будущим
     /// пакетным операциям; `Accepted` здесь означает только доставку в очередь.
     pub(crate) fn try_submit(&self, command: AppCommand) -> Result<CommandId, AppError> {
+        self.try_submit_retain(command).map_err(|(error, _)| error)
+    }
+
+    /// Как `try_submit`, но при переполнении возвращает саму команду, чтобы
+    /// adapter мог повторить доставку terminal result без повторного действия.
+    pub(crate) fn try_submit_retain(
+        &self,
+        command: AppCommand,
+    ) -> Result<CommandId, (AppError, AppCommand)> {
         if self.done.load(Ordering::SeqCst) {
-            return Err(AppError::stopped());
+            return Err((AppError::stopped(), command));
         }
         if self.stop.load(Ordering::SeqCst) {
-            return Err(AppError::shutting_down());
+            return Err((AppError::shutting_down(), command));
         }
         let id = CommandId(self.next_command.fetch_add(1, Ordering::SeqCst));
         let (reply_tx, _reply_rx) = sync_channel(1);
         match self.tx.try_send(RuntimeInput::Command { id, command, reply: reply_tx }) {
             Ok(()) => Ok(id),
-            Err(TrySendError::Full(_)) => Err(AppError::busy()),
-            Err(TrySendError::Disconnected(_)) => Err(AppError::stopped()),
+            Err(TrySendError::Full(RuntimeInput::Command { command, .. })) => {
+                Err((AppError::busy(), command))
+            }
+            Err(TrySendError::Disconnected(RuntimeInput::Command { command, .. })) => {
+                Err((AppError::stopped(), command))
+            }
+            Err(TrySendError::Full(RuntimeInput::Wake))
+            | Err(TrySendError::Disconnected(RuntimeInput::Wake)) => {
+                unreachable!("try_submit_retain always sends a Command")
+            }
         }
     }
     /// Send+Sync-пробуждение для callback сетевого worker. Сеть уже работает
@@ -283,6 +334,19 @@ impl ApplicationHandle {
         let mut effects = Vec::new();
         while effects.len() < limit {
             match self.platform_effects.try_recv() {
+                Ok(effect) => effects.push(effect),
+                Err(_) => break,
+            }
+        }
+        effects
+    }
+
+    /// Effects подготовки/identity/синхронизации материалов. GUI исполняет их
+    /// существующими workers и возвращает terminal result с generation.
+    pub(crate) fn drain_material_effects(&self, limit: usize) -> Vec<MaterialEffect> {
+        let mut effects = Vec::new();
+        while effects.len() < limit {
+            match self.material_effects.try_recv() {
                 Ok(effect) => effects.push(effect),
                 Err(_) => break,
             }
@@ -429,6 +493,7 @@ struct RuntimeState {
     recovery: RecoveryService,
     fleet: FleetService,
     show: ShowRuntime,
+    materials: MaterialRuntime,
     operations: OperationRegistry,
     metrics: RuntimeMetrics,
     revision: u64,
@@ -442,6 +507,7 @@ impl RuntimeState {
     fn publish(&mut self, cell: &Arc<RwLock<Arc<ApplicationSnapshot>>>) {
         self.revision = self.revision.saturating_add(1);
         self.metrics.snapshots = self.metrics.snapshots.saturating_add(1);
+        let (materials, event) = self.materials.snapshot();
         let snapshot = ApplicationSnapshot {
             revision: self.revision,
             instance_id: self.instance_id,
@@ -451,6 +517,8 @@ impl RuntimeState {
             fleet: self.fleet.snapshot(),
             recovery: self.recovery.view(),
             show: self.show.snapshot(),
+            materials,
+            event,
             operations: self.operations.view(),
             metrics: self.metrics,
         };
@@ -477,6 +545,7 @@ fn run_runtime(
     input: Receiver<RuntimeInput>,
     events: SyncSender<ApplicationEvent>,
     effects: SyncSender<PlatformEffect>,
+    material_effects: SyncSender<MaterialEffect>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     done_tx: Sender<()>,
@@ -489,6 +558,7 @@ fn run_runtime(
         recovery,
         fleet,
         show: ShowRuntime::new(effects),
+        materials: MaterialRuntime::new(material_effects),
         operations: OperationRegistry::default(),
         metrics: RuntimeMetrics::default(),
         revision: 0,
@@ -500,6 +570,7 @@ fn run_runtime(
     let mut scheduler = Scheduler::new();
     scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
+    scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
     let mut last_metrics_publish = Instant::now();
 
@@ -549,9 +620,19 @@ fn run_runtime(
                             && (active || retired)
                         {
                             let hint = crate::application::commands::ShowRecoveryHint {
-                                source: view.material_source.clone(),
+                                source: view.material_item_id.and_then(|id| {
+                                    runtime.materials.get(id).map(|record| {
+                                        record.src.to_string_lossy().into_owned()
+                                    })
+                                }).or_else(|| view.material_source.clone()),
                                 item_id: view.material_item_id,
-                                total_slides: None,
+                                total_slides: view.material_item_id.and_then(|id| {
+                                    runtime
+                                        .materials
+                                        .get(id)
+                                        .and_then(|record| u32::try_from(record.pages).ok())
+                                        .filter(|pages| *pages > 0)
+                                }),
                             };
                             runtime
                                 .show
@@ -578,9 +659,19 @@ fn run_runtime(
                     if runtime.recovery.finish_due(Instant::now()) {
                         let view = runtime.recovery.view();
                         let hint = crate::application::commands::ShowRecoveryHint {
-                            source: view.material_source.clone(),
+                            source: view.material_item_id.and_then(|id| {
+                                runtime.materials.get(id).map(|record| {
+                                    record.src.to_string_lossy().into_owned()
+                                })
+                            }).or_else(|| view.material_source.clone()),
                             item_id: view.material_item_id,
-                            total_slides: None,
+                            total_slides: view.material_item_id.and_then(|id| {
+                                runtime
+                                    .materials
+                                    .get(id)
+                                    .and_then(|record| u32::try_from(record.pages).ok())
+                                    .filter(|pages| *pages > 0)
+                            }),
                         };
                         let saved = runtime
                             .show
@@ -606,6 +697,10 @@ fn run_runtime(
                     runtime.show.tick(Instant::now(), &registry);
                     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
                 }
+                ScheduledTask::MaterialTick => {
+                    runtime.materials.tick(Instant::now());
+                    scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
+                }
             }
             runtime.metrics.deadline_fires = runtime.metrics.deadline_fires.saturating_add(1);
         }
@@ -621,7 +716,8 @@ fn run_runtime(
         let recovery_dirty = runtime.recovery.take_dirty();
         let fleet_dirty = runtime.fleet.take_dirty();
         let show_dirty = runtime.show.take_dirty();
-        if recovery_dirty || fleet_dirty || show_dirty || metrics_due {
+        let material_dirty = runtime.materials.take_dirty();
+        if recovery_dirty || fleet_dirty || show_dirty || material_dirty || metrics_due {
             runtime.publish(&snapshot_cell);
             runtime.event(&events, &wake, ApplicationEvent::StateChanged { revision: runtime.revision });
             last_metrics_publish = Instant::now();
@@ -637,12 +733,17 @@ fn run_runtime(
     runtime.fleet.detach(true);
     runtime.show.set_handle(None, runtime.fleet.generation());
     runtime.show.shutdown_effects();
+    let material_save_error = runtime.materials.shutdown(Instant::now()).err();
+    if let Some(error) = &material_save_error {
+        crate::jlog!("[Application] shutdown_material_save_failed: {error}");
+    }
     let flush_error = runtime.recovery.shutdown_flush().err();
     if let Some(error) = &flush_error {
         crate::jlog!("[Application] shutdown_flush_failed: {error}");
     }
     runtime.shutdown = Some(ShutdownReport {
         flush_error,
+        material_save_error,
         cancelled_commands,
         unflushed_forward_events,
     });
@@ -694,13 +795,24 @@ fn handle_input(
                 let _ = reply.send(result);
                 return;
             }
-            runtime.metrics.commands = runtime.metrics.commands.saturating_add(1);
-            let result = handle_command(command, runtime, events, wake);
-            runtime
+            let cancelled = runtime
                 .journal
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .record(id, result.clone());
+                .take_cancel(id);
+            if cancelled {
+                let result = CommandReply::Cancelled { command: id };
+                runtime
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .record(id, result.clone());
+                crate::jlog!("[Application] command_cancelled_before_apply id={id:?}");
+                let _ = reply.send(result);
+                return;
+            }
+            runtime.metrics.commands = runtime.metrics.commands.saturating_add(1);
+            let mut result = handle_command(command, runtime, events, wake);
             if let CommandReply::Rejected(error) = &result {
                 runtime.event(
                     events,
@@ -712,16 +824,26 @@ fn handle_input(
                     },
                 );
             }
-            // Команда, меняющая состояние, публикует snapshot до ответа: GUI
-            // получает согласованный результат, а не прошлую ревизию.
+            // Сначала публикуем состояние команды, затем фиксируем terminal
+            // результат в журнале. Иначе GUI, прочитавший результат, мог бы
+            // увидеть ещё старый snapshot и ошибочно счесть Start устаревшим.
             let recovery_dirty = runtime.recovery.take_dirty();
             let fleet_dirty = runtime.fleet.take_dirty();
             let show_dirty = runtime.show.take_dirty();
-            if recovery_dirty || fleet_dirty || show_dirty {
+            let material_dirty = runtime.materials.take_dirty();
+            if recovery_dirty || fleet_dirty || show_dirty || material_dirty {
                 runtime.publish(snapshot_cell);
                 let revision = runtime.revision;
                 runtime.event(events, wake, ApplicationEvent::StateChanged { revision });
             }
+            if let CommandReply::ShowAccepted { revision, .. } = &mut result {
+                *revision = runtime.revision;
+            }
+            runtime
+                .journal
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .record(id, result.clone());
             let _ = reply.send(result);
         }
         RuntimeInput::Wake => {}
@@ -774,11 +896,31 @@ fn handle_show_command(
     match command {
         ShowCommand::Start {
             group_id,
-            material,
+            material_id,
             seeds,
             modes,
             recovery_hint,
         } => {
+            let material = {
+                let Some(record) = runtime.materials.get(material_id) else {
+                    return reject("материал не найден в прикладном списке".into());
+                };
+                if !record.ready() {
+                    return reject("материал ещё не подготовлен прикладным runtime".into());
+                }
+                let Some(material) = record.file_meta() else {
+                    return reject("SHA-256 материала ещё не подтверждён".into());
+                };
+                (material, record.pages)
+            };
+            let mut recovery_hint = recovery_hint;
+            if let Some(hint) = recovery_hint.as_mut() {
+                if hint.total_slides.is_none() {
+                    hint.total_slides = u32::try_from(material.1)
+                        .ok()
+                        .filter(|pages| *pages > 0);
+                }
+            }
             let operation = match runtime.operations.begin(
                 runtime.instance_id,
                 "show_start",
@@ -789,7 +931,7 @@ fn handle_show_command(
             };
             let result = runtime.show.start(
                 group_id,
-                material,
+                material.0,
                 seeds,
                 &modes,
                 &mut runtime.recovery,
@@ -814,10 +956,19 @@ fn handle_show_command(
                 );
             }
             match result {
-                Ok((_, dispatch)) => CommandReply::ShowAccepted {
-                    operation: Some(operation),
-                    dispatch,
-                },
+                Ok((_, dispatch)) => {
+                    let _ = runtime.materials.handle(
+                        super::material_runtime::MaterialCommand::SetActiveMaterial {
+                            id: Some(material_id),
+                        },
+                        now,
+                    );
+                    CommandReply::ShowAccepted {
+                        operation: Some(operation),
+                        dispatch,
+                        revision: 0,
+                    }
+                }
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_start_failed",
                     message: error,
@@ -845,10 +996,17 @@ fn handle_show_command(
                 .map_err(Clone::clone);
             finish_show_operation(runtime, events, wake, operation, "Close", summary);
             match result {
-                Ok((_, dispatch)) => CommandReply::ShowAccepted {
-                    operation: Some(operation),
-                    dispatch,
-                },
+                Ok((_, dispatch)) => {
+                    let _ = runtime.materials.handle(
+                        super::material_runtime::MaterialCommand::SetActiveMaterial { id: None },
+                        now,
+                    );
+                    CommandReply::ShowAccepted {
+                        operation: Some(operation),
+                        dispatch,
+                        revision: 0,
+                    }
+                }
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_close_failed",
                     message: error,
@@ -883,10 +1041,17 @@ fn handle_show_command(
                 summary,
             );
             match result {
-                Ok((_, dispatch)) => CommandReply::ShowAccepted {
-                    operation: Some(operation),
-                    dispatch,
-                },
+                Ok((_, dispatch)) => {
+                    let _ = runtime.materials.handle(
+                        super::material_runtime::MaterialCommand::SetActiveMaterial { id: None },
+                        now,
+                    );
+                    CommandReply::ShowAccepted {
+                        operation: Some(operation),
+                        dispatch,
+                        revision: 0,
+                    }
+                }
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_force_finish_failed",
                     message: error,
@@ -1132,6 +1297,24 @@ fn handle_command(
         }
         AppCommand::Show(command) => {
             handle_show_command(command, runtime, events, wake)
+        }
+        AppCommand::Material(command) => {
+            match runtime.materials.handle(command, Instant::now()) {
+                Ok(()) => CommandReply::Accepted { operation: None },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "material_rejected",
+                    message: error,
+                }),
+            }
+        }
+        AppCommand::Event(command) => {
+            match runtime.materials.handle_event(command, Instant::now()) {
+                Ok(()) => CommandReply::Accepted { operation: None },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "event_rejected",
+                    message: error,
+                }),
+            }
         }
         AppCommand::Recovery(command) => match command {
             RecoveryCommand::Reload => {

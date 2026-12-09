@@ -801,14 +801,12 @@ impl App {
                                     manifest.expected = *total;
                                     *completed = 0;
                                     *next_page = 1;
-                                    if let Some(item) = self
-                                        .session
-                                        .items
-                                        .iter_mut()
-                                        .find(|item| item.id == task.item_id)
-                                    {
-                                        item.pages = *total as usize;
-                                    }
+                                    self.queue_material_command(
+                                        crate::application::material_runtime::MaterialCommand::UpdatePages {
+                                            id: task.item_id,
+                                            pages: *total as usize,
+                                        },
+                                    );
                                     crate::jlog!(
                                         "[Thumbnails] MATERIAL_PREPARATION_PROGRESS item={} sha={} {}/{}",
                                         task.item_id,
@@ -1104,6 +1102,7 @@ impl App {
     /// принадлежит ей и не должно попадать в предпросмотр/операторский runtime.
     pub(crate) fn thumbnail_prep_on_ppt(&mut self, gen: u64, event: &ppt::PptEvent) -> bool {
         let mut finish = false;
+        let mut pages_update = None;
         let Some(active) = self.thumb_prep.active.as_mut() else {
             self.thumbnail_late_ppt_event(gen, event);
             return false;
@@ -1143,14 +1142,7 @@ impl App {
                         manifest.expected = *total;
                         *completed = 0;
                         *next_slide = 1;
-                        if let Some(item) = self
-                            .session
-                            .items
-                            .iter_mut()
-                            .find(|item| item.id == task.item_id)
-                        {
-                            item.pages = *total as usize;
-                        }
+                        pages_update = Some((task.item_id, *total as usize));
                         crate::jlog!(
                             "[Thumbnails] MATERIAL_PREPARATION_PROGRESS item={} sha={} {}/{}",
                             task.item_id,
@@ -1247,6 +1239,11 @@ impl App {
         if finish {
             self.thumb_prep.active = None;
             let _ = self.preview.rebind_document_for_active_show();
+        }
+        if let Some((id, pages)) = pages_update {
+            self.queue_material_command(
+                crate::application::material_runtime::MaterialCommand::UpdatePages { id, pages },
+            );
         }
         handled
     }

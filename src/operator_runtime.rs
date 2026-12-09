@@ -697,7 +697,9 @@ impl App {
     pub(crate) fn operator_runtime_open_standalone(&mut self, item_id: u64) -> bool {
         // Прямое локальное действие инвалидирует отложенный Start: позже его
         // результат не должен заменить выбранный оператором материал.
-        self.pending_show_start = None;
+        if let Some(pending) = self.pending_show_start.take() {
+            self.application.cancel_command(pending.command);
+        }
         if self.mode != fleet::AppMode::Controller {
             return false;
         }

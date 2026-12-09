@@ -33,7 +33,6 @@ pub(crate) fn run() -> Result<String, String> {
 }
 
 fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<String, String> {
-    let _ = dir;
     let saved = probe_state();
     let text = serde_json::to_vec(&saved).map_err(|error| format!("probe state JSON: {error}"))?;
     std::fs::write(&state_path, text).map_err(|error| format!("probe state write: {error}"))?;
@@ -593,6 +592,353 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
     }
 
+    // Материалы и мероприятие: production MaterialService/EventService без egui.
+    {
+        use crate::application::material_runtime::{
+            EventCommand, MaterialCommand, MaterialEffect,
+        };
+        use crate::application::materials::{NewMaterial, SavedMaterial};
+        use crate::application::material_snapshot::PreparationStatus;
+
+        let slides_root = dir.join("probe-material-slides");
+        let pdf_path = dir.join("probe-a.pdf");
+        let image_path = dir.join("probe-b.png");
+        let pptx_path = dir.join("probe-c.pptx");
+        for path in [&pdf_path, &image_path, &pptx_path] {
+            std::fs::write(path, b"probe-material")
+                .map_err(|error| format!("probe material write: {error}"))?;
+        }
+        match handle.submit(AppCommand::Event(EventCommand::New {
+            slides_root: slides_root.clone(),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Event New: неожиданный ответ {other:?}")),
+        }
+        match handle.submit(AppCommand::Material(MaterialCommand::AddMaterials {
+            materials: vec![
+                NewMaterial { path: pdf_path.clone(), name: Some("probe-a.pdf".into()) },
+                NewMaterial { path: image_path.clone(), name: Some("probe-b.png".into()) },
+                NewMaterial { path: pptx_path.clone(), name: Some("probe-c.pptx".into()) },
+            ],
+            slides_root: slides_root.clone(),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("AddMaterials: неожиданный ответ {other:?}")),
+        }
+        let added = handle.snapshot();
+        let ids: Vec<u64> = added.materials.materials.iter().map(|m| m.id).collect();
+        if ids.len() != 3 || ids[0] == ids[1] || ids[1] == ids[2] {
+            return Err(format!("MaterialId не стабильны/уникальны: {ids:?}"));
+        }
+        match handle.submit(AppCommand::Material(MaterialCommand::MoveMaterial {
+            id: ids[1],
+            up: true,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("MoveMaterial: неожиданный ответ {other:?}")),
+        }
+        let reordered = handle.snapshot().materials.clone();
+        if reordered.materials.first().map(|m| m.id) != Some(ids[1]) {
+            return Err("MoveMaterial не изменил порядок authoritative списка".into());
+        }
+        match handle.submit(AppCommand::Material(MaterialCommand::RenameMaterial {
+            id: ids[1],
+            name: "probe-b-renamed.png".into(),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("RenameMaterial: {other:?}")),
+        }
+        if handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .is_none_or(|material| material.name != "probe-b-renamed.png")
+        {
+            return Err("RenameMaterial не обновил authoritative metadata".into());
+        }
+        let effects = handle.drain_material_effects(32);
+        let mut preparations = Vec::new();
+        let mut hashes = Vec::new();
+        let mut sync_orders = Vec::new();
+        for effect in effects {
+            match effect {
+                MaterialEffect::PrepareMaterial { id, generation, .. } => {
+                    preparations.push((id, generation));
+                }
+                MaterialEffect::HashMaterial { id, generation, .. } => {
+                    hashes.push((id, generation));
+                }
+                MaterialEffect::SyncMaterials { materials, .. } => {
+                    sync_orders.push(
+                        materials
+                            .into_iter()
+                            .map(|material| material.key)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+        let expected_order: Vec<String> = reordered
+            .materials
+            .iter()
+            .map(|material| format!("i:{}", material.id))
+            .collect();
+        if sync_orders.last() != Some(&expected_order) {
+            return Err(format!(
+                "SyncMaterials не отразил authoritative порядок: {:?}",
+                sync_orders.last()
+            ));
+        }
+        if preparations.len() != 3 || hashes.len() != 3 {
+            return Err(format!(
+                "material effects: prepare={} hash={}",
+                preparations.len(),
+                hashes.len()
+            ));
+        }
+        for (id, generation) in &hashes {
+            match handle.submit(AppCommand::Material(MaterialCommand::IdentityReady {
+                id: *id,
+                generation: *generation,
+                sha256: format!("{:064x}", id),
+                size: 14,
+            })) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("IdentityReady: {other:?}")),
+            }
+        }
+        match handle.submit(AppCommand::Material(MaterialCommand::CancelPreparation {
+            id: ids[2],
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("CancelPreparation: {other:?}")),
+        }
+        let retry_generation = preparations
+            .iter()
+            .find(|(id, _)| *id == ids[1])
+            .map(|(_, generation)| *generation)
+            .unwrap_or(1);
+        for (id, generation) in preparations {
+            let result = if id == ids[0] {
+                Ok((Some(pdf_path.clone()), 3))
+            } else if id == ids[1] {
+                Err("probe preparation failure".into())
+            } else {
+                // Поздний результат после отмены не должен применяться.
+                Ok((None, 99))
+            };
+            match handle.submit(AppCommand::Material(
+                MaterialCommand::PreparationFinished {
+                    id,
+                    generation,
+                    result,
+                    linked: Vec::new(),
+                },
+            )) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("PreparationFinished: {other:?}")),
+            }
+        }
+        let prepared = handle.snapshot().materials.clone();
+        if prepared.get(ids[0]).is_none_or(|m| {
+            m.status != PreparationStatus::Ready
+                || m.pages != 3
+                || m.revision == 0
+                || !m.native_ready
+                || (m.raster_ready && m.raster_slides == 0)
+        }) {
+            return Err("MaterialService не применил успешную подготовку".into());
+        }
+        if !matches!(
+            prepared.get(ids[1]).map(|m| &m.status),
+            Some(PreparationStatus::Error(_))
+        ) {
+            return Err("MaterialService не сохранил ошибку подготовки".into());
+        }
+        if prepared.get(ids[2]).map(|m| &m.status)
+            != Some(&PreparationStatus::Cancelled)
+        {
+            return Err("поздний результат отменённой подготовки изменил состояние".into());
+        }
+        // Retry того же MaterialId: старый результат не должен перезаписать
+        // новый Preparing, а новый generation обязан примениться.
+        match handle.submit(AppCommand::Material(MaterialCommand::RetryPreparation {
+            id: ids[1],
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("RetryPreparation: {other:?}")),
+        }
+        let _ = handle.submit(AppCommand::Material(MaterialCommand::PreparationFinished {
+            id: ids[1],
+            generation: retry_generation,
+            result: Ok((None, 77)),
+            linked: Vec::new(),
+        }));
+        if handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .is_none_or(|material| material.status != PreparationStatus::Preparing)
+        {
+            return Err("старый результат перезаписал RetryPreparation".into());
+        }
+        match handle.submit(AppCommand::Material(MaterialCommand::PreparationFinished {
+            id: ids[1],
+            generation: retry_generation.saturating_add(1),
+            result: Ok((Some(image_path.clone()), 1)),
+            linked: Vec::new(),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Retry result: {other:?}")),
+        }
+        if handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .is_none_or(|material| material.status != PreparationStatus::Ready)
+        {
+            return Err("новый generation подготовки не применился".into());
+        }
+        let transfer_sha = handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .and_then(|material| material.sha256.clone())
+            .unwrap_or_else(|| format!("{:064x}", ids[1]));
+        match handle.submit(AppCommand::Material(MaterialCommand::UpdateTransferState {
+            id: ids[1],
+            sha256: transfer_sha,
+            status: crate::application::material_snapshot::TransferStatus::Ready,
+            progress: 100,
+            error: None,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("UpdateTransferState: {other:?}")),
+        }
+        if handle.snapshot().materials.get(ids[1]).is_none_or(|material| {
+            material.transfer != crate::application::material_snapshot::TransferStatus::Ready
+                || material.transfer_progress != 100
+        }) {
+            return Err("MaterialSnapshot не отразил transfer state".into());
+        }
+        let raster_sha = handle
+            .snapshot()
+            .materials
+            .get(ids[1])
+            .and_then(|material| material.sha256.clone())
+            .unwrap_or_default();
+        match handle.submit(AppCommand::Material(MaterialCommand::UpdateRasterReadiness {
+            id: ids[1],
+            sha256: raster_sha,
+            ready: true,
+            slides: 1,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("UpdateRasterReadiness: {other:?}")),
+        }
+        if handle.snapshot().materials.get(ids[1]).is_none_or(|material| {
+            !material.raster_ready || material.raster_slides != 1
+        }) {
+            return Err("MaterialSnapshot не отразил Raster readiness".into());
+        }
+        let removed_id = ids[0];
+        match handle.submit(AppCommand::Material(MaterialCommand::RemoveMaterial {
+            id: removed_id,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("RemoveMaterial: {other:?}")),
+        }
+        let stale_generation = prepared
+            .get(removed_id)
+            .map(|_| 1u64)
+            .unwrap_or(1);
+        let _ = handle.submit(AppCommand::Material(MaterialCommand::PreparationFinished {
+            id: removed_id,
+            generation: stale_generation,
+            result: Ok((None, 7)),
+            linked: Vec::new(),
+        }));
+        if handle.snapshot().materials.get(removed_id).is_some() {
+            return Err("поздняя подготовка resurrected удалённый материал".into());
+        }
+        let event_path = dir.join("probe-event.json");
+        match handle.submit(AppCommand::Event(EventCommand::Save {
+            path: Some(event_path.clone()),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Event Save: {other:?}")),
+        }
+        let saved_text = std::fs::read_to_string(&event_path)
+            .map_err(|error| format!("probe event read: {error}"))?;
+        let saved: Vec<SavedMaterial> = serde_json::from_str(&saved_text)
+            .map_err(|error| format!("probe event JSON: {error}"))?;
+        if saved.len() != 2 {
+            return Err(format!("event сохранил {} материалов вместо 2", saved.len()));
+        }
+        let legacy_format: Vec<crate::SavedItem> = serde_json::from_str(&saved_text)
+            .map_err(|error| format!("event legacy format: {error}"))?;
+        if legacy_format.len() != saved.len() {
+            return Err("формат list.json несовместим с существующим SavedItem".into());
+        }
+        let corrupt_path = dir.join("probe-event-corrupt.json");
+        std::fs::write(&corrupt_path, b"{ not a material list")
+            .map_err(|error| format!("probe corrupt write: {error}"))?;
+        match handle.submit(AppCommand::Event(EventCommand::Load {
+            path: corrupt_path,
+            fallback: None,
+            slides_root: slides_root.clone(),
+        })) {
+            CommandReply::Rejected(_) => {}
+            other => {
+                return Err(format!(
+                    "повреждённый Event Load не отклонён: {other:?}"
+                ))
+            }
+        }
+        if handle.snapshot().materials.len() != 2 {
+            return Err("ошибка Event Load уничтожила текущий список".into());
+        }
+        match handle.submit(AppCommand::Material(MaterialCommand::ClearMaterials)) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("ClearMaterials: {other:?}")),
+        }
+        match handle.submit(AppCommand::Event(EventCommand::Load {
+            path: event_path,
+            fallback: None,
+            slides_root,
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Event Load: {other:?}")),
+        }
+        let reloaded = handle.snapshot();
+        if reloaded.materials.len() != 2
+            || reloaded.event.dirty
+            || reloaded.event.revision == 0
+            || reloaded.event.event_id == 0
+            || reloaded.event.name.is_empty()
+            || reloaded.event.path.is_none()
+            || reloaded.event.saved_revision == 0
+            || reloaded.event.state != crate::application::material_snapshot::EventState::Ready
+            || reloaded.event.active_material.is_some()
+            || reloaded.materials.active_material.is_some()
+        {
+            return Err(format!(
+                "Event Load: materials={} dirty={} event={:?}",
+                reloaded.materials.len(),
+                reloaded.event.dirty,
+                reloaded.event
+            ));
+        }
+        if let Some(material) = reloaded.materials.materials.first() {
+            match handle.submit(AppCommand::Material(MaterialCommand::PrepareMaterial {
+                id: material.id,
+            })) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("PrepareMaterial: {other:?}")),
+            }
+        }
+    }
+
     // Сквозной application-маршрут: ApplicationCommand → runtime →
     // production ShowService → snapshot. Сетевые команды без ControllerHandle
     // классифицируются как no_connection и не объявляются исполненными.
@@ -621,23 +967,166 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             ("runtime-a".into(), DisplayMode::Native),
             ("runtime-b".into(), DisplayMode::Native),
         ]);
-        let start_dispatch = match handle.submit(AppCommand::Show(ShowCommand::Start {
-            group_id: 4242,
-            material: crate::fleet::protocol::FileMeta {
-                sha256: "c".repeat(64),
-                size: 2048,
-                name: "runtime-probe.pptx".into(),
+        let material_path = dir.join("runtime-probe.pptx");
+        std::fs::write(&material_path, b"probe-material")
+            .map_err(|error| format!("probe material write: {error}"))?;
+        match handle.submit(AppCommand::Material(
+            crate::application::material_runtime::MaterialCommand::AddMaterials {
+                materials: vec![crate::application::materials::NewMaterial {
+                    path: material_path.clone(),
+                    name: Some("runtime-probe.pptx".into()),
+                }],
+                slides_root: dir.join("slides"),
             },
-            seeds: seeds.clone(),
-            modes: modes.clone(),
-            recovery_hint: None,
-        })) {
-            CommandReply::ShowAccepted { dispatch, .. } => dispatch,
-            CommandReply::Accepted { .. } => {
-                crate::application::commands::ShowDispatch::default()
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Material AddMaterials: неожиданный ответ {other:?}")),
+        }
+        let added = handle.snapshot();
+        let material_id = added
+            .materials
+            .materials
+            .iter()
+            .find(|material| material.src == material_path)
+            .map(|material| material.id)
+            .ok_or_else(|| "MaterialSnapshot не содержит добавленный материал".to_string())?;
+        let mut prepared = false;
+        let mut hashed = false;
+        for effect in handle.drain_material_effects(16) {
+            match effect {
+                crate::application::material_runtime::MaterialEffect::PrepareMaterial {
+                    id,
+                    generation,
+                    ..
+                } if id == material_id => {
+                    match handle.submit(AppCommand::Material(
+                        crate::application::material_runtime::MaterialCommand::PreparationFinished {
+                            id,
+                            generation,
+                            result: Ok((None, 2)),
+                            linked: Vec::new(),
+                        },
+                    )) {
+                        CommandReply::Accepted { .. } => prepared = true,
+                        other => {
+                            return Err(format!(
+                                "PreparationFinished: неожиданный ответ {other:?}"
+                            ))
+                        }
+                    }
+                }
+                crate::application::material_runtime::MaterialEffect::HashMaterial {
+                    id,
+                    generation,
+                    ..
+                } if id == material_id => {
+                    let size = std::fs::metadata(&material_path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0);
+                    match handle.submit(AppCommand::Material(
+                        crate::application::material_runtime::MaterialCommand::IdentityReady {
+                            id,
+                            generation,
+                            sha256: "c".repeat(64),
+                            size,
+                        },
+                    )) {
+                        CommandReply::Accepted { .. } => hashed = true,
+                        other => {
+                            return Err(format!(
+                                "IdentityReady: неожиданный ответ {other:?}"
+                            ))
+                        }
+                    }
+                }
+                _ => {}
             }
-            other => return Err(format!("runtime StartShow: неожиданный ответ {other:?}")),
-        };
+        }
+        if !prepared || !hashed {
+            return Err(format!(
+                "material effects не полны: prepared={prepared} hashed={hashed}"
+            ));
+        }
+        if handle
+            .snapshot()
+            .materials
+            .get(material_id)
+            .is_none_or(|material| !material.ready() || material.sha256.is_none())
+        {
+            return Err("MaterialService не применил preparation/identity".into());
+        }
+        // Autosave выполняет MaterialTick runtime, а не GUI repaint.
+        let event_path = dir.join("probe-event.json");
+        if !wait_until(Duration::from_secs(2), || {
+            std::fs::read_to_string(&event_path)
+                .ok()
+                .and_then(|text| {
+                    serde_json::from_str::<Vec<crate::application::materials::SavedMaterial>>(&text)
+                        .ok()
+                })
+                .is_some_and(|saved| {
+                    saved.iter().any(|material| material.name == "runtime-probe.pptx")
+                })
+        }) {
+            return Err("autosave материалов не сработал без GUI repaint".into());
+        }
+        // Pending Start: команда ещё не применена, GUI отменяет намерение, а
+        // затем отправляет авторитетный Close. Поздний Start не открывает показ.
+        #[cfg(debug_assertions)]
+        {
+            let _ = handle
+                .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(300)))
+                .map_err(|error| format!("pending hold: {error:?}"))?;
+            let pending = handle
+                .try_submit(AppCommand::Show(ShowCommand::Start {
+                    group_id: 7777,
+                    material_id,
+                    seeds: seeds.clone(),
+                    modes: modes.clone(),
+                    recovery_hint: None,
+                }))
+                .map_err(|error| format!("pending start submit: {error:?}"))?;
+            if !handle.cancel_command(pending) {
+                return Err("cancel_command не принял queued Start".into());
+            }
+            if !wait_until(Duration::from_secs(2), || {
+                matches!(
+                    handle.command_result(pending),
+                    Some(CommandReply::Cancelled { .. })
+                )
+            }) {
+                return Err("queued Start не был отменён до применения".into());
+            }
+            if handle.snapshot().show.active().is_some() {
+                return Err("отменённый Pending Start создал показ".into());
+            }
+            match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
+                CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+                other => {
+                    return Err(format!("Close во время Pending Start: {other:?}"))
+                }
+            }
+            if handle.snapshot().show.active().is_some() {
+                return Err("Close во время Pending Start не освободил показ".into());
+            }
+        }
+        let (start_dispatch, start_revision) =
+            match handle.submit(AppCommand::Show(ShowCommand::Start {
+                group_id: 4242,
+                material_id,
+                seeds: seeds.clone(),
+                modes: modes.clone(),
+                recovery_hint: None,
+            })) {
+                CommandReply::ShowAccepted { dispatch, revision, .. } => (dispatch, revision),
+                CommandReply::Accepted { .. } => (
+                    crate::application::commands::ShowDispatch::default(),
+                    0,
+                ),
+                other => {
+                    return Err(format!("runtime StartShow: неожиданный ответ {other:?}"))
+                }
+            };
         if start_dispatch.open_sent != 0
             || start_dispatch.open_failed != 2
             || start_dispatch.close_sent != 0
@@ -652,8 +1141,19 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             ));
         }
         let started = handle.snapshot();
+        if started.revision < start_revision {
+            return Err(format!(
+                "ShowAccepted revision={start_revision} опережает snapshot={}",
+                started.revision
+            ));
+        }
         if started.show.group_id != 4242 || started.show.participants.len() != 2 {
             return Err("ApplicationSnapshot не содержит ShowSnapshot после StartShow".into());
+        }
+        if started.materials.active_material != Some(material_id)
+            || started.event.active_material != Some(material_id)
+        {
+            return Err("StartShow не связал активный материал с MaterialSnapshot".into());
         }
         let start_operation = started
             .operations
@@ -738,11 +1238,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         // неуспешные Open новой группы.
         let replace_dispatch = match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 4243,
-            material: crate::fleet::protocol::FileMeta {
-                sha256: "d".repeat(64),
-                size: 4096,
-                name: "runtime-probe-replace.pptx".into(),
-            },
+            material_id,
             seeds: seeds.clone(),
             modes: modes.clone(),
             recovery_hint: None,
@@ -793,6 +1289,15 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         if handle.snapshot().show.active().is_some() {
             return Err("runtime ForceFinish не освободил активный показ".into());
+        }
+        match handle.submit(AppCommand::Event(
+            crate::application::material_runtime::EventCommand::Close,
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Event Close: {other:?}")),
+        }
+        if handle.snapshot().materials.len() != 0 {
+            return Err("Event Close не освободил прикладной список".into());
         }
     }
 
@@ -859,6 +1364,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         .ok_or_else(|| "ShutdownReport не опубликован".to_string())?;
     if let Some(error) = &report.flush_error {
         return Err(format!("финальная recovery-запись завершилась ошибкой: {error}"));
+    }
+    if let Some(error) = &report.material_save_error {
+        return Err(format!("финальное сохранение материалов завершилось ошибкой: {error}"));
     }
     #[cfg(debug_assertions)]
     if report.cancelled_commands == 0 {

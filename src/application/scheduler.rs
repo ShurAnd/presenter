@@ -15,6 +15,8 @@ pub(crate) enum ScheduledTask {
     RecoveryFinishPoll,
     /// Прикладные сроки показа: expire, transitions, chairman, retired close.
     ShowTick,
+    /// Materials: autosave, повторная публикация preparation/hash/sync effects.
+    MaterialTick,
 }
 
 pub(crate) struct Scheduler {

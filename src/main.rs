@@ -453,6 +453,7 @@ enum Status {
     Error(String),
 }
 
+#[derive(Clone)]
 struct Item {
     id: u64,
     name: String,
@@ -774,7 +775,8 @@ struct EventBus {
     rx: Receiver<Out>,
 }
 
-/// Домен показа: список файлов, текущий показ и сохранение списка.
+/// Локальное представление для существующего egui. `items` — проекция
+/// authoritative MaterialSnapshot, а не второй источник истины.
 struct Session {
     items: Vec<Item>,
     next_id: u64,
@@ -784,8 +786,6 @@ struct Session {
     dirty: bool,
     /// Серверы, удалённые из списка в этом сеансе, — при сохранении не возвращаем их с диска.
     forgotten: HashSet<String>,
-    /// Что последний раз записано в list.json — пишем только при изменениях.
-    saved_list: String,
     /// Файлы из ключей `--add` — добавить (загрузить) после запуска / подключения.
     pending_add: Vec<PathBuf>,
     /// Что последним было на экране сервера (имя файла, слайд) — переживает обрыв связи.
@@ -1035,6 +1035,17 @@ struct App {
     ppt_closing_reported: bool,
     pending_effect_results: std::collections::VecDeque<crate::application::effects::PlatformEffectResult>,
     pending_show_start: Option<crate::ui_fleet::PendingShowStart>,
+    /// Read-only MaterialSnapshot/EventSnapshot прикладного runtime.
+    material_snapshot: application::material_snapshot::MaterialSnapshot,
+    event_snapshot: application::material_snapshot::EventSnapshot,
+    /// Локальные платформенные токены preparation worker → MaterialId+generation.
+    material_prep_workers: HashMap<u64, (u64, u64)>,
+    /// request_id hash worker → MaterialId+generation.
+    material_hash_requests: HashMap<u64, (u64, u64)>,
+    /// Hash-запросы, ожидающие освобождения preview worker.
+    pending_material_hashes: std::collections::VecDeque<(u64, u64, PathBuf)>,
+    /// Terminal results материалов, которые не поместились в канал runtime.
+    pending_material_commands: std::collections::VecDeque<application::commands::AppCommand>,
     /// Прикладной runtime: владелец восстановления и его сроков. GUI читает
     /// snapshot и отправляет команды, но не хранит writer lock и не планирует
     /// сохранение.
@@ -1308,7 +1319,6 @@ impl App {
                 show_gen: 0,
                 dirty: false,
                 forgotten: HashSet::new(),
-                saved_list: String::new(),
                 pending_add: Vec::new(),
                 last_show: None,
             },
@@ -1433,6 +1443,12 @@ impl App {
             ppt_closing_reported: false,
             pending_effect_results: std::collections::VecDeque::new(),
             pending_show_start: None,
+            material_snapshot: Default::default(),
+            event_snapshot: Default::default(),
+            material_prep_workers: HashMap::new(),
+            material_hash_requests: HashMap::new(),
+            pending_material_hashes: std::collections::VecDeque::new(),
+            pending_material_commands: std::collections::VecDeque::new(),
             application,
             pending_fleet_attach: None,
             operator: ui_operator::OperatorState::default(),
@@ -1740,6 +1756,9 @@ impl App {
             Some(report) => {
                 if let Some(error) = report.flush_error {
                     jlog!("[Shutdown] Application final recovery flush failed: {error}");
+                }
+                if let Some(error) = report.material_save_error {
+                    jlog!("[Shutdown] Application material save failed: {error}");
                 }
             }
             None => jlog!("[Shutdown] ApplicationRuntime did not confirm stop within timeout"),

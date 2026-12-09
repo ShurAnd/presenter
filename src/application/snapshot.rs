@@ -63,6 +63,7 @@ impl Default for RecoveryView {
 #[derive(Clone, Debug)]
 pub(crate) struct ShutdownReport {
     pub(crate) flush_error: Option<String>,
+    pub(crate) material_save_error: Option<String>,
     pub(crate) cancelled_commands: usize,
     pub(crate) unflushed_forward_events: usize,
 }
@@ -77,6 +78,8 @@ pub(crate) struct ApplicationSnapshot {
     pub(crate) fleet: FleetSnapshot,
     pub(crate) recovery: RecoveryView,
     pub(crate) show: ShowSnapshot,
+    pub(crate) materials: super::material_snapshot::MaterialSnapshot,
+    pub(crate) event: super::material_snapshot::EventSnapshot,
     pub(crate) operations: Vec<OperationView>,
     pub(crate) metrics: RuntimeMetrics,
 }
@@ -97,6 +100,8 @@ impl ApplicationSnapshot {
             fleet,
             recovery,
             show: ShowSnapshot::default(),
+            materials: Default::default(),
+            event: Default::default(),
             operations: Vec::new(),
             metrics: RuntimeMetrics::default(),
         }

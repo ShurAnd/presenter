@@ -251,26 +251,37 @@ impl MaterialIdentityBook {
         item_id: u64,
         path: &Path,
     ) -> bool {
+        self.request_tracked(worker, item_id, path).is_some()
+    }
+
+    /// Как `request`, но возвращает request_id, чтобы прикладной adapter мог
+    /// связать поздний hash result с MaterialId+generation.
+    pub fn request_tracked(
+        &mut self,
+        worker: &mut crate::preview::PreviewWorker,
+        item_id: u64,
+        path: &Path,
+    ) -> Option<u64> {
         if self.get(item_id, path).is_some() {
-            return false;
+            return None;
         }
         if let Some(pending) = &self.pending {
             if pending.item_id == item_id && pending.path == path {
-                return false;
+                return None;
             }
             // Один hash worker: не отменяем уже начатую проверку, иначе список
             // из нескольких материалов бесконечно перезапускал бы хеширование.
-            return false;
+            return None;
         }
         let fingerprint = crate::preview_app::preview_material_fingerprint(path);
         if fingerprint.is_none() {
-            return false;
+            return None;
         }
         self.seq = self.seq.wrapping_add(1).max(1);
         let request_id = self.seq | (1u64 << 62);
         let cancel = Arc::new(AtomicBool::new(false));
         if !worker.hash(request_id, path.to_path_buf(), cancel.clone()) {
-            return false;
+            return None;
         }
         self.pending = Some(IdentityJob {
             item_id,
@@ -282,7 +293,7 @@ impl MaterialIdentityBook {
         crate::jlog!(
             "[Thumbnails] MATERIAL_CONTENT_IDENTITY_REQUESTED item={item_id} request={request_id}"
         );
-        true
+        Some(request_id)
     }
 
     pub fn on_hash(

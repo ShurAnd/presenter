@@ -886,12 +886,14 @@ impl App {
     pub(crate) fn fleet_publish_materials(&mut self) {
         let Some(sync) = &self.fleet.controller.sync else { return };
         let mut materials: Vec<fleet::sync::MaterialSource> = Vec::new();
-        for it in &self.session.items {
-            let Some(name) = material_name(&it.name, &it.src) else { continue };
+        for material in self.material_snapshot.materials.iter() {
+            let Some(name) = material_name(&material.name, &material.src) else {
+                continue;
+            };
             materials.push(fleet::sync::MaterialSource {
-                key: format!("i:{}", it.id),
+                key: format!("i:{}", material.id),
                 name,
-                path: it.src.clone(),
+                path: material.src.clone(),
             });
         }
         for t in &self.player.engine.tracks {
@@ -905,6 +907,67 @@ impl App {
         if materials != self.fleet_last_materials {
             sync.set_materials(materials.clone());
             self.fleet_last_materials = materials;
+        }
+        // Прикладное состояние transfer публикуется в MaterialService как
+        // наблюдение adapter'а. Решения о дальнейшей синхронизации остаются
+        // за runtime/sync worker, GUI ничего не запускает повторно.
+        let sync_snapshot = sync.snapshot();
+        let mut updates = Vec::new();
+        let mut identity_updates = Vec::new();
+        for material in self.material_snapshot.materials.iter() {
+            let key = format!("i:{}", material.id);
+            if let Some(file) = sync_snapshot
+                .materials
+                .get(&key)
+                .and_then(|status| status.file.as_ref())
+            {
+                if material
+                    .sha256
+                    .as_deref()
+                    .is_none_or(|sha| !sha.eq_ignore_ascii_case(&file.sha256))
+                {
+                    identity_updates.push(
+                        crate::application::material_runtime::MaterialCommand::IdentityObserved {
+                            id: material.id,
+                            sha256: file.sha256.clone(),
+                            size: file.size,
+                        },
+                    );
+                }
+            }
+            let Some(status) = sync_snapshot.files.get(&key) else { continue };
+            let transfer = if status.local_error || status.failed > 0 {
+                crate::application::material_snapshot::TransferStatus::Failed
+            } else if status.active || (status.percent > 0 && status.percent < 100) {
+                crate::application::material_snapshot::TransferStatus::Transferring
+            } else if status.total > 0 && status.ready >= status.total {
+                crate::application::material_snapshot::TransferStatus::Ready
+            } else if status.hashing || status.ready == 0 {
+                crate::application::material_snapshot::TransferStatus::Queued
+            } else {
+                crate::application::material_snapshot::TransferStatus::Transferring
+            };
+            if material.transfer == transfer
+                && material.transfer_progress == status.percent
+                && material.transfer_error == status.last_error
+            {
+                continue;
+            }
+            updates.push(
+                crate::application::material_runtime::MaterialCommand::UpdateTransferState {
+                    id: material.id,
+                    sha256: material.sha256.clone().unwrap_or_default(),
+                    status: transfer,
+                    progress: status.percent,
+                    error: status.last_error.clone(),
+                },
+            );
+        }
+        for command in updates {
+            self.queue_material_command(command);
+        }
+        for command in identity_updates {
+            self.queue_material_command(command);
         }
     }
 
@@ -1723,13 +1786,16 @@ impl App {
             return;
         }
         let Some(item) = self.session.items.iter().find(|it| it.id == id) else { return };
-        let kind = crate::material::MaterialKind::from_name(&item.name)
+        let kind = self
+            .material_snapshot
+            .get(id)
+            .map(|material| material.kind)
+            .or_else(|| crate::material::MaterialKind::from_name(&item.name))
             .or_else(|| crate::material::MaterialKind::from_path(&item.src));
         let Some(kind) = kind else {
             self.ui.status = "Формат материала не распознан; удалённый запуск отклонён".into();
             return;
         };
-        let raster_total = u32::try_from(item.pages).unwrap_or(0).max(1);
         if !kind.has_remote_runtime() {
             self.ui.status = format!("Удалённый показ формата «{}» пока не реализован", kind.label());
             return;
@@ -1786,12 +1852,23 @@ impl App {
             self.preview_select_item(id);
         }
         let snapshot = snapshot;
-        let material = snapshot.materials.get(&format!("i:{id}"));
-        let Some(file) = material.and_then(|m| m.file.clone()) else {
+        let sync_material = snapshot.materials.get(&format!("i:{id}"));
+        let Some(material_view) = self.material_snapshot.get(id) else {
+            jlog!("[FleetController] LAUNCH_REJECTED reason=material_missing item={id}");
+            self.ui.status = "Материал отсутствует в прикладном списке".into();
+            return;
+        };
+        if !material_view.ready() {
+            jlog!("[FleetController] LAUNCH_REJECTED reason=material_not_ready item={id}");
+            self.ui.status = "Материал ещё не подготовлен прикладным runtime".into();
+            return;
+        }
+        let Some(file) = material_view.file_meta() else {
             jlog!("[FleetController] LAUNCH_REJECTED reason=material_hash item={id}");
             self.ui.status = "Материал ещё не подготовлен: дождитесь вычисления SHA-256".into();
             return;
         };
+        let raster_total = u32::try_from(material_view.pages).unwrap_or(0).max(1);
         let selected = self.show.selected_targets().clone();
         let mut seeds = Vec::new();
         let mut modes = std::collections::BTreeMap::new();
@@ -1808,7 +1885,9 @@ impl App {
                 .get(&agent.agent_id)
                 .copied()
                 .unwrap_or(crate::material::DisplayMode::Native);
-            let ready = material.and_then(|m| m.agents.get(&agent.agent_id)).is_some_and(|s| s.ready);
+            let ready = sync_material
+                .and_then(|m| m.agents.get(&agent.agent_id))
+                .is_some_and(|s| s.ready);
             let online = agent.state == AgentConnectionState::Online;
             let existing_offline = !online && self.show.active().is_some_and(|active| {
                 active.participants.contains_key(&agent.agent_id)
@@ -1885,7 +1964,7 @@ impl App {
             .map(|item| item.src.to_string_lossy().into_owned());
         let command = crate::application::commands::ShowCommand::Start {
             group_id,
-            material: file.clone(),
+            material_id: id,
             seeds: seeds.clone(),
             modes: modes.clone(),
             recovery_hint: Some(crate::application::commands::ShowRecoveryHint {
@@ -1913,11 +1992,15 @@ impl App {
         };
         // Новая попытка запуска инвалидирует ожидание предыдущей. Поздний
         // результат старой Pending-команды не должен открыть её материал.
-        self.pending_show_start = None;
+        // Если старая команда ещё не применена, runtime отменит её до Start B.
+        if let Some(pending) = self.pending_show_start.take() {
+            self.application.cancel_command(pending.command);
+        }
         let accepted_dispatch = match self.submit_show(command) {
             crate::application::commands::CommandReply::ShowAccepted {
                 operation,
                 dispatch,
+                ..
             } => {
                 jlog!(
                     "[FleetController] SHOW_COMMAND_ACCEPTED operation={operation:?} open_sent={} open_failed={} close_sent={} close_failed={}",
@@ -2157,8 +2240,11 @@ impl App {
 
     pub(crate) fn fleet_close_presentations(&mut self) -> bool {
         // Закрытие инвалидирует отложенный Start: его поздний результат не
-        // должен открыть локальный материал уже закрытой группы.
-        self.pending_show_start = None;
+        // должен открыть локальный материал уже закрытой группы. Если Start
+        // ещё не применён, он отменяется авторитетно до обработки Close.
+        if let Some(pending) = self.pending_show_start.take() {
+            self.application.cancel_command(pending.command);
+        }
         if self.show.active().is_none() && self.show.retired().next().is_none() {
             if self.operator_runtime.has_backend()
                 || self.operator_runtime.material.is_some()
@@ -2234,7 +2320,9 @@ impl App {
     /// принудительное завершение отменяется и группа остаётся рабочей.
     pub(crate) fn fleet_force_finish_presentations(&mut self) -> bool {
         // Принудительное завершение также инвалидирует отложенный Start.
-        self.pending_show_start = None;
+        if let Some(pending) = self.pending_show_start.take() {
+            self.application.cancel_command(pending.command);
+        }
         let Some(active) = self.show.active() else {
             self.ui.status = "Нет активного мероприятия для принудительного завершения".into();
             return true;
