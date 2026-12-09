@@ -259,6 +259,7 @@ impl FleetService {
                     disconnected = true;
                     self.attached = false;
                     self.registry.mark_all_offline("соединение Controller закрыто");
+                    on_event(&FleetEvent::ServerStopped, &self.registry);
                     self.snapshot_dirty = true;
                     self.dirty = true;
                     break;
