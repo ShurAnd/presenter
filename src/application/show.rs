@@ -101,6 +101,9 @@ pub(crate) struct ShowSnapshot {
     pub(crate) sync_correction_count: usize,
     pub(crate) display_animation_step: (Option<i32>, Option<i32>),
     pub(crate) video_seek_view: Option<VideoSeekView>,
+    /// Application-owned playback authority/desired/observed view. Platform
+    /// adapters report observations; they do not own these decisions.
+    pub(crate) playback: super::playback::PlaybackSnapshot,
     pub(crate) compact_group_status: Option<String>,
     pub(crate) platform_error: Option<String>,
     pub(crate) last_effect_status: Option<String>,
@@ -151,6 +154,7 @@ impl Default for ShowSnapshot {
             sync_correction_count: 0,
             display_animation_step: (None, None),
             video_seek_view: None,
+            playback: super::playback::PlaybackSnapshot::default(),
             compact_group_status: None,
             platform_error: None,
             last_effect_status: None,
@@ -393,6 +397,7 @@ impl ShowService {
             sync_correction_count: self.coordinator.sync_correction_count(),
             display_animation_step: self.coordinator.display_animation_step(),
             video_seek_view: self.coordinator.video_seek_view(),
+            playback: self.coordinator.playback_snapshot(self.revision),
             compact_group_status: self.coordinator.compact_group_status(),
             platform_error: None,
             last_effect_status: None,
@@ -660,6 +665,14 @@ impl ShowService {
             .observe_local_native_position(slide, click, click_count, now, next_operation)
     }
 
+    pub(crate) fn observe_local_engine(
+        &mut self,
+        observation: crate::application::playback::LocalEngineObservation,
+        now: Instant,
+    ) {
+        self.mutate().observe_local_engine(observation, now);
+    }
+
     pub(crate) fn local_operator_click(
         &mut self,
         number: u32,
@@ -677,6 +690,10 @@ impl ShowService {
         expectations: BTreeMap<u32, u32>,
     ) {
         self.mutate().set_animation_expectations(expectations);
+    }
+
+    pub(crate) fn clear_local_observation(&mut self) {
+        self.mutate().clear_local_observation();
     }
 
     pub(crate) fn authorize_session(&mut self, agent_id: &str, session_id: u64) {

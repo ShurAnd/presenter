@@ -150,6 +150,9 @@ impl ShowRuntime {
     pub(crate) fn set_ppt_closing(&mut self, closing: bool) {
         if self.ppt_closing != closing {
             self.ppt_closing = closing;
+            if closing {
+                self.service.clear_local_observation();
+            }
             self.dirty = true;
         }
     }
@@ -468,9 +471,23 @@ impl ShowRuntime {
         now: Instant,
         registry: &AgentRegistry,
     ) -> Result<NavigationPlan, String> {
+        let started = Instant::now();
         let mut next = || next_presentation_id();
         let plan = self.service.native_action(action, now, &mut next)?;
+        let applied_at = Instant::now();
         self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        let finished_at = Instant::now();
+        // Monotonic локальные интервалы: границу приёма команды, применение
+        // ShowCoordinator и фактическую отправку. Timestamp Agent сравнивается
+        // отдельно и не требует синхронизации часов двух компьютеров.
+        crate::jlog!(
+            "[ShowRuntime] NATIVE_ACTION_DISPATCH action={action:?} apply_us={} dispatch_us={} sent={} failed={} pending={}",
+            applied_at.duration_since(started).as_micros(),
+            finished_at.duration_since(applied_at).as_micros(),
+            self.last_dispatch_sent,
+            self.last_dispatch_failed,
+            plan.native_actions.len()
+        );
         Ok(plan)
     }
 
@@ -839,6 +856,15 @@ impl ShowRuntime {
         let plan = self.service.local_operator_click(number, click, count, now, &mut next)?;
         self.dispatch_plan(plan.clone(), registry, now, &mut next);
         Ok(plan)
+    }
+
+    pub(crate) fn local_engine(
+        &mut self,
+        observation: crate::application::playback::LocalEngineObservation,
+        now: Instant,
+    ) {
+        self.service.observe_local_engine(observation, now);
+        self.dirty = true;
     }
 
     pub(crate) fn set_animation_expectations(

@@ -185,6 +185,9 @@ pub(crate) enum ShowCommand {
         click: Option<i32>,
         click_count: Option<i32>,
     },
+    /// Наблюдение платформенного adapter'а о локальном движке: identity,
+    /// generation, фаза и позиция. Не является командой движку.
+    LocalEngine(crate::application::playback::LocalEngineObservation),
     LocalOperatorClick {
         slide: u32,
         click: i32,

@@ -1,0 +1,281 @@
+//! Read-only playback contract and application-owned position authority.
+//!
+//! Platform adapters (COM/PowerPoint, PDFium, mpv/MFPlay, windows and GPU
+//! resources) remain in the GUI thread. This module contains only serialisable
+//! identity/position/operation data and is safe to place in ApplicationSnapshot.
+//! The local engine reports observations here through commands; it must not
+//! decide the authoritative show position on its own.
+
+use std::time::Instant;
+
+use crate::material::{DisplayMode, MaterialKind, ShowPosition};
+
+/// Engine family used by the current material. It deliberately contains no
+/// HWND, COM interface, texture or buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EngineKind {
+    #[default]
+    None,
+    NativePowerPoint,
+    Pdf,
+    Image,
+    Video,
+    Audio,
+    Raster,
+}
+
+impl EngineKind {
+    pub(crate) fn from_material(kind: Option<MaterialKind>, mode: DisplayMode) -> Self {
+        match (kind, mode) {
+            (_, DisplayMode::Raster) => Self::Raster,
+            (Some(MaterialKind::PowerPoint), _) => Self::NativePowerPoint,
+            (Some(MaterialKind::Pdf), _) => Self::Pdf,
+            (Some(MaterialKind::Image), _) => Self::Image,
+            (Some(MaterialKind::Video), _) => Self::Video,
+            (Some(MaterialKind::Audio), _) => Self::Audio,
+            (None, _) => Self::None,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::NativePowerPoint => "native-powerpoint",
+            Self::Pdf => "pdf",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Raster => "raster",
+        }
+    }
+
+    pub(crate) fn capabilities(self) -> EngineCapabilities {
+        match self {
+            Self::None => EngineCapabilities::default(),
+            Self::NativePowerPoint => EngineCapabilities {
+                navigation: true,
+                animation_step: true,
+                video_playback: false,
+                seek: false,
+                mute: false,
+                embedded_media: true,
+                raster: false,
+            },
+            Self::Pdf | Self::Raster => EngineCapabilities {
+                navigation: true,
+                animation_step: false,
+                video_playback: false,
+                seek: false,
+                mute: false,
+                embedded_media: false,
+                raster: self == Self::Raster,
+            },
+            Self::Image => EngineCapabilities {
+                navigation: false,
+                animation_step: false,
+                video_playback: false,
+                seek: false,
+                mute: false,
+                embedded_media: false,
+                raster: false,
+            },
+            Self::Video => EngineCapabilities {
+                navigation: false,
+                animation_step: false,
+                video_playback: true,
+                seek: true,
+                mute: true,
+                embedded_media: false,
+                raster: false,
+            },
+            Self::Audio => EngineCapabilities {
+                navigation: false,
+                animation_step: false,
+                video_playback: false,
+                seek: true,
+                mute: true,
+                embedded_media: false,
+                raster: false,
+            },
+        }
+    }
+}
+
+/// Typed capabilities instead of forcing every adapter to implement operations
+/// that are meaningless for its material. The future OOXML adapter maps the
+/// same set to its own animation model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EngineCapabilities {
+    pub(crate) navigation: bool,
+    pub(crate) animation_step: bool,
+    pub(crate) video_playback: bool,
+    pub(crate) seek: bool,
+    pub(crate) mute: bool,
+    pub(crate) embedded_media: bool,
+    pub(crate) raster: bool,
+}
+
+/// Monotonic generation of a platform engine instance. It is assigned by the
+/// adapter when it creates/recreates the engine, so late results from a closed
+/// engine cannot be mistaken for the current one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct EngineGeneration(pub(crate) u64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PlaybackPhase {
+    #[default]
+    Idle,
+    Opening,
+    Active,
+    Closing,
+    Failed,
+}
+
+impl PlaybackPhase {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Opening => "opening",
+            Self::Active => "active",
+            Self::Closing => "closing",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Platform adapter -> application observation. It carries identity and
+/// position only; HWND/COM/textures stay in the adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalEngineObservation {
+    pub(crate) group_id: u64,
+    pub(crate) material_sha256: String,
+    pub(crate) generation: EngineGeneration,
+    pub(crate) kind: EngineKind,
+    pub(crate) phase: PlaybackPhase,
+    pub(crate) position: Option<PlaybackPosition>,
+}
+
+/// Application-visible position. `None` means "not applicable/unknown"; it is
+/// never converted into slide 0 or a synthetic click.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlaybackPosition {
+    pub(crate) slide: Option<u32>,
+    pub(crate) click: Option<i32>,
+    pub(crate) click_count: Option<i32>,
+}
+
+impl PlaybackPosition {
+    pub(crate) fn from_show(
+        position: ShowPosition,
+        click: Option<i32>,
+        click_count: Option<i32>,
+    ) -> Self {
+        Self {
+            slide: position.index(),
+            click,
+            click_count,
+        }
+    }
+
+}
+
+/// Who is allowed to change the authoritative desired position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackAuthority {
+    Operator,
+    Chairman(String),
+    Recovery,
+}
+
+impl PlaybackAuthority {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Operator => "operator".into(),
+            Self::Chairman(agent_id) => format!("chairman:{agent_id}"),
+            Self::Recovery => "recovery".into(),
+        }
+    }
+}
+
+/// Origin of the current target. It is the key distinction between an
+/// explicit operator command (the local engine must follow) and a local
+/// observation/old Agent telemetry (the local engine must not be moved back).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TargetOrigin {
+    #[default]
+    OperatorCommand,
+    LocalObservation,
+    Chairman,
+    Recovery,
+    Synchronization,
+    AgentTelemetry,
+}
+
+impl TargetOrigin {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::OperatorCommand => "operator-command",
+            Self::LocalObservation => "local-observation",
+            Self::Chairman => "chairman",
+            Self::Recovery => "recovery",
+            Self::Synchronization => "synchronization",
+            Self::AgentTelemetry => "agent-telemetry",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackOperationKind {
+    NativeNext,
+    NativePrevious,
+}
+
+impl PlaybackOperationKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NativeNext => "native-next",
+            Self::NativePrevious => "native-previous",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingPlaybackOperation {
+    pub(crate) operation_id: u64,
+    pub(crate) kind: PlaybackOperationKind,
+    pub(crate) requested_at: Instant,
+}
+
+/// Read-only application snapshot for the local playback control loop.
+///
+/// It intentionally excludes images, textures, video buffers, COM objects and
+/// window handles. `operator_observed` is a fact reported by the platform
+/// adapter; it never changes `desired` by itself.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlaybackSnapshot {
+    pub(crate) group_id: u64,
+    pub(crate) material_sha256: String,
+    pub(crate) kind: Option<MaterialKind>,
+    pub(crate) engine: EngineKind,
+    pub(crate) capabilities: EngineCapabilities,
+    pub(crate) engine_generation: EngineGeneration,
+    pub(crate) phase: PlaybackPhase,
+    pub(crate) engine_error: Option<String>,
+    pub(crate) authority: PlaybackAuthority,
+    pub(crate) target_origin: TargetOrigin,
+    pub(crate) desired: PlaybackPosition,
+    pub(crate) target_changed_at: Option<Instant>,
+    pub(crate) operator_observed: Option<PlaybackPosition>,
+    pub(crate) operator_observed_at: Option<Instant>,
+    pub(crate) pending: Vec<PendingPlaybackOperation>,
+    pub(crate) pending_capacity: usize,
+    pub(crate) animation_step: (Option<i32>, Option<i32>),
+    pub(crate) intent_seq: u64,
+    pub(crate) revision: u64,
+}
+
+impl Default for PlaybackAuthority {
+    fn default() -> Self {
+        Self::Operator
+    }
+}

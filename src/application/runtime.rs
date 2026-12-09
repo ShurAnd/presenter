@@ -1175,6 +1175,10 @@ fn handle_show_command(
             Ok(_) => CommandReply::Accepted { operation: None },
             Err(error) => reject(error),
         },
+        ShowCommand::LocalEngine(observation) => {
+            runtime.show.local_engine(observation, now);
+            CommandReply::Accepted { operation: None }
+        }
         ShowCommand::TransitionOpen { agent_id } => {
             match runtime.show.transition_open(&agent_id, now, &registry) {
                 Ok(()) => CommandReply::Accepted { operation: None },

@@ -193,6 +193,7 @@ impl App {
             ShowCommand::Close { .. } | ShowCommand::ForceFinish { .. } => "close",
             ShowCommand::LocalOperatorClick { .. } => "operator_click",
             ShowCommand::LocalNativeObservation { .. } => "local_native_observation",
+            ShowCommand::LocalEngine(_) => "local_engine_observation",
             ShowCommand::Next | ShowCommand::Previous | ShowCommand::GoToSlide(_) => {
                 "navigation"
             }
@@ -772,17 +773,41 @@ impl App {
     }
 
     pub(crate) fn queue_material_command(&mut self, command: crate::application::material_runtime::MaterialCommand) {
+        const MATERIAL_RESULT_QUEUE_CAPACITY: usize = 64;
         let command = AppCommand::Material(command);
         match self.application.try_submit_retain(command) {
             Ok(_) => {}
             Err((error, command)) if error.code == "runtime_busy" => {
-                if self.pending_material_commands.len() >= 64 {
-                    crate::jlog!(
-                        "[Application] material result queue overflow; terminal result dropped"
-                    );
-                } else {
-                    self.pending_material_commands.push_back(command);
+                if self.pending_material_commands.len() >= MATERIAL_RESULT_QUEUE_CAPACITY {
+                    // Для одного MaterialId+вида результата актуален только
+                    // последний observation. Coalescing не перезапускает worker
+                    // и не теряет более новое состояние.
+                    if let Some(key) = material_command_key(&command) {
+                        if let Some(slot) = self
+                            .pending_material_commands
+                            .iter_mut()
+                            .find(|queued| material_command_key(queued) == Some(key))
+                        {
+                            *slot = command;
+                            crate::jlog!(
+                                "[Application] material result queue coalesced id={} kind={}",
+                                key.0,
+                                key.1
+                            );
+                            return;
+                        }
+                    }
+                    let dropped = self.pending_material_commands.pop_front();
+                    if let Some(dropped) = dropped.as_ref() {
+                        let key = material_command_key(dropped);
+                        crate::jlog!(
+                            "[Application] material result queue overflow; oldest dropped id={:?} kind={:?}",
+                            key.map(|key| key.0),
+                            key.map(|key| key.1)
+                        );
+                    }
                 }
+                self.pending_material_commands.push_back(command);
             }
             Err((error, _)) => {
                 crate::jlog!(
@@ -843,5 +868,21 @@ fn item_from_material(material: &crate::application::material_snapshot::Material
         slides: material.slides.clone(),
         repeat: material.repeat,
         linked: material.linked.clone(),
+    }
+}
+
+/// Ключ coalescing для terminal observations материала. Разные виды
+/// результата одного материала не заменяют друг друга.
+fn material_command_key(command: &AppCommand) -> Option<(u64, u8)> {
+    use crate::application::material_runtime::MaterialCommand;
+    match command {
+        AppCommand::Material(MaterialCommand::PreparationFinished { id, .. }) => Some((*id, 1)),
+        AppCommand::Material(MaterialCommand::IdentityReady { id, .. }) => Some((*id, 2)),
+        AppCommand::Material(MaterialCommand::IdentityObserved { id, .. }) => Some((*id, 3)),
+        AppCommand::Material(MaterialCommand::IdentityFailed { id, .. }) => Some((*id, 4)),
+        AppCommand::Material(MaterialCommand::UpdatePages { id, .. }) => Some((*id, 5)),
+        AppCommand::Material(MaterialCommand::UpdateRasterReadiness { id, .. }) => Some((*id, 6)),
+        AppCommand::Material(MaterialCommand::UpdateTransferState { id, .. }) => Some((*id, 7)),
+        _ => None,
     }
 }

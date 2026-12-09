@@ -8,10 +8,18 @@ use crate::material::{
     DisplayMode, MaterialKind, NavStep, NavigationAvailability, ShowPosition,
     navigation_availability
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::application::playback::{
+    EngineGeneration, EngineKind, PendingPlaybackOperation, PlaybackAuthority, PlaybackOperationKind,
+    PlaybackPosition, PlaybackSnapshot, TargetOrigin,
+};
+
 pub const LOCAL_TARGET: &str = "controller-local";
+/// Ограниченная последовательность прямых Native-действий. Переполнение
+/// отклоняется явно: молча потерять Next/Previous нельзя.
+pub const MAX_NATIVE_ACTIONS: usize = 32;
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
 /// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
@@ -810,7 +818,10 @@ pub struct NativeActionTracking {
     pub authority_agent: String,
     pub baseline_slide: Option<u32>,
     pub baseline_click: Option<i32>,
-    pub since: Instant
+    pub since: Instant,
+    /// Поколение намерения, к которому относится действие. Подтверждение
+    /// старого действия не имеет права менять более новую цель.
+    pub intent_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -883,13 +894,29 @@ pub struct ActiveShow {
     pub closing: bool,
     /// Поколение последнего намерения оператора, а не фактического статуса Agent.
     pub intent_seq: u64,
+    /// Источник текущей цели. Локальное наблюдение оператора является фактом,
+    /// а не разрешением двигать его окно назад.
+    pub target_origin: TargetOrigin,
+    /// Момент последнего изменения application target. Позволяет отличить
+    /// новую явную коррекцию от старого target, который оператор уже обогнал.
+    pub target_changed_at: Option<Instant>,
+    /// Идентичность и фаза локального платформенного движка. HWND/COM сюда
+    /// не попадают.
+    pub local_engine_generation: EngineGeneration,
+    pub local_engine_phase: crate::application::playback::PlaybackPhase,
+    pub local_engine_error: Option<String>,
+    /// Последняя фактическая позиция локального операторского движка. Само
+    /// наличие наблюдения означает, что операторский движок участвует в показе.
+    pub operator_observed: Option<PlaybackPosition>,
+    pub operator_observed_at: Option<Instant>,
     /// 6.6.3: последняя групповая/индивидуальная перемотка видео. Состояние
     /// хранится до следующего Seek или смены показа, чтобы UI мог отличить
     /// подтверждение от простого отсутствия ожидания.
     pub video_seek: Option<VideoSeekState>,
-    /// 6.6.4: последнее прямое действие и Native-участник, по фактической
-    /// позиции которого обновляется цель Raster/UI.
-    pub native_action: Option<NativeActionTracking>
+    /// Ограниченная FIFO-последовательность прямых Native-действий. Каждое
+    /// действие имеет свой operation id и intent_seq; подтверждения
+    /// обрабатываются по идентичности, а не по порядку поступления.
+    pub native_actions: VecDeque<NativeActionTracking>
 }
 
 /// Прогнозируемый target_click не может быть больше подтверждённого
@@ -964,6 +991,119 @@ impl ShowCoordinator {
         match &self.chairman {
             Some(chairman) => ControlSource::Chairman(chairman.agent_id.clone()),
             None => ControlSource::Operator
+        }
+    }
+
+    /// Локальный движок оператора закрылся/пересоздаётся: его прежняя
+    /// позиция больше не является наблюдением текущего показа.
+    pub fn clear_local_observation(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.operator_observed = None;
+            active.operator_observed_at = None;
+        }
+    }
+
+    /// Принять identity/phase локального платформенного движка. Наблюдение
+    /// относится только к текущей группе и SHA-256; более старое поколение
+    /// игнорируется.
+    pub fn observe_local_engine(
+        &mut self,
+        observation: crate::application::playback::LocalEngineObservation,
+        now: Instant,
+    ) {
+        let Some(active) = self.active.as_mut() else { return };
+        if active.group_id != observation.group_id
+            || !active
+                .material
+                .sha256
+                .eq_ignore_ascii_case(&observation.material_sha256)
+            || observation.generation < active.local_engine_generation
+        {
+            return;
+        }
+        active.local_engine_generation = observation.generation;
+        active.local_engine_phase = observation.phase;
+        active.local_engine_error = (observation.phase
+            == crate::application::playback::PlaybackPhase::Failed)
+            .then(|| "локальный движок сообщил об ошибке".to_string());
+        match observation.phase {
+            crate::application::playback::PlaybackPhase::Active => {
+                if let Some(position) = observation.position {
+                    active.operator_observed = Some(position);
+                    active.operator_observed_at = Some(now);
+                }
+            }
+            crate::application::playback::PlaybackPhase::Opening => {
+                active.operator_observed = None;
+                active.operator_observed_at = None;
+            }
+            crate::application::playback::PlaybackPhase::Closing
+            | crate::application::playback::PlaybackPhase::Idle
+            | crate::application::playback::PlaybackPhase::Failed => {
+                active.operator_observed = None;
+                active.operator_observed_at = None;
+            }
+        }
+    }
+
+    /// Read-only playback view for the local operator adapter and future
+    /// OOXML frontend. It derives authority from the same coordinator that
+    /// dispatches group commands, so no second control loop is introduced.
+    pub fn playback_snapshot(&self, revision: u64) -> PlaybackSnapshot {
+        let Some(active) = self.active.as_ref() else {
+            return PlaybackSnapshot {
+                authority: PlaybackAuthority::Operator,
+                pending_capacity: MAX_NATIVE_ACTIONS,
+                revision,
+                ..PlaybackSnapshot::default()
+            };
+        };
+        let authority = match self.control_source() {
+            ControlSource::Chairman(agent_id) => PlaybackAuthority::Chairman(agent_id),
+            ControlSource::Operator if self.restore_running() || active.target_origin == TargetOrigin::Recovery => {
+                PlaybackAuthority::Recovery
+            }
+            ControlSource::Operator => PlaybackAuthority::Operator,
+        };
+        let engine = EngineKind::from_material(active.kind, DisplayMode::Native);
+        let desired = PlaybackPosition::from_show(
+            active.target_slide,
+            active.restore_click.or(active.target_click),
+            active.target_click_count,
+        );
+        PlaybackSnapshot {
+            group_id: active.group_id,
+            material_sha256: active.material.sha256.clone(),
+            kind: active.kind,
+            engine,
+            capabilities: engine.capabilities(),
+            engine_generation: active.local_engine_generation,
+            phase: active.local_engine_phase,
+            engine_error: active.local_engine_error.clone(),
+            authority,
+            target_origin: active.target_origin,
+            desired,
+            target_changed_at: active.target_changed_at,
+            operator_observed: active.operator_observed,
+            operator_observed_at: active.operator_observed_at,
+            pending: active
+                .native_actions
+                .iter()
+                .map(|tracking| PendingPlaybackOperation {
+                    operation_id: tracking.operation_id,
+                    kind: match tracking.action {
+                        crate::fleet::protocol::NativeAction::Next => PlaybackOperationKind::NativeNext,
+                        crate::fleet::protocol::NativeAction::Previous => {
+                            PlaybackOperationKind::NativePrevious
+                        }
+                    },
+                    requested_at: tracking.since,
+                })
+                .collect(),
+            pending_capacity: MAX_NATIVE_ACTIONS,
+            animation_step: (active.target_click, active.target_click_count),
+            intent_seq: active.intent_seq,
+            revision,
         }
     }
 
@@ -1739,7 +1879,8 @@ impl ShowCoordinator {
                     false,
                     now,
                     next_operation,
-                    Some(agent_id)
+                    Some(agent_id),
+                    TargetOrigin::Chairman,
                 )?;
                 return Ok((true, plan));
             }
@@ -2162,8 +2303,15 @@ impl ShowCoordinator {
             started_at: None,
             closing: false,
             intent_seq: group_id,
+            target_origin: TargetOrigin::OperatorCommand,
+            target_changed_at: None,
+            local_engine_generation: EngineGeneration(0),
+            local_engine_phase: crate::application::playback::PlaybackPhase::Idle,
+            local_engine_error: None,
+            operator_observed: None,
+            operator_observed_at: None,
             video_seek: None,
-            native_action: None
+            native_actions: VecDeque::new()
         });
         if let Some(agent_id) = preserve {
             let kind = self
@@ -3788,7 +3936,8 @@ impl ShowCoordinator {
                 now,
                 next_operation,
                 None,
-                Some(&navigation)
+                Some(&navigation),
+                TargetOrigin::Recovery,
             )?
         };
         self.restore_tick(now);
@@ -4678,7 +4827,8 @@ impl ShowCoordinator {
             false,
             now,
             next_operation,
-            None
+            None,
+            TargetOrigin::OperatorCommand,
         )
     }
 
@@ -4696,7 +4846,15 @@ impl ShowCoordinator {
         if number == 0 || active.total_slides.is_some_and(|total| number > total) {
             return Err(format!("номер {} вне допустимого диапазона", if active.kind == Some(MaterialKind::Pdf) { "страницы" } else { "слайда" }));
         }
-        self.change_target(number, false, false, now, next_operation, None)
+        self.change_target(
+            number,
+            false,
+            false,
+            now,
+            next_operation,
+            None,
+            TargetOrigin::OperatorCommand,
+        )
     }
 
     /// 6.6.4: прямое последовательное действие Native PowerPoint. Цель по
@@ -4717,6 +4875,11 @@ impl ShowCoordinator {
         }
         if active.kind != Some(MaterialKind::PowerPoint) {
             return Err("прямое Native-действие доступно только PowerPoint".into());
+        }
+        if active.native_actions.len() >= MAX_NATIVE_ACTIONS {
+            return Err(format!(
+                "очередь прямых Native-действий заполнена ({MAX_NATIVE_ACTIONS}); дождитесь подтверждения"
+            ));
         }
         let online_native: Vec<&Participant> = active
             .participants
@@ -4809,13 +4972,14 @@ impl ShowCoordinator {
             .iter()
             .find(|command| command.agent_id == authority_agent)
             .map_or(0, |command| command.operation_id);
-        active.native_action = Some(NativeActionTracking {
+        active.native_actions.push_back(NativeActionTracking {
             action,
             operation_id: authority_operation,
             authority_agent,
             baseline_slide,
             baseline_click,
-            since: now
+            since: now,
+            intent_seq: active.intent_seq,
         });
         if skipped > 0 {
             plan.notice = Some(format!(
@@ -4863,6 +5027,12 @@ impl ShowCoordinator {
         // иначе следующий расчёт цели снова вернёт старый шаг.
         if let Some(active) = self.active.as_mut() {
             active.restore_click = None;
+            active.operator_observed = Some(PlaybackPosition {
+                slide: Some(number),
+                click: Some(click),
+                click_count,
+            });
+            active.operator_observed_at = Some(now);
         }
         self.change_target_click(
             number,
@@ -4873,7 +5043,8 @@ impl ShowCoordinator {
             false,
             now,
             next_operation,
-            None
+            None,
+            TargetOrigin::LocalObservation,
         )
     }
 
@@ -5057,6 +5228,8 @@ impl ShowCoordinator {
             return Err("материал не поддерживает синхронизацию позиции".into());
         }
         let mut plan = NavigationPlan::default();
+        active.target_origin = TargetOrigin::Synchronization;
+        active.target_changed_at = Some(now);
         if let Some((slide, click, count, _)) = restore {
             active.target_slide = ShowPosition::Indexed(slide);
             active.target_click = Some(click);
@@ -5138,7 +5311,8 @@ impl ShowCoordinator {
         force: bool,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
-        exclude_agent: Option<&str>
+        exclude_agent: Option<&str>,
+        origin: TargetOrigin,
     ) -> Result<NavigationPlan, String> {
         self.change_target_inner(
             number,
@@ -5150,7 +5324,8 @@ impl ShowCoordinator {
             now,
             next_operation,
             exclude_agent,
-            None
+            None,
+            origin,
         )
     }
 
@@ -5165,7 +5340,8 @@ impl ShowCoordinator {
         absolute: bool,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
-        exclude_agent: Option<&str>
+        exclude_agent: Option<&str>,
+        origin: TargetOrigin,
     ) -> Result<NavigationPlan, String> {
         self.change_target_inner(
             number,
@@ -5177,7 +5353,8 @@ impl ShowCoordinator {
             now,
             next_operation,
             exclude_agent,
-            None
+            None,
+            origin,
         )
     }
 
@@ -5193,7 +5370,8 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
         exclude_agent: Option<&str>,
-        include_agents: Option<&HashSet<String>>
+        include_agents: Option<&HashSet<String>>,
+        origin: TargetOrigin,
     ) -> Result<NavigationPlan, String> {
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         if active.closing {
@@ -5208,6 +5386,8 @@ impl ShowCoordinator {
         active.target_slide = ShowPosition::Indexed(number);
         active.target_click = click;
         active.target_click_count = click_count;
+        active.target_origin = origin;
+        active.target_changed_at = Some(now);
         active.intent_seq = active.intent_seq.saturating_add(1);
         let intent_seq = active.intent_seq;
         let material_sha = active.material.sha256.clone();
@@ -5585,13 +5765,21 @@ impl ShowCoordinator {
                 false,
                 now,
                 next_operation,
-                Some(agent_id)
+                Some(agent_id),
+                TargetOrigin::Chairman,
             )?;
             self.append_animation_limit(&mut plan);
             Ok(plan)
         } else {
-            let mut plan =
-                self.change_target(slide, false, false, now, next_operation, Some(agent_id))?;
+            let mut plan = self.change_target(
+                slide,
+                false,
+                false,
+                now,
+                next_operation,
+                Some(agent_id),
+                TargetOrigin::Chairman,
+            )?;
             self.append_animation_limit(&mut plan);
             Ok(plan)
         }
@@ -5620,6 +5808,14 @@ impl ShowCoordinator {
         if active.kind != Some(MaterialKind::PowerPoint) {
             return Err("локальная телеметрия относится не к PowerPoint".into());
         }
+        active.operator_observed = Some(PlaybackPosition {
+            slide: Some(slide),
+            click,
+            click_count,
+        });
+        active.operator_observed_at = Some(now);
+        active.target_origin = TargetOrigin::LocalObservation;
+        active.target_changed_at = Some(now);
         let old_slide = active.target_slide.index();
         let changed = old_slide != Some(slide) || active.target_click != click;
         active.target_slide = ShowPosition::Indexed(slide);
@@ -5701,21 +5897,17 @@ impl ShowCoordinator {
         if active.kind != Some(MaterialKind::PowerPoint) || active.closing {
             return plan;
         }
-        let Some(tracking) = active.native_action.as_ref() else { return plan };
-        if tracking.authority_agent != agent_id
-            || tracking.operation_id == 0
-            || status.operation_id != tracking.operation_id
-            || !status.confirmed
-            || status.phase != PresentationPhase::Shown
-        {
+        let Some(tracking_index) = active.native_actions.iter().position(|tracking| {
+            tracking.authority_agent == agent_id
+                && tracking.operation_id != 0
+                && status.operation_id == tracking.operation_id
+        }) else {
+            return plan;
+        };
+        if !status.confirmed || status.phase != PresentationPhase::Shown {
             return plan;
         }
-        let (tracking_action, baseline_slide, baseline_click, tracking_since) = (
-            tracking.action,
-            tracking.baseline_slide,
-            tracking.baseline_click,
-            tracking.since,
-        );
+        let tracking = active.native_actions[tracking_index].clone();
         let Some(participant) = active.participants.get(agent_id) else { return plan };
         if participant.session_id != status.session_id
             || status.show_id != participant.show_id
@@ -5731,18 +5923,49 @@ impl ShowCoordinator {
         }
         let Some(slide) = status.current_slide else { return plan };
         let click = status.click_index;
+        active.native_actions.remove(tracking_index);
+        let latest = tracking.intent_seq == active.intent_seq;
+        let operator_local_authority = self.chairman.is_none()
+            && active.operator_observed.is_some()
+            && active.local_engine_phase
+                == crate::application::playback::PlaybackPhase::Active
+            && matches!(
+                active.target_origin,
+                TargetOrigin::OperatorCommand
+                    | TargetOrigin::LocalObservation
+                    | TargetOrigin::AgentTelemetry
+            );
+        let may_update_target = latest && !operator_local_authority;
         let target_changed = active.target_slide != ShowPosition::Indexed(slide)
             || active.target_click != click;
         if target_changed {
-            jlog!(
-                "[ShowCoordinator] NATIVE_NAV_TELEMETRY_ECHO authority={agent_id} action={tracking_action:?} baseline={baseline_slide:?}/{baseline_click:?} actual={slide}/{click:?} elapsed_ms={}",
-                now.saturating_duration_since(tracking_since).as_millis()
-            );
-            active.target_slide = ShowPosition::Indexed(slide);
-            active.target_click = click;
-            active.target_click_count = status.click_count;
-            active.restore_click = None;
-            active.intent_seq = active.intent_seq.saturating_add(1);
+            if may_update_target {
+                jlog!(
+                    "[ShowCoordinator] NATIVE_NAV_TELEMETRY_ECHO authority={agent_id} action={:?} baseline={:?}/{:?} actual={slide}/{click:?} elapsed_ms={}",
+                    tracking.action,
+                    tracking.baseline_slide,
+                    tracking.baseline_click,
+                    now.saturating_duration_since(tracking.since).as_millis()
+                );
+                active.target_slide = ShowPosition::Indexed(slide);
+                active.target_click = click;
+                active.target_click_count = status.click_count;
+                active.restore_click = None;
+                active.target_origin = TargetOrigin::AgentTelemetry;
+                active.target_changed_at = Some(now);
+                active.intent_seq = active.intent_seq.saturating_add(1);
+            } else {
+                jlog!(
+                    "[ShowCoordinator] NATIVE_NAV_TELEMETRY_IGNORED authority={agent_id} action={:?} actual={slide}/{click:?} reason={}",
+                    tracking.action,
+                    if latest { "operator-local-authority" } else { "stale-intent" }
+                );
+            }
+        }
+        // Старое подтверждение не имеет права двигать Raster назад. Raster
+        // синхронизируется только с актуальной application target.
+        if active.target_slide != ShowPosition::Indexed(slide) {
+            return plan;
         }
         {
             let material_sha = active.material.sha256.clone();

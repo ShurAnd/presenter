@@ -303,6 +303,18 @@ struct PendingOpen {
     requested_at: Instant,
 }
 
+/// Последнее опубликованное наблюдение локального движка. Сравнение не даёт
+/// отправлять одну и ту же identity/phase на каждом GUI tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublishedEngine {
+    group_id: u64,
+    material_sha256: String,
+    generation: u64,
+    kind: crate::application::playback::EngineKind,
+    phase: crate::application::playback::PlaybackPhase,
+    position: Option<crate::application::playback::PlaybackPosition>,
+}
+
 /// Принятая runtime, но ещё не подтверждённая LocalOperatorClick. Пока
 /// command не terminal, follow_group не должен корректировать PowerPoint по
 /// старому ShowSnapshot; после Rejected — наоборот, обязан вернуть групповую цель.
@@ -389,6 +401,7 @@ pub(crate) struct OperatorRuntime {
     catch_up: bool,
     catch_up_since: Instant,
     last_video_group: Option<(VideoPhase, Option<f64>)>,
+    published_engine: Option<PublishedEngine>,
     /// Самостоятельный оконный показ без Fleet-группы.
     pub(crate) standalone: bool,
     local_target: (u32, Option<i32>),
@@ -482,6 +495,7 @@ impl Default for OperatorRuntime {
             catch_up: false,
             catch_up_since: Instant::now(),
             last_video_group: None,
+            published_engine: None,
             standalone: false,
             local_target: (1, Some(0)),
             local_total: None,
@@ -2077,8 +2091,93 @@ impl App {
         }
         self.operator_runtime_follow_group(now);
         self.operator_runtime_follow_video(now);
+        self.operator_runtime_publish_engine_state(now);
         if self.operator_runtime.state.is_open() {
             self.ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// Отправить application runtime только изменившуюся identity/phase
+    /// локального движка. Наблюдение не управляет жизненным циклом; оно
+    /// фиксирует generation/position для PlaybackSnapshot и future OOXML.
+    fn operator_runtime_publish_engine_state(&mut self, _now: Instant) {
+        use crate::application::playback::{
+            EngineGeneration, EngineKind, LocalEngineObservation, PlaybackPhase, PlaybackPosition,
+        };
+
+        let phase = match self.operator_runtime.state {
+            OperatorRuntimeState::Opening => PlaybackPhase::Opening,
+            OperatorRuntimeState::Visible | OperatorRuntimeState::Hidden => PlaybackPhase::Active,
+            OperatorRuntimeState::Closing => PlaybackPhase::Closing,
+            OperatorRuntimeState::Failed => PlaybackPhase::Failed,
+            OperatorRuntimeState::Idle | OperatorRuntimeState::Disabled => PlaybackPhase::Idle,
+        };
+        let (group_id, material_sha256, kind, position) =
+            if let Some(material) = self.operator_runtime.material.as_ref() {
+                let position = self.operator_runtime.ppt.as_ref().and_then(|ppt| {
+                    ppt.ready.then(|| PlaybackPosition {
+                        slide: ppt.slide,
+                        click: operator_ppt_click(ppt),
+                        click_count: operator_ppt_click_count(ppt),
+                    })
+                }).or_else(|| {
+                    self.operator_runtime.pdf.as_ref().map(|pdf| PlaybackPosition {
+                        slide: Some(pdf.page.max(1)),
+                        click: None,
+                        click_count: None,
+                    })
+                });
+                (
+                    material.group_id,
+                    material.file.sha256.to_ascii_lowercase(),
+                    EngineKind::from_material(Some(material.kind), crate::material::DisplayMode::Native),
+                    position,
+                )
+            } else if let Some(closing) = self.operator_runtime.closing.as_ref() {
+                (
+                    closing.group_id,
+                    closing.material_sha256.to_ascii_lowercase(),
+                    EngineKind::from_material(Some(closing.kind), crate::material::DisplayMode::Native),
+                    None,
+                )
+            } else if let Some(previous) = self.operator_runtime.published_engine.as_ref() {
+                (
+                    previous.group_id,
+                    previous.material_sha256.clone(),
+                    previous.kind,
+                    None,
+                )
+            } else {
+                return;
+            };
+        if group_id == 0 {
+            return;
+        }
+        let generation = EngineGeneration(self.operator_runtime.generation);
+        let observation = LocalEngineObservation {
+            group_id,
+            material_sha256,
+            generation,
+            kind,
+            phase,
+            position: if phase == PlaybackPhase::Active { position } else { None },
+        };
+        let published = PublishedEngine {
+            group_id: observation.group_id,
+            material_sha256: observation.material_sha256.clone(),
+            generation: observation.generation.0,
+            kind: observation.kind,
+            phase: observation.phase,
+            position: observation.position,
+        };
+        if self.operator_runtime.published_engine.as_ref() == Some(&published) {
+            return;
+        }
+        let command = crate::application::commands::AppCommand::Show(
+            crate::application::commands::ShowCommand::LocalEngine(observation),
+        );
+        if self.application.try_submit(command).is_ok() {
+            self.operator_runtime.published_engine = Some(published);
         }
     }
 
@@ -2937,16 +3036,21 @@ impl App {
             ppt::NavAction::Next => crate::fleet::protocol::NativeAction::Next,
             ppt::NavAction::Previous => crate::fleet::protocol::NativeAction::Previous,
         };
-        match self.submit_show(crate::application::commands::ShowCommand::NativeAction(action)) {
+        let input_at = Instant::now();
+        let reply = self.submit_show(crate::application::commands::ShowCommand::NativeAction(action));
+        let reply_at = Instant::now();
+        match reply {
             crate::application::commands::CommandReply::Rejected(error) => {
                 jlog!(
-                    "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED source=physical_arrow action={action:?} reason={}",
-                    error.message
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED source=physical_arrow action={action:?} reason={} input_us={}",
+                    error.message,
+                    reply_at.duration_since(input_at).as_micros()
                 );
             }
             _ => {
                 jlog!(
-                    "[OperatorRuntime] NATIVE_NAV_ACTION_REQUESTED source=physical_arrow action={action:?}"
+                    "[OperatorRuntime] NATIVE_NAV_ACTION_REQUESTED source=physical_arrow action={action:?} input_us={}",
+                    reply_at.duration_since(input_at).as_micros()
                 );
             }
         }
@@ -3408,6 +3512,48 @@ impl App {
                 && pending.sha256.eq_ignore_ascii_case(&active.material.sha256)
         }) {
             return;
+        }
+        let operator_control = self.show.control_source()
+            == crate::show_coordinator::ControlSource::Operator;
+        if operator_control {
+            // Локальное наблюдение — факт уже выполненного действия. Старый
+            // target или запоздалое подтверждение Agent не должны двигать
+            // операторский PowerPoint назад.
+            let follow_allowed = match active.playback.target_origin {
+                // Локальное наблюдение уже отражает выполненное действие.
+                crate::application::playback::TargetOrigin::LocalObservation => false,
+                // Пока локальный движок активен, его позиция не перезаписывает
+                // намерение оператора подтверждением Agent.
+                crate::application::playback::TargetOrigin::AgentTelemetry => {
+                    active.playback.phase
+                        != crate::application::playback::PlaybackPhase::Active
+                        && active.playback.operator_observed.is_none()
+                }
+                // Явные команды оператора, Chairman, Restore и Synchronize
+                // должны доходить до локального движка.
+                crate::application::playback::TargetOrigin::Chairman
+                | crate::application::playback::TargetOrigin::Recovery
+                | crate::application::playback::TargetOrigin::Synchronization
+                | crate::application::playback::TargetOrigin::OperatorCommand => true,
+            };
+            if !follow_allowed {
+                return;
+            }
+            if self.operator_runtime.native_action_wait_seq.is_some()
+                || self.operator_runtime.native_action_wait_since.is_some()
+                || self.operator_runtime.pending_intent.is_some()
+            {
+                return;
+            }
+            if let Some(ppt) = self.operator_runtime.ppt.as_ref() {
+                if now < ppt.suppress_until
+                    || ppt.in_flight.is_some()
+                    || ppt.desired.is_some()
+                    || !ppt.queued.is_empty()
+                {
+                    return;
+                }
+            }
         }
         let Some(slide) = active.target_slide.index() else { return };
         let click = active.restore_click.or(active.target_click);
@@ -4448,7 +4594,9 @@ impl App {
                 self.operator_runtime.pending_intent = None;
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     ppt.intent_sent_for = Some((slide, click));
-                    ppt.suppress_until = now;
+                    // Пока application принимает LocalNativeObservation,
+                    // follow_group не должен успеть применить прежний target.
+                    ppt.suppress_until = now + OPERATOR_PPT_ECHO;
                 }
                 jlog!(
                     "[OperatorRuntime] NATIVE_NAV_TELEMETRY_ECHO_SUPPRESSED slide={slide} click={click:?} count={click_count:?}"
