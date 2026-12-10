@@ -65,7 +65,7 @@ fn new_secret_save_failure_prevents_enrollment() {
     std::fs::write(&blocker, b"not a directory").unwrap();
     let mut settings = agent_settings(port, "no-save", "NoSave", true);
     settings.trusted = true;
-    settings.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&"t".repeat(64)).unwrap());
+    settings.enrollment_token_blob = Some(presentator_platform_windows::protect(&"t".repeat(64)).unwrap());
     settings.source_path = Some(blocker.join("fleet_settings.json"));
     let (tx, arx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
     let ah = agent::start(settings, SECRET.into(), tx, Arc::new(|| {}));
@@ -87,7 +87,7 @@ fn trusted_agent_with_saved_token_uses_authenticate_after_drop() {
     store.add_trusted_for_test("no-reroll", SECRET).unwrap();
     let mut settings = agent_settings(port, "no-reroll", "NoReroll", true);
     settings.trusted = true;
-    settings.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&"t".repeat(64)).unwrap());
+    settings.enrollment_token_blob = Some(presentator_platform_windows::protect(&"t".repeat(64)).unwrap());
     let (tx, arx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
     let ah = agent::start(settings, SECRET.into(), tx, Arc::new(|| {}));
     assert!(wait_agent(&arx, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());

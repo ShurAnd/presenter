@@ -262,11 +262,11 @@ pub fn apply_to_agent_settings(settings: &mut super::config::AgentSettings, file
     next.enrollment_id = file.enrollment.id.clone();
     next.enrollment_expires_at = file.enrollment.expires_at;
     next.enrollment_require_approval = file.enrollment.require_approval;
-    next.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&file.enrollment.token)?);
+    next.enrollment_token_blob = Some(presentator_platform_windows::protect(&file.enrollment.token)?);
     next.secret_blob = None;
     if next.agent_secret_blob.is_none() {
         let secret = crate::fleet::auth::generate_secret();
-        next.agent_secret_blob = Some(crate::vinteo::credentials::protect(&secret)?);
+        next.agent_secret_blob = Some(presentator_platform_windows::protect(&secret)?);
     }
     if next.name.trim().is_empty() {
         next.name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Агент".into());

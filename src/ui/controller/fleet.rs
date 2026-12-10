@@ -4959,7 +4959,7 @@ impl App {
         // Секрет из ручного ввода — явная операция: сохранить DPAPI-blob до
         // отправки EnrollmentRequest, а не полагаться на обычное сохранение.
         if !self.fleet.agent.secret_plain.is_empty() {
-            let blob = match crate::vinteo::credentials::protect(&self.fleet.agent.secret_plain) {
+            let blob = match presentator_platform_windows::protect(&self.fleet.agent.secret_plain) {
                 Ok(blob) => blob,
                 Err(e) => {
                     self.fleet.agent.status = format!("секрет не сохранён: {e}");
@@ -5060,7 +5060,7 @@ impl App {
                     }
                     if self.fleet.agent.handle.is_none() && btn(ui, "Сохранить настройки", GRAY).clicked() {
                         if !self.fleet.agent.secret_plain.is_empty() {
-                            match crate::vinteo::credentials::protect(&self.fleet.agent.secret_plain) {
+                            match presentator_platform_windows::protect(&self.fleet.agent.secret_plain) {
                                 Ok(blob) => self.fleet.agent.cfg.agent_secret_blob = Some(blob),
                                 Err(e) => self.fleet.agent.status = format!("секрет не сохранён: {e}"),
                             }

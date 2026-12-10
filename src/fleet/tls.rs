@@ -159,7 +159,7 @@ pub fn load(path: &Path) -> Result<ControllerIdentity, String> {
     let cert_der = B64
         .decode(file.certificate_der_base64.as_bytes())
         .map_err(|_| "сертификат идентичности повреждён".to_string())?;
-    let key_b64 = crate::vinteo::credentials::unprotect(&file.private_key_blob)
+    let key_b64 = presentator_platform_windows::unprotect(&file.private_key_blob)
         .map_err(|e| format!("приватный ключ Controller не расшифрован: {e}"))?;
     let key_der = B64.decode(key_b64.as_bytes()).map_err(|_| "приватный ключ повреждён".to_string())?;
     let not_after = certificate_not_after(&cert_der)?;
@@ -222,7 +222,7 @@ fn generate_inner(
 }
 
 pub fn save(path: &Path, identity: &ControllerIdentity) -> Result<(), String> {
-    let key_blob = crate::vinteo::credentials::protect(&B64.encode(&identity.key_der))?;
+    let key_blob = presentator_platform_windows::protect(&B64.encode(&identity.key_der))?;
     let file = IdentityFile {
         format: IDENTITY_FORMAT.into(),
         format_version: IDENTITY_FORMAT_VERSION,

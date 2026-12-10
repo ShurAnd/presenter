@@ -462,7 +462,7 @@ pub fn prepare_profile(
                 true,
             )?;
             cfg.agent.enrollment_id = invite.id.clone();
-            cfg.agent.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&token)?);
+            cfg.agent.enrollment_token_blob = Some(presentator_platform_windows::protect(&token)?);
             invite_id = invite.id;
         } else {
             invite_id = cfg.agent.enrollment_id.clone();
@@ -478,7 +478,7 @@ pub fn prepare_profile(
         }
         security.clear_pending_for(&cfg.agent.agent_id);
         let secret = super::auth::generate_secret();
-        cfg.agent.agent_secret_blob = Some(crate::vinteo::credentials::protect(&secret)?);
+        cfg.agent.agent_secret_blob = Some(presentator_platform_windows::protect(&secret)?);
         cfg.agent.trusted = false;
         let (invite, token) = security.create_invite(
             &format!("Лабораторный агент {:02}", req.index),
@@ -489,7 +489,7 @@ pub fn prepare_profile(
             true,
         )?;
         cfg.agent.enrollment_id = invite.id.clone();
-        cfg.agent.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&token)?);
+        cfg.agent.enrollment_token_blob = Some(presentator_platform_windows::protect(&token)?);
         cfg.agent.enrollment_expires_at = None;
         cfg.agent.enrollment_require_approval = false;
         invite_id = invite.id;

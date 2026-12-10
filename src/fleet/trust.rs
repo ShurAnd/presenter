@@ -450,7 +450,7 @@ fn accept_inner(
     {
         return Err("достигнут предел числа доверенных устройств".into());
     }
-    let secret_blob = crate::vinteo::credentials::protect(&pending.secret)?;
+    let secret_blob = presentator_platform_windows::protect(&pending.secret)?;
     let generation = inner.file.next_generation.saturating_add(1);
     inner.file.next_generation = generation;
     let operator_name = name_override.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
@@ -866,7 +866,7 @@ impl SecurityStore {
             if device.blocked {
                 return Err(EnrollmentFailure::Blocked);
             }
-            let stored = crate::vinteo::credentials::unprotect(&device.secret_blob)
+            let stored = presentator_platform_windows::unprotect(&device.secret_blob)
                 .map_err(|_| EnrollmentFailure::BadRequest("секрет устройства недоступен".into()))?;
             if !auth::constant_time_eq(stored.as_bytes(), attempt.secret.as_bytes()) {
                 return Err(EnrollmentFailure::AlreadyRegistered);
@@ -1068,7 +1068,7 @@ impl SecurityStore {
             if device.blocked {
                 return AuthCheck::Blocked;
             }
-            let Ok(stored) = crate::vinteo::credentials::unprotect(&device.secret_blob) else {
+            let Ok(stored) = presentator_platform_windows::unprotect(&device.secret_blob) else {
                 return AuthCheck::InvalidSecret;
             };
             if !auth::constant_time_eq(stored.as_bytes(), secret.as_bytes()) {
@@ -1112,7 +1112,7 @@ impl SecurityStore {
             if device.blocked {
                 return AuthCheck::Blocked;
             }
-            let Ok(stored) = crate::vinteo::credentials::unprotect(&device.secret_blob) else {
+            let Ok(stored) = presentator_platform_windows::unprotect(&device.secret_blob) else {
                 return AuthCheck::InvalidSecret;
             };
             if !auth::verify_proof(&stored, challenge, agent_id, protocol_version, proof) {
@@ -1333,7 +1333,7 @@ impl SecurityStore {
     pub fn add_trusted_for_test(&self, agent_id: &str, secret: &str) -> Result<(), String> {
         let now = now_unix();
         let mut g = self.lock();
-        let secret_blob = crate::vinteo::credentials::protect(secret)?;
+        let secret_blob = presentator_platform_windows::protect(secret)?;
         g.file.devices.retain(|d| d.agent_id != agent_id);
         let controller_id = g.file.controller_id.clone();
         let generation = g.file.next_generation.saturating_add(1);
@@ -2004,7 +2004,7 @@ mod tests {
     fn trust_v1_migrates_blocked_and_does_not_expand_old_invite_limit() {
         let dir = temp("migrate");
         let path = dir.join("fleet_trust.json");
-        let secret_blob = crate::vinteo::credentials::protect(&"a".repeat(64)).unwrap();
+        let secret_blob = presentator_platform_windows::protect(&"a".repeat(64)).unwrap();
         let mut file = TrustFile::new("controller-1");
         file.format_version = 1;
         file.invites.push(Invite {

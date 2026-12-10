@@ -618,7 +618,7 @@ impl AgentApp {
             return Some(secret);
         }
         let secret = fleet::auth::generate_secret();
-        let blob = match crate::vinteo::credentials::protect(&secret) {
+        let blob = match presentator_platform_windows::protect(&secret) {
             Ok(blob) => blob,
             Err(e) => {
                 self.fleet.agent.status = format!("секрет не сохранён: {e}");

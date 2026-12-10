@@ -143,12 +143,12 @@ impl AgentSettings {
 
     pub fn agent_secret(&self) -> Option<String> {
         let blob = self.agent_secret_blob.as_deref()?;
-        crate::vinteo::credentials::unprotect(blob).ok()
+        presentator_platform_windows::unprotect(blob).ok()
     }
 
     pub fn enrollment_token(&self) -> Option<String> {
         let blob = self.enrollment_token_blob.as_deref()?;
-        crate::vinteo::credentials::unprotect(blob).ok()
+        presentator_platform_windows::unprotect(blob).ok()
     }
 
     /// Готов ли профиль к WSS-подключению (есть закреплённый сертификат).

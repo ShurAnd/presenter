@@ -2530,7 +2530,7 @@ fn rotate_secret(
     snapshot: &SharedAgentSnapshot,
 ) -> Result<(), String> {
     let new_secret = auth::generate_secret();
-    let secret_blob = crate::vinteo::credentials::protect(&new_secret)
+    let secret_blob = presentator_platform_windows::protect(&new_secret)
         .map_err(|e| format!("не удалось защитить новый индивидуальный секрет: {e}"))?;
     // Критично: сохранить секрет до отправки EnrollmentRequest. При ошибке
     // Controller не должен узнать новый секрет.

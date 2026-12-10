@@ -218,8 +218,8 @@ fn configure_enrollment(mut settings: AgentSettings, file: &crate::fleet::enroll
     settings.enrollment_id = file.enrollment.id.clone();
     settings.enrollment_expires_at = file.enrollment.expires_at;
     settings.enrollment_require_approval = file.enrollment.require_approval;
-    settings.enrollment_token_blob = Some(crate::vinteo::credentials::protect(&file.enrollment.token).unwrap());
-    settings.agent_secret_blob = Some(crate::vinteo::credentials::protect(secret).unwrap());
+    settings.enrollment_token_blob = Some(presentator_platform_windows::protect(&file.enrollment.token).unwrap());
+    settings.agent_secret_blob = Some(presentator_platform_windows::protect(secret).unwrap());
     settings.secret_blob = None;
     settings.trusted = false;
     settings
