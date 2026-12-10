@@ -1,7 +1,24 @@
-[package]
-name = "presentator"
+[workspace]
+members = ["."]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
 version = "3.2.0"
 edition = "2021"
+
+[workspace.dependencies]
+presentator-core = { path = "crates/presentator-core", version = "3.2.0" }
+presentator-pptx = { path = "crates/presentator-pptx", version = "3.2.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.41"
+
+[package]
+name = "presentator"
+version.workspace = true
+edition.workspace = true
 
 [features]
 # Только для воспроизводимых аварийных испытаний 7.6.1. В обычной сборке
@@ -24,15 +41,15 @@ x509-parser = "0.18"
 time = { version = "0.3", features = ["std"] }
 base64 = "0.22"
 futures-util = "0.3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 # ВКС Vinteo: блокирующий клиент в своём потоке (внутри — отдельный tokio-runtime).
 # native-tls (schannel на Windows): внутренние CA организации работают из хранилища Windows.
 reqwest = { version = "0.12", features = ["blocking", "cookies", "multipart", "gzip", "deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip.workspace = true
 # OOXML: потоковый XML-парсер без DTD/entity expansion и сетевого разрешения entities.
-quick-xml = "0.41"
+quick-xml.workspace = true
 raw-window-handle = "0.6"
 sha2 = "0.10"
 
