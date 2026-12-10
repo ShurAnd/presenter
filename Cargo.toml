@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "crates/presentator-core"]
 default-members = ["."]
 resolver = "2"
 
@@ -26,6 +26,7 @@ edition.workspace = true
 stage761-test-driver = []
 
 [dependencies]
+presentator-core.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 hayro = { version = "0.8", features = ["embed-fonts"] }
 # PDFium 7881 вшивается в Windows-ex на этапе сборки;

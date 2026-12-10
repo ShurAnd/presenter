@@ -193,16 +193,7 @@ pub enum Screen {
     Timer,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct TimerInfo {
-    /// Обратный отсчёт; иначе секундомер.
-    pub countdown: bool,
-    /// Длительность обратного отсчёта, с.
-    pub total: u32,
-    /// Сколько прошло на момент отправки состояния, мс. Пока таймер идёт, клиент досчитывает сам.
-    pub elapsed: u64,
-    pub running: bool,
-}
+pub use presentator_core::TimerInfo;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum VideoState {

@@ -3199,6 +3199,7 @@ dependencies = [
  "hayro",
  "image",
  "pdfium-render",
+ "presentator-core",
  "quick-xml",
  "raw-window-handle",
  "rcgen",
@@ -3216,6 +3217,14 @@ dependencies = [
  "winresource",
  "x509-parser",
  "zip",
+]
+
+[[package]]
+name = "presentator-core"
+version = "3.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
