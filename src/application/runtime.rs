@@ -614,6 +614,7 @@ struct RuntimeState {
     raster: super::raster::RasterService,
     offline_export: super::offline::OfflineExportService,
     vinteo: super::vinteo::VinteoService,
+    scene: super::scene::SceneService,
     sync: super::sync::SyncService,
     materials: MaterialRuntime,
     operations: OperationRegistry,
@@ -646,6 +647,7 @@ impl RuntimeState {
             raster: self.raster.snapshot(),
             offline_export: self.offline_export.snapshot(),
             vinteo: self.vinteo.snapshot(),
+            scene: self.scene.snapshot(),
             sync: self.sync.snapshot(),
             materials,
             event,
@@ -711,6 +713,7 @@ fn run_runtime(
         raster: super::raster::RasterService::default(),
         offline_export: super::offline::OfflineExportService::default(),
         vinteo: super::vinteo::VinteoService::default(),
+        scene: super::scene::SceneService::default(),
         materials: MaterialRuntime::new(material_effects),
         sync: super::sync::SyncService::new(
             sync_port,
@@ -733,6 +736,7 @@ fn run_runtime(
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::AudioTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::SyncTick);
     scheduler.schedule_after(Duration::from_millis(100), ScheduledTask::VinteoTick);
+    scheduler.schedule_after(Duration::from_millis(100), ScheduledTask::SceneTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
     let mut last_metrics_publish = Instant::now();
@@ -900,6 +904,18 @@ fn run_runtime(
                         ScheduledTask::VinteoTick,
                     );
                 }
+                ScheduledTask::SceneTick => {
+                    let now = Instant::now();
+                    let show = runtime.show.snapshot();
+                    let registry = runtime.fleet.snapshot().registry;
+                    runtime
+                        .scene
+                        .tick(now, &show, &registry, runtime.mode == AppMode::Controller);
+                    scheduler.schedule_after(
+                        Duration::from_millis(100),
+                        ScheduledTask::SceneTick,
+                    );
+                }
                 ScheduledTask::MaterialTick => {
                     runtime.materials.tick(Instant::now());
                     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
@@ -909,9 +925,10 @@ fn run_runtime(
         }
 
         {
-            let RuntimeState { fleet, show, .. } = &mut runtime;
+            let RuntimeState { fleet, show, scene, .. } = &mut runtime;
             fleet.poll(now, |event, registry| {
                 show.handle_fleet_event(event, registry, now);
+                scene.handle_fleet_event(event, registry, now);
             });
         }
 
@@ -928,6 +945,7 @@ fn run_runtime(
         let raster_dirty = runtime.raster.take_dirty();
         let offline_dirty = runtime.offline_export.take_dirty();
         let vinteo_dirty = runtime.vinteo.take_dirty();
+        let scene_dirty = runtime.scene.take_dirty();
         let material_dirty = runtime.materials.take_dirty();
         if recovery_dirty
             || fleet_dirty
@@ -939,6 +957,7 @@ fn run_runtime(
             || raster_dirty
             || offline_dirty
             || vinteo_dirty
+            || scene_dirty
             || material_dirty
             || metrics_due
         {
@@ -968,6 +987,7 @@ fn run_runtime(
     let raster_plan_cancelled = runtime.raster.shutdown();
     let offline_export_state = runtime.offline_export.shutdown();
     let vinteo_shutdown = runtime.vinteo.shutdown();
+    let scene_shutdown = runtime.scene.shutdown();
     runtime.show.shutdown_effects();
     let material_save_error = runtime.materials.shutdown(Instant::now()).err();
     if let Some(error) = &material_save_error {
@@ -989,6 +1009,7 @@ fn run_runtime(
         raster_plan_cancelled,
         offline_export_state,
         vinteo: vinteo_shutdown,
+        scene: scene_shutdown,
     });
     runtime.publish(&snapshot_cell);
     done.store(true, Ordering::SeqCst);
@@ -1082,6 +1103,7 @@ fn handle_input(
             let raster_dirty = runtime.raster.take_dirty();
             let offline_dirty = runtime.offline_export.take_dirty();
             let vinteo_dirty = runtime.vinteo.take_dirty();
+            let scene_dirty = runtime.scene.take_dirty();
             let material_dirty = runtime.materials.take_dirty();
             if recovery_dirty
                 || fleet_dirty
@@ -1093,6 +1115,7 @@ fn handle_input(
                 || raster_dirty
                 || offline_dirty
                 || vinteo_dirty
+                || scene_dirty
                 || material_dirty
             {
                 runtime.publish(snapshot_cell);
@@ -1139,6 +1162,133 @@ fn dispatch_outcome(
             OperationOutcome::Failed,
             format!("{command}: не отправлено ни одному получателю; ошибок {failed}"),
         )
+    }
+}
+
+fn handle_scene_command(
+    command: super::scene::SceneCommand,
+    runtime: &mut RuntimeState,
+    events: &SyncSender<ApplicationEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> CommandReply {
+    use super::scene::SceneCommand;
+
+    if runtime.mode != AppMode::Controller {
+        // Agent local scene остаётся adapter'ом; удалённые сцены Controller
+        // здесь не отправляются.
+        match command {
+            SceneCommand::SetLocal { screen } => {
+                runtime.scene.set_local(screen);
+                return CommandReply::Accepted { operation: None };
+            }
+            SceneCommand::SetTimer { countdown, secs } => {
+                runtime.scene.set_timer(countdown, secs);
+                return CommandReply::Accepted { operation: None };
+            }
+            SceneCommand::RunTimer { run } => {
+                runtime.scene.run_timer(run);
+                return CommandReply::Accepted { operation: None };
+            }
+            SceneCommand::ResetTimer => {
+                runtime.scene.reset_timer();
+                return CommandReply::Accepted { operation: None };
+            }
+            SceneCommand::Show { kind } => {
+                runtime.scene.show_scene(
+                    kind,
+                    Vec::new(),
+                    &runtime.fleet.snapshot().registry,
+                    Instant::now(),
+                );
+                return CommandReply::Accepted { operation: None };
+            }
+            SceneCommand::Close => return CommandReply::Accepted { operation: None },
+            #[cfg(debug_assertions)]
+            SceneCommand::TestTransport(transport) => {
+                runtime.scene.set_transport(Some(transport));
+                return CommandReply::Accepted { operation: None };
+            }
+            #[cfg(debug_assertions)]
+            SceneCommand::Test(action) => {
+                action(&mut runtime.scene);
+                return CommandReply::Accepted { operation: None };
+            }
+        }
+    }
+
+    let now = Instant::now();
+    let show = runtime.show.snapshot();
+    let registry = runtime.fleet.snapshot().registry;
+    let scope = runtime.scene.scope(&show, &registry);
+    match command {
+        SceneCommand::SetLocal { screen } => {
+            runtime.scene.set_local(screen);
+            CommandReply::Accepted { operation: None }
+        }
+        SceneCommand::SetTimer { countdown, secs } => {
+            runtime.scene.set_timer(countdown, secs);
+            runtime.scene.timer_changed(&registry, now);
+            CommandReply::Accepted { operation: None }
+        }
+        SceneCommand::RunTimer { run } => {
+            runtime.scene.run_timer(run);
+            runtime.scene.timer_changed(&registry, now);
+            CommandReply::Accepted { operation: None }
+        }
+        SceneCommand::ResetTimer => {
+            runtime.scene.reset_timer();
+            runtime.scene.timer_changed(&registry, now);
+            CommandReply::Accepted { operation: None }
+        }
+        SceneCommand::Show { kind } => {
+            if show.active().is_some_and(|active| !active.closing) {
+                let close = handle_show_command(
+                    ShowCommand::Close { saved: None },
+                    runtime,
+                    events,
+                    wake,
+                );
+                if let CommandReply::Rejected(error) = close {
+                    return CommandReply::Rejected(error);
+                }
+            }
+            runtime.scene.show_scene(kind, scope, &registry, now);
+            CommandReply::Accepted { operation: None }
+        }
+        SceneCommand::Close => {
+            if show.active().is_some() || show.retired().next().is_some() {
+                let close = handle_show_command(
+                    ShowCommand::Close { saved: None },
+                    runtime,
+                    events,
+                    wake,
+                );
+                return match close {
+                    CommandReply::ShowAccepted { operation, .. }
+                    | CommandReply::Accepted { operation } => {
+                        CommandReply::Accepted { operation }
+                    }
+                    other => other,
+                };
+            }
+            runtime.scene.show_scene(
+                crate::fleet::protocol::SceneKind::Background,
+                scope,
+                &registry,
+                now,
+            );
+            CommandReply::Accepted { operation: None }
+        }
+        #[cfg(debug_assertions)]
+        SceneCommand::TestTransport(transport) => {
+            runtime.scene.set_transport(Some(transport));
+            CommandReply::Accepted { operation: None }
+        }
+        #[cfg(debug_assertions)]
+        SceneCommand::Test(action) => {
+            action(&mut runtime.scene);
+            CommandReply::Accepted { operation: None }
+        }
     }
 }
 
@@ -1231,6 +1381,10 @@ fn handle_show_command(
                         },
                         now,
                     );
+                    let show = runtime.show.snapshot();
+                    runtime
+                        .scene
+                        .on_material_started(&show, &registry, now);
                     CommandReply::ShowAccepted {
                         operation: Some(operation),
                         dispatch,
@@ -1252,6 +1406,13 @@ fn handle_show_command(
                 Ok(operation) => operation,
                 Err(error) => return CommandReply::Rejected(AppError::operation_limit(error)),
             };
+            let (scene_scope, had_scene_scope) = {
+                let show = runtime.show.snapshot();
+                (
+                    runtime.scene.scope(&show, &registry),
+                    show.active().is_some() || show.retired().next().is_some(),
+                )
+            };
             let result = runtime.show.close(
                 saved,
                 &mut runtime.recovery,
@@ -1269,6 +1430,11 @@ fn handle_show_command(
                         super::material_runtime::MaterialCommand::SetActiveMaterial { id: None },
                         now,
                     );
+                    if had_scene_scope {
+                        runtime
+                            .scene
+                            .on_group_closed(&scene_scope, &registry, now);
+                    }
                     CommandReply::ShowAccepted {
                         operation: Some(operation),
                         dispatch,
@@ -1289,6 +1455,13 @@ fn handle_show_command(
             ) {
                 Ok(operation) => operation,
                 Err(error) => return CommandReply::Rejected(AppError::operation_limit(error)),
+            };
+            let (scene_scope, had_scene_scope) = {
+                let show = runtime.show.snapshot();
+                (
+                    runtime.scene.scope(&show, &registry),
+                    show.active().is_some() || show.retired().next().is_some(),
+                )
             };
             let result = runtime.show.force_finish(
                 saved,
@@ -1314,6 +1487,11 @@ fn handle_show_command(
                         super::material_runtime::MaterialCommand::SetActiveMaterial { id: None },
                         now,
                     );
+                    if had_scene_scope {
+                        runtime
+                            .scene
+                            .on_group_closed(&scene_scope, &registry, now);
+                    }
                     CommandReply::ShowAccepted {
                         operation: Some(operation),
                         dispatch,
@@ -1560,6 +1738,12 @@ fn handle_command(
                             runtime.fleet.handle(),
                             runtime.fleet.generation(),
                         );
+                        runtime.scene.set_transport(
+                            runtime.fleet.handle().map(|handle| {
+                                Arc::new(super::scene::ControllerSceneTransport::new(handle))
+                                    as Arc<dyn super::scene::SceneTransport>
+                            }),
+                        );
                         runtime
                             .sync
                             .bind_controller_generation(runtime.fleet.generation());
@@ -1571,12 +1755,14 @@ fn handle_command(
             FleetCommand::Detach { clear } => {
                 runtime.fleet.detach(clear);
                 runtime.show.set_handle(None, runtime.fleet.generation());
+                runtime.scene.set_transport(None);
                 runtime.sync.stop();
                 CommandReply::Accepted { operation: None }
             }
             FleetCommand::Reset => {
                 runtime.fleet.detach(true);
                 runtime.show.set_handle(None, runtime.fleet.generation());
+                runtime.scene.set_transport(None);
                 runtime.sync.stop();
                 CommandReply::Accepted { operation: None }
             }
@@ -1594,6 +1780,11 @@ fn handle_command(
             // Только диагностика probe: имитирует занятый runtime, чтобы
             // проверить `Pending` и последующее определение результата.
             std::thread::sleep(duration);
+            CommandReply::Accepted { operation: None }
+        }
+        #[cfg(debug_assertions)]
+        AppCommand::TestAgentUpsert(record) => {
+            runtime.fleet.test_upsert(record);
             CommandReply::Accepted { operation: None }
         }
         AppCommand::Show(command) => {
@@ -1644,6 +1835,9 @@ fn handle_command(
                 .vinteo
                 .handle(command, runtime.mode == AppMode::Controller);
             CommandReply::Accepted { operation: None }
+        }
+        AppCommand::Scene(command) => {
+            handle_scene_command(command, runtime, events, wake)
         }
         AppCommand::Sync(command) => match runtime.sync.handle(command) {
             Ok(()) => CommandReply::Accepted { operation: None },

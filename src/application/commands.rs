@@ -245,6 +245,7 @@ pub(crate) enum AppCommand {
     Raster(crate::application::raster::RasterCommand),
     OfflineExport(crate::application::offline::OfflineExportCommand),
     Vinteo(crate::application::vinteo::VinteoCommand),
+    Scene(crate::application::scene::SceneCommand),
     Sync(crate::application::sync::SyncCommand),
     Material(MaterialCommand),
     Event(EventCommand),
@@ -252,6 +253,10 @@ pub(crate) enum AppCommand {
     /// чтобы probe мог проверить timeout принятой команды без второго runtime.
     #[cfg(debug_assertions)]
     DiagnosticHold(std::time::Duration),
+    /// Diagnostics/probe: добавить AgentRecord в runtime registry без живого
+    /// транспорта. Не является production route.
+    #[cfg(debug_assertions)]
+    TestAgentUpsert(crate::fleet::registry::AgentRecord),
 }
 
 /// Ответ runtime на команду. `Accepted` означает только приём и исполнение

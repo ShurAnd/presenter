@@ -108,7 +108,6 @@ pub(crate) enum PlatformEffect {
         generation: u64,
         group_id: u64,
         material_sha256: String,
-        seeds: Vec<(String, u64)>,
         expires_at: Instant,
     },
     /// Application playback lifecycle выбрал движок и просит adapter открыть

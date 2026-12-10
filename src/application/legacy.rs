@@ -283,6 +283,7 @@ impl App {
             self.preview_selected = snapshot.preview.selected_material;
         }
         self.vinteo.apply_snapshot(&snapshot.vinteo);
+        self.apply_scene_projection(&snapshot.scene);
         self.offline.warnings = snapshot.offline_export.warnings.clone();
         if let Some(progress) = &snapshot.offline_export.progress {
             self.offline.status = format!(
@@ -782,9 +783,10 @@ impl App {
                 PlatformEffect::SceneMaterialStarted {
                     group_id,
                     material_sha256,
-                    seeds,
                     ..
                 } => {
+                    // Прикладную сцену уже обработал SceneService по результату
+                    // Start. Legacy-эффект не является владельцем RemoteScene.
                     if let Some(reason) = stale_reason {
                         (
                             EffectStatus::Cancelled,
@@ -793,7 +795,6 @@ impl App {
                     } else if group_id == current_group
                         && material_sha256.eq_ignore_ascii_case(&current_material)
                     {
-                        self.scene_material_started(&seeds);
                         (EffectStatus::Completed, None)
                     } else {
                         (

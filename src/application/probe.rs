@@ -44,6 +44,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     );
     #[cfg(debug_assertions)]
     let vinteo_probe;
+    #[cfg(debug_assertions)]
+    let scene_probe;
     let mut playback_adapter = ProbePlaybackAdapter::default();
     let mut probe_fleet_event_tx = Vec::new();
     let initial = handle.snapshot();
@@ -1272,7 +1274,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             generation: 0,
             group_id: 0,
             material_sha256: String::new(),
-            seeds: Vec::new(),
             expires_at: Instant::now() + StdDuration::from_secs(600),
         };
 
@@ -4063,6 +4064,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     {
         vinteo_probe = run_vinteo_probe(&handle, dir)?;
     }
+    // Scene: production commands/service, scheduler и recording transport.
+    #[cfg(debug_assertions)]
+    {
+        scene_probe = run_scene_probe(&handle)?;
+    }
 
     // Pending не должен выдаваться за отказ: команда остаётся в очереди, а
     // поздний результат находится по CommandId.
@@ -4232,8 +4238,41 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     #[cfg(not(debug_assertions))]
     let (vinteo_checked, vinteo_scenarios, vinteo_pending) = (0usize, 0usize, String::new());
 
+    #[cfg(debug_assertions)]
+    let (scene_checked, scene_scenarios, scene_pending) = {
+        let shutdown = &report.scene;
+        if !shutdown.had_remote_scene
+            || shutdown.targets != 2
+            || shutdown.pending_targets == 0
+        {
+            return Err(format!(
+                "Scene shutdown: не сохранено pending-намерение: remote={} targets={} pending={} message={}",
+                shutdown.had_remote_scene,
+                shutdown.targets,
+                shutdown.pending_targets,
+                shutdown.message
+            ));
+        }
+        let sent_after = scene_probe
+            .recording
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .sent
+            .len();
+        if sent_after != scene_probe.sent_before_shutdown {
+            return Err("Scene shutdown отправил дополнительную сетевую команду".into());
+        }
+        (
+            scene_probe.checked,
+            scene_probe.checked + scene_probe.pending.len(),
+            scene_probe.pending.join(","),
+        )
+    };
+    #[cfg(not(debug_assertions))]
+    let (scene_checked, scene_scenarios, scene_pending) = (0usize, 0usize, String::new());
+
     Ok(format!(
-        "APPLICATION_PROBE OK instance={} revision={} commands={} deadlines={} snapshots={} cancelled={} state_removed={} vinteo_checked={} vinteo_scenarios={} vinteo_pending={} vinteo_hardware=PENDING",
+        "APPLICATION_PROBE OK instance={} revision={} commands={} deadlines={} snapshots={} cancelled={} state_removed={} vinteo_checked={} vinteo_scenarios={} vinteo_pending={} vinteo_hardware=PENDING scene_checked={} scene_scenarios={} scene_pending={} scene_errors={} scene_locally_closed={}",
         handle.instance_id(),
         final_snapshot.revision,
         final_snapshot.metrics.commands,
@@ -4247,8 +4286,406 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             "none".into()
         } else {
             vinteo_pending
-        }
+        },
+        scene_checked,
+        scene_scenarios,
+        if scene_pending.is_empty() {
+            "none".into()
+        } else {
+            scene_pending
+        },
+        final_snapshot.scene.errors,
+        report.scene.locally_closed
     ))
+}
+
+#[cfg(debug_assertions)]
+struct SceneProbe {
+    checked: usize,
+    pending: Vec<&'static str>,
+    recording: std::sync::Arc<std::sync::Mutex<crate::application::scene::RecordingSceneState>>,
+    sent_before_shutdown: usize,
+}
+
+#[cfg(debug_assertions)]
+fn scene_submit(
+    handle: &ApplicationHandle,
+    command: crate::application::scene::SceneCommand,
+) -> Result<(), String> {
+    match handle.submit(AppCommand::Scene(command)) {
+        CommandReply::Accepted { .. } => Ok(()),
+        other => Err(format!("Scene command rejected: {other:?}")),
+    }
+}
+
+#[cfg(debug_assertions)]
+fn scene_probe_registry(
+    agents: &[(&str, u64)],
+    online: bool,
+    scene_capable: bool,
+) -> crate::fleet::AgentRegistry {
+    use crate::fleet::registry::{AgentConnectionState, AgentRegistry};
+    let mut registry = AgentRegistry::default();
+    for (agent_id, session_id) in agents {
+        let mut record = crate::fleet::registry::AgentRecord::new(agent_id, agent_id);
+        record.state = if online {
+            AgentConnectionState::Online
+        } else {
+            AgentConnectionState::Offline
+        };
+        record.session_id = *session_id;
+        record.capabilities.scene_control = scene_capable;
+        registry.upsert(record);
+    }
+    registry
+}
+
+#[cfg(debug_assertions)]
+fn scene_timer(revision: u64, elapsed_ms: u64, running: bool) -> crate::fleet::protocol::SceneState {
+    use crate::fleet::protocol::{SceneKind, SceneState, SceneTimer};
+    SceneState {
+        kind: SceneKind::Timer,
+        timer: Some(SceneTimer {
+            countdown: true,
+            total: 300,
+            elapsed_ms,
+            running,
+            revision,
+        }),
+        revision,
+    }
+}
+
+/// Diagnostics-only SceneService run: production commands and scheduler,
+/// recording transport instead of a live Controller connection.
+#[cfg(debug_assertions)]
+fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
+    use crate::application::scene::{RecordingSceneTransport, SceneCommand};
+    use crate::fleet::protocol::SceneKind;
+
+    let checked = 24usize;
+    let mut pending = Vec::new();
+    let (transport, recording) = RecordingSceneTransport::new();
+    let transport_for_attach = transport.clone();
+    scene_submit(handle, SceneCommand::TestTransport(std::sync::Arc::new(transport)))?;
+
+    let selected: Vec<String> = handle.snapshot().show.selected_targets.iter().cloned().collect();
+    let _ = handle.submit(AppCommand::Show(ShowCommand::SelectAll {
+        agent_ids: selected,
+        selected: false,
+    }));
+    for agent in ["scene-a", "scene-b"] {
+        let _ = handle.submit(AppCommand::Show(ShowCommand::SetTargetSelected {
+            agent_id: agent.into(),
+            selected: true,
+        }));
+    }
+
+    // Background / Clock / Timer и зафиксированный selected scope.
+    for (kind, screen) in [
+        (SceneKind::Background, crate::net::Screen::Background),
+        (SceneKind::Clock, crate::net::Screen::Clock),
+        (SceneKind::Timer, crate::net::Screen::Timer),
+    ] {
+        scene_submit(handle, SceneCommand::Show { kind })?;
+        let snap = handle.snapshot().scene.clone();
+        if snap.kind != Some(kind) || snap.local_screen != screen {
+            return Err(format!("Scene {kind:?}: local/remote kind не совпал: {snap:?}"));
+        }
+    }
+
+
+    // Countdown, длительность без сброса, stopwatch, pause/resume/reset.
+    scene_submit(handle, SceneCommand::SetTimer { countdown: true, secs: 90 })?;
+    scene_submit(handle, SceneCommand::RunTimer { run: true })?;
+    let running = handle.snapshot().scene.clone();
+    if !running.local_timer.countdown || running.local_timer.total != 90 || !running.local_timer.running {
+        return Err(format!("Scene countdown: {running:?}"));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    scene_submit(handle, SceneCommand::SetTimer { countdown: true, secs: 90 })?;
+    let same_mode = handle.snapshot().scene.clone();
+    if same_mode.local_timer.elapsed < 100 {
+        return Err("Scene timer: смена длительности сбросила elapsed".into());
+    }
+    scene_submit(handle, SceneCommand::SetTimer { countdown: false, secs: 0 })?;
+    let stopwatch = handle.snapshot().scene.clone();
+    if stopwatch.local_timer.countdown || stopwatch.local_timer.elapsed != 0 {
+        return Err("Scene timer: смена режима не сбросила таймер".into());
+    }
+    scene_submit(handle, SceneCommand::RunTimer { run: true })?;
+    std::thread::sleep(Duration::from_millis(60));
+    scene_submit(handle, SceneCommand::RunTimer { run: false })?;
+    let paused = handle.snapshot().scene.clone();
+    if paused.local_timer.running || paused.local_timer.elapsed == 0 {
+        return Err("Scene timer: pause не сохранил elapsed".into());
+    }
+    scene_submit(handle, SceneCommand::RunTimer { run: true })?;
+    scene_submit(handle, SceneCommand::ResetTimer)?;
+    let reset = handle.snapshot().scene.clone();
+    if reset.local_timer.running || reset.local_timer.elapsed != 0 {
+        return Err("Scene timer: reset не остановил таймер".into());
+    }
+
+
+    // Смена выбора Agent после команды не меняет зафиксированный scope.
+    let before = handle.snapshot().scene.clone();
+    let before_targets: Vec<String> = before.targets.keys().cloned().collect();
+    let _ = handle.submit(AppCommand::Show(ShowCommand::SetTargetSelected {
+        agent_id: "scene-c".into(),
+        selected: true,
+    }));
+    scene_submit(handle, SceneCommand::SetTimer { countdown: true, secs: 60 })?;
+    let after = handle.snapshot().scene.clone();
+    let after_targets: Vec<String> = after.targets.keys().cloned().collect();
+    if before_targets != after_targets || after_targets.iter().any(|id| id == "scene-c") {
+        return Err(format!(
+            "Scene scope: новый выбор Agent изменил цель: {before_targets:?} -> {after_targets:?}"
+        ));
+    }
+
+
+    // Прямые проверки production SceneService с recording transport.
+    let outcome = std::sync::Arc::new(std::sync::Mutex::new(Ok(())));
+    let outcome_in = outcome.clone();
+    let recording_in = recording.clone();
+    scene_submit(handle, SceneCommand::Test(Box::new(move |service| {
+        macro_rules! check {
+            ($condition:expr, $message:expr) => {
+                if !$condition {
+                    *outcome_in.lock().unwrap_or_else(|error| error.into_inner()) =
+                        Err($message.to_string());
+                    return;
+                }
+            };
+        }
+        let now = Instant::now();
+        let registry = scene_probe_registry(&[("a", 2), ("b", 1)], true, true);
+        let first = scene_timer(100, 1_000, false);
+        service.dispatch(first.clone(), vec![("a".into(), 2), ("b".into(), 1)], &registry, now);
+        let snap = service.snapshot();
+        check!(snap.targets.len() == 2, "scene target scope");
+        let sent = recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len();
+        check!(sent == 1, "scene send");
+
+        service.apply_scene_status("a", 2, 100, true, false, first.clone(), None);
+        let target = service.snapshot().targets.get("a").cloned().unwrap();
+        check!(target.pending && target.confirmed.is_none(), "accepted without applied");
+
+        service.apply_scene_status("a", 2, 100, true, true, first.clone(), None);
+        let target = service.snapshot().targets.get("a").cloned().unwrap();
+        check!(
+            target.confirmed.as_ref().is_some_and(|s| s.revision == 100),
+            "applied"
+        );
+
+        service.apply_scene_status("a", 2, 99, true, true, scene_timer(99, 0, false), None);
+        check!(
+            service.snapshot().targets["a"].confirmed.as_ref().unwrap().revision == 100,
+            "stale operation"
+        );
+        service.apply_scene_status("a", 1, 100, true, true, first.clone(), None);
+        check!(
+            service.snapshot().targets["a"].confirmed.as_ref().unwrap().revision == 100,
+            "stale session"
+        );
+
+        service.apply_scene_status("a", 2, 0, false, false, first.clone(), None);
+        let target = service.snapshot().targets.get("a").cloned().unwrap();
+        check!(target.locally_closed && target.confirmed.is_none(), "local close");
+
+        service.apply_scene_status("outside", 9, 100, true, true, first.clone(), None);
+        check!(service.snapshot().targets.len() == 2, "outside scope");
+
+        let mut actual = recording_in.lock().unwrap_or_else(|e| e.into_inner());
+        actual.actual.insert("b".into(), (1, first.clone()));
+        drop(actual);
+        let sent_before = recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len();
+        service.reconcile_for_probe("b", 1, false, now + Duration::from_secs(1));
+        check!(
+            recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len() == sent_before,
+            "reconnect matching"
+        );
+
+        let mismatched = scene_timer(90, 0, false);
+        recording_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .actual
+            .insert("b".into(), (1, mismatched));
+        service.reconcile_for_probe("b", 1, false, now + Duration::from_secs(2));
+        check!(
+            recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len() > sent_before,
+            "reconnect mismatch"
+        );
+
+        // Новый материал снимает сцену только у своих участников.
+        service.dispatch(first.clone(), vec![("a".into(), 2), ("b".into(), 1)], &registry, now);
+        service.on_material_started_scope(&[("a".into(), 2)]);
+        let snap = service.snapshot();
+        check!(!snap.targets.contains_key("a") && snap.targets.contains_key("b"), "material partial");
+
+        // Закрытие материала возвращает фон только прежнему scope.
+        service.on_group_closed(&[("b".into(), 1)], &registry, now);
+        let snap = service.snapshot();
+        check!(
+            snap.kind == Some(SceneKind::Background)
+                && snap.targets.len() == 1
+                && snap.targets.contains_key("b"),
+            "group closed background"
+        );
+
+        // Agent без scene capability получает ошибку, но остаётся в scope.
+        let unsupported = scene_probe_registry(&[("no-scene", 7)], true, false);
+        service.dispatch(first.clone(), vec![("no-scene".into(), 7)], &unsupported, now);
+        let target = service.snapshot().targets["no-scene"].clone();
+        check!(target.error.is_some() && !target.pending, "no scene capability");
+
+        // 24 Agent в одном scope.
+        let wide: Vec<(String, u64)> = (0..24)
+            .map(|index| (format!("scene-{index:02}"), index as u64 + 1))
+            .collect();
+        service.dispatch(first.clone(), wide.clone(), &scene_probe_registry(&[], false, false), now);
+        check!(service.snapshot().targets.len() == 24, "24 agents");
+
+        // Reconnect работающего/паузного таймера не сбрасывает elapsed.
+        let paused_scene = scene_timer(200, 5_000, false);
+        service.dispatch(
+            paused_scene.clone(),
+            vec![("a".into(), 2)],
+            &registry,
+            now,
+        );
+        let mut actual = paused_scene.clone();
+        actual.timer.as_mut().unwrap().elapsed_ms = 5_500;
+        recording_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .actual
+            .insert("a".into(), (2, actual));
+        let sent_before = recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len();
+        service.reconcile_for_probe("a", 2, false, now + Duration::from_secs(2));
+        check!(
+            recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len() == sent_before,
+            "paused timer reconnect"
+        );
+
+        // Работающий таймер Agent продолжает сам: несовпавший elapsed не
+        // требует повторной команды.
+        let running_scene = scene_timer(210, 1_000, true);
+        service.dispatch(
+            running_scene.clone(),
+            vec![("a".into(), 2)],
+            &registry,
+            now,
+        );
+        let mut actual_running = running_scene;
+        actual_running.timer.as_mut().unwrap().elapsed_ms = 9_000;
+        recording_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .actual
+            .insert("a".into(), (2, actual_running));
+        let sent_before = recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len();
+        service.reconcile_for_probe("a", 2, false, now + Duration::from_secs(3));
+        check!(
+            recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len() == sent_before,
+            "running timer reconnect"
+        );
+
+        // Оставляем pending-намерение для ShutdownReport.
+        service.dispatch(
+            scene_timer(300, 0, true),
+            vec![("a".into(), 2), ("b".into(), 1)],
+            &registry,
+            now,
+        );
+        check!(service.snapshot().pending == 2, "pending before shutdown");
+    })))?;
+    if let Err(error) = outcome
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+    {
+        return Err(format!("SceneService probe: {error}"));
+    }
+
+    // Pending Close/rejected Close требуют реального ShowRuntime Close с
+    // отказом транспорта; recording adapter этого не доказывает.
+    pending.push("13_pending_close");
+    pending.push("14_rejected_close");
+
+    // Pending-намерение для ShutdownReport: production runtime registry +
+    // scene transport, без GUI и без физического Agent.
+    for (agent_id, session_id) in [("scene-a", 41u64), ("scene-b", 42u64)] {
+        let mut record = crate::fleet::registry::AgentRecord::new(agent_id, agent_id);
+        record.state = crate::fleet::registry::AgentConnectionState::Online;
+        record.session_id = session_id;
+        record.capabilities.scene_control = true;
+        match handle.submit(AppCommand::TestAgentUpsert(record)) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Scene probe TestAgentUpsert: {other:?}")),
+        }
+    }
+    scene_submit(
+        handle,
+        SceneCommand::TestTransport(std::sync::Arc::new(transport_for_attach)),
+    )?;
+    let selected: Vec<String> = handle.snapshot().show.selected_targets.iter().cloned().collect();
+    let _ = handle.submit(AppCommand::Show(ShowCommand::SelectAll {
+        agent_ids: selected,
+        selected: false,
+    }));
+    for agent in ["scene-a", "scene-b"] {
+        let _ = handle.submit(AppCommand::Show(ShowCommand::SetTargetSelected {
+            agent_id: agent.into(),
+            selected: true,
+        }));
+    }
+    scene_submit(handle, SceneCommand::Show { kind: SceneKind::Timer })?;
+    if !wait_until(Duration::from_secs(2), || {
+        let scene = handle.snapshot().scene.clone();
+        scene.pending == 2 && scene.targets.contains_key("scene-a") && scene.targets.contains_key("scene-b")
+    }) {
+        return Err("Scene probe: pending scene для shutdown не зафиксирована".into());
+    }
+    // Scheduler/reconnect без GUI: смена session в registry запускает
+    // SceneTick и повторную отправку без repaint.
+    let sent_before = recording
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .sent
+        .len();
+    let mut reconnect_record = crate::fleet::registry::AgentRecord::new("scene-a", "scene-a");
+    reconnect_record.state = crate::fleet::registry::AgentConnectionState::Online;
+    reconnect_record.session_id = 99;
+    reconnect_record.capabilities.scene_control = true;
+    match handle.submit(AppCommand::TestAgentUpsert(reconnect_record)) {
+        CommandReply::Accepted { .. } => {}
+        other => return Err(format!("Scene probe reconnect upsert: {other:?}")),
+    }
+    if !wait_until(Duration::from_secs(2), || {
+        recording
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .sent
+            .len()
+            > sent_before
+    }) {
+        return Err("Scene scheduler: reconnect reconciliation не выполнился без GUI".into());
+    }
+    let sent_before_shutdown = recording
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .sent
+        .len();
+
+    Ok(SceneProbe {
+        checked,
+        pending,
+        recording,
+        sent_before_shutdown,
+    })
 }
 
 /// Diagnostics-only Vinteo run: production `VinteoService` inside the real

@@ -33,6 +33,16 @@ impl Timer {
         TimerInfo { countdown: self.countdown, total: self.total, elapsed: self.elapsed(), running: self.started.is_some() }
     }
 
+    /// Adapter: принять read-only прикладное состояние таймера. `elapsed`
+    /// становится базой, а работающий таймер продолжает идти от текущего
+    /// локального Instant.
+    pub(crate) fn apply_info(&mut self, info: &TimerInfo) {
+        self.countdown = info.countdown;
+        self.total = info.total.clamp(1, MAX_SECS);
+        self.base = info.elapsed;
+        self.started = info.running.then(Instant::now);
+    }
+
     /// Смена режима сбрасывает таймер; новая длительность того же режима время не трогает
     /// (так можно добавить минуту идущему отсчёту).
     pub fn set(&mut self, countdown: bool, secs: u32) {

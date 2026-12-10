@@ -813,8 +813,9 @@ struct StageState {    /// Сцена сейчас на экране.
     was_up: bool,
     /// Авто-восстановление фокуса приостановлено (смена режима, завершение, старт).
     auto_focus_paused: bool,
-    /// Экран без показа: фон, часы или таймер.
+    /// Adapter-проекция application SceneService: экран без показа.
     screen: Screen,
+    /// Adapter-проекция таймера SceneService; authoritative state — в Runtime.
     timer: screen::Timer,
     /// Поля «минуты» и «секунды» таймера в главном окне.
     timer_min: String,
@@ -998,6 +999,9 @@ struct Ui {
     force_finish_confirm: bool,
     /// Состояние от сервера уже пришло (до этого версия сервера неизвестна).
     got_state: bool,
+    /// Последняя применённая application-сцена и её сообщение (read-only).
+    scene_revision: u64,
+    scene_message: String,
     selected: Option<u64>,
     help_open: bool,
     /// Видео на слайде, над строкой которого мышь в списке, — его рамка на миниатюре ярче.
@@ -1070,7 +1074,6 @@ struct App {
     /// FIX №6.4: независимый оконный runtime материала оператора.
     operator_runtime: operator_runtime::OperatorRuntime,
     /// 8.11: целевая сцена с привязкой к конкретным Agent и их сессиям.
-    remote_scene: Option<crate::ui_fleet::RemoteScene>,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
     /// Предпросмотр оператора без локального показа (этап 5.2.1).
@@ -1439,6 +1442,8 @@ impl App {
                 confirm: None,
                 force_finish_confirm: false,
                 got_state: false,
+                scene_revision: 0,
+                scene_message: String::new(),
                 selected: None,
                 help_open: false,
                 media_hover: None,
@@ -1468,7 +1473,6 @@ impl App {
             pending_fleet_sync_start: None,
             operator: ui_operator::OperatorState::default(),
             operator_runtime: operator_runtime::OperatorRuntime::new(operator_local_muted),
-            remote_scene: None,
             shutdown_begun: false,
             preview,
             material_identity: thumbnails::MaterialIdentityBook::default(),

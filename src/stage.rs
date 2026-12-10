@@ -346,7 +346,7 @@ impl App {
         self.goto_typed(&typed.0, typed.1, &self.local_state());
         if hide && self.session.show.is_none() {
             self.stage.visible = false;
-            self.stage.screen = Screen::Background;
+            self.scene_set_local(Screen::Background);
             self.session.dirty = true;
         }
     }
@@ -398,7 +398,7 @@ impl App {
             self.apply(Cmd::Close);
         } else if self.stage.screen != Screen::Background {
             // Часы или таймер — сначала возвращаем фон.
-            self.stage.screen = Screen::Background;
+            self.scene_set_local(Screen::Background);
             self.session.dirty = true;
         } else {
             self.stage.visible = false;

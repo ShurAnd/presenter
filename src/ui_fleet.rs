@@ -3,43 +3,11 @@
 //! анимаций и фоновых перерисовок нет.
 
 use super::*;
-use std::collections::BTreeMap;
 use fleet::protocol::{
-    FleetCommand, SceneKind, SceneState, SceneTimer, FLEET_PROTOCOL_VERSION, HEARTBEAT_SECS,
+    FleetCommand, SceneKind, FLEET_PROTOCOL_VERSION, HEARTBEAT_SECS,
 };
 use fleet::registry::{AgentConnectionState, AgentRecord};
 use fleet::{AgentEvent, AgentLinkState, FleetEvent};
-
-/// Допустимое расхождение накопленного времени при сверке таймера после
-/// reconnect. Отправлять сообщения каждую секунду ради отрисовки не нужно.
-const SCENE_TIMER_TOLERANCE_MS: u64 = 1_500;
-
-/// Целевое и подтверждённое состояние сцены конкретного Agent. Набор таких
-/// записей фиксирует область действия команды и не зависит от последующего
-/// выбора устройств.
-#[derive(Clone, Debug)]
-pub(crate) struct RemoteSceneTarget {
-    pub session_id: u64,
-    pub desired: SceneState,
-    /// Когда сформировано накопленное время; после reconnect отсчёт
-    /// восстанавливается как `elapsed_ms + прошедшее время`.
-    pub desired_at: Instant,
-    pub operation_id: u64,
-    pub confirmed: Option<SceneState>,
-    pub pending: bool,
-    /// Фон закрыт локально на Agent; новая явная команда сцены снимает флаг.
-    pub locally_closed: bool,
-    pub error: Option<String>,
-    /// Отложенная сверка после reconnect: даёт Agent время сообщить своё
-    /// фактическое состояние до лишней команды.
-    pub reconnect_at: Option<Instant>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct RemoteScene {
-    pub scene: SceneState,
-    pub targets: BTreeMap<String, RemoteSceneTarget>,
-}
 
 /// Post-commit context запуска группы. Одинаково применяется к немедленному
 /// `ShowAccepted` и к позднему результату ранее принятой Pending-команды.
@@ -75,80 +43,6 @@ pub(crate) struct PendingFleetSyncStart {
     pub(crate) tx: std::sync::mpsc::SyncSender<FleetEvent>,
     pub(crate) rx: std::sync::mpsc::Receiver<FleetEvent>,
     pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
-}
-
-/// Восстановить актуальное накопленное время таймера на момент reconnect.
-fn refreshed_scene(target: &RemoteSceneTarget, now: Instant) -> SceneState {
-    let mut scene = target.desired.clone();
-    if let Some(timer) = scene.timer.as_mut() {
-        if timer.running {
-            let extra = now.saturating_duration_since(target.desired_at).as_millis() as u64;
-            timer.elapsed_ms = timer.elapsed_ms.saturating_add(extra);
-        }
-    }
-    scene
-}
-
-/// Совпадает ли фактическое состояние сцены с целью. Для работающего таймера
-/// Agent ведёт отсчёт самостоятельно, поэтому elapsed не требует равенства;
-/// для паузы допускается только небольшое расхождение.
-fn scene_matches(target_revision: u64, desired: &SceneState, actual: &SceneState) -> bool {
-    if actual.revision < target_revision || actual.kind != desired.kind {
-        return false;
-    }
-    match (&desired.timer, &actual.timer) {
-        (None, None) => true,
-        (Some(desired), Some(actual)) => {
-            if desired.countdown != actual.countdown
-                || desired.total != actual.total
-                || desired.running != actual.running
-            {
-                return false;
-            }
-            if desired.running {
-                true
-            } else {
-                desired.elapsed_ms.abs_diff(actual.elapsed_ms) <= SCENE_TIMER_TOLERANCE_MS
-            }
-        }
-        _ => false,
-    }
-}
-
-impl RemoteScene {
-    pub(crate) fn kind(&self) -> SceneKind {
-        self.scene.kind
-    }
-
-    fn label(&self) -> &'static str {
-        match self.scene.kind {
-            SceneKind::Background => "Фон",
-            SceneKind::Timer => "Таймер",
-            SceneKind::Clock => "Часы",
-        }
-    }
-
-    fn summary(&self) -> String {
-        let confirmed = self
-            .targets
-            .values()
-            .filter(|target| target.confirmed.is_some() && target.error.is_none())
-            .count();
-        let pending = self.targets.values().filter(|target| target.pending).count();
-        let errors = self
-            .targets
-            .values()
-            .filter(|target| target.error.is_some())
-            .count();
-        let mut text = format!("{}: {confirmed}/{}", self.label(), self.targets.len());
-        if pending > 0 {
-            text.push_str(&format!("; выполняется {pending}"));
-        }
-        if errors > 0 {
-            text.push_str(&format!("; ошибок {errors}"));
-        }
-        text
-    }
 }
 
 fn pending_matches(pending: &fleet::PendingPresentation, session_id: u64, operation_id: u64, show_id: u64) -> bool {
@@ -374,7 +268,7 @@ impl App {
         let active_generation = self.application.snapshot().fleet.generation;
         for forward in self.application.drain_fleet_events(128) {
             let ev = match forward {
-                crate::application::fleet::FleetForward::AgentUpsert { generation, record: rec, was_online } => {
+                crate::application::fleet::FleetForward::AgentUpsert { generation, record: rec } => {
                     if generation != active_generation {
                         jlog!(
                             "[FleetController] STALE_FORWARD generation={generation} current={active_generation}"
@@ -392,15 +286,7 @@ impl App {
                     self.fleet.controller.pending_presentations.retain(|(agent_id, _), pending| {
                         agent_id != &rec.agent_id || pending.session_id == rec.session_id
                     });
-                    let (agent_id, session_id, online, scene_capable) = (
-                        rec.agent_id.clone(),
-                        rec.session_id,
-                        rec.state == AgentConnectionState::Online,
-                        rec.capabilities.supports_scene_control(),
-                    );
-                    if online && !was_online && scene_capable {
-                        self.scene_reconcile_agent(&agent_id, session_id);
-                    }
+                    // Reconnect reconciliation сцены выполняет SceneService.
                     continue;
                 }
                 crate::application::fleet::FleetForward::Event { generation, event } => {
@@ -414,8 +300,7 @@ impl App {
                 }
             };
             match ev {
-                // Runtime всегда присылает AgentUpsert обёрнутым с was_online;
-                // raw-вариант оставлен для исчерпывающего match.
+                // AgentUpsert приходит отдельным FleetForward-вариантом.
                 FleetEvent::AgentUpsert(_) => {}
                 FleetEvent::ServerStarted { address } => {
                     self.fleet.controller.status = "сервер работает".into();
@@ -610,25 +495,8 @@ impl App {
                         self.fleet_chairman_tick();
                     }
                 }
-                FleetEvent::SceneStatus {
-                    agent_id,
-                    session_id,
-                    operation_id,
-                    accepted,
-                    applied,
-                    scene,
-                    error,
-                } => {
-                    self.apply_scene_status(
-                        &agent_id,
-                        session_id,
-                        operation_id,
-                        accepted,
-                        applied,
-                        scene,
-                        error,
-                    );
-                }
+                // SceneStatus уже применён application SceneService до forwarding.
+                FleetEvent::SceneStatus { .. } => {}
                 FleetEvent::PresentationState { agent_id, status } => {
                     let current = self
                         .fleet
@@ -750,7 +618,6 @@ impl App {
         self.fleet_presentation_pending_tick();
         self.fleet_return_tick();
         self.fleet_chairman_tick();
-        self.scene_reconcile_tick(Instant::now());
         if self.fleet.controller.handle.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -2256,7 +2123,6 @@ impl App {
             }
             return true;
         }
-        let scene_scope = self.scene_scope();
         let saved = self.fleet_recovery_snapshot(true).map(std::sync::Arc::new);
         match self.submit_show(crate::application::commands::ShowCommand::Close { saved }) {
             crate::application::commands::CommandReply::ShowAccepted {
@@ -2274,8 +2140,6 @@ impl App {
                         dispatch.close_sent, dispatch.close_failed
                     )
                 };
-                let background = self.scene_state(SceneKind::Background);
-                self.scene_record_intent(background, scene_scope);
                 true
             }
             crate::application::commands::CommandReply::Accepted { .. } => {
@@ -2285,8 +2149,6 @@ impl App {
                 if self.ppt.closing.is_some() {
                     self.ui.status.push_str("; PowerPoint оператора закрывается");
                 }
-                let background = self.scene_state(SceneKind::Background);
-                self.scene_record_intent(background, scene_scope);
                 true
             }
             crate::application::commands::CommandReply::Rejected(error) => {
@@ -2710,443 +2572,112 @@ impl App {
 
     /// Один проверяемый COM-переход локального участника за раз. Новая цель
     /// остаётся в координаторе и отправляется после GotoCompleted предыдущей.
-    fn scene_scope(&self) -> Vec<(String, u64)> {
-        if let Some(active) = self.show.active() {
-            // Область действия фиксируется по участникам мероприятия, а не
-            // по следующему выбору устройств. Офлайн-участник остаётся в
-            // наборе и получит актуальную сцену после reconnect.
-            let targets = active
-                .participants
-                .values()
-                .filter(|participant| participant.agent_id != show_coordinator::LOCAL_TARGET)
-                .map(|participant| {
-                    let session = self
-                        .fleet
-                        .registry
-                        .get(&participant.agent_id)
-                        .map_or(participant.session_id, |record| record.session_id);
-                    (participant.agent_id.clone(), session)
-                })
-                .collect();
-            return targets;
+    fn submit_scene(&mut self, command: crate::application::scene::SceneCommand) -> bool {
+        let reply = self
+            .application
+            .submit(crate::application::commands::AppCommand::Scene(command));
+        let accepted = matches!(
+            reply,
+            crate::application::commands::CommandReply::Accepted { .. }
+        );
+        if let crate::application::commands::CommandReply::Rejected(error) = &reply {
+            self.ui.status = format!("Сцена: {}", error.message);
         }
-        let targets = self
-            .show
-            .selected_targets()
-            .iter()
-            .map(|agent_id| {
-                let session = self
-                    .fleet
-                    .registry
-                    .get(agent_id)
-                    .map_or(0, |record| record.session_id);
-                (agent_id.clone(), session)
-            })
-            .collect();
-        targets
+        let snapshot = self.application.snapshot().scene.clone();
+        self.apply_scene_projection(&snapshot);
+        accepted
+    }
+
+    /// Adapter: StageState/StateMsg получают read-only application-проекцию.
+    pub(crate) fn apply_scene_projection(
+        &mut self,
+        scene: &crate::application::scene::SceneSnapshot,
+    ) {
+        self.stage.screen = scene.local_screen;
+        self.stage.timer.apply_info(&scene.local_timer);
+        if self.ui.scene_revision != scene.revision {
+            self.ui.scene_revision = scene.revision;
+            let message = if scene.message.is_empty() {
+                scene.summary.clone()
+            } else {
+                scene.message.clone()
+            };
+            if !message.is_empty() && message != self.ui.scene_message {
+                self.ui.scene_message = message.clone();
+                self.ui.status = message;
+            }
+        }
     }
 
     pub(crate) fn remote_scene_kind(&self) -> Option<SceneKind> {
-        self.remote_scene.as_ref().map(RemoteScene::kind)
+        self.application.snapshot().scene.kind
     }
 
-    /// Новый материал получает приоритет только на своих устройствах;
-    /// сцена на остальных участниках сохраняется.
-    pub(crate) fn scene_material_started(&mut self, agents: &[(String, u64)]) {
-        let ids: std::collections::HashSet<&str> = agents
-            .iter()
-            .map(|(agent_id, _)| agent_id.as_str())
-            .filter(|id| *id != show_coordinator::LOCAL_TARGET)
-            .collect();
-        let Some(remote) = self.remote_scene.as_mut() else {
-            return;
-        };
-        remote
-            .targets
-            .retain(|agent_id, _| !ids.contains(agent_id.as_str()));
-        if remote.targets.is_empty() {
-            self.remote_scene = None;
+    fn invalidate_pending_show_start(&mut self) {
+        if let Some(pending) = self.pending_show_start.take() {
+            self.application.cancel_command(pending.command);
         }
-    }
-
-    /// Зафиксировать цель для одного Agent, не отправляя команду.
-    fn scene_target_state(
-        &self,
-        agent_id: &str,
-        requested_session: u64,
-        scene: &SceneState,
-        now: Instant,
-    ) -> (RemoteSceneTarget, bool) {
-        let record = self.fleet.registry.get(agent_id);
-        let session_id = record
-            .map(|record| record.session_id)
-            .filter(|session| *session > 0)
-            .unwrap_or(requested_session);
-        let online = record.is_some_and(|record| {
-            record.state == AgentConnectionState::Online && record.session_id == session_id
-        });
-        let capable = online
-            && record.is_some_and(|record| record.capabilities.supports_scene_control());
-        let error = if capable {
-            None
-        } else if !online {
-            Some("устройство офлайн; сцена будет восстановлена после подключения".to_string())
-        } else {
-            Some("эта сборка Agent не поддерживает удалённое управление сценой".to_string())
-        };
-        (
-            RemoteSceneTarget {
-                session_id,
-                desired: scene.clone(),
-                desired_at: now,
-                operation_id: scene.revision,
-                confirmed: None,
-                pending: capable,
-                locally_closed: false,
-                error,
-                reconnect_at: None,
-            },
-            capable,
-        )
-    }
-
-    /// Записать намерение фона без немедленной команды: штатный Close уже
-    /// оставляет Agent на фоне, а reconnect сверит цель.
-    fn scene_record_intent(&mut self, scene: SceneState, scope: Vec<(String, u64)>) {
-        if scope.is_empty() {
-            self.remote_scene = None;
-            return;
-        }
-        let now = Instant::now();
-        let mut targets = BTreeMap::new();
-        for (agent_id, session_id) in scope {
-            let (mut target, _) =
-                self.scene_target_state(&agent_id, session_id, &scene, now);
-            // Close сам оставляет фон; отдельная команда сцены не отправлена
-            // и не должна выглядеть как вечно выполняющаяся.
-            target.pending = false;
-            targets.insert(agent_id, target);
-        }
-        self.remote_scene = Some(RemoteScene { scene, targets });
-    }
-
-    /// Запланировать сверку после reconnect. Небольшая задержка позволяет
-    /// Agent прислать фактическое состояние сцены и избежать лишней команды.
-    fn scene_reconcile_agent(&mut self, agent_id: &str, session_id: u64) {
-        let Some(target) = self
-            .remote_scene
-            .as_mut()
-            .and_then(|remote| remote.targets.get_mut(agent_id))
-        else {
-            return;
-        };
-        target.session_id = session_id;
-        target.reconnect_at = Some(Instant::now() + Duration::from_millis(300));
-    }
-
-    fn scene_reconcile_tick(&mut self, now: Instant) {
-        let Some((agent_id, session_id)) = self.remote_scene.as_ref().and_then(|remote| {
-            remote.targets.iter().find_map(|(agent_id, target)| {
-                target
-                    .reconnect_at
-                    .filter(|at| *at <= now)
-                    .map(|_| (agent_id.clone(), target.session_id))
-            })
-        }) else {
-            return;
-        };
-        self.scene_reconcile_now(&agent_id, session_id, now);
-    }
-
-    /// Сравнить фактическую сцену Agent с последней целью и при различии
-    /// отправить актуальное состояние. Agent вне исходной области действия
-    /// не затрагивается.
-    fn scene_reconcile_now(&mut self, agent_id: &str, session_id: u64, now: Instant) {
-        let Some(target) = self
-            .remote_scene
-            .as_ref()
-            .and_then(|remote| remote.targets.get(agent_id).cloned())
-        else {
-            return;
-        };
-        if let Some(target) = self
-            .remote_scene
-            .as_mut()
-            .and_then(|remote| remote.targets.get_mut(agent_id))
-        {
-            target.reconnect_at = None;
-        }
-        // Локально закрытый фон не воскрешаем после reconnect. Новая явная
-        // команда сцены создаёт обычную цель и снимает этот запрет.
-        if target.locally_closed {
-            return;
-        }
-        // Материал имеет приоритет только для своих участников. Сцена на
-        // остальных устройствах должна восстанавливаться независимо.
-        if self.show.active().is_some_and(|active| {
-            active.participants.contains_key(agent_id)
-        }) {
-            return;
-        }
-        let mut desired = refreshed_scene(&target, now);
-        let actual = self
-            .fleet
-            .controller
-            .handle
-            .as_ref()
-            .and_then(|handle| handle.snapshot().scenes.get(agent_id).cloned())
-            .filter(|(scene_session, _)| *scene_session == session_id)
-            .map(|(_, scene)| scene);
-        if actual
-            .as_ref()
-            .is_some_and(|actual| scene_matches(target.operation_id, &desired, actual))
-        {
-            // Совпадение режима, длительности, running и ревизии: не шлём
-            // лишнюю команду и не сбрасываем локальный отсчёт Agent.
-            return;
-        }
-        desired.revision = next_presentation_id();
-        if let Some(timer) = desired.timer.as_mut() {
-            timer.revision = desired.revision;
-        }
-        let operation_id = desired.revision;
-        let sent = self.fleet.controller.handle.as_ref().is_some_and(|handle| {
-            handle
-                .send_scene(
-                    vec![(agent_id.to_string(), session_id)],
-                    operation_id,
-                    desired.clone(),
-                )
-                .is_ok()
-        });
-        if let Some(remote) = self.remote_scene.as_mut() {
-            if let Some(target) = remote.targets.get_mut(agent_id) {
-                target.session_id = session_id;
-                target.desired = desired;
-                target.desired_at = now;
-                target.operation_id = operation_id;
-                target.pending = sent;
-                target.error = (!sent).then(|| "не удалось отправить сцену после reconnect".into());
-            }
-            let summary = remote.summary();
-            self.ui.status = if sent {
-                format!("{summary}; сверка после reconnect отправлена")
-            } else {
-                format!("{summary}; сцену после reconnect отправить не удалось")
-            };
-        }
-    }
-
-    /// Применить подтверждение сцены. Фактический статус не меняет целевое
-    /// состояние; устаревшие сессия/операция отбрасываются.
-    fn apply_scene_status(
-        &mut self,
-        agent_id: &str,
-        session_id: u64,
-        operation_id: u64,
-        accepted: bool,
-        applied: bool,
-        scene: SceneState,
-        error: Option<String>,
-    ) {
-        let Some(remote) = self.remote_scene.as_mut() else {
-            return;
-        };
-        let Some(target) = remote.targets.get_mut(agent_id) else {
-            jlog!(
-                "[FleetController] SCENE_STATUS_OUTSIDE_SCOPE agent={agent_id} session={session_id} operation={operation_id}"
-            );
-            return;
-        };
-        if operation_id != 0 && operation_id < target.operation_id {
-            jlog!(
-                "[FleetController] STALE_SCENE_REVISION agent={agent_id} operation={operation_id} current={}",
-                target.operation_id
-            );
-            return;
-        }
-        if target.session_id != 0
-            && target.session_id != session_id
-            && session_id < target.session_id
-        {
-            jlog!(
-                "[FleetController] STALE_SCENE_SESSION agent={agent_id} event={session_id} target={} operation={operation_id}",
-                target.session_id
-            );
-            return;
-        }
-        // Новая сессия с актуальной операцией принимается: после reconnect
-        // Agent мог ответить раньше, чем Controller успел обновить target.
-        target.session_id = session_id;
-        target.reconnect_at = None;
-        if operation_id == 0 && !accepted && !applied && error.is_none() {
-            // Совместимое уведомление нового Agent: фон закрыт локально.
-            // operation_id=0 не пересекается с реальными ревизиями сцены;
-            // старый Controller считает его устаревшим и не меняет состояние.
-            target.confirmed = None;
-            target.pending = false;
-            target.error = None;
-            target.locally_closed = true;
-            jlog!(
-                "[FleetController] SCENE_LOCAL_CLOSED agent={agent_id} session={session_id} operation={operation_id}"
-            );
-            let summary = remote.summary();
-            self.ui.status = summary;
-            return;
-        }
-        if let Some(error) = error {
-            target.error = Some(error);
-            target.pending = false;
-        } else if applied && accepted {
-            if scene.revision >= target.operation_id {
-                target.confirmed = Some(scene);
-                target.error = None;
-                target.pending = false;
-            }
-        } else if accepted {
-            // Команда принята, прежний материал ещё освобождается.
-            target.error = None;
-            target.pending = true;
-        }
-        // applied=false без accepted — устаревшая/отклонённая команда:
-        // целевое состояние не меняется.
-        let summary = remote.summary();
-        self.ui.status = summary;
-    }
-
-    /// Отправить сцену строго зафиксированному набору устройств.
-    fn scene_command(&mut self, scene: SceneState, scope: Vec<(String, u64)>) -> usize {
-        if scope.is_empty() {
-            self.remote_scene = None;
-            return 0;
-        }
-        let now = Instant::now();
-        let mut targets = BTreeMap::new();
-        let mut supported = Vec::new();
-        for (agent_id, session_id) in scope {
-            let (target, capable) =
-                self.scene_target_state(&agent_id, session_id, &scene, now);
-            if capable {
-                supported.push((agent_id.clone(), target.session_id));
-            }
-            targets.insert(agent_id, target);
-        }
-        let mut send_error = None;
-        let sent = if supported.is_empty() {
-            0
-        } else {
-            let result = self.fleet.controller.handle.as_ref().map_or_else(
-                || Err("Fleet-сервер не запущен".to_string()),
-                |handle| handle.send_scene(supported.clone(), scene.revision, scene.clone()),
-            );
-            match result {
-                Ok(()) => supported.len(),
-                Err(error) => {
-                    send_error = Some(error);
-                    for (agent_id, _) in &supported {
-                        if let Some(target) = targets.get_mut(agent_id) {
-                            target.pending = false;
-                            target.error = Some(send_error.clone().unwrap_or_default());
-                        }
-                    }
-                    0
-                }
-            }
-        };
-        let remote = RemoteScene {
-            scene,
-            targets,
-        };
-        let summary = remote.summary();
-        self.remote_scene = Some(remote);
-        self.ui.status = if let Some(error) = send_error {
-            format!("{summary}: {error}")
-        } else if sent > 0 {
-            format!("{summary}; команда отправлена")
-        } else {
-            summary
-        };
-        sent
-    }
-
-    fn scene_timer_state(&self, revision: u64) -> SceneTimer {
-        let info = self.stage.timer.info();
-        SceneTimer {
-            countdown: info.countdown,
-            total: info.total,
-            elapsed_ms: info.elapsed,
-            running: info.running,
-            revision,
-        }
-    }
-
-    fn scene_state(&self, kind: SceneKind) -> SceneState {
-        let revision = next_presentation_id();
-        SceneState {
-            kind,
-            timer: (kind == SceneKind::Timer)
-                .then(|| self.scene_timer_state(revision)),
-            revision,
-        }
-    }
-
-    fn scene_send_kind(&mut self, kind: SceneKind) {
-        // Область действия фиксируется до Close: координатор может сразу
-        // очистить active, и повторный выбор устройств дал бы другую группу.
-        let scope = self.scene_scope();
-        if self
-            .show
-            .active()
-            .is_some_and(|active| !active.closing)
-            && !self.fleet_close_presentations()
-        {
-            return;
-        }
-        let scene = self.scene_state(kind);
-        let _ = self.scene_command(scene, scope);
     }
 
     pub(crate) fn scene_background(&mut self) {
-        self.scene_send_kind(SceneKind::Background);
+        self.invalidate_pending_show_start();
+        if self.submit_scene(crate::application::scene::SceneCommand::Show {
+            kind: SceneKind::Background,
+        }) {
+            self.recovery_set_chairman_hint(None);
+        }
     }
 
     pub(crate) fn scene_clock(&mut self) {
-        self.scene_send_kind(SceneKind::Clock);
+        self.invalidate_pending_show_start();
+        if self.submit_scene(crate::application::scene::SceneCommand::Show {
+            kind: SceneKind::Clock,
+        }) {
+            self.recovery_set_chairman_hint(None);
+        }
     }
 
     pub(crate) fn scene_timer(&mut self) {
-        self.scene_send_kind(SceneKind::Timer);
-    }
-
-    /// Изменение локального демонстрационного таймера применяется к уже
-    /// зафиксированному набору устройств без ежесекундной рассылки.
-    pub(crate) fn scene_timer_changed(&mut self) {
-        let Some(targets) = self.remote_scene.as_ref().and_then(|remote| {
-            (remote.kind() == SceneKind::Timer).then(|| {
-                remote
-                    .targets
-                    .iter()
-                    .map(|(agent_id, target)| (agent_id.clone(), target.session_id))
-                    .collect::<Vec<_>>()
-            })
-        }) else {
-            return;
-        };
-        let scene = self.scene_state(SceneKind::Timer);
-        let _ = self.scene_command(scene, targets);
+        self.invalidate_pending_show_start();
+        if self.submit_scene(crate::application::scene::SceneCommand::Show {
+            kind: SceneKind::Timer,
+        }) {
+            self.recovery_set_chairman_hint(None);
+        }
     }
 
     pub(crate) fn scene_close(&mut self) {
-        if self.show.active().is_some()
-            || self.show.retired().next().is_some()
-        {
-            self.fleet_close_presentations();
+        if self.show.active().is_some() || self.show.retired().next().is_some() {
+            // Сохраняем существующий путь Close с отменой pending Start и
+            // восстановлением durable snapshot; SceneService получит
+            // уведомление из ShowCommand::Close.
+            let _ = self.fleet_close_presentations();
             return;
         }
-        // Без активного материала «Закрыть показ» возвращает сцену в фон,
-        // не создавая фиктивный show_id.
-        let scope = self.scene_scope();
-        let _ = self.scene_command(self.scene_state(SceneKind::Background), scope);
+        self.invalidate_pending_show_start();
+        let _ = self.submit_scene(crate::application::scene::SceneCommand::Close);
+    }
+
+    /// Локальный экран Classic/Agent без удалённой сцены.
+    pub(crate) fn scene_set_local(&mut self, screen: Screen) {
+        let _ = self.submit_scene(crate::application::scene::SceneCommand::SetLocal {
+            screen,
+        });
+    }
+
+    pub(crate) fn scene_timer_set(&mut self, countdown: bool, secs: u32) {
+        let _ = self.submit_scene(crate::application::scene::SceneCommand::SetTimer {
+            countdown,
+            secs,
+        });
+    }
+
+    pub(crate) fn scene_timer_run(&mut self, run: bool) {
+        let _ = self.submit_scene(crate::application::scene::SceneCommand::RunTimer { run });
+    }
+
+    pub(crate) fn scene_timer_reset(&mut self) {
+        let _ = self.submit_scene(crate::application::scene::SceneCommand::ResetTimer);
     }
 
     /// 6.6.4: прямое Native-действие. Возвращает true, если план действительно
@@ -5687,183 +5218,12 @@ mod tests {
     use super::{
         next_presentation_id, operator_name_override, pending_completed, pending_matches,
         pending_timeout_error, preserves_shown_state, close_presentation_target,
-        refreshed_scene, reserve_presentation_id_above, scene_matches, CloseDispatch,
-        RemoteSceneTarget,
+        reserve_presentation_id_above, CloseDispatch,
     };
-    use crate::fleet::protocol::{SceneKind, SceneState, SceneTimer};
     use crate::fleet::{PendingPresentation, PendingPresentationKind};
     use crate::fleet::protocol::{PresentationPhase, PresentationStatus};
     use crate::{fleet, show_coordinator};
     use std::time::{Duration, Instant};
-
-    fn scene_timer(revision: u64, elapsed_ms: u64, running: bool) -> SceneState {
-        SceneState {
-            kind: SceneKind::Timer,
-            timer: Some(SceneTimer {
-                countdown: true,
-                total: 300,
-                elapsed_ms,
-                running,
-                revision,
-            }),
-            revision,
-        }
-    }
-
-    #[test]
-    fn scene_targets_freeze_scope_and_ignore_stale_confirmations() {
-        let mut app = crate::test_support::test_app();
-        let first = scene_timer(100, 1_000, true);
-        assert_eq!(
-            app.scene_command(first.clone(), vec![("a".into(), 2), ("b".into(), 1)]),
-            0,
-            "без Fleet-сервера команда не отправлена, но цель зафиксирована"
-        );
-        let remote = app.remote_scene.as_ref().expect("scene intent");
-        assert_eq!(remote.targets.len(), 2);
-        assert_eq!(remote.targets["a"].session_id, 2);
-        assert_eq!(remote.targets["b"].session_id, 1);
-        assert!(remote.targets["a"].error.is_some(), "офлайн/без сервера виден как ошибка");
-
-        // Новый выбор устройств не расширяет и не подменяет область действия.
-        let second = scene_timer(200, 2_000, true);
-        app.scene_command(
-            second.clone(),
-            vec![("a".into(), 2)],
-        );
-        let remote = app.remote_scene.as_ref().expect("scene intent");
-        assert!(remote.targets.contains_key("a"));
-        assert!(!remote.targets.contains_key("b"), "B выведен из новой области");
-
-        // accepted, но материал ещё освобождается: confirmed не появляется.
-        app.apply_scene_status("a", 2, 200, true, false, second.clone(), None);
-        let target = &app.remote_scene.as_ref().unwrap().targets["a"];
-        assert!(target.confirmed.is_none());
-        assert!(target.pending);
-
-        // Устаревшая операция и чужая сессия не меняют новую цель.
-        let old = scene_timer(100, 1_000, true);
-        app.apply_scene_status("a", 2, 100, true, true, old.clone(), None);
-        assert!(app.remote_scene.as_ref().unwrap().targets["a"].confirmed.is_none());
-        app.apply_scene_status("a", 1, 200, true, true, second.clone(), None);
-        assert!(app.remote_scene.as_ref().unwrap().targets["a"].confirmed.is_none());
-
-        // Фактическое подтверждение сохраняется отдельно от целевой сцены.
-        app.apply_scene_status("a", 2, 200, true, true, second.clone(), None);
-        let target = &app.remote_scene.as_ref().unwrap().targets["a"];
-        assert_eq!(target.confirmed.as_ref().unwrap().revision, 200);
-        assert_eq!(app.remote_scene.as_ref().unwrap().scene.revision, 200);
-        assert!(!target.pending);
-
-        // applied=false не заменяет уже подтверждённую сцену.
-        app.apply_scene_status("a", 2, 200, false, false, old, None);
-        assert_eq!(
-            app.remote_scene.as_ref().unwrap().targets["a"]
-                .confirmed
-                .as_ref()
-                .unwrap()
-                .revision,
-            200
-        );
-    }
-
-    #[test]
-    fn local_background_close_clears_confirmation_and_is_not_reconciled() {
-        let mut app = crate::test_support::test_app();
-        let scene = scene_timer(100, 1_000, false);
-        app.scene_command(scene.clone(), vec![("a".into(), 2)]);
-        app.apply_scene_status("a", 2, 100, true, true, scene.clone(), None);
-        assert!(app.remote_scene.as_ref().unwrap().targets["a"].confirmed.is_some());
-
-        // Совместимое уведомление нового Agent: accepted=false, applied=false,
-        // error=None. Скрытый фон больше не считается подтверждённым.
-        app.apply_scene_status("a", 2, 0, false, false, scene.clone(), None);
-        let target = &app.remote_scene.as_ref().unwrap().targets["a"];
-        assert!(target.confirmed.is_none());
-        assert!(target.locally_closed);
-        assert!(!target.pending);
-        assert_eq!(app.remote_scene.as_ref().unwrap().summary(), "Таймер: 0/1");
-
-        // Reconnect не воскрешает локально закрытый фон.
-        app.scene_reconcile_agent("a", 2);
-        app.scene_reconcile_tick(Instant::now() + Duration::from_secs(1));
-        let target = &app.remote_scene.as_ref().unwrap().targets["a"];
-        assert!(target.locally_closed);
-        assert!(target.error.is_none());
-
-        // Новая явная команда снова разрешает показ фона.
-        let next = scene_timer(101, 1_000, false);
-        app.scene_command(next, vec![("a".into(), 2)]);
-        assert!(!app.remote_scene.as_ref().unwrap().targets["a"].locally_closed);
-    }
-
-    #[test]
-    fn scene_scope_handles_24_agents_and_ignores_outside_status() {
-        let mut app = crate::test_support::test_app();
-        let scene = SceneState {
-            kind: SceneKind::Clock,
-            timer: None,
-            revision: 500,
-        };
-        let scope: Vec<(String, u64)> = (0..24)
-            .map(|index| (format!("agent-{index:02}"), index as u64 + 1))
-            .collect();
-        app.scene_command(scene.clone(), scope);
-        assert_eq!(
-            app.remote_scene.as_ref().unwrap().targets.len(),
-            24,
-            "область действия хранится по каждому Agent"
-        );
-        app.apply_scene_status("agent-00", 1, 500, true, true, scene.clone(), None);
-        assert_eq!(
-            app.remote_scene.as_ref().unwrap().targets["agent-00"]
-                .confirmed
-                .as_ref()
-                .unwrap()
-                .kind,
-            SceneKind::Clock
-        );
-        app.apply_scene_status("agent-outside", 3, 500, true, true, scene, None);
-        assert_eq!(
-            app.remote_scene.as_ref().unwrap().targets.len(),
-            24,
-            "подтверждение устройства вне области не добавляет его"
-        );
-    }
-
-    #[test]
-    fn scene_timer_reconnect_uses_elapsed_and_revision_tolerance() {
-        let at = Instant::now();
-        let desired = scene_timer(300, 1_000, true);
-        let target = RemoteSceneTarget {
-            session_id: 4,
-            desired: desired.clone(),
-            desired_at: at,
-            operation_id: 300,
-            confirmed: None,
-            pending: false,
-            locally_closed: false,
-            error: None,
-            reconnect_at: None,
-        };
-        let refreshed = refreshed_scene(&target, at + Duration::from_secs(2));
-        assert_eq!(refreshed.timer.as_ref().unwrap().elapsed_ms, 3_000);
-        // Работающий таймер Agent продолжает сам, поэтому старое elapsed
-        // не требует повторной команды.
-        assert!(scene_matches(300, &refreshed, &desired));
-
-        let mut paused = refreshed_scene(&target, at + Duration::from_secs(2));
-        paused.timer.as_mut().unwrap().running = false;
-        paused.timer.as_mut().unwrap().elapsed_ms = 5_000;
-        let mut actual = paused.clone();
-        actual.timer.as_mut().unwrap().elapsed_ms = 5_500;
-        assert!(scene_matches(300, &paused, &actual));
-        actual.timer.as_mut().unwrap().elapsed_ms = 9_000;
-        assert!(!scene_matches(300, &paused, &actual));
-        let mut older = actual;
-        older.revision = 299;
-        assert!(!scene_matches(300, &paused, &older));
-    }
 
     #[test]
     fn active_item_id_is_exact_when_two_materials_have_same_sha() {

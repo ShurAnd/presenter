@@ -19,6 +19,7 @@ pub(crate) enum ScheduledTask {
     MaterialTick,
     SyncTick,
     VinteoTick,
+    SceneTick,
     PlaybackTick,
     AudioTick,
 }

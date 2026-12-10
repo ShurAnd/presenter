@@ -74,6 +74,7 @@ pub(crate) struct ShutdownReport {
     pub(crate) raster_plan_cancelled: bool,
     pub(crate) offline_export_state: super::offline::OfflineExportState,
     pub(crate) vinteo: super::vinteo::VinteoShutdownReport,
+    pub(crate) scene: super::scene::SceneShutdownReport,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +96,8 @@ pub(crate) struct ApplicationSnapshot {
     pub(crate) offline_export: super::offline::OfflineExportSnapshot,
     /// Application-owned Vinteo state (без секретов и worker handles).
     pub(crate) vinteo: super::vinteo::VinteoSnapshot,
+    /// Application-owned scene projection (local screen/timer и remote targets).
+    pub(crate) scene: super::scene::SceneSnapshot,
     /// Application-owned Fleet sync: desired set, progress и readiness.
     pub(crate) sync: super::sync::SyncSnapshot,
     pub(crate) materials: super::material_snapshot::MaterialSnapshot,
@@ -124,6 +127,7 @@ impl ApplicationSnapshot {
             raster: Default::default(),
             offline_export: Default::default(),
             vinteo: Default::default(),
+            scene: Default::default(),
             sync: Default::default(),
             materials: Default::default(),
             event: Default::default(),

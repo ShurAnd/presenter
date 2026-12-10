@@ -299,11 +299,6 @@ impl ShowRuntime {
         }
         dispatch.sent = dispatch.open_sent + dispatch.close_sent;
         dispatch.failed = dispatch.open_failed + dispatch.close_failed;
-        let seeds_for_scene: Vec<(String, u64)> = seeds
-            .iter()
-            .filter(|seed| seed.agent_id != crate::show_coordinator::LOCAL_TARGET)
-            .map(|seed| (seed.agent_id.clone(), seed.session_id))
-            .collect();
         let effect_id = self.allocate_effect();
         self.push_effect(
             PlatformEffect::SceneMaterialStarted {
@@ -311,7 +306,6 @@ impl ShowRuntime {
                 generation: self.generation,
                 group_id,
                 material_sha256: material.sha256.clone(),
-                seeds: seeds_for_scene,
                 expires_at: now + EFFECT_CONFIRM_DEADLINE,
             },
             now,

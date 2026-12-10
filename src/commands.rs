@@ -291,7 +291,7 @@ impl App {
                     );
                 } else {
                     self.stage.visible = true;
-                    self.stage.screen = Screen::Background;
+                    self.scene_set_local(Screen::Background);
                 }
                 self.session.show_gen += 1;
                 let gen = self.session.show_gen;
@@ -414,11 +414,12 @@ impl App {
             Cmd::Background | Cmd::Clock | Cmd::Timer => {
                 self.close_show();
                 self.stage.visible = true;
-                self.stage.screen = match cmd {
+                let screen = match cmd {
                     Cmd::Clock => Screen::Clock,
                     Cmd::Timer => Screen::Timer,
                     _ => Screen::Background,
                 };
+                self.scene_set_local(screen);
             }
             c @ (Cmd::AudioPlay { .. }
             | Cmd::AudioInsert { .. }
@@ -491,16 +492,13 @@ impl App {
                 self.ui.status = "Фон: стандартный".into();
             }
             Cmd::TimerSet { countdown, secs } => {
-                self.stage.timer.set(countdown, secs);
-                self.scene_timer_changed();
+                self.scene_timer_set(countdown, secs);
             }
             Cmd::TimerRun { run } => {
-                self.stage.timer.run(run);
-                self.scene_timer_changed();
+                self.scene_timer_run(run);
             }
             Cmd::TimerReset => {
-                self.stage.timer.reset();
-                self.scene_timer_changed();
+                self.scene_timer_reset();
             }
             Cmd::GoTo { page } => self.go(|s| page.min(s.pages.saturating_sub(1))),
             Cmd::Close => {

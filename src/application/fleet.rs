@@ -25,13 +25,12 @@ pub(crate) const MAX_PENDING_FORWARD: usize = 512;
 const MAX_EVENTS_PER_POLL: usize = 256;
 const RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Событие для GUI. `was_online` вычисляется runtime до применения registry,
-/// чтобы legacy-адаптер не зависел от уже обновлённого snapshot.
+/// Событие для GUI. Scene reconnect обрабатывает SceneService по registry,
+/// без зависимости от уже обновлённого GUI snapshot.
 pub(crate) enum FleetForward {
     AgentUpsert {
         generation: u64,
         record: crate::fleet::registry::AgentRecord,
-        was_online: bool,
     },
     Event {
         generation: u64,
@@ -209,6 +208,13 @@ impl FleetService {
         self.dirty = true;
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_upsert(&mut self, record: crate::fleet::registry::AgentRecord) {
+        self.registry.upsert(record);
+        self.snapshot_dirty = true;
+        self.dirty = true;
+    }
+
     pub(crate) fn rename(&mut self, agent_id: &str, name: &str) {
         self.registry.rename(agent_id, name);
         self.snapshot_dirty = true;
@@ -345,15 +351,10 @@ impl FleetService {
                 self.registry.mark_all_offline("сервер остановлен");
             }
             FleetEvent::AgentUpsert(record) => {
-                let was_online = self.registry.get(&record.agent_id).is_some_and(|old| {
-                    old.state == crate::fleet::registry::AgentConnectionState::Online
-                        && old.session_id == record.session_id
-                });
                 self.registry.upsert(record.clone());
                 forward = Some(FleetForward::AgentUpsert {
                     generation: self.generation,
                     record: record.clone(),
-                    was_online,
                 });
             }
             FleetEvent::AgentActivity { agent_id, session_id, heartbeat } => {

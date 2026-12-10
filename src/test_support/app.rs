@@ -148,6 +148,8 @@ pub(crate) fn test_app() -> App {
             seek: None,
         },
         ui: Ui {
+            scene_revision: 0,
+            scene_message: String::new(),
             nav_compact: None,
             settings_page: 0,
             fleet_page: 0,
@@ -189,7 +191,6 @@ pub(crate) fn test_app() -> App {
         pending_fleet_sync_start: None,
         operator: ui_operator::OperatorState::default(),
         operator_runtime: crate::operator_runtime::OperatorRuntime::default(),
-        remote_scene: None,
         shutdown_begun: false,
         preview,
         material_identity: crate::thumbnails::MaterialIdentityBook::default(),
