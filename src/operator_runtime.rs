@@ -4453,42 +4453,15 @@ impl App {
         }
         let operator_control = self.show.control_source()
             == crate::show_coordinator::ControlSource::Operator;
+        // Политику коррекции определяет Application Runtime. Adapter лишь
+        // проверяет собственную очередь команд и исполняет адресную цель.
+        let correction = active.playback.correction;
+        if !correction.apply {
+            return;
+        }
         if operator_control {
-            // Локальное наблюдение — факт уже выполненного действия. Старый
-            // target или запоздалое подтверждение Agent не должны двигать
-            // операторский PowerPoint назад.
-            let follow_allowed = match active.playback.target_origin {
-                // Локальное наблюдение уже отражает выполненное действие.
-                crate::application::playback::TargetOrigin::LocalObservation => false,
-                // Пока локальный движок активен, его позиция не перезаписывает
-                // намерение оператора подтверждением Agent.
-                crate::application::playback::TargetOrigin::AgentTelemetry => {
-                    active.playback.phase
-                        != crate::application::playback::PlaybackPhase::Active
-                        && active.playback.operator_observed.is_none()
-                }
-                // Chairman, Restore и Synchronize всегда являются внешней
-                // авторитетной коррекцией.
-                crate::application::playback::TargetOrigin::Chairman
-                | crate::application::playback::TargetOrigin::Recovery
-                | crate::application::playback::TargetOrigin::Synchronization => true,
-                // Явная команда оператора доходит до движка только если она
-                // новее последнего локального наблюдения. Иначе старый target
-                // после исчерпания очереди снова откатил бы PowerPoint.
-                crate::application::playback::TargetOrigin::OperatorCommand => {
-                    match (
-                        active.playback.target_changed_at,
-                        active.playback.operator_observed_at,
-                    ) {
-                        (_, None) => true,
-                        (None, Some(_)) => false,
-                        (Some(target_at), Some(observed_at)) => target_at > observed_at,
-                    }
-                }
-            };
-            if !follow_allowed {
-                return;
-            }
+            // Исполнение уже принятых adapter'ом команд не должно
+            // переслаиваться обратной коррекцией.
             if self.operator_runtime.native_action_wait_seq.is_some()
                 || self.operator_runtime.native_action_wait_since.is_some()
                 || self.operator_runtime.pending_intent.is_some()
@@ -4505,8 +4478,8 @@ impl App {
                 }
             }
         }
-        let Some(slide) = active.target_slide.index() else { return };
-        let click = active.restore_click.or(active.target_click);
+        let Some(slide) = correction.target.slide else { return };
+        let click = correction.target.click;
         let target = (slide, click);
         if self.operator_runtime.last_group_target == Some(target) {
             return;

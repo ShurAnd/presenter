@@ -1751,6 +1751,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             || authority.desired.slide != Some(2)
             || authority.desired.click != Some(0)
             || authority.desired.click_count != Some(1)
+            || authority.correction.apply
+            || authority.correction.reason
+                != crate::application::playback::CorrectionReason::LocalObservation
+            || authority.correction.target.slide != Some(2)
+            || authority.correction.intent_seq != authority.intent_seq
             || authority.operator_observed.and_then(|position| position.slide) != Some(2)
             || authority.operator_observed.and_then(|position| position.click) != Some(0)
             || authority.operator_observed.and_then(|position| position.click_count) != Some(1)

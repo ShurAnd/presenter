@@ -253,6 +253,65 @@ pub(crate) struct PendingPlaybackOperation {
     pub(crate) deadline: Instant,
 }
 
+/// Application-owned решение о коррекции локального движка под авторитетную
+/// цель. Adapter исполняет решение, но не выводит его из target_origin/времени
+/// самостоятельно. Это сохраняет правило «при Operator authority Agent
+/// подстраивается под оператора, а запоздалая телеметрия не откатывает его».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlaybackCorrection {
+    pub(crate) apply: bool,
+    pub(crate) target: PlaybackPosition,
+    pub(crate) reason: CorrectionReason,
+    /// Изменяется вместе с authoritative target/authority.
+    pub(crate) intent_seq: u64,
+}
+
+impl Default for PlaybackCorrection {
+    fn default() -> Self {
+        Self {
+            apply: false,
+            target: PlaybackPosition::default(),
+            reason: CorrectionReason::NoActiveShow,
+            intent_seq: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CorrectionReason {
+    #[default]
+    NoActiveShow,
+    /// Локальное наблюдение — уже выполненное действие, назад не двигаем.
+    LocalObservation,
+    /// Запоздалая телеметрия Agent не возвращает оператора назад.
+    AgentTelemetryStale,
+    /// Локального движка ещё нет: цель Agent допустима.
+    AgentTelemetryAccepted,
+    /// Явная команда оператора новее локального наблюдения.
+    OperatorCommandNewer,
+    /// Старая команда оператора уже обогнана локальным наблюдением.
+    OperatorCommandObsolete,
+    Chairman,
+    Recovery,
+    Synchronization,
+}
+
+impl CorrectionReason {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NoActiveShow => "no-active-show",
+            Self::LocalObservation => "local-observation",
+            Self::AgentTelemetryStale => "agent-telemetry-stale",
+            Self::AgentTelemetryAccepted => "agent-telemetry-accepted",
+            Self::OperatorCommandNewer => "operator-command-newer",
+            Self::OperatorCommandObsolete => "operator-command-obsolete",
+            Self::Chairman => "chairman",
+            Self::Recovery => "recovery",
+            Self::Synchronization => "synchronization",
+        }
+    }
+}
+
 /// Read-only application snapshot for the local playback control loop.
 ///
 /// It intentionally excludes images, textures, video buffers, COM objects and
@@ -271,6 +330,9 @@ pub(crate) struct PlaybackSnapshot {
     pub(crate) authority: PlaybackAuthority,
     pub(crate) authority_epoch: u64,
     pub(crate) target_origin: TargetOrigin,
+    /// Application-owned решение: нужна ли коррекция локального движка и по
+    /// какой адресной цели. Adapter не пересчитывает политику сам.
+    pub(crate) correction: PlaybackCorrection,
     pub(crate) desired: PlaybackPosition,
     pub(crate) target_changed_at: Option<Instant>,
     pub(crate) operator_observed: Option<PlaybackPosition>,

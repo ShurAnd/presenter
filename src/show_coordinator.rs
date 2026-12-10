@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::application::playback::{
-    EngineGeneration, EngineKind, PendingPlaybackOperation, PlaybackAuthority, PlaybackOperationKind,
-    PlaybackPosition, PlaybackSnapshot, TargetOrigin,
+    CorrectionReason, EngineGeneration, EngineKind, PendingPlaybackOperation, PlaybackAuthority,
+    PlaybackCorrection, PlaybackOperationKind, PlaybackPosition, PlaybackSnapshot, TargetOrigin,
 };
 
 pub const LOCAL_TARGET: &str = "controller-local";
@@ -1081,6 +1081,69 @@ impl ShowCoordinator {
             active.restore_click.or(active.target_click),
             active.target_click_count,
         );
+        let correction = {
+            use CorrectionReason as Reason;
+            let authority_correction = |reason: CorrectionReason| PlaybackCorrection {
+                apply: true,
+                target: desired,
+                reason,
+                intent_seq: active.intent_seq,
+            };
+            match &authority {
+                PlaybackAuthority::Chairman(_) => {
+                    authority_correction(Reason::Chairman)
+                }
+                PlaybackAuthority::Recovery => authority_correction(Reason::Recovery),
+                PlaybackAuthority::Operator => match active.target_origin {
+                    TargetOrigin::LocalObservation => PlaybackCorrection {
+                        apply: false,
+                        target: desired,
+                        reason: Reason::LocalObservation,
+                        intent_seq: active.intent_seq,
+                    },
+                    TargetOrigin::AgentTelemetry => {
+                        let accepted = active.local_engine_phase
+                            != crate::application::playback::PlaybackPhase::Active
+                            && active.operator_observed.is_none();
+                        PlaybackCorrection {
+                            apply: accepted,
+                            target: desired,
+                            reason: if accepted {
+                                Reason::AgentTelemetryAccepted
+                            } else {
+                                Reason::AgentTelemetryStale
+                            },
+                            intent_seq: active.intent_seq,
+                        }
+                    }
+                    TargetOrigin::Chairman => authority_correction(Reason::Chairman),
+                    TargetOrigin::Recovery => authority_correction(Reason::Recovery),
+                    TargetOrigin::Synchronization => {
+                        authority_correction(Reason::Synchronization)
+                    }
+                    TargetOrigin::OperatorCommand => {
+                        let apply = match (
+                            active.target_changed_at,
+                            active.operator_observed_at,
+                        ) {
+                            (_, None) => true,
+                            (None, Some(_)) => false,
+                            (Some(target_at), Some(observed_at)) => target_at > observed_at,
+                        };
+                        PlaybackCorrection {
+                            apply,
+                            target: desired,
+                            reason: if apply {
+                                Reason::OperatorCommandNewer
+                            } else {
+                                Reason::OperatorCommandObsolete
+                            },
+                            intent_seq: active.intent_seq,
+                        }
+                    }
+                },
+            }
+        };
         PlaybackSnapshot {
             group_id: active.group_id,
             material_sha256: active.material.sha256.clone(),
@@ -1093,6 +1156,7 @@ impl ShowCoordinator {
             authority,
             authority_epoch: self.authority_epoch,
             target_origin: active.target_origin,
+            correction,
             desired,
             target_changed_at: active.target_changed_at,
             operator_observed: active.operator_observed,
