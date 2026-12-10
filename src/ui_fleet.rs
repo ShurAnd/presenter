@@ -2593,10 +2593,12 @@ impl App {
         &mut self,
         scene: &crate::application::scene::SceneSnapshot,
     ) {
-        self.stage.screen = scene.local_screen;
-        self.stage.timer.apply_info(&scene.local_timer);
         if self.ui.scene_revision != scene.revision {
             self.ui.scene_revision = scene.revision;
+            self.stage.screen = scene.local_screen;
+            // Adapter принимает базу/состояние только при новом revision.
+            // Иначе running timer терял бы накопленное время каждый кадр.
+            self.stage.timer.apply_info(&scene.local_timer);
             let message = if scene.message.is_empty() {
                 scene.summary.clone()
             } else {
