@@ -12,6 +12,9 @@ fn srv(name: &str, port: &str) -> SavedServer {
     SavedServer { name: name.into(), ip: "10.0.0.1".into(), port: port.into(), password: "p".into() }
 }
 
+#[path = "tests/application.rs"]
 mod application;
+#[path = "tests/legacy_e2e.rs"]
 mod legacy_e2e;
+#[path = "tests/storage.rs"]
 mod storage;

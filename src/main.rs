@@ -21,6 +21,7 @@ pub(crate) use network::net;
 mod platform;
 pub(crate) use platform::windows::{display, watchdog};
 #[cfg(feature = "stage761-test-driver")]
+#[path = "test_support/stage761_test_driver.rs"]
 mod stage761_test_driver;
 mod storage;
 pub(crate) use storage::{config, preview_temp, profile};
@@ -1798,6 +1799,8 @@ impl eframe::App for App {
 }
 
 #[cfg(test)]
+#[path = "test_support/tests.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "test_support/regression_tests.rs"]
 mod regression_tests;

@@ -18,6 +18,9 @@ fn level(rows: &[health::Row], name: &str) -> health::Level {
     rows.iter().find(|r| r.name == name).unwrap().level
 }
 
+#[path = "regression_tests/application.rs"]
 mod application;
+#[path = "regression_tests/media.rs"]
 mod media;
+#[path = "regression_tests/storage.rs"]
 mod storage;
