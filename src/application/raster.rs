@@ -24,6 +24,10 @@ pub(crate) struct RasterSnapshot {
     pub(crate) priority: RasterPriority,
     /// Адресные Agent, которым нужны Raster-слайды текущей группы.
     pub(crate) target_agents: Vec<String>,
+    /// `true` — историческая фоновая подготовка для всех совместимых Agent
+    /// (нет активной Raster-группы). `false` — использовать только
+    /// `target_agents`, даже если список пуст.
+    pub(crate) all_agents: bool,
     pub(crate) prepare_generation: u64,
     /// Материал явного запроса подготовки (кнопка/офлайн-экспорт).
     pub(crate) prepare_item: Option<u64>,
@@ -191,11 +195,13 @@ impl RasterService {
                     .collect()
             })
             .unwrap_or_default();
+        let all_agents = !active_need;
         let changed = self.snapshot.active_need != active_need
             || self.snapshot.item_id != item_id
             || self.snapshot.priority != priority
             || self.snapshot.prepare_generation != explicit_generation
             || self.snapshot.recovery_target != recovery_target
+            || self.snapshot.all_agents != all_agents
             || self.snapshot.target_agents != target_agents;
         if changed {
             self.generation = self.generation.wrapping_add(1).max(1);
@@ -208,6 +214,7 @@ impl RasterService {
             item_id,
             priority,
             target_agents,
+            all_agents,
             prepare_generation: explicit_generation,
             prepare_item: explicit_item.map(|(id, _)| id),
             recovery_target,

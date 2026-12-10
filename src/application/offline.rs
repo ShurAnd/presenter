@@ -70,6 +70,8 @@ pub(crate) struct OfflineExportSnapshot {
     pub(crate) warnings: Vec<String>,
     pub(crate) error: Option<String>,
     pub(crate) shutdown_cancelled_before_start: bool,
+    pub(crate) cancel_requested: bool,
+    pub(crate) cancelled_before_start: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -140,8 +142,14 @@ impl OfflineExportService {
             state,
             OfflineExportState::Planned | OfflineExportState::Running
         ) {
+            self.snapshot.cancel_requested = true;
             self.snapshot.state = OfflineExportState::Cancelled;
-            self.snapshot.shutdown_cancelled_before_start = true;
+            // Для уже выполняющегося ZIP worker shutdown лишь запрашивает
+            // отмену; доказательством завершения это не является.
+            if state == OfflineExportState::Planned {
+                self.snapshot.shutdown_cancelled_before_start = true;
+                self.snapshot.cancelled_before_start = true;
+            }
             self.dirty = true;
         }
         self.snapshot.state
@@ -159,9 +167,22 @@ impl OfflineExportService {
                 include_original,
                 include_raster,
             } => {
+                if matches!(
+                    self.snapshot.state,
+                    OfflineExportState::Planned | OfflineExportState::Running
+                ) {
+                    self.snapshot.error =
+                        Some("предыдущий экспорт ещё не завершён".into());
+                    self.dirty = true;
+                    return;
+                }
                 self.snapshot.error = None;
                 self.snapshot.summary = None;
                 self.snapshot.progress = None;
+                self.snapshot.plan = None;
+                self.snapshot.cancel_requested = false;
+                self.snapshot.cancelled_before_start = false;
+                self.snapshot.shutdown_cancelled_before_start = false;
                 if include_raster && !include_original {
                     self.snapshot.state = OfflineExportState::Failed;
                     self.snapshot.error =
@@ -249,7 +270,10 @@ impl OfflineExportService {
                 self.analysis.insert(item_id, (external, pending));
             }
             OfflineExportCommand::Started { generation } => {
-                if generation == self.snapshot.generation {
+                if generation == self.snapshot.generation
+                    && self.snapshot.state == OfflineExportState::Planned
+                    && !self.snapshot.cancel_requested
+                {
                     self.snapshot.state = OfflineExportState::Running;
                     self.snapshot.revision = self.snapshot.revision.saturating_add(1);
                     self.dirty = true;
@@ -263,7 +287,15 @@ impl OfflineExportService {
                 bytes,
                 message,
             } => {
-                if generation == self.snapshot.generation {
+                if generation == self.snapshot.generation
+                    && !self.snapshot.cancel_requested
+                    && !matches!(
+                        self.snapshot.state,
+                        OfflineExportState::Done
+                            | OfflineExportState::Failed
+                            | OfflineExportState::Cancelled
+                    )
+                {
                     self.snapshot.progress = Some(OfflineExportProgress {
                         phase,
                         done,
@@ -280,8 +312,17 @@ impl OfflineExportService {
                 if generation != self.snapshot.generation {
                     return;
                 }
+                if matches!(
+                    self.snapshot.state,
+                    OfflineExportState::Done | OfflineExportState::Failed
+                ) {
+                    // Duplicate/late terminal result не переписывает исход.
+                    return;
+                }
                 match result {
                     Ok(summary) => {
+                        // Успешный файл мог быть завершён до применения Cancel;
+                        // это подтверждённый Done, а не отмена.
                         self.snapshot.summary = Some(OfflineExportSummary {
                             path: summary.path,
                             bytes: summary.bytes,
@@ -294,7 +335,9 @@ impl OfflineExportService {
                         self.snapshot.error = None;
                     }
                     Err(error) => {
-                        self.snapshot.state = OfflineExportState::Failed;
+                        if !self.snapshot.cancel_requested {
+                            self.snapshot.state = OfflineExportState::Failed;
+                        }
                         self.snapshot.error = Some(error);
                     }
                 }
@@ -302,9 +345,17 @@ impl OfflineExportService {
                 self.dirty = true;
             }
             OfflineExportCommand::Cancel { generation } => {
-                if generation.is_none_or(|generation| generation == self.snapshot.generation) {
+                if generation.is_none_or(|generation| generation == self.snapshot.generation)
+                    && !matches!(
+                        self.snapshot.state,
+                        OfflineExportState::Done | OfflineExportState::Failed
+                    )
+                {
+                    self.snapshot.cancel_requested = true;
+                    if self.snapshot.state == OfflineExportState::Planned {
+                        self.snapshot.cancelled_before_start = true;
+                    }
                     self.snapshot.state = OfflineExportState::Cancelled;
-                    self.snapshot.shutdown_cancelled_before_start = true;
                     self.snapshot.revision = self.snapshot.revision.saturating_add(1);
                     self.dirty = true;
                 }

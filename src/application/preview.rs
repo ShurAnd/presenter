@@ -95,7 +95,9 @@ pub(crate) enum PreviewCommand {
     },
     /// Наблюдение фактической позиции standalone-показа.
     ObserveLocalSlide {
+        item_id: u64,
         sha256: String,
+        engine_generation: u64,
         slide: u32,
     },
     /// Ошибка платформенного preview для конкретного поколения.
@@ -108,13 +110,13 @@ pub(crate) enum PreviewCommand {
 pub(crate) struct PreviewService {
     selected: Option<u64>,
     cache: BTreeMap<u64, (String, u32)>,
-    local_slide: Option<(String, u32)>,
+    local_slide: Option<(u64, String, u64, u32)>,
     error: Option<String>,
     generation: u64,
     snapshot: PreviewSnapshot,
     last_selected: Option<u64>,
     last_cache: BTreeMap<u64, (String, u32)>,
-    last_local_slide: Option<(String, u32)>,
+    last_local_slide: Option<(u64, String, u64, u32)>,
     dirty: bool,
 }
 
@@ -174,9 +176,26 @@ impl PreviewService {
                 self.cache.insert(item_id, (sha256, expected));
                 self.dirty = true;
             }
-            PreviewCommand::ObserveLocalSlide { sha256, slide } => {
-                self.local_slide = Some((sha256, slide.max(1)));
-                self.dirty = true;
+            PreviewCommand::ObserveLocalSlide {
+                item_id,
+                sha256,
+                engine_generation,
+                slide,
+            } => {
+                let accept = self.local_slide.as_ref().is_none_or(
+                    |(current_item, _, current_engine, _)| {
+                        *current_item != item_id || engine_generation >= *current_engine
+                    },
+                );
+                if accept {
+                    self.local_slide = Some((
+                        item_id,
+                        sha256.to_ascii_lowercase(),
+                        engine_generation,
+                        slide.max(1),
+                    ));
+                    self.dirty = true;
+                }
             }
             PreviewCommand::ReportError {
                 generation,
@@ -288,8 +307,12 @@ impl PreviewService {
             } else {
                 self.local_slide
                     .as_ref()
-                    .filter(|(sha, _)| sha.eq_ignore_ascii_case(&playback.material_sha256))
-                    .map(|(_, slide)| *slide)
+                    .filter(|(item_id, sha, engine, _)| {
+                        material.is_some_and(|material| material.id == *item_id)
+                            && sha.eq_ignore_ascii_case(&playback.material_sha256)
+                            && *engine == playback.generation.0
+                    })
+                    .map(|(_, _, _, slide)| *slide)
                     .or(Some(1))
             };
             next.cache_ready = material
@@ -313,14 +336,17 @@ impl PreviewService {
                 } else {
                     self.local_slide
                         .as_ref()
-                        .filter(|(sha, _)| {
-                            !sha.is_empty()
+                        .filter(|(item_id, sha, engine, _)| {
+                            *item_id == id
+                                && !sha.is_empty()
                                 && material
                                     .sha256
                                     .as_deref()
                                     .is_some_and(|current| current.eq_ignore_ascii_case(sha))
+                                && (!playback.standalone
+                                    || *engine == playback.generation.0)
                         })
-                        .map(|(_, slide)| *slide)
+                        .map(|(_, _, _, slide)| *slide)
                 };
                 next.cache_ready = self
                     .cache

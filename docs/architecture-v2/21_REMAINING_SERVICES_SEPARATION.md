@@ -343,3 +343,48 @@ decoder, TextureHandle/viewport, PNG/JPEG export, ZIP worker и Vinteo.
 
 Физическая приёмка COM/PDFium/PNG/GPU не заявляется.
 
+## 15. Пакет №5.6.5 — исправления Offline/Preview/Raster/Sync
+
+Исправлены конкретные замечания №5.6.4:
+
+- Offline Export Pending: CommandId и точное намерение сохраняются в
+  `pending_offline_export`; запуск worker'а продолжается только по Accepted
+  этого CommandId. Rejected/Cancelled не запускают ZIP.
+- Offline Cancel направляется `OfflineExportService`; Cancel адресован
+  generation. Cancel до запуска фиксирует `cancelled_before_start`, Cancel
+  работающего worker'а лишь запрашивает отмену. Поздние Started/Progress не
+  возвращают Cancelled в Running; duplicate/late Finished не переписывает
+  Done/Failed. Второй Export не перезаписывает активный lifecycle; неуспешная
+  валидация очищает старый план. Shutdown не объявляет выполняющийся export
+  отменённым до старта.
+- Preview ObserveLocalSlide привязан к MaterialId, SHA-256 и EngineGeneration;
+  позднее наблюдение старой generation не меняет target. GUI отмечает
+  наблюдение доставленным только после Accepted, а не после Busy/Rejected.
+- Raster Cancel вызывается при удалении материала и отмене offline export;
+  `all_agents` явно различает фоновую подготовку для всех совместимых Agent и
+  адресный набор (включая пустой — никто).
+- Sync Start запрещён при StopPending/Unconfirmed; Stop во время Pending
+  Start обрабатывается очередью команд и последующим Stop.
+
+Vinteo, Background/Timer/Clock/BlackScreen в этом проходе **не перенесены**.
+Точная граница и техническая причина:
+
+- `src/vinteo/mod.rs` (`impl App`, ~473–1322) и `ui_vinteo.rs` используют
+  `App.vinteo: VinteoState` в 828 местах; форма, пароль, favorites и визуальные
+  поля не отделены от worker/handle/events. Для корректного переноса требуется
+  разделить `VinteoCore` и `VinteoView` и перевести все production-методы на
+  команды; это выходит за минимальный объём текущего прохода и не начато без
+  отдельного согласования.
+- Scene/Background/Timer/Clock/BlackScreen принадлежат GUI `RemoteScene`/
+  `ui_fleet` и Fleet-командам (`SceneKind`, `SceneTimer`), а не Application
+  Runtime. Перенос требует нового SceneService и согласования с сетевым
+  dispatch; существующий ShowCoordinator не владеет scene state.
+
+Эти пункты остаются для №5.7/отдельного согласованного пакета; физическая
+приёмка Vinteo не выполнялась. Метрики №5.6.5: Rust-файлов 189, строк 144 892,
+application 26 файлов / 17 764 строки, тестовых строк 19 168, полей `App` 67.
+
+Финальный debug probe:
+`APPLICATION_PROBE OK instance=117760797115744257 revision=274 commands=193 deadlines=337 snapshots=274 cancelled=256 state_removed=true`.
+
+

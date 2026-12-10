@@ -5,6 +5,17 @@
 //! единственным источником целевого слайда, участников и синхронизации.
 
 use super::*;
+
+/// Команда OfflineExport, ожидающая подтверждения Runtime. Хранит точное
+/// намерение, чтобы поздний Accepted не запустил чужой/последний план.
+pub(crate) struct PendingOfflineExport {
+    pub(crate) command: crate::application::commands::CommandId,
+    pub(crate) destination: PathBuf,
+    pub(crate) selected: Vec<u64>,
+    pub(crate) include_original: bool,
+    pub(crate) include_raster: bool,
+}
+
 use crate::fleet::offline;
 use crate::fleet::protocol::{
     PresentationFocus, PresentationPhase, VideoControl, VideoPhase, VideoStatus,
@@ -2394,7 +2405,10 @@ impl App {
     }
 
     fn offline_export_start(&mut self, destination: PathBuf) {
-        if self.offline.job.is_some() || self.offline.pending.is_some() {
+        if self.offline.job.is_some()
+            || self.offline.pending.is_some()
+            || self.pending_offline_export.is_some()
+        {
             self.offline.error = Some("экспорт уже выполняется".into());
             return;
         }
@@ -2406,35 +2420,60 @@ impl App {
         match self.application.submit(
             crate::application::commands::AppCommand::OfflineExport(
                 crate::application::offline::OfflineExportCommand::Export {
-                    destination,
-                    selected,
+                    destination: destination.clone(),
+                    selected: selected.clone(),
                     include_original: self.offline.include_original,
                     include_raster: self.offline.include_raster,
                 },
             ),
         ) {
-            crate::application::commands::CommandReply::Accepted { .. } => {}
-            crate::application::commands::CommandReply::Rejected(error) => {
-                self.offline.error = Some(error.message);
-                return;
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.offline_export_continue(None);
             }
-            crate::application::commands::CommandReply::Pending { .. } => {
+            crate::application::commands::CommandReply::Pending { command } => {
+                self.pending_offline_export = Some(PendingOfflineExport {
+                    command,
+                    destination,
+                    selected,
+                    include_original: self.offline.include_original,
+                    include_raster: self.offline.include_raster,
+                });
                 self.offline.status =
                     "Экспорт принят; ожидается подтверждение прикладного runtime".into();
-                return;
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.offline.status = "Экспорт отменён shutdown".into();
+            }
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.offline.error = Some(error.message);
             }
             other => {
                 self.offline.error = Some(format!("Экспорт: неожиданный ответ {other:?}"));
-                return;
             }
         }
+    }
+
+    /// Продолжить экспорт только по плану точного принятого намерения.
+    fn offline_export_continue(&mut self, expected: Option<&PendingOfflineExport>) {
         let snapshot = self.application.snapshot().offline_export.clone();
-        let Some(plan) = snapshot.plan else {
+        if snapshot.state != crate::application::offline::OfflineExportState::Planned {
             self.offline.error = snapshot
                 .error
                 .or_else(|| Some("прикладной runtime не сформировал план экспорта".into()));
             return;
+        }
+        let Some(plan) = snapshot.plan else {
+            self.offline.error =
+                Some("прикладной runtime не сформировал план экспорта".into());
+            return;
         };
+        if let Some(expected) = expected {
+            if plan.destination != expected.destination {
+                self.offline.error =
+                    Some("поздний Accepted относится к другому экспорту".into());
+                return;
+            }
+        }
         self.offline_export_generation = plan.generation;
         self.offline.warnings = plan.warnings.clone();
         let materials: Vec<offline::ExportMaterial> = plan
@@ -2481,6 +2520,52 @@ impl App {
                 ),
             );
         }
+    }
+
+    fn offline_export_pending_tick(&mut self) {
+        let Some(pending) = self.pending_offline_export.take() else {
+            return;
+        };
+        match self.application.command_result(pending.command) {
+            Some(crate::application::commands::CommandReply::Accepted { .. }) => {
+                self.offline_export_continue(Some(&pending));
+            }
+            Some(crate::application::commands::CommandReply::Rejected(error)) => {
+                self.offline.error = Some(format!("Экспорт отклонён: {}", error.message));
+            }
+            Some(crate::application::commands::CommandReply::Cancelled { .. }) => {
+                self.offline.status = "Экспорт отменён shutdown".into();
+            }
+            Some(_) | None => {
+                self.pending_offline_export = Some(pending);
+            }
+        }
+    }
+
+    pub(crate) fn offline_export_cancel(&mut self) {
+        if let Some(pending) = self.pending_offline_export.take() {
+            self.application.cancel_command(pending.command);
+        }
+        let had_raster = self
+            .offline
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.raster_ids.is_empty());
+        self.offline.cancel();
+        if had_raster {
+            let _ = self.application.submit(
+                crate::application::commands::AppCommand::Raster(
+                    crate::application::raster::RasterCommand::Cancel,
+                ),
+            );
+        }
+        let _ = self.application.submit(
+            crate::application::commands::AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Cancel {
+                    generation: Some(self.offline_export_generation),
+                },
+            ),
+        );
     }
     pub(crate) fn offline_export_window(&mut self, ctx: &egui::Context) {
         if !self.offline.dialog {
@@ -2629,6 +2714,7 @@ impl App {
     }
 
     pub(crate) fn offline_export_tick(&mut self, ctx: &egui::Context) {
+        self.offline_export_pending_tick();
         let mut finished = None;
         let mut progress = None;
         if let Some(job) = &self.offline.job {
@@ -2841,7 +2927,7 @@ impl App {
                 ui.label(RichText::new(text).size(10.5).color(ui_muted()))
                     .on_hover_text(hint);
                 if ui.add(cbutton("Отменить экспорт", GRAY)).clicked() {
-                    self.offline.cancel();
+                    self.offline_export_cancel();
                 }
             });
         }

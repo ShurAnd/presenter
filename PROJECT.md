@@ -231,6 +231,11 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   Vinteo и оставшиеся службы — №5.6.5; блокеры:
   `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. Физическая
   приёмка — №5.7.
+- Пакет №5.6.5 исправил Offline Export Pending/Cancel и late terminal states,
+  Preview EngineGeneration, Raster Selective Sync targets/Cancel и Sync Start
+  после неподтверждённой остановки. Vinteo и
+  Background/Timer/Clock/BlackScreen остаются GUI/platform; точные блокеры —
+  в документе 21. Физическая приёмка — №5.7.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

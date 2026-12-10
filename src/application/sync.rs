@@ -217,6 +217,12 @@ impl SyncService {
         if self.stop_rx.is_some() && self.lifecycle != SyncLifecycle::ConfirmedStopped {
             return Err("предыдущий sync worker ещё не подтвердил остановку".into());
         }
+        if matches!(
+            self.lifecycle,
+            SyncLifecycle::StopPending | SyncLifecycle::Unconfirmed
+        ) {
+            return Err("предыдущий sync worker имеет неподтверждённую остановку".into());
+        }
         let handle = sync::Handle::start_with_limits(self.wake.clone(), max_parallel, rate_mbit);
         let sender = handle.sender();
         match self.port.lock() {

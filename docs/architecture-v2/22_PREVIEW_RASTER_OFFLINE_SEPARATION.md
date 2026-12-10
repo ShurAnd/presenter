@@ -101,3 +101,18 @@ terminal/shutdown состояния. Платформенный COM/PDFium/PNG 
 application 23→26 файлов и 15 822→17 574 строк, полей `App` 61→66,
 GUI-dependent Preview/Raster target decisions 1/1→0/0, GUI-owned Offline
 lifecycle 2→0 (worker execution остаётся adapter'ом).
+
+## 6. Уточнения №5.6.5
+
+- Pending Offline Export хранит CommandId и точное намерение; worker
+  запускается только по Accepted этого CommandId. Rejected/Cancelled не
+  запускают ZIP.
+- Cancel адресован generation; Cancel до запуска не запускает worker, поздний
+  Started/Progress не возвращает Cancelled в Running, duplicate Finished не
+  переписывает terminal outcome.
+- Preview local slide наблюдение содержит MaterialId, SHA и EngineGeneration;
+  старая generation игнорируется, Busy/Rejected не считается доставкой.
+- Raster `all_agents` отличает фоновую подготовку для всех совместимых Agent
+  от адресного (включая пустой) набора; Cancel вызывается при удалении
+  материала и отмене offline export.
+

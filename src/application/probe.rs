@@ -1437,7 +1437,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         // Standalone playback учитывается при отсутствии Fleet-группы.
         preview.handle(PreviewCommand::ObserveLocalSlide {
+            item_id: 1,
             sha256: a.sha256.clone().unwrap(),
+            engine_generation: 5,
             slide: 3,
         });
         let playback = PlaybackLifecycleSnapshot {
@@ -1458,6 +1460,16 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 preview.snapshot().mode.label(),
                 preview.snapshot().target_slide
             ));
+        }
+        preview.handle(PreviewCommand::ObserveLocalSlide {
+            item_id: 1,
+            sha256: a.sha256.clone().unwrap(),
+            engine_generation: 4,
+            slide: 2,
+        });
+        preview.update(&materials, &ShowSnapshot::default(), &playback);
+        if preview.snapshot().target_slide != Some(3) {
+            return Err("позднее наблюдение старой engine generation изменило preview".into());
         }
         let old_generation = preview.snapshot().generation;
         preview.handle(PreviewCommand::SelectMaterial(Some(2)));
@@ -3754,6 +3766,26 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     lost.release_confirmed
                 ));
             }
+            // Start после StopPending/Unconfirmed не должен создавать второй
+            // worker, пока предыдущий не подтвердил остановку.
+            let port = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let mut pending = crate::application::sync::SyncService::new(
+                port,
+                std::sync::Arc::new(|| {}),
+                0,
+            );
+            pending
+                .start(1, 0)
+                .map_err(|error| format!("pending sync start: {error}"))?;
+            pending.stop();
+            if pending.start(1, 0).is_ok() {
+                return Err("Start после StopPending создал второй worker".into());
+            }
+            pending.diagnostic_stop_unconfirmed();
+            if pending.start(1, 0).is_ok() {
+                return Err("Start после Unconfirmed создал второй worker".into());
+            }
+            let _ = pending.shutdown();
         }
         // Offline export/import: production archive code с маленькими реальными
         // файлами; application service владеет планом/состоянием.
@@ -3855,6 +3887,34 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     export_state.error
                 ));
             }
+            // Duplicate Finished не переписывает уже подтверждённый Done.
+            let done_generation = export_state.generation;
+            let _ = handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Finished {
+                    generation: done_generation,
+                    result: Err("duplicate finished".into()),
+                },
+            ));
+            if handle.snapshot().offline_export.state
+                != crate::application::offline::OfflineExportState::Done
+            {
+                return Err("duplicate Finished переписал Done".into());
+            }
+            // Неуспешная валидация нового запроса не оставляет старый план.
+            let _ = handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Export {
+                    destination: dir.join("probe-invalid.presentatorpack"),
+                    selected: selected.clone(),
+                    include_original: false,
+                    include_raster: true,
+                },
+            ));
+            let invalid = handle.snapshot().offline_export.clone();
+            if invalid.state != crate::application::offline::OfflineExportState::Failed
+                || invalid.plan.is_some()
+            {
+                return Err("неуспешный export сохранил старый план".into());
+            }
             // Raster plan и Cancel: PNG export здесь не исполняется headless.
             match handle.submit(AppCommand::OfflineExport(
                 crate::application::offline::OfflineExportCommand::Export {
@@ -3875,6 +3935,21 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 return Err("Raster export plan не содержит выбранный PowerPoint".into());
             }
             let generation = raster_plan.as_ref().map(|plan| plan.generation).unwrap_or(0);
+            // Второй Export не перезаписывает активный план.
+            let _ = handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Export {
+                    destination: dir.join("probe-second.presentatorpack"),
+                    selected: selected.clone(),
+                    include_original: true,
+                    include_raster: false,
+                },
+            ));
+            let active_plan = handle.snapshot().offline_export.clone();
+            if active_plan.state != crate::application::offline::OfflineExportState::Planned
+                || active_plan.plan.as_ref().map(|plan| plan.generation) != Some(generation)
+            {
+                return Err("второй Export перезаписал активный lifecycle".into());
+            }
             let _ = handle.submit(AppCommand::OfflineExport(
                 crate::application::offline::OfflineExportCommand::Cancel {
                     generation: Some(generation),
@@ -3884,6 +3959,31 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 != crate::application::offline::OfflineExportState::Cancelled
             {
                 return Err("Raster export cancel не отражён application snapshot".into());
+            }
+            // Поздний Started/Progress не возвращает Cancelled в Running.
+            let _ = handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Started {
+                    generation,
+                },
+            ));
+            let _ = handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Progress {
+                    generation,
+                    phase: "late".into(),
+                    done: 1,
+                    total: 2,
+                    bytes: 1,
+                    message: "late".into(),
+                },
+            ));
+            let after_late = handle.snapshot().offline_export.clone();
+            if after_late.state != crate::application::offline::OfflineExportState::Cancelled
+                || !after_late.cancelled_before_start
+            {
+                return Err(format!(
+                    "поздний Started/Progress восстановил Cancelled: state={:?} before_start={}",
+                    after_late.state, after_late.cancelled_before_start
+                ));
             }
 
             // Agent import через существующий SharedCache и production ZIP

@@ -1110,11 +1110,13 @@ struct App {
     preview_selected: Option<u64>,
     /// Последнее отправленное наблюдение thumbnail cache / standalone slide.
     preview_cache_reported: Option<(u64, String, u32)>,
-    preview_slide_reported: Option<(String, u32)>,
+    preview_slide_reported: Option<(u64, String, u64, u32)>,
     raster_prepare_generation_reported: u64,
     /// Поколение application-owned offline export, к которому относятся
     /// progress/finished от платформенного worker'а.
     offline_export_generation: u64,
+    /// OfflineExport, ожидающий подтверждения CommandId.
+    pending_offline_export: Option<ui_operator::PendingOfflineExport>,
     /// Лабораторный автовыбор уже сработал: «Сбросить» не запускает его снова.
     preview_lab_auto: bool,
     /// Номер запроса хеширования — поздние результаты отбрасываются.
@@ -1490,6 +1492,7 @@ impl App {
             preview_slide_reported: None,
             raster_prepare_generation_reported: 0,
             offline_export_generation: 0,
+            pending_offline_export: None,
             preview_lab_auto: false,
             preview_hash_seq: 0,
             preview_cache_error,
@@ -1656,9 +1659,8 @@ impl App {
         if let Some(done) = self.pdf_preview.stop_async() {
             barrier.add_done("PreviewPdfRenderer", done);
         }
-        self.offline.pending = None;
+        self.offline_export_cancel();
         if let Some(job) = &self.offline.job {
-            job.cancel.store(true, Ordering::SeqCst);
             barrier.add_flag("OfflineExport", job.done.clone());
         }
 
@@ -1764,7 +1766,7 @@ impl App {
         if let Some(job) = &self.offline.job {
             job.cancel.store(true, Ordering::SeqCst);
         }
-        self.offline.pending = None;
+        self.offline_export_cancel();
         self.fleet_recovery_flush();
         self.close_show();
         self.act(Cmd::AudioStop);

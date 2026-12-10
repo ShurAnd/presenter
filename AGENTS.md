@@ -55,7 +55,14 @@
   `docs/architecture-v2/17_APPLICATION_SEPARATION.md`,
   `docs/architecture-v2/18_FLEET_SHOW_SEPARATION.md`,
   `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`,
-  `docs/architecture-v2/22_PREVIEW_RASTER_OFFLINE_SEPARATION.md`.
+- Пакет №5.6.5 исправил Offline Pending/Cancel, late Started/Progress/
+  Finished, Preview EngineGeneration и Raster Selective Sync targets/Cancel,
+  Sync Start после неподтверждённой остановки. Vinteo и
+  Background/Timer/Clock/BlackScreen остаются GUI/platform и требуют
+  отдельного согласованного переноса; точные блокеры:
+  `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. Физическая
+  приёмка — №5.7; пакет №6 и Workspace/Tauri/React не начинать. Roadmap:
+  `docs/architecture-v2/11_ROADMAP.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.

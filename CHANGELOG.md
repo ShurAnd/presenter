@@ -6,6 +6,23 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5.6.5 — исправления Offline, Preview, Raster, Sync
+
+- Offline Export Pending сохраняет CommandId и точное намерение; Rejected/
+  Cancelled не запускают ZIP. Cancel адресован generation; поздние Started/
+  Progress не возвращают Cancelled в Running, duplicate Finished не
+  переписывает terminal outcome; второй Export не перезаписывает lifecycle.
+- Preview ObserveLocalSlide привязан к MaterialId/SHA/EngineGeneration;
+  Busy/Rejected не считается доставкой.
+- Raster Cancel вызывается при удалении материала/отмене offline export;
+  `all_agents` отличает фоновую подготовку для всех от адресного набора.
+- Sync Start запрещён после StopPending/Unconfirmed.
+- Vinteo и Background/Timer/Clock/BlackScreen не перенесены; блокеры — в
+  `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`.
+- `cargo check`, all-targets, feature `stage761-test-driver`, probe,
+  `scan_ui_symbols.py`, `git diff --check` PASS. Тесты, Clippy, audit, Fleet
+  Lab, Vinteo smoke и Release не запускались.
+
 ### Пакет №5.6.4 — Preview, Raster и Offline ownership
 
 - `PreviewService` владеет активным target, выбором строки, generation,

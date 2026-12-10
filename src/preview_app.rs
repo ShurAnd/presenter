@@ -39,33 +39,71 @@ impl App {
         }
         if let Some(report) = cache_report {
             if self.preview_cache_reported.as_ref() != Some(&report) {
-                self.preview_cache_reported = Some(report.clone());
-                let _ = self.application.submit(
+                let reply = self.application.submit(
                     crate::application::commands::AppCommand::Preview(
                         crate::application::preview::PreviewCommand::ObserveCache {
                             item_id: report.0,
-                            sha256: report.1,
+                            sha256: report.1.clone(),
                             expected: report.2,
                         },
                     ),
                 );
+                if matches!(
+                    reply,
+                    crate::application::commands::CommandReply::Accepted { .. }
+                ) {
+                    self.preview_cache_reported = Some(report);
+                }
             }
         }
         if let (Some(sha), Some(position)) = (
             self.operator_runtime_showing_material_sha(),
             self.operator_runtime_local_position(),
         ) {
-            let report = (sha.to_ascii_lowercase(), position.slide.max(1));
+            let Some(item_id) = self
+                .material_snapshot
+                .materials
+                .iter()
+                .find(|material| {
+                    material
+                        .sha256
+                        .as_deref()
+                        .is_some_and(|current| current.eq_ignore_ascii_case(&sha))
+                })
+                .map(|material| material.id)
+            else {
+                return;
+            };
+            let engine_generation = self
+                .application
+                .snapshot()
+                .show
+                .playback
+                .engine_generation
+                .0;
+            let report = (
+                item_id,
+                sha.to_ascii_lowercase(),
+                engine_generation,
+                position.slide.max(1),
+            );
             if self.preview_slide_reported.as_ref() != Some(&report) {
-                self.preview_slide_reported = Some(report.clone());
-                let _ = self.application.submit(
+                let reply = self.application.submit(
                     crate::application::commands::AppCommand::Preview(
                         crate::application::preview::PreviewCommand::ObserveLocalSlide {
-                            sha256: report.0,
-                            slide: report.1,
+                            item_id: report.0,
+                            sha256: report.1.clone(),
+                            engine_generation: report.2,
+                            slide: report.3,
                         },
                     ),
                 );
+                if matches!(
+                    reply,
+                    crate::application::commands::CommandReply::Accepted { .. }
+                ) {
+                    self.preview_slide_reported = Some(report);
+                }
             }
         }
     }
@@ -414,7 +452,8 @@ impl App {
         let raster = self.application.snapshot().raster.clone();
         let _raster_generation = raster.generation;
         self.raster.set_active_need(raster.active_need);
-        self.raster.set_target_agents(raster.target_agents.clone());
+        self.raster
+            .set_target_agents(raster.target_agents.clone(), raster.all_agents);
         if raster.prepare_generation != self.raster_prepare_generation_reported {
             if let Some(id) = raster.prepare_item {
                 self.raster.prepare_all_explicit(id);

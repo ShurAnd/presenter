@@ -146,8 +146,8 @@ impl RasterPreparation {
     /// будущее»; явная подготовка сохраняется.
     /// Прикладной Selective Sync: адресный набор Agent. Пустой список
     /// возвращает существующую семантику «все совместимые».
-    pub fn set_target_agents(&mut self, agents: Vec<String>) {
-        let next = if agents.is_empty() {
+    pub fn set_target_agents(&mut self, agents: Vec<String>, all_agents: bool) {
+        let next = if all_agents {
             None
         } else {
             Some(agents.into_iter().collect::<HashSet<_>>())

@@ -530,6 +530,14 @@ impl App {
                 ) {
                     return;
                 }
+                let raster = self.application.snapshot().raster.clone();
+                if raster.prepare_item == Some(id) || raster.item_id == Some(id) {
+                    let _ = self.application.submit(
+                        crate::application::commands::AppCommand::Raster(
+                            crate::application::raster::RasterCommand::Cancel,
+                        ),
+                    );
+                }
                 self.raster.remove_item(
                     id,
                     &mut self.preview,

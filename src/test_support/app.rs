@@ -207,6 +207,7 @@ pub(crate) fn test_app() -> App {
         preview_slide_reported: None,
         raster_prepare_generation_reported: 0,
         offline_export_generation: 0,
+        pending_offline_export: None,
         preview_lab_auto: false,
         preview_hash_seq: 0,
         preview_cache_error: None,

@@ -425,3 +425,17 @@ OfflineExportService и независимый OfflineImportService:
 TextureHandle/viewport и ZIP worker сохранены как adapter'ы. Физическая
 приёмка — №5.7. Следующий пакет — №5.6.5; №6 и Workspace/Tauri/React не
 начинать.
+
+
+## Пакет №5.6.5 — выполнен частично
+
+Исправлены замечания №5.6.4 по Offline Export Pending/Cancel, поздним
+Started/Progress/Finished, второму Export, Preview EngineGeneration и Raster
+Selective Sync targets/Cancel, а также Sync Start после неподтверждённой
+остановки.
+
+Vinteo, Background, Timer, Clock и BlackScreen **не перенесены**: VinteoState
+остаётся в `App` и используется UI в 828 местах; scene state принадлежит
+GUI `RemoteScene`/Fleet commands. Точные маршруты и блокеры — в
+[21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
+Физическая приёмка — №5.7.
