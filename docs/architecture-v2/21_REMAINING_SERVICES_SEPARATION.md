@@ -244,7 +244,7 @@ Application Runtime. Перенос только job poll в Runtime не дал
 
 Финальный debug probe №5.6.5B:
 
-`APPLICATION_PROBE OK instance=117761178898464769 revision=432 commands=251 deadlines=1079 snapshots=432 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=0 scene_locally_closed=0`
+`APPLICATION_PROBE OK instance=117761192837709825 revision=418 commands=251 deadlines=1081 snapshots=418 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=0 scene_locally_closed=0`
 
 Probe использует production Runtime и имитаторы внешних ресурсов; он не
 заменяет физическую приёмку COM/WSS/GPU/Vinteo. `MockApi` не является
@@ -435,6 +435,6 @@ Vinteo перенесён в №5.6.5A (см. раздел 5), сцены пок
 GUI `send_scene` — 0, GUI scene ticks — 0.
 
 Финальный debug probe:
-`APPLICATION_PROBE OK instance=117761178898464769 revision=432 commands=251 deadlines=1079 snapshots=432 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=0 scene_locally_closed=0`.
+`APPLICATION_PROBE OK instance=117761192837709825 revision=418 commands=251 deadlines=1081 snapshots=418 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=0 scene_locally_closed=0`.
 
 
