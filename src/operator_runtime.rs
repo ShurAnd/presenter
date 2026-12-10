@@ -3905,10 +3905,6 @@ impl App {
     /// 6.6.4: прямое действие в локальном операторском PowerPoint. Не строит
     /// цель по ClickIndex и не ждёт телеметрии. Возвращает false, если runtime
     /// отсутствует, не готов или показывает другой материал.
-    pub(crate) fn operator_runtime_native_action(&mut self, action: ppt::NavAction) -> bool {
-        self.operator_runtime_native_action_tracked(action, None)
-    }
-
     /// Прямое действие Native PowerPoint с привязкой к application effect.
     /// Terminal приходит по `NativeActionCompleted` с тем же request_id.
     pub(crate) fn operator_runtime_native_action_tracked(

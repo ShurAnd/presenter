@@ -493,7 +493,6 @@ impl PptxAnalysisBook {
 
 impl App {
     pub(crate) fn pptx_analysis_tick(&mut self) {
-        let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
         let candidates: Vec<_> = self
             .session
             .items
@@ -508,11 +507,10 @@ impl App {
                 AnalysisCandidate {
                     item_id: item.id,
                     path: item.src.clone(),
-                    sha256: snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.materials.get(&format!("i:{}", item.id)))
-                        .and_then(|material| material.file.as_ref())
-                        .map(|file| file.sha256.clone()),
+                    sha256: self
+                        .material_snapshot
+                        .get(item.id)
+                        .and_then(|material| material.sha256.clone()),
                     fingerprint: preview_material_fingerprint(&item.src),
                     supported: matches!(extension.as_str(), "pptx" | "ppsx"),
                 }
@@ -534,18 +532,9 @@ impl App {
     ) {
         let current = self.session.items.iter().find(|item| item.id == request.item_id);
         let current_sha = self
-            .fleet
-            .controller
-            .sync
-            .as_ref()
-            .map(|sync| sync.snapshot())
-            .and_then(|snapshot| {
-                snapshot
-                    .materials
-                    .get(&format!("i:{}", request.item_id))
-                    .and_then(|material| material.file.clone())
-                    .map(|file| file.sha256)
-            });
+            .material_snapshot
+            .get(request.item_id)
+            .and_then(|material| material.sha256.clone());
         let valid = current.is_some_and(|item| {
             item.src == request.path
                 && preview_material_fingerprint(&item.src) == Some(request.fingerprint)

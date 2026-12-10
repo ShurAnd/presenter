@@ -3,7 +3,7 @@ use crate::fleet::raster::{
     RASTER_PROFILE_1920X1080,
 };
 use crate::fleet::sync::{
-    Handle as SyncHandle, RasterPriority, RasterSlideTransferState, RasterSource,
+    Snapshot as SyncSnapshot, RasterPriority, RasterSlideTransferState, RasterSource,
 };
 use crate::preview::{
     PreviewEngine, PreviewKey, PreviewPriority, PreviewState, RasterImageMetadata,
@@ -13,6 +13,26 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Порт платформенной подготовки Raster к application-owned sync worker.
+/// GUI-адаптер не владеет sync handle: он передаёт tasks существующему worker'у
+/// и читает его snapshot через Application Runtime.
+pub(crate) trait RasterSyncPort {
+    fn raster_snapshot(&self) -> SyncSnapshot;
+    fn set_raster_tasks(&self, sources: Vec<RasterSource>);
+}
+
+/// Существующий worker как порт: используется интеграционными тестами Raster.
+/// Production GUI передаёт ApplicationHandle, а не собственный handle.
+impl RasterSyncPort for crate::fleet::sync::Handle {
+    fn raster_snapshot(&self) -> SyncSnapshot {
+        self.snapshot()
+    }
+
+    fn set_raster_tasks(&self, sources: Vec<RasterSource>) {
+        self.set_raster_tasks(sources);
+    }
+}
 
 const MAX_PENDING_RASTER: usize = 12;
 
@@ -151,7 +171,7 @@ impl RasterPreparation {
         self.recovery_target = None;
     }
 
-    pub fn remove_item(&mut self, item_id: u64, preview: &mut PreviewEngine, sync: Option<&SyncHandle>) {
+    pub fn remove_item(&mut self, item_id: u64, preview: &mut PreviewEngine, sync: Option<&dyn RasterSyncPort>) {
         if self.prepare_all == Some(item_id) {
             self.prepare_all = None;
             self.prepare_all_explicit = false;
@@ -176,7 +196,7 @@ impl RasterPreparation {
         &mut self,
         item_id: Option<u64>,
         preview: &mut PreviewEngine,
-        sync: Option<&SyncHandle>,
+        sync: Option<&dyn RasterSyncPort>,
     ) {
         let material = preview.material().cloned();
         let sha = material.as_ref().map(|material| material.sha256.clone());
@@ -205,7 +225,7 @@ impl RasterPreparation {
         }
 
         let capable_agents = sync
-            .map(|sync| sync.snapshot().raster_capable_agents)
+            .map(|sync| sync.raster_snapshot().raster_capable_agents)
             .unwrap_or(0);
         let prepare_all = self.prepare_all.is_some() && self.prepare_all == item_id;
         let Some(total) = preview.total_slides() else {
@@ -362,9 +382,9 @@ impl RasterPreparation {
         &self,
         item_id: u64,
         preview: &PreviewEngine,
-        sync: Option<&SyncHandle>,
+        sync: Option<&dyn RasterSyncPort>,
     ) -> RasterReadiness {
-        let snapshot = sync.map(|sync| sync.snapshot());
+        let snapshot = sync.map(|sync| sync.raster_snapshot());
         let material_key = format!("i:{item_id}");
         let original_ready = snapshot.as_ref().is_some_and(|snapshot| {
             snapshot
@@ -459,7 +479,7 @@ impl RasterPreparation {
         agent_id: &str,
         slide: u32,
         preview: &PreviewEngine,
-        sync: Option<&SyncHandle>,
+        sync: Option<&dyn RasterSyncPort>,
     ) -> RasterSlideTransferState {
         let Some(key) = preview.raster_key(slide, RASTER_1920X1080_PNG) else {
             return RasterSlideTransferState::NotRequested;
@@ -474,7 +494,7 @@ impl RasterPreparation {
             };
         }
         sync.and_then(|sync| {
-            let snapshot = sync.snapshot();
+            let snapshot = sync.raster_snapshot();
             snapshot.raster_slide(&format!("i:{item_id}"), agent_id, slide).cloned()
         })
         .unwrap_or(RasterSlideTransferState::NotRequested)
@@ -614,7 +634,7 @@ impl RasterPreparation {
         ))
     }
 
-    fn publish(&mut self, mut sources: Vec<RasterSource>, sync: Option<&SyncHandle>) {
+    fn publish(&mut self, mut sources: Vec<RasterSource>, sync: Option<&dyn RasterSyncPort>) {
         sources.sort_by(|a, b| a.key.cmp(&b.key));
         if sources == self.published {
             return;
@@ -625,10 +645,10 @@ impl RasterPreparation {
         }
     }
 
-    fn cleanup_retired(&mut self, sync: Option<&SyncHandle>) {
+    fn cleanup_retired(&mut self, sync: Option<&dyn RasterSyncPort>) {
         let active: HashSet<PathBuf> = sync
             .map(|sync| {
-                sync.snapshot()
+                sync.raster_snapshot()
                     .raster
                     .values()
                     .flat_map(|status| status.agents.values())

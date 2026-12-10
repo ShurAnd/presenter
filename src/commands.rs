@@ -533,7 +533,7 @@ impl App {
                 self.raster.remove_item(
                     id,
                     &mut self.preview,
-                    self.fleet.controller.sync.as_ref(),
+                    Some(&self.application),
                 );
                 self.thumbnail_prep_remove_item(id, identity.as_deref());
                 self.delete_files(&item);
@@ -660,7 +660,7 @@ impl App {
                     self.raster.remove_item(
                         item.id,
                         &mut self.preview,
-                        self.fleet.controller.sync.as_ref(),
+                        Some(&self.application),
                     );
                     self.delete_files(&item);
                 }

@@ -6,7 +6,7 @@ impl App {
     /// Вкладка «Плеер»: режим и громкость, список треков, позиция и кнопки.
     pub(crate) fn player_panel(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
         let a = view.audio.clone();
-        let sync_view = self.fleet.controller.sync.as_ref().map(|h| h.snapshot());
+        let sync_view = self.application.sync_snapshot().snapshot;
         // Режим и громкость.
         ui.horizontal(|ui| {
             if ui.selectable_label(!a.list, "Один трек").on_hover_text("Сыграть трек и остановиться").clicked() && a.list {

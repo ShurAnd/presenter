@@ -184,7 +184,6 @@ pub(crate) fn test_app() -> App {
         operator_runtime: crate::operator_runtime::OperatorRuntime::default(),
         remote_scene: None,
         shutdown_begun: false,
-        fleet_last_materials: Vec::new(),
         preview,
         material_identity: crate::thumbnails::MaterialIdentityBook::default(),
         thumbnail_store: None,

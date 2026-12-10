@@ -123,6 +123,9 @@ pub(crate) struct ApplicationHandle {
     material_effects: Receiver<MaterialEffect>,
     cancelled_effects: super::effects::CancelledEffectSet,
     snapshot: Arc<RwLock<Arc<ApplicationSnapshot>>>,
+    /// Sender sync worker'а, созданного Application Runtime. GUI получает его
+    /// только для передачи в Controller server, не владея lifecycle.
+    sync_port: Arc<Mutex<Option<Sender<crate::fleet::sync::Input>>>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     done_rx: Receiver<()>,
@@ -166,11 +169,14 @@ impl ApplicationHandle {
         let done = Arc::new(AtomicBool::new(false));
         let journal = Arc::new(Mutex::new(CommandJournal::default()));
         let cancelled_effects = super::effects::new_cancelled_effect_set();
+        let sync_port = Arc::new(Mutex::new(None));
         let thread_snapshot = snapshot.clone();
         let thread_done = done.clone();
         let thread_stop = stop.clone();
         let thread_journal = journal.clone();
         let thread_cancelled_effects = cancelled_effects.clone();
+        let thread_sync_port = sync_port.clone();
+        let thread_wake = tx.clone();
         let join = thread::Builder::new()
             .name("application-runtime".into())
             .spawn(move || {
@@ -191,6 +197,8 @@ impl ApplicationHandle {
                     wake,
                     thread_journal,
                     thread_cancelled_effects,
+                    thread_sync_port,
+                    thread_wake,
                 );
             })
             .map_err(|error| {
@@ -213,6 +221,7 @@ impl ApplicationHandle {
             material_effects,
             cancelled_effects,
             snapshot,
+            sync_port,
             stop,
             done,
             done_rx,
@@ -356,6 +365,20 @@ impl ApplicationHandle {
         FleetWake { tx: self.tx.clone(), stop: self.stop.clone() }
     }
 
+    /// Sender существующего sync worker'а для Controller server. `None`, пока
+    /// Application Runtime не запустил синхронизацию. GUI не создаёт второй
+    /// handle и не владеет его lifecycle.
+    pub(crate) fn sync_sender(&self) -> Option<Sender<crate::fleet::sync::Input>> {
+        match self.sync_port.lock() {
+            Ok(port) => port.clone(),
+            Err(error) => error.into_inner().clone(),
+        }
+    }
+
+    pub(crate) fn sync_snapshot(&self) -> super::sync::SyncSnapshot {
+        self.snapshot().sync.clone()
+    }
+
     // (drain_fleet_events ниже)
 
     /// Забрать не более `limit` событий для legacy ShowCoordinator/панелей.
@@ -489,8 +512,37 @@ impl Drop for ApplicationHandle {
     }
 }
 
-fn read_snapshot(cell: &Arc<RwLock<Arc<ApplicationSnapshot>>>) -> Arc<ApplicationSnapshot> {
-    match cell.read() {
+/// Платформенная Raster-подготовка публикует производные PNG через
+/// существующий application-owned sync worker. Второй handle не создаётся.
+impl crate::raster::RasterSyncPort for ApplicationHandle {
+    fn raster_snapshot(&self) -> crate::fleet::sync::Snapshot {
+        self.sync_snapshot().snapshot.unwrap_or_default()
+    }
+
+    fn set_raster_tasks(&self, sources: Vec<crate::fleet::sync::RasterSource>) {
+        if let Some(sender) = self.sync_sender() {
+            let _ = sender.send(crate::fleet::sync::Input::SetRasterTasks(sources));
+        }
+    }
+}
+
+/// Прикладной desired set и наблюдения sync worker'а применяются в потоке
+/// runtime. GUI не публикует материалы и не вычисляет readiness.
+fn sync_tick(runtime: &mut RuntimeState) {
+    let now = Instant::now();
+    for command in runtime.sync.observe() {
+        let _ = runtime.materials.handle(command, now);
+    }
+    sync_refresh(runtime);
+}
+
+fn sync_refresh(runtime: &mut RuntimeState) {
+    runtime
+        .sync
+        .set_desired(runtime.materials.desired_sync_sources());
+}
+
+fn read_snapshot(cell: &Arc<RwLock<Arc<ApplicationSnapshot>>>) -> Arc<ApplicationSnapshot> {    match cell.read() {
         Ok(guard) => guard.clone(),
         Err(error) => error.into_inner().clone(),
     }
@@ -546,6 +598,7 @@ struct RuntimeState {
     show: ShowRuntime,
     playback: super::playback_runtime::PlaybackRuntime,
     audio: super::audio::AudioService,
+    sync: super::sync::SyncService,
     materials: MaterialRuntime,
     operations: OperationRegistry,
     metrics: RuntimeMetrics,
@@ -573,6 +626,7 @@ impl RuntimeState {
             recovery: self.recovery.view(),
             show,
             audio: self.audio.snapshot(),
+            sync: self.sync.snapshot(),
             materials,
             event,
             operations: self.operations.view(),
@@ -596,7 +650,7 @@ fn run_runtime(
     instance_id: u64,
     mode: AppMode,
     recovery: RecoveryService,
-    fleet: FleetService,
+    mut fleet: FleetService,
     snapshot_cell: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     input: Receiver<RuntimeInput>,
     material_input: Receiver<RuntimeInput>,
@@ -609,8 +663,19 @@ fn run_runtime(
     wake: Arc<dyn Fn() + Send + Sync>,
     journal: Arc<Mutex<CommandJournal>>,
     cancelled_effects: super::effects::CancelledEffectSet,
+    sync_port: Arc<Mutex<Option<Sender<crate::fleet::sync::Input>>>>,
+    wake_tx: SyncSender<RuntimeInput>,
 ) {
     let playback_effects = effects.clone();
+    let controller_generation = fleet.snapshot().generation;
+    let sync_wake: Arc<dyn Fn() + Send + Sync> = {
+        let wake_tx = wake_tx.clone();
+        let gui_wake = wake.clone();
+        Arc::new(move || {
+            let _ = wake_tx.try_send(RuntimeInput::Wake);
+            gui_wake();
+        })
+    };
     let mut runtime = RuntimeState {
         instance_id,
         mode,
@@ -623,6 +688,11 @@ fn run_runtime(
         ),
         audio: super::audio::AudioService::new(true, false, 74),
         materials: MaterialRuntime::new(material_effects),
+        sync: super::sync::SyncService::new(
+            sync_port,
+            sync_wake,
+            controller_generation,
+        ),
         operations: OperationRegistry::default(),
         metrics: RuntimeMetrics::default(),
         revision: 0,
@@ -636,6 +706,7 @@ fn run_runtime(
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::PlaybackTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::AudioTick);
+    scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::SyncTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
     let mut last_metrics_publish = Instant::now();
@@ -789,6 +860,10 @@ fn run_runtime(
                     runtime.materials.set_audio_sources(runtime.audio.sync_sources());
                     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::AudioTick);
                 }
+                ScheduledTask::SyncTick => {
+                    sync_tick(&mut runtime);
+                    scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::SyncTick);
+                }
                 ScheduledTask::MaterialTick => {
                     runtime.materials.tick(Instant::now());
                     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
@@ -805,17 +880,20 @@ fn run_runtime(
         }
 
         let metrics_due = last_metrics_publish.elapsed() >= METRICS_PUBLISH_INTERVAL;
+        sync_refresh(&mut runtime);
         let recovery_dirty = runtime.recovery.take_dirty();
         let fleet_dirty = runtime.fleet.take_dirty();
         let show_dirty = runtime.show.take_dirty();
         let playback_dirty = runtime.playback.take_dirty();
         let audio_dirty = runtime.audio.take_dirty();
+        let sync_dirty = runtime.sync.take_dirty();
         let material_dirty = runtime.materials.take_dirty();
         if recovery_dirty
             || fleet_dirty
             || show_dirty
             || playback_dirty
             || audio_dirty
+            || sync_dirty
             || material_dirty
             || metrics_due
         {
@@ -840,6 +918,7 @@ fn run_runtime(
     runtime.show.set_handle(None, runtime.fleet.generation());
     let playback_shutdown = runtime.playback.shutdown();
     let audio_shutdown = runtime.audio.shutdown();
+    let sync_shutdown = runtime.sync.shutdown();
     runtime.show.shutdown_effects();
     let material_save_error = runtime.materials.shutdown(Instant::now()).err();
     if let Some(error) = &material_save_error {
@@ -856,6 +935,7 @@ fn run_runtime(
         unflushed_forward_events,
         playback: playback_shutdown,
         audio: audio_shutdown,
+        sync: sync_shutdown,
     });
     runtime.publish(&snapshot_cell);
     done.store(true, Ordering::SeqCst);
@@ -937,17 +1017,20 @@ fn handle_input(
             // Сначала публикуем состояние команды, затем фиксируем terminal
             // результат в журнале. Иначе GUI, прочитавший результат, мог бы
             // увидеть ещё старый snapshot и ошибочно счесть Start устаревшим.
+            sync_refresh(runtime);
             let recovery_dirty = runtime.recovery.take_dirty();
             let fleet_dirty = runtime.fleet.take_dirty();
             let show_dirty = runtime.show.take_dirty();
             let playback_dirty = runtime.playback.take_dirty();
             let audio_dirty = runtime.audio.take_dirty();
+            let sync_dirty = runtime.sync.take_dirty();
             let material_dirty = runtime.materials.take_dirty();
             if recovery_dirty
                 || fleet_dirty
                 || show_dirty
                 || playback_dirty
                 || audio_dirty
+                || sync_dirty
                 || material_dirty
             {
                 runtime.publish(snapshot_cell);
@@ -1415,6 +1498,9 @@ fn handle_command(
                             runtime.fleet.handle(),
                             runtime.fleet.generation(),
                         );
+                        runtime
+                            .sync
+                            .bind_controller_generation(runtime.fleet.generation());
                         CommandReply::Accepted { operation: None }
                     }
                     Err(error) => CommandReply::Rejected(AppError::rejected_fleet(error)),
@@ -1423,11 +1509,13 @@ fn handle_command(
             FleetCommand::Detach { clear } => {
                 runtime.fleet.detach(clear);
                 runtime.show.set_handle(None, runtime.fleet.generation());
+                runtime.sync.stop();
                 CommandReply::Accepted { operation: None }
             }
             FleetCommand::Reset => {
                 runtime.fleet.detach(true);
                 runtime.show.set_handle(None, runtime.fleet.generation());
+                runtime.sync.stop();
                 CommandReply::Accepted { operation: None }
             }
             FleetCommand::ForgetAgent(agent_id) => {
@@ -1474,6 +1562,13 @@ fn handle_command(
                 }),
             }
         }
+        AppCommand::Sync(command) => match runtime.sync.handle(command) {
+            Ok(()) => CommandReply::Accepted { operation: None },
+            Err(error) => CommandReply::Rejected(AppError {
+                code: "sync_rejected",
+                message: error,
+            }),
+        },
         AppCommand::Material(command) => {
             match runtime.materials.handle(command, Instant::now()) {
                 Ok(()) => CommandReply::Accepted { operation: None },

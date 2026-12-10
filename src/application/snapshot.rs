@@ -68,6 +68,7 @@ pub(crate) struct ShutdownReport {
     pub(crate) unflushed_forward_events: usize,
     pub(crate) playback: super::playback::PlaybackShutdownReport,
     pub(crate) audio: super::audio::AudioShutdownReport,
+    pub(crate) sync: super::sync::SyncShutdownReport,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +82,8 @@ pub(crate) struct ApplicationSnapshot {
     pub(crate) recovery: RecoveryView,
     pub(crate) show: ShowSnapshot,
     pub(crate) audio: super::audio::AudioSnapshot,
+    /// Application-owned Fleet sync: desired set, progress и readiness.
+    pub(crate) sync: super::sync::SyncSnapshot,
     pub(crate) materials: super::material_snapshot::MaterialSnapshot,
     pub(crate) event: super::material_snapshot::EventSnapshot,
     pub(crate) operations: Vec<OperationView>,
@@ -104,6 +107,7 @@ impl ApplicationSnapshot {
             recovery,
             show: ShowSnapshot::default(),
             audio: Default::default(),
+            sync: Default::default(),
             materials: Default::default(),
             event: Default::default(),
             operations: Vec::new(),

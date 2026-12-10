@@ -933,7 +933,7 @@ impl App {
     }
 
     pub(crate) fn list(&mut self, ui: &mut egui::Ui, view: &StateMsg) {
-        let sync_view = self.fleet.controller.sync.as_ref().map(|h| h.snapshot());
+        let sync_view = self.application.sync_snapshot().snapshot;
         let group = self.show.active().map(|active| {
             (
                 active.material.sha256.clone(),
@@ -960,7 +960,7 @@ impl App {
                         let is_group_active = group_material_id == Some(it.id);
                         let is_active = is_local_active || is_group_active;
                         let is_sel = self.ui.selected == Some(it.id);
-                        let readiness = self.operator_material_readiness_with_snapshot(it.id, sync_view.as_ref());
+                        let readiness = self.operator_material_readiness_from_runtime(it.id);
                         let (slot, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
                         let rect = slot.shrink2(egui::vec2(2.0, 2.0));
                         let bg = if is_active {

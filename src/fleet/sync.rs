@@ -165,8 +165,11 @@ pub struct MaterialAgentStatus {
 }
 
 /// Авторитетная связь элемента списка с объектом кэша и готовностью по AgentId.
+/// `generation` — поколение запроса публикации, к которому относится файл.
+/// Результат с чужим поколением не должен применяться как актуальный SHA.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MaterialStatus {
+    pub generation: u64,
     pub file: Option<FileMeta>,
     pub agents: HashMap<String, MaterialAgentStatus>,
 }
@@ -304,7 +307,13 @@ pub enum TransferResponse {
 }
 
 pub enum Input {
-    SetMaterials(Vec<MaterialSource>),
+    /// Публикация desired set с поколениями источников. Внутренний контракт
+    /// sync worker (не Fleet Protocol): позволяет отличить результат старого
+    /// запроса от повторной публикации того же пути.
+    SetMaterialsWithGenerations {
+        materials: Vec<MaterialSource>,
+        generations: HashMap<String, u64>,
+    },
     SetRasterTasks(Vec<RasterSource>),
     RecheckRaster {
         agent_id: String,
@@ -342,6 +351,11 @@ struct Material {
     key: String,
     name: String,
     path: PathBuf,
+    /// Поколение запроса публикации, с которым связано текущее содержимое.
+    generation: u64,
+    /// Внутренний токен hash-запроса. Retry/смена поколения делает старый
+    /// результат недействительным, не меняя публикуемое поколение источника.
+    hash_token: u64,
     sha: Option<String>,
     size: u64,
     mtime_ms: u64,
@@ -417,6 +431,8 @@ enum Decision {
 struct HashJob {
     key: String,
     path: PathBuf,
+    generation: u64,
+    token: u64,
     attempts: u8,
 }
 
@@ -473,13 +489,19 @@ impl Handle {
         self.tx.clone()
     }
 
-    /// Флаг фактического завершения менеджера для ShutdownBarrier.
-    pub fn done_flag(&self) -> Arc<AtomicBool> {
-        self.done.clone()
+    pub fn set_materials_with_generations(
+        &self,
+        materials: Vec<MaterialSource>,
+        generations: HashMap<String, u64>,
+    ) {
+        let _ = self
+            .tx
+            .send(Input::SetMaterialsWithGenerations { materials, generations });
     }
 
+    #[cfg(test)]
     pub fn set_materials(&self, materials: Vec<MaterialSource>) {
-        let _ = self.tx.send(Input::SetMaterials(materials));
+        self.set_materials_with_generations(materials, HashMap::new());
     }
 
     pub fn set_raster_tasks(&self, tasks: Vec<RasterSource>) {
@@ -626,7 +648,10 @@ impl Manager {
             }
             match self.rx.recv_timeout(TICK) {
                 Ok(Input::Stop) => break,
-                Ok(Input::SetMaterials(items)) => self.set_materials(items),
+                Ok(Input::SetMaterialsWithGenerations {
+                    materials,
+                    generations,
+                }) => self.set_materials(materials, generations),
                 Ok(Input::SetRasterTasks(tasks)) => self.set_raster_tasks(tasks),
                 Ok(Input::RecheckRaster { agent_id, material_key, profile, export_version, slide }) => {
                     self.recheck_raster(&agent_id, &material_key, &profile, export_version, slide);
@@ -688,7 +713,11 @@ impl Manager {
         crate::jlog!("[FileSync] STOP");
     }
 
-    fn set_materials(&mut self, sources: Vec<MaterialSource>) {
+    fn set_materials(
+        &mut self,
+        sources: Vec<MaterialSource>,
+        generations: HashMap<String, u64>,
+    ) {
         let prior_shas: Vec<String> = self
             .materials
             .iter()
@@ -701,15 +730,28 @@ impl Manager {
         let mut next = Vec::with_capacity(sources.len());
         for src in sources {
             let prior = old.remove(&src.key);
+            let generation = generations.get(&src.key).copied().unwrap_or(0);
             let mut m = match prior {
                 Some(mut m) if m.path == src.path => {
                     m.name = src.name;
+                    // Новое поколение инвалидирует прежний SHA и незавершённый
+                    // hash: результат старого запроса не должен применяться к
+                    // повторной публикации того же пути.
+                    if m.generation != generation {
+                        m.generation = generation;
+                        m.hash_token = m.hash_token.wrapping_add(1).max(1);
+                        m.sha = None;
+                        m.hashing = false;
+                        m.local_error = None;
+                    }
                     m
                 }
                 Some(_) | None => Material {
                     key: src.key,
                     name: src.name,
                     path: src.path,
+                    generation,
+                    hash_token: 0,
                     sha: None,
                     size: 0,
                     mtime_ms: 0,
@@ -818,7 +860,13 @@ impl Manager {
                 ));
                 continue;
             }
-            if tx.send(HashJob { key: m.key.clone(), path: m.path.clone(), attempts: 0 }).is_ok() {
+            if tx.send(HashJob {
+                key: m.key.clone(),
+                path: m.path.clone(),
+                generation: m.generation,
+                token: m.hash_token,
+                attempts: 0,
+            }).is_ok() {
                 m.hashing = true;
                 m.size = size;
                 m.mtime_ms = mtime;
@@ -835,6 +883,15 @@ impl Manager {
         else {
             return;
         };
+        if self.materials[idx].hash_token != done.token {
+            crate::jlog!(
+                "[FileSync] HASH_STALE key={} request_generation={} current_generation={}",
+                done.key,
+                done.generation,
+                self.materials[idx].generation
+            );
+            return;
+        }
         let mut old_sha = None;
         let mut new_sha = None;
         {
@@ -855,7 +912,13 @@ impl Manager {
                     // Файл менялся во время хеширования — повторим один раз.
                     if done.attempts < 1 {
                         if let Some(tx) = &self.hash_tx {
-                            let _ = tx.send(HashJob { key: m.key.clone(), path: m.path.clone(), attempts: done.attempts + 1 });
+                            let _ = tx.send(HashJob {
+                                key: m.key.clone(),
+                                path: m.path.clone(),
+                                generation: m.generation,
+                                token: m.hash_token,
+                                attempts: done.attempts + 1,
+                            });
                             m.hashing = true;
                         }
                     } else {
@@ -1271,7 +1334,10 @@ impl Manager {
         for m in self.materials.iter_mut() {
             if m.local_error.take().is_some() {
                 m.sha = None;
+                // Retry инвалидирует прежний hash request и освобождает слот:
+                // иначе старый in-flight job не даст запустить новый.
                 m.hashing = false;
+                m.hash_token = m.hash_token.wrapping_add(1).max(1);
             }
         }
         self.hash_pending_materials();
@@ -1542,7 +1608,10 @@ impl Manager {
                 hashing: m.hashing,
                 ..Default::default()
             };
-            let mut material = MaterialStatus::default();
+            let mut material = MaterialStatus {
+                generation: m.generation,
+                ..MaterialStatus::default()
+            };
             if m.local_error.is_some() {
                 errors += 1;
             }
@@ -1747,6 +1816,8 @@ fn record_active_result(
 struct HashDone {
     key: String,
     path: PathBuf,
+    generation: u64,
+    token: u64,
     attempts: u8,
     mtime_before: u64,
     result: Result<(String, u64, u64), String>,
@@ -1765,6 +1836,8 @@ fn hash_worker(rx: Receiver<HashJob>, out: Sender<HashDone>, stop: Arc<AtomicBoo
         let _ = out.send(HashDone {
             key: job.key,
             path: job.path,
+            generation: job.generation,
+            token: job.token,
             attempts: job.attempts,
             mtime_before,
             result,

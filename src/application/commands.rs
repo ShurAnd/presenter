@@ -241,6 +241,7 @@ pub(crate) enum AppCommand {
     Show(ShowCommand),
     Playback(crate::application::playback::PlaybackCommand),
     Audio(crate::application::audio::AudioCommand),
+    Sync(crate::application::sync::SyncCommand),
     Material(MaterialCommand),
     Event(EventCommand),
     /// Диагностическая пауза runtime. Компилируется только в debug-сборке,

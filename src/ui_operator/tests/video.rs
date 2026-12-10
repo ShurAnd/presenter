@@ -455,7 +455,7 @@ use super::*;
         agents.insert("agent-a".into(), MaterialAgentStatus { ready: true, ..Default::default() });
         snapshot.materials.insert(
             "i:77".into(),
-            MaterialStatus { file: Some(video_meta()), agents },
+            MaterialStatus { generation: 0, file: Some(video_meta()), agents },
         );
         snapshot.files.insert(
             "i:77".into(),

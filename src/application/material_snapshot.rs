@@ -3,6 +3,7 @@
 //! Здесь нет egui, COM, HWND, текстур и изменяемых engine handles. GUI читает
 //! эти структуры из `ApplicationSnapshot` и не является владельцем списка.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,6 +26,15 @@ pub(crate) enum TransferStatus {
     Transferring,
     Ready,
     Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentReadiness {
+    pub(crate) ready: bool,
+    pub(crate) online: bool,
+    pub(crate) known: bool,
+    pub(crate) recheck: bool,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,9 +62,26 @@ pub(crate) struct MaterialView {
     pub(crate) transfer: TransferStatus,
     pub(crate) transfer_progress: u8,
     pub(crate) transfer_error: Option<String>,
+    /// Per-Agent готовность, вычисленная application-owned sync по поколению
+    /// публикации. GUI не выводит её из отрисовки строки Agent.
+    pub(crate) agents: BTreeMap<String, AgentReadiness>,
 }
 
 impl MaterialView {
+    pub(crate) fn agent_ready(&self, agent_id: &str) -> bool {
+        // Готовность действительна только вместе с проверенной identity.
+        self.sha256.is_some()
+            && self
+                .agents
+                .get(agent_id)
+                .is_some_and(|agent| agent.ready)
+    }
+
+    pub(crate) fn agent_error(&self, agent_id: &str) -> Option<&str> {
+        self.agents
+            .get(agent_id)
+            .and_then(|agent| agent.error.as_deref())
+    }
     pub(crate) fn file_meta(&self) -> Option<FileMeta> {
         let sha256 = self.sha256.clone()?;
         if sha256.len() != 64 {

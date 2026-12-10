@@ -175,7 +175,8 @@ impl CloseDispatch {
 
 /// Точная запись списка по сохранённому item_id; SHA-256 используется только
 /// для проверки содержимого. При двух одинаковых файлах активная запись не
-/// угадывается по SHA.
+/// угадывается по SHA. Test-only helper для проверки прежней маршрутизации.
+#[cfg(test)]
 fn active_item_from_materials(
     candidate: Option<u64>,
     sha256: &str,
@@ -349,10 +350,6 @@ impl App {
         self.fleet_lab_poll();
         self.fleet_lab_accept_spawned();
         self.fleet.controller.closing.retain(|h| !h.finished());
-        self.fleet
-            .controller
-            .sync_closing
-            .retain(|f| !f.load(std::sync::atomic::Ordering::SeqCst));
         self.fleet.agent.closing.retain(|h| !h.finished());
         if !self.fleet.controller.closing.is_empty() && self.fleet.controller.handle.is_none() {
             self.fleet.controller.status = "остановка сервера…".into();
@@ -840,12 +837,8 @@ impl App {
         for h in &self.fleet.controller.closing {
             flags.push(("FleetController", h.done_flag()));
         }
-        if let Some(h) = &self.fleet.controller.sync {
-            flags.push(("FleetSync", h.done_flag()));
-        }
-        for flag in &self.fleet.controller.sync_closing {
-            flags.push(("FleetSync", flag.clone()));
-        }
+        // Sync worker останавливается Application Runtime; подтверждение
+        // входит в ApplicationRuntime done flag.
         if let Some(h) = &self.fleet.agent.handle {
             flags.push(("FleetAgent", h.done_flag()));
         }
@@ -855,14 +848,12 @@ impl App {
         flags
     }
 
-    /// Остановить менеджер синхронизации и запомнить флаг фактического завершения.
+    /// Остановить менеджер синхронизации его прикладным владельцем.
     fn fleet_sync_stop(&mut self) {
-        self.fleet.controller.sync_material_generations.clear();
-        if let Some(sync) = self.fleet.controller.sync.take() {
-            let done = sync.done_flag();
-            self.fleet.controller.sync_closing.push(done);
-            let _ = sync.stop_async();
-        }
+        let _ = self.application.submit(crate::application::commands::AppCommand::Sync(
+            crate::application::sync::SyncCommand::Stop,
+        ));
+        self.raster.reset_transport();
     }
 
     pub(crate) fn fleet_stop_all(&mut self) {
@@ -882,91 +873,11 @@ impl App {
         self.fleet.agent.rx = None;
     }
 
-    /// Опубликовать актуальный набор материалов Controller менеджеру синхронизации.
-    /// Списки презентаций и аудио остаются единственным источником истины.
-    pub(crate) fn fleet_publish_materials(&mut self) {
-        let Some(sync) = &self.fleet.controller.sync else { return };
-        // Единственный desired set публикует application-owned
-        // MaterialEffect::SyncMaterials (материалы + аудио). GUI здесь только
-        // переносит наблюдения sync handle в MaterialService.
-        // Прикладное состояние transfer публикуется в MaterialService как
-        // наблюдение adapter'а. Решения о дальнейшей синхронизации остаются
-        // за runtime/sync worker, GUI ничего не запускает повторно.
-        let sync_snapshot = sync.snapshot();
-        let mut updates = Vec::new();
-        let mut identity_updates = Vec::new();
-        for material in self.material_snapshot.materials.iter() {
-            let key = format!("i:{}", material.id);
-            if let Some(file) = sync_snapshot
-                .materials
-                .get(&key)
-                .and_then(|status| status.file.as_ref())
-            {
-                if material
-                    .sha256
-                    .as_deref()
-                    .is_none_or(|sha| !sha.eq_ignore_ascii_case(&file.sha256))
-                {
-                    let Some(generation) = self
-                        .fleet
-                        .controller
-                        .sync_material_generations
-                        .get(&key)
-                        .copied()
-                    else {
-                        continue;
-                    };
-                    identity_updates.push(
-                        crate::application::material_runtime::MaterialCommand::IdentityObserved {
-                            id: material.id,
-                            generation,
-                            sha256: file.sha256.clone(),
-                            size: file.size,
-                        },
-                    );
-                }
-            }
-            let Some(status) = sync_snapshot.files.get(&key) else { continue };
-            let transfer = if status.local_error || status.failed > 0 {
-                crate::application::material_snapshot::TransferStatus::Failed
-            } else if status.active || (status.percent > 0 && status.percent < 100) {
-                crate::application::material_snapshot::TransferStatus::Transferring
-            } else if status.total > 0 && status.ready >= status.total {
-                crate::application::material_snapshot::TransferStatus::Ready
-            } else if status.hashing || status.ready == 0 {
-                crate::application::material_snapshot::TransferStatus::Queued
-            } else {
-                crate::application::material_snapshot::TransferStatus::Transferring
-            };
-            if material.transfer == transfer
-                && material.transfer_progress == status.percent
-                && material.transfer_error == status.last_error
-            {
-                continue;
-            }
-            updates.push(
-                crate::application::material_runtime::MaterialCommand::UpdateTransferState {
-                    id: material.id,
-                    sha256: material.sha256.clone().unwrap_or_default(),
-                    status: transfer,
-                    progress: status.percent,
-                    error: status.last_error.clone(),
-                },
-            );
-        }
-        for command in updates {
-            self.queue_material_command(command);
-        }
-        for command in identity_updates {
-            self.queue_material_command(command);
-        }
-    }
-
     /// Компактное верхнее уведомление об ошибках передачи и повторная отправка
     /// только неудачных материалов. Обычный прогресс ошибкой не считается.
     pub(crate) fn fleet_sync_notice(&mut self, ui: &mut egui::Ui) {
-        let Some(sync) = &self.fleet.controller.sync else { return };
-        let snap = sync.snapshot();
+        let snap = self.application.sync_snapshot();
+        let Some(snap) = snap.snapshot else { return };
         let failed_files = snap
             .files
             .values()
@@ -1008,7 +919,11 @@ impl App {
                              только неудачные материалы и не дублирует активные передачи.",
                         );
                     if btn(ui, "Отправить повторно", RED).clicked() {
-                        sync.retry();
+                        let _ = self.application.submit(
+                            crate::application::commands::AppCommand::Sync(
+                                crate::application::sync::SyncCommand::Retry,
+                            ),
+                        );
                     }
                 });
             });
@@ -1024,14 +939,10 @@ impl App {
             return;
         }
         self.fleet.controller.closing.retain(|h| !h.finished());
-        self.fleet
-            .controller
-            .sync_closing
-            .retain(|f| !f.load(std::sync::atomic::Ordering::SeqCst));
         if self.fleet.controller.handle.is_some() {
             return;
         }
-        if !self.fleet.controller.closing.is_empty() || !self.fleet.controller.sync_closing.is_empty() {
+        if !self.fleet.controller.closing.is_empty() {
             self.fleet.controller.status = "дождитесь остановки предыдущего сервера".into();
             return;
         }
@@ -1075,21 +986,39 @@ impl App {
         });
         self.fleet.controller.results.clear();
         self.fleet.controller.selected.clear();
-        let sync = fleet::sync::Handle::start_with_limits(
-            wake.clone(),
-            self.fleet.controller.cfg.max_parallel_transfers,
-            self.fleet.controller.cfg.transfer_rate_limit_mbit,
-        );
-        let sync_tx = sync.sender();
-        self.fleet.controller.sync = Some(sync);
+        // Lifecycle sync handle принадлежит Application Runtime. GUI получает
+        // только sender существующего worker'а для Controller server.
+        match self.application.submit(crate::application::commands::AppCommand::Sync(
+            crate::application::sync::SyncCommand::Start {
+                max_parallel: self.fleet.controller.cfg.max_parallel_transfers,
+                rate_mbit: self.fleet.controller.cfg.transfer_rate_limit_mbit,
+            },
+        )) {
+            crate::application::commands::CommandReply::Accepted { .. } => {}
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.fleet.controller.status =
+                    "Запуск синхронизации принят; ожидается подтверждение runtime".into();
+                return;
+            }
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.fleet.controller.status = error.message;
+                return;
+            }
+            other => {
+                self.fleet.controller.status =
+                    format!("Синхронизация: неожиданный ответ {other:?}");
+                return;
+            }
+        }
+        let Some(sync_tx) = self.application.sync_sender() else {
+            let _ = self.application.submit(crate::application::commands::AppCommand::Sync(
+                crate::application::sync::SyncCommand::Stop,
+            ));
+            self.fleet.controller.status =
+                "Application Runtime не создал sync worker".into();
+            return;
+        };
         self.raster.reset_transport();
-        // Новый sync handle не имеет желаемого набора: application публикует
-        // полный material+audio set заново.
-        let _ = self.application.submit(
-            crate::application::commands::AppCommand::Material(
-                crate::application::material_runtime::MaterialCommand::RepublishSync,
-            ),
-        );
         let handle = Arc::new(fleet::controller::start_with_sync(
             self.fleet.controller.cfg.clone(),
             identity,
@@ -1127,9 +1056,8 @@ impl App {
                 return;
             }
         }
-        // Списки Controller — источник истины; менеджер сразу получает их.
-        self.fleet_last_materials.clear();
-        self.fleet_publish_materials();
+        // Списки Controller — источник истины; Application Runtime сам
+        // публикует полный desired set после старта sync worker.
         jlog!("[FleetController] Оператор запустил WSS-сервер");
     }
 
@@ -1818,11 +1746,12 @@ impl App {
                     .into();
             return;
         }
-        let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else {
+        let sync_snapshot = self.application.sync_snapshot();
+        if !sync_snapshot.active {
             jlog!("[FleetController] LAUNCH_REJECTED reason=no_sync");
             self.ui.status = "Сначала запустите Fleet-сервер".into();
             return;
-        };
+        }
         let selected_modes: std::collections::BTreeMap<String, crate::material::DisplayMode> = self
             .fleet
             .registry
@@ -1849,8 +1778,6 @@ impl App {
             self.raster.prepare_all(id);
             self.preview_select_item(id);
         }
-        let snapshot = snapshot;
-        let sync_material = snapshot.materials.get(&format!("i:{id}"));
         let Some(material_view) = self.material_snapshot.get(id) else {
             jlog!("[FleetController] LAUNCH_REJECTED reason=material_missing item={id}");
             self.ui.status = "Материал отсутствует в прикладном списке".into();
@@ -1883,9 +1810,7 @@ impl App {
                 .get(&agent.agent_id)
                 .copied()
                 .unwrap_or(crate::material::DisplayMode::Native);
-            let ready = sync_material
-                .and_then(|m| m.agents.get(&agent.agent_id))
-                .is_some_and(|s| s.ready);
+            let ready = material_view.agent_ready(&agent.agent_id);
             let online = agent.state == AgentConnectionState::Online;
             let existing_offline = !online && self.show.active().is_some_and(|active| {
                 active.participants.contains_key(&agent.agent_id)
@@ -2440,18 +2365,32 @@ impl App {
         let active = self.show.active()?;
         // SHA-256 определяет содержимое, но не запись списка. Конкретный id
         // сохраняется при запуске группы/восстановлении, и проверяется по
-        // точной записи i:<id>, а не поиском среди одинаковых SHA-256.
-        let candidate = self
+        // точной записи, а не поиском среди одинаковых SHA-256.
+        let matches = |material: &crate::application::material_snapshot::MaterialView| {
+            material
+                .sha256
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(&active.material.sha256))
+                && material.size == Some(active.material.size)
+        };
+        if let Some(candidate) = self
             .recovery_view()
             .material_item_id
-            .or_else(|| self.session.show.as_ref().map(|show| show.id));
-        let snapshot = self.fleet.controller.sync.as_ref()?.snapshot();
-        active_item_from_materials(
-            candidate,
-            &active.material.sha256,
-            active.material.size,
-            &snapshot.materials,
-        )
+            .or_else(|| self.session.show.as_ref().map(|show| show.id))
+        {
+            if self
+                .material_snapshot
+                .get(candidate)
+                .is_some_and(|material| matches(material))
+            {
+                return Some(candidate);
+            }
+        }
+        self.material_snapshot
+            .materials
+            .iter()
+            .find(|material| matches(material))
+            .map(|material| material.id)
     }
 
     fn set_agent_display_mode(
@@ -2613,7 +2552,8 @@ impl App {
             return;
         };
         let material_key = format!("i:{item_id}");
-        let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else {
+        let sync_snapshot = self.application.sync_snapshot();
+        let Some(material_view) = self.material_snapshot.get(item_id).cloned() else {
             return;
         };
         let records = self.fleet.registry.agents().to_vec();
@@ -2651,7 +2591,7 @@ impl App {
                     ));
                     continue;
                 }
-                match snapshot.raster_slide_checked(
+                match sync_snapshot.raster_slide(
                     &material_key,
                     &active.material.sha256,
                     crate::fleet::raster::RASTER_PROFILE_1920X1080,
@@ -2675,17 +2615,7 @@ impl App {
                     ));
                     continue;
                 }
-                let original_ready = snapshot
-                    .materials
-                    .get(&material_key)
-                    .filter(|material| {
-                        material.file.as_ref().is_some_and(|file| {
-                            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
-                                && file.size == active.material.size
-                        })
-                    })
-                    .and_then(|material| material.agents.get(&participant.agent_id))
-                    .is_some_and(|status| status.ready);
+                let original_ready = material_view.agent_ready(&participant.agent_id);
                 if original_ready {
                     ready.push(participant.agent_id.clone());
                 }
@@ -3567,7 +3497,7 @@ impl App {
         if requests.is_empty() {
             return;
         }
-        let Some(snapshot) = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot()) else { return };
+        let sync_snapshot = self.application.sync_snapshot();
         let raster_slide = self
             .show
             .active()
@@ -3577,7 +3507,7 @@ impl App {
                 let Some(item_id) = self.active_material_item_id() else { continue };
                 let Some(slide) = raster_slide.or(request.slide) else { continue };
                 let material_key = format!("i:{item_id}");
-                match snapshot.raster_slide_checked(
+                match sync_snapshot.raster_slide(
                     &material_key,
                     &request.file.sha256,
                     crate::fleet::raster::RASTER_PROFILE_1920X1080,
@@ -3597,15 +3527,19 @@ impl App {
                             .iter()
                             .find(|asset| asset.agent_id == request.agent_id)
                         {
-                            if let Some(sync) = self.fleet.controller.sync.as_ref() {
-                                sync.recheck_raster_slide(
-                                    request.agent_id.clone(),
-                                    material_key,
-                                    crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                                    crate::fleet::raster::RASTER_EXPORT_VERSION,
-                                    asset.slide.unwrap_or(slide),
-                                );
-                            }
+                            let _ = self.application.submit(
+                                crate::application::commands::AppCommand::Sync(
+                                    crate::application::sync::SyncCommand::RecheckRaster {
+                                        agent_id: request.agent_id.clone(),
+                                        material_key,
+                                        profile: crate::fleet::raster::RASTER_PROFILE_1920X1080
+                                            .into(),
+                                        export_version:
+                                            crate::fleet::raster::RASTER_EXPORT_VERSION,
+                                        slide: asset.slide.unwrap_or(slide),
+                                    },
+                                ),
+                            );
                         }
                         continue;
                     }
@@ -3615,22 +3549,29 @@ impl App {
                     .iter()
                     .find(|asset| asset.agent_id == request.agent_id)
                 {
-                    if let Some(sync) = self.fleet.controller.sync.as_ref() {
-                        sync.recheck_raster_slide(
-                            request.agent_id.clone(),
-                            material_key,
-                            crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                            crate::fleet::raster::RASTER_EXPORT_VERSION,
-                            asset.slide.unwrap_or(slide),
-                        );
-                    }
+                    let _ = self.application.submit(
+                        crate::application::commands::AppCommand::Sync(
+                            crate::application::sync::SyncCommand::RecheckRaster {
+                                agent_id: request.agent_id.clone(),
+                                material_key,
+                                profile: crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                                export_version: crate::fleet::raster::RASTER_EXPORT_VERSION,
+                                slide: asset.slide.unwrap_or(slide),
+                            },
+                        ),
+                    );
                     continue;
                 }
             } else {
-                let ready = snapshot.materials.values().any(|material| {
-                    material.file.as_ref().is_some_and(|file| {
-                        file.sha256.eq_ignore_ascii_case(&request.file.sha256) && file.size == request.file.size
-                    }) && material.agents.get(&request.agent_id).is_some_and(|state| state.ready)
+                // Готовность вычислена application-owned sync и проверена по
+                // поколению публикации; GUI только читает snapshot.
+                let ready = self.material_snapshot.materials.iter().any(|material| {
+                    material
+                        .sha256
+                        .as_deref()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&request.file.sha256))
+                        && material.size == Some(request.file.size)
+                        && material.agent_ready(&request.agent_id)
                 });
                 if !ready {
                     continue;
@@ -3669,14 +3610,15 @@ impl App {
 
     pub(crate) fn recheck_active_raster(&self, agent_id: &str, slide: u32) {
         let Some(item_id) = self.active_material_item_id() else { return };
-        let Some(sync) = self.fleet.controller.sync.as_ref() else { return };
-        sync.recheck_raster_slide(
-            agent_id.to_string(),
-            format!("i:{item_id}"),
-            crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-            crate::fleet::raster::RASTER_EXPORT_VERSION,
-            slide,
-        );
+        let _ = self.application.submit(crate::application::commands::AppCommand::Sync(
+            crate::application::sync::SyncCommand::RecheckRaster {
+                agent_id: agent_id.to_string(),
+                material_key: format!("i:{item_id}"),
+                profile: crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                export_version: crate::fleet::raster::RASTER_EXPORT_VERSION,
+                slide,
+            },
+        ));
     }
 
     fn fleet_return_tick(&mut self) {
@@ -5114,9 +5056,14 @@ impl App {
                         if changed {
                             self.fleet.controller.cfg.max_parallel_transfers = parallel;
                             self.fleet.controller.cfg.transfer_rate_limit_mbit = rate;
-                            if let Some(sync) = &self.fleet.controller.sync {
-                                sync.set_network_limits(parallel, rate);
-                            }
+                            let _ = self.application.submit(
+                                crate::application::commands::AppCommand::Sync(
+                                    crate::application::sync::SyncCommand::SetNetworkLimits {
+                                        max_parallel: parallel,
+                                        rate_mbit: rate,
+                                    },
+                                ),
+                            );
                         }
                         if ui.add(cbutton("Сохранить сетевые ограничения", BLUE)).clicked() {
                             self.fleet.cfg.controller = self.fleet.controller.cfg.clone();
@@ -5155,7 +5102,7 @@ impl App {
                 let mut action: Option<(Vec<String>, FleetCommand)> = None;
                 let mut toggle: Option<(String, bool)> = None;
                 let records: Vec<AgentRecord> = self.fleet.registry.agents().to_vec();
-                let sync_snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
+                let sync_snapshot = self.application.sync_snapshot().snapshot;
                 if let Some(snapshot) = &sync_snapshot {
                     let sending = snapshot.active_transfers;
                     if sending > 0 {
@@ -5183,11 +5130,11 @@ impl App {
                             ui.label(RichText::new(format!("· {} · Presentator {}", rec.address, if rec.app_version.is_empty() { "?" } else { &rec.app_version })).size(11.5).color(ui_muted()));
                             ui.label(RichText::new(format!("· ID {}", rec.short_id())).size(11.0).color(ui_muted()));
                         });
-                        if let Some(snapshot) = &sync_snapshot {
+                        {
                             let mut total = 0;
                             let mut ready = 0;
                             let mut errors = 0;
-                            for material in snapshot.materials.values() {
+                            for material in self.material_snapshot.materials.iter() {
                                 if let Some(status) = material.agents.get(&rec.agent_id) {
                                     total += 1;
                                     if status.ready { ready += 1; }
@@ -5268,14 +5215,13 @@ impl App {
                                 ui.label(RichText::new(position).size(11.0).color(ui_muted()));
                             }
                             if let Some(file) = &presentation.file {
-                                let ready = sync_snapshot.as_ref().is_some_and(|snapshot| {
-                                    snapshot.materials.values().any(|material| {
-                                        material.file.as_ref().is_some_and(|candidate| {
-                                            candidate.sha256.eq_ignore_ascii_case(&file.sha256)
-                                                && candidate.name == file.name
-                                                && material.agents.get(&rec.agent_id).is_some_and(|agent| agent.ready)
-                                        })
-                                    })
+                                let ready = self.material_snapshot.materials.iter().any(|material| {
+                                    material
+                                        .sha256
+                                        .as_deref()
+                                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&file.sha256))
+                                        && material.name == file.name
+                                        && material.agent_ready(&rec.agent_id)
                                 });
                                 ui.label(
                                     RichText::new(format!("Материал: {} · {}", file.name, if ready { "готов" } else { "не готов" }))

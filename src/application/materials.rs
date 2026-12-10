@@ -5,6 +5,7 @@
 //! `MaterialEffect`, а результаты возвращаются командами с generation/identity.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use crate::fleet::protocol::FileMeta;
 use crate::material::MaterialKind;
 
 use super::material_snapshot::{
-    MaterialSnapshot, MaterialView, PreparationStatus, TransferStatus,
+    AgentReadiness, MaterialSnapshot, MaterialView, PreparationStatus, TransferStatus,
 };
 
 pub(crate) type MaterialId = u64;
@@ -57,6 +58,10 @@ pub(crate) struct MaterialRecord {
     pub(crate) transfer: TransferStatus,
     pub(crate) transfer_progress: u8,
     pub(crate) transfer_error: Option<String>,
+    /// Per-Agent readiness от application-owned sync. Действительна только
+    /// для `readiness_generation`.
+    pub(crate) agents: BTreeMap<String, AgentReadiness>,
+    pub(crate) readiness_generation: u64,
     pub(crate) prep_generation: u64,
     pub(crate) prep_queued: bool,
     /// Поколение, для которого terminal result уже применён/истёк.
@@ -197,6 +202,8 @@ impl MaterialService {
             transfer: TransferStatus::Missing,
             transfer_progress: 0,
             transfer_error: None,
+            agents: BTreeMap::new(),
+            readiness_generation: 0,
             prep_generation: 1,
             prep_queued: true,
             prep_terminal_generation: 0,
@@ -558,6 +565,28 @@ impl MaterialService {
         true
     }
 
+    pub(crate) fn update_agent_readiness(
+        &mut self,
+        id: MaterialId,
+        generation: u64,
+        agents: BTreeMap<String, AgentReadiness>,
+    ) -> bool {
+        let Some(record) = self.record_mut(id) else {
+            return false;
+        };
+        if record.hash_generation != generation {
+            return false;
+        }
+        if record.readiness_generation == generation && record.agents == agents {
+            return false;
+        }
+        record.readiness_generation = generation;
+        record.agents = agents;
+        record.revision = record.revision.saturating_add(1);
+        self.touch();
+        true
+    }
+
     pub(crate) fn update_transfer(
         &mut self,
         id: MaterialId,
@@ -616,6 +645,7 @@ impl MaterialService {
                 transfer: record.transfer,
                 transfer_progress: record.transfer_progress,
                 transfer_error: record.transfer_error.clone(),
+                agents: record.agents.clone(),
             })
             .collect::<Vec<_>>();
         MaterialSnapshot {

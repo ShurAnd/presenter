@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::fleet;
 use crate::{Item, Status};
 
 use crate::application::commands::{
@@ -894,34 +893,6 @@ impl App {
                 } => {
                     self.start_material_hash(id, generation, path);
                 }
-                MaterialEffect::SyncMaterials {
-                    revision,
-                    materials,
-                } => {
-                    let _ = revision;
-                    // Поколение фиксируется тем же effect, который публикует
-                    // набор. Поздний sync-результат старого поколения не
-                    // получит generation нового набора.
-                    let generations: std::collections::HashMap<String, u64> = materials
-                        .iter()
-                        .map(|material| (material.key.clone(), material.generation))
-                        .collect();
-                    let sources: Vec<fleet::sync::MaterialSource> = materials
-                        .into_iter()
-                        .map(|material| fleet::sync::MaterialSource {
-                            key: material.key,
-                            name: material.name,
-                            path: material.path,
-                        })
-                        .collect();
-                    if let Some(sync) = &self.fleet.controller.sync {
-                        if sources != self.fleet_last_materials {
-                            sync.set_materials(sources.clone());
-                            self.fleet.controller.sync_material_generations = generations;
-                            self.fleet_last_materials = sources;
-                        }
-                    }
-                }
             }
         }
     }
@@ -1163,6 +1134,9 @@ fn material_command_key(command: &AppCommand) -> Option<(u64, u8, u64)> {
         AppCommand::Material(MaterialCommand::UpdatePages { id, .. }) => Some((*id, 5, 0)),
         AppCommand::Material(MaterialCommand::UpdateRasterReadiness { id, .. }) => Some((*id, 6, 0)),
         AppCommand::Material(MaterialCommand::UpdateTransferState { id, .. }) => Some((*id, 7, 0)),
+        AppCommand::Material(MaterialCommand::UpdateAgentReadiness { id, generation, .. }) => {
+            Some((*id, 8, *generation))
+        }
         _ => None,
     }
 }

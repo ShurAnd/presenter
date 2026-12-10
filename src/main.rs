@@ -1070,8 +1070,6 @@ struct App {
     remote_scene: Option<crate::ui_fleet::RemoteScene>,
     /// Завершение уже начато: повторные shutdown не ждут подсистемы заново.
     shutdown_begun: bool,
-    /// Последний опубликованный набор материалов Fleet (этап 3).
-    fleet_last_materials: Vec<fleet::sync::MaterialSource>,
     /// Предпросмотр оператора без локального показа (этап 5.2.1).
     preview: preview::PreviewEngine,
     /// FIX №6.5.7: подтверждённый SHA-256 содержимого материалов.
@@ -1459,7 +1457,6 @@ impl App {
             operator_runtime: operator_runtime::OperatorRuntime::new(operator_local_muted),
             remote_scene: None,
             shutdown_begun: false,
-            fleet_last_materials: Vec::new(),
             preview,
             material_identity: thumbnails::MaterialIdentityBook::default(),
             thumbnail_store,
@@ -1830,7 +1827,6 @@ impl eframe::App for App {
         // наблюдение о показе, когда runtime его запросит.
         self.application_pump();
         self.fleet_poll(ctx);
-        self.fleet_publish_materials();
         self.show_control_tick();
         self.operator_tick(Instant::now());
         self.operator_runtime_tick(Instant::now());

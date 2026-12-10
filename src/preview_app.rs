@@ -389,13 +389,13 @@ impl App {
         self.raster.tick(
             item_id,
             &mut self.preview,
-            self.fleet.controller.sync.as_ref(),
+            Some(&self.application),
         );
         if let Some(id) = item_id {
             let readiness = self.raster.readiness(
                 id,
                 &self.preview,
-                self.fleet.controller.sync.as_ref(),
+                Some(&self.application),
             );
             let total = u32::try_from(readiness.total).unwrap_or(0);
             let slides = u32::try_from(readiness.controller_ready).unwrap_or(0);
@@ -420,17 +420,16 @@ impl App {
         let Some(active) = self.show.active() else {
             return self.preview_selected;
         };
-        let sync = self.fleet.controller.sync.as_ref()?;
-        let snapshot = sync.snapshot();
-        self.session.items.iter().find_map(|item| {
-            let key = format!("i:{}", item.id);
-            snapshot
-                .materials
-                .get(&key)
-                .and_then(|material| material.file.as_ref())
-                .is_some_and(|file| file.sha256.eq_ignore_ascii_case(&active.material.sha256))
-                .then_some(item.id)
-        })
+        self.material_snapshot
+            .materials
+            .iter()
+            .find(|material| {
+                material
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&active.material.sha256))
+            })
+            .map(|material| material.id)
     }
 
     pub(crate) fn raster_prepare_item(&mut self, item_id: u64) {
@@ -457,7 +456,7 @@ impl App {
         let readiness = self.raster.readiness(
             item_id,
             &self.preview,
-            self.fleet.controller.sync.as_ref(),
+            Some(&self.application),
         );
         let agents = if readiness.agents.is_empty() {
             "нет подключённых Raster Agent".to_string()
@@ -704,20 +703,18 @@ impl App {
     /// Найти локальный исходник материала по SHA-256. Список презентаций —
     /// единственный источник истины; кэш предпросмотра им не является.
     pub(crate) fn preview_source_for_sha(&mut self, sha: &str) -> Option<PathBuf> {
-        let Some(sync) = &self.fleet.controller.sync else { return None };
-        let snapshot = sync.snapshot();
-        for item in &self.session.items {
-            let key = format!("i:{}", item.id);
-            if snapshot
-                .materials
-                .get(&key)
-                .and_then(|m| m.file.as_ref())
-                .is_some_and(|file| file.sha256.eq_ignore_ascii_case(sha))
-            {
-                return Some(item.src.clone());
-            }
-        }
-        None
+        // Прикладной список — единственный источник истины. Совпадение SHA
+        // проверяется по MaterialSnapshot, а не по копии sync-статуса.
+        self.material_snapshot
+            .materials
+            .iter()
+            .find(|material| {
+                material
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(sha))
+            })
+            .map(|material| material.src.clone())
     }
 
     /// Выбрать презентацию из списка для диагностического предпросмотра.

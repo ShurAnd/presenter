@@ -1260,25 +1260,19 @@ impl App {
             .show
             .chairman_transfer()
             .map(|transfer| transfer.candidate.clone());
-        let sync_snapshot = self
-            .fleet
-            .controller
-            .sync
-            .as_ref()
-            .map(|sync| sync.snapshot());
-        let transfer_key = sync_snapshot.as_ref().and_then(|snapshot| {
-            snapshot
-                .materials
-                .iter()
-                .find(|(_, material)| {
-                    material.file.as_ref().is_some_and(|file| {
-                        file.sha256
-                            .eq_ignore_ascii_case(&active.material.sha256)
-                            && file.size == active.material.size
-                    })
-                })
-                .map(|(key, _)| key.clone())
-        });
+        let transfer_key = self
+            .material_snapshot
+            .materials
+            .iter()
+            .find(|material| {
+                material
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&active.material.sha256))
+                    && material.size == Some(active.material.size)
+            })
+            .map(|material| format!("i:{}", material.id));
+        let sync_snapshot = self.application.sync_snapshot().snapshot;
         let transfer_material = transfer_key
             .as_ref()
             .and_then(|key| sync_snapshot.as_ref()?.materials.get(key));
@@ -2886,15 +2880,15 @@ impl App {
             || group
                 .as_ref()
                 .is_some_and(|group| group.kind == Some(crate::material::MaterialKind::Video));
-        let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
-        let material = self.ui.selected.and_then(|id| {
-            snapshot.as_ref().and_then(|snapshot| snapshot.materials.get(&format!("i:{id}")))
-        });
+        let material = self
+            .ui
+            .selected
+            .and_then(|id| self.material_snapshot.get(id).cloned());
         let raster_readiness = self.ui.selected.map(|id| {
             self.raster.readiness(
                 id,
                 &self.preview,
-                self.fleet.controller.sync.as_ref(),
+                Some(&self.application),
             )
         });
         let mut bulk_mode: Option<crate::material::DisplayMode> = None;
@@ -2991,8 +2985,9 @@ impl App {
                             *kind == Some(crate::material::MaterialKind::PowerPoint)
                         });
                     let readiness_error = material
-                        .and_then(|material| material.agents.get(&record.agent_id))
-                        .and_then(|status| status.error.clone());
+                        .as_ref()
+                        .and_then(|material| material.agent_error(&record.agent_id))
+                        .map(str::to_string);
                     let (readiness, readiness_color) = match selected_item {
                         None => ("материал не выбран".to_string(), ui_muted()),
                         Some((_, false)) => ("материал обрабатывается".to_string(), ui_accent()),
@@ -3002,13 +2997,17 @@ impl App {
                         }
                         Some((Some(crate::material::MaterialKind::Video), _)) => {
                             let file_ready = material
-                                .and_then(|material| material.agents.get(&record.agent_id))
-                                .is_some_and(|status| status.ready);
+                                .as_ref()
+                                .is_some_and(|material| {
+                                    material.agent_ready(&record.agent_id)
+                                });
                             video_agent_readiness(
                                 record.capabilities.supports_video_show(),
                                 readiness_error.as_deref(),
                                 file_ready,
-                                material.is_some_and(|material| material.file.is_some()),
+                                material
+                                    .as_ref()
+                                    .is_some_and(|material| material.sha256.is_some()),
                                 participant,
                                 participating,
                             )
@@ -3042,10 +3041,10 @@ impl App {
                             ("PowerPoint недоступен".into(), RED)
                         }
                         Some(_) if readiness_error.is_some() => ("ошибка готовности".into(), RED),
-                        Some(_) if material.and_then(|material| material.agents.get(&record.agent_id)).is_some_and(|status| status.ready) => {
+                        Some(_) if material.as_ref().is_some_and(|material| material.agent_ready(&record.agent_id)) => {
                             ("материал готов".into(), ok_text_color())
                         }
-                        Some(_) if material.is_some_and(|material| material.file.is_none()) => {
+                        Some(_) if material.as_ref().is_some_and(|material| material.sha256.is_none()) => {
                             ("подготовка материала".into(), ui_accent())
                         }
                         Some(_) => ("готовность файла не подтверждена".into(), ui_muted()),
@@ -4600,10 +4599,66 @@ impl App {
 
     #[cfg(test)]
     fn operator_material_readiness(&self, id: u64) -> Option<MaterialReadiness> {
-        let snapshot = self.fleet.controller.sync.as_ref().map(|sync| sync.snapshot());
-        self.operator_material_readiness_with_snapshot(id, snapshot.as_ref())
+        self.operator_material_readiness_with_snapshot(id, None)
     }
 
+    /// Production readiness: per-Agent данные приходят из application-owned
+    /// sync через MaterialSnapshot, а не из отрисовки строки Agent.
+    pub(crate) fn operator_material_readiness_from_runtime(
+        &self,
+        id: u64,
+    ) -> Option<MaterialReadiness> {
+        let item = self.session.items.iter().find(|item| item.id == id)?;
+        let kind = crate::material::MaterialKind::from_name(&item.name)
+            .or_else(|| crate::material::MaterialKind::from_path(&item.src));
+        let mut result = MaterialReadiness { kind, ..MaterialReadiness::default() };
+        let Some(kind) = kind.filter(|kind| kind.has_remote_runtime()) else {
+            return Some(result);
+        };
+        if self.show.selected_targets().is_empty() {
+            return Some(result);
+        }
+        let material = self.material_snapshot.get(id)?;
+        for agent_id in self.show.selected_targets() {
+            result.total += 1;
+            let Some(record) = self.fleet.registry.get(agent_id) else {
+                result
+                    .reasons
+                    .push(format!("{agent_id}: устройство не зарегистрировано"));
+                continue;
+            };
+            if record.state != AgentConnectionState::Online {
+                result.reasons.push(format!("{}: офлайн", record.name));
+                continue;
+            }
+            if !record.capabilities.declares_remote_show(kind) {
+                result
+                    .reasons
+                    .push(format!("{}: удалённый показ {} не поддерживается", record.name, kind.label()));
+                continue;
+            }
+            if kind == crate::material::MaterialKind::PowerPoint
+                && record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable
+            {
+                result.reasons.push(format!("{}: PowerPoint недоступен", record.name));
+                continue;
+            }
+            if material.agent_ready(agent_id) {
+                result.ready += 1;
+            } else {
+                result.reasons.push(format!(
+                    "{}: {}",
+                    record.name,
+                    material
+                        .agent_error(agent_id)
+                        .unwrap_or("материал ещё не готов")
+                ));
+            }
+        }
+        Some(result)
+    }
+
+    #[cfg(test)]
     pub(crate) fn operator_material_readiness_with_snapshot(
         &self,
         id: u64,

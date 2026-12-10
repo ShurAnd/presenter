@@ -8,7 +8,7 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use crate::application::material_snapshot::{
-    EventSnapshot, MaterialSnapshot, TransferStatus,
+    AgentReadiness, EventSnapshot, MaterialSnapshot, TransferStatus,
 };
 
 use super::event_session::EventService;
@@ -36,10 +36,6 @@ pub(crate) enum MaterialEffect {
         id: MaterialId,
         generation: u64,
         path: PathBuf,
-    },
-    SyncMaterials {
-        revision: u64,
-        materials: Vec<MaterialSyncSource>,
     },
 }
 
@@ -113,12 +109,16 @@ pub(crate) enum MaterialCommand {
         progress: u8,
         error: Option<String>,
     },
+    /// Per-Agent готовность от application-owned sync. Применяется только для
+    /// совпадающего поколения публикации.
+    UpdateAgentReadiness {
+        id: MaterialId,
+        generation: u64,
+        agents: BTreeMap<String, AgentReadiness>,
+    },
     SetActiveMaterial {
         id: Option<MaterialId>,
     },
-    /// Повторно опубликовать полный material+audio desired set после старта
-    /// или перезапуска Fleet sync handle.
-    RepublishSync,
     ClearMaterials,
 }
 
@@ -151,7 +151,6 @@ pub(crate) struct MaterialRuntime {
     event: EventService,
     effects: SyncSender<MaterialEffect>,
     next_worker_token: u64,
-    last_sync: Vec<MaterialSyncSource>,
     audio_sources: Vec<MaterialSyncSource>,
     save_retry_at: Option<Instant>,
     dirty: bool,
@@ -165,7 +164,6 @@ impl MaterialRuntime {
             event: EventService::default(),
             effects,
             next_worker_token: 1,
-            last_sync: Vec::new(),
             audio_sources: Vec::new(),
             save_retry_at: None,
             dirty: true,
@@ -343,12 +341,17 @@ impl MaterialRuntime {
                     .service
                     .update_transfer(id, &sha256, status, progress, error);
             }
+            MaterialCommand::UpdateAgentReadiness {
+                id,
+                generation,
+                agents,
+            } => {
+                self.dirty |= self
+                    .service
+                    .update_agent_readiness(id, generation, agents);
+            }
             MaterialCommand::SetActiveMaterial { id } => {
                 self.dirty |= self.service.set_active(id);
-            }
-            MaterialCommand::RepublishSync => {
-                self.last_sync.clear();
-                self.emit_sync();
             }
             MaterialCommand::ClearMaterials => {
                 self.service.clear();
@@ -357,7 +360,6 @@ impl MaterialRuntime {
                 self.dirty = true;
             }
         }
-        self.emit_sync();
         let _ = now;
         Ok(())
     }
@@ -419,7 +421,6 @@ impl MaterialRuntime {
                 self.dirty = true;
             }
         }
-        self.emit_sync();
         let _ = now;
         Ok(())
     }
@@ -430,7 +431,6 @@ impl MaterialRuntime {
         self.expire_preparations(now);
         self.emit_preparations();
         self.emit_hashes();
-        self.emit_sync();
         if self.event.dirty() && self.save_retry_at.is_none_or(|at| now >= at) {
             let materials = self.service.saved_materials();
             match self
@@ -474,6 +474,13 @@ impl MaterialRuntime {
                 generation: record.hash_generation,
             })
             .collect()
+    }
+
+    /// Полный application-owned desired set: материалы + локальное аудио.
+    pub(crate) fn desired_sync_sources(&self) -> Vec<MaterialSyncSource> {
+        let mut sources = self.sync_sources();
+        sources.extend(self.audio_sources.iter().cloned());
+        sources
     }
 
     fn expire_preparations(&mut self, now: Instant) {
@@ -548,31 +555,6 @@ impl MaterialRuntime {
             return;
         }
         self.audio_sources = sources;
-        self.emit_sync();
-    }
-
-    fn emit_sync(&mut self) {
-        let mut materials = self.sync_sources();
-        materials.extend(self.audio_sources.iter().cloned());
-        if materials == self.last_sync {
-            return;
-        }
-        let revision = self.service.revision();
-        let effect = MaterialEffect::SyncMaterials {
-            revision,
-            materials: materials.clone(),
-        };
-        match self.effects.try_send(effect) {
-            Ok(()) => {
-                self.last_sync = materials;
-            }
-            Err(TrySendError::Full(_)) => {
-                crate::jlog!("[Materials] sync_effect_queue_full");
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                crate::jlog!("[Materials] sync_effect_disconnected");
-            }
-        }
     }
 }
 

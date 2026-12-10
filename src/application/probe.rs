@@ -697,7 +697,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         let effects = handle.drain_material_effects(32);
         let mut preparations = Vec::new();
         let mut hashes = Vec::new();
-        let mut sync_orders = Vec::new();
         for effect in effects {
             match effect {
                 MaterialEffect::PrepareMaterial { id, generation, .. } => {
@@ -706,14 +705,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 MaterialEffect::HashMaterial { id, generation, .. } => {
                     hashes.push((id, generation));
                 }
-                MaterialEffect::SyncMaterials { materials, .. } => {
-                    sync_orders.push(
-                        materials
-                            .into_iter()
-                            .map(|material| material.key)
-                            .collect::<Vec<_>>(),
-                    );
-                }
             }
         }
         let expected_order: Vec<String> = reordered
@@ -721,10 +712,17 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .iter()
             .map(|material| format!("i:{}", material.id))
             .collect();
-        if sync_orders.last() != Some(&expected_order) {
+        let sync_order: Vec<String> = handle
+            .snapshot()
+            .sync
+            .desired
+            .iter()
+            .map(|material| material.key.clone())
+            .collect();
+        if sync_order != expected_order {
             return Err(format!(
-                "SyncMaterials не отразил authoritative порядок: {:?}",
-                sync_orders.last()
+                "application-owned desired set не отразил порядок материалов: {:?}",
+                sync_order
             ));
         }
         if preparations.len() != 3 || hashes.len() != 3 {
@@ -1070,20 +1068,14 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if handle.snapshot().audio.info.volume != 33 {
             return Err("audio volume не принадлежит ApplicationSnapshot".into());
         }
-        let effects = handle.drain_material_effects(32);
-        let combined = effects.iter().any(|effect| {
-            matches!(
-                effect,
-                crate::application::material_runtime::MaterialEffect::SyncMaterials {
-                    materials,
-                    ..
-                } if materials
-                    .iter()
-                    .any(|source| source.key == format!("a:{audio_id}"))
-            )
-        });
+        let combined = handle
+            .snapshot()
+            .sync
+            .desired
+            .iter()
+            .any(|source| source.key == format!("a:{audio_id}"));
         if !combined {
-            return Err("единый SyncMaterials не содержит audio source".into());
+            return Err("единый desired set не содержит audio source".into());
         }
         match handle.submit(AppCommand::Audio(AudioCommand::Remove {
             id: audio_id,
@@ -1095,6 +1087,111 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             handle.snapshot().audio.tracks.is_empty()
         }) {
             return Err("audio Remove не обновил ApplicationSnapshot".into());
+        }
+    }
+
+    // Внутренний контракт sync worker: повторная публикация того же пути с
+    // новой generation обязана пересчитать SHA, а Retry — инвалидировать
+    // прежний запрос. Worker диагностический и останавливается до старта
+    // application-owned sync.
+    {
+        use crate::fleet::sync;
+        let sync_dir = dir.join("sync-generation");
+        std::fs::create_dir_all(&sync_dir)
+            .map_err(|error| format!("sync dir: {error}"))?;
+        let deck = sync_dir.join("deck.bin");
+        std::fs::write(&deck, b"generation-one").map_err(|error| format!("sync deck A: {error}"))?;
+        let source = || sync::MaterialSource {
+            key: "i:1".into(),
+            name: "deck.bin".into(),
+            path: deck.clone(),
+        };
+        let handle = sync::Handle::start_with_limits(Arc::new(|| {}), 1, 0);
+        handle.set_materials_with_generations(
+            vec![source()],
+            [("i:1".to_string(), 1u64)].into_iter().collect(),
+        );
+        if !wait_until(Duration::from_secs(5), || {
+            handle
+                .snapshot()
+                .materials
+                .get("i:1")
+                .is_some_and(|status| status.generation == 1 && status.file.is_some())
+        }) {
+            return Err("sync worker не опубликовал SHA первого поколения".into());
+        }
+        let first_sha = handle
+            .snapshot()
+            .materials
+            .get("i:1")
+            .and_then(|status| status.file.as_ref())
+            .map(|file| file.sha256.clone())
+            .ok_or_else(|| "первый sync SHA отсутствует".to_string())?;
+        std::fs::write(&deck, b"generation-two-different-content")
+            .map_err(|error| format!("sync deck B: {error}"))?;
+        handle.set_materials_with_generations(
+            vec![source()],
+            [("i:1".to_string(), 2u64)].into_iter().collect(),
+        );
+        if !wait_until(Duration::from_secs(5), || {
+            handle.snapshot().materials.get("i:1").is_some_and(|status| {
+                status.generation == 2
+                    && status
+                        .file
+                        .as_ref()
+                        .is_some_and(|file| !file.sha256.eq_ignore_ascii_case(&first_sha))
+            })
+        }) {
+            return Err(
+                "повторная публикация того же пути сохранила старый SHA/поколение".into(),
+            );
+        }
+        // Retry после локальной ошибки источника: файл появляется, worker
+        // обязан выполнить новый hash, а не ждать старый результат.
+        let late = sync_dir.join("late.bin");
+        handle.set_materials_with_generations(
+            vec![sync::MaterialSource {
+                key: "i:2".into(),
+                name: "late.bin".into(),
+                path: late.clone(),
+            }],
+            [("i:2".to_string(), 7u64)].into_iter().collect(),
+        );
+        if !wait_until(Duration::from_secs(5), || {
+            let snapshot = handle.snapshot();
+            snapshot
+                .materials
+                .get("i:2")
+                .is_some_and(|status| status.generation == 7)
+                && snapshot
+                    .files
+                    .get("i:2")
+                    .is_some_and(|status| status.local_error)
+        }) {
+            let snapshot = handle.snapshot();
+            let status = snapshot.materials.get("i:2").cloned();
+            let file = snapshot.files.get("i:2").cloned();
+            return Err(format!(
+                "sync worker не зафиксировал отсутствие источника: {:?} {:?}",
+                status, file
+            ));
+        }
+        std::fs::write(&late, b"late-but-present")
+            .map_err(|error| format!("sync late: {error}"))?;
+        handle.retry();
+        if !wait_until(Duration::from_secs(5), || {
+            handle.snapshot().materials.get("i:2").is_some_and(|status| {
+                status.generation == 7 && status.file.is_some()
+            })
+        }) {
+            let status = handle.snapshot().materials.get("i:2").cloned();
+            return Err(format!(
+                "Retry не инвалидировал прежний hash-запрос: {:?}",
+                status
+            ));
+        }
+        if let Some(done) = handle.stop_async() {
+            let _ = done.recv_timeout(Duration::from_secs(3));
         }
     }
 
@@ -2956,6 +3053,194 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 ));
             }
         }
+        // Fleet Sync lifecycle принадлежит Application Runtime: GUI получает
+        // только sender существующего worker'а.
+        match handle.submit(AppCommand::Audio(
+            crate::application::audio::AudioCommand::Add {
+                src: dir.join("probe-sync-track.mp3"),
+                name: "probe-sync-track.mp3".into(),
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("audio re-add: {other:?}")),
+        }
+        let _ = wait_until(Duration::from_secs(2), || {
+            !handle.snapshot().audio.tracks.is_empty()
+        });
+        match handle.submit(AppCommand::Sync(
+            crate::application::sync::SyncCommand::Start {
+                max_parallel: 2,
+                rate_mbit: 0,
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Sync Start: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(2), || handle.snapshot().sync.active) {
+            return Err("Application Runtime не запустил sync worker".into());
+        }
+        if handle.sync_sender().is_none() {
+            return Err("runtime не опубликовал sender существующего sync worker".into());
+        }
+        let desired = handle.snapshot().sync.desired.clone();
+        let material_key = desired
+            .iter()
+            .find(|source| source.key.starts_with("i:"))
+            .map(|source| source.key.clone())
+            .ok_or_else(|| "desired set не содержит материал".to_string())?;
+        if !desired.iter().any(|source| source.key.starts_with("a:")) {
+            return Err("единый desired set не сохранил audio при sync".into());
+        }
+        // Результат worker'а несёт поколение исходной публикации.
+        if !wait_until(Duration::from_secs(5), || {
+            let sync = handle.snapshot().sync.clone();
+            sync.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.materials.get(&material_key))
+                .is_some_and(|status| status.generation > 0)
+        }) {
+            return Err("sync result не несёт generation публикации".into());
+        }
+        // Readiness/raster проверяются на production-снимке: GUI получает
+        // только готовый ответ, привязанный к поколению.
+        {
+            use crate::fleet::sync::{
+                MaterialAgentStatus, MaterialStatus, RasterAgentStatus, RasterMaterialStatus,
+                RasterSlideTransferState, Snapshot as WorkerSnapshot,
+            };
+            let mut worker = WorkerSnapshot::default();
+            let sha = "e".repeat(64);
+            worker.materials.insert(
+                "i:1".into(),
+                MaterialStatus {
+                    generation: 5,
+                    file: Some(crate::fleet::protocol::FileMeta {
+                        sha256: sha.clone(),
+                        size: 4,
+                        name: "probe.pptx".into(),
+                    }),
+                    agents: [
+                        (
+                            "ready".to_string(),
+                            MaterialAgentStatus {
+                                ready: true,
+                                online: true,
+                                known: true,
+                                recheck: false,
+                                error: None,
+                            },
+                        ),
+                        (
+                            "pending".to_string(),
+                            MaterialAgentStatus {
+                                ready: false,
+                                online: true,
+                                known: true,
+                                recheck: true,
+                                error: None,
+                            },
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+            );
+            worker.raster.insert(
+                "i:1:raster:v1".into(),
+                RasterMaterialStatus {
+                    material_key: "i:1".into(),
+                    presentation_sha256: sha.clone(),
+                    profile: crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
+                    export_version: crate::fleet::raster::RASTER_EXPORT_VERSION,
+                    total_slides: 3,
+                    agents: [(
+                        "ready".to_string(),
+                        RasterAgentStatus {
+                            ready: 1,
+                            total: 3,
+                            online: true,
+                            slides: [(
+                                1,
+                                RasterSlideTransferState::Ready,
+                            )]
+                            .into_iter()
+                            .collect(),
+                            ..RasterAgentStatus::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                },
+            );
+            let mut snapshot = crate::application::sync::SyncSnapshot::default();
+            snapshot.desired = vec![crate::application::material_runtime::MaterialSyncSource {
+                key: "i:1".into(),
+                name: "probe.pptx".into(),
+                path: std::path::PathBuf::from("probe.pptx"),
+                generation: 5,
+            }];
+            snapshot.snapshot = Some(worker);
+            if !snapshot.agent_ready("i:1", "ready")
+                || snapshot.agent_ready("i:1", "pending")
+            {
+                return Err("per-Agent readiness не привязана к поколению".into());
+            }
+            if snapshot.material_file("i:1").is_none() {
+                return Err("готовый материал не получил корректный SHA".into());
+            }
+            if !matches!(
+                snapshot.raster_slide(
+                    "i:1",
+                    &sha,
+                    crate::fleet::raster::RASTER_PROFILE_1920X1080,
+                    crate::fleet::raster::RASTER_EXPORT_VERSION,
+                    "ready",
+                    1,
+                ),
+                Some(RasterSlideTransferState::Ready)
+            ) {
+                return Err("Raster readiness потеряна в application snapshot".into());
+            }
+            // Старое поколение worker'а не считается актуальным результатом.
+            snapshot.desired[0].generation = 6;
+            if snapshot.agent_ready("i:1", "ready")
+                || snapshot.material_file("i:1").is_some()
+            {
+                return Err("старое поколение sync выдано за актуальную готовность".into());
+            }
+        }
+        // Retry и Stop идут через владельца, а не через GUI-копию handle.
+        match handle.submit(AppCommand::Sync(
+            crate::application::sync::SyncCommand::Retry,
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Sync Retry: {other:?}")),
+        }
+        match handle.submit(AppCommand::Sync(
+            crate::application::sync::SyncCommand::Stop,
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Sync Stop: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(5), || {
+            handle.snapshot().sync.stop_confirmed
+        }) {
+            return Err("sync worker не подтвердил остановку".into());
+        }
+        // Оставляем sync активным до shutdown: ApplicationRuntime done flag
+        // должен включать фактическое завершение worker'а.
+        match handle.submit(AppCommand::Sync(
+            crate::application::sync::SyncCommand::Start {
+                max_parallel: 2,
+                rate_mbit: 0,
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Sync restart: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(2), || handle.snapshot().sync.active) {
+            return Err("sync worker не перезапущен перед shutdown".into());
+        }
         // Оставляем активный playback до shutdown, чтобы проверить
         // неподтверждённое освобождение в ShutdownReport.
         match handle.submit(AppCommand::Playback(
@@ -3091,6 +3376,21 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     }
     if report.audio.release_confirmed {
         return Err("AudioShutdownReport выдал stop posted за освобождение libmpv".into());
+    }
+    if !report.sync.was_active
+        || !report.sync.stop_posted
+        || !report.sync.release_confirmed
+        || report.sync.desired_materials == 0
+    {
+        return Err(format!(
+            "ShutdownReport не подтвердил остановку sync worker: active={} posted={} confirmed={} desired={} transfers={} error={:?}",
+            report.sync.was_active,
+            report.sync.stop_posted,
+            report.sync.release_confirmed,
+            report.sync.desired_materials,
+            report.sync.active_transfers,
+            report.sync.last_error
+        ));
     }
     #[cfg(debug_assertions)]
     if report.cancelled_commands == 0 {
