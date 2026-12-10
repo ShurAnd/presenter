@@ -785,8 +785,16 @@ impl PlaybackRuntime {
         if intent.generation.is_none() {
             intent.generation = Some(next_generation());
         }
-        if self.pending_open_since.is_none() {
+        // Новый материал/identity получает собственный срок ожидания; повторная
+        // доставка того же намерения deadline не продлевает.
+        if self
+            .pending_open
+            .as_ref()
+            .is_none_or(|pending| !pending.identity.same_content(&intent.identity))
+        {
             self.pending_open_since = Some(now);
+        } else {
+            self.pending_open_since.get_or_insert(now);
         }
         self.pending_open = Some(intent);
     }

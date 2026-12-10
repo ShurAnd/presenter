@@ -434,6 +434,11 @@ impl EngineObservationQueue {
             if self.terminal.len() >= MAX_PENDING_TERMINAL_OBSERVATIONS {
                 self.terminal_overflowed = self.terminal_overflowed.saturating_add(1);
                 if let Some(mut evicted) = self.terminal.pop_front() {
+                    crate::jlog!(
+                        "[OperatorRuntime] ENGINE_TERMINAL_OBSERVATION_OVERFLOW gen={} phase={} -> Unconfirmed",
+                        evicted.generation.0,
+                        evicted.phase.label()
+                    );
                     evicted.phase = crate::application::playback::PlaybackPhase::Unconfirmed;
                     evicted.position = None;
                     self.terminal_overflow = Some(evicted);
@@ -4545,23 +4550,9 @@ impl App {
     }
 
     fn operator_runtime_group_video_status(&self) -> Option<VideoStatus> {
-        let active = self.show.active()?;
-        if active.kind != Some(MaterialKind::Video) {
-            return None;
-        }
-        active
-            .participants
-            .values()
-            .filter(|participant| participant.online)
-            .find_map(|participant| {
-                participant.video.status.as_ref().filter(|status| {
-                    status.material_sha256.is_empty()
-                        || status
-                            .material_sha256
-                            .eq_ignore_ascii_case(&active.material.sha256)
-                })
-                .cloned()
-            })
+        // Авторитетное состояние выбирает Application Runtime; adapter не
+        // перебирает участников и не решает, чья телеметрия главнее.
+        self.show.playback.video.clone()
     }
 
     fn operator_runtime_group_video_state(&self) -> Option<(VideoPhase, Option<f64>)> {

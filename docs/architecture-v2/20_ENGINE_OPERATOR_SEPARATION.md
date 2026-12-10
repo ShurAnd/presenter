@@ -342,7 +342,9 @@ lifecycle не перенесены; точные маршруты, блокер
 `PlaybackSnapshot.correction` (`apply/target/reason/intent_seq`). Adapter
 исполняет решение и проверяет только собственную очередь команд. Chairman,
 Restore и Synchronization сохраняют авторитетную коррекцию; запоздалая
-телеметрия Agent не откатывает оператора.
+телеметрия Agent не откатывает оператора. Авторитетное состояние группового
+видео также выбирает `ShowCoordinator` (`PlaybackSnapshot.video`), а adapter
+лишь применяет изменение.
 
 COM/HWND/PDF/video остаются в `operator_runtime`; второй контур группового
 управления не создавался.

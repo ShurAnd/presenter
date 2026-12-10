@@ -341,6 +341,9 @@ pub(crate) struct PlaybackSnapshot {
     pub(crate) pending_capacity: usize,
     pub(crate) last_operation_outcome: Option<String>,
     pub(crate) animation_step: (Option<i32>, Option<i32>),
+    /// Авторитетное состояние группового видео, выбранное Application
+    /// Runtime. Adapter только применяет изменение и не выбирает участника.
+    pub(crate) video: Option<crate::fleet::protocol::VideoStatus>,
     pub(crate) intent_seq: u64,
     pub(crate) revision: u64,
 }

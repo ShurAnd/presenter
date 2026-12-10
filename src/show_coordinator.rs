@@ -1144,6 +1144,27 @@ impl ShowCoordinator {
                 },
             }
         };
+        let video = if active.kind == Some(MaterialKind::Video) {
+            active
+                .participants
+                .values()
+                .filter(|participant| participant.online)
+                .find_map(|participant| {
+                    participant
+                        .video
+                        .status
+                        .as_ref()
+                        .filter(|status| {
+                            status.material_sha256.is_empty()
+                                || status
+                                    .material_sha256
+                                    .eq_ignore_ascii_case(&active.material.sha256)
+                        })
+                        .cloned()
+                })
+        } else {
+            None
+        };
         PlaybackSnapshot {
             group_id: active.group_id,
             material_sha256: active.material.sha256.clone(),
@@ -1179,6 +1200,7 @@ impl ShowCoordinator {
             pending_capacity: MAX_NATIVE_ACTIONS,
             last_operation_outcome: active.native_action_outcome.clone(),
             animation_step: (active.target_click, active.target_click_count),
+            video,
             intent_seq: active.intent_seq,
             revision,
         }
