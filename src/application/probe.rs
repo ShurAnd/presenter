@@ -43,6 +43,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         Arc::new(|| {}),
     );
     let mut playback_adapter = ProbePlaybackAdapter::default();
+    let mut probe_fleet_event_tx = Vec::new();
     let initial = handle.snapshot();
     if initial.recovery.prompt.is_none() {
         return Err("runtime не загрузил сохранённое состояние в snapshot".into());
@@ -3085,6 +3086,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             for generation in 1..=24u64 {
                 queue.push(observation(generation, PlaybackPhase::Failed, 1));
             }
+            // Несколько последовательных переполнений без drain: каждый
+            // вытесненный terminal должен сохранить адрес.
+            for generation in 25..=56u64 {
+                queue.push(observation(generation, PlaybackPhase::Failed, 1));
+            }
             if queue.terminal_len() > 16 {
                 return Err(format!(
                     "terminal queue не ограничена: {}",
@@ -3094,13 +3100,23 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             if queue.overflowed().2 == 0 {
                 return Err("переполнение terminal queue не отражено".into());
             }
-            let overflow = queue.pop_front().ok_or_else(|| {
-                "явный адресный Unconfirmed не сформирован при переполнении".to_string()
-            })?;
-            if overflow.phase != PlaybackPhase::Unconfirmed {
+            let mut overflow_generations = std::collections::BTreeSet::new();
+            for _ in 0..8 {
+                let overflow = queue.pop_front().ok_or_else(|| {
+                    "адресный Unconfirmed потерян при повторном переполнении".to_string()
+                })?;
+                if overflow.phase != PlaybackPhase::Unconfirmed {
+                    return Err(format!(
+                        "вытесненный terminal не стал Unconfirmed: {}",
+                        overflow.phase.label()
+                    ));
+                }
+                overflow_generations.insert(overflow.generation.0);
+            }
+            if overflow_generations.len() != 8 {
                 return Err(format!(
-                    "вытесненный terminal не стал Unconfirmed: {}",
-                    overflow.phase.label()
+                    "адресные Unconfirmed повторяются/перезаписаны: {:?}",
+                    overflow_generations
                 ));
             }
         }
@@ -3350,13 +3366,14 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 return Err("старое поколение sync выдано за актуальную готовность".into());
             }
         }
-        // Retry и Stop идут через владельца, а не через GUI-копию handle.
+        // Retry идёт через владельца, а не через GUI-копию handle.
         match handle.submit(AppCommand::Sync(
             crate::application::sync::SyncCommand::Retry,
         )) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("Sync Retry: {other:?}")),
         }
+        // Первый Controller: Stop подтверждён, затем Detach.
         match handle.submit(AppCommand::Sync(
             crate::application::sync::SyncCommand::Stop,
         )) {
@@ -3364,12 +3381,22 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             other => return Err(format!("Sync Stop: {other:?}")),
         }
         if !wait_until(Duration::from_secs(5), || {
-            handle.snapshot().sync.stop_confirmed
+            handle.snapshot().sync.lifecycle
+                == crate::application::sync::SyncLifecycle::ConfirmedStopped
         }) {
             return Err("sync worker не подтвердил остановку".into());
         }
-        // Оставляем sync активным до shutdown: ApplicationRuntime done flag
-        // должен включать фактическое завершение worker'а.
+        match handle.submit(AppCommand::Fleet(
+            crate::application::commands::FleetCommand::Detach { clear: false },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Fleet Detach 1: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(2), || !handle.snapshot().fleet.attached) {
+            return Err("Fleet Detach не освободил receiver".into());
+        }
+        // Start → Attach нового Controller: свежий worker не должен быть
+        // остановлен Attach'ем.
         match handle.submit(AppCommand::Sync(
             crate::application::sync::SyncCommand::Start {
                 max_parallel: 2,
@@ -3377,10 +3404,169 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             },
         )) {
             CommandReply::Accepted { .. } => {}
-            other => return Err(format!("Sync restart: {other:?}")),
+            other => return Err(format!("Sync Start 1 after detach: {other:?}")),
         }
         if !wait_until(Duration::from_secs(2), || handle.snapshot().sync.active) {
-            return Err("sync worker не перезапущен перед shutdown".into());
+            return Err("sync worker не запущен после Detach".into());
+        }
+        if handle.snapshot().sync.worker_generation.is_some() {
+            return Err("новый worker уже привязан до Attach".into());
+        }
+        let (event_tx_1, event_rx_1) = std::sync::mpsc::sync_channel(16);
+        probe_fleet_event_tx.push(event_tx_1);
+        let generation_before = handle.snapshot().fleet.generation;
+        match handle.submit(AppCommand::Fleet(
+            crate::application::commands::FleetCommand::Attach {
+                receiver: event_rx_1,
+                handle: None,
+                reset: false,
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Fleet Attach 1: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            snapshot.fleet.attached
+                && snapshot.sync.active
+                && snapshot.sync.worker_generation == Some(snapshot.fleet.generation)
+                && snapshot.fleet.generation > generation_before
+        }) {
+            let snapshot = handle.snapshot();
+            return Err(format!(
+                "Attach нового Controller остановил/не привязал sync: active={} worker={:?} fleet={} generation={}",
+                snapshot.sync.active,
+                snapshot.sync.worker_generation,
+                snapshot.fleet.attached,
+                snapshot.fleet.generation
+            ));
+        }
+        // Stop → Detach → Pending Start → Attach: второй Controller получает
+        // свой активный worker и полный desired set.
+        match handle.submit(AppCommand::Sync(
+            crate::application::sync::SyncCommand::Stop,
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Sync Stop 2: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(5), || {
+            handle.snapshot().sync.lifecycle
+                == crate::application::sync::SyncLifecycle::ConfirmedStopped
+        }) {
+            return Err("второй sync worker не подтвердил остановку".into());
+        }
+        match handle.submit(AppCommand::Fleet(
+            crate::application::commands::FleetCommand::Detach { clear: false },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Fleet Detach 2: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(2), || !handle.snapshot().fleet.attached) {
+            return Err("второй Fleet Detach не освободил receiver".into());
+        }
+        #[cfg(debug_assertions)]
+        {
+            // Runtime занят: submit Sync Start обязан вернуть Pending, а
+            // фактический результат находится по CommandId.
+            let _hold = handle.try_submit(AppCommand::DiagnosticHold(
+                Duration::from_millis(6_500),
+            ));
+            std::thread::sleep(Duration::from_millis(150));
+            let command = match handle.submit(AppCommand::Sync(
+                crate::application::sync::SyncCommand::Start {
+                    max_parallel: 2,
+                    rate_mbit: 0,
+                },
+            )) {
+                CommandReply::Pending { command } => command,
+                other => {
+                    return Err(format!("Sync Start при занятом runtime: {other:?}"))
+                }
+            };
+            if !wait_until(Duration::from_secs(9), || {
+                matches!(
+                    handle.command_result(command),
+                    Some(CommandReply::Accepted { .. })
+                )
+            }) {
+                return Err("Pending SyncCommand::Start потерян в command journal".into());
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        match handle.submit(AppCommand::Sync(
+            crate::application::sync::SyncCommand::Start {
+                max_parallel: 2,
+                rate_mbit: 0,
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Sync Start 2: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(3), || handle.snapshot().sync.active) {
+            return Err("sync worker не запущен перед вторым Attach".into());
+        }
+        let (event_tx_2, event_rx_2) = std::sync::mpsc::sync_channel(16);
+        probe_fleet_event_tx.push(event_tx_2);
+        let generation_before = handle.snapshot().fleet.generation;
+        match handle.submit(AppCommand::Fleet(
+            crate::application::commands::FleetCommand::Attach {
+                receiver: event_rx_2,
+                handle: None,
+                reset: false,
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("Fleet Attach 2: {other:?}")),
+        }
+        if !wait_until(Duration::from_secs(2), || {
+            let snapshot = handle.snapshot();
+            snapshot.fleet.attached
+                && snapshot.sync.active
+                && snapshot.sync.worker_generation == Some(snapshot.fleet.generation)
+                && snapshot.fleet.generation > generation_before
+                && !snapshot.sync.desired.is_empty()
+        }) {
+            let snapshot = handle.snapshot();
+            return Err(format!(
+                "второй Controller не получил активный sync: active={} worker={:?} lifecycle={} desired={}",
+                snapshot.sync.active,
+                snapshot.sync.worker_generation,
+                snapshot.sync.lifecycle.label(),
+                snapshot.sync.desired.len()
+            ));
+        }
+        // Оставляем второй Controller и sync активными до shutdown.
+        #[cfg(debug_assertions)]
+        {
+            // Потеря stop confirmation не должна превращаться в успешный
+            // shutdown только из-за отсутствия handle/receiver.
+            let port = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let mut service = crate::application::sync::SyncService::new(
+                port,
+                std::sync::Arc::new(|| {}),
+                0,
+            );
+            let never = service.shutdown();
+            if never.release_confirmed
+                || never.lifecycle != crate::application::sync::SyncLifecycle::NeverStarted
+            {
+                return Err(format!(
+                    "NeverStarted sync выдан за confirmed stop: lifecycle={} confirmed={}",
+                    never.lifecycle.label(),
+                    never.release_confirmed
+                ));
+            }
+            service.diagnostic_stop_unconfirmed();
+            let lost = service.shutdown();
+            if lost.release_confirmed
+                || lost.lifecycle != crate::application::sync::SyncLifecycle::Unconfirmed
+            {
+                return Err(format!(
+                    "потеря stop confirmation выдана за остановку: lifecycle={} confirmed={}",
+                    lost.lifecycle.label(),
+                    lost.release_confirmed
+                ));
+            }
         }
         // Оставляем активный playback до shutdown, чтобы проверить
         // неподтверждённое освобождение в ShutdownReport.

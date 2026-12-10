@@ -384,21 +384,29 @@ struct PublishedEngine {
 pub(crate) struct EngineObservationQueue {
     intermediate: VecDeque<crate::application::playback::LocalEngineObservation>,
     terminal: VecDeque<crate::application::playback::LocalEngineObservation>,
-    terminal_overflow: Option<crate::application::playback::LocalEngineObservation>,
+    /// Адресные Unconfirmed, полученные при переполнении terminal queue.
+    /// Ограничены, но не перезаписывают друг друга одним слотом. При
+    /// исчерпании резерва старейший адресный результат фиксируется в журнале
+    /// как потерянный, а не выдаётся за доставленный.
+    terminal_overflow: VecDeque<crate::application::playback::LocalEngineObservation>,
     coalesced: u64,
     dropped_intermediate: u64,
     terminal_overflowed: u64,
+    terminal_overflow_dropped: u64,
 }
+
+const MAX_TERMINAL_OVERFLOW_OBSERVATIONS: usize = 64;
 
 impl Default for EngineObservationQueue {
     fn default() -> Self {
         Self {
             intermediate: VecDeque::new(),
             terminal: VecDeque::new(),
-            terminal_overflow: None,
+            terminal_overflow: VecDeque::new(),
             coalesced: 0,
             dropped_intermediate: 0,
             terminal_overflowed: 0,
+            terminal_overflow_dropped: 0,
         }
     }
 }
@@ -441,7 +449,16 @@ impl EngineObservationQueue {
                     );
                     evicted.phase = crate::application::playback::PlaybackPhase::Unconfirmed;
                     evicted.position = None;
-                    self.terminal_overflow = Some(evicted);
+                    if self.terminal_overflow.len() >= MAX_TERMINAL_OVERFLOW_OBSERVATIONS {
+                        self.terminal_overflow_dropped =
+                            self.terminal_overflow_dropped.saturating_add(1);
+                        crate::jlog!(
+                            "[OperatorRuntime] ENGINE_TERMINAL_OVERFLOW_DROPPED gen={}",
+                            evicted.generation.0
+                        );
+                    } else {
+                        self.terminal_overflow.push_back(evicted);
+                    }
                 }
             }
             self.terminal.push_back(observation);
@@ -492,7 +509,7 @@ impl EngineObservationQueue {
     /// Terminal доставляются первыми: промежуточный backlog не должен
     /// задерживать освобождение ресурса.
     pub(crate) fn pop_front(&mut self) -> Option<crate::application::playback::LocalEngineObservation> {
-        if let Some(overflow) = self.terminal_overflow.take() {
+        if let Some(overflow) = self.terminal_overflow.pop_front() {
             return Some(overflow);
         }
         if let Some(observation) = self.terminal.pop_front() {
@@ -502,7 +519,7 @@ impl EngineObservationQueue {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.intermediate.len() + self.terminal.len() + usize::from(self.terminal_overflow.is_some())
+        self.intermediate.len() + self.terminal.len() + self.terminal_overflow.len()
     }
 
     pub(crate) fn terminal_len(&self) -> usize {

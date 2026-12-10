@@ -1062,6 +1062,9 @@ struct App {
         application::commands::CommandId,
         std::sync::Arc<fleet::ControllerHandle>,
     )>,
+    /// Sync Start, по которому runtime вернул Pending; продолжение запуска
+    /// Controller выполняется по CommandId.
+    pending_fleet_sync_start: Option<ui_fleet::PendingFleetSyncStart>,
     /// Окно оператора (один immediate viewport общего App).
     operator: ui_operator::OperatorState,
     /// FIX №6.4: независимый оконный runtime материала оператора.
@@ -1453,6 +1456,7 @@ impl App {
             pending_material_commands: std::collections::VecDeque::new(),
             application,
             pending_fleet_attach: None,
+            pending_fleet_sync_start: None,
             operator: ui_operator::OperatorState::default(),
             operator_runtime: operator_runtime::OperatorRuntime::new(operator_local_muted),
             remote_scene: None,

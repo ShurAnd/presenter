@@ -47,6 +47,10 @@ pub(crate) struct SyncSnapshot {
     pub(crate) revision: u64,
     /// Поколение Controller, к которому привязан текущий handle.
     pub(crate) controller_generation: u64,
+    /// Поколение, для которого предназначен worker; `None` — свежий worker
+    /// ещё не привязан к Attach.
+    pub(crate) worker_generation: Option<u64>,
+    pub(crate) lifecycle: SyncLifecycle,
     pub(crate) desired: Vec<MaterialSyncSource>,
     pub(crate) snapshot: Option<sync::Snapshot>,
     pub(crate) last_error: Option<String>,
@@ -107,11 +111,36 @@ impl SyncSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SyncLifecycle {
+    #[default]
+    NeverStarted,
+    Running,
+    StopPending,
+    ConfirmedStopped,
+    Unconfirmed,
+}
+
+impl SyncLifecycle {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NeverStarted => "never-started",
+            Self::Running => "running",
+            Self::StopPending => "stop-pending",
+            Self::ConfirmedStopped => "confirmed-stopped",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SyncShutdownReport {
     pub(crate) was_active: bool,
     pub(crate) desired_materials: usize,
     pub(crate) stop_posted: bool,
+    /// Фактическое состояние worker'а. Отсутствие handle не является
+    /// подтверждённой остановкой.
+    pub(crate) lifecycle: SyncLifecycle,
     /// Worker подтвердил фактический выход. Stop posted сам по себе этого не
     /// доказывает.
     pub(crate) release_confirmed: bool,
@@ -122,6 +151,10 @@ pub(crate) struct SyncShutdownReport {
 
 pub(crate) struct SyncService {
     handle: Option<sync::Handle>,
+    /// Controller generation, для которого предназначен текущий worker.
+    /// `None` — свежий worker ещё не привязан к Attach.
+    worker_binding: Option<u64>,
+    lifecycle: SyncLifecycle,
     port: Arc<Mutex<Option<Sender<sync::Input>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     desired: Vec<MaterialSyncSource>,
@@ -147,6 +180,8 @@ impl SyncService {
         snapshot.controller_generation = controller_generation;
         Self {
             handle: None,
+            worker_binding: None,
+            lifecycle: SyncLifecycle::NeverStarted,
             port,
             wake,
             desired: Vec::new(),
@@ -169,6 +204,8 @@ impl SyncService {
         self.poll_stop();
         self.snapshot.active = self.handle.is_some();
         self.snapshot.desired = self.desired.clone();
+        self.snapshot.worker_generation = self.worker_binding;
+        self.snapshot.lifecycle = self.lifecycle;
         self.snapshot.revision = self.snapshot.revision.max(1);
         self.snapshot.clone()
     }
@@ -177,7 +214,7 @@ impl SyncService {
         if self.handle.is_some() {
             return Err("Fleet sync уже запущен".into());
         }
-        if self.stop_rx.is_some() && !self.snapshot.stop_confirmed {
+        if self.stop_rx.is_some() && self.lifecycle != SyncLifecycle::ConfirmedStopped {
             return Err("предыдущий sync worker ещё не подтвердил остановку".into());
         }
         let handle = sync::Handle::start_with_limits(self.wake.clone(), max_parallel, rate_mbit);
@@ -188,6 +225,8 @@ impl SyncService {
         }
         self.handle = Some(handle);
         self.stop_rx = None;
+        self.worker_binding = None;
+        self.lifecycle = SyncLifecycle::Running;
         self.last_snapshot = sync::Snapshot::default();
         self.snapshot.snapshot = None;
         self.applied_identity.clear();
@@ -196,6 +235,7 @@ impl SyncService {
         self.snapshot.active = true;
         self.snapshot.stop_posted = false;
         self.snapshot.stop_confirmed = false;
+        self.snapshot.lifecycle = self.lifecycle;
         self.snapshot.last_error = None;
         self.snapshot.revision = self.snapshot.revision.saturating_add(1);
         self.dirty = true;
@@ -216,6 +256,8 @@ impl SyncService {
             Err(error) => *error.into_inner() = None,
         }
         self.stop_rx = handle.stop_async();
+        self.worker_binding = None;
+        self.lifecycle = SyncLifecycle::StopPending;
         self.last_snapshot = sync::Snapshot::default();
         self.snapshot.snapshot = None;
         self.applied_identity.clear();
@@ -224,6 +266,7 @@ impl SyncService {
         self.snapshot.active = false;
         self.snapshot.stop_posted = true;
         self.snapshot.stop_confirmed = false;
+        self.snapshot.lifecycle = self.lifecycle;
         self.snapshot.revision = self.snapshot.revision.saturating_add(1);
         self.dirty = true;
         crate::jlog!(
@@ -243,50 +286,73 @@ impl SyncService {
             // выхода worker'а, но timeout не выдаём за подтверждение.
             match rx.recv_timeout(std::time::Duration::from_secs(5)) {
                 Ok(()) => {
+                    self.lifecycle = SyncLifecycle::ConfirmedStopped;
                     self.snapshot.stop_confirmed = true;
                 }
                 Err(_) => {
+                    self.lifecycle = SyncLifecycle::Unconfirmed;
+                    self.snapshot.stop_confirmed = false;
                     self.snapshot.last_error =
                         Some("sync worker не подтвердил остановку за 5 с".into());
                 }
             }
-        } else if !was_active {
+        } else if self.lifecycle == SyncLifecycle::ConfirmedStopped {
+            // Подтверждение уже было получено ранее; отсутствие handle само по
+            // себе не является подтверждением.
             self.snapshot.stop_confirmed = true;
+        } else if self.lifecycle == SyncLifecycle::NeverStarted {
+            self.snapshot.stop_confirmed = false;
+        } else if self.lifecycle != SyncLifecycle::ConfirmedStopped {
+            self.lifecycle = SyncLifecycle::Unconfirmed;
+            self.snapshot.stop_confirmed = false;
         }
+        self.snapshot.lifecycle = self.lifecycle;
         SyncShutdownReport {
             was_active,
             desired_materials: self.desired.len(),
             stop_posted: was_active,
-            release_confirmed: self.snapshot.stop_confirmed,
+            lifecycle: self.lifecycle,
+            release_confirmed: self.lifecycle == SyncLifecycle::ConfirmedStopped,
             active_transfers,
             last_error: self.snapshot.last_error.clone(),
         }
     }
 
-    /// Привязка к поколению Controller. Новый Controller инвалидирует старый
-    /// sync handle: сессии Agent относятся к другому поколению.
+    /// Привязка к поколению Controller. Свежий worker (`worker_binding ==
+    /// None`) принимает поколение нового Controller; worker предыдущего
+    /// Controller останавливается, а не перепривязывается.
     pub(crate) fn bind_controller_generation(&mut self, generation: u64) {
-        if self.snapshot.controller_generation == generation {
-            return;
-        }
-        if self.snapshot.controller_generation == 0 {
-            // Первый Attach Controller: sync worker уже создан по явному
-            // намерению GUI и получает поколение, к которому привязан.
-            self.snapshot.controller_generation = generation;
-            self.snapshot.revision = self.snapshot.revision.saturating_add(1);
-            self.dirty = true;
-            return;
-        }
-        let was_active = self.handle.is_some();
-        if was_active {
-            self.stop();
+        if self.handle.is_some() {
+            match self.worker_binding {
+                None => {
+                    self.worker_binding = Some(generation);
+                    self.snapshot.worker_generation = Some(generation);
+                    self.snapshot.controller_generation = generation;
+                    self.snapshot.revision = self.snapshot.revision.saturating_add(1);
+                    self.dirty = true;
+                    crate::jlog!(
+                        "[SyncService] BIND generation={generation} fresh_worker=true"
+                    );
+                    return;
+                }
+                Some(bound) if bound == generation => {
+                    self.snapshot.controller_generation = generation;
+                    return;
+                }
+                Some(bound) => {
+                    crate::jlog!(
+                        "[SyncService] BIND_MISMATCH generation={generation} worker_generation={bound}; stopping old worker"
+                    );
+                    self.stop();
+                    self.snapshot.last_error = Some(
+                        "поколение Controller изменилось; sync handle остановлен".into(),
+                    );
+                }
+            }
         }
         self.snapshot.controller_generation = generation;
+        self.snapshot.worker_generation = self.worker_binding;
         self.snapshot.revision = self.snapshot.revision.saturating_add(1);
-        if was_active {
-            self.snapshot.last_error =
-                Some("поколение Controller изменилось; sync handle остановлен".into());
-        }
         self.dirty = true;
     }
 
@@ -423,7 +489,9 @@ impl SyncService {
         let Some(rx) = self.stop_rx.as_ref() else { return };
         match rx.try_recv() {
             Ok(()) => {
+                self.lifecycle = SyncLifecycle::ConfirmedStopped;
                 self.snapshot.stop_confirmed = true;
+                self.snapshot.lifecycle = self.lifecycle;
                 self.stop_rx = None;
                 self.snapshot.revision = self.snapshot.revision.saturating_add(1);
                 self.dirty = true;
@@ -431,13 +499,27 @@ impl SyncService {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                // Канал закрылся без подтверждения: это не успех.
-                self.stop_rx = None;
-                self.snapshot.last_error =
-                    Some("sync worker завершился без подтверждения остановки".into());
-                self.dirty = true;
+                self.mark_stop_unconfirmed("sync worker завершился без подтверждения остановки");
             }
         }
+    }
+
+    fn mark_stop_unconfirmed(&mut self, reason: &str) {
+        // Канал закрылся без подтверждения: это не успех и не повод считать
+        // отсутствие handle подтверждённой остановкой.
+        self.lifecycle = SyncLifecycle::Unconfirmed;
+        self.snapshot.stop_confirmed = false;
+        self.snapshot.lifecycle = self.lifecycle;
+        self.stop_rx = None;
+        self.snapshot.last_error = Some(reason.into());
+        self.dirty = true;
+    }
+
+    /// Диагностика probe: воспроизвести потерю подтверждения остановки без
+    /// физического падения worker-потока.
+    #[cfg(debug_assertions)]
+    pub(crate) fn diagnostic_stop_unconfirmed(&mut self) {
+        self.mark_stop_unconfirmed("probe: stop confirmation lost");
     }
 
     fn observe_materials(&mut self, snapshot: &sync::Snapshot) -> Vec<MaterialCommand> {

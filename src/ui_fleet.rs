@@ -67,6 +67,16 @@ pub(crate) struct PendingShowStart {
     pub(crate) context: StartCommitContext,
 }
 
+/// Запуск Controller, ожидающий подтверждения `SyncCommand::Start`.
+/// Receiver/wake уже созданы, но Controller server ещё не запущен: продолжение
+/// выполняется по CommandId, а не повторной командой.
+pub(crate) struct PendingFleetSyncStart {
+    pub(crate) command: crate::application::commands::CommandId,
+    pub(crate) tx: std::sync::mpsc::SyncSender<FleetEvent>,
+    pub(crate) rx: std::sync::mpsc::Receiver<FleetEvent>,
+    pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
+}
+
 /// Восстановить актуальное накопленное время таймера на момент reconnect.
 fn refreshed_scene(target: &RemoteSceneTarget, now: Instant) -> SceneState {
     let mut scene = target.desired.clone();
@@ -322,6 +332,7 @@ impl App {
     }
 
     pub(crate) fn fleet_poll(&mut self, ctx: &egui::Context) {
+        self.fleet_pending_sync_start_tick();
         if let Some((command, handle)) = self.pending_fleet_attach.take() {
             match self.application.command_result(command) {
                 Some(crate::application::commands::CommandReply::Accepted { .. }) => {
@@ -858,6 +869,7 @@ impl App {
 
     pub(crate) fn fleet_stop_all(&mut self) {
         self.pending_fleet_attach = None;
+        self.pending_fleet_sync_start = None;
         self.fleet_sync_stop();
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();
@@ -950,22 +962,22 @@ impl App {
             self.fleet.controller.status = self.fleet.controller.port_ok().unwrap_err();
             return;
         }
-        let Some(identity) = self.fleet.controller.identity.clone() else {
+        if self.fleet.controller.identity.is_none() {
             self.fleet.controller.status = if self.fleet.controller.identity_error.is_empty() {
                 "TLS-идентичность Controller не готова".into()
             } else {
                 format!("TLS-идентичность: {}", self.fleet.controller.identity_error)
             };
             return;
-        };
-        let Some(security) = self.fleet.controller.security.clone() else {
+        }
+        if self.fleet.controller.security.is_none() {
             self.fleet.controller.status = if self.fleet.controller.security_error.is_empty() {
                 "реестр доверия не загружен".into()
             } else {
                 format!("реестр доверия: {}", self.fleet.controller.security_error)
             };
             return;
-        };
+        }
         // Лабораторный профиль всегда слушает loopback, даже если в файле
         // осталось пустое значение от ранней сборки. Обычный Controller не
         // затрагивается.
@@ -994,22 +1006,52 @@ impl App {
                 rate_mbit: self.fleet.controller.cfg.transfer_rate_limit_mbit,
             },
         )) {
-            crate::application::commands::CommandReply::Accepted { .. } => {}
-            crate::application::commands::CommandReply::Pending { .. } => {
+            crate::application::commands::CommandReply::Accepted { .. } => {
+                self.fleet_controller_after_sync(tx, rx, wake);
+            }
+            crate::application::commands::CommandReply::Pending { command } => {
+                // worker уже мог быть создан; продолжение запуска Controller
+                // выполняется по CommandId, без повторной Start-команды.
+                self.pending_fleet_sync_start = Some(PendingFleetSyncStart {
+                    command,
+                    tx,
+                    rx,
+                    wake,
+                });
                 self.fleet.controller.status =
                     "Запуск синхронизации принят; ожидается подтверждение runtime".into();
-                return;
+            }
+            crate::application::commands::CommandReply::Cancelled { .. } => {
+                self.fleet.controller.status =
+                    "Запуск синхронизации отменён shutdown".into();
             }
             crate::application::commands::CommandReply::Rejected(error) => {
                 self.fleet.controller.status = error.message;
-                return;
             }
             other => {
                 self.fleet.controller.status =
                     format!("Синхронизация: неожиданный ответ {other:?}");
-                return;
             }
         }
+    }
+
+    /// Продолжение запуска Controller после подтверждённого `SyncCommand::Start`.
+    fn fleet_controller_after_sync(
+        &mut self,
+        tx: std::sync::mpsc::SyncSender<FleetEvent>,
+        rx: std::sync::mpsc::Receiver<FleetEvent>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let Some(identity) = self.fleet.controller.identity.clone() else {
+            self.fleet.controller.status = "TLS-идентичность Controller не готова".into();
+            self.fleet_sync_stop();
+            return;
+        };
+        let Some(security) = self.fleet.controller.security.clone() else {
+            self.fleet.controller.status = "реестр доверия не загружен".into();
+            self.fleet_sync_stop();
+            return;
+        };
         let Some(sync_tx) = self.application.sync_sender() else {
             let _ = self.application.submit(crate::application::commands::AppCommand::Sync(
                 crate::application::sync::SyncCommand::Stop,
@@ -1061,8 +1103,33 @@ impl App {
         jlog!("[FleetController] Оператор запустил WSS-сервер");
     }
 
+    fn fleet_pending_sync_start_tick(&mut self) {
+        let Some(pending) = self.pending_fleet_sync_start.take() else {
+            return;
+        };
+        match self.application.command_result(pending.command) {
+            Some(crate::application::commands::CommandReply::Accepted { .. }) => {
+                self.fleet_controller_after_sync(pending.tx, pending.rx, pending.wake);
+            }
+            Some(crate::application::commands::CommandReply::Rejected(error)) => {
+                self.fleet.controller.status = format!(
+                    "Запуск синхронизации отклонён: {}",
+                    error.message
+                );
+            }
+            Some(crate::application::commands::CommandReply::Cancelled { .. }) => {
+                self.fleet.controller.status =
+                    "Запуск синхронизации отменён shutdown".into();
+            }
+            Some(_) | None => {
+                self.pending_fleet_sync_start = Some(pending);
+            }
+        }
+    }
+
     pub(crate) fn fleet_controller_stop(&mut self) {
         self.pending_fleet_attach = None;
+        self.pending_fleet_sync_start = None;
         self.fleet_sync_stop();
         if let Some(h) = self.fleet.controller.handle.take() {
             h.stop();

@@ -180,6 +180,7 @@ pub(crate) fn test_app() -> App {
         pending_material_commands: std::collections::VecDeque::new(),
         application,
         pending_fleet_attach: None,
+        pending_fleet_sync_start: None,
         operator: ui_operator::OperatorState::default(),
         operator_runtime: crate::operator_runtime::OperatorRuntime::default(),
         remote_scene: None,
