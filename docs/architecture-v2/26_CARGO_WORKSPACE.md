@@ -1,7 +1,7 @@
 # 26. Пакет №7 — Cargo Workspace и первые независимые библиотеки
 
-Статус: структурная реализация выполнена; итоговые проверки и внешнее ревью
-фиксируются отдельно в разделе 11. Пакет не меняет прикладное поведение,
+Статус: **технически завершён; внешнее ревью ожидается**. Итоговые проверки,
+Release и метрики зафиксированы в разделах 9–11. Пакет не меняет прикладное поведение,
 Fleet Protocol 4, `.fleet` v2, `.presentatorpack` v1, форматы recovery/cache,
 CLI или состав одного `presentator.exe`.
 
@@ -363,12 +363,67 @@ library crates; внутренние desktop module paths сохранены re-
 Методика совпадает с пакетом №6: Git blob `.rs` файлы, строки по LF; test-only —
 `tests`, `flow_tests`, `regression_tests`, `test_support`, `*_tests.rs`,
 `tests.rs`, `regression_tests.rs`; inline `#[cfg(test)]` остаётся в production
-файлах. Для №7 в тот же набор добавлен `crates/**/*.rs`. Сравнение выполняется
-строго с `b29988c`; итоговая таблица добавляется после финальных проверок.
+файлах. Для №7 в тот же набор добавлен `crates/**/*.rs`. Сравнение выполнено
+строго между `b29988c` и кодовым HEAD `749f59b842d77ebe7863797c8736577106ec6135`.
 
-Текущие структурные величины: 3 Workspace members, 2 library crates, 5 временных
-re-export statements, 0 GUI dependencies и 0 Windows-specific dependencies у
-каждой новой library. Lock меняется только собственными package entries/edges.
+| Метрика | `b29988c` | Итог кода | Изменение |
+|---|---:|---:|---:|
+| Workspace members | 0 (не Workspace) | 3 | +3 |
+| Реально выделенных library crates | 0 | 2 | +2 |
+| Rust-файлов в `src` + `crates` | 206 | 211 | +5 |
+| Production/test-only файлов | 125 / 81 | 130 / 81 | +5 / 0 |
+| Production Rust lines | 124 869 | 124 894 | **+25** |
+| Test-only Rust lines | 30 764 | 30 764 | **0** |
+| Всего Rust lines | 155 633 | 155 658 | +25 |
+| Перемещено существующих Rust-файлов | — | 2 | material + PPTX analysis |
+| Временные re-export statements | 0 | 5 | совместимые module paths |
+| Cargo.lock | baseline | +20 / −0 строк | только собственные packages/edges |
+| Изменённые сторонние versions/features | — | 0 | `cargo update` не выполнялся |
+| Изменённые существующие публичные контракты | — | 0 | serde/wire/CLI/application сохранены |
+
+Два перемещения выполнены через `git mv`: `src/core/material.rs` и
+`src/materials/pptx_analysis.rs`. Совместимые shims на прежних paths означают, что
+финальный diff не классифицирует их как rename автоматически; это не дополнительные
+копии реализаций. Прирост production lines состоит из crate declarations, mode/timer
+module wiring, re-exports и локального test helper; тестовые строки не потеряны.
+
+Размер новых crates по той же Git blob методике:
+
+| Crate | Rust files | Rust lines | Rust bytes | Состав |
+|---|---:|---:|---:|---|
+| `presentator-core` | 4 | 567 | 23 024 | lib/material/mode/timer |
+| `presentator-pptx` | 1 | 1 690 | 67 142 | analysis + сохранённые tests/fixtures |
+
+Dependencies новых crates:
+
+| Метрика | core | pptx |
+|---|---:|---:|
+| GUI dependencies, direct/transitive | 0 | 0 |
+| Windows-specific dependencies, direct | 0 | 0 |
+| Windows-specific transitive packages | 0 | 2: `windows-sys`, `windows-link` через существующий `zip` |
+| Собственные cycles | 0 | 0 |
+
+PPTX crate не вызывает Windows API и не объявляет Windows dependency. Транзитивные
+`windows-sys 0.61.2`/`windows-link 0.2.1` принадлежат существующему `zip 9.9.0`
+dependency tree и не добавлены в lock этим пакетом. Полные фактические деревья
+находятся в review `verification/tree-core.txt` и `verification/tree-pptx.txt`.
+
+Сокращённый dependency tree:
+
+```text
+presentator-core v3.2.0
+└── serde v1.0.229 (+ derive support)
+
+presentator-pptx v3.2.0
+├── presentator-core v3.2.0
+├── quick-xml v0.41.0
+├── serde v1.0.229
+└── zip v9.9.0 (+ его прежние transitive dependencies)
+```
+
+Функциональные изменения: **отсутствуют**. Новые public types необходимы для
+независимых libraries, но существующие enum variants, serialization names/defaults,
+CLI, network/data formats и application contracts не изменены.
 
 ## 10. Оставшиеся риски и ограничения
 
@@ -385,6 +440,81 @@ re-export statements, 0 GUI dependencies и 0 Windows-specific dependencies у
 
 ## 11. Итоговые проверки и handoff
 
-Финальные commands, Debug/Release probes, EXE hash, commits и метрики фиксируются
-здесь после завершения Release. Пакет останавливается для внешнего ревью; №8 не
-начат. Push, merge и tag не выполняются.
+Итоговый HEAD рабочего кода:
+`749f59b842d77ebe7863797c8736577106ec6135`. После него менялась только
+документация и отчётные артефакты. Кодовые коммиты:
+
+1. `2a203b3b774d1c5320f0c18bdc2e8243941a8101` — Workspace configuration;
+2. `cce0d7d5b8308797b6bddc7f1fc80fc659cc8914` — `presentator-core`;
+3. `89e1319b48d3d70419f3bd1c039dc53fd1fe691f` — `presentator-pptx`;
+4. `749f59b842d77ebe7863797c8736577106ec6135` — production wiring, scripts,
+   dependency map и первичная документация.
+
+Итоговая документация завершается отдельным commit
+`docs(architecture): complete cargo workspace handoff`.
+
+Все проверки относятся к итоговому коду и выполнялись последовательно, без
+параллельной Release-сборки с Debug probes:
+
+| Проверка | Результат |
+|---|---|
+| Baseline `cargo check` | PASS |
+| Baseline Debug application probe | PASS, 20/20 Vinteo |
+| `cargo metadata --no-deps --format-version 1` | PASS, 3 members |
+| `cargo check --locked` | PASS |
+| `cargo check --locked --workspace` | PASS |
+| `cargo check --locked --workspace --all-targets` | PASS |
+| `cargo check --locked --workspace --all-targets --features presentator/stage761-test-driver` | PASS |
+| `cargo check --locked -p presentator-core --all-targets` | PASS |
+| `cargo check --locked -p presentator-pptx --all-targets` | PASS |
+| `cargo tree -p presentator-core` / `-p presentator-pptx` | PASS, деревья сохранены |
+| Два последовательных Debug application probe | **PASS / PASS** |
+| `scripts/build_release.ps1 -SkipTests` | PASS, Release 2m 22s |
+| Release application probe | PASS |
+| `python scripts/scan_ui_symbols.py` | PASS, подозрительных символов нет |
+| PowerShell parser для 8 изменённых scripts | PASS |
+| `git diff --check` | PASS |
+
+Первый финальный Debug probe:
+
+```text
+APPLICATION_PROBE OK instance=117763896957927425 revision=424 commands=255 deadlines=1086 snapshots=424 cancelled=256 state_removed=true vinteo_checked=20 vinteo_scenarios=20 vinteo_pending=none vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=2 scene_locally_closed=0 scene_unconfirmed=2
+```
+
+Второй финальный Debug probe:
+
+```text
+APPLICATION_PROBE OK instance=117763899024605185 revision=431 commands=255 deadlines=1084 snapshots=431 cancelled=256 state_removed=true vinteo_checked=20 vinteo_scenarios=20 vinteo_pending=none vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=2 scene_locally_closed=0 scene_unconfirmed=2
+```
+
+Release probe:
+
+```text
+APPLICATION_PROBE OK instance=117763911931068417 revision=266 commands=194 deadlines=446 snapshots=266 cancelled=0 state_removed=true vinteo_checked=0 vinteo_scenarios=0 vinteo_pending=none vinteo_hardware=PENDING scene_checked=0 scene_scenarios=0 scene_pending=none scene_errors=9 scene_locally_closed=0 scene_unconfirmed=0
+```
+
+Повтор Vinteo 20 FAIL из пакета №6 не возник ни в baseline, ни в двух финальных
+Debug probes. Проверка, таймауты и worker не менялись; подтверждённого повторного
+неоднозначного POST в этом пакете нет. Разный набор Debug/Release diagnostics —
+существующее поведение probe.
+
+Release EXE:
+
+```text
+path=D:\rust_projects\presenter\target\release\presentator.exe
+size=84080640 bytes
+sha256=6E8E0FF5E7D5B92BFF6CF1EBEC321A655DFD637540EDDC34A7A7799C95A25BB9
+```
+
+Review-комплект: `review_packages/Presentator_workspace_20261210_233251.zip`.
+Он содержит полный Git diff от `b29988c`, изменённые исходники/документы,
+Cargo manifests/lock, dependency trees, metadata, checks/probe logs, metrics и
+итоговый report. EXE, `target`, node_modules, секреты, пользовательские материалы
+и unchanged vendored OOXML не включаются. SHA-256 ZIP/diff приводятся во внешнем
+итоговом отчёте и рядом в `.sha256` файлах.
+
+Не запускались по ограничению задания: `cargo test`, `cargo test --list`, частичные
+tests, Clippy, cargo audit, Fleet Lab и Vinteo smoke. Физическая приёмка в №7 не
+выполнялась. Для №8 начинать с раздела 7, не с механического переноса Fleet или
+Application целиком. Пакет останавливается для внешнего ревью; №8 не начат. Push,
+merge и tag не выполнялись.

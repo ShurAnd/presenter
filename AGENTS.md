@@ -84,12 +84,13 @@
   `docs/architecture-v2/25_MODULE_REORGANIZATION.md`. Cargo Workspace, Tauri/React
   и production OOXML не начинать до отдельного задания №7.
   Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
-- Пакет №7 преобразовал проект в Cargo Workspace с тремя members: корневой
-  binary package `presentator` и независимые `presentator-core`/`presentator-pptx`.
+- Пакет №7 технически завершён и преобразовал проект в Cargo Workspace с тремя
+  members: корневой binary package `presentator` и независимые `presentator-core`/`presentator-pptx`.
   Material/navigation, AppMode, Timer/TimerInfo и PPTX analysis имеют единственную
   реализацию в libraries; старые module paths сохранены re-export'ами. Один EXE,
   CLI, Protocol 4 и форматы сохранены. Границы, метрики, проверки и план №8:
-  `docs/architecture-v2/26_CARGO_WORKSPACE.md`. Пакет №8 не начинать.
+  `docs/architecture-v2/26_CARGO_WORKSPACE.md`. Workspace checks, два Debug probe,
+  Release build/probe и UI scan PASS; тесты не запускались. Пакет №8 не начинать.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.

@@ -35,9 +35,10 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   ресурсы и application owners сохранены; Debug/Release checks и probes PASS.
   Cargo Workspace не создавался. Структура, метрики и карта crates —
   [25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md).
-- **Пакет №7 — структурная реализация выполнена.** Создан Workspace с корневым
+- **Пакет №7 — технически завершён.** Создан Workspace с корневым
   desktop package и независимыми `presentator-core`/`presentator-pptx`; один EXE,
-  Protocol 4 и форматы сохранены. Границы, проверки и handoff №8 —
+  Protocol 4 и форматы сохранены. Workspace checks, два Debug probe, Release
+  build/probe и UI scan PASS; тесты не запускались. Границы, проверки и handoff №8 —
   [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md).
 
 Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,

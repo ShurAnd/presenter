@@ -139,13 +139,14 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ### 7. Cargo Workspace
 
-- **Статус:** **СТРУКТУРНАЯ РЕАЛИЗАЦИЯ ВЫПОЛНЕНА.** Workspace содержит корневой
+- **Статус:** **ТЕХНИЧЕСКИ ЗАВЕРШЁН.** Workspace содержит корневой
   desktop package, `presentator-core` и `presentator-pptx`; production использует
   обе libraries через единые реализации и совместимые re-exports. Material/navigation,
   AppMode, Timer/TimerInfo и PPTX analysis перенесены без изменения контрактов.
   Общий Cargo.lock, один EXE, CLI/lab и feature driver сохранены. Границы, метрики,
   проверки и конкретный план устранения оставшихся циклов:
-  [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md). Пакет №8 не начат.
+  [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md). Workspace checks, два Debug probe,
+  Release build/probe и UI scan PASS; тесты не запускались. Пакет №8 не начат.
 - **Объём:** ввести Workspace, переносить crates по одному, общие dependency versions,
   apps/desktop composition, сохранить существующий EXE/packaging.
 - **Зависимости:** №6. **Компоненты:** Cargo.toml/lock, crates, apps, build scripts.

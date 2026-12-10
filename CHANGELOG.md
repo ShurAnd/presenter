@@ -16,9 +16,10 @@
   Protocol 4, форматы, CLI, application contracts и тестовые сценарии сохранены.
 - Coverage/verify/export/UI-scan scripts охватывают `crates/`; конкретная карта
   устранения оставшихся циклов и handoff №8 подготовлены.
-- Подробности, метрики и фактические проверки:
-  `docs/architecture-v2/26_CARGO_WORKSPACE.md`. Тесты, Clippy, audit, Fleet Lab и
-  Vinteo smoke не запускались; пакет №8 не начат.
+- Workspace/`--locked` checks, feature driver, package checks, два Debug probe,
+  Release build/probe, UI scan и `git diff --check` PASS. Подробности, метрики и
+  фактические проверки: `docs/architecture-v2/26_CARGO_WORKSPACE.md`. Тесты, Clippy,
+  audit, Fleet Lab и Vinteo smoke не запускались; пакет №8 не начат.
 
 ### Пакет №6 — структурная реорганизация модулей
 
