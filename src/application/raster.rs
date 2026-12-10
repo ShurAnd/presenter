@@ -11,7 +11,6 @@ use super::show::ShowSnapshot;
 pub(crate) enum RasterPriority {
     #[default]
     Idle,
-    Recovery,
     Active,
     Explicit,
 }
@@ -30,7 +29,6 @@ pub(crate) struct RasterSnapshot {
     pub(crate) prepare_item: Option<u64>,
     /// Recovery target: материал и слайд, который нужно подготовить первым.
     pub(crate) recovery_target: Option<(u64, u32)>,
-    pub(crate) error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,8 +36,6 @@ pub(crate) enum RasterCommand {
     /// Явная подготовка всей презентации (кнопка оператора).
     PrepareItem(u64),
     Cancel,
-    /// Диагностический Retry после ошибки платформенной подготовки.
-    Retry,
 }
 
 pub(crate) struct RasterService {
@@ -91,10 +87,6 @@ impl RasterService {
             }
             RasterCommand::Cancel => {
                 self.explicit = None;
-                self.prepare_attempt = self.prepare_attempt.wrapping_add(1).max(1);
-                self.dirty = true;
-            }
-            RasterCommand::Retry => {
                 self.prepare_attempt = self.prepare_attempt.wrapping_add(1).max(1);
                 self.dirty = true;
             }
@@ -219,7 +211,6 @@ impl RasterService {
             prepare_generation: explicit_generation,
             prepare_item: explicit_item.map(|(id, _)| id),
             recovery_target,
-            error: None,
         };
     }
 }

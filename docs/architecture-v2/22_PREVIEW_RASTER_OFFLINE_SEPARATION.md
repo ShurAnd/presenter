@@ -95,9 +95,9 @@ terminal/shutdown состояния. Платформенный COM/PDFium/PNG 
 Остаются №5.6.5 (Vinteo и оставшиеся службы) и №5.7 (физическая приёмка).
 
 Финальный debug probe:
-`APPLICATION_PROBE OK instance=117760608653737985 revision=274 commands=188 deadlines=337 snapshots=274 cancelled=256 state_removed=true`.
+`APPLICATION_PROBE OK instance=117760623577464833 revision=267 commands=188 deadlines=345 snapshots=267 cancelled=256 state_removed=true`.
 
-Метрики относительно `ada8166`: Rust-файлов 186→189, строк 142 713→144 573,
-application 23→26 файлов и 15 822→17 579 строк, полей `App` 61→66,
+Метрики относительно `ada8166`: Rust-файлов 186→189, строк 142 713→144 571,
+application 23→26 файлов и 15 822→17 574 строк, полей `App` 61→66,
 GUI-dependent Preview/Raster target decisions 1/1→0/0, GUI-owned Offline
 lifecycle 2→0 (worker execution остаётся adapter'ом).

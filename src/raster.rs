@@ -126,6 +126,7 @@ impl RasterPreparation {
 
     /// Полная подготовка, связанная с активной группой/восстановлением.
     /// Может быть снята, когда Raster-участников не осталось.
+    #[cfg(test)]
     pub fn prepare_all(&mut self, item_id: u64) {
         self.prepare_all = Some(item_id);
         self.prepare_all_explicit = false;

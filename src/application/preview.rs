@@ -103,7 +103,6 @@ pub(crate) enum PreviewCommand {
         generation: u64,
         message: String,
     },
-    ClearError,
 }
 
 pub(crate) struct PreviewService {
@@ -185,11 +184,6 @@ impl PreviewService {
             } => {
                 if generation == self.generation {
                     self.error = Some(message);
-                    self.dirty = true;
-                }
-            }
-            PreviewCommand::ClearError => {
-                if self.error.take().is_some() {
                     self.dirty = true;
                 }
             }

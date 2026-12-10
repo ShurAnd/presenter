@@ -412,6 +412,7 @@ impl App {
         // Application Runtime определяет необходимость и приоритет Raster.
         // GUI только исполняет платформенную подготовку.
         let raster = self.application.snapshot().raster.clone();
+        let _raster_generation = raster.generation;
         self.raster.set_active_need(raster.active_need);
         self.raster.set_target_agents(raster.target_agents.clone());
         if raster.prepare_generation != self.raster_prepare_generation_reported {

@@ -309,10 +309,10 @@ decoder, TextureHandle/viewport, PNG/JPEG export, ZIP worker и Vinteo.
 | Метрика | `ada8166` | №5.6.4 |
 |---|---:|---:|
 | Rust-файлов в `src` | 186 | 189 |
-| Строк Rust | 142 713 | 144 573 |
+| Строк Rust | 142 713 | 144 571 |
 | Строк в test-only файлах | 19 168 | 19 168 |
 | Файлов application | 23 | 26 |
-| Строк application | 15 822 | 17 579 |
+| Строк application | 15 822 | 17 574 |
 | Полей `App` | 61 | 66 |
 | GUI-dependent Preview target decisions | 1 | 0 |
 | GUI-dependent Raster request decisions | 1 | 0 |
@@ -339,7 +339,7 @@ decoder, TextureHandle/viewport, PNG/JPEG export, ZIP worker и Vinteo.
 
 Финальный debug probe №5.6.4:
 
-`APPLICATION_PROBE OK instance=117760608653737985 revision=274 commands=188 deadlines=337 snapshots=274 cancelled=256 state_removed=true`
+`APPLICATION_PROBE OK instance=117760623577464833 revision=267 commands=188 deadlines=345 snapshots=267 cancelled=256 state_removed=true`
 
 Физическая приёмка COM/PDFium/PNG/GPU не заявляется.
 

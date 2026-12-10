@@ -492,6 +492,7 @@ impl AgentApp {
 
     fn poll_cache_import(&mut self, ctx: &egui::Context) {
         self.cache_import.poll();
+        let _changed = self.cache_import.take_dirty();
         let snapshot = self.cache_import.snapshot();
         if let Some(error) = snapshot.error.as_ref().filter(|error| !error.is_empty()) {
             if self.cache_import_error != *error {

@@ -41,19 +41,6 @@ pub(crate) enum OfflineExportState {
     Cancelled,
 }
 
-impl OfflineExportState {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Planned => "planned",
-            Self::Running => "running",
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OfflineExportProgress {
     pub(crate) phase: String,
@@ -211,7 +198,7 @@ impl OfflineExportService {
                     }
                     if material.kind == crate::material::MaterialKind::PowerPoint {
                         let mut external = material.linked.len();
-                        let mut analysis_pending = false;
+                        let analysis_pending;
                         match self.analysis.get(&material.id) {
                             Some((count, pending)) => {
                                 external = external.saturating_add(*count);

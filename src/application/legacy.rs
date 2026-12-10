@@ -282,6 +282,28 @@ impl App {
         if self.preview_selected != snapshot.preview.selected_material {
             self.preview_selected = snapshot.preview.selected_material;
         }
+        self.offline.warnings = snapshot.offline_export.warnings.clone();
+        if let Some(progress) = &snapshot.offline_export.progress {
+            self.offline.status = format!(
+                "Экспорт: {} · {}/{} · {} байт · {}",
+                progress.phase, progress.done, progress.total, progress.bytes, progress.message
+            );
+        }
+        if let Some(summary) = &snapshot.offline_export.summary {
+            self.offline.status = format!(
+                "Пакет готов: {} · {} материалов, {} объектов, {} Raster-слайдов · {} байт",
+                summary.path.display(),
+                summary.materials,
+                summary.objects,
+                summary.raster_slides,
+                summary.bytes
+            );
+        }
+        if let Some(error) = &snapshot.offline_export.error {
+            if self.offline.error.as_ref() != Some(error) {
+                self.offline.error = Some(error.clone());
+            }
+        }
         if snapshot.audio.removal_revision != self.player.applied_audio_removal {
             let applied = self.player.applied_audio_removal;
             for (revision, paths) in snapshot
