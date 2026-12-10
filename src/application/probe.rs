@@ -1077,16 +1077,39 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if !combined {
             return Err("единый desired set не содержит audio source".into());
         }
-        match handle.submit(AppCommand::Audio(AudioCommand::Remove {
-            id: audio_id,
+        // Несколько удалений между GUI pump должны попасть в адресные пакеты.
+        let second_path = dir.join("probe-audio-second.mp3");
+        let _ = std::fs::write(&second_path, b"mp3");
+        match handle.submit(AppCommand::Audio(AudioCommand::Add {
+            src: second_path,
+            name: "probe-track-2.mp3".into(),
         })) {
             CommandReply::Accepted { .. } => {}
-            other => return Err(format!("audio Remove: {other:?}")),
+            other => return Err(format!("audio second Add: {other:?}")),
+        }
+        let second_id = wait_for(Duration::from_secs(2), || {
+            handle
+                .snapshot()
+                .audio
+                .tracks
+                .iter()
+                .find(|track| track.id != audio_id)
+                .map(|track| track.id)
+        })
+        .ok_or_else(|| "второй audio track не появился".to_string())?;
+        for id in [audio_id, second_id] {
+            match handle.submit(AppCommand::Audio(AudioCommand::Remove { id })) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("audio Remove: {other:?}")),
+            }
         }
         if !wait_until(Duration::from_secs(2), || {
-            handle.snapshot().audio.tracks.is_empty()
+            let audio = handle.snapshot().audio.clone();
+            audio.tracks.is_empty()
+                && audio.removal_batches.len() >= 2
+                && audio.removal_batches.iter().any(|(revision, _)| *revision >= 2)
         }) {
-            return Err("audio Remove не обновил ApplicationSnapshot".into());
+            return Err("несколько audio removals потерялись между pump".into());
         }
     }
 
@@ -1192,6 +1215,124 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         if let Some(done) = handle.stop_async() {
             let _ = done.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    // Production PlaybackRuntime: Full при Open/Close и собственные deadline
+    // недоставленных эффектов проверяются на реальном bounded канале.
+    {
+        use crate::application::effects::{new_cancelled_effect_set, PlatformEffect};
+        use crate::application::material_snapshot::{
+            MaterialSnapshot, MaterialView, PreparationStatus, TransferStatus,
+        };
+        use crate::application::playback::{PlaybackCommand, PlaybackPhase};
+        use crate::application::playback_runtime::PlaybackRuntime;
+        use crate::application::show::ShowSnapshot;
+        use std::sync::Arc;
+        use std::time::Duration as StdDuration;
+
+        let runtime_file = dir.join("playback-backpressure.bin");
+        std::fs::write(&runtime_file, b"playback")
+            .map_err(|error| format!("playback file: {error}"))?;
+        let material = MaterialView {
+            id: 1,
+            revision: 1,
+            name: "playback-backpressure.bin".into(),
+            kind: MaterialKind::Image,
+            src: runtime_file,
+            pdf: None,
+            pages: 1,
+            status: PreparationStatus::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+            sha256: Some("f".repeat(64)),
+            size: Some(8),
+            hash_generation: 1,
+            native_ready: true,
+            raster_ready: false,
+            raster_slides: 0,
+            transfer: TransferStatus::Missing,
+            transfer_progress: 0,
+            transfer_error: None,
+            agents: Default::default(),
+            readiness_generation: 0,
+        };
+        let materials = MaterialSnapshot {
+            revision: 1,
+            materials: Arc::new(vec![material]),
+            active_material: None,
+        };
+        let show = ShowSnapshot::default();
+        let dummy = |id: u64| PlatformEffect::SceneMaterialStarted {
+            id,
+            generation: 0,
+            group_id: 0,
+            material_sha256: String::new(),
+            seeds: Vec::new(),
+            expires_at: Instant::now() + StdDuration::from_secs(600),
+        };
+
+        // Full при Open: намерение не теряется, но ожидание не продлевается.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(dummy(1)).map_err(|error| format!("fill open channel: {error}"))?;
+        let mut runtime = PlaybackRuntime::new(tx.clone(), new_cancelled_effect_set());
+        runtime
+            .command(PlaybackCommand::OpenStandalone { item_id: 1 }, &show, &materials)
+            .map_err(|error| format!("backpressure open: {error}"))?;
+        if !runtime.snapshot().pending_open {
+            return Err("Full при Open потерял pending намерение".into());
+        }
+        let _ = rx.recv();
+        runtime.tick(
+            Instant::now() + StdDuration::from_secs(121),
+            &show,
+            &materials,
+            true,
+        );
+        if runtime.snapshot().pending_open
+            || runtime
+                .snapshot()
+                .error
+                .as_deref()
+                .is_none_or(|error| !error.contains("не доставлено"))
+        {
+            return Err("deadline недоставленного Open не ограничен".into());
+        }
+
+        // Full при Close: lease не выдаётся за освобождённый ресурс.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = PlaybackRuntime::new(tx.clone(), new_cancelled_effect_set());
+        runtime
+            .command(PlaybackCommand::OpenStandalone { item_id: 1 }, &show, &materials)
+            .map_err(|error| format!("close backpressure open: {error}"))?;
+        let _ = rx.recv();
+        tx.send(dummy(2)).map_err(|error| format!("fill close channel: {error}"))?;
+        runtime
+            .command(
+                PlaybackCommand::CloseCurrent {
+                    reason: "probe_full_close".into(),
+                },
+                &show,
+                &materials,
+            )
+            .map_err(|error| format!("backpressure close: {error}"))?;
+        if runtime.snapshot().closing {
+            return Err("Full при Close выдал недоставленный Close за closing".into());
+        }
+        runtime.tick(
+            Instant::now() + StdDuration::from_secs(46),
+            &show,
+            &materials,
+            true,
+        );
+        let lifecycle = runtime.snapshot();
+        if lifecycle.phase != PlaybackPhase::Unconfirmed || lifecycle.pending_open {
+            return Err(format!(
+                "deadline недоставленного Close не разделён: phase={} pending={}",
+                lifecycle.phase.label(),
+                lifecycle.pending_open
+            ));
         }
     }
 

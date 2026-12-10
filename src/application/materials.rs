@@ -646,6 +646,7 @@ impl MaterialService {
                 transfer_progress: record.transfer_progress,
                 transfer_error: record.transfer_error.clone(),
                 agents: record.agents.clone(),
+                readiness_generation: record.readiness_generation,
             })
             .collect::<Vec<_>>();
         MaterialSnapshot {

@@ -280,12 +280,27 @@ impl App {
         }
         self.apply_material_snapshot(&snapshot);
         if snapshot.audio.removal_revision != self.player.applied_audio_removal {
-            for path in &snapshot.audio.removed_paths {
-                if path.starts_with(&self.work_dir) {
-                    let _ = std::fs::remove_file(path);
+            let applied = self.player.applied_audio_removal;
+            for (revision, paths) in snapshot
+                .audio
+                .removal_batches
+                .iter()
+                .filter(|(revision, _)| *revision > applied)
+            {
+                for path in paths {
+                    // Удаляем только файлы рабочего каталога программы.
+                    if path.starts_with(&self.work_dir) {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
+                self.player.applied_audio_removal =
+                    self.player.applied_audio_removal.max(*revision);
             }
-            self.player.applied_audio_removal = snapshot.audio.removal_revision;
+            // Если журнал был переполнен, старые пакеты не удаляются
+            // автоматически: отсутствие файла в рабочем каталоге безопаснее
+            // ошибочного удаления.
+            self.player.applied_audio_removal =
+                self.player.applied_audio_removal.max(snapshot.audio.removal_revision);
         }
         if let Some(message) = &snapshot.audio.message {
             if self.ui.status != *message {

@@ -229,3 +229,27 @@ bounded fallback сохранены.
 
 Sync handle, transfer scheduling/readiness и Vinteo/Offline jobs остаются
 внешними адаптерами; см. документ 21.
+
+## 14. Пакет №5.6.3 — result identity и application-owned readiness
+
+`MaterialEffect::SyncMaterials` и GUI-публикатор удалены. Единственный desired
+set композирует `MaterialRuntime::desired_sync_sources`, а применяет
+`application::sync::SyncService` в потоке Application Runtime. GUI не вызывает
+`sync.set_materials` и не передаёт IdentityObserved/UpdateTransferState из
+sync snapshot.
+
+Hash/sync correlation:
+
+- generation фиксируется в момент создания hash/sync request;
+- sync worker хранит generation источника в `MaterialStatus.generation`, а
+  внутренний `hash_token` инвалидирует поздний результат Retry;
+- повторная публикация того же пути с новой generation сбрасывает прежний SHA
+  и запускает новый hash;
+- `SyncService` публикует `IdentityObserved`/`UpdateAgentReadiness` только при
+  совпадении поколения worker'а и desired set;
+- `MaterialView.agent_ready` — единственный production-источник per-Agent
+  готовности; GUI launch/recovery/transition читают его из runtime snapshot.
+
+Audio остаётся частью того же desired set; удаление трека и изменение списка
+материалов публикуются одним полным набором. Terminal results материалов,
+generation-aware coalescing и bounded fallback сохранены.

@@ -4,6 +4,7 @@
 //! existing policy object; this service owns it inside Application Runtime so
 //! the GUI cannot maintain a second authoritative track list.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
@@ -45,6 +46,9 @@ pub(crate) struct AudioSnapshot {
     pub(crate) tracks: Vec<AudioTrackView>,
     pub(crate) removal_revision: u64,
     pub(crate) removed_paths: Vec<PathBuf>,
+    /// Адресные пакеты удалённых файлов. Несколько удалений между GUI pump не
+    /// теряются: адаптер применяет каждый пакет по его revision.
+    pub(crate) removal_batches: VecDeque<(u64, Vec<PathBuf>)>,
 }
 
 pub(crate) struct AudioService {
@@ -53,6 +57,7 @@ pub(crate) struct AudioService {
     revision: u64,
     removal_revision: u64,
     last_removed: Vec<PathBuf>,
+    removal_batches: VecDeque<(u64, Vec<PathBuf>)>,
     dirty: bool,
 }
 
@@ -85,6 +90,7 @@ impl AudioService {
             revision: 1,
             removal_revision: 0,
             last_removed: Vec::new(),
+            removal_batches: VecDeque::new(),
             dirty: true,
         }
     }
@@ -130,6 +136,7 @@ impl AudioService {
                 .collect(),
             removal_revision: self.removal_revision,
             removed_paths: self.last_removed.clone(),
+            removal_batches: self.removal_batches.clone(),
         }
     }
 
@@ -180,6 +187,14 @@ impl AudioService {
         if !removed.is_empty() {
             self.removal_revision = self.removal_revision.saturating_add(1);
             self.last_removed = removed.clone();
+            // Bounded адресный журнал: GUI применяет каждый пакет по его
+            // revision, а не только последний snapshot.
+            const MAX_REMOVAL_BATCHES: usize = 32;
+            if self.removal_batches.len() >= MAX_REMOVAL_BATCHES {
+                self.removal_batches.pop_front();
+            }
+            self.removal_batches
+                .push_back((self.removal_revision, removed.clone()));
         }
         self.touch();
         Ok(removed)

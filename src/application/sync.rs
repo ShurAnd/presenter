@@ -131,6 +131,9 @@ pub(crate) struct SyncService {
     last_snapshot: sync::Snapshot,
     snapshot: SyncSnapshot,
     stop_rx: Option<Receiver<()>>,
+    /// Ревизия desired set, для которой readiness уже очищена при отсутствии
+    /// активного worker'а.
+    cleared_readiness_revision: u64,
     dirty: bool,
 }
 
@@ -153,6 +156,7 @@ impl SyncService {
             last_snapshot: sync::Snapshot::default(),
             snapshot,
             stop_rx: None,
+            cleared_readiness_revision: 0,
             dirty: true,
         }
     }
@@ -184,6 +188,11 @@ impl SyncService {
         }
         self.handle = Some(handle);
         self.stop_rx = None;
+        self.last_snapshot = sync::Snapshot::default();
+        self.snapshot.snapshot = None;
+        self.applied_identity.clear();
+        self.applied_readiness.clear();
+        self.applied_transfer.clear();
         self.snapshot.active = true;
         self.snapshot.stop_posted = false;
         self.snapshot.stop_confirmed = false;
@@ -207,6 +216,11 @@ impl SyncService {
             Err(error) => *error.into_inner() = None,
         }
         self.stop_rx = handle.stop_async();
+        self.last_snapshot = sync::Snapshot::default();
+        self.snapshot.snapshot = None;
+        self.applied_identity.clear();
+        self.applied_readiness.clear();
+        self.applied_transfer.clear();
         self.snapshot.active = false;
         self.snapshot.stop_posted = true;
         self.snapshot.stop_confirmed = false;
@@ -370,7 +384,27 @@ impl SyncService {
     pub(crate) fn observe(&mut self) -> Vec<MaterialCommand> {
         self.poll_stop();
         let Some(handle) = self.handle.as_ref() else {
-            return Vec::new();
+            // Нет активного worker'а: readiness нельзя показывать как
+            // актуальную. Очистка выполняется один раз на ревизию desired set.
+            if self.cleared_readiness_revision == self.snapshot.revision {
+                return Vec::new();
+            }
+            self.cleared_readiness_revision = self.snapshot.revision;
+            return self
+                .desired
+                .iter()
+                .filter_map(|desired| {
+                    let id = desired
+                        .key
+                        .strip_prefix("i:")
+                        .and_then(|id| id.parse::<u64>().ok())?;
+                    Some(MaterialCommand::UpdateAgentReadiness {
+                        id,
+                        generation: desired.generation,
+                        agents: BTreeMap::new(),
+                    })
+                })
+                .collect();
         };
         let snapshot = handle.snapshot();
         if snapshot != self.last_snapshot {

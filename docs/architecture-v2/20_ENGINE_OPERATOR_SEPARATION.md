@@ -318,3 +318,31 @@ PreviewEngine queue/priority, Vinteo lifecycle и Offline import/export
 lifecycle не перенесены; точные маршруты, блокеры и метрики — в
 [21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
 Источник №5.6.2: `dfe4de0`; HEAD кода: `bb5d578`.
+
+## 14. Пакет №5.6.3 — terminal outcomes и correction boundary
+
+Закрыты оставшиеся production-маршруты PlaybackRuntime:
+
+- Close для поколения, которое adapter отменил до создания или уже освободил,
+  получает адресный terminal через `EngineResourceLedger`; неизвестное
+  состояние возвращает `Unconfirmed`, а не освобождение;
+- отменённый `LocalOpen` снимает lease, а terminal observations разделены на
+  промежуточные (bounded/coalesced по identity+position+authority) и terminal
+  (не вытесняются; при переполнении старейший превращается в адресный
+  Unconfirmed);
+- LocalStep подтверждается `NativeActionCompleted` по request_id, PDF —
+  фактической отрисовкой, Image — своим terminal, VideoControl — Pos/Stopped
+  видеодвижка или Unconfirmed;
+- собственный deadline недоставленного Open/Close не продлевается каждым tick;
+- ShutdownReport разделяет `confirmed_retired`, `unconfirmed_retired` и
+  `unknown_sent_operations`; AudioShutdownReport больше не выдаёт stop posted
+  за освобождение libmpv.
+
+Политика коррекции локального движка теперь приходит из Application Runtime в
+`PlaybackSnapshot.correction` (`apply/target/reason/intent_seq`). Adapter
+исполняет решение и проверяет только собственную очередь команд. Chairman,
+Restore и Synchronization сохраняют авторитетную коррекцию; запоздалая
+телеметрия Agent не откатывает оператора.
+
+COM/HWND/PDF/video остаются в `operator_runtime`; второй контур группового
+управления не создавался.

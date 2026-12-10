@@ -209,9 +209,18 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 - Пакет №5.6.2 стабилизировал этот lifecycle (terminal Close/Open,
   CloseCurrent suppression, ReopenCurrent, backpressure, stale LocalOpen),
   перевёл standalone Step/VideoControl в `PlaybackRuntime`, перенёс Audio
-  playlist/policy в `application::audio` и объединил Fleet desired set в один
-  material+audio `SyncMaterials`. ShutdownReport содержит playback/audio
-  outcomes. PreviewEngine queue/priority, Vinteo lifecycle и Offline
+  playlist/policy в `application::audio` и объединил desired set материалов и
+  аудио. ShutdownReport содержит playback/audio outcomes.
+- Пакет №5.6.3 закрыл Close для не созданного/уже освобождённого ресурса,
+  разделил промежуточные и terminal engine observations, подключил terminal
+  completion LocalStep/PDF/Image/VideoControl, ограничил ожидание
+  недоставленных Open/Close и разделил confirmed/unconfirmed в ShutdownReport.
+  Политика коррекции локального движка публикуется в
+  `PlaybackSnapshot.correction`. Fleet Sync handle, desired set,
+  generation-aware hash/identity, transfer policy/retry и per-Agent readiness
+  перенесены в `application::sync::SyncService`; GUI получает sender
+  существующего worker'а и читает `ApplicationSnapshot.sync`. Fleet Protocol 4
+  не менялся. PreviewEngine queue/priority, Vinteo lifecycle и Offline
   import/export lifecycle пока остаются GUI/platform; блокеры:
   `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. Физическая
   приёмка — №5.7.

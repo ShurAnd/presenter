@@ -1005,6 +1005,7 @@ impl PlaybackRuntime {
                 && now.saturating_duration_since(since) >= OPEN_DEADLINE
             {
                 self.clear_pending_open();
+                self.standalone = None;
                 self.last_error = Some(
                     "ожидающее открытие локального движка не доставлено adapter'у за 120 с; \
                      намерение отменено"

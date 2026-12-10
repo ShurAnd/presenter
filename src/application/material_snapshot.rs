@@ -65,12 +65,15 @@ pub(crate) struct MaterialView {
     /// Per-Agent готовность, вычисленная application-owned sync по поколению
     /// публикации. GUI не выводит её из отрисовки строки Agent.
     pub(crate) agents: BTreeMap<String, AgentReadiness>,
+    pub(crate) readiness_generation: u64,
 }
 
 impl MaterialView {
     pub(crate) fn agent_ready(&self, agent_id: &str) -> bool {
-        // Готовность действительна только вместе с проверенной identity.
-        self.sha256.is_some()
+        // Готовность действительна только вместе с проверенной identity и
+        // совпадающим поколением публикации.
+        self.readiness_generation == self.hash_generation
+            && self.sha256.is_some()
             && self
                 .agents
                 .get(agent_id)
@@ -78,6 +81,9 @@ impl MaterialView {
     }
 
     pub(crate) fn agent_error(&self, agent_id: &str) -> Option<&str> {
+        if self.readiness_generation != self.hash_generation {
+            return None;
+        }
         self.agents
             .get(agent_id)
             .and_then(|agent| agent.error.as_deref())

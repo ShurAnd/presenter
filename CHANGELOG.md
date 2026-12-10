@@ -6,6 +6,27 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5.6.3 — PlaybackRuntime closure и Fleet Sync owner
+
+- Close для отменённого/уже освобождённого поколения получает адресный terminal
+  через `EngineResourceLedger`; неизвестное состояние остаётся `Unconfirmed`.
+- Terminal engine observations отделены от промежуточных, не вытесняются ими и
+  при переполнении превращаются в адресный Unconfirmed.
+- LocalStep подтверждается COM `NativeActionCompleted` по request_id, PDF —
+  фактической отрисовкой, Image — terminal outcome, VideoControl — Pos/Stopped
+  или Unconfirmed. Deadline недоставленных Open/Close не продлевается вечно.
+- `PlaybackSnapshot.correction` переносит policy коррекции в Application Runtime;
+  adapter исполняет адресное решение, сохраняя Chairman/Restore.
+- `application::sync::SyncService` владеет Fleet sync worker, desired set,
+  generation-aware asset identity, transfer policy/retry, per-Agent readiness и
+  shutdown confirmation. GUI получает sender существующего worker'а и читает
+  `ApplicationSnapshot.sync`; Fleet Protocol 4 не менялся.
+- `ShutdownReport` разделяет confirmed/unconfirmed playback release и содержит
+  sync outcome. Audio `release_confirmed` всегда отделён от `stop_posted`.
+- `cargo check`, `cargo check --all-targets`, feature `stage761-test-driver`,
+  probe, `scan_ui_symbols.py` и `git diff --check` PASS. Тесты, Clippy, audit,
+  Fleet Lab, Vinteo smoke и Release не запускались.
+
 ### Пакет №5.6.2 — playback stabilization, Audio и общий Fleet set
 
 - PlaybackRuntime: terminal Close/Open observations доставляются адресно

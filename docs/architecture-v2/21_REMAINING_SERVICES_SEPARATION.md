@@ -186,7 +186,10 @@ Application Runtime. Перенос только job poll в Runtime не дал
 
 Итоговый debug probe:
 
-`APPLICATION_PROBE OK instance=117758737480155137 revision=237 commands=163 deadlines=277 snapshots=237 cancelled=256 state_removed=true`
+`APPLICATION_PROBE OK instance=117760424368275457 revision=266 commands=171 deadlines=324 snapshots=266 cancelled=256 state_removed=true`
+
+Финальный прогон №5.6.3:
+`APPLICATION_PROBE OK instance=117760424368275457 revision=266 commands=171 deadlines=324 snapshots=266 cancelled=256 state_removed=true`.
 
 Probe использует production Runtime и имитаторы внешних ресурсов; он не
 заменяет физическую приёмку COM/WSS/GPU/Vinteo.
@@ -227,3 +230,59 @@ Probe использует production Runtime и имитаторы внешни
 
 Не запускались `cargo test`, `cargo test --list`, Clippy, `cargo audit`,
 Fleet Lab, Vinteo smoke, Release. Физическая приёмка остаётся PENDING.
+
+## 10. Пакет №5.6.3 — закрытые маршруты и остаток
+
+Закрыто в этом пакете:
+
+- PlaybackRuntime: Close никогда не созданного/уже освобождённого поколения,
+  terminal observation queue, LocalStep/PDF/Image/VideoControl outcomes,
+  собственные deadline недоставленных эффектов, разделённый ShutdownReport.
+- Политика коррекции локального движка (`PlaybackSnapshot.correction`) и
+  terminal подтверждения adapter'а.
+- Fleet Sync owner: `application::sync::SyncService` в Application Runtime,
+  generation-aware identity/readiness, sync shutdown confirmation.
+
+Остаток и точные блокеры:
+
+- PreviewEngine queue/priority, viewport/zoom/scroll, `ThumbnailPrep`,
+  `RasterPreparation` и платформенный PNG/JPEG export остаются GUI/platform.
+  Application не хранит `TextureHandle` и не владеет PreviewCache.
+- Vinteo worker и UI остаются GUI; блокер — DPAPI/секреты, worker wake и
+  application-форма, а не отсутствие DTO.
+- Offline Controller export и Agent import остаются GUI/Agent job; блокер —
+  raster export через PreviewEngine/COM и SharedCache publication.
+- Raster readiness на уровне конкретного PNG по-прежнему вычисляется
+  платформенной подготовкой; application-owned является material generation,
+  transfer/readiness по Agent и SHA. Полный Raster orchestration — №5.6.4.
+- Физическая приёмка COM/WSS/GPU/Vinteo/multi-Agent — №5.7.
+
+Probe №5.6.3 дополнительно проверяет: cancelled Open + Close NeverCreated,
+Close уже освобождённого ресурса, Unknown, переполнение/coalescing
+observations, terminal LocalStep/VideoControl, late completion, Full при
+Open/Close, deadline недоставленного эффекта, отменённый effect после смены
+поколения, shutdown с unconfirmed release, operator authority против
+запоздалой телеметрии, Fleet Sync без GUI repaint, единый desired set,
+повторную публикацию того же пути, stale hash после Retry, Native/Raster
+readiness, устаревший session_id, selective sync и shutdown sync worker.
+Имитируются только внешние ресурсы/транспорт; исправляемая прикладная логика
+исполняется production-кодом.
+
+## 11. Метрики №5.6.3 относительно `a6a963e`
+
+| Метрика | `a6a963e` | №5.6.3 |
+|---|---:|---:|
+| Rust-файлов в `src` | 185 | 186 |
+| Строк Rust | 140 145 | 142 689 |
+| Строк в test-only файлах | 19 166 | 19 168 |
+| Файлов application | 22 | 23 |
+| Строк application | 14 170 | 15 811 |
+| Полей `App` | 62 | 61 |
+| GUI-dependent lifecycle decisions | 0 | 0 |
+| GUI-dependent native readiness observations | 2 | 0 |
+| Fleet publication routes | 1 | 0 (runtime `SyncService`) |
+| Sync worker owners | GUI handle | Runtime `SyncService` |
+| Перенесённых production workflows | 10 | 11 (Fleet Sync) |
+
+Строки считаны тем же способом, что и в предыдущем пакете (сумма строк
+Rust-файлов). Метрика не включает vendored OOXML и `target`.

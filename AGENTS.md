@@ -31,8 +31,16 @@
   observations доставляются независимо от GUI tick; CloseCurrent suppression,
   ReopenCurrent, backpressure и stale LocalOpen исправлены; standalone
   Step/VideoControl идут через PlaybackRuntime; Audio playlist/policy перенесён
-  в `application::audio`; Fleet desired set объединён в один material+audio
-  `SyncMaterials`. ShutdownReport содержит playback/audio outcomes.
+  в `application::audio`; desired set включает материалы и аудио.
+  ShutdownReport содержит playback/audio outcomes.
+- Пакет №5.6.3 закрыл остаток PlaybackRuntime (Close не созданного/уже
+  освобождённого ресурса, terminal observation queue, LocalStep/PDF/Image/
+  VideoControl completion, deadline недоставленных эффектов, разделённый
+  ShutdownReport), перенёс политику коррекции в
+  `PlaybackSnapshot.correction` и сделал `application::sync::SyncService`
+  прикладным владельцем Fleet Sync (desired set, generation-aware identity,
+  per-Agent readiness, retry/cancel, shutdown confirmation). GUI получает
+  sender существующего worker'а и читает `ApplicationSnapshot.sync`.
   `operator_runtime.rs` остаётся платформенным adapter'ом COM/HWND/PDF/video/
   image. PreviewEngine queue/priority, Vinteo lifecycle и Offline import/export
   lifecycle пока остаются GUI/platform; точные блокеры:

@@ -382,3 +382,25 @@ import/export lifecycle. Это зафиксировано в
 [21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
 Физическая приёмка остаётся PENDING; №5.7, №6, Workspace/Tauri/React и
 production OOXML не начаты. HEAD кода: `bb5d578`.
+
+
+## Пакет №5.6.3 — выполнен
+
+Закрыты оставшиеся маршруты PlaybackRuntime: Close для не созданного/уже
+освобождённого поколения получает адресный terminal, terminal observations
+защищены от вытеснения промежуточными, LocalStep/PDF/Image/VideoControl имеют
+terminal outcome (или явный Unconfirmed), deadline недоставленных Open/Close
+имеет собственный предел, ShutdownReport разделяет confirmed/unconfirmed.
+
+Политика коррекции локального движка перенесена в Application Runtime
+(`PlaybackSnapshot.correction`); adapter исполняет решение, сохраняя Chairman,
+Restore и явные операторские действия.
+
+Fleet Sync получил независимого прикладного владельца
+(`application::sync::SyncService`): lifecycle worker'а, desired set,
+generation-aware hash/sync identity, transfer policy/retry, per-Agent
+readiness, shutdown confirmation. GUI создаёт только Controller server и
+получает sender существующего worker'а. Fleet Protocol 4 не изменён.
+
+Остаются №5.6.4 (Preview/Offline), №5.6.5 (Vinteo и службы) и №5.7
+(архитектурная проверка и Release). Физическая приёмка — PENDING.

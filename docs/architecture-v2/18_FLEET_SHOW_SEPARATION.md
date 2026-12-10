@@ -693,3 +693,28 @@ publication/sync handle остаётся в №5.6.2.
 Generation материала входит в source и обновляет `sync_material_generations`
 тем же effect. Sync handle, transfer workers, per-Agent readiness и ControlResult
 пока остаются GUI-owned; их перенос не заявляется. Fleet Protocol 4 не менялся.
+
+## 0.14. Пакет №5.6.3 — Fleet Sync owner и result identity
+
+Владельцем синхронизации стал `application::sync::SyncService` внутри
+Application Runtime:
+
+- lifecycle `fleet::sync::Handle` (start/stop, Controller generation binding);
+- единый desired set материала+аудио с generation публикации;
+- transfer progress/retry/cancel и сетевые лимиты;
+- per-Agent readiness и session identity;
+- shutdown confirmation worker'а.
+
+GUI `fleet_controller_start` больше не создаёт handle: он отправляет
+`SyncCommand::Start`, получает sender существующего worker'а из
+`ApplicationHandle::sync_sender()` и передаёт его Controller server. Все
+наблюдения (`IdentityObserved`, `UpdateTransferState`, `UpdateAgentReadiness`)
+применяет runtime, поэтому GUI repaint не участвует в readiness.
+
+Внутренний контракт sync worker расширен `SetMaterialsWithGenerations` и
+`MaterialStatus.generation`; Fleet Protocol 4, WSS/TLS и форматы не менялись.
+Повторная публикация того же пути с новой generation пересчитывает SHA, а
+`HashJob`/`HashDone` несут внутренний token: поздний результат Retry или старого
+поколения не становится актуальным. `SyncSnapshot` не публикует готовность, пока
+поколение worker'а не совпало с desired set. Платформенный Raster export и полная
+Preview orchestration остаются в №5.6.4.
