@@ -145,9 +145,11 @@ HMAC-секрет Agent и приглашения. Передачи привяз
 ### Vinteo
 
 `src/vinteo/` реализует отдельный домен ВКС: HTTP-протокол ГТ2-1080, вызовы,
-завершение, диагностику, reconnect, настройки и DPAPI. Рабочий worker не должен
-менять показ или Fleet state. Не выполнять команды на действующей конференции
-без явного согласия владельца.
+завершение, диагностику, reconnect, настройки и DPAPI. Прикладным владельцем
+является `application::vinteo::VinteoService` в Application Runtime; GUI
+читает `VinteoSnapshot` и отправляет `AppCommand::Vinteo`. Рабочий worker не
+должен менять показ или Fleet state. Не выполнять команды на действующей
+конференции без явного согласия владельца.
 
 ## CLI, профили и лабораторный режим
 
@@ -233,9 +235,15 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   приёмка — №5.7.
 - Пакет №5.6.5 исправил Offline Export Pending/Cancel и late terminal states,
   Preview EngineGeneration, Raster Selective Sync targets/Cancel и Sync Start
-  после неподтверждённой остановки. Vinteo и
-  Background/Timer/Clock/BlackScreen остаются GUI/platform; точные блокеры —
-  в документе 21. Физическая приёмка — №5.7.
+  после неподтверждённой остановки.
+- Пакет №5.6.5A перенёс Vinteo lifecycle в
+  `application::vinteo::VinteoService` внутри Application Runtime. Сервис
+  владеет worker handle/rx, generation, requested/diagnostic, pending и
+  origin-aware unresolved, reconnect, favorites, credentials и shutdown.
+  GUI `VinteoState` содержит форму, визуальные drafts и read-only snapshot;
+  production GUI отправляет `AppCommand::Vinteo`. Пароли не попадают в
+  snapshot/Debug/журнал. Background/Timer/Clock/BlackScreen остаются
+  GUI/platform; №5.6.5B и физическая приёмка — №5.7.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

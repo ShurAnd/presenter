@@ -1,15 +1,14 @@
-# 21. Оставшиеся прикладные службы после №5.6.2
+# 21. Оставшиеся прикладные службы после №5.6.5A
 
-Статус: **частичный результат, не полный пакет.** В №5.6.2 завершены
-PlaybackRuntime stabilization, standalone engine commands, Audio и единый
-Fleet desired set. PreviewEngine execution, Vinteo lifecycle и Offline
-import/export lifecycle остаются у текущих GUI/platform владельцев; это
-перечислено явно, а не перенесено молча в №5.7.
+Статус: **№5.6.5A выполнен; №5.6.5B и №5.7 не начинались.**
+PlaybackRuntime, Audio, Sync, Preview/Raster/Offline и Vinteo имеют
+application-владельцев. Background/Timer/Clock/BlackScreen и платформенные
+движки остаются у GUI/platform; это перечислено явно, а не выдано за готовое.
 
 Ветка: `v3.2`.
 
 - Исходный HEAD: `dfe4de00a7979eaaa5cfc11b61cf36be6accf772`.
-- HEAD кода: `bb5d578dbee5e10817dc1aa443c8719f32bb7e17`.
+- HEAD кода №5.6.5A: `ad0e48abe1b2a6f190a47b8df642832e797fb95a`.
 - HEAD документации: указан в отчёте внешнего ревью.
 - Не начинались: №5.7, №6, Cargo Workspace, Tauri, React, production OOXML.
 - Не менялись: Fleet Protocol 4, `.fleet` v2, `.presentatorpack` v1, recovery,
@@ -142,20 +141,42 @@ Application не публикует TextureHandle и не создаёт вто�
 Полный перенос queue/priority в Runtime не выполнен; причина — очередь
 неразрывно использует платформенные COM/PDF/image workers и egui textures.
 
-## 5. Vinteo — не перенесён
+## 5. Vinteo — перенесён в №5.6.5A
 
-Текущий владелец lifecycle: `App.vinteo: VinteoState`; worker уже существует
-(`vinteo::spawn`, `vinteo::worker::run`). GUI напрямую выполняет
-connect/disconnect/dial/hangup/reconcile и хранит pending/requested/diagnostic.
+Владелец lifecycle: `application::vinteo::VinteoService` в существующем
+Application Runtime. Сервис владеет cfg/cfg_path, сессионным секретом,
+generation, requested/diagnostic, worker handle/rx, availability/auth/call,
+freshness/params, pending и unresolved по origin, op_seq, reconnect, active
+device key, closing workers, favorites, status/error и shutdown lifecycle.
+Платформенный транспорт не переписывался: `vinteo::spawn`,
+`vinteo::worker::run`, HTTP API 2.9.7.1/ГТ2-1080, DPAPI и формат credentials
+сохранены.
 
-Не перенесено в этом пакете. Блокер: старт worker требует DPAPI/сессионный
-секрет и UI wake, а `VinteoState` содержит и application-поля, и egui form,
-password prompt, favorites. Перенос без отдельного secret-safe effect
-`StartWorker` и без agent/egui adapter рискует утечкой секрета или двойным
-worker. DTO-only слой не создавался.
+GUI `VinteoState` содержит только черновик формы, password_input, dial_edit,
+fav_edit, локальное уведомление и read-only проекцию `VinteoSnapshot`; поля
+`App.vinteo` больше не являются вторым изменяемым состоянием. Production GUI
+отправляет `AppCommand::Vinteo(VinteoCommand)`: Connect,
+ConnectWithPassword, Disconnect, CheckOnce, Call, HangUp, Acknowledge,
+SetEnabled, ApplyConfig, SetProtocol, SaveFavorite, RemoveFavorite,
+ClearCredentials. Пароль передаётся только в приватном `VinteoPassword`;
+Debug, snapshot, журнал команд, события и ошибки не содержат ни открытого
+пароля, ни DPAPI-blob.
 
-Сохраняются API 2.9.7.1/ГТ2-1080, существующий transport, DPAPI и текущие
-credentials; физическая Vinteo-проверка остаётся PENDING.
+`ScheduledTask::VinteoTick` обслуживает события worker'а, сроки и reconnect
+независимо от egui repaint. `poll_vinteo`/`vinteo_sync` остались только
+тестовыми путями и не вызываются из production update. Сохранены: отсутствие
+автоподключения при старте, отсутствие HangUp при Disconnect/shutdown,
+отсутствие автоматического повтора неоднозначных Call/HangUp, сброс
+credentials/pending при смене устройства, origin-aware unresolved,
+generation/operation id, freshness/reconciliation и разовая диагностика без
+постоянного опроса. Shutdown различает NeverStarted, Running, StopPending,
+ConfirmedStopped и Unconfirmed; stop-posted и потеря receiver не считаются
+подтверждением освобождения.
+
+Unit-тесты подготавливают состояние через runtime-поток
+(`App::vinteo_test`), а не через второй VinteoState. Probe использует
+production `VinteoService` с `MockApi`: проверено 19 сценариев, stale
+generation помечен PENDING; физическая проверка Vinteo остаётся PENDING.
 
 ## 6. Offline — не перенесён
 
@@ -182,17 +203,17 @@ Application Runtime. Перенос только job poll в Runtime не дал
 - standalone open/close/reopen, standalone Step;
 - audio Add/SetVolume/Remove, единый material+audio SyncMaterials, audio
   revision;
-- active/unconfirmed playback и audio outcomes в ShutdownReport.
+- active/unconfirmed playback и audio outcomes в ShutdownReport;
+- Vinteo: 19 проверенных сценариев через production `VinteoService` и
+  `MockApi`, stale generation — PENDING.
 
-Итоговый debug probe:
+Финальный debug probe №5.6.5A:
 
-`APPLICATION_PROBE OK instance=117760441739968513 revision=252 commands=171 deadlines=328 snapshots=252 cancelled=256 state_removed=true`
-
-Финальный прогон №5.6.3:
-`APPLICATION_PROBE OK instance=117760441739968513 revision=252 commands=171 deadlines=328 snapshots=252 cancelled=256 state_removed=true`.
+`APPLICATION_PROBE OK instance=117761041419796481 revision=389 commands=225 deadlines=883 snapshots=389 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING`
 
 Probe использует production Runtime и имитаторы внешних ресурсов; он не
-заменяет физическую приёмку COM/WSS/GPU/Vinteo.
+заменяет физическую приёмку COM/WSS/GPU/Vinteo. `MockApi` не является
+подтверждением совместимости с реальным кодеком.
 
 ## 8. Метрики относительно `dfe4de0`
 
@@ -210,7 +231,7 @@ Probe использует production Runtime и имитаторы внешни
 | GUI-dependent readiness observations | 2 | 2 |
 | Fleet publication routes | 2 | 1 (`SyncMaterials`) |
 | Audio owner | GUI `Player` | `AudioService` |
-| Vinteo owner | GUI `VinteoState` | GUI `VinteoState` (не перенесён) |
+| Vinteo owner | GUI `VinteoState` | `application::vinteo::VinteoService` (№5.6.5A) |
 | Offline owner | GUI/Agent jobs | GUI/Agent jobs (не перенесён) |
 | Перенесённых production workflows | 0 | 10 |
 
@@ -366,25 +387,20 @@ decoder, TextureHandle/viewport, PNG/JPEG export, ZIP worker и Vinteo.
 - Sync Start запрещён при StopPending/Unconfirmed; Stop во время Pending
   Start обрабатывается очередью команд и последующим Stop.
 
-Vinteo, Background/Timer/Clock/BlackScreen в этом проходе **не перенесены**.
-Точная граница и техническая причина:
+Vinteo перенесён в №5.6.5A (см. раздел 5). Background/Timer/Clock/BlackScreen
+в этом проходе **не перенесены**:
 
-- `src/vinteo/mod.rs` (`impl App`, ~473–1322) и `ui_vinteo.rs` используют
-  `App.vinteo: VinteoState` в 828 местах; форма, пароль, favorites и визуальные
-  поля не отделены от worker/handle/events. Для корректного переноса требуется
-  разделить `VinteoCore` и `VinteoView` и перевести все production-методы на
-  команды; это выходит за минимальный объём текущего прохода и не начато без
-  отдельного согласования.
 - Scene/Background/Timer/Clock/BlackScreen принадлежат GUI `RemoteScene`/
   `ui_fleet` и Fleet-командам (`SceneKind`, `SceneTimer`), а не Application
   Runtime. Перенос требует нового SceneService и согласования с сетевым
   dispatch; существующий ShowCoordinator не владеет scene state.
 
-Эти пункты остаются для №5.7/отдельного согласованного пакета; физическая
-приёмка Vinteo не выполнялась. Метрики №5.6.5: Rust-файлов 189, строк 144 892,
-application 26 файлов / 17 764 строки, тестовых строк 19 168, полей `App` 67.
+Эти пункты остаются для №5.6.5B/№5.7/отдельного согласованного пакета;
+физическая приёмка Vinteo не выполнялась. Метрики №5.6.5A: Rust-файлов 190,
+application 27 файлов; полей `App` не увеличилось (VinteoState остался GUI
+проекцией, VinteoService добавлен в RuntimeState).
 
 Финальный debug probe:
-`APPLICATION_PROBE OK instance=117760797115744257 revision=274 commands=193 deadlines=337 snapshots=274 cancelled=256 state_removed=true`.
+`APPLICATION_PROBE OK instance=117761041419796481 revision=389 commands=225 deadlines=883 snapshots=389 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING`.
 
 

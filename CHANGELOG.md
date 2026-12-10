@@ -6,6 +6,27 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5.6.5A — Vinteo application ownership
+
+- `application::vinteo::VinteoService` владеет cfg/cfg_path, сессионным
+  секретом, generation, requested/diagnostic, worker handle/rx, availability/
+  auth/call, freshness, pending и origin-aware unresolved, reconnect,
+  favorites, credentials, status/error и shutdown lifecycle.
+- GUI `VinteoState` оставлен как форма, визуальные drafts и read-only
+  projection; production GUI отправляет `AppCommand::Vinteo`. Пароли не
+  попадают в snapshot, Debug, журнал или события.
+- `ScheduledTask::VinteoTick` обслуживает события и сроки независимо от egui
+  repaint; `poll_vinteo`/`vinteo_sync` больше не вызываются из production
+  update.
+- Сохранены отсутствие автоподключения, отсутствие HangUp при Disconnect и
+  shutdown, отсутствие автоматического повтора неоднозначных команд,
+  разовая диагностика и generation/operation identity.
+- Probe: 19 сценариев через production service + MockApi; stale generation —
+  PENDING; физическая совместимость Vinteo — PENDING.
+- `cargo check`, all-targets, feature `stage761-test-driver`, probe,
+  `scan_ui_symbols.py`, `git diff --check` PASS. Тесты, Clippy, audit, Fleet
+  Lab, Vinteo smoke и Release не запускались.
+
 ### Пакет №5.6.5 — исправления Offline, Preview, Raster, Sync
 
 - Offline Export Pending сохраняет CommandId и точное намерение; Rejected/
@@ -17,7 +38,8 @@
 - Raster Cancel вызывается при удалении материала/отмене offline export;
   `all_agents` отличает фоновую подготовку для всех от адресного набора.
 - Sync Start запрещён после StopPending/Unconfirmed.
-- Vinteo и Background/Timer/Clock/BlackScreen не перенесены; блокеры — в
+- Vinteo перенесён в №5.6.5A; Background/Timer/Clock/BlackScreen не
+  перенесены, блокеры — в
   `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`.
 - `cargo check`, all-targets, feature `stage761-test-driver`, probe,
   `scan_ui_symbols.py`, `git diff --check` PASS. Тесты, Clippy, audit, Fleet

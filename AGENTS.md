@@ -57,12 +57,17 @@
   `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`,
 - Пакет №5.6.5 исправил Offline Pending/Cancel, late Started/Progress/
   Finished, Preview EngineGeneration и Raster Selective Sync targets/Cancel,
-  Sync Start после неподтверждённой остановки. Vinteo и
-  Background/Timer/Clock/BlackScreen остаются GUI/platform и требуют
-  отдельного согласованного переноса; точные блокеры:
-  `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. Физическая
-  приёмка — №5.7; пакет №6 и Workspace/Tauri/React не начинать. Roadmap:
-  `docs/architecture-v2/11_ROADMAP.md`.
+  Sync Start после неподтверждённой остановки. Пакет №5.6.5A перенёс Vinteo
+  в `application::vinteo::VinteoService`: worker lifecycle, generation,
+  requested/diagnostic, pending/unresolved, reconnect, favorites, credentials
+  и shutdown принадлежат Application Runtime; GUI `VinteoState` — форма,
+  визуальные drafts и read-only snapshot; production GUI отправляет
+  `AppCommand::Vinteo`. `poll_vinteo`/`vinteo_sync` больше не вызываются из
+  production egui update. Background/Timer/Clock/BlackScreen остаются
+  GUI/platform и требуют отдельного согласованного переноса; точные блокеры:
+  `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. №5.6.5B,
+  физическая приёмка №5.7, пакет №6 и Workspace/Tauri/React не начинать.
+  Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.

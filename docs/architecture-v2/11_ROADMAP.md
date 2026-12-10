@@ -427,15 +427,23 @@ TextureHandle/viewport и ZIP worker сохранены как adapter'ы. Фи�
 начинать.
 
 
-## Пакет №5.6.5 — выполнен частично
+## Пакет №5.6.5A — выполнен
 
 Исправлены замечания №5.6.4 по Offline Export Pending/Cancel, поздним
 Started/Progress/Finished, второму Export, Preview EngineGeneration и Raster
 Selective Sync targets/Cancel, а также Sync Start после неподтверждённой
 остановки.
 
-Vinteo, Background, Timer, Clock и BlackScreen **не перенесены**: VinteoState
-остаётся в `App` и используется UI в 828 местах; scene state принадлежит
-GUI `RemoteScene`/Fleet commands. Точные маршруты и блокеры — в
+Vinteo перенесён в `application::vinteo::VinteoService` внутри существующего
+Application Runtime: lifecycle worker'а, generation, requested/diagnostic,
+pending/unresolved по origin, reconnect, favorites, credentials и shutdown
+принадлежат сервису. GUI `VinteoState` — форма, визуальные drafts и read-only
+snapshot; production GUI отправляет `AppCommand::Vinteo`. Пароли не попадают в
+snapshot, Debug, журнал и события. `poll_vinteo`/`vinteo_sync` больше не
+вызываются из production egui update; события и сроки обслуживает
+`ScheduledTask::VinteoTick`.
+
+Background, Timer, Clock и BlackScreen **не перенесены**: scene state
+принадлежит GUI `RemoteScene`/Fleet commands. Точные маршруты и блокеры — в
 [21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
-Физическая приёмка — №5.7.
+№5.6.5B и физическая приёмка — №5.7.
