@@ -2505,35 +2505,35 @@ impl App {
         let mut select_all = false;
         let mut select_current = false;
         let mut clear = false;
-        egui::Window::new("╨н╨║╤Б╨┐╨╛╤А╤В ╨┐╨░╨║╨╡╤В╨░ ╨╝╨░╤В╨╡╤А╨╕╨░╨╗╨╛╨▓")
+        egui::Window::new("Экспорт пакета материалов")
             .collapsible(false)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "╨Я╨░╨║╨╡╤В .presentatorpack ╤Б╨╛╨┤╨╡╤А╨╢╨╕╤В ╤В╨╛╨╗╤М╨║╨╛ ╨╝╨░╤В╨╡╤А╨╕╨░╨╗╤Л ╨╕ Raster-╨╝╨╡╤В╨░╨┤╨░╨╜╨╜╤Л╨╡. \
-                         ╨в╨╛╨║╨╡╨╜╤Л, ╤Б╨╡╤А╤В╨╕╤Д╨╕╨║╨░╤В╤Л ╨╕ ╨╜╨░╤Б╤В╤А╨╛╨╣╨║╨╕ ╨╜╨╡ ╨▓╨║╨╗╤О╤З╨░╤О╤В╤Б╤П.",
+                        "Пакет .presentatorpack содержит только материалы и Raster-метаданные. \
+                         Токены, сертификаты и настройки не включаются.",
                     )
                     .size(11.0)
                     .color(ui_muted()),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("╨Т╤Б╨╡").clicked() {
+                    if ui.button("Все").clicked() {
                         select_all = true;
                     }
-                    if ui.button("╨Т╤Л╨▒╤А╨░╨╜╨╜╤Л╨╣ ╨▓ ╤Б╨┐╨╕╤Б╨║╨╡").clicked() {
+                    if ui.button("Выбранный в списке").clicked() {
                         select_current = true;
                     }
-                    if ui.button("╨б╨╜╤П╤В╤М").clicked() {
+                    if ui.button("Снять").clicked() {
                         clear = true;
                     }
                 });
-                ui.checkbox(&mut self.offline.include_original, "╨Ю╤А╨╕╨│╨╕╨╜╨░╨╗╤М╨╜╤Л╨╡ ╨╝╨░╤В╨╡╤А╨╕╨░╨╗╤Л (Native)");
+                ui.checkbox(&mut self.offline.include_original, "Оригинальные материалы (Native)");
                 ui.add_enabled(
                     self.offline.include_original,
                     egui::Checkbox::new(
                         &mut self.offline.include_raster,
-                        "╨а╨░╤Б╤В╤А╨╛╨▓╤Л╨╡ ╤Б╨╗╨░╨╣╨┤╤Л ╨┤╨╗╤П ╤А╨╡╨╢╨╕╨╝╨░ ┬л╨Ъ╨░╤А╤В╨╕╨╜╨║╨╕┬╗",
+                        "Растровые слайды для режима «Картинки»",
                     ),
                 );
                 ui.separator();
@@ -2541,7 +2541,7 @@ impl App {
                     for (id, name, external) in &items {
                         let mut checked = self.offline.selected.contains(id);
                         let label = if *external {
-                            format!("{name}  тЪа ╨▓╨╜╨╡╤И╨╜╨╕╨╡ ╤Б╤Б╤Л╨╗╨║╨╕")
+                            format!("{name}  ⚠ внешние ссылки")
                         } else {
                             name.clone()
                         };
@@ -2561,7 +2561,7 @@ impl App {
                 if external_selected > 0 {
                     ui.label(
                         RichText::new(format!(
-                            "╨Т╨╜╨╡╤И╨╜╨╕╨╡ ╨╖╨░╨▓╨╕╤Б╨╕╨╝╨╛╤Б╤В╨╕: {external_selected}. ╨Я╨╡╤А╨╡╨╜╨╛╤Б ╤Б╤Б╤Л╨╗╨║╨╕ ╨╜╨░ ╨┤╤А╤Г╨│╨╛╨╣ ╨║╨╛╨╝╨┐╤М╤О╤В╨╡╤А ╨╜╨╡ ╨│╨░╤А╨░╨╜╤В╨╕╤А╤Г╨╡╤В╤Б╤П."
+                            "Внешние зависимости: {external_selected}. Перенос ссылки на другой компьютер не гарантируется."
                         ))
                         .size(10.5)
                         .color(INSERT),
@@ -2580,7 +2580,7 @@ impl App {
                         .count();
                     ui.label(
                         RichText::new(format!(
-                            "╨С╤Г╨┤╨╡╤В ╨┐╨╛╨┤╨│╨╛╤В╨╛╨▓╨╗╨╡╨╜╨╛ Raster: {pptx} ╨┐╤А╨╡╨╖╨╡╨╜╤В╨░╤Ж╨╕╨╣ (╨▓╤Б╨╡ ╤Б╨╗╨░╨╣╨┤╤Л)."
+                            "Будет подготовлено Raster: {pptx} презентаций (все слайды)."
                         ))
                         .size(10.5)
                         .color(ui_muted()),
@@ -2595,10 +2595,10 @@ impl App {
                         && (self.offline.include_original || !self.offline.include_raster)
                         && self.offline.job.is_none()
                         && self.offline.pending.is_none();
-                    if ui.add_enabled(can, cbutton("╨н╨║╤Б╨┐╨╛╤А╤В╨╕╤А╨╛╨▓╨░╤В╤М", BLUE)).clicked() {
+                    if ui.add_enabled(can, cbutton("Экспортировать", BLUE)).clicked() {
                         start = true;
                     }
-                    if ui.button("╨Ю╤В╨╝╨╡╨╜╨░").clicked() {
+                    if ui.button("Отмена").clicked() {
                         close = true;
                     }
                 });
@@ -2619,7 +2619,7 @@ impl App {
         }
         if start {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("╨Я╨░╨║╨╡╤В ╨╝╨░╤В╨╡╤А╨╕╨░╨╗╨╛╨▓ Presentator", &[offline::PACK_EXTENSION])
+                .add_filter("Пакет материалов Presentator", &[offline::PACK_EXTENSION])
                 .set_file_name(format!("materials.{}", offline::PACK_EXTENSION))
                 .save_file()
             {
