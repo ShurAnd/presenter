@@ -1,0 +1,7 @@
+[package]
+name = "presentator-diagnostics"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+presentator-core.workspace = true

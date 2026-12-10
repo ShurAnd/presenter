@@ -8,6 +8,7 @@ mod core;
 pub(crate) use core::material;
 mod diagnostics;
 pub(crate) use diagnostics::{health, journal};
+pub(crate) use presentator_diagnostics::jlog;
 mod engines;
 pub(crate) use engines::image::{agent as agent_image, background, raster as agent_raster};
 pub(crate) use engines::pdf::{agent as agent_pdf, preview as pdf_preview, render};

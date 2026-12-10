@@ -49,9 +49,19 @@ pub(crate) fn run() -> eframe::Result {
     // Профиль должен быть разрешён до журнала, конфигурации и выбора режима.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(e) = profile::init(&args) {
+        journal::init(
+            journal::path_for(&profile::base_root()),
+            Arc::new(presentator_platform_windows::SystemClock),
+            env!("CARGO_PKG_VERSION"),
+        );
         fatal_message(&format!("Не удалось применить профиль:\n{e}"));
         return Ok(());
     }
+    journal::init(
+        journal::path_for(&profile::data_dir()),
+        Arc::new(presentator_platform_windows::SystemClock),
+        env!("CARGO_PKG_VERSION"),
+    );
     // Старые установки могли оставить автозапуск `--watchdog --server`.
     // Удаляем только запись, которая указывает на этот EXE и именно на старый
     // сценарий. Лабораторные и именованные профили глобальный Run не трогают.
@@ -80,7 +90,6 @@ pub(crate) fn run() -> eframe::Result {
             return Ok(());
         }
     };
-    journal::init();
     // Headless-проверка прикладного runtime без окна и без пользовательского
     // профиля восстановления. Не является штатным режимом работы.
     if args.iter().any(|a| a == "--application-probe") {
