@@ -12,19 +12,19 @@ use serde::{Deserialize, Serialize};
 
 /// Что умеет конкретный адаптер и что подтверждено на конкретном устройстве.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ApiCapabilities {
+pub struct ApiCapabilities {
     /// Адаптер реализует управление вызовами (боевой HTTP и Mock — да).
-    pub(crate) confirmed: bool,
+    pub confirmed: bool,
     /// Нужен ли вход (у Vinteo — да; у Mock — по сценарию).
-    pub(crate) auth_required: bool,
+    pub auth_required: bool,
     /// Эта сборка проверена на физическом кодеке (не заявляем без испытаний).
-    pub(crate) hardware_tested: bool,
+    pub hardware_tested: bool,
 }
 
 /// Ошибка работы с кодеком. Ничего секретного внутри: в журнал и интерфейс
 /// попадает как есть (`describe`), тексты уже очищены от URL и кусков ответов.
 #[derive(Debug)]
-pub(crate) enum VinteoError {
+pub enum VinteoError {
     /// Сеть: нет соединения, DNS. Текст — без учётных данных.
     Network(String),
     /// Ошибка TLS/сертификата — отдельно от обычной сети.
@@ -53,18 +53,18 @@ pub(crate) enum VinteoError {
 
 impl VinteoError {
     /// Результат команды неоднозначен: кодек мог успеть её выполнить.
-    pub(crate) fn uncertain(&self) -> bool {
+    pub fn uncertain(&self) -> bool {
         matches!(self, VinteoError::Network(_) | VinteoError::Timeout | VinteoError::Ambiguous(_))
     }
 
     /// Ошибка сессии (чтение можно повторить после входа).
-    pub(crate) fn is_unauthorized(&self) -> bool {
+    pub fn is_unauthorized(&self) -> bool {
         matches!(self, VinteoError::Unauthorized)
     }
 
     /// Человекочитаемое описание для журнала и строки состояния. Без паролей,
     /// cookies, CSRF-токенов и полных ответов кодека.
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             VinteoError::Network(e) => format!("сеть: {e}"),
             VinteoError::Tls(e) => format!("ошибка TLS/сертификата: {e}"),
@@ -82,15 +82,15 @@ impl VinteoError {
 }
 
 /// Результат проверки доступности: HTTP-статус страницы входа и время ответа.
-pub(crate) struct ProbeOutcome {
-    pub(crate) status: u16,
-    pub(crate) elapsed_ms: u64,
+pub struct ProbeOutcome {
+    pub status: u16,
+    pub elapsed_ms: u64,
 }
 
 /// Результат входа. Все варианты строит Mock (тесты); боевой адаптер — только Ok.
 #[derive(Debug)]
 #[allow(dead_code)]
-pub(crate) enum AuthOutcome {
+pub enum AuthOutcome {
     Ok,
     NotRequired,
     BadCredentials(String),
@@ -99,11 +99,11 @@ pub(crate) enum AuthOutcome {
 /// Параметры вызова с кодека (`/terminal/params`), значения — строками, как их
 /// отдаёт устройство. В журнал целиком не пишутся.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CallParams {
-    pub(crate) bandwidth: String,
-    pub(crate) resolution: String,
-    pub(crate) fps: String,
-    pub(crate) default_protocol: String,
+pub struct CallParams {
+    pub bandwidth: String,
+    pub resolution: String,
+    pub fps: String,
+    pub default_protocol: String,
 }
 
 impl Default for CallParams {
@@ -116,7 +116,7 @@ impl Default for CallParams {
 
 impl CallParams {
     /// Привести к безопасным значениям: пустое/мусорное — по умолчанию.
-    pub(crate) fn sane(mut self) -> Self {
+    pub fn sane(mut self) -> Self {
         let d = Self::default();
         if !valid_number(&self.bandwidth) {
             self.bandwidth = d.bandwidth;
@@ -142,7 +142,7 @@ fn valid_number(s: &str) -> bool {
 /// штатного интерфейса (SIP_TCP/SIP_TLS/LOCAL) не выставляем без испытаний.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub(crate) enum CallProtocol {
+pub enum CallProtocol {
     #[default]
     Auto,
     H323,
@@ -151,7 +151,7 @@ pub(crate) enum CallProtocol {
 
 impl CallProtocol {
     /// Значение поля `type` в `/terminal/call` (регистр важен).
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             CallProtocol::Auto => "auto",
             CallProtocol::H323 => "H323",
@@ -159,7 +159,7 @@ impl CallProtocol {
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             CallProtocol::Auto => "Auto",
             CallProtocol::H323 => "H.323",
@@ -167,7 +167,7 @@ impl CallProtocol {
         }
     }
 
-    pub(crate) fn from_config(s: &str) -> Self {
+    pub fn from_config(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "h323" | "h.323" => CallProtocol::H323,
             "sip" => CallProtocol::Sip,
@@ -179,40 +179,40 @@ impl CallProtocol {
 /// Участник соединения с кодека. `number` — идентификатор для завершения
 /// (`H323/192.0.2.10`), `display_name` — человекочитаемое имя.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DeviceParticipant {
-    pub(crate) number: String,
-    pub(crate) display_name: String,
-    pub(crate) kind: String,
-    pub(crate) online: bool,
-    pub(crate) disconnected: bool,
-    pub(crate) duration_secs: Option<u64>,
+pub struct DeviceParticipant {
+    pub number: String,
+    pub display_name: String,
+    pub kind: String,
+    pub online: bool,
+    pub disconnected: bool,
+    pub duration_secs: Option<u64>,
 }
 
 impl DeviceParticipant {
     /// Адрес без префикса протокола: `H323/192.0.2.10` -> `192.0.2.10`.
-    pub(crate) fn address(&self) -> &str {
+    pub fn address(&self) -> &str {
         self.number.split_once('/').map(|(_, a)| a).unwrap_or(&self.number)
     }
 }
 
 /// Вызов на кодеке по данным последнего опроса.
 #[derive(Clone, Debug)]
-pub(crate) struct DeviceCall {
+pub struct DeviceCall {
     /// Только состояния «на устройстве»: Dialing / Incoming / Connected / Failed.
-    pub(crate) state: CallState,
+    pub state: CallState,
     /// Адрес/имя вызываемого или вызывающего абонента, как его видит кодек.
-    pub(crate) peer: String,
+    pub peer: String,
     /// Протокол соединения (`H323`, `SIP`, …) или пусто.
-    pub(crate) protocol: String,
+    pub protocol: String,
     /// Сколько секунд назад начался разговор по часам кодека.
-    pub(crate) started_since: Option<u64>,
+    pub started_since: Option<u64>,
     /// Участники, которых можно завершать по `number`.
-    pub(crate) participants: Vec<DeviceParticipant>,
+    pub participants: Vec<DeviceParticipant>,
 }
 
 impl DeviceCall {
     /// Единственный участник (для однозначного завершения).
-    pub(crate) fn sole_participant(&self) -> Option<&DeviceParticipant> {
+    pub fn sole_participant(&self) -> Option<&DeviceParticipant> {
         if self.participants.len() == 1 {
             self.participants.first()
         } else {
@@ -223,20 +223,20 @@ impl DeviceCall {
 
 /// Снимок состояния вызова кодека.
 #[derive(Clone, Debug)]
-pub(crate) struct DeviceSnapshot {
-    pub(crate) call: Option<DeviceCall>,
+pub struct DeviceSnapshot {
+    pub call: Option<DeviceCall>,
     /// Причина последнего завершения, если кодек её сообщил.
-    pub(crate) note: Option<String>,
+    pub note: Option<String>,
     /// Ответ получен, но состояние однозначно определить нельзя — это Unknown,
     /// а не «нет вызова» и не «разговор идёт».
-    pub(crate) ambiguous: bool,
+    pub ambiguous: bool,
 }
 
 /// Адаптер кодека: единственное место, где знают «как разговаривать с Vinteo».
 /// Реализации: боевой `client::HttpApi` и тестовый `mock::MockApi`.
 /// Методы блокирующие (клиент reqwest::blocking); звать их можно только из
 /// потока исполнителя, никогда — из GUI.
-pub(crate) trait VinteoApi: Send {
+pub trait VinteoApi: Send {
     fn capabilities(&self) -> ApiCapabilities;
 
     /// Проверить, что веб-интерфейс отвечает (GET `/auth/login`).

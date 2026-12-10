@@ -14,7 +14,7 @@ use super::*;
 use crate::test_support::{temp_dir, test_app};
 use mock::{DialScript, HangupScript, MockDevice};
 use models::{AuthState, Availability, CallState, Favorite, Freshness, PendingOp};
-use protocol::CallProtocol;
+use protocol::{CallProtocol, VinteoApi};
 use std::sync::atomic::AtomicBool;
 
 const ADDR: &str = "10.20.30.40";
@@ -84,7 +84,11 @@ fn app_with_events() -> (App, std::sync::mpsc::Sender<VinteoEvent>, std::sync::m
     set_call_fresh(&mut a, Freshness::Fresh);
     set_call_confirmed_at(&mut a, Some(Instant::now()));
     let (req_tx, req_rx) = std::sync::mpsc::sync_channel(16);
-    let handle = VinteoHandle { tx: req_tx, cancel: Arc::new(AtomicBool::new(false)), done: Arc::new(AtomicBool::new(false)) };
+    let handle = VinteoHandle::from_parts(
+        req_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
     let (tx, rx) = channel();
     install_worker(&mut a, handle, rx);
     (a, tx, req_rx)

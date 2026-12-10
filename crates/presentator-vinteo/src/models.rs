@@ -2,12 +2,11 @@
 //! набора (спека интеграции, разд. 15). Доступность веб-интерфейса не означает готовность
 //! к вызову, а успешный HTTP-ответ на команду — установившееся соединение.
 
-use super::*;
 use serde::{Deserialize, Serialize};
 
 /// Доступность веб-интерфейса кодека.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Availability {
+pub enum Availability {
     /// Интеграция выключена — ни одного сетевого запроса нет.
     Disabled,
     /// Ещё не проверяли (исполнитель не запускался).
@@ -20,7 +19,7 @@ pub(crate) enum Availability {
 }
 
 impl Availability {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Availability::Disabled => "интеграция выключена",
             Availability::Unknown => "неизвестно",
@@ -30,20 +29,11 @@ impl Availability {
         }
     }
 
-    pub(crate) fn color(self) -> egui::Color32 {
-        match self {
-            Availability::Disabled => crate::OFF,
-            Availability::Unknown => crate::OFF,
-            Availability::Connecting => crate::GRAY,
-            Availability::Online => crate::GREEN,
-            Availability::Offline => crate::RED,
-        }
-    }
 }
 
 /// Авторизация на кодеке.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum AuthState {
+pub enum AuthState {
     /// Кодек не требует входа (или протокол не подтверждён — см. заметку состояния).
     NotRequired,
     Unknown,
@@ -55,7 +45,7 @@ pub(crate) enum AuthState {
 }
 
 impl AuthState {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             AuthState::NotRequired => "не требуется",
             AuthState::Unknown => "неизвестно",
@@ -66,14 +56,6 @@ impl AuthState {
         }
     }
 
-    pub(crate) fn color(self) -> egui::Color32 {
-        match self {
-            AuthState::Authenticated | AuthState::NotRequired => crate::GREEN,
-            AuthState::Authenticating | AuthState::Unknown => crate::GRAY,
-            AuthState::Expired => crate::INSERT,
-            AuthState::Failed => crate::RED,
-        }
-    }
 }
 
 /// Состояние вызова. Unknown — не «нет вызова», а «не знаем»: кодек недоступен
@@ -83,7 +65,7 @@ impl AuthState {
 /// протокол кодека (сейчас — Mock в тестах); интерфейс уже умеет их показывать.
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CallState {
+pub enum CallState {
     Unknown,
     Idle,
     Dialing,
@@ -95,7 +77,7 @@ pub(crate) enum CallState {
 }
 
 impl CallState {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             CallState::Unknown => "состояние неизвестно",
             CallState::Idle => "нет вызова",
@@ -108,18 +90,9 @@ impl CallState {
         }
     }
 
-    /// Зелёный — разговор, оранжевый — в процессе, серый — покой, красный — неудача.
-    pub(crate) fn color(self) -> egui::Color32 {
-        match self {
-            CallState::Connected => crate::GREEN,
-            CallState::Dialing | CallState::Ringing | CallState::Incoming | CallState::Disconnecting => crate::INSERT,
-            CallState::Idle | CallState::Unknown => crate::GRAY,
-            CallState::Failed => crate::RED,
-        }
-    }
 
     /// Идёт вызов (или пытаемся): новые исходящие блокируются, «Завершить» доступна.
-    pub(crate) fn active(self) -> bool {
+    pub fn active(self) -> bool {
         matches!(self, CallState::Dialing | CallState::Ringing | CallState::Incoming | CallState::Connected | CallState::Disconnecting)
     }
 }
@@ -128,7 +101,7 @@ impl CallState {
 /// не означает конец разговора, но и показывать старое состояние как текущее нельзя:
 /// GUI обязан отличать свежие данные от устаревших (этап 2, VK-05).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) enum Freshness {
+pub enum Freshness {
     /// Состояние ещё ни разу не подтверждалось (или устройство сменилось).
     #[default]
     Unknown,
@@ -139,7 +112,7 @@ pub(crate) enum Freshness {
 }
 
 impl Freshness {
-    pub(crate) fn is_fresh(self) -> bool {
+    pub fn is_fresh(self) -> bool {
         self == Freshness::Fresh
     }
 }
@@ -149,7 +122,7 @@ impl Freshness {
 /// не разрешает повторную команду, пока кодек не подтвердит безопасное состояние
 /// (этап 2, VK-03).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) enum PendingOp {
+pub enum PendingOp {
     /// Ничего не выполняется — команды можно отправлять.
     #[default]
     None,
@@ -167,11 +140,11 @@ pub(crate) enum PendingOp {
 
 impl PendingOp {
     /// Операция в полёте — новые управляющие команды запрещены.
-    pub(crate) fn busy(self) -> bool {
+    pub fn busy(self) -> bool {
         self != PendingOp::None
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             PendingOp::None => "",
             PendingOp::DialRequest => "команда вызова отправляется",
@@ -185,8 +158,8 @@ impl PendingOp {
 
 /// Абонент «Избранного»: локальный список, к адресной книге кодека отношения не имеет.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
-pub(crate) struct Favorite {
-    pub(crate) name: String,
+pub struct Favorite {
+    pub name: String,
     /// IP-адрес, SIP URI, H.323-адрес или номер — как их понимает кодек.
-    pub(crate) address: String,
+    pub address: String,
 }

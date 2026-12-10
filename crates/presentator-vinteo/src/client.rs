@@ -15,7 +15,7 @@ use super::protocol::{ApiCapabilities, AuthOutcome, CallParams, CallProtocol, De
 use super::wire;
 use super::models::CallState;
 use super::VinteoConfig;
-use crate::jlog;
+use presentator_diagnostics::jlog;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,18 +23,18 @@ use std::time::Instant;
 
 /// Проверенный на физическом Vinteo User-Agent: без него веб-сервер отвечает 403
 /// на страницу входа. Заголовок используется всеми запросами этого клиента.
-pub(crate) const VINTEO_USER_AGENT: &str =
+pub const VINTEO_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
 /// Верхняя граница тела ответа. Страницы входа бывают объёмнее JSON, поэтому лимит
 /// выше прежнего; превышение — явная ошибка, а не тихое обрезание.
-pub(crate) const BODY_LIMIT: u64 = 512 * 1024;
+pub const BODY_LIMIT: u64 = 512 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const CONFERENCE: &str = "1000";
 
 /// Origin, в пределах которого разрешены запросы и перенаправления.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Origin {
+pub struct Origin {
     scheme: String,
     host: String,
     port: u16,
@@ -64,19 +64,19 @@ impl Origin {
 }
 
 /// Нормализованный ключ origin для привязки пароля к устройству.
-pub(crate) fn origin_key(raw_url: &str) -> Option<String> {
+pub fn origin_key(raw_url: &str) -> Option<String> {
     let clean = validate_base_url(raw_url).ok()?;
     let url: reqwest::Url = clean.parse().ok()?;
     Origin::of(&url).map(|o| o.as_string().to_ascii_lowercase())
 }
 
 /// Разрешено ли перенаправление (same-origin + лимит).
-pub(crate) fn redirect_allowed(origin: &Origin, target: &reqwest::Url, previous: usize) -> bool {
+pub fn redirect_allowed(origin: &Origin, target: &reqwest::Url, previous: usize) -> bool {
     previous < MAX_REDIRECTS && origin.allows(target)
 }
 
 /// Проверить адрес веб-интерфейса: только http/https, с хостом.
-pub(crate) fn validate_base_url(raw: &str) -> Result<String, String> {
+pub fn validate_base_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("укажите адрес веб-интерфейса кодека".into());
@@ -108,7 +108,7 @@ pub(crate) fn validate_base_url(raw: &str) -> Result<String, String> {
     Ok(clean.to_string())
 }
 
-pub(crate) struct HttpApi {
+pub struct HttpApi {
     client: reqwest::blocking::Client,
     base: reqwest::Url,
     origin: Origin,
@@ -122,11 +122,11 @@ pub(crate) struct HttpApi {
 
 impl HttpApi {
     #[cfg(test)]
-    pub(crate) fn new(cfg: &VinteoConfig) -> Result<Self, String> {
+    pub fn new(cfg: &VinteoConfig) -> Result<Self, String> {
         Self::new_with_cancel(cfg, Arc::new(AtomicBool::new(false)))
     }
 
-    pub(crate) fn new_with_cancel(cfg: &VinteoConfig, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+    pub fn new_with_cancel(cfg: &VinteoConfig, cancel: Arc<AtomicBool>) -> Result<Self, String> {
         let base = validate_base_url(&cfg.base_url)?;
         let base_url: reqwest::Url = base.parse().map_err(|_| "не похоже на адрес веб-интерфейса".to_string())?;
         let origin = Origin::of(&base_url).ok_or("в адресе нет хоста или порта")?;
@@ -361,7 +361,7 @@ fn looks_like_tls(text: &str) -> bool {
 }
 
 /// Убрать из текста ошибки полный URL: параметры запроса могут содержать токены.
-pub(crate) fn scrub(text: &str) -> String {
+pub fn scrub(text: &str) -> String {
     text.split_whitespace()
         .map(|tok| {
             let core = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | ';' | '"' | '\''));
@@ -379,7 +379,7 @@ pub(crate) fn scrub(text: &str) -> String {
 }
 
 /// Ответ кодека на команду вызова -> результат.
-pub(crate) fn map_call_code(code: &str) -> Result<(), VinteoError> {
+pub fn map_call_code(code: &str) -> Result<(), VinteoError> {
     match code.trim() {
         "" => Err(VinteoError::Ambiguous("пустой ответ вызова".into())),
         "ok" => Ok(()),

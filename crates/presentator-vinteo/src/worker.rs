@@ -10,29 +10,29 @@
 use super::models::{AuthState, Availability, CallState, Freshness, PendingOp};
 use super::protocol::{AuthOutcome, CallParams, CallProtocol, DeviceParticipant, DeviceSnapshot, VinteoApi, VinteoError};
 use super::{VinteoConfig, VinteoEvent, VinteoRequest, VinteoWhat};
-use crate::jlog;
+use presentator_diagnostics::jlog;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MIN_POLL: f64 = 0.1;
-pub(crate) const MAX_BACKOFF_STEPS: u32 = 5;
+pub const MAX_BACKOFF_STEPS: u32 = 5;
 const CANCEL_WAKE: Duration = Duration::from_millis(200);
 const CHECK_COOLDOWN: Duration = Duration::from_millis(500);
 /// Реальный кодек поднимает соединение за секунды (наблюдение: 1,5-5,5 с).
 const DIAL_CONFIRM: Duration = Duration::from_secs(30);
 const HANGUP_CONFIRM: Duration = Duration::from_secs(15);
 
-pub(crate) fn confirm_timeout(poll_interval: f64) -> Duration {
+pub fn confirm_timeout(poll_interval: f64) -> Duration {
     Duration::from_secs_f64((poll_interval * 3.0).clamp(2.0, 15.0))
 }
 
-pub(crate) fn backoff_steps(probe_fails: u32, auth_fails: u32, state_fails: u32) -> u32 {
+pub fn backoff_steps(probe_fails: u32, auth_fails: u32, state_fails: u32) -> u32 {
     probe_fails.max(auth_fails).max(state_fails).min(MAX_BACKOFF_STEPS)
 }
 
-pub(crate) fn poll_delay(poll: Duration, steps: u32) -> Duration {
+pub fn poll_delay(poll: Duration, steps: u32) -> Duration {
     poll * (1 + steps.min(MAX_BACKOFF_STEPS))
 }
 
@@ -42,7 +42,7 @@ fn clamp_poll(secs: f64) -> Duration {
 
 // Параметры запуска передаются явно: исполнитель — единственная точка, где они нужны.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run(
+pub fn run(
     gen: u64,
     cfg: VinteoConfig,
     secret: Option<String>,
@@ -144,7 +144,7 @@ pub(crate) fn run(
                 s.acknowledge(op);
                 next = s.next_deadline();
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             Ok(VinteoRequest::ForceReconcile { op }) => {
                 s.op = OpState::Reconcile(op, VinteoWhat::Call);
                 s.op_id = op;

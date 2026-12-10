@@ -16,7 +16,7 @@ use serde_json::Value;
 /// Поддерживаются оба подтверждённых варианта:
 /// `<meta name="csrf-token" content="…">` и `<input type="hidden" name="csrf" value="…">`,
 /// порядок атрибутов и кавычки значения не имеют. Токен живёт только в памяти.
-pub(crate) fn extract_csrf(html: &str) -> Option<String> {
+pub fn extract_csrf(html: &str) -> Option<String> {
     for tag in html_tags(html) {
         let Some(name) = attr(&tag, "name") else { continue };
         let value = match name.as_str() {
@@ -35,7 +35,7 @@ pub(crate) fn extract_csrf(html: &str) -> Option<String> {
 }
 
 /// Похоже ли тело на HTML-форму входа (пришла вместо ожидаемого JSON).
-pub(crate) fn looks_like_login_page(body: &str) -> bool {
+pub fn looks_like_login_page(body: &str) -> bool {
     let head = body.trim_start();
     if !head.starts_with('<') {
         return false;
@@ -108,20 +108,20 @@ fn decode_entities(s: &str) -> String {
 
 /// `POST /auth/login`: тело может быть HTML по Content-Type, но внутри JSON.
 #[derive(Debug, Deserialize)]
-pub(crate) struct LoginResponse {
+pub struct LoginResponse {
     #[serde(default)]
-    pub(crate) error: Value,
+    pub error: Value,
     /// Текст ответа и адрес перехода не журналируются; поля нужны для разбора.
     #[serde(default)]
     #[allow(dead_code)]
-    pub(crate) msg: String,
+    pub msg: String,
     #[serde(default)]
     #[allow(dead_code)]
-    pub(crate) url: String,
+    pub url: String,
 }
 
 impl LoginResponse {
-    pub(crate) fn is_error(&self) -> bool {
+    pub fn is_error(&self) -> bool {
         match &self.error {
             Value::Bool(b) => *b,
             Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
@@ -132,7 +132,7 @@ impl LoginResponse {
     }
 }
 
-pub(crate) fn parse_login(text: &str) -> Result<LoginResponse, VinteoError> {
+pub fn parse_login(text: &str) -> Result<LoginResponse, VinteoError> {
     serde_json::from_str(text).map_err(|_| VinteoError::BadJson("ответ входа не разобран".into()))
 }
 
@@ -169,7 +169,7 @@ struct ConnectionBody {
 }
 
 /// `GET /terminal/params` -> параметры соединения. Полный ответ никуда не пишется.
-pub(crate) fn parse_params(text: &str) -> Result<super::protocol::CallParams, VinteoError> {
+pub fn parse_params(text: &str) -> Result<super::protocol::CallParams, VinteoError> {
     let env: ParamsEnvelope = serde_json::from_str(text).map_err(|_| VinteoError::BadJson("параметры кодека не разобраны".into()))?;
     if !env.status.is_empty() && env.status != "success" {
         return Err(VinteoError::BadResponse("параметры кодека: статус не success".into()));
@@ -230,7 +230,7 @@ struct CallBody {
 }
 
 /// Ответ `POST /terminal/call`: `(status_code, response_code)`.
-pub(crate) fn parse_call_response(text: &str) -> Result<String, VinteoError> {
+pub fn parse_call_response(text: &str) -> Result<String, VinteoError> {
     let env: CallEnvelope = serde_json::from_str(text).map_err(|_| VinteoError::Ambiguous("ответ вызова не разобран".into()))?;
     if env.status != "success" {
         return Err(VinteoError::Ambiguous("ответ вызова: статус не success".into()));
@@ -240,7 +240,7 @@ pub(crate) fn parse_call_response(text: &str) -> Result<String, VinteoError> {
 }
 
 /// Проверить ответ `POST /terminal/disconnect` (успех — status success и data.disconnect).
-pub(crate) fn parse_disconnect_response(text: &str) -> Result<(), VinteoError> {
+pub fn parse_disconnect_response(text: &str) -> Result<(), VinteoError> {
     let env: CallEnvelope = serde_json::from_str(text).map_err(|_| VinteoError::Ambiguous("ответ завершения не разобран".into()))?;
     if env.status != "success" {
         return Err(VinteoError::Ambiguous("ответ завершения: статус не success".into()));
@@ -280,19 +280,19 @@ struct StateData {
 
 /// `terminal` в ожидании — пустой массив, при соединении — объект.
 #[derive(Debug, Default)]
-pub(crate) enum TerminalRaw {
+pub enum TerminalRaw {
     #[default]
     Empty,
     Active(TerminalBody),
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct TerminalBody {
+pub struct TerminalBody {
     /// Подтверждённое поле активного терминала; отсутствие — некорректный снимок.
     #[serde(rename = "isOnline")]
-    pub(crate) is_online: bool,
+    pub is_online: bool,
     #[serde(default, deserialize_with = "de_opt_f64")]
-    pub(crate) duration: Option<f64>,
+    pub duration: Option<f64>,
 }
 
 impl<'de> Deserialize<'de> for TerminalRaw {
@@ -306,53 +306,53 @@ impl<'de> Deserialize<'de> for TerminalRaw {
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct ParticipantRaw {
+pub struct ParticipantRaw {
     /// Идентификатор для завершения обязателен; без него участника не завершить.
     #[serde(deserialize_with = "de_string")]
-    pub(crate) number: String,
+    pub number: String,
     #[serde(default, rename = "displayName")]
-    pub(crate) display_name: String,
+    pub display_name: String,
     #[serde(default, rename = "type")]
-    pub(crate) kind: String,
+    pub kind: String,
     /// Обязательные признаки участника: отсутствие не должно превращаться в
     /// «не в сети / не отключён» без проверки (16).
     #[serde(rename = "isOnline")]
-    pub(crate) online: bool,
+    pub online: bool,
     #[serde(rename = "isDisconnected")]
-    pub(crate) disconnected: bool,
+    pub disconnected: bool,
     #[serde(default)]
-    pub(crate) params: ParticipantParams,
+    pub params: ParticipantParams,
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct ParticipantParams {
+pub struct ParticipantParams {
     #[serde(default, deserialize_with = "de_opt_f64")]
-    pub(crate) duration: Option<f64>,
+    pub duration: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct IncomingRaw {
+pub struct IncomingRaw {
     #[serde(default)]
-    pub(crate) window: String,
+    pub window: String,
     #[serde(default, deserialize_with = "de_string")]
     #[allow(dead_code)]
-    pub(crate) id: String,
+    pub id: String,
     #[serde(default, deserialize_with = "de_string")]
-    pub(crate) number: String,
+    pub number: String,
     #[serde(default)]
-    pub(crate) participant: Value,
+    pub participant: Value,
     #[serde(default, rename = "callerId", deserialize_with = "de_string")]
-    pub(crate) caller_id: String,
+    pub caller_id: String,
 }
 
-pub(crate) struct RemoteState {
-    pub(crate) terminal: TerminalRaw,
-    pub(crate) participants: Vec<ParticipantRaw>,
-    pub(crate) incoming: IncomingRaw,
+pub struct RemoteState {
+    pub terminal: TerminalRaw,
+    pub participants: Vec<ParticipantRaw>,
+    pub incoming: IncomingRaw,
 }
 
 /// `GET /terminal/participants`: тело JSON (хотя Content-Type text/html).
-pub(crate) fn parse_state(text: &str) -> Result<RemoteState, VinteoError> {
+pub fn parse_state(text: &str) -> Result<RemoteState, VinteoError> {
     let env: StateEnvelope = serde_json::from_str(text).map_err(|_| VinteoError::BadJson("состояние кодека не разобрано".into()))?;
     if env.status != "success" {
         return Err(VinteoError::BadResponse("состояние кодека: статус не success".into()));
@@ -390,7 +390,7 @@ fn de_opt_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> 
 
 /// Длительность в минутах -> секунды. Дробные значения поддерживаются, мусор и
 /// чрезмерные величины отбрасываются (без паники).
-pub(crate) fn minutes_to_secs(minutes: f64) -> Option<u64> {
+pub fn minutes_to_secs(minutes: f64) -> Option<u64> {
     if !minutes.is_finite() || minutes < 0.0 || minutes > 24.0 * 60.0 * 365.0 {
         return None;
     }

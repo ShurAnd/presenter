@@ -1,0 +1,12 @@
+[package]
+name = "presentator-vinteo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+presentator-diagnostics.workspace = true
+presentator-platform-windows.workspace = true
+presentator-storage.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true

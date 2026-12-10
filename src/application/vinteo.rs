@@ -1,4 +1,4 @@
-//! Application-owned Vinteo core. Транспорт/worker остаются в `crate::vinteo`;
+//! Application-owned Vinteo core. Транспорт/worker находятся в `presentator-vinteo`;
 //! этот модуль владеет прикладным состоянием и не импортирует egui.
 
 use std::collections::HashMap;

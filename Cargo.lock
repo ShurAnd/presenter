@@ -3204,10 +3204,10 @@ dependencies = [
  "presentator-platform-windows",
  "presentator-pptx",
  "presentator-storage",
+ "presentator-vinteo",
  "quick-xml",
  "raw-window-handle",
  "rcgen",
- "reqwest",
  "rfd",
  "rustls",
  "serde",
@@ -3262,6 +3262,18 @@ name = "presentator-storage"
 version = "3.2.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "presentator-vinteo"
+version = "3.2.0"
+dependencies = [
+ "presentator-diagnostics",
+ "presentator-platform-windows",
+ "presentator-storage",
+ "reqwest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

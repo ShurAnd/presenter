@@ -1,8 +1,6 @@
-//! Тестовый адаптер кодека: настоящая машина состояний (доступность, авторизация,
-//! вызов), но без сети. Существует только под `cfg(test)` и в боевой режим не
-//! попадает — тесты доказывают работоспособность архитектуры подсистемы, а НЕ
-//! совместимость с физическим Vinteo (протокол веб-интерфейса не исследован).
-//!
+//! Тестовый адаптер кодека: настоящая машина состояний (без сети) для unit tests
+//! и Debug application probe. В Release не компилируется. Mock доказывает поведение
+//! подсистемы, а не совместимость с физическим Vinteo.
 //! Устройством управляет сам тест: наружу торчит `Arc<Mutex<MockDevice>>`, полями
 //! которого тест изображает перезапуск кодека, внешний вызов, отказ абонента,
 //! задержки, ошибки этапов и счётчики запросов.
@@ -15,7 +13,7 @@ use std::time::Duration;
 
 /// Как кодек отвечает на команду вызова.
 #[derive(Clone, Copy, PartialEq, Default)]
-pub(crate) enum DialScript {
+pub enum DialScript {
     /// Команда принята; состояние идёт Dialing → Ringing → Connected по опросам.
     #[default]
     Ok,
@@ -29,7 +27,7 @@ pub(crate) enum DialScript {
 
 /// Как кодек отвечает на команду завершения.
 #[derive(Clone, Copy, PartialEq, Default)]
-pub(crate) enum HangupScript {
+pub enum HangupScript {
     #[default]
     Ok,
     /// Завершение не долетело, вызов остался.
@@ -75,35 +73,35 @@ struct MockInner {
 
 /// «Физический» кодек: тест меняет поля напрямую, исполнитель читает через `MockApi`.
 #[derive(Clone)]
-pub(crate) struct MockDevice {
+pub struct MockDevice {
     inner: Arc<Mutex<MockInner>>,
 }
 
 impl MockDevice {
-    pub(crate) fn online() -> Self {
+    pub fn online() -> Self {
         Self {
             inner: Arc::new(Mutex::new(MockInner { online: true, steps: 2, ..Default::default() })),
         }
     }
 
-    pub(crate) fn api(&self) -> MockApi {
+    pub fn api(&self) -> MockApi {
         MockApi { inner: self.inner.clone() }
     }
 
     // --- управление «устройством» из теста ---
 
-    pub(crate) fn set_online(&self, on: bool) {
+    pub fn set_online(&self, on: bool) {
         self.inner.lock().unwrap().online = on;
     }
 
-    pub(crate) fn set_password(&self, p: &str) {
+    pub fn set_password(&self, p: &str) {
         let mut g = self.inner.lock().unwrap();
         g.password = p.into();
         g.session = false;
     }
 
     /// Перезапуск кодека: сессия потеряна, вызов сброшен (снаружи его не видно).
-    pub(crate) fn restart(&self) {
+    pub fn restart(&self) {
         let mut g = self.inner.lock().unwrap();
         g.session = false;
         g.call = None;
@@ -111,38 +109,38 @@ impl MockDevice {
     }
 
     /// Внешний вызов: кто-то позвонил на кодек сам.
-    pub(crate) fn external_call(&self, peer: &str) {
+    pub fn external_call(&self, peer: &str) {
         self.inner.lock().unwrap().call = Some((CallState::Connected, peer.into(), Some(0)));
     }
 
     /// Внешнее завершение разговора.
-    pub(crate) fn external_hangup(&self, reason: &str) {
+    pub fn external_hangup(&self, reason: &str) {
         let mut g = self.inner.lock().unwrap();
         g.call = None;
         g.note = Some(reason.into());
     }
 
-    pub(crate) fn set_script(&self, s: DialScript) {
+    pub fn set_script(&self, s: DialScript) {
         self.inner.lock().unwrap().script = s;
     }
 
-    pub(crate) fn set_hangup_script(&self, s: HangupScript) {
+    pub fn set_hangup_script(&self, s: HangupScript) {
         self.inner.lock().unwrap().hangup_script = s;
     }
 
     /// Следующие `n` запросов состояния — ошибка (probe остаётся успешным).
-    pub(crate) fn fail_state_times(&self, n: u32, msg: &str) {
+    pub fn fail_state_times(&self, n: u32, msg: &str) {
         let mut g = self.inner.lock().unwrap();
         g.state_fails_left = n;
         g.state_fail_msg = msg.into();
     }
 
-    pub(crate) fn set_auth_network_error(&self, on: bool) {
+    pub fn set_auth_network_error(&self, on: bool) {
         self.inner.lock().unwrap().auth_network_fail = on;
     }
 
     /// Задержки этапов в миллисекундах: probe, состояние, авторизация, вызов, завершение.
-    pub(crate) fn set_delays(&self, probe_ms: u64, state_ms: u64, auth_ms: u64, dial_ms: u64, hangup_ms: u64) {
+    pub fn set_delays(&self, probe_ms: u64, state_ms: u64, auth_ms: u64, dial_ms: u64, hangup_ms: u64) {
         let mut g = self.inner.lock().unwrap();
         g.probe_delay = Duration::from_millis(probe_ms);
         g.state_delay = Duration::from_millis(state_ms);
@@ -151,45 +149,45 @@ impl MockDevice {
         g.hangup_delay = Duration::from_millis(hangup_ms);
     }
 
-    pub(crate) fn probe_count(&self) -> u32 {
+    pub fn probe_count(&self) -> u32 {
         self.inner.lock().unwrap().probes.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn state_count(&self) -> u32 {
+    pub fn state_count(&self) -> u32 {
         self.inner.lock().unwrap().states.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn dial_count(&self) -> u32 {
+    pub fn dial_count(&self) -> u32 {
         self.inner.lock().unwrap().dials.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn hangup_count(&self) -> u32 {
+    pub fn hangup_count(&self) -> u32 {
         self.inner.lock().unwrap().hangups.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn auth_count(&self) -> u32 {
+    pub fn auth_count(&self) -> u32 {
         self.inner.lock().unwrap().auths.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn call_is_connected(&self) -> bool {
+    pub fn call_is_connected(&self) -> bool {
         self.inner.lock().unwrap().call.as_ref().is_some_and(|c| c.0 == CallState::Connected)
     }
 
-    pub(crate) fn has_call(&self) -> bool {
+    pub fn has_call(&self) -> bool {
         self.inner.lock().unwrap().call.is_some()
     }
 
-    pub(crate) fn set_two_participants(&self, on: bool) {
+    pub fn set_two_participants(&self, on: bool) {
         self.inner.lock().unwrap().two_participants = on;
     }
 
     /// Какой протокол был в последней команде вызова.
-    pub(crate) fn last_protocol(&self) -> String {
+    pub fn last_protocol(&self) -> String {
         self.inner.lock().unwrap().last_protocol.clone()
     }
 }
 
-pub(crate) struct MockApi {
+pub struct MockApi {
     inner: Arc<Mutex<MockInner>>,
 }
 

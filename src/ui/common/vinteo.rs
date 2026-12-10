@@ -5,7 +5,44 @@
 
 use crate::*;
 use crate::ui::common::settings::section;
-use vinteo::models::{AuthState, CallState, Favorite, Freshness};
+use vinteo::models::{AuthState, Availability, CallState, Favorite, Freshness};
+
+trait VinteoColor {
+    fn color(self) -> Color32;
+}
+
+impl VinteoColor for Availability {
+    fn color(self) -> Color32 {
+        match self {
+            Availability::Disabled | Availability::Unknown => OFF,
+            Availability::Connecting => GRAY,
+            Availability::Online => GREEN,
+            Availability::Offline => RED,
+        }
+    }
+}
+
+impl VinteoColor for AuthState {
+    fn color(self) -> Color32 {
+        match self {
+            AuthState::Authenticated | AuthState::NotRequired => GREEN,
+            AuthState::Authenticating | AuthState::Unknown => GRAY,
+            AuthState::Expired => INSERT,
+            AuthState::Failed => RED,
+        }
+    }
+}
+
+impl VinteoColor for CallState {
+    fn color(self) -> Color32 {
+        match self {
+            CallState::Connected => GREEN,
+            CallState::Dialing | CallState::Ringing | CallState::Incoming | CallState::Disconnecting => INSERT,
+            CallState::Idle | CallState::Unknown => GRAY,
+            CallState::Failed => RED,
+        }
+    }
+}
 
 /// Исторический результат разовой проверки: не выдаётся за действующую сессию.
 pub(crate) fn diagnostic_status_text(ok: bool, auth: AuthState) -> &'static str {
