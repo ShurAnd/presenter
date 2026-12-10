@@ -6,6 +6,22 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №8.1 — платформенные основания
+
+- Workspace расширен до 7 members: добавлены реально используемые
+  `presentator-storage`, `presentator-diagnostics`, `presentator-vinteo` и
+  `presentator-platform-windows`; прежние core/PPTX и один EXE сохранены.
+- LocalTime/Clock и SecretProtector вынесены в neutral contracts; GetLocalTime,
+  Windows named/config locks и единственная DPAPI-реализация локализованы в adapter.
+- Storage не знает Fleet/UI, Diagnostics получает path/Clock/version из composition,
+  Vinteo models освобождены от egui, Fleet больше не использует Vinteo credentials.
+  `VinteoService` и Application Runtime не перемещены; форматы и worker policy сохранены.
+- Workspace/`--locked` checks, отдельные crate checks, два Debug probe, Release
+  build/probe, UI scan и `git diff --check` PASS. Не-Windows check PENDING.
+  Подробности, метрики и handoff №8.2:
+  `docs/architecture-v2/27_PLATFORM_FOUNDATIONS.md`. Тесты, Clippy, audit, Fleet Lab
+  и Vinteo smoke не запускались; пакет №8.2 не начат.
+
 ### Пакет №7 — Cargo Workspace и независимые libraries
 
 - Создан Workspace с общим Cargo.lock: корневой binary package `presentator`,

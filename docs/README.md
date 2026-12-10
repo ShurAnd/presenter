@@ -77,6 +77,8 @@
   новая структура, метрики, зависимости и подготовка Cargo Workspace.
 - [`26_CARGO_WORKSPACE.md`](architecture-v2/26_CARGO_WORKSPACE.md) — пакет №7,
   Workspace, независимые core/PPTX crates, проверки и карта разделения для №8.
+- [`27_PLATFORM_FOUNDATIONS.md`](architecture-v2/27_PLATFORM_FOUNDATIONS.md) — пакет
+  №8.1, Storage/Diagnostics/Vinteo/Windows adapter, метрики и handoff №8.2.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

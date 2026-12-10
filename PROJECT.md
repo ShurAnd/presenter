@@ -71,7 +71,9 @@ Classic — прежняя локальная функциональность �
 ## Технологический стек
 
 - Rust 2021, Cargo Workspace: корневой binary package и библиотеки
-  `presentator-core`/`presentator-pptx`; версия задана в `Cargo.toml`.
+  `presentator-core`, `presentator-pptx`, `presentator-storage`,
+  `presentator-diagnostics`, `presentator-vinteo`, `presentator-platform-windows`;
+  версия задана в `Cargo.toml`.
 - eframe/egui — текущий GUI Controller, Agent и Classic.
 - Microsoft PowerPoint COM и Win32 — Native PowerPoint, HWND, фокус, мониторы.
 - PDFium 7881 через `pdfium-render`; Hayro — альтернативный PDF renderer.
@@ -146,8 +148,9 @@ HMAC-секрет Agent и приглашения. Передачи привяз
 
 ### Vinteo
 
-`src/vinteo/` реализует отдельный домен ВКС: HTTP-протокол ГТ2-1080, вызовы,
-завершение, диагностику, reconnect, настройки и DPAPI. Прикладным владельцем
+`crates/presentator-vinteo/` реализует HTTP-протокол ГТ2-1080, вызовы,
+завершение, модели и worker; настройки используют Storage, а DPAPI находится в
+`presentator-platform-windows`. GUI-форма остаётся в `src/vinteo/`. Прикладным владельцем
 является `application::vinteo::VinteoService` в Application Runtime; GUI
 читает `VinteoSnapshot` и отправляет `AppCommand::Vinteo`. Рабочий worker не
 должен менять показ или Fleet state. Не выполнять команды на действующей
@@ -277,6 +280,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   через совместимые re-exports; общий Cargo.lock и один EXE сохранены. Protocol 4,
   форматы, CLI и application contracts не изменены. Границы, проверки и план №8:
   `docs/architecture-v2/26_CARGO_WORKSPACE.md`.
+- Пакет №8.1 выделил реально используемые Storage, Diagnostics и Vinteo crates,
+  а также компактный Windows adapter для локального времени, FileLock и DPAPI.
+  Устранены зависимости Diagnostics/Vinteo от UI и Fleet от Vinteo credentials;
+  `VinteoService` остаётся прикладным владельцем. Форматы и поведение сохранены.
+  Workspace checks, два Debug probe, Release build/probe PASS; не-Windows check
+  PENDING. Границы, метрики и handoff №8.2:
+  `docs/architecture-v2/27_PLATFORM_FOUNDATIONS.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

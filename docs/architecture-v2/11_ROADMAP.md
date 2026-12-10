@@ -146,7 +146,8 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   Общий Cargo.lock, один EXE, CLI/lab и feature driver сохранены. Границы, метрики,
   проверки и конкретный план устранения оставшихся циклов:
   [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md). Workspace checks, два Debug probe,
-  Release build/probe и UI scan PASS; тесты не запускались. Пакет №8 не начат.
+  Release build/probe и UI scan PASS; тесты не запускались. На момент завершения
+  пакета №7 пакет №8 не был начат.
 - **Объём:** ввести Workspace, переносить crates по одному, общие dependency versions,
   apps/desktop composition, сохранить существующий EXE/packaging.
 - **Зависимости:** №6. **Компоненты:** Cargo.toml/lock, crates, apps, build scripts.
@@ -159,6 +160,15 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ### 8. Кроссплатформенное ядро и платформенные адаптеры
 
+- **Статус №8.1:** **ТЕХНИЧЕСКИ ЗАВЕРШЁН.** Созданы реально используемые
+  `presentator-storage`, `presentator-diagnostics`, `presentator-vinteo` и
+  `presentator-platform-windows`; Workspace содержит 7 members и 6 libraries.
+  LocalTime/Clock, Storage paths/atomic writes, journal injection, единый DPAPI и
+  Vinteo transport/models/worker отделены без переноса Application Runtime.
+  Diagnostics/Vinteo не зависят от UI, Fleet не зависит от Vinteo credentials.
+  Checks, два Debug probe, Release build/probe PASS; не-Windows check PENDING.
+  Границы, метрики и карта Fleet/Recovery для №8.2:
+  [27_PLATFORM_FOUNDATIONS.md](27_PLATFORM_FOUNDATIONS.md). Пакет №8.2 не начат.
 - **Объём:** SecretProtector, Window/Monitor/Process/Health/FileSafety ports;
   изолировать COM/HWND/DPAPI/MF/Jobs/registry; core без windows crate.
 - **Зависимости:** №7. **Компоненты:** platform-windows, engines, storage, fleet.

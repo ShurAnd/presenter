@@ -90,7 +90,17 @@
   реализацию в libraries; старые module paths сохранены re-export'ами. Один EXE,
   CLI, Protocol 4 и форматы сохранены. Границы, метрики, проверки и план №8:
   `docs/architecture-v2/26_CARGO_WORKSPACE.md`. Workspace checks, два Debug probe,
-  Release build/probe и UI scan PASS; тесты не запускались. Пакет №8 не начинать.
+  Release build/probe и UI scan PASS; тесты не запускались. На момент завершения
+  №7 пакет №8 не начинался.
+- Пакет №8.1 технически завершён: Workspace содержит 7 members и 6 libraries.
+  `presentator-storage` владеет Config/ProfilePaths/atomic writes,
+  `presentator-diagnostics` — единственным журналом с injected path/Clock/version,
+  `presentator-vinteo` — transport/models/worker, а компактный
+  `presentator-platform-windows` — GetLocalTime, named/config locks и единственной
+  DPAPI-реализацией. `VinteoService` и Application Runtime не перемещены; Fleet не
+  зависит от Vinteo credentials. Checks, два Debug probe, Release build/probe PASS;
+  тесты не запускались; не-Windows check PENDING. Границы, метрики и handoff №8.2:
+  `docs/architecture-v2/27_PLATFORM_FOUNDATIONS.md`. Пакет №8.2 не начинать.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
@@ -120,7 +130,9 @@ Classic — локальная функциональность Controller, а �
 ## Действующая архитектура
 
 - Cargo Workspace содержит корневой binary package `presentator` и libraries
-  `presentator-core`/`presentator-pptx`; приложение по-прежнему собирается в один
+  `presentator-core`/`presentator-pptx`/`presentator-storage`/
+  `presentator-diagnostics`/`presentator-vinteo`/`presentator-platform-windows`;
+  приложение по-прежнему собирается в один
   `presentator.exe`. Общий `Cargo.lock` находится в корне.
 - Controller и Agent выбираются через `--mode controller|agent`; `--mode classic`
   остаётся совместимым alias Controller. Переключение возможно внутри процесса
@@ -163,8 +175,11 @@ Classic — локальная функциональность Controller, а �
 | Доверие, TLS, приглашения | `src/fleet/trust.rs`, `src/fleet/tls.rs`, `src/fleet/enrollment.rs` |
 | Офлайн-пакеты | `src/fleet/offline.rs` |
 | Восстановление после аварии | `src/application/recovery.rs`, `src/fleet/recovery.rs` |
-| Vinteo | `src/vinteo/`, `src/application/vinteo.rs`, `src/ui/common/vinteo.rs` |
-| Профили и конфигурация | `src/storage/`, `src/fleet/config.rs` |
+| Vinteo application/GUI | `src/vinteo/`, `src/application/vinteo.rs`, `src/ui/common/vinteo.rs` |
+| Профили и конфигурация | `crates/presentator-storage/`, `src/storage/`, `src/fleet/config.rs` |
+| Журнал и диагностика | `crates/presentator-diagnostics/`, `src/diagnostics/` |
+| Vinteo transport/models/worker | `crates/presentator-vinteo/` |
+| Local time, FileLock, ConfigFileLock, DPAPI | `crates/presentator-platform-windows/` |
 | Прикладной runtime, команды, snapshot, recovery | `src/application/` |
 | Общие GUI-компоненты | `src/ui/common/` |
 | Платформа Windows | `src/platform/windows/`, `src/engines/video/mpv.rs` |

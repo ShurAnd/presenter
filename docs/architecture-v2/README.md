@@ -40,6 +40,12 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   Protocol 4 и форматы сохранены. Workspace checks, два Debug probe, Release
   build/probe и UI scan PASS; тесты не запускались. Границы, проверки и handoff №8 —
   [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md).
+- **Пакет №8.1 — технически завершён.** Workspace содержит 7 members и 6 libraries;
+  выделены Storage, Diagnostics, Vinteo и компактный Windows adapter. Diagnostics и
+  Vinteo отделены от UI, Fleet не зависит от Vinteo credentials, DPAPI един.
+  Checks, два Debug probe, Release build/probe PASS; тесты не запускались,
+  не-Windows check PENDING. Границы и handoff №8.2 —
+  [27_PLATFORM_FOUNDATIONS.md](27_PLATFORM_FOUNDATIONS.md).
 
 Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
@@ -117,7 +123,7 @@ OOXML и очистки находятся в документе 15. Стары�
 находятся в `../../prototypes/ooxml-controller/`. Инструкция воспроизводимой
 сборки — в его `README.md`.
 
-## Итоги пакетов №5–7
+## Итоги пакетов №5–8.1
 
 - [23_PACKAGE5_ACCEPTANCE.md](23_PACKAGE5_ACCEPTANCE.md) — физический checklist
   Controller/Agent/Classic; результат владельца — принято на Controller и двух Agent.
@@ -127,4 +133,6 @@ OOXML и очистки находятся в документе 15. Стары�
   метрики, проверки, остаточные циклы и предлагаемые границы Cargo Workspace.
 - [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md) — Workspace structure, реальные
   crate boundaries, dependency graph, метрики и конкретный план устранения циклов.
-- Пакет №8, Tauri/React и production OOXML не начаты; требуется отдельное задание.
+- [27_PLATFORM_FOUNDATIONS.md](27_PLATFORM_FOUNDATIONS.md) — Storage, Diagnostics,
+  Vinteo, Windows adapter, dependency trees, метрики и handoff №8.2.
+- Пакет №8.2, Tauri/React и production OOXML не начаты; требуется отдельное задание.
