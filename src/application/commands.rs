@@ -244,6 +244,7 @@ pub(crate) enum AppCommand {
     Preview(crate::application::preview::PreviewCommand),
     Raster(crate::application::raster::RasterCommand),
     OfflineExport(crate::application::offline::OfflineExportCommand),
+    Vinteo(crate::application::vinteo::VinteoCommand),
     Sync(crate::application::sync::SyncCommand),
     Material(MaterialCommand),
     Event(EventCommand),

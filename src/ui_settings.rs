@@ -183,7 +183,7 @@ impl App {
     /// «Применить» сохраняет настройки (пароль — только в виде DPAPI-blob) и
     /// перезапускает исполнителя; «Проверить подключение» не начинает вызов.
     fn vinteo_settings(&mut self, ui: &mut egui::Ui) {
-        let mut enabled = self.vinteo.cfg.enabled;
+        let mut enabled = self.vinteo.enabled;
         let resp = ui
             .checkbox(&mut enabled, "Управлять кодеком Vinteo из этого окна")
             .on_hover_text("Кодек вызывается по локальной сети напрямую; на компьютере показа (--server) интеграция не создаёт фоновой нагрузки");
@@ -212,9 +212,9 @@ impl App {
             ui.label("Пароль:");
             ui.add(egui::TextEdit::singleline(&mut form.password).password(true).desired_width(160.0));
             if form.password.is_empty() {
-                let note = if self.vinteo.cfg.credential.is_some() {
+                let note = if self.vinteo.has_stored_password {
                     "пароль сохранён"
-                } else if self.vinteo_has_password() {
+                } else if self.vinteo.has_session_password {
                     "пароль в сеансе, не сохранён"
                 } else {
                     ""
@@ -227,10 +227,8 @@ impl App {
             if self.vinteo_has_password() && ui.add(cbutton("Удалить сохранённый пароль", RED)).clicked() {
                 // Явное удаление очищает и сохранённый blob, и пароль текущего сеанса.
                 if self.vinteo_clear_credentials().is_ok() {
-                    let ctx = ui.ctx().clone();
                     self.vinteo_stop();
-                    self.vinteo_sync(&ctx);
-                    self.vinteo.status = "Vinteo: сохранённый пароль удалён".into();
+                    self.vinteo.notice = "Vinteo: сохранённый пароль удалён".into();
                 }
             }
         });
@@ -254,7 +252,7 @@ impl App {
         let mut check = false;
         ui.horizontal(|ui| {
             apply = ui.add(cbutton("Применить", BLUE)).clicked();
-            check = ui.add_enabled(self.vinteo.handle.is_some(), cbutton("Проверить подключение", GRAY)).clicked();
+            check = ui.add_enabled(self.vinteo.worker_present, cbutton("Проверить подключение", GRAY)).clicked();
         });
         if apply {
             self.vinteo.form = form;
@@ -267,7 +265,7 @@ impl App {
             self.act_vinteo(vinteo::VinteoAction::Check);
         }
         if !self.vinteo.status.is_empty() {
-            ui.label(RichText::new(self.vinteo.status.clone()).size(12.0).color(ui_ink()));
+            ui.label(RichText::new(self.vinteo_status_text()).size(12.0).color(ui_ink()));
         }
     }
 }

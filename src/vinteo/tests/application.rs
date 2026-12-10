@@ -22,16 +22,16 @@ fn corrupted_dpapi_blob_is_reported_and_not_destroyed() {
     let cfg = VinteoConfig { credential: Some("не-base64!!!".into()), save_password: true, base_url: "http://10.0.0.1".into(), ..mock_cfg() };
     config::save_to(&path, &cfg).unwrap();
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(path.clone());
-    a.vinteo.cfg = config::load_from(&path);
-    a.vinteo.cfg.enabled = false;
-    a.vinteo.form = VinteoForm::from_cfg(&a.vinteo.cfg);
+    set_cfg_path(&mut a, path.clone());
+    set_cfg(&mut a, config::load_from(&path));
+    set_enabled(&mut a, false);
+    a.vinteo.form = VinteoForm::from_cfg(&service_cfg(&mut a));
     a.vinteo.form.poll_interval = "2".into();
     let ctx = egui::Context::default();
     a.vinteo_apply(&ctx);
     assert!(a.vinteo.status.contains("расшифровать"), "ошибка DPAPI видна оператору: {}", a.vinteo.status);
     assert!(a.vinteo.status.contains("введите пароль"));
-    assert!(a.vinteo.cfg.credential.is_some(), "повреждённый blob не уничтожается молча");
+    assert!(service_cfg(&mut a).credential.is_some(), "повреждённый blob не уничтожается молча");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -132,7 +132,7 @@ fn app_vinteo_commands_do_not_touch_show_state() {
 #[test]
 fn app_ignores_events_of_stale_generation() {
     let (mut a, tx, _req_rx) = app_with_events();
-    a.vinteo.gen = 2; // настройки уже сменились — поколение 1 устарело
+    set_generation(&mut a, 2);
     let _ = tx.send(VinteoEvent::Call { gen: 1, state: CallState::Connected, peer: "чужой".into(), started: None, fresh: Freshness::Fresh, note: String::new(), protocol: String::new(), participant: String::new(), participants: 0 });
     drain_vinteo(&mut a);
     assert_ne!(a.vinteo.call, CallState::Connected, "события старого поколения отбрасываются");
@@ -166,17 +166,17 @@ fn app_vinteo_form_apply_roundtrip_and_bad_url() {
     let mut a = test_app();
     // Сохранение — во временный файл, не в настройки пользователя.
     let dir = temp_dir("apply");
-    a.vinteo.cfg_path = Some(dir.join("vinteo_settings.json"));
+    set_cfg_path(&mut a, dir.join("vinteo_settings.json"));
     a.vinteo.form.base_url = "10.1.2.3".into();
     a.vinteo.form.username = "op".into();
     a.vinteo.form.password = "pw".into();
     a.vinteo.form.poll_interval = "7".into();
     let ctx = egui::Context::default();
     a.vinteo_apply(&ctx);
-    assert!(a.vinteo.cfg.base_url.starts_with("http://10.1.2.3"), "адрес нормализован");
-    assert_eq!(a.vinteo.cfg.username, "op");
-    assert_eq!(a.vinteo.cfg.poll_interval, 7.0);
-    assert!(a.vinteo.cfg.credential.is_some(), "пароль зашифрован и сохранён");
+    assert!(a.vinteo.base_url.starts_with("http://10.1.2.3"), "адрес нормализован");
+    assert_eq!(a.vinteo.username, "op");
+    assert_eq!(service_cfg(&mut a).poll_interval, 7.0);
+    assert!(service_cfg(&mut a).credential.is_some(), "пароль зашифрован и сохранён");
     assert!(a.vinteo.form.password.is_empty(), "открытый пароль стёрт из формы");
     // Плохой адрес не применяется.
     a.vinteo.form.base_url = "ws://плохо".into();
@@ -218,15 +218,15 @@ fn recovery_with_same_state_marks_data_fresh() {
 #[test]
 fn stale_timer_is_not_shown_as_current_duration() {
     let (mut a, _tx, _req_rx) = app_with_events();
-    a.vinteo.call = CallState::Connected;
-    a.vinteo.call_fresh = Freshness::Stale;
-    a.vinteo.call_at = Some((Instant::now() - Duration::from_secs(30), true));
-    a.vinteo.call_confirmed_at = Some(Instant::now() - Duration::from_secs(20));
+    set_call(&mut a, CallState::Connected);
+    set_call_fresh(&mut a, Freshness::Stale);
+    set_call_at(&mut a, Some((Instant::now() - Duration::from_secs(30), true)));
+    set_call_confirmed_at(&mut a, Some(Instant::now() - Duration::from_secs(20)));
     let text = a.vinteo_duration().unwrap();
     assert!(text.contains("по последним данным"), "{text}");
     assert!(text.contains("00:10"), "показано значение на момент подтверждения: {text}");
     // Свежие данные снова показывают текущую длительность.
-    a.vinteo.call_fresh = Freshness::Fresh;
+    set_call_fresh(&mut a, Freshness::Fresh);
     let text = a.vinteo_duration().unwrap();
     assert!(!text.contains("по последним данным"));
 }
@@ -261,41 +261,41 @@ fn availability_matrix_is_shared_by_gui_and_actions() {
     assert!(a.vinteo.can_dial().is_ok());
     assert!(a.vinteo.can_hangup().is_err());
     // Активный вызов с одним участником: вызов запрещён, завершение разрешено.
-    a.vinteo.call = CallState::Connected;
-    a.vinteo.participants = 1;
-    a.vinteo.call_participant = PARTICIPANT.into();
+    set_call(&mut a, CallState::Connected);
+    set_participants(&mut a, 1);
+    set_call_participant(&mut a, PARTICIPANT);
     assert!(a.vinteo.can_dial().is_err());
     assert!(a.vinteo.can_hangup().is_ok());
     // В конференции участник не выбирается произвольно.
-    a.vinteo.participants = 2;
+    set_participants(&mut a, 2);
     assert!(a.vinteo.can_hangup().is_err());
-    a.vinteo.participants = 1;
+    set_participants(&mut a, 1);
     // Неизвестное состояние — запрещены обе.
-    a.vinteo.call = CallState::Unknown;
-    a.vinteo.call_fresh = Freshness::Unknown;
+    set_call(&mut a, CallState::Unknown);
+    set_call_fresh(&mut a, Freshness::Unknown);
     assert!(a.vinteo.can_dial().is_err());
     assert!(a.vinteo.can_hangup().is_err());
     // Устаревшее состояние — тоже.
-    a.vinteo.call = CallState::Connected;
-    a.vinteo.call_fresh = Freshness::Stale;
+    set_call(&mut a, CallState::Connected);
+    set_call_fresh(&mut a, Freshness::Stale);
     assert!(a.vinteo.can_hangup().is_err());
     // Нет авторизации при требовании входа.
-    a.vinteo.call_fresh = Freshness::Fresh;
-    a.vinteo.auth_required = true;
-    a.vinteo.auth = AuthState::Unknown;
+    set_call_fresh(&mut a, Freshness::Fresh);
+    set_auth_required(&mut a, true);
+    set_auth(&mut a, AuthState::Unknown);
     assert!(a.vinteo.can_hangup().is_err());
     // Неподтверждённый протокол.
-    a.vinteo.auth_required = false;
-    a.vinteo.confirmed = false;
+    set_auth_required(&mut a, false);
+    set_confirmed(&mut a, false);
     assert!(a.vinteo.can_dial().is_err());
     // Кодек недоступен.
-    a.vinteo.confirmed = true;
-    a.vinteo.avail = Availability::Offline;
+    set_confirmed(&mut a, true);
+    set_avail(&mut a, Availability::Offline);
     assert!(a.vinteo.can_dial().is_err());
     // Операция в полёте.
-    a.vinteo.avail = Availability::Online;
-    a.vinteo.call = CallState::Idle;
-    a.vinteo.pending = PendingOp::DialRequest;
+    set_avail(&mut a, Availability::Online);
+    set_call(&mut a, CallState::Idle);
+    set_pending(&mut a, PendingOp::DialRequest);
     assert!(a.vinteo.can_dial().is_err());
     // Проверка доступна даже во время операции.
     assert!(a.vinteo.can_check().is_ok());
@@ -303,8 +303,8 @@ fn availability_matrix_is_shared_by_gui_and_actions() {
     a.act_vinteo(VinteoAction::Call { address: ADDR.into() });
     assert!(req_rx.try_recv().is_err(), "запрещённая команда не отправлена исполнителю");
     // Выключенная интеграция.
-    a.vinteo.pending = PendingOp::None;
-    a.vinteo.cfg.enabled = false;
+    set_pending(&mut a, PendingOp::None);
+    set_enabled(&mut a, false);
     assert!(a.vinteo.can_dial().is_err());
 }
 
@@ -375,10 +375,10 @@ fn repeated_check_is_throttled() {
     let mut a = manual_app(&device, "pw");
     let ctx = egui::Context::default();
     a.vinteo_check_once(&ctx);
-    let gen = a.vinteo.gen;
-    assert!(a.vinteo.handle.is_some());
+    let gen = a.vinteo.generation;
+    assert!(a.vinteo.worker_present);
     a.vinteo_check_once(&ctx);
-    assert_eq!(a.vinteo.gen, gen, "второй диагностический исполнитель не создаётся");
+    assert_eq!(a.vinteo.generation, gen, "второй диагностический исполнитель не создаётся");
 }
 
 #[test]
@@ -393,24 +393,24 @@ fn unresolved_belongs_to_origin_not_login() {
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::AwaitDial, 5.0));
     disconnect_and_wait(&mut a);
     // Смена логина на том же origin: неопределённость остаётся.
-    a.vinteo.cfg.username = "other".into();
-    let key = VinteoState::device_key(&a.vinteo.cfg).unwrap();
-    a.vinteo.session_secret = Some(SessionSecret { key, secret: "pw".into() });
+    set_username(&mut a, "other");
+
+    set_secret(&mut a, "pw");
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::Reconcile, 5.0));
     disconnect_and_wait(&mut a);
     // Другой origin: старое состояние не блокирует управление другим кодеком.
-    a.vinteo.cfg.base_url = "http://other-mock".into();
-    let key = VinteoState::device_key(&a.vinteo.cfg).unwrap();
-    a.vinteo.session_secret = Some(SessionSecret { key, secret: "pw".into() });
+    set_base_url(&mut a, "http://other-mock");
+
+    set_secret(&mut a, "pw");
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.connected(), 5.0));
     assert_ne!(a.vinteo.pending, PendingOp::Reconcile, "другой кодек не блокируется");
     disconnect_and_wait(&mut a);
     // Возврат к прежнему origin: неопределённость снова доступна.
-    a.vinteo.cfg.base_url = "http://mock".into();
-    let key = VinteoState::device_key(&a.vinteo.cfg).unwrap();
-    a.vinteo.session_secret = Some(SessionSecret { key, secret: "pw".into() });
+    set_base_url(&mut a, "http://mock");
+
+    set_secret(&mut a, "pw");
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::Reconcile, 5.0));
     a.vinteo_disconnect();
@@ -423,7 +423,7 @@ fn diagnostic_reports_history_and_freezes_timer() {
     let mut a = manual_app(&device, "pw");
     let ctx = egui::Context::default();
     a.vinteo_check_once(&ctx);
-    assert!(wait_until(&mut a, |a| !a.vinteo.diagnostic && a.vinteo.handle.is_none(), 5.0));
+    assert!(wait_until(&mut a, |a| !a.vinteo.diagnostic && !a.vinteo.worker_present, 5.0));
     assert_eq!(a.vinteo.last_check_ok, Some(true));
     assert!(!a.vinteo.last_check_text.is_empty());
     assert_eq!(a.vinteo.call, CallState::Connected, "историческое состояние сохранено");

@@ -5,10 +5,10 @@ fn disabled_by_default_and_no_worker_without_network() {
     // Интеграция выключена по умолчанию: vinteo_sync не запускает исполнителя,
     // то есть при выключенной интеграции нет ни одного сетевого запроса.
     let mut a = test_app();
-    assert!(!a.vinteo.cfg.enabled, "интеграция должна быть выключена по умолчанию");
+    assert!(!a.vinteo.enabled, "интеграция должна быть выключена по умолчанию");
     let ctx = egui::Context::default();
     a.vinteo_sync(&ctx);
-    assert!(a.vinteo.handle.is_none() && a.vinteo.rx.is_none());
+    assert!(!a.vinteo.worker_present);
     assert_eq!(a.vinteo.avail, Availability::Disabled);
 }
 
@@ -290,7 +290,7 @@ fn app_vinteo_sync_stops_worker_when_window_becomes_server() {
     let device = MockDevice::online();
     let mut a = app_with_mock(&device, None);
     let ctx = egui::Context::default();
-    assert!(a.vinteo.handle.is_some());
+    assert!(a.vinteo.worker_present);
     // Окно стало машиной показа (toggle_server) — исполнителя останавливаем:
     // серверу не нужен фоновый трафик к кодеку.
     let (state_tx, _state_rx) = tokio::sync::watch::channel(String::new());
@@ -304,7 +304,7 @@ fn app_vinteo_sync_stops_worker_when_window_becomes_server() {
         _stop: stop_tx,
     });
     a.vinteo_sync(&ctx);
-    assert!(a.vinteo.handle.is_none(), "на машине показа исполнитель не работает");
+    assert!(!a.vinteo.worker_present, "на машине показа исполнитель не работает");
     assert!(!a.vinteo.requested, "смена роли снимает намерение подключения");
     assert_eq!(device.hangup_count(), 0, "смена роли не завершает разговор");
     // Роль вернули, но автоматического подключения больше нет: нужно нажать
@@ -314,15 +314,15 @@ fn app_vinteo_sync_stops_worker_when_window_becomes_server() {
         a.vinteo_sync(&ctx);
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(a.vinteo.handle.is_none(), "автоматического подключения после смены роли нет");
+    assert!(!a.vinteo.worker_present, "автоматического подключения после смены роли нет");
     assert!(!a.vinteo.requested);
 }
 
 #[test]
 fn auth_expired_marks_call_state_stale() {
     let (mut a, tx, _req_rx) = app_with_events();
-    a.vinteo.call = CallState::Connected;
-    a.vinteo.call_fresh = Freshness::Fresh;
+    set_call(&mut a, CallState::Connected);
+    set_call_fresh(&mut a, Freshness::Fresh);
     let _ = tx.send(VinteoEvent::Auth { gen: 1, state: AuthState::Expired, note: "сессия истекла".into() });
     drain_vinteo(&mut a);
     assert_eq!(a.vinteo.call_fresh, Freshness::Stale);
@@ -344,7 +344,7 @@ fn successful_poll_updates_time_even_without_state_change() {
 fn invalid_poll_interval_is_reported() {
     let dir = temp_dir("bad_poll");
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(dir.join("vinteo_settings.json"));
+    set_cfg_path(&mut a, dir.join("vinteo_settings.json"));
     a.vinteo.form.base_url = "http://10.1.1.1".into();
     a.vinteo.form.poll_interval = "0.2".into();
     let ctx = egui::Context::default();
@@ -358,7 +358,7 @@ fn startup_and_tab_do_not_connect_or_send_requests() {
     let device = MockDevice::online();
     device.set_password("pw");
     let mut a = manual_app(&device, "pw");
-    a.vinteo.cfg.enabled = true;
+    set_enabled(&mut a, true);
     let ctx = egui::Context::default();
     a.vinteo_sync(&ctx);
     a.ui.tab = Tab::Vinteo;
@@ -368,7 +368,7 @@ fn startup_and_tab_do_not_connect_or_send_requests() {
         drain_vinteo(&mut a);
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(a.vinteo.handle.is_none() && !a.vinteo.requested);
+    assert!(!a.vinteo.worker_present && !a.vinteo.requested);
     assert_eq!((device.probe_count(), device.state_count(), device.auth_count()), (0, 0, 0), "до Connect нет ни одного запроса");
 }
 
@@ -379,10 +379,10 @@ fn connect_starts_single_worker_and_authorizes() {
     let mut a = manual_app(&device, "pw");
     let ctx = egui::Context::default();
     a.vinteo_connect(&ctx);
-    assert!(a.vinteo.requested && a.vinteo.handle.is_some());
-    let gen = a.vinteo.gen;
+    assert!(a.vinteo.requested && a.vinteo.worker_present);
+    let gen = a.vinteo.generation;
     a.vinteo_connect(&ctx); // повторное нажатие не создаёт второй исполнитель
-    assert_eq!(a.vinteo.gen, gen);
+    assert_eq!(a.vinteo.generation, gen);
     assert!(wait_until(&mut a, |a| a.vinteo.connected(), 5.0), "вход и состояние после Connect");
     assert_eq!(device.auth_count(), 1, "авторизация выполнена после явного подключения");
     a.vinteo_disconnect();
@@ -397,7 +397,7 @@ fn disconnect_stops_polling_without_hanging_up() {
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.call == CallState::Connected, 5.0));
     a.vinteo_disconnect();
-    assert!(!a.vinteo.requested && a.vinteo.handle.is_none());
+    assert!(!a.vinteo.requested && !a.vinteo.worker_present);
     for _ in 0..50 {
         a.vinteo_sync(&ctx);
         drain_vinteo(&mut a);
@@ -442,7 +442,7 @@ fn disconnect_during_outage_stops_reconnect_and_no_auto_after() {
         drain_vinteo(&mut a);
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(a.vinteo.handle.is_none() && !a.vinteo.requested, "после Disconnect нет автоподключения");
+    assert!(!a.vinteo.worker_present && !a.vinteo.requested, "после Disconnect нет автоподключения");
     assert_eq!(device.probe_count(), probes, "после Disconnect попытки прекращены");
 }
 
@@ -453,7 +453,7 @@ fn tab_switch_keeps_connection_and_polling() {
     let ctx = egui::Context::default();
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.connected(), 5.0));
-    let gen = a.vinteo.gen;
+    let gen = a.vinteo.generation;
     a.ui.tab = Tab::List;
     let states = device.state_count();
     for _ in 0..10 {
@@ -461,8 +461,8 @@ fn tab_switch_keeps_connection_and_polling() {
         drain_vinteo(&mut a);
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(a.vinteo.gen, gen);
-    assert!(a.vinteo.requested && a.vinteo.handle.is_some());
+    assert_eq!(a.vinteo.generation, gen);
+    assert!(a.vinteo.requested && a.vinteo.worker_present);
     assert!(device.state_count() > states, "опрос продолжается на другой вкладке");
     a.vinteo_disconnect();
 }
@@ -474,7 +474,7 @@ fn one_shot_check_does_not_start_periodic_polling() {
     let mut a = manual_app(&device, "pw");
     let ctx = egui::Context::default();
     a.vinteo_check_once(&ctx);
-    assert!(a.vinteo.diagnostic && a.vinteo.handle.is_some());
+    assert!(a.vinteo.diagnostic && a.vinteo.worker_present);
     assert!(wait_until(&mut a, |a| !a.vinteo.diagnostic, 5.0), "диагностика завершается сама");
     assert!(!a.vinteo.requested);
     let states = device.state_count();
@@ -516,7 +516,7 @@ fn websocket_loss_does_not_disconnect_vinteo() {
     assert!(wait_until(&mut a, |a| a.vinteo.connected(), 5.0));
     a.net.connected = false;
     a.vinteo_sync(&ctx);
-    assert!(a.vinteo.requested && a.vinteo.handle.is_some(), "ВКС независима от WebSocket ПК1");
+    assert!(a.vinteo.requested && a.vinteo.worker_present, "ВКС независима от WebSocket ПК1");
     a.vinteo_disconnect();
 }
 
@@ -525,7 +525,7 @@ fn address_change_disconnects_and_clears_old_session() {
     let device = MockDevice::online();
     let mut a = manual_app(&device, "pw");
     let dir = temp_dir("manual_addr");
-    a.vinteo.cfg_path = Some(dir.join("vinteo_settings.json"));
+    set_cfg_path(&mut a, dir.join("vinteo_settings.json"));
     let ctx = egui::Context::default();
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.connected(), 5.0));
@@ -534,8 +534,8 @@ fn address_change_disconnects_and_clears_old_session() {
     a.vinteo.form.poll_interval = "2".into();
     a.vinteo_apply(&ctx);
     assert!(!a.vinteo.requested, "смена устройства переводит в отключённое состояние");
-    assert!(a.vinteo.handle.is_none());
-    assert!(a.vinteo.secret_for_start().is_none(), "старый пароль не переносится");
+    assert!(!a.vinteo.worker_present);
+    assert!(secret_for_start(&mut a).is_none(), "старый пароль не переносится");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -545,15 +545,15 @@ fn favorites_change_does_not_restart_connected_worker() {
     let mut a = manual_app(&device, "pw");
     let dir = temp_dir("manual_fav");
     let path = dir.join("vinteo_settings.json");
-    config::save_to(&path, &a.vinteo.cfg).unwrap();
-    a.vinteo.cfg_path = Some(path);
+    config::save_to(&path, &service_cfg(&mut a)).unwrap();
+    set_cfg_path(&mut a, path);
     let ctx = egui::Context::default();
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.connected(), 5.0));
-    let gen = a.vinteo.gen;
+    let gen = a.vinteo.generation;
     a.vinteo_fav_save(None, Favorite { name: "Зал".into(), address: "10.1.1.1".into() }).unwrap();
-    assert_eq!(a.vinteo.gen, gen);
-    assert!(a.vinteo.requested && a.vinteo.handle.is_some(), "избранное не перезапускает исполнитель");
+    assert_eq!(a.vinteo.generation, gen);
+    assert!(a.vinteo.requested && a.vinteo.worker_present, "избранное не перезапускает исполнитель");
     a.vinteo_disconnect();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -564,10 +564,10 @@ fn cancel_connect_stops_worker_and_allows_single_reconnect() {
     let mut a = manual_app(&device, "pw");
     let ctx = egui::Context::default();
     a.vinteo_connect(&ctx);
-    assert!(a.vinteo.handle.is_some());
+    assert!(a.vinteo.worker_present);
     // Отмена подключения до готовности.
     a.vinteo_disconnect();
-    assert!(!a.vinteo.requested && a.vinteo.handle.is_none());
+    assert!(!a.vinteo.requested && !a.vinteo.worker_present);
     for _ in 0..50 {
         a.vinteo_sync(&ctx);
         drain_vinteo(&mut a);
@@ -576,10 +576,10 @@ fn cancel_connect_stops_worker_and_allows_single_reconnect() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let gen = a.vinteo.gen;
+    let gen = a.vinteo.generation;
     a.vinteo_connect(&ctx);
-    assert!(a.vinteo.requested && a.vinteo.handle.is_some());
-    assert!(a.vinteo.gen > gen, "после отмены создаётся один новый исполнитель");
+    assert!(a.vinteo.requested && a.vinteo.worker_present);
+    assert!(a.vinteo.generation > gen, "после отмены создаётся один новый исполнитель");
     a.vinteo_disconnect();
 }
 
@@ -604,17 +604,17 @@ fn app_close_stops_polling() {
 fn restart_does_not_restore_connection_automatically() {
     let device = MockDevice::online();
     let mut a = manual_app(&device, "pw");
-    a.vinteo.cfg.enabled = true;
+    set_enabled(&mut a, true);
     let ctx = egui::Context::default();
     // Как новый запуск: намерения подключения нет, хотя адрес/пароль сохранены.
-    a.vinteo.requested = false;
+    set_requested(&mut a, false);
     a.vinteo_sync(&ctx);
     for _ in 0..10 {
         a.vinteo_sync(&ctx);
         drain_vinteo(&mut a);
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(a.vinteo.handle.is_none() && !a.vinteo.requested);
+    assert!(!a.vinteo.worker_present && !a.vinteo.requested);
     assert_eq!(device.probe_count(), 0);
 }
 
@@ -630,8 +630,8 @@ fn unresolved_call_survives_disconnect_and_requires_ack_after_reconnect() {
     let op = a.vinteo.pending_id;
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::AwaitDial, 5.0));
     disconnect_and_wait(&mut a);
-    let origin = client::origin_key(&a.vinteo.cfg.base_url).unwrap();
-    assert!(a.vinteo.unresolved.get(&origin).is_some(), "неподтверждённый вызов сохранён");
+    let origin = client::origin_key(&a.vinteo.base_url).unwrap();
+    assert!(has_unresolved(&mut a, &origin), "неподтверждённый вызов сохранён");
     // Повторное подключение: Reconcile, промежуточный Idle не снимает.
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::Reconcile, 5.0));
@@ -659,7 +659,8 @@ fn unresolved_hangup_survives_disconnect() {
     a.act_vinteo(VinteoAction::HangUp);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::AwaitHangUp, 5.0));
     disconnect_and_wait(&mut a);
-    assert!(a.vinteo.unresolved.get(&client::origin_key(&a.vinteo.cfg.base_url).unwrap()).is_some());
+    let origin = client::origin_key(&a.vinteo.base_url).unwrap();
+    assert!(has_unresolved(&mut a, &origin));
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::Reconcile, 5.0));
     a.act_vinteo(VinteoAction::Acknowledge);
@@ -680,7 +681,8 @@ fn disconnect_during_blocking_dial_keeps_uncertainty() {
     a.act_vinteo(VinteoAction::Call { address: ADDR.into() });
     std::thread::sleep(Duration::from_millis(80));
     disconnect_and_wait(&mut a);
-    assert!(a.vinteo.unresolved.get(&client::origin_key(&a.vinteo.cfg.base_url).unwrap()).is_some(), "результат блокирующего POST неизвестен");
+    let origin = client::origin_key(&a.vinteo.base_url).unwrap();
+    assert!(has_unresolved(&mut a, &origin), "результат блокирующего POST неизвестен");
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::Reconcile, 5.0));
     // Команда успела дойти: после переподключения ждём безопасное состояние.
@@ -696,13 +698,13 @@ fn diagnostic_auth_error_is_preserved() {
     let device = MockDevice::online();
     device.set_password("pw");
     let mut a = test_app();
-    a.vinteo.cfg = mock_cfg();
-    a.vinteo.requested = false;
+    set_cfg(&mut a, mock_cfg());
+    set_requested(&mut a, false);
     let d = device.clone();
-    a.vinteo.test_api = Some(Arc::new(move |_, _| Ok(Box::new(d.api()))));
+    set_test_api(&mut a, Arc::new(move |_, _| Ok(Box::new(d.api()))));
     let ctx = egui::Context::default();
     a.vinteo_check_once(&ctx);
-    assert!(wait_until(&mut a, |a| !a.vinteo.diagnostic && a.vinteo.handle.is_none(), 5.0));
+    assert!(wait_until(&mut a, |a| !a.vinteo.diagnostic && !a.vinteo.worker_present, 5.0));
     assert_eq!(a.vinteo.auth, AuthState::Failed);
     assert_eq!(a.vinteo.last_check_ok, Some(false));
     assert!(a.vinteo.status.contains("авторизация"), "причина не перекрыта: {}", a.vinteo.status);

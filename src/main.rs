@@ -1602,7 +1602,7 @@ impl App {
             || self.stage.visible
             || self.fleet.controller.handle.is_some()
             || !self.fleet.controller.lab.agents().is_empty()
-            || self.vinteo.handle.is_some()
+            || self.vinteo.worker_present
             || self.application.snapshot().audio.info.state != AudioState::Stopped
     }
 
@@ -1689,9 +1689,9 @@ impl App {
 
         let t = Instant::now();
         self.vinteo_stop();
-        for flag in self.take_vinteo_closing_flags() {
-            barrier.add_flag("Vinteo", flag);
-        }
+        // Подтверждение остановки VinteoService ждёт ApplicationRuntime
+        // (barrier "ApplicationRuntime") и попадает в ShutdownReport. Отдельный
+        // флаг GUI здесь не создаётся: receiver loss не считается подтверждением.
         jlog!("[Shutdown] Vinteo posted elapsed={}ms", t.elapsed().as_millis());
 
         let t = Instant::now();
@@ -1843,6 +1843,12 @@ impl eframe::App for App {
         // собственном потоке. GUI только забирает события и публикует
         // наблюдение о показе, когда runtime его запросит.
         self.application_pump();
+        {
+            let vinteo = self.application.snapshot().vinteo.clone();
+            if vinteo.call.active() && vinteo.call_fresh.is_fresh() {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
         self.fleet_poll(ctx);
         self.show_control_tick();
         self.operator_tick(Instant::now());
@@ -1862,8 +1868,7 @@ impl eframe::App for App {
         self.media_thumbnail_tick(ctx);
         // ВКС: события исполнителя разбираем всегда (не только на вкладке), старт и
         // остановка — по роли окна и настройкам.
-        self.poll_vinteo(ctx);
-        self.vinteo_sync(ctx);
+        // Vinteo worker events и deadlines обслуживает Application Runtime.
         self.journal_tick();
         // Классическое сетевое подключение отключено: автоматических
         // переподключений и фоновых попыток старого клиента нет.

@@ -92,8 +92,8 @@ fn password_without_saving_is_used_in_session_only() {
     let dir = temp_dir("pw_nosave");
     let path = dir.join("vinteo_settings.json");
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(path.clone());
-    a.vinteo.cfg.enabled = false; // исполнителя не запускаем: проверяем подготовку секрета
+    set_cfg_path(&mut a, path.clone());
+    set_enabled(&mut a, false);
     a.vinteo.form.base_url = "http://mock".into();
     a.vinteo.form.username = "op".into();
     a.vinteo.form.password = "SuperSecret42".into();
@@ -102,11 +102,11 @@ fn password_without_saving_is_used_in_session_only() {
     let ctx = egui::Context::default();
     a.vinteo_apply(&ctx);
     assert!(a.vinteo.form.password.is_empty(), "открытый пароль стёрт из формы");
-    assert!(a.vinteo.cfg.credential.is_none(), "при выключенном сохранении blob не пишется");
+    assert!(service_cfg(&mut a).credential.is_none(), "при выключенном сохранении blob не пишется");
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("SuperSecret42"), "пароля нет в JSON");
     // Пароль текущего сеанса доступен исполнителю — авторизация проходит.
-    let secret = a.vinteo.secret_for_start();
+    let secret = secret_for_start(&mut a);
     assert_eq!(secret.as_deref(), Some("SuperSecret42"));
     let (h, rx) = spawn_mock(&device, mock_cfg(), secret);
     assert!(wait_event(&rx, 5.0, &|e| matches!(e, VinteoEvent::Auth { state: AuthState::Authenticated, .. })).is_some());
@@ -126,8 +126,8 @@ fn saved_password_works_after_restart_and_never_in_json() {
     // «Новый запуск»: состояние создаётся из файла, session_secret пуст — пароль
     // расшифровывается из DPAPI-blob при старте исполнителя.
     let mut a = test_app();
-    a.vinteo.cfg = config::load_from(&path);
-    assert_eq!(a.vinteo.secret_for_start().as_deref(), Some("SavedSecret77"));
+    set_cfg(&mut a, config::load_from(&path));
+    assert_eq!(secret_for_start(&mut a).as_deref(), Some("SavedSecret77"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -136,19 +136,19 @@ fn enabling_save_protects_the_session_password() {
     let dir = temp_dir("pw_toggle");
     let path = dir.join("vinteo_settings.json");
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(path.clone());
-    a.vinteo.cfg.enabled = false;
+    set_cfg_path(&mut a, path.clone());
+    set_enabled(&mut a, false);
     a.vinteo.form.base_url = "http://10.0.0.1".into();
     a.vinteo.form.password = "SessionSecret".into();
     a.vinteo.form.save_password = false;
     a.vinteo.form.poll_interval = "2".into();
     let ctx = egui::Context::default();
     a.vinteo_apply(&ctx);
-    assert!(a.vinteo.cfg.credential.is_none());
+    assert!(service_cfg(&mut a).credential.is_none());
     // Включили сохранение, пароль не вводили заново — он должен сохраниться.
     a.vinteo.form.save_password = true;
     a.vinteo_apply(&ctx);
-    let blob = a.vinteo.cfg.credential.clone().expect("пароль сохранён");
+    let blob = service_cfg(&mut a).credential.clone().expect("пароль сохранён");
     assert_eq!(credentials::unprotect(&blob).as_deref(), Ok("SessionSecret"));
     assert_eq!(config::load_from(&path).credential.as_deref(), Some(blob.as_str()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -159,8 +159,8 @@ fn changing_codec_does_not_pass_old_password_to_new_device() {
     let dir = temp_dir("pw_change");
     let path = dir.join("vinteo_settings.json");
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(path.clone());
-    a.vinteo.cfg.enabled = false;
+    set_cfg_path(&mut a, path.clone());
+    set_enabled(&mut a, false);
     a.vinteo.form.base_url = "http://10.0.0.1".into();
     a.vinteo.form.username = "op".into();
     a.vinteo.form.password = "OldSecret".into();
@@ -168,12 +168,12 @@ fn changing_codec_does_not_pass_old_password_to_new_device() {
     a.vinteo.form.poll_interval = "2".into();
     let ctx = egui::Context::default();
     a.vinteo_apply(&ctx);
-    assert!(a.vinteo.secret_for_start().is_some());
+    assert!(secret_for_start(&mut a).is_some());
     // Сменили кодек без ввода пароля — старый пароль новому устройству не передаём.
     a.vinteo.form.base_url = "http://10.0.0.2".into();
     a.vinteo_apply(&ctx);
-    assert!(a.vinteo.secret_for_start().is_none(), "старый пароль не уходит на новый кодек");
-    assert!(a.vinteo.cfg.credential.is_none());
+    assert!(secret_for_start(&mut a).is_none(), "старый пароль не уходит на новый кодек");
+    assert!(service_cfg(&mut a).credential.is_none());
     assert!(a.vinteo.status.contains("пароль"), "оператор предупреждён: {}", a.vinteo.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -183,19 +183,19 @@ fn explicit_delete_clears_saved_and_session_password() {
     let dir = temp_dir("pw_delete");
     let path = dir.join("vinteo_settings.json");
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(path.clone());
-    a.vinteo.cfg.enabled = false;
+    set_cfg_path(&mut a, path.clone());
+    set_enabled(&mut a, false);
     a.vinteo.form.base_url = "http://10.0.0.1".into();
     a.vinteo.form.password = "ToDelete".into();
     a.vinteo.form.save_password = true;
     a.vinteo.form.poll_interval = "2".into();
     let ctx = egui::Context::default();
     a.vinteo_apply(&ctx);
-    assert!(a.vinteo.cfg.credential.is_some());
-    assert!(a.vinteo.secret_for_start().is_some());
+    assert!(service_cfg(&mut a).credential.is_some());
+    assert!(secret_for_start(&mut a).is_some());
     a.vinteo_clear_credentials().unwrap();
-    assert!(a.vinteo.cfg.credential.is_none());
-    assert!(a.vinteo.secret_for_start().is_none(), "временный пароль тоже удалён");
+    assert!(service_cfg(&mut a).credential.is_none());
+    assert!(secret_for_start(&mut a).is_none(), "временный пароль тоже удалён");
     assert!(config::load_from(&path).credential.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -218,14 +218,15 @@ fn favorites_change_keeps_password_and_vice_versa() {
     let path = dir.join("vinteo_settings.json");
     let Ok(blob) = credentials::protect("pw") else { return };
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(path.clone());
-    a.vinteo.cfg.credential = Some(blob.clone());
-    config::save_to(&path, &a.vinteo.cfg).unwrap();
+    set_cfg_path(&mut a, path.clone());
+    let blob_for_cfg = blob.clone();
+    cfg_mut(&mut a, move |cfg| cfg.credential = Some(blob_for_cfg));
+    config::save_to(&path, &service_cfg(&mut a)).unwrap();
     a.vinteo_fav_save(None, Favorite { name: "Зал".into(), address: "10.1.1.1".into() }).unwrap();
     assert_eq!(config::load_from(&path).credential.as_deref(), Some(blob.as_str()), "пароль не затёрт избранным");
     // Правка адреса существующего абонента не плодит дубликат при внешнем изменении.
     let mut a2 = test_app();
-    a2.vinteo.cfg_path = Some(path.clone());
+    set_cfg_path(&mut a2, path.clone());
     a2.vinteo_fav_save(Some(&Favorite { name: "Зал".into(), address: "10.1.1.1".into() }), Favorite { name: "Зал 2".into(), address: "10.1.1.1".into() }).unwrap();
     assert_eq!(config::load_from(&path).favorites.len(), 1);
     // Удаление сохраняется.
@@ -241,19 +242,19 @@ fn external_address_change_stops_worker_and_drops_session_password() {
     let dir = temp_dir("external_addr");
     let path = dir.join("vinteo_settings.json");
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(path.clone());
+    set_cfg_path(&mut a, path.clone());
     config::save_to(&path, &VinteoConfig { base_url: "http://10.0.0.1/".into(), username: "op".into(), ..mock_cfg() }).unwrap();
-    a.vinteo.cfg = config::load_from(&path);
-    a.vinteo.form = VinteoForm::from_cfg(&a.vinteo.cfg);
+    set_cfg(&mut a, config::load_from(&path));
+    let loaded_cfg = service_cfg(&mut a);
+    a.vinteo.form = VinteoForm::from_cfg(&loaded_cfg);
     let device = MockDevice::online();
-    let (h, rx) = spawn_mock(&device, a.vinteo.cfg.clone(), None);
-    a.vinteo.handle = Some(h);
-    a.vinteo.rx = Some(rx);
+    let (h, rx) = spawn_mock(&device, loaded_cfg, None);
+    install_worker(&mut a, h, rx);
     // Другая копия меняет устройство.
     config::update(&path, |c| c.base_url = "http://10.0.0.2/".into()).unwrap();
     a.vinteo_fav_save(None, Favorite { name: "Зал".into(), address: "10.1.1.1".into() }).unwrap();
-    assert!(a.vinteo.handle.is_none(), "исполнитель остановлен после смены устройства");
-    assert!(a.vinteo.secret_for_start().is_none(), "старый пароль не переносится на новый адрес");
+    assert!(!a.vinteo.worker_present, "исполнитель остановлен после смены устройства");
+    assert!(secret_for_start(&mut a).is_none(), "старый пароль не переносится на новый адрес");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -273,16 +274,16 @@ fn saved_password_is_bound_to_device_and_login() {
     };
     config::save_to(&path, &cfg).unwrap();
     let mut a = test_app();
-    a.vinteo.cfg = config::load_from(&path);
-    assert!(a.vinteo.secret_for_start().is_some());
+    set_cfg(&mut a, config::load_from(&path));
+    assert!(secret_for_start(&mut a).is_some());
     // Другая копия сменила адрес: blob остался, но к новому устройству не применяется.
-    a.vinteo.cfg.base_url = "http://10.0.0.2/".into();
-    assert!(a.vinteo.secret_for_start().is_none(), "старый пароль не уходит на другой кодек");
+    set_base_url(&mut a, "http://10.0.0.2/");
+    assert!(secret_for_start(&mut a).is_none(), "старый пароль не уходит на другой кодек");
     assert!(a.vinteo.status.contains("другому устройству"));
     // Смена логина — та же защита.
-    a.vinteo.cfg.base_url = "http://10.0.0.1/".into();
-    a.vinteo.cfg.username = "other".into();
-    assert!(a.vinteo.secret_for_start().is_none());
+    set_base_url(&mut a, "http://10.0.0.1/");
+    set_username(&mut a, "other");
+    assert!(secret_for_start(&mut a).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -290,15 +291,15 @@ fn saved_password_is_bound_to_device_and_login() {
 fn invalid_timeout_names_the_field_and_keeps_config() {
     let dir = temp_dir("bad_to");
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(dir.join("vinteo_settings.json"));
-    a.vinteo.cfg.base_url = "http://old.local".into();
+    set_cfg_path(&mut a, dir.join("vinteo_settings.json"));
+    set_base_url(&mut a, "http://old.local");
     a.vinteo.form.base_url = "http://new.local".into();
     a.vinteo.form.connection_timeout = "1000".into();
     a.vinteo.form.poll_interval = "2".into();
     let ctx = egui::Context::default();
     a.vinteo_apply(&ctx);
     assert!(a.vinteo.status.contains("тайм-аут подключения"), "{}", a.vinteo.status);
-    assert_eq!(a.vinteo.cfg.base_url, "http://old.local", "конфигурация не изменена");
+    assert_eq!(a.vinteo.base_url, "http://old.local", "конфигурация не изменена");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -309,8 +310,8 @@ fn save_error_keeps_working_config_and_shows_no_false_success() {
     let blocker = dir.join("blocker");
     std::fs::write(&blocker, "x").unwrap();
     let mut a = test_app();
-    a.vinteo.cfg_path = Some(blocker.join("vinteo_settings.json"));
-    a.vinteo.cfg.base_url = "http://old.local".into();
+    set_cfg_path(&mut a, blocker.join("vinteo_settings.json"));
+    set_base_url(&mut a, "http://old.local");
     a.vinteo.form.base_url = "http://new.local".into();
     a.vinteo.form.password = "KeepMe".into();
     a.vinteo.form.save_password = false;
@@ -319,7 +320,7 @@ fn save_error_keeps_working_config_and_shows_no_false_success() {
     a.vinteo_apply(&ctx);
     assert!(a.vinteo.status.contains("не сохранены"), "{}", a.vinteo.status);
     assert!(!a.vinteo.status.contains("применены"), "ложного успеха нет: {}", a.vinteo.status);
-    assert_eq!(a.vinteo.cfg.base_url, "http://old.local", "прежняя конфигурация сохранена");
+    assert_eq!(a.vinteo.base_url, "http://old.local", "прежняя конфигурация сохранена");
     assert_eq!(a.vinteo.form.password, "KeepMe", "введённый пароль не уничтожен");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -329,14 +330,14 @@ fn saving_disconnected_settings_does_not_start_worker() {
     let device = MockDevice::online();
     let mut a = manual_app(&device, "pw");
     let dir = temp_dir("manual_save");
-    a.vinteo.cfg_path = Some(dir.join("vinteo_settings.json"));
+    set_cfg_path(&mut a, dir.join("vinteo_settings.json"));
     a.vinteo.form.base_url = "http://mock".into();
     a.vinteo.form.username = "op".into();
     a.vinteo.form.poll_interval = "2".into();
     let ctx = egui::Context::default();
     a.vinteo_apply(&ctx);
     a.vinteo_sync(&ctx);
-    assert!(a.vinteo.handle.is_none() && !a.vinteo.requested);
+    assert!(!a.vinteo.worker_present && !a.vinteo.requested);
     assert_eq!(device.probe_count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -347,8 +348,8 @@ fn settings_restart_does_not_repeat_control_command() {
     let mut a = manual_app(&device, "pw");
     let dir = temp_dir("manual_restart");
     let path = dir.join("vinteo_settings.json");
-    config::save_to(&path, &a.vinteo.cfg).unwrap();
-    a.vinteo.cfg_path = Some(path);
+    config::save_to(&path, &service_cfg(&mut a)).unwrap();
+    set_cfg_path(&mut a, path);
     let ctx = egui::Context::default();
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.connected(), 5.0));

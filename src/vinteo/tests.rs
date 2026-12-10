@@ -72,8 +72,7 @@ fn wait_operation(rx: &std::sync::mpsc::Receiver<VinteoEvent>, op: u64, state: P
 fn app_with_mock(device: &MockDevice, secret: Option<String>) -> App {
     let mut a = integration_base();
     let (h, rx) = spawn_mock(device, mock_cfg(), secret);
-    a.vinteo.handle = Some(h);
-    a.vinteo.rx = Some(rx);
+    install_worker(&mut a, h, rx);
     a
 }
 
@@ -81,29 +80,160 @@ fn app_with_mock(device: &MockDevice, secret: Option<String>) -> App {
 fn app_with_events() -> (App, std::sync::mpsc::Sender<VinteoEvent>, std::sync::mpsc::Receiver<VinteoRequest>) {
     let mut a = integration_base();
     // Ручной канал: событий исполнителя нет, тест сам присылает подтверждённый Idle.
-    a.vinteo.call = CallState::Idle;
-    a.vinteo.call_fresh = Freshness::Fresh;
-    a.vinteo.call_confirmed_at = Some(Instant::now());
+    set_call(&mut a, CallState::Idle);
+    set_call_fresh(&mut a, Freshness::Fresh);
+    set_call_confirmed_at(&mut a, Some(Instant::now()));
     let (req_tx, req_rx) = std::sync::mpsc::sync_channel(16);
-    a.vinteo.handle = Some(VinteoHandle { tx: req_tx, cancel: Arc::new(AtomicBool::new(false)), done: Arc::new(AtomicBool::new(false)) });
+    let handle = VinteoHandle { tx: req_tx, cancel: Arc::new(AtomicBool::new(false)), done: Arc::new(AtomicBool::new(false)) };
     let (tx, rx) = channel();
-    a.vinteo.rx = Some(rx);
+    install_worker(&mut a, handle, rx);
     (a, tx, req_rx)
 }
 
 fn integration_base() -> App {
     let mut a = test_app();
-    a.vinteo.cfg = mock_cfg();
-    a.vinteo.requested = true; // тесты изображают уже выполненное подключение
-    a.vinteo.gen = 1;
-    a.vinteo.avail = Availability::Online;
-    a.vinteo.confirmed = true;
-    a.vinteo.auth_required = false;
-    a.vinteo.auth = AuthState::NotRequired;
+    set_cfg(&mut a, mock_cfg());
+    set_requested(&mut a, true); // тесты изображают уже выполненное подключение
+    set_generation(&mut a, 1);
+    set_avail(&mut a, Availability::Online);
+    set_confirmed(&mut a, true);
+    set_auth_required(&mut a, false);
+    set_auth(&mut a, AuthState::NotRequired);
     // Состояние вызова ещё не подтверждено: исполнитель подтвердит его опросом.
-    a.vinteo.call = CallState::Unknown;
-    a.vinteo.call_fresh = Freshness::Unknown;
+    set_call(&mut a, CallState::Unknown);
+    set_call_fresh(&mut a, Freshness::Unknown);
     a
+}
+
+// -------- доступ к авторитетному VinteoService без второго VinteoState --------
+
+fn set_cfg(a: &mut App, cfg: VinteoConfig) {
+    a.vinteo_test(move |service| service.test_set_config(cfg));
+}
+
+fn service_cfg(a: &mut App) -> VinteoConfig {
+    a.vinteo_test(|service| service.test_config().clone())
+}
+
+fn cfg_mut(a: &mut App, change: impl FnOnce(&mut VinteoConfig) + Send + 'static) {
+    a.vinteo_test(move |service| service.test_config_mut(change));
+}
+
+fn set_cfg_path(a: &mut App, path: std::path::PathBuf) {
+    a.vinteo_test(move |service| service.test_set_cfg_path(path));
+}
+
+fn set_base_url(a: &mut App, url: &str) {
+    let url = url.to_string();
+    cfg_mut(a, move |cfg| cfg.base_url = url);
+}
+
+fn set_username(a: &mut App, username: &str) {
+    let username = username.to_string();
+    cfg_mut(a, move |cfg| cfg.username = username);
+}
+
+fn set_enabled(a: &mut App, enabled: bool) {
+    a.vinteo_test(move |service| service.test_set_enabled(enabled));
+}
+
+fn set_requested(a: &mut App, requested: bool) {
+    a.vinteo_test(move |service| service.test_set_requested(requested));
+}
+
+fn set_generation(a: &mut App, generation: u64) {
+    a.vinteo_test(move |service| service.test_set_generation(generation));
+}
+
+fn set_secret(a: &mut App, secret: &str) {
+    let secret = secret.to_string();
+    a.vinteo_test(move |service| service.test_set_session_secret(&secret));
+}
+
+fn secret_for_start(a: &mut App) -> Option<String> {
+    a.vinteo_test(|service| service.test_secret_for_start())
+}
+
+fn install_worker(
+    a: &mut App,
+    handle: VinteoHandle,
+    rx: std::sync::mpsc::Receiver<VinteoEvent>,
+) {
+    a.vinteo_test(move |service| service.test_install_worker(handle, rx));
+}
+
+fn set_test_api(
+    a: &mut App,
+    factory: Arc<
+        dyn Fn(&VinteoConfig, Arc<AtomicBool>) -> Result<Box<dyn VinteoApi>, String>
+            + Send
+            + Sync,
+    >,
+) {
+    a.vinteo_test(move |service| service.test_set_api(factory));
+}
+
+fn unresolved_len(a: &mut App) -> usize {
+    a.vinteo_test(|service| service.test_unresolved_len())
+}
+
+fn unresolved_op(a: &mut App, origin: &str) -> Option<u64> {
+    let origin = origin.to_string();
+    a.vinteo_test(move |service| service.test_unresolved_op(&origin))
+}
+
+fn has_unresolved(a: &mut App, origin: &str) -> bool {
+    let origin = origin.to_string();
+    a.vinteo_test(move |service| service.test_has_unresolved(&origin))
+}
+
+fn set_call(a: &mut App, call: CallState) {
+    a.vinteo_test(move |service| service.test_set_call(call));
+}
+
+fn set_call_fresh(a: &mut App, fresh: Freshness) {
+    a.vinteo_test(move |service| service.test_set_call_fresh(fresh));
+}
+
+fn set_participants(a: &mut App, participants: usize) {
+    a.vinteo_test(move |service| service.test_set_participants(participants));
+}
+
+fn set_call_participant(a: &mut App, participant: &str) {
+    let participant = participant.to_string();
+    a.vinteo_test(move |service| service.test_set_call_participant(participant));
+}
+
+fn set_auth(a: &mut App, auth: AuthState) {
+    a.vinteo_test(move |service| service.test_set_auth(auth));
+}
+
+fn set_auth_required(a: &mut App, required: bool) {
+    a.vinteo_test(move |service| service.test_set_auth_required(required));
+}
+
+fn set_confirmed(a: &mut App, confirmed: bool) {
+    a.vinteo_test(move |service| service.test_set_confirmed(confirmed));
+}
+
+fn set_avail(a: &mut App, avail: Availability) {
+    a.vinteo_test(move |service| service.test_set_avail(avail));
+}
+
+fn set_pending(a: &mut App, pending: PendingOp) {
+    a.vinteo_test(move |service| service.test_set_pending(pending));
+}
+
+fn set_pending_id(a: &mut App, id: u64) {
+    a.vinteo_test(move |service| service.test_set_pending_id(id));
+}
+
+fn set_call_at(a: &mut App, at: Option<(Instant, bool)>) {
+    a.vinteo_test(move |service| service.test_set_call_at(at));
+}
+
+fn set_call_confirmed_at(a: &mut App, at: Option<Instant>) {
+    a.vinteo_test(move |service| service.test_set_call_confirmed_at(at));
 }
 
 fn drain_vinteo(a: &mut App) {
@@ -140,14 +270,13 @@ fn wait_until(a: &mut App, f: impl Fn(&App) -> bool, secs: f64) -> bool {
 
 fn manual_app(device: &MockDevice, password: &str) -> App {
     let mut a = test_app();
-    a.vinteo.cfg = mock_cfg();
-    a.vinteo.cfg.username = "op".into();
-    a.vinteo.requested = false;
-    a.vinteo.gen = 0;
-    let key = VinteoState::device_key(&a.vinteo.cfg).unwrap();
-    a.vinteo.session_secret = Some(SessionSecret { key, secret: password.into() });
+    set_cfg(&mut a, mock_cfg());
+    set_username(&mut a, "op");
+    set_requested(&mut a, false);
+    set_generation(&mut a, 0);
+    set_secret(&mut a, password);
     let d = device.clone();
-    a.vinteo.test_api = Some(Arc::new(move |_, _| Ok(Box::new(d.api()))));
+    set_test_api(&mut a, Arc::new(move |_, _| Ok(Box::new(d.api()))));
     a
 }
 

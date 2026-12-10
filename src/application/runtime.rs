@@ -613,6 +613,7 @@ struct RuntimeState {
     preview: super::preview::PreviewService,
     raster: super::raster::RasterService,
     offline_export: super::offline::OfflineExportService,
+    vinteo: super::vinteo::VinteoService,
     sync: super::sync::SyncService,
     materials: MaterialRuntime,
     operations: OperationRegistry,
@@ -644,6 +645,7 @@ impl RuntimeState {
             preview: self.preview.snapshot(),
             raster: self.raster.snapshot(),
             offline_export: self.offline_export.snapshot(),
+            vinteo: self.vinteo.snapshot(),
             sync: self.sync.snapshot(),
             materials,
             event,
@@ -694,8 +696,8 @@ fn run_runtime(
             gui_wake();
         })
     };
-    let mut runtime = RuntimeState {
-        instance_id,
+    let vinteo_wake = sync_wake.clone();
+    let mut runtime = RuntimeState {        instance_id,
         mode,
         recovery,
         fleet,
@@ -708,6 +710,7 @@ fn run_runtime(
         preview: super::preview::PreviewService::default(),
         raster: super::raster::RasterService::default(),
         offline_export: super::offline::OfflineExportService::default(),
+        vinteo: super::vinteo::VinteoService::default(),
         materials: MaterialRuntime::new(material_effects),
         sync: super::sync::SyncService::new(
             sync_port,
@@ -722,12 +725,14 @@ fn run_runtime(
         gap_pending: false,
         journal,
     };
+    runtime.vinteo.set_wake(vinteo_wake);
     let mut scheduler = Scheduler::new();
     scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::PlaybackTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::AudioTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::SyncTick);
+    scheduler.schedule_after(Duration::from_millis(100), ScheduledTask::VinteoTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
     let mut last_metrics_publish = Instant::now();
@@ -885,6 +890,16 @@ fn run_runtime(
                     sync_tick(&mut runtime);
                     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::SyncTick);
                 }
+                ScheduledTask::VinteoTick => {
+                    let now = Instant::now();
+                    runtime
+                        .vinteo
+                        .tick(now, runtime.mode == AppMode::Controller);
+                    scheduler.schedule_after(
+                        Duration::from_millis(100),
+                        ScheduledTask::VinteoTick,
+                    );
+                }
                 ScheduledTask::MaterialTick => {
                     runtime.materials.tick(Instant::now());
                     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
@@ -912,6 +927,7 @@ fn run_runtime(
         let preview_dirty = runtime.preview.take_dirty();
         let raster_dirty = runtime.raster.take_dirty();
         let offline_dirty = runtime.offline_export.take_dirty();
+        let vinteo_dirty = runtime.vinteo.take_dirty();
         let material_dirty = runtime.materials.take_dirty();
         if recovery_dirty
             || fleet_dirty
@@ -922,6 +938,7 @@ fn run_runtime(
             || preview_dirty
             || raster_dirty
             || offline_dirty
+            || vinteo_dirty
             || material_dirty
             || metrics_due
         {
@@ -950,6 +967,7 @@ fn run_runtime(
     let preview_requests_cancelled = runtime.preview.shutdown();
     let raster_plan_cancelled = runtime.raster.shutdown();
     let offline_export_state = runtime.offline_export.shutdown();
+    let vinteo_shutdown = runtime.vinteo.shutdown();
     runtime.show.shutdown_effects();
     let material_save_error = runtime.materials.shutdown(Instant::now()).err();
     if let Some(error) = &material_save_error {
@@ -970,6 +988,7 @@ fn run_runtime(
         preview_requests_cancelled,
         raster_plan_cancelled,
         offline_export_state,
+        vinteo: vinteo_shutdown,
     });
     runtime.publish(&snapshot_cell);
     done.store(true, Ordering::SeqCst);
@@ -1062,6 +1081,7 @@ fn handle_input(
             let preview_dirty = runtime.preview.take_dirty();
             let raster_dirty = runtime.raster.take_dirty();
             let offline_dirty = runtime.offline_export.take_dirty();
+            let vinteo_dirty = runtime.vinteo.take_dirty();
             let material_dirty = runtime.materials.take_dirty();
             if recovery_dirty
                 || fleet_dirty
@@ -1072,6 +1092,7 @@ fn handle_input(
                 || preview_dirty
                 || raster_dirty
                 || offline_dirty
+                || vinteo_dirty
                 || material_dirty
             {
                 runtime.publish(snapshot_cell);
@@ -1616,6 +1637,12 @@ fn handle_command(
         AppCommand::OfflineExport(command) => {
             let (materials, _) = runtime.materials.snapshot();
             runtime.offline_export.handle(command, &materials);
+            CommandReply::Accepted { operation: None }
+        }
+        AppCommand::Vinteo(command) => {
+            runtime
+                .vinteo
+                .handle(command, runtime.mode == AppMode::Controller);
             CommandReply::Accepted { operation: None }
         }
         AppCommand::Sync(command) => match runtime.sync.handle(command) {

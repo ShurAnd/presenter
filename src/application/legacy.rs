@@ -282,6 +282,7 @@ impl App {
         if self.preview_selected != snapshot.preview.selected_material {
             self.preview_selected = snapshot.preview.selected_material;
         }
+        self.vinteo.apply_snapshot(&snapshot.vinteo);
         self.offline.warnings = snapshot.offline_export.warnings.clone();
         if let Some(progress) = &snapshot.offline_export.progress {
             self.offline.status = format!(

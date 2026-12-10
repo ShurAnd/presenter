@@ -42,6 +42,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         Some(state_path.clone()),
         Arc::new(|| {}),
     );
+    #[cfg(debug_assertions)]
+    let vinteo_probe;
     let mut playback_adapter = ProbePlaybackAdapter::default();
     let mut probe_fleet_event_tx = Vec::new();
     let initial = handle.snapshot();
@@ -4056,6 +4058,12 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         let _ = handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(false)));
     }
 
+    // Vinteo: production service + MockApi внутри Application Runtime.
+    #[cfg(debug_assertions)]
+    {
+        vinteo_probe = run_vinteo_probe(&handle, dir)?;
+    }
+
     // Pending не должен выдаваться за отказ: команда остаётся в очереди, а
     // поздний результат находится по CommandId.
     #[cfg(debug_assertions)]
@@ -4193,16 +4201,514 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         return Err("после shutdown runtime принял новую команду".into());
     }
 
+    #[cfg(debug_assertions)]
+    let (vinteo_checked, vinteo_scenarios, vinteo_pending) = {
+        let probe = &vinteo_probe;
+        let shutdown = &report.vinteo;
+        if !shutdown.stop_posted
+            || !shutdown.release_confirmed
+            || shutdown.pending_operation
+            || shutdown.unresolved_operations != 0
+            || shutdown.last_error.is_some()
+            || shutdown.lifecycle
+                != crate::application::vinteo::VinteoLifecycle::ConfirmedStopped
+        {
+            return Err(format!(
+                "Vinteo 19: ShutdownReport не подтвердил остановку: lifecycle={} posted={} confirmed={} pending={} unresolved={} error={:?}",
+                shutdown.lifecycle.label(),
+                shutdown.stop_posted,
+                shutdown.release_confirmed,
+                shutdown.pending_operation,
+                shutdown.unresolved_operations,
+                shutdown.last_error
+            ));
+        }
+        if probe.device.hangup_count() != probe.hangup_before_shutdown {
+            return Err("Vinteo 17: shutdown завершил активный разговор на кодеке".into());
+        }
+        let checked = probe.scenarios + 2; // shutdown: без HangUp (17) + подтверждение (19)
+        (checked, checked + probe.pending.len(), probe.pending.join(","))
+    };
+    #[cfg(not(debug_assertions))]
+    let (vinteo_checked, vinteo_scenarios, vinteo_pending) = (0usize, 0usize, String::new());
+
     Ok(format!(
-        "APPLICATION_PROBE OK instance={} revision={} commands={} deadlines={} snapshots={} cancelled={} state_removed={}",
+        "APPLICATION_PROBE OK instance={} revision={} commands={} deadlines={} snapshots={} cancelled={} state_removed={} vinteo_checked={} vinteo_scenarios={} vinteo_pending={} vinteo_hardware=PENDING",
         handle.instance_id(),
         final_snapshot.revision,
         final_snapshot.metrics.commands,
         final_snapshot.metrics.deadline_fires,
         final_snapshot.metrics.snapshots,
         report.cancelled_commands,
-        !state_path.exists()
+        !state_path.exists(),
+        vinteo_checked,
+        vinteo_scenarios,
+        if vinteo_pending.is_empty() {
+            "none".into()
+        } else {
+            vinteo_pending
+        }
     ))
+}
+
+/// Diagnostics-only Vinteo run: production `VinteoService` inside the real
+/// Application Runtime, with `MockApi` instead of a physical codec. It proves
+/// application ownership/lifecycle, not hardware compatibility.
+#[cfg(debug_assertions)]
+struct VinteoProbe {
+    scenarios: usize,
+    pending: Vec<&'static str>,
+    device: crate::vinteo::mock::MockDevice,
+    hangup_before_shutdown: u32,
+}
+
+#[cfg(debug_assertions)]
+fn vinteo_submit(
+    handle: &ApplicationHandle,
+    command: crate::application::vinteo::VinteoCommand,
+) -> Result<(), String> {
+    match handle.submit(AppCommand::Vinteo(command)) {
+        CommandReply::Accepted { .. } => Ok(()),
+        other => Err(format!("Vinteo command rejected: {other:?}")),
+    }
+}
+
+#[cfg(debug_assertions)]
+fn vinteo_wait(
+    handle: &ApplicationHandle,
+    label: &str,
+    timeout: Duration,
+    predicate: impl Fn(&crate::application::vinteo::VinteoSnapshot) -> bool,
+) -> Result<crate::application::vinteo::VinteoSnapshot, String> {
+    let mut last = None;
+    let ok = wait_until(timeout, || {
+        let snapshot = handle.snapshot().vinteo.clone();
+        let matched = predicate(&snapshot);
+        last = Some(snapshot);
+        matched
+    });
+    match (ok, last) {
+        (true, Some(snapshot)) => Ok(snapshot),
+        (_, Some(snapshot)) => Err(format!(
+            "Vinteo {label}: lifecycle={} requested={} worker={} avail={} auth={} call={} pending={} status={}",
+            snapshot.lifecycle.label(),
+            snapshot.requested,
+            snapshot.worker_present,
+            snapshot.avail.label(),
+            snapshot.auth.label(),
+            snapshot.call.label(),
+            snapshot.pending.label(),
+            snapshot.status
+        )),
+        (_, None) => Err(format!("Vinteo {label}: snapshot недоступен")),
+    }
+}
+
+#[cfg(debug_assertions)]
+fn vinteo_apply(
+    handle: &ApplicationHandle,
+    base_url: &str,
+    save_password: bool,
+    password: Option<&str>,
+) -> Result<(), String> {
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::ApplyConfig(
+            crate::application::vinteo::VinteoConfigInput {
+                base_url: base_url.into(),
+                username: "op".into(),
+                save_password,
+                insecure: false,
+                connection_timeout: "1".into(),
+                request_timeout: "1".into(),
+                poll_interval: "1".into(),
+                protocol: "auto".into(),
+                typed_password: password
+                    .map(|value| crate::application::vinteo::VinteoPassword::new(value.into())),
+            },
+        ),
+    )
+}
+
+#[cfg(debug_assertions)]
+fn vinteo_connect(handle: &ApplicationHandle, password: &str) -> Result<(), String> {
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::ConnectWithPassword(
+            crate::application::vinteo::VinteoPassword::new(password.into()),
+        ),
+    )
+}
+
+#[cfg(debug_assertions)]
+fn stored_credential(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get("credential")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+#[cfg(debug_assertions)]
+fn run_vinteo_probe(
+    handle: &ApplicationHandle,
+    dir: &std::path::Path,
+) -> Result<VinteoProbe, String> {
+    use crate::vinteo::mock::{DialScript, MockDevice};
+
+    let mut scenarios = 0usize;
+    let mut pending = Vec::new();
+    let device = MockDevice::online();
+    device.set_password("probe-pw");
+    let config_path = dir.join("vinteo_probe_settings.json");
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::TestConfigPath(config_path.clone()),
+    )?;
+    let api_device = device.clone();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::TestApi(std::sync::Arc::new(
+            move |_, _| Ok(Box::new(api_device.api())),
+        )),
+    )?;
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::SetEnabled(true),
+    )?;
+    vinteo_apply(handle, "http://probe-a", false, None)?;
+    let fresh = handle.snapshot().vinteo.clone();
+    if !fresh.enabled || fresh.base_url.is_empty() {
+        return Err(format!(
+            "Vinteo setup: enabled={} base_url={:?} status={}",
+            fresh.enabled, fresh.base_url, fresh.status
+        ));
+    }
+    if fresh.requested || fresh.worker_present || fresh.lifecycle != crate::application::vinteo::VinteoLifecycle::NeverStarted {
+        return Err(format!("Vinteo 1: автоподключение при старте: {fresh:?}"));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    if handle.snapshot().vinteo.worker_present || device.probe_count() != 0 {
+        return Err("Vinteo 1: старт без Connect создал сетевую активность".into());
+    }
+    scenarios += 1;
+
+    vinteo_connect(handle, "probe-pw")?;
+    let connected = vinteo_wait(handle, "connect", Duration::from_secs(3), |snapshot| {
+        snapshot.connected
+    })?;
+    if !connected.requested || !connected.worker_present || connected.error.is_some() {
+        return Err(format!("Vinteo 2: Connect не дал авторизованный worker: {connected:?}"));
+    }
+    if device.auth_count() == 0 {
+        return Err("Vinteo 2: авторизация не выполнялась".into());
+    }
+    scenarios += 1;
+
+    let generation = connected.generation;
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Connect,
+    )?;
+    std::thread::sleep(Duration::from_millis(250));
+    let repeated = handle.snapshot().vinteo.clone();
+    if repeated.generation != generation || device.auth_count() != 1 {
+        return Err(format!(
+            "Vinteo 7: повторный Connect создал worker: gen {}→{} auth={}",
+            generation,
+            repeated.generation,
+            device.auth_count()
+        ));
+    }
+    scenarios += 1;
+
+    let dials_before = device.dial_count();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Call {
+            address: "10.20.30.40".into(),
+        },
+    )?;
+    vinteo_wait(handle, "call", Duration::from_secs(3), |snapshot| {
+        snapshot.call == crate::vinteo::models::CallState::Connected
+            && snapshot.pending == crate::vinteo::models::PendingOp::None
+    })?;
+    if device.dial_count() != dials_before + 1 {
+        return Err("Vinteo 4: вызов не отправлен ровно один раз".into());
+    }
+    scenarios += 1;
+
+    let hangups_before = device.hangup_count();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::HangUp,
+    )?;
+    vinteo_wait(handle, "hangup", Duration::from_secs(3), |snapshot| {
+        snapshot.call == crate::vinteo::models::CallState::Idle
+            && snapshot.pending == crate::vinteo::models::PendingOp::None
+    })?;
+    if device.hangup_count() != hangups_before + 1 {
+        return Err("Vinteo 5/20: завершение не подтверждено ровно один раз".into());
+    }
+    scenarios += 1;
+
+    // Повторный вызов и Disconnect: физический разговор не завершается.
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Call {
+            address: "10.20.30.40".into(),
+        },
+    )?;
+    vinteo_wait(handle, "call before disconnect", Duration::from_secs(3), |snapshot| {
+        snapshot.call == crate::vinteo::models::CallState::Connected
+    })?;
+    let hangups = device.hangup_count();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Disconnect,
+    )?;
+    vinteo_wait(handle, "disconnect", Duration::from_secs(3), |snapshot| {
+        !snapshot.worker_present && !snapshot.requested
+    })?;
+    if device.hangup_count() != hangups {
+        return Err("Vinteo 6: Disconnect завершил разговор на кодеке".into());
+    }
+    // Очистка тестового кодекса без нашего HangUp: разговор завершился на нём.
+    device.external_hangup("probe cleanup");
+    scenarios += 1;
+
+    // Устаревшее состояние не разрешает управление.
+    vinteo_connect(handle, "probe-pw")?;
+    vinteo_wait(handle, "reconnect for stale", Duration::from_secs(3), |snapshot| {
+        snapshot.connected
+    })?;
+    device.set_online(false);
+    vinteo_wait(handle, "offline", Duration::from_secs(3), |snapshot| {
+        snapshot.avail == crate::vinteo::models::Availability::Offline
+            || !snapshot.connected
+    })?;
+    let dials = device.dial_count();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Call {
+            address: "10.20.30.41".into(),
+        },
+    )?;
+    std::thread::sleep(Duration::from_millis(150));
+    let stale = handle.snapshot().vinteo.clone();
+    if stale.pending.busy() || device.dial_count() != dials {
+        return Err(format!("Vinteo 9: устаревшее состояние разрешило вызов: {stale:?}"));
+    }
+    device.set_online(true);
+    vinteo_wait(handle, "online again", Duration::from_secs(3), |snapshot| {
+        snapshot.connected
+    })?;
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Disconnect,
+    )?;
+    vinteo_wait(handle, "disconnect before diagnostic", Duration::from_secs(3), |snapshot| {
+        !snapshot.worker_present
+    })?;
+    scenarios += 1;
+
+    // Разовая проверка не становится постоянным опросом.
+    let states = device.state_count();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::CheckOnce,
+    )?;
+    vinteo_wait(handle, "diagnostic finish", Duration::from_secs(3), |snapshot| {
+        !snapshot.diagnostic && !snapshot.worker_present
+    })?;
+    std::thread::sleep(Duration::from_millis(500));
+    if handle.snapshot().vinteo.worker_present || device.state_count() != states + 1 {
+        return Err("Vinteo 3: разовая проверка оставила постоянный опрос".into());
+    }
+    scenarios += 1;
+
+    // Неверный пароль не повторяется.
+    let auths = device.auth_count();
+    vinteo_connect(handle, "definitely-wrong")?;
+    vinteo_wait(handle, "bad password", Duration::from_secs(3), |snapshot| {
+        snapshot.auth == crate::vinteo::models::AuthState::Failed
+    })?;
+    std::thread::sleep(Duration::from_millis(450));
+    if device.auth_count() != auths + 1 {
+        return Err("Vinteo 8: неверный пароль повторялся".into());
+    }
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Disconnect,
+    )?;
+    vinteo_wait(handle, "disconnect after bad password", Duration::from_secs(3), |snapshot| {
+        !snapshot.worker_present
+    })?;
+    scenarios += 1;
+
+    // Неподтверждённый вызов переживает Disconnect; Acknowledge снимает его
+    // только по безопасному состоянию и не повторяет POST.
+    device.set_script(DialScript::Timeout);
+    vinteo_connect(handle, "probe-pw")?;
+    vinteo_wait(handle, "connect for unresolved", Duration::from_secs(3), |snapshot| {
+        snapshot.connected
+    })?;
+    let dials = device.dial_count();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Call {
+            address: "10.20.30.42".into(),
+        },
+    )?;
+    vinteo_wait(handle, "unresolved pending", Duration::from_secs(3), |snapshot| {
+        snapshot.pending.busy()
+    })?;
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Disconnect,
+    )?;
+    let persisted = vinteo_wait(handle, "unresolved persisted", Duration::from_secs(3), |snapshot| {
+        !snapshot.worker_present && snapshot.unresolved_origins == 1
+    })?;
+    if persisted.pending != crate::vinteo::models::PendingOp::None {
+        return Err("Vinteo 10: Disconnect оставил pending вместо unresolved".into());
+    }
+    scenarios += 1;
+
+    // Смена устройства сбрасывает сеансовый пароль и не тащит pending другого
+    // origin, но сохраняет unresolved-запись исходного кодека.
+    vinteo_apply(handle, "http://probe-b", false, None)?;
+    let switched = handle.snapshot().vinteo.clone();
+    if switched.requested
+        || switched.worker_present
+        || switched.has_session_password
+        || switched.unresolved_origins != 1
+    {
+        return Err(format!("Vinteo 12/16: смена устройства потеряла состояние: {switched:?}"));
+    }
+    vinteo_connect(handle, "probe-pw")?;
+    let other = vinteo_wait(handle, "connect B", Duration::from_secs(3), |snapshot| {
+        snapshot.connected
+    })?;
+    if other.pending == crate::vinteo::models::PendingOp::Reconcile {
+        return Err("Vinteo 16: Reconcile другого origin применился к B".into());
+    }
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Disconnect,
+    )?;
+    vinteo_wait(handle, "disconnect B", Duration::from_secs(3), |snapshot| {
+        !snapshot.worker_present
+    })?;
+    scenarios += 2; // смена устройства (12) + независимость origin (16)
+
+    vinteo_apply(handle, "http://probe-a", false, None)?;
+    vinteo_connect(handle, "probe-pw")?;
+    vinteo_wait(handle, "reconcile A", Duration::from_secs(3), |snapshot| {
+        snapshot.pending == crate::vinteo::models::PendingOp::Reconcile
+    })?;
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Acknowledge,
+    )?;
+    let acknowledged = vinteo_wait(handle, "acknowledge", Duration::from_secs(3), |snapshot| {
+        snapshot.pending == crate::vinteo::models::PendingOp::None
+            && snapshot.unresolved_origins == 0
+    })?;
+    if acknowledged.call == crate::vinteo::models::CallState::Unknown {
+        return Err("Vinteo 11: Acknowledge не подтвердил состояние".into());
+    }
+    device.set_script(DialScript::Ok);
+    if device.dial_count() != dials + 1 {
+        return Err("Vinteo 20: Acknowledge повторил неоднозначный POST".into());
+    }
+    scenarios += 2; // Acknowledge (11) + отсутствие автоматического повтора (20)
+
+    // DPAPI-пароль: в JSON нет открытого пароля; избранное не затирает blob.
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Disconnect,
+    )?;
+    vinteo_wait(handle, "disconnect for password", Duration::from_secs(3), |snapshot| {
+        !snapshot.worker_present
+    })?;
+    vinteo_apply(handle, "http://probe-a", true, Some("probe-pw"))?;
+    let stored = handle.snapshot().vinteo.clone();
+    let credential = stored_credential(&config_path)
+        .ok_or_else(|| "Vinteo 15: DPAPI-blob не записан".to_string())?;
+    if !stored.has_stored_password || !stored.has_session_password {
+        return Err(format!("Vinteo 15: snapshot не отразил сохранённый пароль: {stored:?}"));
+    }
+    let text = std::fs::read_to_string(&config_path).map_err(|error| error.to_string())?;
+    if text.contains("probe-pw") {
+        return Err("Vinteo 15: открытый пароль попал в JSON".into());
+    }
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::SaveFavorite {
+            original: None,
+            favorite: crate::vinteo::models::Favorite {
+                name: "Probe".into(),
+                address: "10.20.30.40".into(),
+            },
+        },
+    )?;
+    let after_favorite = stored_credential(&config_path);
+    if after_favorite.as_deref() != Some(credential.as_str()) {
+        return Err("Vinteo 13: избранное затёрло сохранённый пароль".into());
+    }
+    scenarios += 2; // DPAPI-пароль (15) + избранное не затирает его (13)
+
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::ClearCredentials,
+    )?;
+    let cleared = handle.snapshot().vinteo.clone();
+    if cleared.has_stored_password || cleared.has_session_password {
+        return Err("Vinteo 14: ClearCredentials оставил секрет".into());
+    }
+    if stored_credential(&config_path).is_some() {
+        return Err("Vinteo 14: DPAPI-blob остался в файле".into());
+    }
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Connect,
+    )?;
+    let prompt = vinteo_wait(handle, "password prompt", Duration::from_secs(2), |snapshot| {
+        snapshot.password_prompt && !snapshot.requested
+    })?;
+    if prompt.worker_present {
+        return Err("Vinteo 14: без пароля запустился worker".into());
+    }
+    scenarios += 1;
+
+    // Оставляем активный вызов к shutdown: Disconnect/HangUp в shutdown быть
+    // не должно, а ShutdownReport обязан подтвердить освобождение worker'а.
+    vinteo_connect(handle, "probe-pw")?;
+    vinteo_wait(handle, "connect before shutdown", Duration::from_secs(3), |snapshot| {
+        snapshot.connected
+    })?;
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::Call {
+            address: "10.20.30.43".into(),
+        },
+    )?;
+    vinteo_wait(handle, "call before shutdown", Duration::from_secs(3), |snapshot| {
+        snapshot.call == crate::vinteo::models::CallState::Connected
+    })?;
+    let hangup_before_shutdown = device.hangup_count();
+
+    // 18: stale generation требует прямого вмешательства в worker; в
+    // production probe такого канала нет. Честно фиксируем PENDING.
+    pending.push("18_stale_generation");
+
+    Ok(VinteoProbe {
+        scenarios,
+        pending,
+        device,
+        hangup_before_shutdown,
+    })
 }
 
 #[derive(Default)]

@@ -142,8 +142,8 @@ fn after_rejection_operator_can_call_again() {
 #[test]
 fn gui_unblocks_after_rejected_operation_events() {
     let (mut a, tx, _req_rx) = app_with_events();
-    a.vinteo.pending = PendingOp::DialRequest;
-    a.vinteo.pending_id = 77;
+    set_pending(&mut a, PendingOp::DialRequest);
+    set_pending_id(&mut a, 77);
     let _ = tx.send(VinteoEvent::CommandDone { gen: 1, op: 77, what: VinteoWhat::Call, ok: false, uncertain: false, note: "кодек занят".into() });
     let _ = tx.send(VinteoEvent::Operation { gen: 1, op: 77, state: PendingOp::None });
     drain_vinteo(&mut a);
@@ -171,8 +171,8 @@ fn app_blocks_call_when_state_unknown_and_double_press() {
     let device = MockDevice::online();
     let mut a = app_with_mock(&device, None);
     // «Новый» исполнитель: состояние ещё не подтверждено — вызов не делаем.
-    a.vinteo.call = CallState::Unknown;
-    a.vinteo.call_fresh = Freshness::Unknown;
+    set_call(&mut a, CallState::Unknown);
+    set_call_fresh(&mut a, Freshness::Unknown);
     assert_eq!(a.vinteo.call, CallState::Unknown);
     a.act_vinteo(VinteoAction::Call { address: ADDR.into() });
     assert!(a.vinteo.status.contains("не подтверждено"), "{}", a.vinteo.status);
@@ -189,8 +189,8 @@ fn app_blocks_call_when_state_unknown_and_double_press() {
 #[test]
 fn check_done_does_not_clear_call_or_hangup_lock() {
     let (mut a, tx, _req_rx) = app_with_events();
-    a.vinteo.pending = PendingOp::AwaitHangUp;
-    a.vinteo.pending_id = 7;
+    set_pending(&mut a, PendingOp::AwaitHangUp);
+    set_pending_id(&mut a, 7);
     let _ = tx.send(VinteoEvent::CommandDone { gen: 1, op: 0, what: VinteoWhat::Check, ok: true, uncertain: false, note: String::new() });
     drain_vinteo(&mut a);
     assert_eq!(a.vinteo.pending, PendingOp::AwaitHangUp, "Check не снимает блокировку");
@@ -245,8 +245,8 @@ fn intermediate_idle_does_not_unlock_awaiting_dial() {
 #[test]
 fn late_command_done_of_previous_operation_is_ignored() {
     let (mut a, tx, _req_rx) = app_with_events();
-    a.vinteo.pending = PendingOp::AwaitDial;
-    a.vinteo.pending_id = 10;
+    set_pending(&mut a, PendingOp::AwaitDial);
+    set_pending_id(&mut a, 10);
     let _ = tx.send(VinteoEvent::CommandDone { gen: 1, op: 9, what: VinteoWhat::Call, ok: false, uncertain: false, note: "старая операция".into() });
     drain_vinteo(&mut a);
     assert_eq!(a.vinteo.pending, PendingOp::AwaitDial, "запоздалое событие не разблокирует текущую операцию");
@@ -255,10 +255,10 @@ fn late_command_done_of_previous_operation_is_ignored() {
 #[test]
 fn hangup_timeout_requires_reconcile_before_new_commands() {
     let (mut a, tx, _req_rx) = app_with_events();
-    a.vinteo.call = CallState::Connected;
-    a.vinteo.call_fresh = Freshness::Fresh;
-    a.vinteo.participants = 1;
-    a.vinteo.call_participant = PARTICIPANT.into();
+    set_call(&mut a, CallState::Connected);
+    set_call_fresh(&mut a, Freshness::Fresh);
+    set_participants(&mut a, 1);
+    set_call_participant(&mut a, PARTICIPANT);
     a.act_vinteo(VinteoAction::HangUp);
     let op = a.vinteo.pending_id;
     let _ = tx.send(VinteoEvent::CommandDone { gen: 1, op, what: VinteoWhat::HangUp, ok: true, uncertain: false, note: String::new() });
@@ -271,8 +271,8 @@ fn hangup_timeout_requires_reconcile_before_new_commands() {
     assert!(a.vinteo.can_dial().is_err());
     assert!(a.vinteo.can_hangup().is_err());
     // Автоматически неопределённость не снимается: только worker после Acknowledge.
-    a.vinteo.call = CallState::Idle;
-    a.vinteo.call_fresh = Freshness::Fresh;
+    set_call(&mut a, CallState::Idle);
+    set_call_fresh(&mut a, Freshness::Fresh);
     assert_eq!(a.vinteo.pending, PendingOp::Reconcile);
     let _ = tx.send(VinteoEvent::Operation { gen: 1, op, state: PendingOp::None });
     drain_vinteo(&mut a);
@@ -305,11 +305,11 @@ fn call_state_error_marks_stale_even_when_probe_ok() {
 #[test]
 fn stale_state_blocks_dial_and_hangup() {
     let (mut a, _tx, _req_rx) = app_with_events();
-    a.vinteo.call = CallState::Connected;
-    a.vinteo.call_fresh = Freshness::Stale;
+    set_call(&mut a, CallState::Connected);
+    set_call_fresh(&mut a, Freshness::Stale);
     assert!(a.vinteo.can_dial().is_err());
     assert!(a.vinteo.can_hangup().is_err());
-    a.vinteo.call = CallState::Idle;
+    set_call(&mut a, CallState::Idle);
     assert!(a.vinteo.can_dial().is_err(), "устаревший Idle — не разрешение на вызов");
 }
 
@@ -341,12 +341,12 @@ fn diagnostic_does_not_clear_unresolved_operation() {
     a.act_vinteo(VinteoAction::Call { address: ADDR.into() });
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::AwaitDial, 5.0));
     disconnect_and_wait(&mut a);
-    let origin = client::origin_key(&a.vinteo.cfg.base_url).unwrap();
-    let saved = a.vinteo.unresolved.get(&origin).cloned().unwrap();
+    let origin = client::origin_key(&a.vinteo.base_url).unwrap();
+    let saved = unresolved_op(&mut a, &origin).unwrap();
     a.vinteo_check_once(&ctx);
-    assert!(wait_until(&mut a, |a| !a.vinteo.diagnostic && a.vinteo.handle.is_none(), 5.0));
-    assert!(a.vinteo.unresolved.get(&origin).is_some(), "диагностика не снимает неопределённость");
-    assert_eq!(a.vinteo.unresolved.get(&origin).unwrap().op, saved.op);
+    assert!(wait_until(&mut a, |a| !a.vinteo.diagnostic && !a.vinteo.worker_present, 5.0));
+    assert!(has_unresolved(&mut a, &origin), "диагностика не снимает неопределённость");
+    assert_eq!(unresolved_op(&mut a, &origin), Some(saved));
     assert_eq!(a.vinteo.pending, PendingOp::None);
 }
 
@@ -356,7 +356,7 @@ fn unresolved_operations_are_independent_per_origin() {
     device.set_script(DialScript::Timeout);
     let mut a = manual_app(&device, "pw");
     let ctx = egui::Context::default();
-    let origins = |a: &App| client::origin_key(&a.vinteo.cfg.base_url).unwrap();
+    let origins = |a: &App| client::origin_key(&a.vinteo.base_url).unwrap();
 
     // Кодек A: неопределённый вызов.
     a.vinteo_connect(&ctx);
@@ -367,12 +367,12 @@ fn unresolved_operations_are_independent_per_origin() {
     let origin_a = origins(&a);
     // Эквивалентное представление origin (завершающий слеш) — та же запись.
     assert_eq!(client::origin_key("http://mock/").as_deref(), Some(origin_a.as_str()));
-    let op_a = a.vinteo.unresolved.get(&origin_a).unwrap().op;
+    let op_a = unresolved_op(&mut a, &origin_a).unwrap();
 
     // Кодек B: своя неопределённая операция, запись A не затирается.
-    a.vinteo.cfg.base_url = "http://b-mock".into();
-    let key = VinteoState::device_key(&a.vinteo.cfg).unwrap();
-    a.vinteo.session_secret = Some(SessionSecret { key, secret: "pw".into() });
+    set_base_url(&mut a, "http://b-mock");
+
+    set_secret(&mut a, "pw");
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.connected(), 5.0));
     a.act_vinteo(VinteoAction::Call { address: "10.9.9.9".into() });
@@ -380,32 +380,32 @@ fn unresolved_operations_are_independent_per_origin() {
     disconnect_and_wait(&mut a);
     let origin_b = origins(&a);
     assert_ne!(origin_a, origin_b);
-    assert_eq!(a.vinteo.unresolved.len(), 2, "записи двух устройств независимы");
-    let op_b = a.vinteo.unresolved.get(&origin_b).unwrap().op;
+    assert_eq!(unresolved_len(&mut a), 2, "записи двух устройств независимы");
+    let op_b = unresolved_op(&mut a, &origin_b).unwrap();
 
     // Возврат к A: восстанавливается именно A, Acknowledge удаляет только A.
-    a.vinteo.cfg.base_url = "http://mock".into();
-    let key = VinteoState::device_key(&a.vinteo.cfg).unwrap();
-    a.vinteo.session_secret = Some(SessionSecret { key, secret: "pw".into() });
+    set_base_url(&mut a, "http://mock");
+
+    set_secret(&mut a, "pw");
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::Reconcile, 5.0));
     assert_eq!(a.vinteo.pending_id, op_a);
     a.act_vinteo(VinteoAction::Acknowledge);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::None, 5.0));
-    assert!(a.vinteo.unresolved.get(&origin_a).is_none());
-    assert!(a.vinteo.unresolved.get(&origin_b).is_some(), "запись B сохранена");
+    assert!(!has_unresolved(&mut a, &origin_a));
+    assert!(has_unresolved(&mut a, &origin_b), "запись B сохранена");
     disconnect_and_wait(&mut a);
 
     // Возврат к B: его Reconcile восстанавливается и снимается отдельно.
-    a.vinteo.cfg.base_url = "http://b-mock".into();
-    let key = VinteoState::device_key(&a.vinteo.cfg).unwrap();
-    a.vinteo.session_secret = Some(SessionSecret { key, secret: "pw".into() });
+    set_base_url(&mut a, "http://b-mock");
+
+    set_secret(&mut a, "pw");
     a.vinteo_connect(&ctx);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::Reconcile, 5.0));
     assert_eq!(a.vinteo.pending_id, op_b);
     a.act_vinteo(VinteoAction::Acknowledge);
     assert!(wait_until(&mut a, |a| a.vinteo.pending == PendingOp::None, 5.0));
-    assert!(a.vinteo.unresolved.is_empty());
+    assert_eq!(unresolved_len(&mut a), 0);
     assert_eq!(device.dial_count(), 2, "переключение устройства не повторяет POST");
     a.vinteo_disconnect();
 }

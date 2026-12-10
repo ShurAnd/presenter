@@ -36,6 +36,12 @@ pub(crate) fn test_app() -> App {
         None,
         Arc::new(|| {}),
     );
+    // Тесты не должны зависеть от пользовательского vinteo_settings.json.
+    let _ = application.submit(application::commands::AppCommand::Vinteo(
+        application::vinteo::VinteoCommand::Test(Box::new(|service| {
+            service.test_set_config(crate::vinteo::config::VinteoConfig::default());
+        })),
+    ));
     App {
         cfg,
         ctx: ctx.clone(),
