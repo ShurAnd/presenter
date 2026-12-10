@@ -58,12 +58,12 @@ try {
     Invoke-Stage13Process -Label 'coverage-clean' -FilePath $cargoPath `
         -Arguments @('llvm-cov','clean','--workspace') -ReportDir $logs -TimeoutMinutes $TimeoutMinutes
     Invoke-Stage13Process -Label 'safe-tests' -FilePath $cargoPath `
-        -Arguments (@('llvm-cov','--all-targets','--no-report') + $flags) `
+        -Arguments (@('llvm-cov','--workspace','--all-targets','--no-report') + $flags) `
         -ReportDir $logs -TimeoutMinutes $TimeoutMinutes
     $runs = @('safe-default')
     if ($StressLoopback) {
         Invoke-Stage13Process -Label 'localhost-reconnect-stress' -FilePath $cargoPath `
-            -Arguments (@('llvm-cov','--all-targets','--no-report') + $flags +
+            -Arguments (@('llvm-cov','--workspace','--all-targets','--no-report') + $flags +
                 @('--','stress_loopback_repeated_connect_and_ping','--ignored','--nocapture')) `
             -ReportDir $logs -TimeoutMinutes $TimeoutMinutes
         $runs += 'localhost-50-reconnects'
@@ -83,7 +83,7 @@ try {
                 'stage16_native_video_repeat_loops_then_stops_cleanly'
             )) {
                 Invoke-Stage13Process -Label $filter -FilePath $cargoPath `
-                    -Arguments (@('llvm-cov','--all-targets','--no-report') + $flags +
+                    -Arguments (@('llvm-cov','--workspace','--all-targets','--no-report') + $flags +
                         @('--',$filter,'--ignored','--nocapture')) `
                     -ReportDir $logs -TimeoutMinutes $TimeoutMinutes
                 $runs += $filter

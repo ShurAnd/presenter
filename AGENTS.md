@@ -84,6 +84,12 @@
   `docs/architecture-v2/25_MODULE_REORGANIZATION.md`. Cargo Workspace, Tauri/React
   и production OOXML не начинать до отдельного задания №7.
   Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
+- Пакет №7 преобразовал проект в Cargo Workspace с тремя members: корневой
+  binary package `presentator` и независимые `presentator-core`/`presentator-pptx`.
+  Material/navigation, AppMode, Timer/TimerInfo и PPTX analysis имеют единственную
+  реализацию в libraries; старые module paths сохранены re-export'ами. Один EXE,
+  CLI, Protocol 4 и форматы сохранены. Границы, метрики, проверки и план №8:
+  `docs/architecture-v2/26_CARGO_WORKSPACE.md`. Пакет №8 не начинать.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
@@ -112,7 +118,9 @@ Classic — локальная функциональность Controller, а �
 
 ## Действующая архитектура
 
-- Один Rust binary crate и один `presentator.exe`; Cargo Workspace ещё не введён.
+- Cargo Workspace содержит корневой binary package `presentator` и libraries
+  `presentator-core`/`presentator-pptx`; приложение по-прежнему собирается в один
+  `presentator.exe`. Общий `Cargo.lock` находится в корне.
 - Controller и Agent выбираются через `--mode controller|agent`; `--mode classic`
   остаётся совместимым alias Controller. Переключение возможно внутри процесса
   после подтверждённого освобождения ресурсов.
@@ -146,8 +154,8 @@ Classic — локальная функциональность Controller, а �
 | Изображения и Raster runtime | `src/engines/image/`, `src/materials/raster.rs` |
 | Видео и аудио | `src/engines/video/`, `src/engines/audio/` |
 | Preview и миниатюры | `src/materials/` |
-| Core material DTO | `src/core/material.rs` |
-| PPTX XML-анализ | `src/materials/pptx_analysis.rs`, `src/materials/pptx_analysis_app.rs` |
+| Core material DTO, AppMode, Timer | `crates/presentator-core/`, совместимые re-exports в `src/core/`, `src/fleet/mod.rs`, `src/network/net.rs`, `src/ui/common/screen.rs` |
+| PPTX XML-анализ | `crates/presentator-pptx/`, `src/materials/pptx_analysis_app.rs` |
 | Fleet Controller/Agent | `src/fleet/controller.rs`, `src/fleet/agent.rs` |
 | Fleet Protocol 4 | `src/fleet/protocol.rs` |
 | Передача, кэш, докачка | `src/fleet/sync.rs`, `src/fleet/transfer.rs` |
@@ -226,7 +234,7 @@ Clippy, cargo audit, Fleet Lab, Vinteo smoke или Release без явного 
 Обычный минимум при изменении рабочего кода, если задание не сузило проверки:
 
 ```powershell
-cargo check --all-targets
+cargo check --workspace --all-targets
 git diff --check
 python scripts/scan_ui_symbols.py  # после изменения egui GUI
 ```

@@ -37,7 +37,7 @@ try {
         if ($file.Name -match '(?i)(secret|credential|token|password|private|\.env|id_rsa|id_ed25519)') { $skipped.Add("sensitive-name: $rel"); continue }
         if ($file.Name -eq 'Cargo.lock' -and -not $IncludeLockfile) { continue }
         # Avoid accidental inclusion of application/user settings or external dependencies.
-        if ($parts.Count -gt 1 -and $parts[0] -notin @('src','tests','benches','examples','scripts','.cargo','assets','docs','testdata','fixtures')) { continue }
+        if ($parts.Count -gt 1 -and $parts[0] -notin @('src','crates','tests','benches','examples','scripts','.cargo','assets','docs','testdata','fixtures')) { continue }
         if ($parts[0] -eq 'assets' -and $ext -notin @('.rs','.toml','.md','.txt','.json')) { continue }
         if ($parts[0] -eq 'testdata' -or $parts[0] -eq 'fixtures') {
             if ($ext -notin @('.rs','.toml','.md','.txt','.json')) { continue }

@@ -35,6 +35,10 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   ресурсы и application owners сохранены; Debug/Release checks и probes PASS.
   Cargo Workspace не создавался. Структура, метрики и карта crates —
   [25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md).
+- **Пакет №7 — структурная реализация выполнена.** Создан Workspace с корневым
+  desktop package и независимыми `presentator-core`/`presentator-pptx`; один EXE,
+  Protocol 4 и форматы сохранены. Границы, проверки и handoff №8 —
+  [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md).
 
 Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
@@ -112,7 +116,7 @@ OOXML и очистки находятся в документе 15. Стары�
 находятся в `../../prototypes/ooxml-controller/`. Инструкция воспроизводимой
 сборки — в его `README.md`.
 
-## Итоги пакетов №5–6
+## Итоги пакетов №5–7
 
 - [23_PACKAGE5_ACCEPTANCE.md](23_PACKAGE5_ACCEPTANCE.md) — физический checklist
   Controller/Agent/Classic; результат владельца — принято на Controller и двух Agent.
@@ -120,5 +124,6 @@ OOXML и очистки находятся в документе 15. Стары�
   авторитетных владельцев, production routes и остаточные GUI зависимости.
 - [25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md) — новая структура,
   метрики, проверки, остаточные циклы и предлагаемые границы Cargo Workspace.
-- Пакет №7, Workspace, Tauri/React и production OOXML не начаты; требуется отдельное
-  задание.
+- [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md) — Workspace structure, реальные
+  crate boundaries, dependency graph, метрики и конкретный план устранения циклов.
+- Пакет №8, Tauri/React и production OOXML не начаты; требуется отдельное задание.

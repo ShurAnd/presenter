@@ -6,6 +6,20 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №7 — Cargo Workspace и независимые libraries
+
+- Создан Workspace с общим Cargo.lock: корневой binary package `presentator`,
+  `presentator-core` и `presentator-pptx`; default root commands и один EXE сохранены.
+- Material/navigation, AppMode, Instant-based Timer/TimerInfo и PPTX XML analysis
+  перенесены в реальные независимые crates без GUI/Windows dependencies.
+- Production использует единственные реализации через совместимые re-exports;
+  Protocol 4, форматы, CLI, application contracts и тестовые сценарии сохранены.
+- Coverage/verify/export/UI-scan scripts охватывают `crates/`; конкретная карта
+  устранения оставшихся циклов и handoff №8 подготовлены.
+- Подробности, метрики и фактические проверки:
+  `docs/architecture-v2/26_CARGO_WORKSPACE.md`. Тесты, Clippy, audit, Fleet Lab и
+  Vinteo smoke не запускались; пакет №8 не начат.
+
 ### Пакет №6 — структурная реорганизация модулей
 
 - Созданы логические группы `core`, `materials`, `engines`, `platform/windows`,

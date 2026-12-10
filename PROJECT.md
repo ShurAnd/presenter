@@ -21,7 +21,8 @@ Presentator — переносимое Windows-приложение для по�
 | Видео | `mp4`, `m4v`, `mov`, `wmv`, `avi`, `mkv`, `mpg`, `mpeg`, `ts`, `m2ts`, `webm`, `3gp` | libmpv/MFPlay | libmpv/MFPlay, групповые команды и Seek |
 | Аудио | `mp3`, `wav`, `flac`, `ogg`, `oga`, `opus`, `m4a`, `aac`, `wma`, `aif`, `aiff`, `mka` | Локальный плеер | Удалённый runtime не реализован |
 
-Классификация и нейтральная позиция находятся в `src/core/material.rs`.
+Классификация и нейтральная позиция находятся в `crates/presentator-core/`;
+прежний path `src/core/material.rs` сохранён как re-export.
 Для PowerPoint доступны шаги Native-анимаций и управление поддерживаемыми
 встроенными медиа. Raster передаёт только номер слайда и не имитирует анимации.
 
@@ -69,7 +70,8 @@ Classic — прежняя локальная функциональность �
 
 ## Технологический стек
 
-- Rust 2021, один binary crate; версия задана в `Cargo.toml`.
+- Rust 2021, Cargo Workspace: корневой binary package и библиотеки
+  `presentator-core`/`presentator-pptx`; версия задана в `Cargo.toml`.
 - eframe/egui — текущий GUI Controller, Agent и Classic.
 - Microsoft PowerPoint COM и Win32 — Native PowerPoint, HWND, фокус, мониторы.
 - PDFium 7881 через `pdfium-render`; Hayro — альтернативный PDF renderer.
@@ -269,6 +271,12 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   Debug/Release checks и probes PASS; Cargo Workspace не создавался. Структура,
   метрики, риски и предлагаемые границы crates:
   `docs/architecture-v2/25_MODULE_REORGANIZATION.md`.
+- Пакет №7 создал Cargo Workspace из корневого desktop package и двух реальных
+  libraries: `presentator-core` (material/navigation, AppMode, Timer) и
+  `presentator-pptx` (XML analysis). Production использует единственные реализации
+  через совместимые re-exports; общий Cargo.lock и один EXE сохранены. Protocol 4,
+  форматы, CLI и application contracts не изменены. Границы, проверки и план №8:
+  `docs/architecture-v2/26_CARGO_WORKSPACE.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

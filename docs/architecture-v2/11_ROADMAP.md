@@ -139,6 +139,13 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ### 7. Cargo Workspace
 
+- **Статус:** **СТРУКТУРНАЯ РЕАЛИЗАЦИЯ ВЫПОЛНЕНА.** Workspace содержит корневой
+  desktop package, `presentator-core` и `presentator-pptx`; production использует
+  обе libraries через единые реализации и совместимые re-exports. Material/navigation,
+  AppMode, Timer/TimerInfo и PPTX analysis перенесены без изменения контрактов.
+  Общий Cargo.lock, один EXE, CLI/lab и feature driver сохранены. Границы, метрики,
+  проверки и конкретный план устранения оставшихся циклов:
+  [26_CARGO_WORKSPACE.md](26_CARGO_WORKSPACE.md). Пакет №8 не начат.
 - **Объём:** ввести Workspace, переносить crates по одному, общие dependency versions,
   apps/desktop composition, сохранить существующий EXE/packaging.
 - **Зависимости:** №6. **Компоненты:** Cargo.toml/lock, crates, apps, build scripts.
@@ -492,5 +499,6 @@ Fleet Protocol 4 и форматы не менялись. Debug probe PASS; Rele
 функциональных изменений. Пакет №5 принят владельцем физически; отставание фазы
 анимации при быстрых Next остаётся отложенным до №13. Итоговая структура, метрики,
 Debug/Release probes, остаточные циклы и рекомендуемый порядок crates зафиксированы в
-[25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md). Пакет №7, Workspace,
-Tauri/React и production OOXML не начаты и требуют отдельного задания.
+[25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md). Пакет №7 выполнен в
+границах первых независимых crates; пакет №8, Tauri/React и production OOXML не
+начаты и требуют отдельного задания.

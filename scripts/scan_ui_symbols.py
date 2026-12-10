@@ -4,7 +4,7 @@
 Запуск из корня репозитория:
     python scripts/scan_ui_symbols.py
 
-Проверяются только боевые файлы (`src/**/*.rs`, кроме тестов).
+Проверяются только боевые файлы (`src/**/*.rs`, `crates/**/*.rs`, кроме тестов).
 Код возврата 1, если найден подозрительный символ. Список проверенных символов
 (`▶`, `■`, `◀`) можно расширять по мере визуальной проверки.
 """
@@ -15,14 +15,15 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1] / "src"
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_ROOTS = [ROOT / "src", ROOT / "crates"]
 SAFE = set(range(0x20, 0x7F)) | set(range(0x400, 0x500)) | {ord(c) for c in "—–«»…·№→"}
 RENDERED = {ord(c) for c in "▶■◀"}  # проверены на снимках экрана
 TEST_ONLY = {ord(c) for c in "🚀🦊"}  # встречаются только в тестовых данных
 
 
-def is_test(path: Path) -> bool:
-    rel = path.relative_to(ROOT)
+def is_test(path: Path, root: Path) -> bool:
+    rel = path.relative_to(root)
     test_dirs = {"tests", "flow_tests", "regression_tests", "test_support"}
     return (
         path.name.endswith("_tests.rs")
@@ -35,11 +36,16 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    files = [p for p in sorted(ROOT.rglob("*.rs")) if not is_test(p)]
+    files = [
+        path
+        for root in SOURCE_ROOTS
+        for path in sorted(root.rglob("*.rs"))
+        if not is_test(path, root)
+    ]
 
     found: dict[str, list[str]] = {}
     for file in files:
-        rel = file.relative_to(ROOT.parent)
+        rel = file.relative_to(ROOT)
         text = file.read_text(encoding="utf-8")
         for match in re.finditer(r'"(?:[^"\\]|\\.)*"', text):
             line = text.count("\n", 0, match.start()) + 1

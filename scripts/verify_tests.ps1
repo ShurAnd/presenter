@@ -41,13 +41,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Coverage generation failed.' }
     } elseif ($StressLoopback) {
         Write-Host '=== Presentator: bounded localhost reconnect stress test ==='
-        & cargo test --all-targets stress_loopback_ -- --ignored --nocapture
+        & cargo test --workspace --all-targets stress_loopback_ -- --ignored --nocapture
     } elseif ($LoopbackOnly) {
         Write-Host '=== Presentator: безопасные WebSocket-тесты (localhost) ==='
-        & cargo test --all-targets loopback_tests:: -- --nocapture
+        & cargo test --workspace --all-targets loopback_tests:: -- --nocapture
     } else {
-        Write-Host '=== Presentator: cargo test --all-targets ==='
-        & cargo test --all-targets
+        Write-Host '=== Presentator: cargo test --workspace --all-targets ==='
+        & cargo test --workspace --all-targets
     }
     if ($LASTEXITCODE -ne 0) { throw 'Автоматические тесты не прошли.' }
 
@@ -56,11 +56,11 @@ try {
         $env:TEST_PDF = $file
         try {
             Write-Host '=== PDFium: отдельный дымовой тест реального PDF ==='
-            & cargo test --release pdfium_smoke -- --ignored --nocapture
+            & cargo test --workspace --release pdfium_smoke -- --ignored --nocapture
             if ($LASTEXITCODE -ne 0) { throw 'Проверка PDFium не прошла.' }
 
             Write-Host '=== Hayro: проверка увеличенного фрагмента PDF ==='
-            & cargo test --release zoom_region_matches -- --ignored --nocapture
+            & cargo test --workspace --release zoom_region_matches -- --ignored --nocapture
             if ($LASTEXITCODE -ne 0) { throw 'Проверка увеличения Hayro не прошла.' }
         } finally {
             Remove-Item Env:\TEST_PDF -ErrorAction SilentlyContinue

@@ -14,7 +14,7 @@ use crate::fleet::protocol::{SceneKind, SceneState, SceneTimer};
 use crate::fleet::registry::{AgentConnectionState, AgentRegistry};
 use crate::fleet::{ControllerHandle, FleetEvent};
 use crate::network::net::{Screen, TimerInfo};
-use crate::ui::common::screen::Timer;
+use presentator_core::Timer;
 
 /// Допустимое расхождение накопленного времени при сверке таймера после
 /// reconnect. Секундная рассылка ради отрисовки не нужна.

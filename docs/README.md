@@ -75,6 +75,8 @@
   итоговая карта application owners и production routes.
 - [`25_MODULE_REORGANIZATION.md`](architecture-v2/25_MODULE_REORGANIZATION.md) — пакет №6,
   новая структура, метрики, зависимости и подготовка Cargo Workspace.
+- [`26_CARGO_WORKSPACE.md`](architecture-v2/26_CARGO_WORKSPACE.md) — пакет №7,
+  Workspace, независимые core/PPTX crates, проверки и карта разделения для №8.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

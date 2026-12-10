@@ -39,6 +39,7 @@ function Copy-SourceTree([string]$relative, [string[]]$extensions) {
 try {
     # Sources, test infrastructure and manifests only; no executable binaries or user media.
     Copy-SourceTree 'src' @('.rs')
+    Copy-SourceTree 'crates' @('.rs','.toml')
     Copy-SourceTree 'tests' @('.rs','.json','.toml','.md')
     Copy-SourceTree 'benches' @('.rs')
     Copy-SourceTree 'scripts' @('.ps1','.cmd','.bat','.py','.md')
