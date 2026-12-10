@@ -8,7 +8,7 @@ PlaybackRuntime, Audio, Sync, Preview/Raster/Offline, Vinteo и сцены по�
 Ветка: `v3.2`.
 
 - Исходный HEAD: `aa0c6c58aa9f9a5212b9b6e94745bffed55ddf22`.
-- HEAD кода №5.6.5B: `ed461db46b587bbff1c607853d9fcf006a9b144b`.
+- HEAD кода №5.6.5B: `dcd9475e6a86e26556f3f26dddad4e1491125986`.
 - HEAD документации: указан в отчёте внешнего ревью.
 - Не начинались: №5.7, №6, Cargo Workspace, Tauri, React, production OOXML.
 - Не менялись: Fleet Protocol 4, `.fleet` v2, `.presentatorpack` v1, recovery,
