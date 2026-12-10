@@ -111,3 +111,13 @@ OOXML и очистки находятся в документе 15. Стары�
 Сторонние исходники, локальные патчи, dist, locale bundle, lock-файлы и лицензии
 находятся в `../../prototypes/ooxml-controller/`. Инструкция воспроизводимой
 сборки — в его `README.md`.
+
+## Итог пакета №5.7
+
+- [23_PACKAGE5_ACCEPTANCE.md](23_PACKAGE5_ACCEPTANCE.md) — физический checklist
+  Controller/Agent/Classic и всех подсистем; все пункты PENDING до проверки.
+- [24_PACKAGE5_AUDIT_AND_HANDOFF.md](24_PACKAGE5_AUDIT_AND_HANDOFF.md) — карта
+  авторитетных владельцев, production routes, остаточные GUI зависимости,
+  готовность к Tauri и handoff для Kimi/№6.
+- Пакет №5 технически завершён, Release EXE подготовлен; физическая приёмка
+  PENDING. №6/Workspace/Tauri/React не начинать до принятия владельцем.

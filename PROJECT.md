@@ -258,7 +258,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   Application Runtime. GUI читает `ApplicationSnapshot.scene` и отправляет
   `AppCommand::Scene`; `StageState.screen/timer` — adapter-проекция.
   `FleetEvent::SceneStatus`, Close → Scene и `SceneMaterialStarted`
-  обрабатываются в Runtime. Физическая приёмка окон/сети — №5.7.
+  обрабатываются в Runtime.
+- Пакет №5.7 технически завершён: closing/per-target/deadline сцены, Vinteo
+  command validation/mode guard/stale generation, Offline generation-aware
+  cancel/destination/Raster orchestration/terminal retry. Debug и Release probe
+  выполнены, Release EXE подготовлен. Физическая приёмка — **PENDING**:
+  `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`; handoff №6 —
+  `24_PACKAGE5_AUDIT_AND_HANDOFF.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

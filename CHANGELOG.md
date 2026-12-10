@@ -6,6 +6,21 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5.7 — итоговый аудит и Release
+
+- SceneService: closing-группа не считается новым материалом; поздний Close не
+  перекрывает новое намерение; per-target сцены и scope других Agent
+  сохраняются; Timer обновляет только Timer-target; SceneStatus проверяет
+  registry session/operation, duplicate Accepted и bounded Applied deadline.
+- Vinteo: Rejected validation вместо Accepted, Controller-only guard,
+  begin/finish shutdown после остальных результатов, stale-generation probe.
+- Offline: generation-aware Cancel, нормализация destination, Raster
+  WaitingForRaster/ReadyToExport в сервисе, bounded retry terminal Finished.
+- Debug и Release application probe выполнены; Release EXE собран.
+- Физическая приёмка PENDING: `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`;
+  handoff №6: `24_PACKAGE5_AUDIT_AND_HANDOFF.md`.
+- Тесты, Clippy, audit, Fleet Lab, Vinteo smoke не запускались.
+
 ### Пакет №5.6.5B — Scene application ownership
 
 - `application::scene::SceneService` владеет desired/confirmed сценой,

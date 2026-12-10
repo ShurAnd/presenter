@@ -1,18 +1,19 @@
-# 21. Оставшиеся прикладные службы после №5.6.5B
+# 21. Оставшиеся прикладные службы после №5.7
 
-Статус: **№5.6.5A и №5.6.5B выполнены; №5.7 не начат.**
+Статус: **пакет №5 технически завершён; физическая приёмка PENDING.**
 PlaybackRuntime, Audio, Sync, Preview/Raster/Offline, Vinteo и сцены показа
 имеют application-владельцев. Платформенные окна, текстуры и Win32 остаются
-адаптерами; физическая приёмка отложена до №5.7.
+адаптерами.
 
 Ветка: `v3.2`.
 
-- Исходный HEAD: `aa0c6c58aa9f9a5212b9b6e94745bffed55ddf22`.
-- HEAD кода №5.6.5B: `dcd9475e6a86e26556f3f26dddad4e1491125986`.
-- HEAD документации: указан в отчёте внешнего ревью.
-- Не начинались: №5.7, №6, Cargo Workspace, Tauri, React, production OOXML.
+- Исходный HEAD №5.7: `ce38f5ff6e1480daae685888e5b7ff8ea47f02ed`.
+- HEAD кода №5.7: `2840d03bca625718f4484d1c34f94acc9d8293dc`.
+- Не начинались: №6, Cargo Workspace, Tauri, React, production OOXML.
 - Не менялись: Fleet Protocol 4, `.fleet` v2, `.presentatorpack` v1, recovery,
   credentials, кэш, внешний вид GUI, vendored OOXML.
+- Новые итоговые документы: `23_PACKAGE5_ACCEPTANCE.md`,
+  `24_PACKAGE5_AUDIT_AND_HANDOFF.md`.
 
 ## 1. Исправления PlaybackRuntime
 
@@ -438,3 +439,27 @@ GUI `send_scene` — 0, GUI scene ticks — 0.
 `APPLICATION_PROBE OK instance=117761192837709825 revision=418 commands=251 deadlines=1081 snapshots=418 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=0 scene_locally_closed=0`.
 
 
+
+## 16. Пакет №5.7 — итоговая стабилизация
+
+Исправлены/закрыты:
+
+- SceneService: closing ActiveShow не считается новым материалом; поздний Close
+  не перекрывает Clock/Timer/Background; scope других Agent сохраняется;
+  per-target desired scenes независимы; Timer обновляется только Timer-target;
+  SceneStatus проверяет registry session, operation correlation, unknown future
+  op, duplicate Accepted после Applied; добавлен bounded Applied deadline →
+  Unconfirmed; reconnect с совпадающим actual обновляет confirmed.
+- Vinteo: command validation → Rejected вместо Accepted; Controller-only mode
+  guard до создания worker; begin/finish shutdown после остальных результатов;
+  NeverStarted не ошибка; stale-generation probe через production apply_event.
+- Offline: Cancel связан с generation/намерением, не отменяет другой export;
+  destination нормализуется; Raster WaitingForRaster/ReadyToExport и next id
+  принадлежат OfflineExportService; terminal Finished повторяется bounded.
+- Probe: Scene late close/per-target/deadline/duplicate/future statuses;
+  Vinteo stale generation/rejected command/never-started shutdown; Offline
+  Raster flow/generation mismatch.
+
+Оставшиеся PENDING: физические окна/сеть/COM/GPU/Vinteo; `13_pending_close` и
+`14_rejected_close` — нет реального ControllerHandle/отказа ShowRuntime Close
+в headless probe. Release build и Release probe выполнены; см. отчёт пакета.

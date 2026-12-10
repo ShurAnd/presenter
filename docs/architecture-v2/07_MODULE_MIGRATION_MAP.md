@@ -195,3 +195,18 @@ Standalone NativeAction и локальный video transport всё ещё ид
   точные маршруты: [21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
 
 HEAD кода: `bb5d578`.
+
+## Стейт №5.7 (итоговый аудит)
+
+Пакет №5 технически завершён: прикладные владельцы RuntimeState, ShowRuntime,
+PlaybackRuntime, AudioService, SyncService, PreviewService, RasterService,
+OfflineExportService, VinteoService и SceneService проверены по production
+routes. GUI использует commands и read-only snapshots; SceneService исправлен
+для closing-групп, per-target сцен, точной session/operation correlation и
+bounded Applied deadline; Vinteo получил command validation, mode guard,
+stale-generation probe и разделённый shutdown. Offline получил generation-aware
+cancel, нормализацию destination и Raster orchestration state; terminal
+Finished повторяется bounded. Физическая приёмка и Release probe описаны в
+`23_PACKAGE5_ACCEPTANCE.md`; карта владельцев и handoff №6 — в
+`24_PACKAGE5_AUDIT_AND_HANDOFF.md`. Физические окна, сеть, COM/GPU и Vinteo
+остаются PENDING до проверки владельцем.

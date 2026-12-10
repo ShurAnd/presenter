@@ -464,3 +464,16 @@ reconnect выполняются в Runtime; GUI не вызывает `send_sce
 Probe: 24 сценария проверены, `13_pending_close` и `14_rejected_close` —
 PENDING. Физическая приёмка окон/сети — №5.7; №6 и Workspace/Tauri/React не
 начинать.
+
+## Пакет №5.7 — технически завершён
+
+Итоговый аудит production routes, SceneService closing/per-target/deadline
+fixes, Vinteo command validation/mode guard/stale generation, Offline
+generation-aware cancel/destination/Raster orchestration/terminal retry.
+Fleet Protocol 4 и форматы не менялись. Debug probe PASS; Release EXE собран
+скриптом `scripts/build_release.ps1 -SkipTests`, Release probe выполнен.
+Физическая приёмка — PENDING по
+[23_PACKAGE5_ACCEPTANCE.md](23_PACKAGE5_ACCEPTANCE.md); handoff №6 —
+[24_PACKAGE5_AUDIT_AND_HANDOFF.md](24_PACKAGE5_AUDIT_AND_HANDOFF.md).
+
+Запрещено начинать №6/Workspace/Tauri/React до принятия №5 владельцем.

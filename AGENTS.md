@@ -70,8 +70,14 @@
   Application Runtime. GUI читает `ApplicationSnapshot.scene`, отправляет
   `AppCommand::Scene`; `StageState.screen/timer` — adapter-проекция.
   `FleetEvent::SceneStatus`, Close → Scene и `SceneMaterialStarted`
-  обрабатываются в Runtime. №5.7, пакет №6 и Workspace/Tauri/React не
-  начинать. Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
+  обрабатываются в Runtime.
+- Пакет №5.7 технически завершён: SceneService closing/per-target/deadline,
+  Vinteo validation/mode/stale generation, Offline cancel/destination/Raster/
+  terminal retry. Debug и Release probe выполнены; Release EXE подготовлен.
+  Физическая приёмка **PENDING**: `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`;
+  handoff №6: `24_PACKAGE5_AUDIT_AND_HANDOFF.md`. №6, Cargo Workspace,
+  Tauri/React и production OOXML не начинать до принятия №5 владельцем.
+  Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
