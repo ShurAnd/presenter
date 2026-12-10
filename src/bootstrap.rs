@@ -201,4 +201,3 @@ pub(crate) fn write_main_preference(cfg: &Config) -> std::io::Result<()> {
     }
     config::write_atomic(&path, &text)
 }
-

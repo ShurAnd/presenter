@@ -487,4 +487,3 @@ impl eframe::App for AppShell {
         self.runtime.on_exit(gl);
     }
 }
-
