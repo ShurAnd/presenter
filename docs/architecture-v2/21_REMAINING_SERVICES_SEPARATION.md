@@ -186,10 +186,10 @@ Application Runtime. Перенос только job poll в Runtime не дал
 
 Итоговый debug probe:
 
-`APPLICATION_PROBE OK instance=117760436759232513 revision=250 commands=171 deadlines=329 snapshots=250 cancelled=256 state_removed=true`
+`APPLICATION_PROBE OK instance=117760441739968513 revision=252 commands=171 deadlines=328 snapshots=252 cancelled=256 state_removed=true`
 
 Финальный прогон №5.6.3:
-`APPLICATION_PROBE OK instance=117760436759232513 revision=250 commands=171 deadlines=329 snapshots=250 cancelled=256 state_removed=true`.
+`APPLICATION_PROBE OK instance=117760441739968513 revision=252 commands=171 deadlines=328 snapshots=252 cancelled=256 state_removed=true`.
 
 Probe использует production Runtime и имитаторы внешних ресурсов; он не
 заменяет физическую приёмку COM/WSS/GPU/Vinteo.
