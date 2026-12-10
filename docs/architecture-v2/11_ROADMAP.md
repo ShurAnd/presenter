@@ -404,3 +404,24 @@ readiness, shutdown confirmation. GUI создаёт только Controller ser
 
 Остаются №5.6.4 (Preview/Offline), №5.6.5 (Vinteo и службы) и №5.7
 (архитектурная проверка и Release). Физическая приёмка — PENDING.
+
+
+## Пакет №5.6.4 — выполнен
+
+Application Runtime получил PreviewService, RasterService,
+OfflineExportService и независимый OfflineImportService:
+
+- активный показ имеет приоритет над выбранной строкой;
+- thumbnail plan и generation принадлежат Runtime;
+- Raster request/priority/recovery/Selective Sync targets принадлежат Runtime;
+- Controller offline export plan/warnings/progress/terminal принадлежат
+  Runtime, ZIP выполняет существующий worker;
+- Agent import использует существующий SharedCache без второго Controller
+  Runtime;
+- A/B/C/D замечания №5.6.3 закрыты (Sync restart, terminal overflow,
+  stop confirmation).
+
+Платформенные PreviewEngine/COM/PDFium/image decoder, PNG/JPEG export,
+TextureHandle/viewport и ZIP worker сохранены как adapter'ы. Физическая
+приёмка — №5.7. Следующий пакет — №5.6.5; №6 и Workspace/Tauri/React не
+начинать.

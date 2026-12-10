@@ -220,8 +220,15 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   generation-aware hash/identity, transfer policy/retry и per-Agent readiness
   перенесены в `application::sync::SyncService`; GUI получает sender
   существующего worker'а и читает `ApplicationSnapshot.sync`. Fleet Protocol 4
-  не менялся. PreviewEngine queue/priority, Vinteo lifecycle и Offline
-  import/export lifecycle пока остаются GUI/platform; блокеры:
+  не менялся.
+- Пакет №5.6.4 перенёс прикладные решения Preview/Raster/Offline:
+  `PreviewService` владеет активным target, выбором строки, приоритетом и
+  thumbnail plan; `RasterService` — active need, prepare/cancel, recovery и
+  Selective Sync targets; `OfflineExportService` — планом, warnings, progress
+  и terminal; независимый `OfflineImportService` обслуживает Agent на
+  существующем SharedCache. Платформенные PreviewEngine/COM/PDFium/image
+  decoder, PNG/JPEG export, TextureHandle/viewport и ZIP worker сохранены.
+  Vinteo и оставшиеся службы — №5.6.5; блокеры:
   `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. Физическая
   приёмка — №5.7.
 

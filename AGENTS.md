@@ -41,15 +41,21 @@
   прикладным владельцем Fleet Sync (desired set, generation-aware identity,
   per-Agent readiness, retry/cancel, shutdown confirmation). GUI получает
   sender существующего worker'а и читает `ApplicationSnapshot.sync`.
+- Пакет №5.6.4 перенёс прикладные решения Preview/Raster/Offline:
+  `PreviewService` (target/selection/priority/thumbnail plan),
+  `RasterService` (active need, prepare/cancel, recovery, Selective Sync),
+  `OfflineExportService` (plan/warnings/progress/terminal) и независимый
+  `OfflineImportService` Agent. Платформенные PreviewEngine/COM/PDFium/image
+  decoder, PNG/JPEG export, TextureHandle/viewport и ZIP worker сохранены.
   `operator_runtime.rs` остаётся платформенным adapter'ом COM/HWND/PDF/video/
-  image. PreviewEngine queue/priority, Vinteo lifecycle и Offline import/export
-  lifecycle пока остаются GUI/platform; точные блокеры:
+  image. Vinteo и оставшиеся службы — №5.6.5; точные блокеры:
   `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. Физическая
   приёмка — №5.7; пакет №6 и Workspace/Tauri/React не начинать. Roadmap:
   `docs/architecture-v2/11_ROADMAP.md`, границы:
   `docs/architecture-v2/17_APPLICATION_SEPARATION.md`,
   `docs/architecture-v2/18_FLEET_SHOW_SEPARATION.md`,
-  `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`.
+  `docs/architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md`,
+  `docs/architecture-v2/22_PREVIEW_RASTER_OFFLINE_SEPARATION.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.

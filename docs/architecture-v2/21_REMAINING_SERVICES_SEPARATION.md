@@ -286,3 +286,60 @@ readiness, устаревший session_id, selective sync и shutdown sync work
 
 Строки считаны тем же способом, что и в предыдущем пакете (сумма строк
 Rust-файлов). Метрика не включает vendored OOXML и `target`.
+
+## 12. Пакет №5.6.4 — Preview/Raster/Offline ownership
+
+Перенесены прикладные решения:
+
+- `PreviewService`: selected intent, активный target, generation, desired
+  slide, priority, thumbnail plan, errors.
+- `RasterService`: active need, item, explicit prepare/cancel, recovery target,
+  Selective Sync `target_agents`.
+- `OfflineExportService`: export request/plan, warnings, progress/terminal,
+  cancel/shutdown.
+- `OfflineImportService`: независимый Agent import lifecycle на существующем
+  SharedCache.
+
+Остаются платформенными: PreviewEngine cache/queue, COM/PDFium/Hayro/image
+decoder, TextureHandle/viewport, PNG/JPEG export, ZIP worker и Vinteo.
+Точный блокер — физическая приёмка и №5.6.5/№5.7.
+
+## 13. Метрики №5.6.4 относительно `ada8166`
+
+| Метрика | `ada8166` | №5.6.4 |
+|---|---:|---:|
+| Rust-файлов в `src` | 186 | 189 |
+| Строк Rust | 142 713 | 144 573 |
+| Строк в test-only файлах | 19 168 | 19 168 |
+| Файлов application | 23 | 26 |
+| Строк application | 15 822 | 17 579 |
+| Полей `App` | 61 | 66 |
+| GUI-dependent Preview target decisions | 1 | 0 |
+| GUI-dependent Raster request decisions | 1 | 0 |
+| GUI-owned Offline workflows | 2 | 0 (lifecycle; worker исполнение остаётся adapter'ом) |
+| Реальных владельцев нового состояния | 0 | 4 (Preview/Raster/Export/Import) |
+
+Строки считаны суммой строк Rust-файлов; тестовые строки не изменились.
+
+## 14. Probe №5.6.4
+
+Дополнительно проверяются:
+
+- Preview A → active A + selected B → завершение показа → selected B;
+- standalone preview и поздний result старой generation;
+- видео без слайдовой семантики;
+- thumbnail plan и приоритет active/selected;
+- Raster explicit/cancel;
+- реальный Controller export маленьких файлов через production archive code;
+- Raster plan/include-raster и Cancel;
+- external dependency warning;
+- Agent import `.presentatorpack` в реальный SharedCache через
+  `OfflineImportService`;
+- terminal/shutdown offline export.
+
+Финальный debug probe №5.6.4:
+
+`APPLICATION_PROBE OK instance=117760608653737985 revision=274 commands=188 deadlines=337 snapshots=274 cancelled=256 state_removed=true`
+
+Физическая приёмка COM/PDFium/PNG/GPU не заявляется.
+

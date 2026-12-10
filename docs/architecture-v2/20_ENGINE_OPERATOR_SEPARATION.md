@@ -348,3 +348,14 @@ Restore и Synchronization сохраняют авторитетную корр�
 
 COM/HWND/PDF/video остаются в `operator_runtime`; второй контур группового
 управления не создавался.
+
+## 15. Пакет №5.6.4 — Preview/Raster/Offline boundary
+
+`PreviewService` владеет активным target и выбором строки; `RasterService`
+владеет Raster request/priority/Selective Sync targets; `OfflineExportService`
+и `OfflineImportService` владеют offline lifecycle. `operator_runtime` и
+`preview_app` остаются платформенными adapter'ами: COM/HWND/PDFium/Hayro/image
+decoder, TextureHandle, viewport и фактические ZIP/PNG workers не перенесены.
+
+Подробности: [22_PREVIEW_RASTER_OFFLINE_SEPARATION.md](22_PREVIEW_RASTER_OFFLINE_SEPARATION.md).
+

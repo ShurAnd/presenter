@@ -253,3 +253,14 @@ Hash/sync correlation:
 Audio остаётся частью того же desired set; удаление трека и изменение списка
 материалов публикуются одним полным набором. Terminal results материалов,
 generation-aware coalescing и bounded fallback сохранены.
+
+## 15. Пакет №5.6.4 — Preview/Raster/Offline
+
+Application Runtime получил `PreviewService`, `RasterService`,
+`OfflineExportService`. GUI больше не определяет preview target/priority,
+Raster request и план offline export; он читает соответствующие snapshots и
+исполняет платформенные worker'ы. `OfflineImportService` является независимым
+прикладным компонентом Agent и использует переданный SharedCache.
+
+Подробности: [22_PREVIEW_RASTER_OFFLINE_SEPARATION.md](22_PREVIEW_RASTER_OFFLINE_SEPARATION.md).
+

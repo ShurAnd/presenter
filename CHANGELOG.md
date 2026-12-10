@@ -6,6 +6,27 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5.6.4 — Preview, Raster и Offline ownership
+
+- `PreviewService` владеет активным target, выбором строки, generation,
+  desired slide, приоритетом и thumbnail plan; активный показ имеет приоритет
+  над выбранной строкой, standalone учитывается, видео не получает слайдовую
+  семантику.
+- `RasterService` владеет active need, explicit prepare/cancel, recovery target
+  и Selective Sync targets; платформенный RasterPreparation исполняет PNG
+  export. Sync worker получает адресные `targets`.
+- `OfflineExportService` владеет Controller export request/plan/warnings/
+  progress/terminal; существующий ZIP worker запускается adapter'ом.
+  `OfflineImportService` — независимый Agent import на существующем
+  SharedCache.
+- Исправлены замечания №5.6.3: свежий sync worker привязывается к новому
+  Controller без остановки, terminal overflow хранит адресные Unconfirmed,
+  shutdown различает NeverStarted/Running/StopPending/ConfirmedStopped/
+  Unconfirmed.
+- `cargo check`, all-targets, feature `stage761-test-driver`, probe,
+  `scan_ui_symbols.py`, `git diff --check` PASS. Тесты, Clippy, audit, Fleet
+  Lab, Vinteo smoke и Release не запускались.
+
 ### Пакет №5.6.3 — PlaybackRuntime closure и Fleet Sync owner
 
 - Close для отменённого/уже освобождённого поколения получает адресный terminal
