@@ -23,7 +23,14 @@ const OPERATOR_MAX_SEQUENCE: usize = 32;
 /// worker. Несколько быстрых действий не перезаписывают одно Option.
 const OPERATOR_MAX_NATIVE_INFLIGHT: usize = 32;
 const OPERATOR_NATIVE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Допуск подтверждения Seek по фактическому Pos видеодвижка.
+const OPERATOR_VIDEO_SEEK_TOLERANCE: f64 = 1.5;
 const MAX_PENDING_ENGINE_OBSERVATIONS: usize = 8;
+/// Terminal lifecycle results (Idle/Failed/Unconfirmed) не вытесняются
+/// промежуточными наблюдениями. Ограничение действует только на патологический
+/// backlog: при переполнении старейший terminal превращается в адресный
+/// Unconfirmed, а не исчезает молча.
+const MAX_PENDING_TERMINAL_OBSERVATIONS: usize = 16;
 const OPERATOR_VISIBILITY_RETRY: Duration = Duration::from_millis(400);
 const OPERATOR_VISIBILITY_MAX_BACKOFF: Duration = Duration::from_secs(8);
 const OPERATOR_VISIBILITY_MAX_FAILURES: u32 = 6;
@@ -158,11 +165,14 @@ struct OperatorPptFlight {
 
 /// Резервный `SlideShowView.Next`, отправленный в COM worker. Нажатие не
 /// считается выполненным, пока не пришёл `NextCompleted` с этим request_id.
+/// `effect_id` связывает COM request с application-owned LocalStep: terminal
+/// результат возвращается по тому же request_id, а не по «отправлено».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OperatorNativeActionFlight {
     request_id: u64,
     action: ppt::NavAction,
     deadline: Instant,
+    effect_id: Option<crate::application::effects::EffectId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -284,8 +294,21 @@ pub(crate) struct OperatorVideo {
     pub(crate) duration: Option<f64>,
     desired_after_ready: Option<(VideoPhase, Option<f64>)>,
     pending_control: Option<VideoControl>,
+    /// Application effects, ожидающие фактического подтверждения видеодвижка.
+    pending_effects: VecDeque<PendingVideoEffect>,
     muted_desired: bool,
     muted_confirmed: Option<bool>,
+}
+
+/// Транспортная команда видео, для которой adapter ещё не получил
+/// подтверждение от движка (Pos/Stopped). Отправка команды не считается
+/// исполнением.
+#[derive(Clone, Debug)]
+struct PendingVideoEffect {
+    generation: u64,
+    effect_id: crate::application::effects::EffectId,
+    control: VideoControl,
+    deadline: Instant,
 }
 
 struct OperatorClosing {
@@ -319,6 +342,25 @@ struct PendingOpen {
     requested_at: Instant,
 }
 
+/// Локальная Step-команда, принятая adapter'ом, но ещё не подтверждённая
+/// реальным результатом (PPT telemetry / PDF render). Application effect
+/// остаётся pending до terminal результата, а не до «отправлено».
+#[derive(Clone, Debug)]
+struct PendingLocalStep {
+    effect_id: crate::application::effects::EffectId,
+    generation: u64,
+    deadline: Instant,
+    target: LocalStepTarget,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LocalStepTarget {
+    /// Направление и цель, по которой телеметрия подтверждает исполнение.
+    Ppt { direction: i32, target: (u32, Option<i32>) },
+    /// Страница, подтверждённая фактической отрисовкой PDF.
+    Pdf { page: u32 },
+}
+
 /// Последнее опубликованное наблюдение локального движка. Сравнение не даёт
 /// отправлять одну и ту же identity/phase на каждом GUI tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,6 +372,149 @@ struct PublishedEngine {
     phase: crate::application::playback::PlaybackPhase,
     position: Option<crate::application::playback::PlaybackPosition>,
     authority_epoch: u64,
+}
+
+/// Прикладная очередь наблюдений локального движка.
+///
+/// Промежуточные phase (Opening/Active/Closing/Preparing) коалесцируются: для
+/// одной identity актуальна последняя позиция/authority. Terminal
+/// (Idle/Failed/Unconfirmed) хранятся отдельно и не могут быть вытеснены
+/// промежуточным наблюдением. Даже при переполнении terminal превращается в
+/// адресный Unconfirmed той же identity, а не теряется молча.
+pub(crate) struct EngineObservationQueue {
+    intermediate: VecDeque<crate::application::playback::LocalEngineObservation>,
+    terminal: VecDeque<crate::application::playback::LocalEngineObservation>,
+    terminal_overflow: Option<crate::application::playback::LocalEngineObservation>,
+    coalesced: u64,
+    dropped_intermediate: u64,
+    terminal_overflowed: u64,
+}
+
+impl Default for EngineObservationQueue {
+    fn default() -> Self {
+        Self {
+            intermediate: VecDeque::new(),
+            terminal: VecDeque::new(),
+            terminal_overflow: None,
+            coalesced: 0,
+            dropped_intermediate: 0,
+            terminal_overflowed: 0,
+        }
+    }
+}
+
+fn engine_observation_is_terminal(
+    observation: &crate::application::playback::LocalEngineObservation,
+) -> bool {
+    matches!(
+        observation.phase,
+        crate::application::playback::PlaybackPhase::Idle
+            | crate::application::playback::PlaybackPhase::Failed
+            | crate::application::playback::PlaybackPhase::Unconfirmed
+    )
+}
+
+impl EngineObservationQueue {
+    pub(crate) fn push(
+        &mut self,
+        observation: crate::application::playback::LocalEngineObservation,
+    ) {
+        if engine_observation_is_terminal(&observation) {
+            // Для одного поколения актуален только последний terminal phase.
+            if let Some(existing) = self.terminal.iter_mut().find(|existing| {
+                existing.group_id == observation.group_id
+                    && existing.generation == observation.generation
+                    && existing
+                        .material_sha256
+                        .eq_ignore_ascii_case(&observation.material_sha256)
+            }) {
+                *existing = observation;
+                return;
+            }
+            if self.terminal.len() >= MAX_PENDING_TERMINAL_OBSERVATIONS {
+                self.terminal_overflowed = self.terminal_overflowed.saturating_add(1);
+                if let Some(mut evicted) = self.terminal.pop_front() {
+                    evicted.phase = crate::application::playback::PlaybackPhase::Unconfirmed;
+                    evicted.position = None;
+                    self.terminal_overflow = Some(evicted);
+                }
+            }
+            self.terminal.push_back(observation);
+            return;
+        }
+        // Для одной (group, generation, phase) сохраняется только самое
+        // свежее наблюдение: позиция и authority входят в замену, а не
+        // игнорируются.
+        if let Some(last) = self.intermediate.back_mut() {
+            if last.group_id == observation.group_id
+                && last.generation == observation.generation
+                && last.phase == observation.phase
+                && last.kind == observation.kind
+                && last
+                    .material_sha256
+                    .eq_ignore_ascii_case(&observation.material_sha256)
+            {
+                let same = last.position == observation.position
+                    && last.authority_epoch == observation.authority_epoch;
+                if same {
+                    return;
+                }
+                *last = observation;
+                self.coalesced = self.coalesced.saturating_add(1);
+                return;
+            }
+        }
+        if self.intermediate.len() >= MAX_PENDING_ENGINE_OBSERVATIONS {
+            self.intermediate.pop_front();
+            self.dropped_intermediate = self.dropped_intermediate.saturating_add(1);
+        }
+        self.intermediate.push_back(observation);
+    }
+
+    /// Вернуть уже извлечённое наблюдение в начало своей очереди. Нужно для
+    /// non-blocking доставки: terminal result не теряется при runtime_busy.
+    pub(crate) fn push_front(
+        &mut self,
+        observation: crate::application::playback::LocalEngineObservation,
+    ) {
+        if engine_observation_is_terminal(&observation) {
+            self.terminal.push_front(observation);
+        } else {
+            self.intermediate.push_front(observation);
+        }
+    }
+
+    /// Terminal доставляются первыми: промежуточный backlog не должен
+    /// задерживать освобождение ресурса.
+    pub(crate) fn pop_front(&mut self) -> Option<crate::application::playback::LocalEngineObservation> {
+        if let Some(overflow) = self.terminal_overflow.take() {
+            return Some(overflow);
+        }
+        if let Some(observation) = self.terminal.pop_front() {
+            return Some(observation);
+        }
+        self.intermediate.pop_front()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.intermediate.len() + self.terminal.len() + usize::from(self.terminal_overflow.is_some())
+    }
+
+    pub(crate) fn terminal_len(&self) -> usize {
+        self.terminal.len()
+    }
+
+    pub(crate) fn intermediate_len(&self) -> usize {
+        self.intermediate.len()
+    }
+
+    pub(crate) fn overflowed(&self) -> (u64, u64, u64) {
+        (
+            self.coalesced,
+            self.dropped_intermediate,
+            self.terminal_overflowed,
+        )
+    }
 }
 
 /// Принятая runtime, но ещё не подтверждённая LocalOperatorClick. Пока
@@ -354,11 +539,238 @@ pub(crate) struct PendingLocalOperatorClick {
 /// Если journal его уже не содержит, нельзя навсегда блокировать follow_group.
 const PENDING_LOCAL_CLICK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Результат локальной управляющей команды adapter'а. `Pending` означает, что
+/// платформа приняла команду, но terminal подтверждение придёт отдельным
+/// событием (COM request_id, PDF render, video Pos/Stopped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocalControlOutcome {
+    Pending,
+    Completed,
+    Failed(String),
+    Unconfirmed(String),
+    NotApplicable(String),
+}
+
+impl LocalControlOutcome {
+    fn status(&self) -> crate::application::effects::EffectStatus {
+        use crate::application::effects::EffectStatus;
+        match self {
+            Self::Pending => EffectStatus::Dispatched,
+            Self::Completed => EffectStatus::Completed,
+            Self::Failed(_) => EffectStatus::Failed,
+            Self::Unconfirmed(_) => EffectStatus::Unconfirmed,
+            Self::NotApplicable(_) => EffectStatus::Cancelled,
+        }
+    }
+
+    fn error(&self) -> Option<String> {
+        match self {
+            Self::Failed(reason)
+            | Self::Unconfirmed(reason)
+            | Self::NotApplicable(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ReleasePoll {
     Pending,
     Confirmed,
     Failed(String),
+}
+
+/// Фактический исход ресурса конкретного поколения. Adapter — единственный
+/// создатель платформенного ресурса, поэтому только этот журнал может
+/// подтвердить, что ресурс не создавался или уже освобождён.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EngineResourceState {
+    /// Open был отменён/не исполнялся: ресурс не создавался.
+    NotCreated,
+    /// Ресурс создан (или переиспользован) для этого поколения.
+    Present,
+    /// Освобождение подтверждено платформенным событием.
+    Released,
+}
+
+#[derive(Clone, Debug)]
+struct EngineLifecycleRecord {
+    generation: u64,
+    group_id: u64,
+    material_sha256: String,
+    kind: MaterialKind,
+    state: EngineResourceState,
+}
+
+/// Результат адресного Close для конкретного поколения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseEffectOutcome {
+    /// Ресурс существует и закрывается; terminal придёт позже.
+    Started,
+    /// Ресурс этого поколения уже подтверждённо освобождён.
+    AlreadyReleased,
+    /// Open был отменён до создания ресурса.
+    NeverCreated,
+    /// Нельзя доказать отсутствие ресурса.
+    Unknown,
+}
+
+/// Ограниченный журнал lifecycle поколений. Не заменяет `closing`: он лишь
+/// позволяет отличить «ресурса нет» от «состояние неизвестно». Один backend
+/// на adapter, поэтому поколения образуют монотонную последовательность.
+pub(crate) struct EngineResourceLedger {
+    records: VecDeque<EngineLifecycleRecord>,
+    /// Все поколения <= этого значения гарантированно не имеют ресурса:
+    /// подтверждённое освобождение более позднего поколения освобождает и
+    /// переиспользованный предыдущий backend.
+    released_through: u64,
+}
+
+const MAX_ENGINE_LIFECYCLE_RECORDS: usize = 64;
+
+impl Default for EngineResourceLedger {
+    fn default() -> Self {
+        Self {
+            records: VecDeque::new(),
+            released_through: 0,
+        }
+    }
+}
+
+impl EngineResourceLedger {
+    fn record(
+        &mut self,
+        generation: u64,
+        group_id: u64,
+        material_sha256: &str,
+        kind: MaterialKind,
+        state: EngineResourceState,
+    ) {
+        if generation == 0 {
+            return;
+        }
+        if let Some(existing) = self
+            .records
+            .iter_mut()
+            .find(|record| record.generation == generation)
+        {
+            existing.group_id = group_id;
+            existing.material_sha256 = material_sha256.to_ascii_lowercase();
+            existing.kind = kind;
+            existing.state = state;
+            return;
+        }
+        self.records.push_back(EngineLifecycleRecord {
+            generation,
+            group_id,
+            material_sha256: material_sha256.to_ascii_lowercase(),
+            kind,
+            state,
+        });
+        while self.records.len() > MAX_ENGINE_LIFECYCLE_RECORDS {
+            if let Some(evicted) = self.records.pop_front() {
+                if evicted.state == EngineResourceState::Released {
+                    self.released_through = self.released_through.max(evicted.generation);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_not_created(
+        &mut self,
+        generation: u64,
+        group_id: u64,
+        material_sha256: &str,
+        kind: MaterialKind,
+    ) {
+        self.record(
+            generation,
+            group_id,
+            material_sha256,
+            kind,
+            EngineResourceState::NotCreated,
+        );
+    }
+
+    pub(crate) fn record_present(
+        &mut self,
+        generation: u64,
+        group_id: u64,
+        material_sha256: &str,
+        kind: MaterialKind,
+    ) {
+        self.record(
+            generation,
+            group_id,
+            material_sha256,
+            kind,
+            EngineResourceState::Present,
+        );
+    }
+
+    pub(crate) fn record_released(&mut self, generation: u64) {
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .find(|record| record.generation == generation)
+        {
+            record.state = EngineResourceState::Released;
+        }
+        // Освобождение более позднего поколения доказывает отсутствие
+        // ресурса и у всех переиспользованных предыдущих.
+        self.records
+            .retain(|record| record.generation > generation || record.state != EngineResourceState::Present);
+        self.released_through = self.released_through.max(generation);
+    }
+
+    /// Классифицировать Close, для которого adapter не нашёл текущий/closing
+    /// ресурс. `current_generation` — поколение, которое adapter считает
+    /// актуальным; более новый Close без записи создать ресурс ещё не мог.
+    pub(crate) fn classify_absent(
+        &self,
+        generation: u64,
+        group_id: u64,
+        material_sha256: &str,
+        kind: MaterialKind,
+        current_generation: u64,
+    ) -> CloseEffectOutcome {
+        if generation == 0 {
+            return CloseEffectOutcome::Unknown;
+        }
+        if let Some(record) = self
+            .records
+            .iter()
+            .find(|record| record.generation == generation)
+        {
+            if record.group_id != group_id
+                || record.kind != kind
+                || !record
+                    .material_sha256
+                    .eq_ignore_ascii_case(material_sha256)
+            {
+                // Тот же номер поколения с другой identity не доказывает
+                // освобождение чужого ресурса.
+                return CloseEffectOutcome::Unknown;
+            }
+            return match record.state {
+                EngineResourceState::NotCreated => CloseEffectOutcome::NeverCreated,
+                EngineResourceState::Released => CloseEffectOutcome::AlreadyReleased,
+                EngineResourceState::Present => CloseEffectOutcome::Unknown,
+            };
+        }
+        if generation <= self.released_through && generation < current_generation {
+            return CloseEffectOutcome::AlreadyReleased;
+        }
+        CloseEffectOutcome::Unknown
+    }
+
+    #[cfg(test)]
+    fn state(&self, generation: u64) -> Option<EngineResourceState> {
+        self.records
+            .iter()
+            .find(|record| record.generation == generation)
+            .map(|record| record.state)
+    }
 }
 
 fn operator_release_poll(
@@ -410,9 +822,15 @@ pub(crate) struct OperatorRuntime {
     pub(crate) video: Option<OperatorVideo>,
     /// Предыдущий runtime, который ещё не подтвердил освобождение.
     closing: Option<OperatorClosing>,
+    /// Ограниченный журнал фактических исходов поколений для адресного Close.
+    engine_resources: EngineResourceLedger,
     /// Только последнее ожидающее открытие; промежуточные материалы не
     /// создают окон и не образуют неограниченную очередь.
     pending_open: Option<PendingOpen>,
+    /// Локальные Step, ожидающие фактического подтверждения adapter'а.
+    /// Ограничены: быстрые Next/Previous сохраняют порядок, но не растут
+    /// бесконечно.
+    pending_local_steps: VecDeque<PendingLocalStep>,
     viewport_open: bool,
     positioned: bool,
     pending_intent: Option<PendingOperatorIntent>,
@@ -425,8 +843,9 @@ pub(crate) struct OperatorRuntime {
     published_engine: Option<PublishedEngine>,
     /// Terminal observations, которые ещё не приняты Application Runtime.
     /// Ограничены: повторяется только доставка уже сформированного результата,
-    /// платформенный эффект заново не исполняется.
-    pending_engine_observations: VecDeque<crate::application::playback::LocalEngineObservation>,
+    /// платформенный эффект заново не исполняется. Terminal не вытесняются
+    /// промежуточными observations.
+    engine_observations: EngineObservationQueue,
     /// Самостоятельный оконный показ без Fleet-группы.
     pub(crate) standalone: bool,
     local_target: (u32, Option<i32>),
@@ -512,7 +931,9 @@ impl Default for OperatorRuntime {
             image: None,
             video: None,
             closing: None,
+            engine_resources: EngineResourceLedger::default(),
             pending_open: None,
+            pending_local_steps: VecDeque::new(),
             viewport_open: false,
             positioned: false,
             pending_intent: None,
@@ -521,7 +942,7 @@ impl Default for OperatorRuntime {
             catch_up_since: Instant::now(),
             last_video_group: None,
             published_engine: None,
-            pending_engine_observations: VecDeque::new(),
+            engine_observations: EngineObservationQueue::default(),
             standalone: false,
             local_target: (1, Some(0)),
             local_total: None,
@@ -1004,6 +1425,12 @@ impl App {
         target_click: Option<i32>,
     ) -> Result<(), String> {
         if !self.cfg.operator_show_material {
+            self.operator_runtime.engine_resources.record_not_created(
+                generation,
+                group_id,
+                &material_sha256,
+                kind,
+            );
             return Err("локальный показ оператора отключён".into());
         }
         let material = OperatorMaterial {
@@ -1024,6 +1451,12 @@ impl App {
             && self.operator_runtime.closing.is_none()
         {
             self.operator_runtime.generation = generation;
+            self.operator_runtime.engine_resources.record_present(
+                generation,
+                material.group_id,
+                &material.file.sha256,
+                material.kind,
+            );
             if let Some(slide) = target_slide {
                 if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
                     operator_ppt_set_target(ppt, (slide, target_click), Instant::now());
@@ -1033,43 +1466,100 @@ impl App {
         }
         let visible = !(self.operator_runtime.visibility_policy_hidden
             || self.operator_runtime.state == OperatorRuntimeState::Hidden);
+        let (group_id, sha256, kind) = (
+            material.group_id,
+            material.file.sha256.clone(),
+            material.kind,
+        );
         self.operator_runtime_open_material_now(
             material,
             visible,
             false,
             Some(generation),
         );
+        if self.operator_runtime.has_backend() || self.operator_runtime.material.is_some() {
+            self.operator_runtime.engine_resources.record_present(
+                generation,
+                group_id,
+                &sha256,
+                kind,
+            );
+        } else {
+            self.operator_runtime.engine_resources.record_not_created(
+                generation,
+                group_id,
+                &sha256,
+                kind,
+            );
+        }
         Ok(())
     }
 
     /// Выполнить application-owned close effect для конкретного поколения.
+    /// Adapter различает существующий, уже освобождённый и никогда не
+    /// созданный ресурс. Неизвестное состояние не объявляется освобождением.
     pub(crate) fn operator_runtime_close_effect(
         &mut self,
         generation: u64,
         group_id: u64,
         material_sha256: &str,
-        _kind: MaterialKind,
+        kind: MaterialKind,
         reason: &str,
-    ) {
-        let current_matches = self.operator_runtime.generation == generation
-            && self.operator_runtime.material.as_ref().is_some_and(|material| {
-                material.group_id == group_id
-                    && material
-                        .file
-                        .sha256
-                        .eq_ignore_ascii_case(material_sha256)
-            });
+    ) -> CloseEffectOutcome {
+        let current_identity_matches = self.operator_runtime.material.as_ref().is_some_and(|material| {
+            material.group_id == group_id
+                && material
+                    .file
+                    .sha256
+                    .eq_ignore_ascii_case(material_sha256)
+                && material.kind == kind
+        });
+        let current_matches =
+            self.operator_runtime.generation == generation && current_identity_matches;
         let closing_matches = self
             .operator_runtime
             .closing
             .as_ref()
-            .is_some_and(|closing| closing.generation == generation);
+            .is_some_and(|closing| {
+                closing.generation == generation
+                    && closing.group_id == group_id
+                    && closing
+                        .material_sha256
+                        .eq_ignore_ascii_case(material_sha256)
+                    && closing.kind == kind
+            });
         if closing_matches {
-            return;
+            // Повторная доставка Close: terminal придёт по существующему
+            // lifecycle, второй контур не создаётся.
+            return CloseEffectOutcome::Started;
         }
         if current_matches {
             self.operator_runtime_begin_close(reason, Instant::now());
+            if self.operator_runtime.closing.is_some()
+                || self.operator_runtime.material.is_none()
+            {
+                return CloseEffectOutcome::Started;
+            }
+            return CloseEffectOutcome::Unknown;
         }
+        if self.operator_runtime.generation == generation && !current_identity_matches {
+            // Тот же номер поколения, другая identity: нельзя закрывать
+            // текущий ресурс по чужому адресу.
+            jlog!(
+                "[OperatorRuntime] CLOSE_IDENTITY_MISMATCH gen={generation} requested_group={group_id} requested_sha={}",
+                &material_sha256[..material_sha256.len().min(12)]
+            );
+            return CloseEffectOutcome::Unknown;
+        }
+        self.operator_runtime
+            .engine_resources
+            .classify_absent(
+                generation,
+                group_id,
+                material_sha256,
+                kind,
+                self.operator_runtime.generation,
+            )
     }
 
     #[cfg(test)]
@@ -1164,6 +1654,12 @@ impl App {
                 let gen = generation
                     .unwrap_or_else(|| self.operator_runtime.next_generation());
                 self.operator_runtime.generation = gen;
+                self.operator_runtime.engine_resources.record_not_created(
+                    gen,
+                    material.group_id,
+                    &material.file.sha256,
+                    material.kind,
+                );
                 self.operator_runtime_queue_release_terminal(
                     material.group_id,
                     &material.file.sha256,
@@ -1181,6 +1677,12 @@ impl App {
                 let gen = generation
                     .unwrap_or_else(|| self.operator_runtime.next_generation());
                 self.operator_runtime.generation = gen;
+                self.operator_runtime.engine_resources.record_not_created(
+                    gen,
+                    material.group_id,
+                    &material.file.sha256,
+                    material.kind,
+                );
                 self.operator_runtime_queue_release_terminal(
                     material.group_id,
                     &material.file.sha256,
@@ -1299,6 +1801,19 @@ impl App {
         self.operator_runtime.animation_wait_slide = None;
         self.operator_runtime.animation_settle_at = None;
         self.operator_runtime.animation_fallback = None;
+        // Неподтверждённые локальные Step получают terminal Unconfirmed:
+        // закрытый движок уже не докажет их исполнение.
+        let pending_steps: Vec<PendingLocalStep> =
+            self.operator_runtime.pending_local_steps.drain(..).collect();
+        for step in pending_steps {
+            self.operator_runtime_queue_effect_result(
+                step.effect_id,
+                step.generation,
+                LocalControlOutcome::Unconfirmed(
+                    "локальный движок закрывается до подтверждения шага".into(),
+                ),
+            );
+        }
         let kind = self
             .operator_runtime
             .material
@@ -1414,6 +1929,9 @@ impl App {
         if poll == ReleasePoll::Confirmed {
             // Terminal Idle отправляется адресно в момент подтверждения
             // release, а не только из периодического ветки tick.
+            self.operator_runtime
+                .engine_resources
+                .record_released(gen);
             self.operator_runtime_queue_release_terminal(
                 terminal_group,
                 &terminal_sha,
@@ -1658,6 +2176,7 @@ impl App {
             duration: None,
             desired_after_ready: desired,
             pending_control: None,
+            pending_effects: VecDeque::new(),
             muted_desired: muted,
             muted_confirmed: None,
         });
@@ -1754,6 +2273,123 @@ impl App {
     /// Фактически открытый локальный видео-движок принадлежит именно этой
     /// группе и материалу. Проверка активного ShowSnapshot сама по себе
     /// недостаточна: локальный runtime может ещё не успеть переключиться.
+    /// Зафиксировать, что Open не создавал ресурс. Вызывается adapter'ом до
+    /// фактического исполнения (cancelled/deadline/shutdown).
+    pub(crate) fn operator_runtime_note_open_not_created(
+        &mut self,
+        generation: u64,
+        group_id: u64,
+        material_sha256: &str,
+        kind: MaterialKind,
+    ) {
+        self.operator_runtime
+            .engine_resources
+            .record_not_created(generation, group_id, material_sha256, kind);
+    }
+
+    /// Вернуть terminal результат локальной управляющей команды adapter'а в
+    /// Application Runtime. Отправка команды не считается исполнением.
+    pub(crate) fn operator_runtime_queue_effect_result(
+        &mut self,
+        id: crate::application::effects::EffectId,
+        generation: u64,
+        outcome: LocalControlOutcome,
+    ) {
+        const MAX_ADAPTER_EFFECT_RESULTS: usize = 64;
+        if self.pending_effect_results.len() >= MAX_ADAPTER_EFFECT_RESULTS {
+            crate::jlog!(
+                "[OperatorRuntime] LOCAL_EFFECT_RESULT_QUEUE_FULL id={id} status={}",
+                outcome.status().label()
+            );
+            return;
+        }
+        self.pending_effect_results
+            .push_back(crate::application::effects::PlatformEffectResult {
+                id,
+                generation,
+                status: outcome.status(),
+                error: outcome.error(),
+            });
+    }
+
+    /// Зафиксировать локальную Step, ожидающую фактического результата adapter'а.
+    pub(crate) fn operator_runtime_track_local_step(
+        &mut self,
+        effect_id: Option<crate::application::effects::EffectId>,
+        target: LocalStepTarget,
+    ) {
+        let Some(effect_id) = effect_id else { return };
+        const MAX_PENDING_LOCAL_STEPS: usize = 32;
+        if self.operator_runtime.pending_local_steps.len() >= MAX_PENDING_LOCAL_STEPS {
+            // Не выдаём отправку за исполнение: переполнение завершает
+            // команду явным Unconfirmed, а не молчаливым pending.
+            self.operator_runtime_queue_effect_result(
+                effect_id,
+                self.operator_runtime.generation,
+                LocalControlOutcome::Unconfirmed(
+                    "очередь локальных шагов заполнена; исполнение не подтверждено".into(),
+                ),
+            );
+            return;
+        }
+        self.operator_runtime
+            .pending_local_steps
+            .push_back(PendingLocalStep {
+                effect_id,
+                generation: self.operator_runtime.generation,
+                deadline: Instant::now() + OPERATOR_NATIVE_ACTION_TIMEOUT,
+                target,
+            });
+    }
+
+    /// Завершить ожидающие локальные Step подтверждённым результатом.
+    fn operator_runtime_resolve_local_steps(
+        &mut self,
+        generation: u64,
+        predicate: impl Fn(&LocalStepTarget) -> Option<LocalControlOutcome>,
+    ) {
+        let mut remaining = VecDeque::new();
+        let mut results = Vec::new();
+        while let Some(step) = self.operator_runtime.pending_local_steps.pop_front() {
+            if step.generation != generation {
+                remaining.push_back(step);
+                continue;
+            }
+            match predicate(&step.target) {
+                Some(outcome) => results.push((step.effect_id, step.generation, outcome)),
+                None => remaining.push_back(step),
+            }
+        }
+        self.operator_runtime.pending_local_steps = remaining;
+        for (effect_id, generation, outcome) in results {
+            self.operator_runtime_queue_effect_result(effect_id, generation, outcome);
+        }
+    }
+
+    fn operator_runtime_expire_local_steps(&mut self, now: Instant) {
+        let mut remaining = VecDeque::new();
+        let mut results = Vec::new();
+        while let Some(step) = self.operator_runtime.pending_local_steps.pop_front() {
+            if now >= step.deadline {
+                results.push((
+                    step.effect_id,
+                    step.generation,
+                    LocalControlOutcome::Unconfirmed(
+                        "локальный шаг не подтверждён adapter'ом за отведённое время".into(),
+                    ),
+                ));
+            } else {
+                remaining.push_back(step);
+            }
+        }
+        self.operator_runtime.pending_local_steps = remaining;
+        for (effect_id, generation, outcome) in results {
+            self.operator_runtime_queue_effect_result(effect_id, generation, outcome);
+        }
+    }
+
+    /// Принять локальную команду как Dispatched, если adapter не может
+    /// подтвердить исполнение. Runtime по deadline пометит её unconfirmed.
     pub(crate) fn operator_runtime_matches_engine(
         &self,
         generation: u64,
@@ -2083,20 +2719,23 @@ impl App {
     }
 
     fn operator_runtime_expire_native_actions(&mut self, now: Instant) {
-        let Some(ppt) = self.operator_runtime.ppt.as_mut() else {
-            return;
+        let expired = {
+            let Some(ppt) = self.operator_runtime.ppt.as_mut() else {
+                return;
+            };
+            let expired: Vec<OperatorNativeActionFlight> = ppt
+                .native_action_inflight
+                .iter()
+                .filter(|flight| now >= flight.deadline)
+                .copied()
+                .collect();
+            if expired.is_empty() {
+                return;
+            }
+            ppt.native_action_inflight
+                .retain(|flight| now < flight.deadline);
+            expired
         };
-        let expired: Vec<_> = ppt
-            .native_action_inflight
-            .iter()
-            .filter(|flight| now >= flight.deadline)
-            .copied()
-            .collect();
-        if expired.is_empty() {
-            return;
-        }
-        ppt.native_action_inflight
-            .retain(|flight| now < flight.deadline);
         for flight in expired {
             self.operator_runtime.nav_problem = Some("Прямое действие не подтверждено");
             jlog!(
@@ -2104,6 +2743,15 @@ impl App {
                 flight.request_id,
                 flight.action
             );
+            if let Some(effect_id) = flight.effect_id {
+                self.operator_runtime_queue_effect_result(
+                    effect_id,
+                    self.operator_runtime.generation,
+                    LocalControlOutcome::Unconfirmed(
+                        "COM не подтвердил исполнение прямого действия".into(),
+                    ),
+                );
+            }
         }
     }
 
@@ -2114,6 +2762,8 @@ impl App {
         self.operator_runtime_flush_engine_observations();
         self.operator_runtime_publish_engine_state(now);
         self.operator_runtime_expire_native_actions(now);
+        self.operator_runtime_expire_local_steps(now);
+        self.operator_runtime_expire_video_controls(now);
         if self.mode != fleet::AppMode::Controller {
             self.operator_runtime_poll_release(now);
             if self.operator_runtime.closing.is_none() {
@@ -2301,40 +2951,12 @@ impl App {
         &mut self,
         observation: crate::application::playback::LocalEngineObservation,
     ) {
-        if let Some(last) = self.operator_runtime.pending_engine_observations.back() {
-            if last.group_id == observation.group_id
-                && last.generation == observation.generation
-                && last.phase == observation.phase
-                && last
-                    .material_sha256
-                    .eq_ignore_ascii_case(&observation.material_sha256)
-            {
-                return;
-            }
-        }
-        if self.operator_runtime.pending_engine_observations.len()
-            >= MAX_PENDING_ENGINE_OBSERVATIONS
-        {
-            self.operator_runtime.pending_engine_observations.pop_front();
-            jlog!(
-                "[OperatorRuntime] ENGINE_OBSERVATION_OVERFLOW gen={} phase={}",
-                observation.generation.0,
-                observation.phase.label()
-            );
-        }
-        self.operator_runtime
-            .pending_engine_observations
-            .push_back(observation);
+        self.operator_runtime.engine_observations.push(observation);
         self.operator_runtime_flush_engine_observations();
     }
 
     fn operator_runtime_flush_engine_observations(&mut self) {
-        while let Some(observation) = self
-            .operator_runtime
-            .pending_engine_observations
-            .front()
-            .cloned()
-        {
+        while let Some(observation) = self.operator_runtime.engine_observations.pop_front() {
             let published = PublishedEngine {
                 group_id: observation.group_id,
                 material_sha256: observation.material_sha256.clone(),
@@ -2345,31 +2967,35 @@ impl App {
                 authority_epoch: observation.authority_epoch,
             };
             if self.operator_runtime.published_engine.as_ref() == Some(&published) {
-                self.operator_runtime.pending_engine_observations.pop_front();
                 continue;
             }
             let command = crate::application::commands::AppCommand::Show(
-                crate::application::commands::ShowCommand::LocalEngine(observation),
+                crate::application::commands::ShowCommand::LocalEngine(observation.clone()),
             );
             match self.application.try_submit_material_result(command) {
                 Ok(_) => {
                     self.operator_runtime.published_engine = Some(published);
-                    self.operator_runtime.pending_engine_observations.pop_front();
                 }
-                Err((error, _)) if error.code == "runtime_busy" => break,
+                Err((error, _)) if error.code == "runtime_busy" => {
+                    // Возвращаем terminal observation на место и повторим на
+                    // следующем tick. Ничего не исполняем заново.
+                    self.operator_runtime
+                        .engine_observations
+                        .push_front(observation);
+                    break;
+                }
                 Err((error, _)) => {
                     jlog!(
                         "[OperatorRuntime] ENGINE_OBSERVATION_DELIVERY_FAILED code={} message={}",
                         error.code,
                         error.message
                     );
-                    self.operator_runtime.pending_engine_observations.pop_front();
                 }
             }
         }
     }
 
-    fn operator_runtime_queue_release_terminal(
+    pub(crate) fn operator_runtime_queue_release_terminal(
         &mut self,
         group_id: u64,
         material_sha256: &str,
@@ -3280,6 +3906,16 @@ impl App {
     /// цель по ClickIndex и не ждёт телеметрии. Возвращает false, если runtime
     /// отсутствует, не готов или показывает другой материал.
     pub(crate) fn operator_runtime_native_action(&mut self, action: ppt::NavAction) -> bool {
+        self.operator_runtime_native_action_tracked(action, None)
+    }
+
+    /// Прямое действие Native PowerPoint с привязкой к application effect.
+    /// Terminal приходит по `NativeActionCompleted` с тем же request_id.
+    pub(crate) fn operator_runtime_native_action_tracked(
+        &mut self,
+        action: ppt::NavAction,
+        effect_id: Option<crate::application::effects::EffectId>,
+    ) -> bool {
         let Some(material) = self.operator_runtime.material.as_ref() else {
             return false;
         };
@@ -3348,6 +3984,7 @@ impl App {
                     request_id,
                     action,
                     deadline: now + OPERATOR_NATIVE_ACTION_TIMEOUT,
+                    effect_id,
                 });
             (ppt.gen, request_id)
         };
@@ -3386,6 +4023,15 @@ impl App {
                 jlog!(
                     "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED gen={gen} request={request_id} action={action:?} reason={error}"
                 );
+                if let Some(effect_id) = effect_id {
+                    self.operator_runtime_queue_effect_result(
+                        effect_id,
+                        gen,
+                        LocalControlOutcome::Failed(format!(
+                            "прямое действие не отправлено: {error}"
+                        )),
+                    );
+                }
                 false
             }
         }
@@ -3394,6 +4040,17 @@ impl App {
     /// Навигация самостоятельного показа. Возвращает false, если активного
     /// локального показа нет или формат не поддерживает направление.
     pub(crate) fn operator_runtime_standalone_nav(&mut self, direction: i32) -> bool {
+        self.operator_runtime_standalone_nav_tracked(direction, None)
+    }
+
+    /// Навигация самостоятельного показа с привязкой к application effect.
+    /// PPT подтверждается телеметрией, PDF — фактической отрисовкой страницы,
+    /// изображение завершается сразу (движка нет).
+    pub(crate) fn operator_runtime_standalone_nav_tracked(
+        &mut self,
+        direction: i32,
+        effect_id: Option<crate::application::effects::EffectId>,
+    ) -> bool {
         let Some(position) = self.operator_runtime_local_position() else {
             return false;
         };
@@ -3532,6 +4189,10 @@ impl App {
                 if !operator_ppt_queue_target(ppt, target, now) {
                     return false;
                 }
+                self.operator_runtime_track_local_step(
+                    effect_id,
+                    LocalStepTarget::Ppt { direction, target },
+                );
                 self.operator_runtime.standalone_intent = Some(target);
                 self.operator_runtime.standalone_wait_since = None;
                 self.operator_runtime.local_target = target;
@@ -3558,10 +4219,29 @@ impl App {
                 pdf.page = next;
                 pdf.requested = None;
                 self.operator_runtime.local_target = (next, None);
+                self.operator_runtime_track_local_step(
+                    effect_id,
+                    LocalStepTarget::Pdf { page: next },
+                );
                 jlog!(
                     "[OperatorRuntime] OPERATOR_STANDALONE_NAVIGATION page={next}"
                 );
                 true
+            }
+            MaterialKind::Image => {
+                // У изображения нет страниц/шагов движка. Команда применима,
+                // но фактического перехода не существует: честный terminal
+                // NotApplicable, а не Dispatched до timeout.
+                if let Some(effect_id) = effect_id {
+                    self.operator_runtime_queue_effect_result(
+                        effect_id,
+                        self.operator_runtime.generation,
+                        LocalControlOutcome::NotApplicable(
+                            "для изображения шаг не применим".into(),
+                        ),
+                    );
+                }
+                false
             }
             _ => false,
         }
@@ -3623,6 +4303,7 @@ impl App {
     fn operator_runtime_poll_pdf(&mut self) {
         let Some(pdf) = self.operator_runtime.pdf.as_mut() else { return };
         let gen = pdf.gen;
+        let mut rendered_step: Option<(u32, Result<(), String>)> = None;
         for event in pdf.preview.poll() {
             match event {
                 pdf_preview::PdfPreviewEvent::Opened {
@@ -3656,10 +4337,12 @@ impl App {
                     if pdf.last_render_request == Some(request_id) {
                         match result {
                             Ok(image) => {
+                                rendered_step = Some((pdf.page, Ok(())));
                                 pdf.rendered = Some((pdf.page, image));
                                 pdf.texture = None;
                             }
                             Err(error) => {
+                                rendered_step = Some((pdf.page, Err(error.clone())));
                                 self.operator_runtime.error =
                                     Some(format!("PDF: не удалось отрисовать страницу: {error}"));
                             }
@@ -3679,6 +4362,17 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if let Some((rendered_page, result)) = rendered_step {
+            self.operator_runtime_resolve_local_steps(gen, |target| match target {
+                LocalStepTarget::Pdf { page } if *page <= rendered_page => Some(match &result {
+                    Ok(()) => LocalControlOutcome::Completed,
+                    Err(error) => LocalControlOutcome::Failed(format!(
+                        "PDF: страница {page} не отрисована: {error}"
+                    )),
+                }),
+                _ => None,
+            });
         }
     }
 
@@ -3997,6 +4691,39 @@ impl App {
         } else if !self.operator_runtime.standalone {
             self.operator_runtime_after_ppt_position(now);
         }
+        // Фактическая телеметрия подтверждает принятые локальные Step. Это не
+        // «неизменившийся слайд»: terminal выдаётся только по достигнутой
+        // позиции, а timeout остаётся Unconfirmed.
+        if let Some(observed_slide) = slide {
+            let observed_click = self
+                .operator_runtime
+                .ppt
+                .as_ref()
+                .and_then(operator_ppt_click);
+            let generation = self.operator_runtime.generation;
+            self.operator_runtime_resolve_local_steps(generation, |target| match target {
+                LocalStepTarget::Ppt {
+                    direction,
+                    target: (target_slide, target_click),
+                } => {
+                    let reached = if *direction > 0 {
+                        observed_slide > *target_slide
+                            || (observed_slide == *target_slide
+                                && target_click.is_none_or(|click| {
+                                    observed_click.is_some_and(|observed| observed >= click)
+                                }))
+                    } else {
+                        observed_slide < *target_slide
+                            || (observed_slide == *target_slide
+                                && target_click.is_none_or(|click| {
+                                    observed_click.is_some_and(|observed| observed <= click)
+                                }))
+                    };
+                    reached.then_some(LocalControlOutcome::Completed)
+                }
+                _ => None,
+            });
+        }
         !lost
     }
 
@@ -4045,31 +4772,31 @@ impl App {
             result,
         } = event
         {
-            let matches = self.operator_runtime.ppt.as_mut().is_some_and(|ppt| {
-                let Some(index) = ppt
-                    .native_action_inflight
-                    .iter()
-                    .position(|flight| {
-                        flight.request_id == *request_id && flight.action == *action
-                    })
-                else {
-                    return false;
-                };
-                ppt.native_action_inflight.remove(index);
-                true
-            });
-            if matches {
-                match result {
+            let removed = if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
+                let index = ppt.native_action_inflight.iter().position(|flight| {
+                    flight.request_id == *request_id && flight.action == *action
+                });
+                index.and_then(|index| ppt.native_action_inflight.remove(index))
+            } else {
+                None
+            };
+            if let Some(removed) = removed {
+                let effect_outcome = match result {
                     Ok(()) if *executed => {
                         jlog!(
                             "[OperatorRuntime] NATIVE_NAV_ACTION_EXECUTED gen={gen} request={request_id} action={action:?}"
                         );
                         self.operator_runtime.nav_problem = None;
+                        LocalControlOutcome::Completed
                     }
                     Ok(()) => {
+                        // Последний слайд защищён: команда не исполнена.
                         jlog!(
                             "[OperatorRuntime] NATIVE_NAV_LAST_SLIDE_PROTECTED gen={gen} request={request_id} action={action:?}"
                         );
+                        LocalControlOutcome::NotApplicable(
+                            "действие не исполнено: крайняя позиция показа".into(),
+                        )
                     }
                     Err(error) => {
                         self.operator_runtime.nav_problem =
@@ -4077,7 +4804,13 @@ impl App {
                         jlog!(
                             "[OperatorRuntime] NATIVE_NAV_ACTION_FAILED gen={gen} request={request_id} action={action:?} reason={error}"
                         );
+                        LocalControlOutcome::Failed(format!(
+                            "COM не исполнил прямое действие: {error}"
+                        ))
                     }
+                };
+                if let Some(effect_id) = removed.effect_id {
+                    self.operator_runtime_queue_effect_result(effect_id, gen, effect_outcome);
                 }
             }
             return true;
@@ -5165,6 +5898,7 @@ impl App {
                 failed = Some(format!("видео оператора: {error}"));
             }
         }
+        self.operator_runtime_resolve_video_controls(gen, event);
         if matches!(event, video::VideoEvent::Ready(_))
             && self.operator_runtime.state != OperatorRuntimeState::Closing
         {
@@ -5209,18 +5943,125 @@ impl App {
     }
 
     pub(crate) fn operator_runtime_video_control(&mut self, control: VideoControl) {
+        let _ = self.operator_runtime_video_control_tracked(control, None);
+    }
+
+    /// Локальная видеокоманда с привязкой к application effect. Terminal
+    /// результат выдаётся только по фактическому Pos/Stopped движка; иначе
+    /// команда остаётся Pending и по deadline становится Unconfirmed.
+    pub(crate) fn operator_runtime_video_control_tracked(
+        &mut self,
+        control: VideoControl,
+        effect_id: Option<crate::application::effects::EffectId>,
+    ) -> LocalControlOutcome {
         if control == VideoControl::SetMuted(true) || control == VideoControl::SetMuted(false) {
             // Групповой mute Agent не меняет независимый локальный звук.
-            return;
+            return LocalControlOutcome::NotApplicable(
+                "локальный mute управляется отдельной настройкой".into(),
+            );
         }
+        let generation = self.operator_runtime.generation;
         let Some(video) = self.operator_runtime.video.as_mut() else {
-            return;
+            return LocalControlOutcome::Failed("локальный видеодвижок не открыт".into());
         };
+        if let Some(effect_id) = effect_id {
+            const MAX_PENDING_VIDEO_EFFECTS: usize = 16;
+            if video.pending_effects.len() >= MAX_PENDING_VIDEO_EFFECTS {
+                return LocalControlOutcome::Unconfirmed(
+                    "очередь видеокоманд заполнена; исполнение не подтверждено".into(),
+                );
+            }
+            video.pending_effects.push_back(PendingVideoEffect {
+                generation,
+                effect_id,
+                control,
+                deadline: Instant::now() + OPERATOR_NATIVE_ACTION_TIMEOUT,
+            });
+        }
         if video.phase == VideoPhase::Preparing {
             video.pending_control = Some(control);
-            return;
+            return LocalControlOutcome::Pending;
         }
         operator_video_control(video, control);
+        LocalControlOutcome::Pending
+    }
+
+    /// Подтвердить ожидающие видеокоманды фактическим событием движка.
+    fn operator_runtime_resolve_video_controls(
+        &mut self,
+        generation: u64,
+        event: &video::VideoEvent,
+    ) {
+        let Some(video) = self.operator_runtime.video.as_mut() else { return };
+        let mut remaining = VecDeque::new();
+        let mut results = Vec::new();
+        while let Some(pending) = video.pending_effects.pop_front() {
+            if pending.generation != generation {
+                remaining.push_back(pending);
+                continue;
+            }
+            let outcome = match (event, pending.control) {
+                (
+                    video::VideoEvent::Pos { playing, .. },
+                    VideoControl::Start | VideoControl::Resume,
+                ) if *playing => Some(LocalControlOutcome::Completed),
+                (
+                    video::VideoEvent::Pos { playing, .. },
+                    VideoControl::Pause,
+                ) if !*playing => Some(LocalControlOutcome::Completed),
+                (
+                    video::VideoEvent::Pos { pos, .. },
+                    VideoControl::Seek(target),
+                ) if (*pos - target).abs() <= OPERATOR_VIDEO_SEEK_TOLERANCE => {
+                    Some(LocalControlOutcome::Completed)
+                }
+                (
+                    video::VideoEvent::Pos { pos, playing, .. },
+                    VideoControl::Restart,
+                ) if *playing && *pos <= OPERATOR_VIDEO_SEEK_TOLERANCE => {
+                    Some(LocalControlOutcome::Completed)
+                }
+                (video::VideoEvent::Stopped, VideoControl::Stop) => {
+                    Some(LocalControlOutcome::Completed)
+                }
+                (video::VideoEvent::Closed, _)
+                | (video::VideoEvent::Error(_), _) => Some(LocalControlOutcome::Failed(
+                    "видеодвижок закрылся до подтверждения команды".into(),
+                )),
+                _ => None,
+            };
+            match outcome {
+                Some(outcome) => results.push((pending.effect_id, pending.generation, outcome)),
+                None => remaining.push_back(pending),
+            }
+        }
+        video.pending_effects = remaining;
+        for (effect_id, generation, outcome) in results {
+            self.operator_runtime_queue_effect_result(effect_id, generation, outcome);
+        }
+    }
+
+    fn operator_runtime_expire_video_controls(&mut self, now: Instant) {
+        let Some(video) = self.operator_runtime.video.as_mut() else { return };
+        let mut remaining = VecDeque::new();
+        let mut results = Vec::new();
+        while let Some(pending) = video.pending_effects.pop_front() {
+            if now >= pending.deadline {
+                results.push((
+                    pending.effect_id,
+                    pending.generation,
+                    LocalControlOutcome::Unconfirmed(
+                        "видеодвижок не подтвердил исполнение команды".into(),
+                    ),
+                ));
+            } else {
+                remaining.push_back(pending);
+            }
+        }
+        video.pending_effects = remaining;
+        for (effect_id, generation, outcome) in results {
+            self.operator_runtime_queue_effect_result(effect_id, generation, outcome);
+        }
     }
 
     pub(crate) fn operator_runtime_toggle_local_mute(&mut self) {

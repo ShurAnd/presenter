@@ -58,6 +58,7 @@ use super::*;
             duration: None,
             desired_after_ready: None,
             pending_control: None,
+            pending_effects: std::collections::VecDeque::new(),
             muted_desired: true,
             muted_confirmed: None,
         });
@@ -915,6 +916,7 @@ use super::*;
             duration: None,
             desired_after_ready: None,
             pending_control: None,
+            pending_effects: std::collections::VecDeque::new(),
             muted_desired: true,
             muted_confirmed: None,
         });

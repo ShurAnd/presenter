@@ -61,6 +61,10 @@ pub(crate) struct AudioShutdownReport {
     pub(crate) tracks: usize,
     pub(crate) state: crate::net::AudioState,
     pub(crate) stop_posted: bool,
+    /// libmpv/audio worker не подтверждает освобождение отдельным событием.
+    /// `false` означает, что остановка только запрошена; это не доказательство
+    /// завершения worker'а или освобождения libmpv.
+    pub(crate) release_confirmed: bool,
     pub(crate) message: Option<String>,
 }
 
@@ -200,6 +204,8 @@ impl AudioService {
             // Stop posted не считается физическим завершением mpv.
             state: info_before.state,
             stop_posted: true,
+            // Audio engine не выдаёт подтверждения освобождения libmpv.
+            release_confirmed: false,
             message: self.player.message.clone(),
         }
     }

@@ -42,6 +42,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         Some(state_path.clone()),
         Arc::new(|| {}),
     );
+    let mut playback_adapter = ProbePlaybackAdapter::default();
     let initial = handle.snapshot();
     if initial.recovery.prompt.is_none() {
         return Err("runtime не загрузил сохранённое состояние в snapshot".into());
@@ -1950,8 +1951,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         // Повторный completion не должен повторно исполнять effect.
         let _ = handle.submit(AppCommand::Show(ShowCommand::EffectResult(completion)));
-        service_playback_effects(&handle, &effects)?;
-        wait_playback_group(&handle, 4242, Duration::from_secs(2))?;
+        service_playback_effects(&handle, &mut playback_adapter, &effects)?;
+        wait_playback_group(&handle, &mut playback_adapter, 4242, Duration::from_secs(2))?;
         let old_lifecycle_generation = handle.snapshot().show.playback_lifecycle.generation.0;
         // Явный CloseCurrent при продолжающемся групповом показе не должен
         // самопроизвольно открывать тот же материал снова.
@@ -1963,7 +1964,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("group CloseCurrent: {other:?}")),
         }
-        wait_playback_idle(&handle, Duration::from_secs(3))?;
+        wait_playback_idle(&handle, &mut playback_adapter, Duration::from_secs(3))?;
         std::thread::sleep(Duration::from_millis(250));
         let suppressed = handle.snapshot().show.playback_lifecycle.clone();
         if suppressed.phase != crate::application::playback::PlaybackPhase::Idle
@@ -1981,7 +1982,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("group ReopenCurrent: {other:?}")),
         }
-        wait_playback_group(&handle, 4242, Duration::from_secs(3))?;
+        wait_playback_group(&handle, &mut playback_adapter, 4242, Duration::from_secs(3))?;
         // Disable OperatorShow должен освободить движок и не терять Idle.
         match handle.submit(AppCommand::Playback(
             crate::application::playback::PlaybackCommand::SetEnabled(false),
@@ -1989,14 +1990,14 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("group SetEnabled(false): {other:?}")),
         }
-        wait_playback_idle(&handle, Duration::from_secs(3))?;
+        wait_playback_idle(&handle, &mut playback_adapter, Duration::from_secs(3))?;
         match handle.submit(AppCommand::Playback(
             crate::application::playback::PlaybackCommand::SetEnabled(true),
         )) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("group SetEnabled(true): {other:?}")),
         }
-        wait_playback_group(&handle, 4242, Duration::from_secs(3))?;
+        wait_playback_group(&handle, &mut playback_adapter, 4242, Duration::from_secs(3))?;
         // Возвращаемся на первый слайд после проверки operator authority,
         // чтобы проверить animation-step на известной позиции.
         match handle.submit(AppCommand::Show(ShowCommand::GoToSlide(1))) {
@@ -2507,7 +2508,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             ));
         }
         // Close A → Open B проходит через application lifecycle и handoff.
-        wait_playback_group(&handle, 4243, Duration::from_secs(3))?;
+        wait_playback_group(&handle, &mut playback_adapter, 4243, Duration::from_secs(3))?;
         // Позднее completion закрытого движка A не активирует его снова.
         let late_open = crate::application::playback::LocalEngineObservation {
             group_id: 4242,
@@ -2625,7 +2626,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("fallback Start: неожиданный ответ {other:?}")),
         }
-        wait_playback_group(&handle, 4244, Duration::from_secs(3))?;
+        wait_playback_group(&handle, &mut playback_adapter, 4244, Duration::from_secs(3))?;
         let fallback = handle.snapshot();
         let stale = fallback
             .show
@@ -2742,14 +2743,14 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 sequenced.show.group_id, sequenced.show.closing
             ));
         }
-        wait_playback_group(&handle, 4302, Duration::from_secs(3))?;
+        wait_playback_group(&handle, &mut playback_adapter, 4302, Duration::from_secs(3))?;
         match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("sequenced ForceFinish: {other:?}")),
         }
         // Самостоятельный показ без Fleet-группы идёт через тот же
         // PlaybackRuntime.
-        wait_playback_idle(&handle, Duration::from_secs(3))?;
+        wait_playback_idle(&handle, &mut playback_adapter, Duration::from_secs(3))?;
         match handle.submit(AppCommand::Playback(
             crate::application::playback::PlaybackCommand::OpenStandalone {
                 item_id: material_id,
@@ -2774,10 +2775,91 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("cancel queued standalone Open: {other:?}")),
         }
-        wait_playback_idle(&handle, Duration::from_secs(3))?;
+        wait_playback_idle(&handle, &mut playback_adapter, Duration::from_secs(3))?;
         let cancelled_open = handle.snapshot().show.playback_lifecycle.clone();
         if cancelled_open.phase == crate::application::playback::PlaybackPhase::Active {
             return Err("отменённый LocalOpen активировал материал".into());
+        }
+        if !matches!(
+            playback_adapter.last_close,
+            Some((_, crate::operator_runtime::CloseEffectOutcome::NeverCreated))
+        ) {
+            return Err(format!(
+                "Close отменённого Open не распознан как NeverCreated: {:?}",
+                playback_adapter.last_close
+            ));
+        }
+        // Terminal observations: промежуточные коалесцируются, terminal не
+        // вытесняется и при переполнении становится адресным Unconfirmed.
+        {
+            use crate::application::playback::{
+                EngineGeneration, EngineKind, LocalEngineObservation, PlaybackPhase,
+                PlaybackPosition,
+            };
+            let observation = |generation: u64, phase: PlaybackPhase, slide: u32| {
+                LocalEngineObservation {
+                    group_id: 9000,
+                    material_sha256: "d".repeat(64),
+                    generation: EngineGeneration(generation),
+                    kind: EngineKind::NativePowerPoint,
+                    phase,
+                    position: Some(PlaybackPosition {
+                        slide: Some(slide),
+                        click: Some(0),
+                        click_count: Some(2),
+                    }),
+                    authority_epoch: 1,
+                }
+            };
+            let mut queue = crate::operator_runtime::EngineObservationQueue::default();
+            for slide in 1..=8 {
+                queue.push(observation(1, PlaybackPhase::Active, slide));
+            }
+            if queue.intermediate_len() != 1 {
+                return Err(format!(
+                    "промежуточные observations не коалесцированы: {}",
+                    queue.intermediate_len()
+                ));
+            }
+            for slide in 1..=8 {
+                queue.push(observation(slide as u64 + 1, PlaybackPhase::Active, 1 + slide));
+            }
+            queue.push(observation(50, PlaybackPhase::Idle, 1));
+            for slide in 1..=8 {
+                queue.push(observation(slide as u64 + 60, PlaybackPhase::Active, slide));
+            }
+            let Some(first) = queue.pop_front() else {
+                return Err("terminal observation потерян в очереди".into());
+            };
+            if first.phase != PlaybackPhase::Idle || first.generation != EngineGeneration(50) {
+                return Err(format!(
+                    "terminal observation вытеснен промежуточным: phase={} gen={}",
+                    first.phase.label(),
+                    first.generation.0
+                ));
+            }
+            let mut queue = crate::operator_runtime::EngineObservationQueue::default();
+            for generation in 1..=24u64 {
+                queue.push(observation(generation, PlaybackPhase::Failed, 1));
+            }
+            if queue.terminal_len() > 16 {
+                return Err(format!(
+                    "terminal queue не ограничена: {}",
+                    queue.terminal_len()
+                ));
+            }
+            if queue.overflowed().2 == 0 {
+                return Err("переполнение terminal queue не отражено".into());
+            }
+            let overflow = queue.pop_front().ok_or_else(|| {
+                "явный адресный Unconfirmed не сформирован при переполнении".to_string()
+            })?;
+            if overflow.phase != PlaybackPhase::Unconfirmed {
+                return Err(format!(
+                    "вытесненный terminal не стал Unconfirmed: {}",
+                    overflow.phase.label()
+                ));
+            }
         }
         match handle.submit(AppCommand::Playback(
             crate::application::playback::PlaybackCommand::OpenStandalone {
@@ -2787,7 +2869,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("standalone Open after cancel: {other:?}")),
         }
-        wait_playback_group(&handle, 0, Duration::from_secs(3))?;
+        wait_playback_group(&handle, &mut playback_adapter, 0, Duration::from_secs(3))?;
         let standalone = handle.snapshot().show.playback_lifecycle.clone();
         if !standalone.standalone || standalone.phase != crate::application::playback::PlaybackPhase::Active {
             return Err(format!(
@@ -2796,6 +2878,12 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 standalone.standalone
             ));
         }
+        let standalone_identity = (
+            standalone.generation.0,
+            standalone.group_id,
+            standalone.material_sha256.clone(),
+            standalone.kind.ok_or_else(|| "standalone kind отсутствует".to_string())?,
+        );
         if matches!(
             standalone.kind,
             Some(
@@ -2814,16 +2902,14 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             }
             if !wait_until(Duration::from_secs(2), || {
                 let effects = handle.drain_platform_effects(16);
-                let _ = service_playback_effects(&handle, &effects);
-                handle
-                    .snapshot()
-                    .show
-                    .playback_lifecycle
-                    .last_effect_status
-                    .as_deref()
-                    == Some("local_step: dispatched")
+                let _ = service_playback_effects(&handle, &mut playback_adapter, &effects);
+                let lifecycle = handle.snapshot().show.playback_lifecycle.clone();
+                lifecycle.last_effect_status.as_deref() == Some("local_step: completed")
+                    && !lifecycle.error.as_deref().is_some_and(|error| {
+                        error.contains("локальный шаг не подтверждён")
+                    })
             }) {
-                return Err("standalone Step не дошёл до adapter completion".into());
+                return Err("standalone Step не получил terminal completion".into());
             }
         }
         match handle.submit(AppCommand::Playback(
@@ -2836,7 +2922,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         if !wait_until(Duration::from_secs(3), || {
             let effects = handle.drain_platform_effects(32);
-            let _ = service_playback_effects(&handle, &effects);
+            let _ = service_playback_effects(&handle, &mut playback_adapter, &effects);
             let snapshot = handle.snapshot();
             let lifecycle = snapshot.show.playback_lifecycle.clone();
             lifecycle.phase == crate::application::playback::PlaybackPhase::Idle
@@ -2845,6 +2931,25 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 && !lifecycle.standalone
         }) {
             return Err("standalone lifecycle не освободил движок".into());
+        }
+        // Close уже освобождённого ресурса и неизвестное состояние: обе
+        // классификации выполняет production ledger adapter'а.
+        {
+            use crate::operator_runtime::CloseEffectOutcome;
+            let (generation, group_id, sha, kind) = standalone_identity;
+            let repeated = playback_adapter.close(generation, group_id, &sha, kind, 0);
+            if repeated != CloseEffectOutcome::AlreadyReleased {
+                return Err(format!(
+                    "Close уже освобождённого ресурса классифицирован как {repeated:?}"
+                ));
+            }
+            let mut unknown = ProbePlaybackAdapter::default();
+            let outcome = unknown.close(5, group_id, &sha, kind, 7);
+            if outcome != CloseEffectOutcome::Unknown {
+                return Err(format!(
+                    "неизвестное состояние ресурса объявлено как {outcome:?}"
+                ));
+            }
         }
         // Оставляем активный playback до shutdown, чтобы проверить
         // неподтверждённое освобождение в ShutdownReport.
@@ -2856,7 +2961,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("standalone reopen before shutdown: {other:?}")),
         }
-        wait_playback_group(&handle, 0, Duration::from_secs(3))?;
+        wait_playback_group(&handle, &mut playback_adapter, 0, Duration::from_secs(3))?;
         let _ = handle.submit(AppCommand::Audio(
             crate::application::audio::AudioCommand::Add {
                 src: std::env::temp_dir().join(format!(
@@ -2964,16 +3069,23 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     if !report.playback.active_retired
         || !report.playback.unconfirmed
         || report.playback.last_error.is_none()
+        || report.playback.unconfirmed_retired == 0
+        || report.playback.confirmed_retired == 0
     {
         return Err(format!(
-            "ShutdownReport не отразил active/unconfirmed playback: retired={} pending={} closing={} effects={} confirmed={} error={:?}",
+            "ShutdownReport не отразил active/unconfirmed playback: retired={} pending={} closing={} effects={} confirmed={} unconfirmed={} unknown_sent={} error={:?}",
             report.playback.active_retired,
             report.playback.pending_open_cancelled,
             report.playback.closing_retired,
             report.playback.pending_effects_cancelled,
             report.playback.confirmed_retired,
+            report.playback.unconfirmed_retired,
+            report.playback.unknown_sent_operations,
             report.playback.last_error
         ));
+    }
+    if report.audio.release_confirmed {
+        return Err("AudioShutdownReport выдал stop posted за освобождение libmpv".into());
     }
     #[cfg(debug_assertions)]
     if report.cancelled_commands == 0 {
@@ -3201,9 +3313,88 @@ impl crate::application::show_dispatch::RasterDispatchPort for NoRaster {
 
 /// Имитатор платформенного adapter'а для application probe: завершает
 /// LocalOpen/LocalClose тем же ApplicationCommand маршрутом, каким это делает
-/// production GUI. Это не физический COM/WSS.
+/// production GUI. Классификация Close использует production
+/// `EngineResourceLedger`, а не повторяет исправляемую логику в probe.
+struct ProbePlaybackAdapter {
+    ledger: crate::operator_runtime::EngineResourceLedger,
+    current: Option<(u64, u64, String, MaterialKind)>,
+    closing: Option<(u64, u64, String, MaterialKind)>,
+    last_close: Option<(u64, crate::operator_runtime::CloseEffectOutcome)>,
+}
+
+impl Default for ProbePlaybackAdapter {
+    fn default() -> Self {
+        Self {
+            ledger: crate::operator_runtime::EngineResourceLedger::default(),
+            current: None,
+            closing: None,
+            last_close: None,
+        }
+    }
+}
+
+impl ProbePlaybackAdapter {
+    fn note_open_cancelled(&mut self, generation: u64, group_id: u64, sha: &str, kind: MaterialKind) {
+        self.ledger
+            .record_not_created(generation, group_id, sha, kind);
+    }
+
+    fn identity_matches(
+        identity: &Option<(u64, u64, String, MaterialKind)>,
+        generation: u64,
+        group_id: u64,
+        sha: &str,
+        kind: MaterialKind,
+    ) -> bool {
+        identity.as_ref().is_some_and(|(gen, group, current_sha, current_kind)| {
+            *gen == generation
+                && *group == group_id
+                && current_sha.eq_ignore_ascii_case(sha)
+                && *current_kind == kind
+        })
+    }
+
+    /// Выполнить адресный Close по production-правилу: существующий ресурс
+    /// закрывается и подтверждается внешним Idle, отсутствующий — только если
+    /// ledger доказывает, что он не создавался/уже освобождён.
+    fn close(
+        &mut self,
+        generation: u64,
+        group_id: u64,
+        sha: &str,
+        kind: MaterialKind,
+        current_generation: u64,
+    ) -> crate::operator_runtime::CloseEffectOutcome {
+        use crate::operator_runtime::CloseEffectOutcome;
+        let outcome = if let Some(identity) = self.closing.as_ref() {
+            if Self::identity_matches(&Some(identity.clone()), generation, group_id, sha, kind) {
+                CloseEffectOutcome::Started
+            } else if self.current.is_some()
+                && Self::identity_matches(&self.current, generation, group_id, sha, kind)
+            {
+                self.closing = self.current.take();
+                CloseEffectOutcome::Started
+            } else {
+                self.ledger
+                    .classify_absent(generation, group_id, sha, kind, current_generation)
+            }
+        } else if self.current.is_some()
+            && Self::identity_matches(&self.current, generation, group_id, sha, kind)
+        {
+            self.closing = self.current.take();
+            CloseEffectOutcome::Started
+        } else {
+            self.ledger
+                .classify_absent(generation, group_id, sha, kind, current_generation)
+        };
+        self.last_close = Some((generation, outcome));
+        outcome
+    }
+}
+
 fn service_playback_effects(
     handle: &ApplicationHandle,
+    adapter: &mut ProbePlaybackAdapter,
     effects: &[crate::application::effects::PlatformEffect],
 ) -> Result<usize, String> {
     use crate::application::effects::{EffectStatus, PlatformEffect, PlatformEffectResult};
@@ -3225,6 +3416,7 @@ fn service_playback_effects(
                 ..
             } => {
                 if handle.take_effect_cancelled(*id) {
+                    adapter.note_open_cancelled(*generation, *group_id, material_sha256, *kind);
                     let result = PlatformEffectResult {
                         id: *id,
                         generation: *generation,
@@ -3240,6 +3432,18 @@ fn service_playback_effects(
                     serviced += 1;
                     continue;
                 }
+                adapter.ledger.record_present(
+                    *generation,
+                    *group_id,
+                    material_sha256,
+                    *kind,
+                );
+                adapter.current = Some((
+                    *generation,
+                    *group_id,
+                    material_sha256.clone(),
+                    *kind,
+                ));
                 let result = PlatformEffectResult {
                     id: *id,
                     generation: *generation,
@@ -3284,17 +3488,31 @@ fn service_playback_effects(
                 generation,
                 ..
             } => {
-                let result = PlatformEffectResult {
+                let dispatched = PlatformEffectResult {
                     id: *id,
                     generation: *generation,
                     status: EffectStatus::Dispatched,
                     error: None,
                 };
                 if !matches!(
-                    handle.submit(AppCommand::Show(ShowCommand::EffectResult(result))),
+                    handle.submit(AppCommand::Show(ShowCommand::EffectResult(dispatched))),
                     CommandReply::Accepted { .. }
                 ) {
                     return Err("probe local control EffectResult rejected".into());
+                }
+                // Terminal приходит отдельным подтверждением adapter'а (COM
+                // request_id / видео Pos), а не из факта отправки.
+                let completed = PlatformEffectResult {
+                    id: *id,
+                    generation: *generation,
+                    status: EffectStatus::Completed,
+                    error: None,
+                };
+                if !matches!(
+                    handle.submit(AppCommand::Show(ShowCommand::EffectResult(completed))),
+                    CommandReply::Accepted { .. }
+                ) {
+                    return Err("probe local control terminal rejected".into());
                 }
                 serviced += 1;
             }
@@ -3306,11 +3524,40 @@ fn service_playback_effects(
                 kind,
                 ..
             } => {
+                use crate::operator_runtime::CloseEffectOutcome;
+                let current_generation = adapter
+                    .current
+                    .as_ref()
+                    .map(|(generation, _, _, _)| *generation)
+                    .or_else(|| {
+                        adapter
+                            .closing
+                            .as_ref()
+                            .map(|(generation, _, _, _)| *generation)
+                    })
+                    .unwrap_or(0);
+                let outcome = adapter.close(
+                    *generation,
+                    *group_id,
+                    material_sha256,
+                    *kind,
+                    current_generation,
+                );
+                let (status, error) = match outcome {
+                    CloseEffectOutcome::Started => (EffectStatus::Dispatched, None),
+                    CloseEffectOutcome::AlreadyReleased | CloseEffectOutcome::NeverCreated => {
+                        (EffectStatus::Completed, None)
+                    }
+                    CloseEffectOutcome::Unknown => (
+                        EffectStatus::Unconfirmed,
+                        Some("probe: состояние ресурса неизвестно".into()),
+                    ),
+                };
                 let result = PlatformEffectResult {
                     id: *id,
                     generation: *generation,
-                    status: EffectStatus::Dispatched,
-                    error: None,
+                    status,
+                    error,
                 };
                 if !matches!(
                     handle.submit(AppCommand::Show(ShowCommand::EffectResult(result))),
@@ -3318,20 +3565,47 @@ fn service_playback_effects(
                 ) {
                     return Err("probe LocalClose EffectResult rejected".into());
                 }
-                let authority_epoch = handle.snapshot().show.playback.authority_epoch;
-                let observation = crate::application::playback::release_observation(
-                    *group_id,
-                    material_sha256,
-                    EngineGeneration(*generation),
-                    *kind,
-                    PlaybackPhase::Idle,
-                    authority_epoch,
-                );
-                if !matches!(
-                    handle.submit(AppCommand::Show(ShowCommand::LocalEngine(observation))),
-                    CommandReply::Accepted { .. }
-                ) {
-                    return Err("probe LocalClose observation rejected".into());
+                if outcome == CloseEffectOutcome::Started {
+                    // Внешний ресурс подтверждает освобождение. Это имитация
+                    // платформенного события, а не вывод из отправки Close.
+                    if let Some(identity) = adapter.closing.take() {
+                        adapter.ledger.record_released(identity.0);
+                    }
+                    let authority_epoch = handle.snapshot().show.playback.authority_epoch;
+                    let observation = crate::application::playback::release_observation(
+                        *group_id,
+                        material_sha256,
+                        EngineGeneration(*generation),
+                        *kind,
+                        PlaybackPhase::Idle,
+                        authority_epoch,
+                    );
+                    if !matches!(
+                        handle.submit(AppCommand::Show(ShowCommand::LocalEngine(observation))),
+                        CommandReply::Accepted { .. }
+                    ) {
+                        return Err("probe LocalClose observation rejected".into());
+                    }
+                } else if outcome != CloseEffectOutcome::Unknown {
+                    // Гарантированно отсутствующий ресурс: адресный terminal
+                    // освобождения нужен runtime, даже если внешнего события
+                    // уже не будет.
+                    adapter.ledger.record_released(*generation);
+                    let authority_epoch = handle.snapshot().show.playback.authority_epoch;
+                    let observation = crate::application::playback::release_observation(
+                        *group_id,
+                        material_sha256,
+                        EngineGeneration(*generation),
+                        *kind,
+                        PlaybackPhase::Idle,
+                        authority_epoch,
+                    );
+                    if !matches!(
+                        handle.submit(AppCommand::Show(ShowCommand::LocalEngine(observation))),
+                        CommandReply::Accepted { .. }
+                    ) {
+                        return Err("probe released LocalClose observation rejected".into());
+                    }
                 }
                 serviced += 1;
             }
@@ -3343,6 +3617,7 @@ fn service_playback_effects(
 
 fn wait_playback_group(
     handle: &ApplicationHandle,
+    adapter: &mut ProbePlaybackAdapter,
     group_id: u64,
     timeout: Duration,
 ) -> Result<(), String> {
@@ -3350,7 +3625,7 @@ fn wait_playback_group(
     let deadline = Instant::now() + timeout;
     loop {
         let effects = handle.drain_platform_effects(32);
-        service_playback_effects(handle, &effects)?;
+        service_playback_effects(handle, adapter, &effects)?;
         let snapshot = handle.snapshot();
         let lifecycle = snapshot.show.playback_lifecycle.clone();
         if lifecycle.group_id == group_id
@@ -3381,13 +3656,14 @@ fn wait_playback_group(
 
 fn wait_playback_idle(
     handle: &ApplicationHandle,
+    adapter: &mut ProbePlaybackAdapter,
     timeout: Duration,
 ) -> Result<(), String> {
     use crate::application::playback::PlaybackPhase;
     let deadline = Instant::now() + timeout;
     loop {
         let effects = handle.drain_platform_effects(32);
-        service_playback_effects(handle, &effects)?;
+        service_playback_effects(handle, adapter, &effects)?;
         let lifecycle = handle.snapshot().show.playback_lifecycle.clone();
         if lifecycle.phase == PlaybackPhase::Idle
             && !lifecycle.pending_open

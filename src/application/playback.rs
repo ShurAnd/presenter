@@ -338,13 +338,24 @@ pub(crate) enum PlaybackNavAction {
     Previous,
 }
 
+/// Итог остановки локального playback. Поля намеренно разделяют
+/// подтверждённое освобождение и неизвестный результат: отправка Close или
+/// снятие lease не является доказательством освобождения COM/PDF/видео.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PlaybackShutdownReport {
     pub(crate) pending_open_cancelled: bool,
+    /// Active lease снят runtime'ом, но adapter не подтвердил освобождение.
     pub(crate) active_retired: bool,
+    /// Closing lease снят runtime'ом, но terminal release не подтверждён.
     pub(crate) closing_retired: bool,
     pub(crate) pending_effects_cancelled: usize,
+    /// Только подтверждённые Idle/Completed освобождения (не включает
+    /// активный/закрывающийся lease, снятый при shutdown).
     pub(crate) confirmed_retired: usize,
+    /// Active/closing lease и отправленные, но не подтверждённые операции.
+    pub(crate) unconfirmed_retired: usize,
+    /// Отправленные adapter'у эффекты, результат которых неизвестен.
+    pub(crate) unknown_sent_operations: usize,
     pub(crate) unconfirmed: bool,
     pub(crate) last_error: Option<String>,
 }

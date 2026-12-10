@@ -456,6 +456,7 @@ impl App {
     /// отдельной командой, а поздний/устаревший результат отбрасывается runtime.
     fn apply_platform_effects(&mut self) {
         use crate::application::effects::{EffectStatus, PlatformEffect};
+        use crate::operator_runtime::{CloseEffectOutcome, LocalControlOutcome};
 
         const MAX_EFFECT_RESULTS: usize = 64;
         let snapshot = self.application.snapshot();
@@ -498,11 +499,23 @@ impl App {
                     expires_at: _,
                 } => {
                     if self.application.take_effect_cancelled(id) {
+                        self.operator_runtime_note_open_not_created(
+                            generation,
+                            group_id,
+                            &material_sha256,
+                            kind,
+                        );
                         (
                             EffectStatus::Cancelled,
                             Some("local open effect отменён прикладным lifecycle".into()),
                         )
                     } else if shutting_down || now >= expires_at {
+                        self.operator_runtime_note_open_not_created(
+                            generation,
+                            group_id,
+                            &material_sha256,
+                            kind,
+                        );
                         (
                             EffectStatus::Cancelled,
                             Some("local open effect не исполнен: deadline/shutdown".into()),
@@ -564,10 +577,9 @@ impl App {
                                     crate::ppt::NavAction::Previous
                                 }
                             };
-                            self.operator_runtime_native_action(action)
+                            self.operator_runtime_native_action_tracked(action, Some(id))
                         } else {
-                            self.operator_runtime_standalone_nav(direction);
-                            true
+                            self.operator_runtime_standalone_nav_tracked(direction, Some(id))
                         };
                         if accepted {
                             (EffectStatus::Dispatched, None)
@@ -602,8 +614,17 @@ impl App {
                             Some("local video control относится к другому движку".into()),
                         )
                     } else {
-                        self.operator_runtime_video_control(control);
-                        (EffectStatus::Dispatched, None)
+                        match self.operator_runtime_video_control_tracked(control, Some(id)) {
+                            LocalControlOutcome::Pending => (EffectStatus::Dispatched, None),
+                            LocalControlOutcome::Completed => (EffectStatus::Completed, None),
+                            LocalControlOutcome::Failed(reason) => (EffectStatus::Failed, Some(reason)),
+                            LocalControlOutcome::Unconfirmed(reason) => {
+                                (EffectStatus::Unconfirmed, Some(reason))
+                            }
+                            LocalControlOutcome::NotApplicable(reason) => {
+                                (EffectStatus::Cancelled, Some(reason))
+                            }
+                        }
                     }
                 }
                 PlatformEffect::LocalClose {
@@ -616,14 +637,36 @@ impl App {
                 } => {
                     // Адресное освобождение ресурса выполняется даже при
                     // shutdown/смене поколения Controller.
-                    self.operator_runtime_close_effect(
+                    let outcome = self.operator_runtime_close_effect(
                         generation,
                         group_id,
                         &material_sha256,
                         kind,
                         &reason,
                     );
-                    (EffectStatus::Dispatched, None)
+                    match outcome {
+                        CloseEffectOutcome::Started => (EffectStatus::Dispatched, None),
+                        CloseEffectOutcome::AlreadyReleased | CloseEffectOutcome::NeverCreated => {
+                            // Ресурса этого поколения гарантированно нет:
+                            // адресный terminal позволит runtime освободить
+                            // closing без ожидания чужого Idle.
+                            self.operator_runtime_queue_release_terminal(
+                                group_id,
+                                &material_sha256,
+                                generation,
+                                kind,
+                                crate::application::playback::PlaybackPhase::Idle,
+                            );
+                            (EffectStatus::Completed, None)
+                        }
+                        CloseEffectOutcome::Unknown => (
+                            EffectStatus::Unconfirmed,
+                            Some(
+                                "состояние локального ресурса неизвестно: освобождение не подтверждено"
+                                    .into(),
+                            ),
+                        ),
+                    }
                 }
                 // Close относится к конкретной группе и обязан освободить её
                 // локальный ресурс даже после смены поколения или появления
