@@ -22,7 +22,7 @@ pub(crate) struct PrepTask {
     pub item_id: u64,
     pub sha256: String,
     pub size: u64,
-    pub kind: crate::material::MaterialKind,
+    pub kind: crate::core::material::MaterialKind,
     #[allow(dead_code)]
     pub name: String,
     pub path: PathBuf,
@@ -197,8 +197,8 @@ impl ThumbnailPrep {
 /// Только PPTX-подготовка использует общий COM-мост и конфликтует с активным
 /// локальным/операторским PowerPoint. PDF/video/image имеют отдельные worker
 /// и могут готовиться при показе.
-fn thumbnail_prep_requires_ppt_com(kind: crate::material::MaterialKind) -> bool {
-    kind == crate::material::MaterialKind::PowerPoint
+fn thumbnail_prep_requires_ppt_com(kind: crate::core::material::MaterialKind) -> bool {
+    kind == crate::core::material::MaterialKind::PowerPoint
 }
 
 fn thumbnail_prep_available_index(
@@ -211,13 +211,13 @@ fn thumbnail_prep_available_index(
 }
 
 impl App {
-    fn thumbnail_kind_name(kind: crate::material::MaterialKind) -> &'static str {
+    fn thumbnail_kind_name(kind: crate::core::material::MaterialKind) -> &'static str {
         match kind {
-            crate::material::MaterialKind::PowerPoint => "pptx",
-            crate::material::MaterialKind::Pdf => "pdf",
-            crate::material::MaterialKind::Video => "video",
-            crate::material::MaterialKind::Image => "image",
-            crate::material::MaterialKind::Audio => "audio",
+            crate::core::material::MaterialKind::PowerPoint => "pptx",
+            crate::core::material::MaterialKind::Pdf => "pdf",
+            crate::core::material::MaterialKind::Video => "video",
+            crate::core::material::MaterialKind::Image => "image",
+            crate::core::material::MaterialKind::Audio => "audio",
         }
     }
 
@@ -286,8 +286,8 @@ impl App {
                     .request(&mut self.preview_worker, item_id, &path);
                 continue;
             };
-            let kind = crate::material::MaterialKind::from_name(&name)
-                .or_else(|| crate::material::MaterialKind::from_path(&path));
+            let kind = crate::core::material::MaterialKind::from_name(&name)
+                .or_else(|| crate::core::material::MaterialKind::from_path(&path));
             let Some(kind) = kind else { continue };
             self.thumb_prep
                 .known
@@ -493,11 +493,11 @@ impl App {
             return;
         };
         match task.kind {
-            crate::material::MaterialKind::PowerPoint => self.thumbnail_prep_start_ppt(task, cache),
-            crate::material::MaterialKind::Pdf => self.thumbnail_prep_start_pdf(task, cache),
-            crate::material::MaterialKind::Video => self.thumbnail_prep_start_video(task, cache),
-            crate::material::MaterialKind::Image => self.thumbnail_prep_start_image(task, cache),
-            crate::material::MaterialKind::Audio => {}
+            crate::core::material::MaterialKind::PowerPoint => self.thumbnail_prep_start_ppt(task, cache),
+            crate::core::material::MaterialKind::Pdf => self.thumbnail_prep_start_pdf(task, cache),
+            crate::core::material::MaterialKind::Video => self.thumbnail_prep_start_video(task, cache),
+            crate::core::material::MaterialKind::Image => self.thumbnail_prep_start_image(task, cache),
+            crate::core::material::MaterialKind::Audio => {}
         }
     }
 
@@ -1679,14 +1679,14 @@ impl App {
             .items
             .iter()
             .filter_map(|item| {
-                let kind = crate::material::MaterialKind::from_name(&item.name)
-                    .or_else(|| crate::material::MaterialKind::from_path(&item.src))?;
+                let kind = crate::core::material::MaterialKind::from_name(&item.name)
+                    .or_else(|| crate::core::material::MaterialKind::from_path(&item.src))?;
                 matches!(
                     kind,
-                    crate::material::MaterialKind::PowerPoint
-                        | crate::material::MaterialKind::Pdf
-                        | crate::material::MaterialKind::Video
-                        | crate::material::MaterialKind::Image
+                    crate::core::material::MaterialKind::PowerPoint
+                        | crate::core::material::MaterialKind::Pdf
+                        | crate::core::material::MaterialKind::Video
+                        | crate::core::material::MaterialKind::Image
                 )
                 .then(|| (item.id, item.src.clone()))
             })
@@ -1861,14 +1861,14 @@ mod tests {
 
     #[test]
     fn only_pptx_background_preparation_needs_ppt_com() {
-        use crate::material::MaterialKind;
+        use crate::core::material::MaterialKind;
         assert!(thumbnail_prep_requires_ppt_com(MaterialKind::PowerPoint));
         for kind in [MaterialKind::Pdf, MaterialKind::Video, MaterialKind::Image, MaterialKind::Audio] {
             assert!(!thumbnail_prep_requires_ppt_com(kind), "{kind:?}");
         }
     }
 
-    fn prep_task(id: u64, kind: crate::material::MaterialKind) -> PrepTask {
+    fn prep_task(id: u64, kind: crate::core::material::MaterialKind) -> PrepTask {
         PrepTask {
             item_id: id,
             sha256: format!("{id:064x}"),
@@ -1882,7 +1882,7 @@ mod tests {
 
     #[test]
     fn blocked_pptx_does_not_stop_later_safe_preparation() {
-        use crate::material::MaterialKind;
+        use crate::core::material::MaterialKind;
         let mut queue = std::collections::VecDeque::from([
             prep_task(1, MaterialKind::PowerPoint),
             prep_task(2, MaterialKind::Pdf),
@@ -1995,7 +1995,7 @@ mod tests {
         let orphan_path = write_thumbnail(&orphan, 1);
         let source_dir = std::env::temp_dir()
             .join("presentator-tests")
-            .join(format!("prep-startup-{}", crate::net::unique_prefix()));
+            .join(format!("prep-startup-{}", crate::network::net::unique_prefix()));
         std::fs::create_dir_all(&source_dir).unwrap();
         let source = source_dir.join("deck.pptx");
         std::fs::write(&source, b"pptx").unwrap();
@@ -2021,7 +2021,7 @@ mod tests {
         let orphan_path = write_thumbnail(&orphan, 1);
         let source_dir = std::env::temp_dir()
             .join("presentator-tests")
-            .join(format!("prep-unresolved-{}", crate::net::unique_prefix()));
+            .join(format!("prep-unresolved-{}", crate::network::net::unique_prefix()));
         std::fs::create_dir_all(&source_dir).unwrap();
         let source = source_dir.join("deck.pptx");
         std::fs::write(&source, b"pptx").unwrap();
@@ -2045,7 +2045,7 @@ mod tests {
         let sha = "f".repeat(64);
         let store_dir = std::env::temp_dir()
             .join("presentator-tests")
-            .join(format!("prep-partial-{}", crate::net::unique_prefix()));
+            .join(format!("prep-partial-{}", crate::network::net::unique_prefix()));
         let store = crate::thumbnails::ThumbnailStore::open_at(&store_dir).unwrap();
         let mut manifest = ThumbnailManifest::new(
             &sha,
@@ -2120,7 +2120,7 @@ mod tests {
 
         let source_dir = std::env::temp_dir()
             .join("presentator-tests")
-            .join(format!("prep-late-{}", crate::net::unique_prefix()));
+            .join(format!("prep-late-{}", crate::network::net::unique_prefix()));
         std::fs::create_dir_all(&source_dir).unwrap();
         let source = source_dir.join("deck.pptx");
         std::fs::write(&source, b"pptx").unwrap();

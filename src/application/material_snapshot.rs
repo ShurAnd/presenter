@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::fleet::protocol::FileMeta;
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreparationStatus {

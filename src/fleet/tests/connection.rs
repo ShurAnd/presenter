@@ -573,7 +573,7 @@ fn stage642_video_fleet_smoke() {
     let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/3.0/video_10s.mp4");
     assert!(fixture.is_file());
-    let root = std::env::temp_dir().join(format!("presentator_stage642_{}", crate::net::unique_prefix()));
+    let root = std::env::temp_dir().join(format!("presentator_stage642_{}", crate::network::net::unique_prefix()));
     std::fs::create_dir_all(&root).unwrap();
     let source_sha = sha256_file_cancellable(&fixture, &AtomicBool::new(false)).unwrap();
     let source_size = std::fs::metadata(&fixture).unwrap().len();
@@ -770,7 +770,7 @@ fn stage7_img2_native_raster_fleet_smoke() {
     assert!(fixture.is_file());
     let root = std::env::temp_dir().join(format!(
         "presentator_stage7_img2_{}",
-        crate::net::unique_prefix()
+        crate::network::net::unique_prefix()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let source_sha = sha256_file_cancellable(&fixture, &AtomicBool::new(false)).unwrap();

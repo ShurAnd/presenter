@@ -8,7 +8,7 @@
 
 use std::time::Instant;
 
-use crate::material::{DisplayMode, MaterialKind, ShowPosition};
+use crate::core::material::{DisplayMode, MaterialKind, ShowPosition};
 
 /// Engine family used by the current material. It deliberately contains no
 /// HWND, COM interface, texture or buffer.
@@ -390,7 +390,7 @@ pub(crate) fn release_observation(
         group_id,
         material_sha256: material_sha256.to_ascii_lowercase(),
         generation,
-        kind: EngineKind::from_material(Some(kind), crate::material::DisplayMode::Native),
+        kind: EngineKind::from_material(Some(kind), crate::core::material::DisplayMode::Native),
         phase,
         position: None,
         authority_epoch,

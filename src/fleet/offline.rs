@@ -11,7 +11,7 @@ use super::raster::RasterSlideMetadata;
 use super::transfer::{
     self, sha256_file_cancellable, SharedCache, MAX_CACHE_BYTES, MAX_FILE_BYTES,
 };
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1484,7 +1484,7 @@ mod tests {
     fn scratch(tag: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "presentator_offline_{tag}_{}",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::create_dir_all(&path).unwrap();
         path

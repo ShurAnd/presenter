@@ -12,7 +12,7 @@ use crate::fleet::recovery::{
     now_unix_ms, SavedActiveShow, SavedMaterial, SavedParticipant, SavedPhase, STATE_VERSION,
 };
 use crate::fleet::AppMode;
-use crate::material::{DisplayMode, MaterialKind};
+use crate::core::material::{DisplayMode, MaterialKind};
 
 use super::commands::{
     AppCommand, CommandReply, FleetCommand, RecoveryCommand, ShowCommand,
@@ -253,8 +253,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     // Start/Next/Previous/GoTo и read-only snapshot.
     {
         use crate::fleet::protocol::FileMeta;
-        use crate::material::DisplayMode;
-        use crate::show_coordinator::ParticipantSeed;
+        use crate::core::material::DisplayMode;
+        use crate::application::show_coordinator::ParticipantSeed;
         use std::collections::BTreeMap;
 
         let mut show = crate::application::show::ShowService::default();
@@ -426,35 +426,35 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 .collect(),
         };
         let commands = vec![
-            crate::show_coordinator::ShowCommand {
+            crate::application::show_coordinator::ShowCommand {
                 agent_id: "show-a".into(),
                 session_id: 1,
                 show_id: 11,
                 operation_id: 101,
-                position: crate::material::ShowPosition::Indexed(3),
+                position: crate::core::material::ShowPosition::Indexed(3),
                 click_index: None,
                 absolute_click: false,
             },
-            crate::show_coordinator::ShowCommand {
+            crate::application::show_coordinator::ShowCommand {
                 agent_id: "show-b".into(),
                 session_id: 2,
                 show_id: 12,
                 operation_id: 102,
-                position: crate::material::ShowPosition::Indexed(3),
+                position: crate::core::material::ShowPosition::Indexed(3),
                 click_index: None,
                 absolute_click: false,
             },
-            crate::show_coordinator::ShowCommand {
+            crate::application::show_coordinator::ShowCommand {
                 agent_id: "show-a".into(),
                 session_id: 99,
                 show_id: 11,
                 operation_id: 103,
-                position: crate::material::ShowPosition::Indexed(4),
+                position: crate::core::material::ShowPosition::Indexed(4),
                 click_index: None,
                 absolute_click: false,
             },
         ];
-        let media = vec![crate::show_coordinator::MediaGroupCommand {
+        let media = vec![crate::application::show_coordinator::MediaGroupCommand {
             agent_id: "show-a".into(),
             session_id: 1,
             show_id: 11,
@@ -464,14 +464,14 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             shape_id: 7,
             control: crate::fleet::protocol::MediaControl::Play,
         }];
-        let native = vec![crate::show_coordinator::NativeActionCommand {
+        let native = vec![crate::application::show_coordinator::NativeActionCommand {
             agent_id: "show-a".into(),
             session_id: 1,
             show_id: 11,
             operation_id: 202,
             action: crate::fleet::protocol::NativeAction::Next,
         }];
-        let video = vec![crate::show_coordinator::VideoGroupCommand {
+        let video = vec![crate::application::show_coordinator::VideoGroupCommand {
             agent_id: "show-b".into(),
             session_id: 2,
             show_id: 12,
@@ -1352,7 +1352,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         };
         use crate::application::preview::{PreviewCommand, PreviewMode, PreviewService};
         use crate::application::show::ShowSnapshot;
-        use crate::material::ShowPosition;
+        use crate::core::material::ShowPosition;
         use std::sync::Arc;
 
         let view = |id: u64, kind: MaterialKind, sha: &str, pages: usize| MaterialView {
@@ -1544,7 +1544,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     // классифицируются как no_connection и не объявляются исполненными.
     {
         let seeds = vec![
-            crate::show_coordinator::ParticipantSeed {
+            crate::application::show_coordinator::ParticipantSeed {
                 agent_id: "runtime-a".into(),
                 session_id: 11,
                 show_id: 1011,
@@ -1553,7 +1553,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 raster_show: false,
                 chairman_ack: true,
             },
-            crate::show_coordinator::ParticipantSeed {
+            crate::application::show_coordinator::ParticipantSeed {
                 agent_id: "runtime-b".into(),
                 session_id: 12,
                 show_id: 1012,
@@ -1747,7 +1747,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         // Видео в том же production runtime: durable recovery не должно
         // содержать slide position/single/total.
         let video_seeds = vec![
-            crate::show_coordinator::ParticipantSeed {
+            crate::application::show_coordinator::ParticipantSeed {
                 agent_id: "video-a".into(),
                 session_id: 21,
                 show_id: 2021,
@@ -1756,7 +1756,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 raster_show: false,
                 chairman_ack: false,
             },
-            crate::show_coordinator::ParticipantSeed {
+            crate::application::show_coordinator::ParticipantSeed {
                 agent_id: "video-b".into(),
                 session_id: 22,
                 show_id: 2022,
@@ -1881,7 +1881,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .cloned()
             .ok_or_else(|| "video StartShow не оставил активную группу".to_string())?;
         if video_active.kind != Some(MaterialKind::Video)
-            || video_active.target_slide != crate::material::ShowPosition::NotApplicable
+            || video_active.target_slide != crate::core::material::ShowPosition::NotApplicable
             || video_active.total_slides.is_some()
         {
             return Err(format!(
@@ -2006,7 +2006,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         let recovery: SavedActiveShow = serde_json::from_str(&recovery_text)
             .map_err(|error| format!("video recovery JSON: {error}"))?;
         if recovery.material.kind != MaterialKind::Video
-            || recovery.show_position() != crate::material::ShowPosition::NotApplicable
+            || recovery.show_position() != crate::core::material::ShowPosition::NotApplicable
             || recovery.single
             || recovery.total.is_some()
             || recovery.position.is_some()
@@ -2148,7 +2148,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     participant.phase
                         == crate::fleet::protocol::PresentationPhase::Shown
                         && participant.current_position
-                            == Some(crate::material::ShowPosition::Indexed(1))
+                            == Some(crate::core::material::ShowPosition::Indexed(1))
                 })
             })
         }) {
@@ -2527,7 +2527,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         let mut alternating = 0usize;
         while handle.snapshot().show.playback.pending.len()
-            < crate::show_coordinator::MAX_NATIVE_ACTIONS
+            < crate::application::show_coordinator::MAX_NATIVE_ACTIONS
         {
             let action = if alternating % 2 == 0 {
                 crate::fleet::protocol::NativeAction::Previous
@@ -2539,13 +2539,13 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 other => return Err(format!("alternating NativeAction: {other:?}")),
             }
             alternating += 1;
-            if alternating > crate::show_coordinator::MAX_NATIVE_ACTIONS {
+            if alternating > crate::application::show_coordinator::MAX_NATIVE_ACTIONS {
                 return Err("не удалось заполнить ограниченную NativeAction-очередь".into());
             }
         }
         let full = handle.snapshot().show.playback.clone();
-        if full.pending.len() != crate::show_coordinator::MAX_NATIVE_ACTIONS
-            || full.pending_capacity != crate::show_coordinator::MAX_NATIVE_ACTIONS
+        if full.pending.len() != crate::application::show_coordinator::MAX_NATIVE_ACTIONS
+            || full.pending_capacity != crate::application::show_coordinator::MAX_NATIVE_ACTIONS
         {
             return Err(format!(
                 "NativeAction capacity не совпала: pending={} capacity={}",
@@ -2600,7 +2600,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if !wait_until(Duration::from_secs(2), || {
             let snapshot = handle.snapshot();
             snapshot.show.playback.pending.len()
-                == crate::show_coordinator::MAX_NATIVE_ACTIONS - 1
+                == crate::application::show_coordinator::MAX_NATIVE_ACTIONS - 1
                 && snapshot.show.playback.desired.slide == Some(3)
         }) {
             return Err("out-of-order completion изменил очередь или desired".into());
@@ -2615,7 +2615,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if !wait_until(Duration::from_secs(2), || {
             let snapshot = handle.snapshot();
             snapshot.show.playback.pending.len()
-                == crate::show_coordinator::MAX_NATIVE_ACTIONS - 1
+                == crate::application::show_coordinator::MAX_NATIVE_ACTIONS - 1
                 && snapshot.show.playback.desired.slide == Some(3)
         }) {
             return Err("duplicate completion повторно изменил состояние".into());
@@ -2756,7 +2756,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         handle.fleet_wake().wake();
         if !wait_until(Duration::from_secs(3), || {
             handle.snapshot().show.control_source
-                == crate::show_coordinator::ControlSource::Chairman("runtime-a".into())
+                == crate::application::show_coordinator::ControlSource::Chairman("runtime-a".into())
         }) {
             return Err(format!(
                 "chairman authority не активировалась: transfer={:?}",
@@ -2780,7 +2780,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         if !wait_until(Duration::from_secs(1), || {
             handle.snapshot().show.control_source
-                == crate::show_coordinator::ControlSource::Operator
+                == crate::application::show_coordinator::ControlSource::Operator
         }) {
             return Err(format!(
                 "возврат управления оператору не произошёл: {:?}",
@@ -2807,7 +2807,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         handle.fleet_wake().wake();
         if !wait_until(Duration::from_secs(1), || {
             let snapshot = handle.snapshot();
-            snapshot.show.control_source == crate::show_coordinator::ControlSource::Operator
+            snapshot.show.control_source == crate::application::show_coordinator::ControlSource::Operator
                 && snapshot.show.playback.desired.slide == Some(3)
         }) {
             return Err("запоздалое действие старого chairman изменило цель".into());
@@ -3029,7 +3029,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             return Err("fallback agents не попали в registry".into());
         }
         let fallback_seeds = vec![
-            crate::show_coordinator::ParticipantSeed {
+            crate::application::show_coordinator::ParticipantSeed {
                 agent_id: "runtime-stale".into(),
                 session_id: 13,
                 show_id: 3013,
@@ -3038,7 +3038,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 raster_show: false,
                 chairman_ack: true,
             },
-            crate::show_coordinator::ParticipantSeed {
+            crate::application::show_coordinator::ParticipantSeed {
                 agent_id: "runtime-legacy".into(),
                 session_id: 14,
                 show_id: 3014,
@@ -3047,7 +3047,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 raster_show: false,
                 chairman_ack: true,
             },
-            crate::show_coordinator::ParticipantSeed {
+            crate::application::show_coordinator::ParticipantSeed {
                 agent_id: "runtime-raster".into(),
                 session_id: 15,
                 show_id: 3015,
@@ -3138,7 +3138,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         ]);
         let sequence_seeds = |base: u64| {
             vec![
-                crate::show_coordinator::ParticipantSeed {
+                crate::application::show_coordinator::ParticipantSeed {
                     agent_id: "sequence-a".into(),
                     session_id: base,
                     show_id: base + 1000,
@@ -3147,7 +3147,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     raster_show: false,
                     chairman_ack: false,
                 },
-                crate::show_coordinator::ParticipantSeed {
+                crate::application::show_coordinator::ParticipantSeed {
                     agent_id: "sequence-b".into(),
                     session_id: base + 1,
                     show_id: base + 1001,
@@ -3348,9 +3348,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if matches!(
             standalone.kind,
             Some(
-                crate::material::MaterialKind::PowerPoint
-                    | crate::material::MaterialKind::Pdf
-                    | crate::material::MaterialKind::Image
+                crate::core::material::MaterialKind::PowerPoint
+                    | crate::core::material::MaterialKind::Pdf
+                    | crate::core::material::MaterialKind::Image
             )
         ) {
             match handle.submit(AppCommand::Playback(
@@ -4233,7 +4233,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     }
     if report.audio.tracks == 0
         || !report.audio.stop_posted
-        || report.audio.state != crate::net::AudioState::Stopped
+        || report.audio.state != crate::network::net::AudioState::Stopped
         || report.audio.message.is_some()
     {
         return Err(format!(
@@ -4485,9 +4485,9 @@ fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
 
     // Background / Clock / Timer и зафиксированный selected scope.
     for (kind, screen) in [
-        (SceneKind::Background, crate::net::Screen::Background),
-        (SceneKind::Clock, crate::net::Screen::Clock),
-        (SceneKind::Timer, crate::net::Screen::Timer),
+        (SceneKind::Background, crate::network::net::Screen::Background),
+        (SceneKind::Clock, crate::network::net::Screen::Clock),
+        (SceneKind::Timer, crate::network::net::Screen::Timer),
     ] {
         scene_submit(handle, SceneCommand::Show { kind })?;
         let snap = handle.snapshot().scene.clone();
@@ -5559,7 +5559,7 @@ impl crate::application::show_dispatch::FleetCommandSink for RecordingSink {
         operation_id: u64,
         show_id: u64,
         _file: &crate::fleet::protocol::FileMeta,
-        _display_mode: crate::material::DisplayMode,
+        _display_mode: crate::core::material::DisplayMode,
         _slide: Option<u32>,
         _total_slides: Option<u32>,
     ) -> Result<(), String> {

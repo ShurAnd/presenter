@@ -1,6 +1,6 @@
 //! Настройки программы и список сохранённых серверов.
 
-use super::*;
+use crate::*;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]

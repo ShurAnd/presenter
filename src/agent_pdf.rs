@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn corrupt_pdf_is_an_error_and_release_is_still_confirmed() {
-        let path = std::env::temp_dir().join(format!("presentator_bad_{}.pdf", crate::net::unique_prefix()));
+        let path = std::env::temp_dir().join(format!("presentator_bad_{}.pdf", crate::network::net::unique_prefix()));
         std::fs::write(&path, b"%PDF broken").unwrap();
         let ctx = egui::Context::default();
         let mut runtime = PdfRuntime::with_engine(8, path.clone(), "hayro").unwrap();

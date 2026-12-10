@@ -344,7 +344,7 @@ pub struct PreviewStats {
 /// Путь дискового кэша текущего профиля. Он отделён от кэша материалов
 /// Agent (`cache/objects`, `cache/incoming`).
 pub fn cache_dir_for_profile() -> PathBuf {
-    crate::profile::data_dir().join(CACHE_DIR)
+    crate::storage::profile::data_dir().join(CACHE_DIR)
 }
 
 /// Ограниченный дисковый кэш изображений предпросмотра.
@@ -937,8 +937,8 @@ impl PreviewEngine {
 
     fn material_is_image(&self) -> bool {
         self.material.as_ref().is_some_and(|material| {
-            crate::material::MaterialKind::from_name(&material.name)
-                == Some(crate::material::MaterialKind::Image)
+            crate::core::material::MaterialKind::from_name(&material.name)
+                == Some(crate::core::material::MaterialKind::Image)
         })
     }
 
@@ -1069,8 +1069,8 @@ impl PreviewEngine {
             return None;
         }
         if self.material.as_ref().is_none_or(|material| {
-            crate::material::MaterialKind::from_name(&material.name)
-                != Some(crate::material::MaterialKind::PowerPoint)
+            crate::core::material::MaterialKind::from_name(&material.name)
+                != Some(crate::core::material::MaterialKind::PowerPoint)
         }) {
             return None;
         }
@@ -1177,9 +1177,9 @@ impl PreviewEngine {
             path,
         });
         self.target_slide = 1;
-        let image = crate::material::MaterialKind::from_name(
+        let image = crate::core::material::MaterialKind::from_name(
             &self.material.as_ref().map(|material| material.name.clone()).unwrap_or_default(),
-        ) == Some(crate::material::MaterialKind::Image);
+        ) == Some(crate::core::material::MaterialKind::Image);
         self.total_slides = image.then_some(1);
         self.aspect = None;
         // Для изображения COM-документ не нужен и не должен задерживать
@@ -2385,8 +2385,8 @@ impl PreviewEngine {
             return actions;
         };
         let image_without_com = self.material.as_ref().is_some_and(|material| {
-            crate::material::MaterialKind::from_name(&material.name)
-                == Some(crate::material::MaterialKind::Image)
+            crate::core::material::MaterialKind::from_name(&material.name)
+                == Some(crate::core::material::MaterialKind::Image)
         });
         if self.defer_optional_exports
             && !image_without_com
@@ -2456,8 +2456,8 @@ impl PreviewEngine {
             .material
             .as_ref()
             .filter(|material| {
-                crate::material::MaterialKind::from_name(&material.name)
-                    == Some(crate::material::MaterialKind::Image)
+                crate::core::material::MaterialKind::from_name(&material.name)
+                    == Some(crate::core::material::MaterialKind::Image)
             })
             .map(|material| material.path.clone())
         {

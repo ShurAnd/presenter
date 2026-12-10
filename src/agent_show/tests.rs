@@ -93,8 +93,8 @@ use super::*;
         }
     }
 
-    fn five_rapid_next_commands() -> Vec<crate::show_coordinator::SlideCommand> {
-        use crate::show_coordinator::{ParticipantSeed, ShowCoordinator};
+    fn five_rapid_next_commands() -> Vec<crate::application::show_coordinator::SlideCommand> {
+        use crate::application::show_coordinator::{ParticipantSeed, ShowCoordinator};
         let material = file("a.pptx", 'a');
         let mut coordinator = ShowCoordinator::default();
         coordinator.start(

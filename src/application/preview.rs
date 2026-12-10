@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 
 use super::material_snapshot::MaterialSnapshot;
 use super::playback::PlaybackLifecycleSnapshot;

@@ -195,13 +195,13 @@ fn presentation_arrows_route_group_first_and_one_press_one_step() {
     assert!(press_presentation_arrow(&mut group, egui::Key::ArrowRight));
     assert_eq!(
         group.show.active().unwrap().target_slide,
-        crate::material::ShowPosition::Indexed(2),
+        crate::core::material::ShowPosition::Indexed(2),
         "одно нажатие — один шаг группы"
     );
     assert!(press_presentation_arrow(&mut group, egui::Key::ArrowLeft));
     assert_eq!(
         group.show.active().unwrap().target_slide,
-        crate::material::ShowPosition::Indexed(1)
+        crate::core::material::ShowPosition::Indexed(1)
     );
 
     let mut local = test_app();

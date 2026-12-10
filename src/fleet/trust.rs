@@ -527,8 +527,8 @@ impl SecurityStore {
             // загрузки: ошибка записи не должна оставлять скрытое расхождение.
             let text = serde_json::to_string_pretty(&file)
                 .map_err(|e| format!("реестр доверия не сериализован: {e}"))?;
-            let _lock = crate::lockfile::FileLock::acquire(path)?;
-            crate::config::write_atomic(path, &text)
+            let _lock = crate::storage::lockfile::FileLock::acquire(path)?;
+            crate::storage::config::write_atomic(path, &text)
                 .map_err(|e| format!("не удалось сохранить миграцию реестра: {e}"))?;
             jlog!("[FleetTrust] Удалено аннулированных приглашений при миграции: {removed_revoked}");
         }
@@ -548,11 +548,11 @@ impl SecurityStore {
     /// восстановлении повреждённой идентичности вместе с новым ControllerId.
     pub fn create_empty(path: &Path, controller_id: &str) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&TrustFile::new(controller_id)).map_err(|e| e.to_string())?;
-        let _lock = crate::lockfile::FileLock::acquire(path)?;
+        let _lock = crate::storage::lockfile::FileLock::acquire(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        crate::config::write_atomic(path, &text).map_err(|e| e.to_string())
+        crate::storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
     }
 
     #[cfg(test)]
@@ -596,11 +596,11 @@ impl SecurityStore {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(&inner.file).map_err(|e| e.to_string())?;
-        let _lock = crate::lockfile::FileLock::acquire(&self.path)?;
+        let _lock = crate::storage::lockfile::FileLock::acquire(&self.path)?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        crate::config::write_atomic(&self.path, &text).map_err(|e| e.to_string())
+        crate::storage::config::write_atomic(&self.path, &text).map_err(|e| e.to_string())
     }
 
     /// Подготовить, сохранить и только затем опубликовать новое состояние.

@@ -2680,9 +2680,9 @@ fn capabilities() -> AgentCapabilities {
         native_action: true,
         scene_control: true,
         remote_show_materials: vec![
-            crate::material::MaterialKind::PowerPoint,
-            crate::material::MaterialKind::Pdf,
-            crate::material::MaterialKind::Image,
+            crate::core::material::MaterialKind::PowerPoint,
+            crate::core::material::MaterialKind::Pdf,
+            crate::core::material::MaterialKind::Image,
         ],
     }
 }
@@ -2728,13 +2728,13 @@ mod tests {
     #[test]
     fn image_capability_does_not_depend_on_powerpoint() {
         let current = capabilities();
-        assert!(current.supports_remote_show(crate::material::MaterialKind::Image));
+        assert!(current.supports_remote_show(crate::core::material::MaterialKind::Image));
         let without_powerpoint = AgentCapabilities {
             powerpoint: Capability::Unavailable,
             ..current
         };
-        assert!(without_powerpoint.supports_remote_show(crate::material::MaterialKind::Image));
-        assert!(!without_powerpoint.supports_remote_show(crate::material::MaterialKind::PowerPoint));
+        assert!(without_powerpoint.supports_remote_show(crate::core::material::MaterialKind::Image));
+        assert!(!without_powerpoint.supports_remote_show(crate::core::material::MaterialKind::PowerPoint));
     }
 
     #[test]

@@ -61,7 +61,7 @@ fn stage87_native_ppt_repeated_open_close_releases_document() {
     impl Drop for Temp {
         fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
     }
-    let mut path = std::env::temp_dir().join(format!("presentator_stage87_{}.pptx", crate::net::unique_prefix()));
+    let mut path = std::env::temp_dir().join(format!("presentator_stage87_{}.pptx", crate::network::net::unique_prefix()));
     std::fs::copy(fixture, &path).unwrap();
     let mut cleanup = Temp(path.clone());
     let (tx, rx) = mpsc::channel();
@@ -76,7 +76,7 @@ fn stage87_native_ppt_repeated_open_close_releases_document() {
             await_event(&rx, sid, "Ready before Close", |event| matches!(event, PptEvent::Ready(3, hwnd) if *hwnd != 0));
         }
         stage87_close(&host, &rx, sid);
-        let next = path.with_file_name(format!("presentator_stage87_next_{}.pptx", crate::net::unique_prefix()));
+        let next = path.with_file_name(format!("presentator_stage87_next_{}.pptx", crate::network::net::unique_prefix()));
         std::fs::rename(&path, &next).expect("PowerPoint must release the source after Closed");
         path = next;
         cleanup.0 = path.clone();

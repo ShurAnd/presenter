@@ -6,7 +6,7 @@
 //! лишь описывает полноту комплекта. Сами JPEG/PNG проверяются по наличию и
 //! размеру через `PreviewCache`.
 
-use crate::profile;
+use crate::storage::profile;
 use crate::preview::{PreviewCache, PreviewKey, PREVIEW_CACHE_VERSION, THUMB_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

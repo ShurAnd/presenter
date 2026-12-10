@@ -162,7 +162,7 @@ fn cancelled_during_finish_waits_for_ack_then_transfers_next_file() {
     use sha2::{Digest, Sha256};
 
     agent::test_reset_finish_delay();
-    let root = std::env::temp_dir().join(format!("presentator_finish_cancel_{}", crate::net::unique_prefix()));
+    let root = std::env::temp_dir().join(format!("presentator_finish_cancel_{}", crate::network::net::unique_prefix()));
     std::fs::create_dir_all(&root).unwrap();
     let a = root.join("finish_delay_source.pptx");
     let b = root.join("next.pdf");
@@ -229,7 +229,7 @@ fn cancelled_during_verify_allows_next_file_and_keeps_valid_cache() {
     use crate::fleet::transfer::{hex, Cache};
     use sha2::{Digest, Sha256};
 
-    let root = std::env::temp_dir().join(format!("presentator_verify_cancel_{}", crate::net::unique_prefix()));
+    let root = std::env::temp_dir().join(format!("presentator_verify_cancel_{}", crate::network::net::unique_prefix()));
     std::fs::create_dir_all(&root).unwrap();
     let a = root.join("cached.pptx");
     let b = root.join("next.pdf");
@@ -295,7 +295,7 @@ fn offline_pack_import_is_reused_by_network_without_content_transfer() {
 
     let root = std::env::temp_dir().join(format!(
         "presentator_offline_e2e_{}",
-        crate::net::unique_prefix()
+        crate::network::net::unique_prefix()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let deck = root.join("deck.pptx");
@@ -385,7 +385,7 @@ fn interrupted_transfer_resumes_from_confirmed_offset() {
 
     let root = std::env::temp_dir().join(format!(
         "presentator_resume_e2e_{}",
-        crate::net::unique_prefix()
+        crate::network::net::unique_prefix()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("deck.pptx");
@@ -479,7 +479,7 @@ fn agent_cache_verifies_sha_and_repairs_corruption_after_reconnect() {
     use sha2::{Digest, Sha256};
     use std::io::Write as _;
 
-    let root = std::env::temp_dir().join(format!("presentator_cache_verify_e2e_{}", crate::net::unique_prefix()));
+    let root = std::env::temp_dir().join(format!("presentator_cache_verify_e2e_{}", crate::network::net::unique_prefix()));
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("deck.pptx");
     let data: Vec<u8> = (0..20_000).map(|i| (i % 233) as u8).collect();
@@ -553,7 +553,7 @@ fn automatic_file_sync_delivers_verified_materials_to_agent_cache() {
     use crate::fleet::transfer::{hex, Cache};
     use sha2::{Digest, Sha256};
 
-    let root = std::env::temp_dir().join(format!("presentator_sync_e2e_{}", crate::net::unique_prefix()));
+    let root = std::env::temp_dir().join(format!("presentator_sync_e2e_{}", crate::network::net::unique_prefix()));
     std::fs::create_dir_all(&root).unwrap();
     let deck = root.join("Доклад.pptx");
     let deck_data: Vec<u8> = (0..(crate::fleet::transfer::CHUNK_BYTES * 3 + 17)).map(|i| (i % 239) as u8).collect();
@@ -642,7 +642,7 @@ fn resolve_material_rejects_substituted_pinned_alias() {
         ("ppsx", &b"verified presentation bytes"[..], &b"forged! presentation bytes!"[..], "deck.ppsx"),
     ];
     for (extension, data, forged, requested_name) in cases {
-        let root = std::env::temp_dir().join(format!("presentator_{extension}_alias_substitute_{}", crate::net::unique_prefix()));
+        let root = std::env::temp_dir().join(format!("presentator_{extension}_alias_substitute_{}", crate::network::net::unique_prefix()));
         let cache = Arc::new(Mutex::new(Cache::open(&root).unwrap()));
         let sha = hex(&Sha256::digest(data));
         {

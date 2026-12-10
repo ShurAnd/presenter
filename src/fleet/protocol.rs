@@ -5,7 +5,7 @@
 //! Диагностика, передача файлов и типизированный удалённый PowerPoint.
 //! Произвольное выполнение команд и путей запрещено.
 
-use crate::material::{DisplayMode, MaterialKind};
+use crate::core::material::{DisplayMode, MaterialKind};
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола агентов. Не зависит от версии приложения.

@@ -252,7 +252,7 @@ use super::*;
         );
         app.preview.select_material(&"a".repeat(64), "photo.png", "photo.png");
         let group = app.operator_group_view().unwrap();
-        assert_eq!(group.kind, Some(crate::material::MaterialKind::Image));
+        assert_eq!(group.kind, Some(crate::core::material::MaterialKind::Image));
         assert_eq!(group.target, 0);
         assert!(app.show.next(Instant::now(), &mut || 1).is_err());
     }

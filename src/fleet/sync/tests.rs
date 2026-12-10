@@ -7,7 +7,7 @@ use super::*;
     pub(crate) fn scratch(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "presentator_sync_{tag}_{}",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::create_dir_all(&p).unwrap();
         p

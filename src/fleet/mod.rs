@@ -310,7 +310,7 @@ impl Default for FleetState {
 /// локальный IPv4, который можно изменить вручную. VPN/виртуальные адаптеры
 /// оператор видит и корректирует сам.
 pub fn default_export_address() -> String {
-    if crate::profile::is_lab() {
+    if crate::storage::profile::is_lab() {
         return "127.0.0.1".into();
     }
     let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else { return String::new() };
@@ -324,11 +324,11 @@ pub fn default_export_address() -> String {
 }
 
 pub fn identity_file() -> PathBuf {
-    crate::profile::data_dir().join("fleet_identity.json")
+    crate::storage::profile::data_dir().join("fleet_identity.json")
 }
 
 pub fn trust_file() -> PathBuf {
-    crate::profile::data_dir().join("fleet_trust.json")
+    crate::storage::profile::data_dir().join("fleet_trust.json")
 }
 
 /// Путь резервной копии рядом с исходным файлом: `<name>.bak`.

@@ -15,8 +15,8 @@ use crate::fleet::protocol::{
     ChairmanAuthorityState, FileMeta, MediaControl, NativeAction, VideoControl,
 };
 use crate::fleet::{AgentRegistry, FleetEvent};
-use crate::material::{DisplayMode, MaterialKind, NavigationAvailability, ShowPosition};
-use crate::show_coordinator::{
+use crate::core::material::{DisplayMode, MaterialKind, NavigationAvailability, ShowPosition};
+use crate::application::show_coordinator::{
     CloseSummary, ControlSource, DisplayTransitionPhase, NavigationPlan, OpenCommand, Participant,
     RecoveryPhase, RestoreResult, RetiredShow, ShowCoordinator, SlideCommand, SlideSyncState,
     StartPlan, VideoSeekView,
@@ -92,7 +92,7 @@ pub(crate) struct ShowSnapshot {
     pub(crate) next_display_modes: BTreeMap<String, DisplayMode>,
     pub(crate) control_source: ControlSource,
     pub(crate) chairman_appointment: Option<String>,
-    pub(crate) chairman_transfer: Option<crate::show_coordinator::ChairmanTransfer>,
+    pub(crate) chairman_transfer: Option<crate::application::show_coordinator::ChairmanTransfer>,
     pub(crate) navigation: NavigationAvailability,
     pub(crate) close_summary: Option<CloseSummary>,
     pub(crate) restore_results: BTreeMap<String, RestoreResult>,
@@ -422,7 +422,7 @@ impl ShowService {
         &mut self,
         group_id: u64,
         material: FileMeta,
-        seeds: Vec<crate::show_coordinator::ParticipantSeed>,
+        seeds: Vec<crate::application::show_coordinator::ParticipantSeed>,
         modes: &BTreeMap<String, DisplayMode>,
     ) -> StartPlan {
         self.mutate().start_with_modes(group_id, material, seeds, modes)
@@ -560,7 +560,7 @@ impl ShowService {
 
     pub(crate) fn recovery_open_plan(
         &mut self,
-        request: &crate::show_coordinator::OpenCommand,
+        request: &crate::application::show_coordinator::OpenCommand,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
     ) -> NavigationPlan {
@@ -1180,7 +1180,7 @@ impl ShowSnapshot {
         &self,
         group_id: u64,
         material: FileMeta,
-        seeds: Vec<crate::show_coordinator::ParticipantSeed>,
+        seeds: Vec<crate::application::show_coordinator::ParticipantSeed>,
     ) -> StartPlan {
         self.test_show.lock().unwrap().start(group_id, material, seeds)
     }
@@ -1345,7 +1345,7 @@ impl ShowSnapshot {
             .cloned()
     }
 
-    pub(crate) fn video_seek_state(&self) -> Option<crate::show_coordinator::VideoSeekState> {
+    pub(crate) fn video_seek_state(&self) -> Option<crate::application::show_coordinator::VideoSeekState> {
         self.test_show.lock().unwrap().video_seek_state().cloned()
     }
 
@@ -1518,7 +1518,7 @@ impl ShowSnapshot {
 
     pub(crate) fn chairman_transfer(
         &self,
-    ) -> Option<&crate::show_coordinator::ChairmanTransfer> {
+    ) -> Option<&crate::application::show_coordinator::ChairmanTransfer> {
         self.chairman_transfer.as_ref()
     }
 

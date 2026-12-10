@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use crate::fleet::protocol::{MediaControl, NativeAction, VideoControl};
 use crate::fleet::recovery::SavedActiveShow;
-use crate::material::DisplayMode;
-use crate::show_coordinator::{OpenCommand, ParticipantSeed};
+use crate::core::material::DisplayMode;
+use crate::application::show_coordinator::{OpenCommand, ParticipantSeed};
 
 use super::effects::PlatformEffectResult;
 use super::material_runtime::{EventCommand, MaterialCommand};

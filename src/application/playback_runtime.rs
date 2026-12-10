@@ -12,7 +12,7 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use crate::fleet::protocol::FileMeta;
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 
 use super::effects::{
     mark_effect_cancelled, next_effect_id, CancelledEffectSet, EffectId, EffectStatus,

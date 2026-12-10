@@ -685,7 +685,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let chairman_active = matches!(
                 self.show.control_source(),
-                crate::show_coordinator::ControlSource::Chairman(_)
+                crate::application::show_coordinator::ControlSource::Chairman(_)
             );
             if !single_image && ui.add_enabled(active, cbutton("◀ Назад", GRAY)).clicked() {
                 self.act(Cmd::Prev);

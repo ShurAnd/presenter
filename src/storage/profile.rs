@@ -6,7 +6,7 @@
 //! журнал, рабочие файлы и будущий кэш. Профиль разрешается до инициализации
 //! журнала и чтения конфигурации.
 
-use crate::lockfile::{self, FileLock};
+use crate::storage::lockfile::{self, FileLock};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -431,7 +431,7 @@ mod tests {
         assert!(text.contains("dpapi-blob-a"));
         assert!(!text.contains("secret_plain"));
         // Журналы профилей не смешиваются.
-        assert_ne!(crate::journal::path_for(&a.dir), crate::journal::path_for(&b.dir));
+        assert_ne!(crate::diagnostics::journal::path_for(&a.dir), crate::diagnostics::journal::path_for(&b.dir));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -441,13 +441,13 @@ mod tests {
         let p = paths_for(&root, "lab-controller").unwrap();
         p.ensure().unwrap();
         let lock_target = p.dir.join("instance");
-        let held = crate::lockfile::FileLock::acquire_with(&lock_target, Duration::from_millis(50)).unwrap();
+        let held = crate::storage::lockfile::FileLock::acquire_with(&lock_target, Duration::from_millis(50)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let target = lock_target.clone();
         let root2 = root.clone();
         let probe = std::thread::spawn(move || {
             let locked = instance_is_locked(&root2, "lab-controller");
-            let second = crate::lockfile::FileLock::acquire_with(&target, Duration::from_millis(50));
+            let second = crate::storage::lockfile::FileLock::acquire_with(&target, Duration::from_millis(50));
             tx.send((locked, second.is_err())).unwrap();
         });
         let (locked, blocked) = rx.recv_timeout(Duration::from_secs(2)).unwrap();

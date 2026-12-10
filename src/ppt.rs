@@ -5554,12 +5554,12 @@ mod bridge {
             }
             // Если PowerPoint уже работал до нас, процесс не наш: его нельзя
             // завершать, даже если мост решит перезапуститься.
-            let existing_pid = crate::health::powerpoint_pid().unwrap_or(0);
+            let existing_pid = crate::diagnostics::health::powerpoint_pid().unwrap_or(0);
             let a = Disp::create("PowerPoint.Application")?;
             self.app_version = a.text("Version").unwrap_or_default();
             // Номер процесса — чтобы завершить PowerPoint, если он зависнет. PowerPoint один на
             // пользователя, поэтому ищем его по имени: Application.HWND через IDispatch недоступен.
-            let pid = crate::health::powerpoint_pid().unwrap_or(0);
+            let pid = crate::diagnostics::health::powerpoint_pid().unwrap_or(0);
             if self.owns_flags() {
                 self.ctx.pid_owned.store(existing_pid == 0, Ordering::SeqCst);
             }

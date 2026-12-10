@@ -181,7 +181,7 @@ fn stage87_native_video_repeated_open_close_releases_windows_and_file() {
     assert_eq!(std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(), Some("I_UNDERSTAND"));
     stage87_pause("baseline");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage12_video.mp4");
-    let mut path = std::env::temp_dir().join(format!("presentator_stage87_{}.mp4", crate::net::unique_prefix()));
+    let mut path = std::env::temp_dir().join(format!("presentator_stage87_{}.mp4", crate::network::net::unique_prefix()));
     std::fs::copy(fixture, &path).unwrap();
     let mut cleanup = TemporaryFile(path.clone());
     for cycle in 0..6 {
@@ -204,7 +204,7 @@ fn stage87_native_video_repeated_open_close_releases_windows_and_file() {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(stage87_video_window_count(), 0, "video window survived Close in cycle {cycle}");
-        let next = path.with_file_name(format!("presentator_stage87_next_{}.mp4", crate::net::unique_prefix()));
+        let next = path.with_file_name(format!("presentator_stage87_next_{}.mp4", crate::network::net::unique_prefix()));
         std::fs::rename(&path, &next).expect("video engine must release the source after Close");
         path = next;
         cleanup.0 = path.clone();
@@ -225,7 +225,7 @@ fn stage14_native_video_invalid_media_then_valid_recovery() {
     assert!(fixture.is_file(), "Missing video fixture: {}", fixture.display());
 
     let bad_path = std::env::temp_dir().join(format!(
-        "presentator_stage14_invalid_{}_{}.mp4", std::process::id(), crate::net::unique_prefix()
+        "presentator_stage14_invalid_{}_{}.mp4", std::process::id(), crate::network::net::unique_prefix()
     ));
     std::fs::write(&bad_path, b"not a media container or video stream").expect("write invalid media input");
     let _bad_file = TemporaryFile(bad_path.clone());

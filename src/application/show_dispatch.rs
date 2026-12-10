@@ -11,8 +11,8 @@ use crate::fleet::protocol::{
     ChairmanAuthorityState, FileMeta, MediaControl, NativeAction, ShowReturnState, VideoControl,
 };
 use crate::fleet::ControllerHandle;
-use crate::material::DisplayMode;
-use crate::show_coordinator::{
+use crate::core::material::DisplayMode;
+use crate::application::show_coordinator::{
     MediaGroupCommand, NativeActionCommand, OpenCommand, SlideCommand, VideoGroupCommand,
 };
 

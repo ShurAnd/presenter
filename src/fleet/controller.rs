@@ -15,7 +15,7 @@ use super::tls::ControllerIdentity;
 use super::trust::{AuthCheck, EnrollmentAttempt, EnrollmentDecision, EnrollmentFailure, SecurityStore, SessionState};
 use super::ControllerSettings;
 use crate::jlog;
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -1705,7 +1705,7 @@ async fn run_server(
                                 }
                             );
                             let raster_open =
-                                command.display_mode() == crate::material::DisplayMode::Raster;
+                                command.display_mode() == crate::core::material::DisplayMode::Raster;
                             let open_kind = match &command {
                                 PresentationCommand::Open { file, .. } => Some(MaterialKind::from_name(&file.name)),
                                 _ => None,

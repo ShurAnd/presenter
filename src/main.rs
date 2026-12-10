@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod application;
+pub(crate) use application::show_coordinator;
 mod audio;
 mod agent_image;
 mod agent_pdf;
@@ -9,17 +10,19 @@ mod agent_show;
 mod agent_video;
 mod background;
 mod commands;
-mod config;
+mod core;
+pub(crate) use core::material;
+mod diagnostics;
+pub(crate) use diagnostics::{health, journal};
 mod display;
 mod fleet;
-mod health;
-mod journal;
-mod lockfile;
-mod material;
+mod storage;
+pub(crate) use storage::{config, preview_temp, profile};
+mod material_prep;
 #[cfg(windows)]
 mod mpv;
-mod net;
 mod network;
+pub(crate) use network::net;
 mod operator_runtime;
 mod pdf_preview;
 mod player;
@@ -28,17 +31,13 @@ mod pptx_analysis;
 mod pptx_analysis_app;
 mod preview;
 mod preview_app;
-mod preview_temp;
-mod material_prep;
 mod thumbnails;
-mod profile;
 mod raster;
 mod registry;
 #[cfg(target_os = "windows")]
 mod pdfium_bundle;
 mod render;
 mod screen;
-mod show_coordinator;
 mod stage;
 #[cfg(feature = "stage761-test-driver")]
 mod stage761_test_driver;

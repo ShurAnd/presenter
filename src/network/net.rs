@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc as tmpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::health::HealthInfo;
+use crate::diagnostics::health::HealthInfo;
 
 pub const CHUNK: usize = 256 * 1024;
 

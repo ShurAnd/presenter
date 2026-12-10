@@ -4,7 +4,7 @@ use crate::fleet::protocol::{
     MediaControl, MediaObjectStatus, PresentationFocus, PresentationPhase, PresentationStatus,
     ShowReturnPhase, ShowReturnState
 };
-use crate::material::{
+use crate::core::material::{
     DisplayMode, MaterialKind, NavStep, NavigationAvailability, ShowPosition,
     navigation_availability
 };

@@ -235,8 +235,8 @@ impl RasterPreparation {
             self.cleanup_retired(sync);
             return;
         };
-        if crate::material::MaterialKind::from_name(&material.name)
-            != Some(crate::material::MaterialKind::PowerPoint)
+        if crate::core::material::MaterialKind::from_name(&material.name)
+            != Some(crate::core::material::MaterialKind::PowerPoint)
         {
             self.publish(Vec::new(), sync);
             self.cleanup_retired(sync);
@@ -413,8 +413,8 @@ impl RasterPreparation {
         });
         let current = self.current_item == Some(item_id)
             && preview.material().is_some_and(|material| {
-                crate::material::MaterialKind::from_name(&material.name)
-                    == Some(crate::material::MaterialKind::PowerPoint)
+                crate::core::material::MaterialKind::from_name(&material.name)
+                    == Some(crate::core::material::MaterialKind::PowerPoint)
             });
         let total = if current {
             preview.total_slides().unwrap_or(0) as usize
@@ -463,8 +463,8 @@ impl RasterPreparation {
         if self.current_item != Some(item_id) {
             return None;
         }
-        if crate::material::MaterialKind::from_name(&preview.material()?.name)
-            != Some(crate::material::MaterialKind::PowerPoint)
+        if crate::core::material::MaterialKind::from_name(&preview.material()?.name)
+            != Some(crate::core::material::MaterialKind::PowerPoint)
         {
             return None;
         }
@@ -743,7 +743,7 @@ mod tests {
     fn scratch(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "presentator_raster_preparation_{tag}_{}",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::create_dir_all(&root).unwrap();
         root

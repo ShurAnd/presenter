@@ -15,7 +15,7 @@ use fleet::{AgentEvent, AgentLinkState, FleetEvent};
 pub(crate) struct StartCommitContext {
     pub(crate) item_id: u64,
     pub(crate) group_id: u64,
-    pub(crate) kind: crate::material::MaterialKind,
+    pub(crate) kind: crate::core::material::MaterialKind,
     pub(crate) file: fleet::protocol::FileMeta,
     pub(crate) material_source: Option<String>,
     pub(crate) seeds: usize,
@@ -1101,18 +1101,18 @@ impl App {
         };
         let kind = active
             .kind
-            .or_else(|| crate::material::MaterialKind::from_name(&active.material.name))?;
+            .or_else(|| crate::core::material::MaterialKind::from_name(&active.material.name))?;
         if !matches!(
             kind,
-            crate::material::MaterialKind::PowerPoint
-                | crate::material::MaterialKind::Pdf
-                | crate::material::MaterialKind::Image
-                | crate::material::MaterialKind::Video
+            crate::core::material::MaterialKind::PowerPoint
+                | crate::core::material::MaterialKind::Pdf
+                | crate::core::material::MaterialKind::Image
+                | crate::core::material::MaterialKind::Video
         ) {
             return None;
         }
         let item = self.fleet_recovery_item_for(&active.material);
-        let total = if kind == crate::material::MaterialKind::Video {
+        let total = if kind == crate::core::material::MaterialKind::Video {
             None
         } else {
             active
@@ -1120,16 +1120,16 @@ impl App {
                 .or_else(|| {
                     item.and_then(|item| u32::try_from(item.pages).ok().filter(|pages| *pages > 0))
                 })
-                .or(if kind == crate::material::MaterialKind::Image {
+                .or(if kind == crate::core::material::MaterialKind::Image {
                     Some(1)
                 } else {
                     None
                 })
         };
         let position = match active.target_slide {
-            crate::material::ShowPosition::Indexed(slide) => Some(slide.max(1)),
-            crate::material::ShowPosition::Single
-            | crate::material::ShowPosition::NotApplicable => None
+            crate::core::material::ShowPosition::Indexed(slide) => Some(slide.max(1)),
+            crate::core::material::ShowPosition::Single
+            | crate::core::material::ShowPosition::NotApplicable => None
         };
         let saved_started = self.show.started_elapsed(Instant::now()).map(|elapsed| {
             fleet::recovery::now_unix_ms()
@@ -1154,7 +1154,7 @@ impl App {
                 show_id: participant.show_id,
                 display_mode: participant.display_mode,
                 locally_closed: participant.locally_closed,
-                muted: (kind == crate::material::MaterialKind::Video)
+                muted: (kind == crate::core::material::MaterialKind::Video)
                     .then_some(participant.video.desired_muted)
             })
             .collect();
@@ -1165,13 +1165,13 @@ impl App {
             .show
             .retired()
             .filter_map(|retired| {
-                let kind = crate::material::MaterialKind::from_name(&retired.material.name)?;
+                let kind = crate::core::material::MaterialKind::from_name(&retired.material.name)?;
                 if !matches!(
                     kind,
-                    crate::material::MaterialKind::PowerPoint
-                        | crate::material::MaterialKind::Pdf
-                        | crate::material::MaterialKind::Image
-                        | crate::material::MaterialKind::Video
+                    crate::core::material::MaterialKind::PowerPoint
+                        | crate::core::material::MaterialKind::Pdf
+                        | crate::core::material::MaterialKind::Image
+                        | crate::core::material::MaterialKind::Video
                 ) {
                     return None;
                 }
@@ -1199,7 +1199,7 @@ impl App {
             group_id: active.group_id,
             material,
             position,
-            single: kind == crate::material::MaterialKind::Image,
+            single: kind == crate::core::material::MaterialKind::Image,
             total,
             click_index: active.target_click.or(active.restore_click),
             click_count: active.target_click_count,
@@ -1227,13 +1227,13 @@ impl App {
             .show
             .retired()
             .filter_map(|retired| {
-                let kind = crate::material::MaterialKind::from_name(&retired.material.name)?;
+                let kind = crate::core::material::MaterialKind::from_name(&retired.material.name)?;
                 if !matches!(
                     kind,
-                    crate::material::MaterialKind::PowerPoint
-                        | crate::material::MaterialKind::Pdf
-                        | crate::material::MaterialKind::Image
-                        | crate::material::MaterialKind::Video
+                    crate::core::material::MaterialKind::PowerPoint
+                        | crate::core::material::MaterialKind::Pdf
+                        | crate::core::material::MaterialKind::Image
+                        | crate::core::material::MaterialKind::Video
                 ) || retired.participant.agent_id == show_coordinator::LOCAL_TARGET
                 {
                     return None;
@@ -1421,7 +1421,7 @@ impl App {
         self.recovery_set_source_error(None);
         if let Some((item_id, path, _)) = &item_info {
             self.recovery_set_material_hint(Some(path.to_string_lossy().into_owned()), Some(*item_id));
-            if saved.material.kind == crate::material::MaterialKind::Video {
+            if saved.material.kind == crate::core::material::MaterialKind::Video {
                 self.preview_group_source = None;
                 self.preview_material_error = None;
                 self.preview_select_intent(None);
@@ -1436,10 +1436,10 @@ impl App {
                 self.preview_select_item(*item_id);
             }
             self.ui.selected = Some(*item_id);
-            if saved.material.kind == crate::material::MaterialKind::PowerPoint
+            if saved.material.kind == crate::core::material::MaterialKind::PowerPoint
                 && self.show.active().is_some_and(|active| {
                     active.participants.values().any(|participant| {
-                        participant.display_mode == crate::material::DisplayMode::Raster
+                        participant.display_mode == crate::core::material::DisplayMode::Raster
                     })
                 })
             {
@@ -1650,8 +1650,8 @@ impl App {
             .material_snapshot
             .get(id)
             .map(|material| material.kind)
-            .or_else(|| crate::material::MaterialKind::from_name(&item.name))
-            .or_else(|| crate::material::MaterialKind::from_path(&item.src));
+            .or_else(|| crate::core::material::MaterialKind::from_name(&item.name))
+            .or_else(|| crate::core::material::MaterialKind::from_path(&item.src));
         let Some(kind) = kind else {
             self.ui.status = "Формат материала не распознан; удалённый запуск отклонён".into();
             return;
@@ -1686,25 +1686,25 @@ impl App {
             self.ui.status = "Сначала запустите Fleet-сервер".into();
             return;
         }
-        let selected_modes: std::collections::BTreeMap<String, crate::material::DisplayMode> = self
+        let selected_modes: std::collections::BTreeMap<String, crate::core::material::DisplayMode> = self
             .fleet
             .registry
             .agents()
             .iter()
             .filter(|agent| self.show.selected_targets().contains(&agent.agent_id))
             .map(|agent| {
-                let mode = if kind == crate::material::MaterialKind::PowerPoint {
+                let mode = if kind == crate::core::material::MaterialKind::PowerPoint {
                     self.show.next_display_mode(&agent.agent_id)
                 } else {
-                    crate::material::DisplayMode::Native
+                    crate::core::material::DisplayMode::Native
                 };
                 (agent.agent_id.clone(), mode)
             })
             .collect();
-        let any_raster = kind == crate::material::MaterialKind::PowerPoint
+        let any_raster = kind == crate::core::material::MaterialKind::PowerPoint
             && selected_modes
                 .values()
-                .any(|mode| *mode == crate::material::DisplayMode::Raster);
+                .any(|mode| *mode == crate::core::material::DisplayMode::Raster);
         if any_raster {
             // Подготовка всей выбранной презентации через 7.IMG.2. Готовность
             // не объявляется полной: отсутствующие PNG продолжают готовиться,
@@ -1743,23 +1743,23 @@ impl App {
             let mode = selected_modes
                 .get(&agent.agent_id)
                 .copied()
-                .unwrap_or(crate::material::DisplayMode::Native);
+                .unwrap_or(crate::core::material::DisplayMode::Native);
             let ready = material_view.agent_ready(&agent.agent_id);
             let online = agent.state == AgentConnectionState::Online;
             let existing_offline = !online && self.show.active().is_some_and(|active| {
                 active.participants.contains_key(&agent.agent_id)
             });
-            let supported = if mode == crate::material::DisplayMode::Raster {
+            let supported = if mode == crate::core::material::DisplayMode::Raster {
                 agent.capabilities.supports_raster_show()
             } else {
                 agent.capabilities.supports_remote_show(kind)
             };
             if !supported {
-                if mode == crate::material::DisplayMode::Raster {
+                if mode == crate::core::material::DisplayMode::Raster {
                     raster_unsupported += 1;
-                } else if kind == crate::material::MaterialKind::Video {
+                } else if kind == crate::core::material::MaterialKind::Video {
                     video_unsupported += 1;
-                } else if kind == crate::material::MaterialKind::PowerPoint
+                } else if kind == crate::core::material::MaterialKind::PowerPoint
                     && agent.capabilities.supports_raster_show()
                 {
                     native_unsupported += 1;
@@ -1768,7 +1768,7 @@ impl App {
                 continue;
             }
             if (!online && !existing_offline)
-                || (online && mode == crate::material::DisplayMode::Native && !ready)
+                || (online && mode == crate::core::material::DisplayMode::Native && !ready)
             {
                 skipped += 1;
                 continue;
@@ -1839,7 +1839,7 @@ impl App {
             seeds: seeds.len(),
             raster: modes
                 .values()
-                .filter(|mode| **mode == crate::material::DisplayMode::Raster)
+                .filter(|mode| **mode == crate::core::material::DisplayMode::Raster)
                 .count(),
             skipped,
             video_unsupported,
@@ -1928,7 +1928,7 @@ impl App {
             context.seeds,
             context.raster
         );
-        if context.kind == crate::material::MaterialKind::Video {
+        if context.kind == crate::core::material::MaterialKind::Video {
             self.preview_group_source = None;
             self.preview_material_error = None;
             self.preview_select_intent(None);
@@ -2325,7 +2325,7 @@ impl App {
     fn set_agent_display_mode(
         &mut self,
         agent_id: &str,
-        mode: crate::material::DisplayMode,
+        mode: crate::core::material::DisplayMode,
         active: bool,
     ) -> Result<(), String> {
         let record = self
@@ -2333,15 +2333,15 @@ impl App {
             .registry
             .get(agent_id)
             .ok_or_else(|| "устройство не зарегистрировано".to_string())?;
-        if mode == crate::material::DisplayMode::Raster && !record.capabilities.supports_raster_show() {
+        if mode == crate::core::material::DisplayMode::Raster && !record.capabilities.supports_raster_show() {
             return Err("Agent не поддерживает показ изображений слайдов".into());
         }
         if active {
             let group_kind = self.show.active().and_then(|group| group.kind);
-            if mode == crate::material::DisplayMode::Raster && !mode.applies_to(group_kind) {
+            if mode == crate::core::material::DisplayMode::Raster && !mode.applies_to(group_kind) {
                 return Err("Raster доступен только для PowerPoint".into());
             }
-            let raster_item = if mode == crate::material::DisplayMode::Raster {
+            let raster_item = if mode == crate::core::material::DisplayMode::Raster {
                 Some(
                     self.active_material_item_id()
                         .ok_or_else(|| "материал текущего показа не найден в списке".to_string())?,
@@ -2380,7 +2380,7 @@ impl App {
     pub(crate) fn apply_agent_display_mode(
         &mut self,
         agent_id: &str,
-        mode: crate::material::DisplayMode,
+        mode: crate::core::material::DisplayMode,
         active: bool,
     ) {
         match self.set_agent_display_mode(agent_id, mode, active) {
@@ -2404,7 +2404,7 @@ impl App {
         }
     }
 
-    pub(crate) fn apply_bulk_display_mode(&mut self, mode: crate::material::DisplayMode) {
+    pub(crate) fn apply_bulk_display_mode(&mut self, mode: crate::core::material::DisplayMode) {
         let ids: Vec<String> = self.show.selected_targets().iter().cloned().collect();
         if ids.is_empty() {
             self.ui.status = "Выберите устройства для режима показа".into();
@@ -2512,7 +2512,7 @@ impl App {
             {
                 continue;
             }
-            if transition.desired == crate::material::DisplayMode::Raster {
+            if transition.desired == crate::core::material::DisplayMode::Raster {
                 if !record.capabilities.supports_raster_show() {
                     failures.push((
                         participant.agent_id.clone(),
@@ -2537,7 +2537,7 @@ impl App {
                     _ => {}
                 }
             } else {
-                if !record.capabilities.supports_remote_show(crate::material::MaterialKind::PowerPoint) {
+                if !record.capabilities.supports_remote_show(crate::core::material::MaterialKind::PowerPoint) {
                     failures.push((
                         participant.agent_id.clone(),
                         "PowerPoint недоступен на Agent".to_string(),
@@ -2696,7 +2696,7 @@ impl App {
             .show
             .active()
             .and_then(|active| active.kind)
-            == Some(crate::material::MaterialKind::PowerPoint);
+            == Some(crate::core::material::MaterialKind::PowerPoint);
         match self.submit_show(crate::application::commands::ShowCommand::NativeAction(action)) {
             crate::application::commands::CommandReply::Accepted { .. } => native,
             crate::application::commands::CommandReply::Pending { .. } => {
@@ -2776,7 +2776,7 @@ impl App {
         if self
             .show
             .active()
-            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Video))
+            .is_some_and(|active| active.kind == Some(crate::core::material::MaterialKind::Video))
         {
             if !self.operator_video_seek_intent(-10, "controller") {
                 self.ui.status = "Видео: перемотка пока недоступна".into();
@@ -2784,7 +2784,7 @@ impl App {
         } else if self
             .show
             .active()
-            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::PowerPoint))
+            .is_some_and(|active| active.kind == Some(crate::core::material::MaterialKind::PowerPoint))
         {
             if self.show_native_action(crate::fleet::protocol::NativeAction::Previous) {
                 let _ = self.operator_runtime_step_intent(
@@ -2810,7 +2810,7 @@ impl App {
         if self
             .show
             .active()
-            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Video))
+            .is_some_and(|active| active.kind == Some(crate::core::material::MaterialKind::Video))
         {
             if !self.operator_video_seek_intent(10, "controller") {
                 self.ui.status = "Видео: перемотка пока недоступна".into();
@@ -2818,7 +2818,7 @@ impl App {
         } else if self
             .show
             .active()
-            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::PowerPoint))
+            .is_some_and(|active| active.kind == Some(crate::core::material::MaterialKind::PowerPoint))
         {
             if self.show_native_action(crate::fleet::protocol::NativeAction::Next) {
                 let _ = self.operator_runtime_step_intent(
@@ -2937,7 +2937,7 @@ impl App {
         match active.total_slides {
             Some(total) if total >= 1 => self.show_go_to(total),
             _ => {
-                self.ui.status = if active.kind == Some(crate::material::MaterialKind::Pdf) {
+                self.ui.status = if active.kind == Some(crate::core::material::MaterialKind::Pdf) {
                     "Количество страниц группы ещё неизвестно; дождитесь подтверждения позиции".into()
                 } else {
                     "Количество слайдов группы ещё неизвестно; дождитесь подтверждения позиции".into()
@@ -2993,7 +2993,7 @@ impl App {
                     .show
                     .active()
                     .and_then(|active| active.kind)
-                    == Some(crate::material::MaterialKind::PowerPoint)
+                    == Some(crate::core::material::MaterialKind::PowerPoint)
                 {
                     if let Some(item_id) = self.active_material_item_id() {
                         let _ = self.application.submit(crate::application::commands::AppCommand::Raster(crate::application::raster::RasterCommand::PrepareItem(item_id)));
@@ -3104,7 +3104,7 @@ impl App {
             .active()
             .and_then(|active| active.target_slide.index());
         for request in &requests {
-            if request.display_mode == crate::material::DisplayMode::Raster {
+            if request.display_mode == crate::core::material::DisplayMode::Raster {
                 let Some(item_id) = self.active_material_item_id() else { continue };
                 let Some(slide) = raster_slide.or(request.slide) else { continue };
                 let material_key = format!("i:{item_id}");
@@ -3269,8 +3269,8 @@ impl App {
             parts.push(format!("синхронизировано {synced} из {total}"));
         }
         let runtime = match self.show.active().and_then(|active| active.kind) {
-            Some(crate::material::MaterialKind::Pdf) => "Agent PDF",
-            Some(crate::material::MaterialKind::Image) => "Agent Image",
+            Some(crate::core::material::MaterialKind::Pdf) => "Agent PDF",
+            Some(crate::core::material::MaterialKind::Image) => "Agent Image",
             _ => "Agent PowerPoint",
         };
         (!parts.is_empty()).then(|| format!("{runtime} — {}", parts.join(" · ")))
@@ -3351,7 +3351,7 @@ impl App {
             .chain(self.fleet.controller.lab_spawn_pending.iter().cloned())
             .collect();
         let index = (1..=10)
-            .find(|i| !busy.contains(&crate::profile::lab_agent_profile_name(crate::profile::name(), *i)));
+            .find(|i| !busy.contains(&crate::storage::profile::lab_agent_profile_name(crate::storage::profile::name(), *i)));
         match index {
             Some(i) => {
                 self.fleet_lab_start(vec![i]);
@@ -3396,16 +3396,16 @@ impl App {
             .collect();
         running.extend(self.fleet.controller.lab_spawn_pending.iter().cloned());
         for index in indices {
-            let profile_name = crate::profile::lab_agent_profile_name(crate::profile::name(), index);
+            let profile_name = crate::storage::profile::lab_agent_profile_name(crate::storage::profile::name(), index);
             if running.contains(&profile_name) {
                 continue;
             }
             requests.push(fleet::lab::SpawnRequest {
                 index,
-                controller_profile: crate::profile::name().map(str::to_string),
+                controller_profile: crate::storage::profile::name().map(str::to_string),
                 server: server.clone(),
                 port,
-                lab_disconnect_after: crate::profile::cli().lab_disconnect_after,
+                lab_disconnect_after: crate::storage::profile::cli().lab_disconnect_after,
             });
         }
         if requests.is_empty() {
@@ -3413,7 +3413,7 @@ impl App {
             return 0;
         }
         for req in &requests {
-            let profile_name = crate::profile::lab_agent_profile_name(crate::profile::name(), req.index);
+            let profile_name = crate::storage::profile::lab_agent_profile_name(crate::storage::profile::name(), req.index);
             self.fleet.controller.lab_spawn_pending.insert(profile_name);
         }
         let cancel = self.fleet.controller.lab_spawn_cancel.clone();
@@ -3570,7 +3570,7 @@ impl App {
                             close_pid = Some(pid);
                         }
                         if ui.add(cbutton("Журнал", GRAY)).clicked() {
-                            if let Ok(paths) = crate::profile::paths_for(&crate::profile::base_root(), &profile) {
+                            if let Ok(paths) = crate::storage::profile::paths_for(&crate::storage::profile::base_root(), &profile) {
                                 open_dir = Some(paths.dir);
                             }
                         }
@@ -3633,7 +3633,7 @@ impl App {
             self.fleet.controller.security_message = "Остановите сервер перед заменой сертификата".into();
             return;
         }
-        let display_name = match crate::profile::name() {
+        let display_name = match crate::storage::profile::name() {
             Some(p) => format!("Presentator Controller ({p})"),
             None => "Presentator Controller".into(),
         };
@@ -3748,7 +3748,7 @@ impl App {
             return;
         }
         if fleet::enrollment::is_loopback_address(&address)
-            && !crate::profile::is_lab()
+            && !crate::storage::profile::is_lab()
             && !self.fleet.controller.export_loopback_ack
         {
             self.fleet.controller.security_message =
@@ -4117,7 +4117,7 @@ impl App {
                     ui.end_row();
                 });
                 let loopback_warning = fleet::enrollment::is_loopback_address(&self.fleet.controller.export_address)
-                    && !crate::profile::is_lab();
+                    && !crate::storage::profile::is_lab();
                 if loopback_warning {
                     ui.label(RichText::new("Loopback-адрес не подходит для физических планшетов.").size(11.0).color(RED));
                     ui.checkbox(&mut self.fleet.controller.export_loopback_ack, "Я понимаю, что это только локальный стенд");
@@ -4771,10 +4771,10 @@ impl App {
                                 format!("{} · не подтверждено", presentation.phase.label())
                             };
                             let kind = presentation.file.as_ref().and_then(|file| {
-                                crate::material::MaterialKind::from_name(&file.name)
+                                crate::core::material::MaterialKind::from_name(&file.name)
                             });
-                            let pdf = kind == Some(crate::material::MaterialKind::Pdf);
-                            let image = kind == Some(crate::material::MaterialKind::Image);
+                            let pdf = kind == Some(crate::core::material::MaterialKind::Pdf);
+                            let image = kind == Some(crate::core::material::MaterialKind::Image);
                             let runtime = if image { "Изображение" } else if pdf { "PDF" } else { "PowerPoint" };
                             ui.label(RichText::new(format!("{runtime}: {state}")).size(11.5).color(ui_ink()));
                             if presentation.phase == fleet::protocol::PresentationPhase::Shown {
@@ -5440,7 +5440,7 @@ mod tests {
         // запись обязана завершиться ошибкой, а группа — остаться рабочей.
         let path = std::env::temp_dir().join(format!(
             "presentator_recovery_abort_{}.json",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         let (opened_tx, opened_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -5499,13 +5499,13 @@ mod tests {
         let mut app = crate::test_support::test_app();
         let path = std::env::temp_dir().join(format!(
             "presentator_recovery_finish_{}.json",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         app.application.test_replace_store(path.clone());
         app.application.test_set_enabled(true);
         let source = std::env::temp_dir().join(format!(
             "presentator_recovery_finish_{}.pptx",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::write(&source, b"test-presentation").unwrap();
         let size = std::fs::metadata(&source).unwrap().len();
@@ -5529,7 +5529,7 @@ mod tests {
                 sha256: "a".repeat(64),
                 size,
                 name: "deck.pptx".into(),
-                kind: crate::material::MaterialKind::PowerPoint,
+                kind: crate::core::material::MaterialKind::PowerPoint,
                 source: Some(source.to_string_lossy().into_owned()),
                 item_id: Some(78)
             },
@@ -5541,7 +5541,7 @@ mod tests {
             participants: vec![fleet::recovery::SavedParticipant {
                 agent_id: "agent-a".into(),
                 show_id: 801,
-                display_mode: crate::material::DisplayMode::Native,
+                display_mode: crate::core::material::DisplayMode::Native,
                 locally_closed: false,
                 muted: None
             }],
@@ -5570,7 +5570,7 @@ mod tests {
         let mut app = crate::test_support::test_app();
         let path = std::env::temp_dir().join(format!(
             "presentator_recovery_ui_{}.pptx",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::write(&path, b"test-presentation").unwrap();
         let size = std::fs::metadata(&path).unwrap().len();
@@ -5594,7 +5594,7 @@ mod tests {
                 sha256: "a".repeat(64),
                 size,
                 name: "deck.pptx".into(),
-                kind: crate::material::MaterialKind::PowerPoint,
+                kind: crate::core::material::MaterialKind::PowerPoint,
                 source: Some(path.to_string_lossy().into_owned()),
                 item_id: Some(77)
             },
@@ -5607,14 +5607,14 @@ mod tests {
                 fleet::recovery::SavedParticipant {
                     agent_id: "agent-a".into(),
                     show_id: 701,
-                    display_mode: crate::material::DisplayMode::Native,
+                    display_mode: crate::core::material::DisplayMode::Native,
                     locally_closed: false,
                     muted: None
                 },
                 fleet::recovery::SavedParticipant {
                     agent_id: show_coordinator::LOCAL_TARGET.into(),
                     show_id: 702,
-                    display_mode: crate::material::DisplayMode::Native,
+                    display_mode: crate::core::material::DisplayMode::Native,
                     locally_closed: false,
                     muted: None
                 }
@@ -5627,7 +5627,7 @@ mod tests {
         app.fleet_recovery_continue(false);
         let active = app.show.active().expect("группа восстановлена");
         assert_eq!(active.group_id, 700);
-        assert_eq!(active.target_slide, crate::material::ShowPosition::Indexed(4));
+        assert_eq!(active.target_slide, crate::core::material::ShowPosition::Indexed(4));
         assert_eq!(active.target_click, None, "шаг не применяется автоматически");
         assert_eq!(active.restore_click, Some(4), "сохранённый шаг ждёт оператора");
         assert_eq!(active.total_slides, Some(10));
@@ -5683,13 +5683,13 @@ mod tests {
         app.show.transitional_mut().video_set_muted_all(true, &mut next).unwrap();
         let snapshot = app.fleet_recovery_snapshot(false).expect("video snapshot");
         snapshot.validate().unwrap();
-        assert_eq!(snapshot.material.kind, crate::material::MaterialKind::Video);
+        assert_eq!(snapshot.material.kind, crate::core::material::MaterialKind::Video);
         assert_eq!(snapshot.position, None);
         assert!(!snapshot.single);
         assert_eq!(snapshot.total, None);
         assert_eq!(snapshot.participants.len(), 2);
         assert!(snapshot.participants.iter().all(|participant| participant.muted == Some(true)));
-        assert_eq!(snapshot.show_position(), crate::material::ShowPosition::NotApplicable);
+        assert_eq!(snapshot.show_position(), crate::core::material::ShowPosition::NotApplicable);
     }
 
     #[test]
@@ -5703,7 +5703,7 @@ mod tests {
                 sha256: "d".repeat(64),
                 size: 4096,
                 name: "clip.mp4".into(),
-                kind: crate::material::MaterialKind::Video,
+                kind: crate::core::material::MaterialKind::Video,
                 source: None,
                 item_id: None
             },
@@ -5715,7 +5715,7 @@ mod tests {
             participants: vec![fleet::recovery::SavedParticipant {
                 agent_id: "agent-a".into(),
                 show_id: 701,
-                display_mode: crate::material::DisplayMode::Native,
+                display_mode: crate::core::material::DisplayMode::Native,
                 locally_closed: false,
                 muted: Some(true)
             }],
@@ -5726,7 +5726,7 @@ mod tests {
                     sha256: "e".repeat(64),
                     size: 2048,
                     name: "old.mp4".into(),
-                    kind: crate::material::MaterialKind::Video,
+                    kind: crate::core::material::MaterialKind::Video,
                     source: None,
                     item_id: None
                 }
@@ -5737,8 +5737,8 @@ mod tests {
         });
         app.fleet_recovery_continue(false);
         let active = app.show.active().expect("video group restored");
-        assert_eq!(active.kind, Some(crate::material::MaterialKind::Video));
-        assert_eq!(active.target_slide, crate::material::ShowPosition::NotApplicable);
+        assert_eq!(active.kind, Some(crate::core::material::MaterialKind::Video));
+        assert_eq!(active.target_slide, crate::core::material::ShowPosition::NotApplicable);
         assert_eq!(active.total_slides, None);
         assert_eq!(active.participants["agent-a"].show_id, 701);
         assert!(active.participants["agent-a"].video.desired_muted);
@@ -5813,7 +5813,7 @@ mod tests {
     fn force_finish_does_not_resurrect_event_after_controller_restart() {
         let path = std::env::temp_dir().join(format!(
             "presentator_force_finish_{}.json",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         let mut app = crate::test_support::test_app();
         app.application.test_replace_store(path.clone());

@@ -237,11 +237,11 @@ impl OfflineExportService {
                             path: material.src.clone(),
                         });
                     }
-                    if include_raster && material.kind == crate::material::MaterialKind::PowerPoint
+                    if include_raster && material.kind == crate::core::material::MaterialKind::PowerPoint
                     {
                         raster_ids.push(material.id);
                     }
-                    if material.kind == crate::material::MaterialKind::PowerPoint {
+                    if material.kind == crate::core::material::MaterialKind::PowerPoint {
                         let mut external = material.linked.len();
                         let analysis_pending;
                         match self.analysis.get(&material.id) {

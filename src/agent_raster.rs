@@ -647,7 +647,7 @@ mod tests {
     fn pinned_guard_releases_verified_file_after_read() {
         let root = std::env::temp_dir().join(format!(
             "presentator_agent_raster_pin_{}",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let cache = std::sync::Arc::new(Mutex::new(

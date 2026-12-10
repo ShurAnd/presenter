@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn oversized_image_is_rejected_by_decode_limit() {
-        let path = std::env::temp_dir().join(format!("presentator_large_image_{}.png", crate::net::unique_prefix()));
+        let path = std::env::temp_dir().join(format!("presentator_large_image_{}.png", crate::network::net::unique_prefix()));
         image::RgbImage::from_pixel(9000, 1, image::Rgb([10, 20, 30])).save(&path).unwrap();
         let error = background::load_static_file(&path, 8192).unwrap_err();
         assert!(!error.is_empty(), "превышение лимита должно быть ошибкой");
@@ -143,7 +143,7 @@ mod tests {
         done.recv_timeout(Duration::from_secs(5)).expect("image worker did not finish");
         assert!(runtime.poll(&ctx, 999).is_empty(), "результат чужого поколения не должен приниматься");
         assert!(runtime.texture().is_none(), "чужое поколение не должно создать текстуру");
-        let path = std::env::temp_dir().join(format!("presentator_bad_image_{}.png", crate::net::unique_prefix()));
+        let path = std::env::temp_dir().join(format!("presentator_bad_image_{}.png", crate::network::net::unique_prefix()));
         std::fs::write(&path, b"not an image").unwrap();
         let mut broken = ImageRuntime::new(9, path.clone(), 4096).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -2,7 +2,7 @@ use super::*;
     use crate::fleet::protocol::{
         FileMeta, PresentationFocus, PresentationPhase, PresentationStatus,
     };
-    use crate::show_coordinator::ParticipantSeed;
+    use crate::application::show_coordinator::ParticipantSeed;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const OTHER_SHA: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";

@@ -4,7 +4,7 @@ use super::*;
 fn chairman_authority_roundtrips_real_agent_session() {
     let root = std::env::temp_dir().join(format!(
         "presentator_chair_authority_{}",
-        crate::net::unique_prefix()
+        crate::network::net::unique_prefix()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let cache = Arc::new(Mutex::new(crate::fleet::transfer::Cache::open(&root.join("cache")).unwrap()));

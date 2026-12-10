@@ -101,8 +101,8 @@ impl App {
         let item = view.items.iter().find(|i| i.id == id);
         let kind = item.map(|i| i.kind.as_str()).unwrap_or("");
         let is_video = item
-            .and_then(|item| crate::material::MaterialKind::from_name(&item.name))
-            == Some(crate::material::MaterialKind::Video);
+            .and_then(|item| crate::core::material::MaterialKind::from_name(&item.name))
+            == Some(crate::core::material::MaterialKind::Video);
         let zoomable = kind == "PDF" || kind == KIND_IMAGE || kind == "PPTX";
         let panel = if zoomable { ZOOM_PANEL_W + GAP } else { 0.0 };
         // Три миниатюры 16:9 по ширине окна, но не выше 112 точек.

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32};
 
-use crate::net::TimerInfo;
+use crate::network::net::TimerInfo;
 
 /// Таймер на сервере. Время считается от `Instant`, поэтому не зависит от частоты кадров.
 pub struct Timer {

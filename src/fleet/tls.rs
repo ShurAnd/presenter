@@ -236,7 +236,7 @@ pub fn save(path: &Path, identity: &ControllerIdentity) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    crate::config::write_atomic(path, &text).map_err(|e| e.to_string())
+    crate::storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
 }
 
 impl ControllerIdentity {

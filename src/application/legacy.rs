@@ -609,7 +609,7 @@ impl App {
                             crate::application::playback::PlaybackNavAction::Next => 1,
                             crate::application::playback::PlaybackNavAction::Previous => -1,
                         };
-                        let accepted = if kind == crate::material::MaterialKind::PowerPoint {
+                        let accepted = if kind == crate::core::material::MaterialKind::PowerPoint {
                             let action = match action {
                                 crate::application::playback::PlaybackNavAction::Next => {
                                     crate::ppt::NavAction::Next
@@ -911,7 +911,7 @@ impl App {
                         .material_snapshot
                         .get(id)
                         .is_some_and(|material| {
-                            material.kind == crate::material::MaterialKind::PowerPoint
+                            material.kind == crate::core::material::MaterialKind::PowerPoint
                         })
                     {
                         // Сохраняем прежнюю подготовку COM без запуска второго

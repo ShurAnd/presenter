@@ -295,9 +295,9 @@ fn app_vinteo_sync_stops_worker_when_window_becomes_server() {
     // серверу не нужен фоновый трафик к кодеку.
     let (state_tx, _state_rx) = tokio::sync::watch::channel(String::new());
     let (health_tx, _health_rx) = tokio::sync::watch::channel(String::new());
-    let (thumbs_tx, _thumbs_rx) = tokio::sync::watch::channel(crate::net::Thumbs::default());
+    let (thumbs_tx, _thumbs_rx) = tokio::sync::watch::channel(crate::network::net::Thumbs::default());
     let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel::<()>();
-    a.net.server = Some(crate::net::ServerHandle {
+    a.net.server = Some(crate::network::net::ServerHandle {
         state_tx,
         health_tx: Arc::new(health_tx),
         thumbs_tx,

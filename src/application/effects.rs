@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::fleet::protocol::VideoControl;
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 
 pub(crate) type EffectId = u64;
 

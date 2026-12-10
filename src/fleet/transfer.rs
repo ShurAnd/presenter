@@ -6,7 +6,7 @@
 
 use super::protocol::FileMeta;
 use super::raster::{manifest_key, RasterManifest, RasterSlideMetadata, RasterSlideQuery};
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -173,7 +173,7 @@ fn is_allowed_ext(ext: &str) -> bool {
 /// Имя файла — только метаданные. В путь оно не попадает, но приводим его
 /// к безопасному виду: без ADS/зарезервированных имён и чрезмерной длины.
 fn meta_name(name: &str) -> String {
-    let mut n = crate::net::safe_name(name).replace("..", "_");
+    let mut n = crate::network::net::safe_name(name).replace("..", "_");
     let stem = Path::new(&n)
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_uppercase())
@@ -1333,7 +1333,7 @@ mod tests {
     pub(crate) fn scratch(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "presentator_cache_{tag}_{}",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::create_dir_all(&p).unwrap();
         p

@@ -8,7 +8,7 @@ use super::*;
             send_video_status(&mut app, agent, *show, 1, VideoPhase::Ready, Some(false));
         }
         let group = app.operator_group_view().unwrap();
-        assert_eq!(group.kind, Some(crate::material::MaterialKind::Video));
+        assert_eq!(group.kind, Some(crate::core::material::MaterialKind::Video));
         assert_eq!(group.target, 0);
         assert_eq!(group.total, None);
         let counts = group.video.unwrap();
@@ -38,7 +38,7 @@ use super::*;
         let handles = start_group(&mut app, &["agent-a"]);
         shown(&mut app, &handles, 1, 10, Instant::now());
         let group = app.operator_group_view().unwrap();
-        assert_eq!(group.kind, Some(crate::material::MaterialKind::PowerPoint));
+        assert_eq!(group.kind, Some(crate::core::material::MaterialKind::PowerPoint));
         assert!(group.video.is_none());
         assert_eq!(group.target, 1);
         assert!(group.total.is_some());
@@ -464,7 +464,7 @@ use super::*;
         let readiness = app
             .operator_material_readiness_with_snapshot(77, Some(&snapshot))
             .unwrap();
-        assert_eq!(readiness.kind, Some(crate::material::MaterialKind::Video));
+        assert_eq!(readiness.kind, Some(crate::core::material::MaterialKind::Video));
         assert_eq!(readiness.ready, 1);
         let handles = start_video_group(&mut app, &["agent-a"]);
         let _ = handles;

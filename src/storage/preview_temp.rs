@@ -10,7 +10,7 @@
 //! осиротевший каталог. Постоянный дисковый кэш предпросмотра, SharedCache,
 //! Raster-пакеты, `.part`-файлы и пользовательские материалы не затрагиваются.
 
-use crate::lockfile::{self, FileLock};
+use crate::storage::lockfile::{self, FileLock};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -50,7 +50,7 @@ impl PreviewTemp {
                 .join("Presentator")
                 .join("temp")
                 .join("preview"),
-            None => crate::profile::data_dir().join("temp").join("preview"),
+            None => crate::storage::profile::data_dir().join("temp").join("preview"),
         }
     }
 
@@ -66,7 +66,7 @@ impl PreviewTemp {
     fn open_at(root: PathBuf) -> Result<Self, String> {
         ensure_plain_dir(&root)?;
         cleanup_stale(&root);
-        let nonce = crate::net::unique_prefix();
+        let nonce = crate::network::net::unique_prefix();
         let name = format!(
             "{SESSION_PREFIX}{}-{}-{nonce}",
             std::process::id(),

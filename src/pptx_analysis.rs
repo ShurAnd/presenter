@@ -376,9 +376,9 @@ pub(crate) fn analyze_pptx(source: &Path) -> Result<PptxAnalysis, String> {
                 } else {
                     let kind = if is_presentation_target(&relationship.target) {
                         ExternalKind::PresentationLink
-                    } else if has_extension(&relationship.target, &crate::material::VIDEO_EXTS) {
+                    } else if has_extension(&relationship.target, &crate::core::material::VIDEO_EXTS) {
                         ExternalKind::VideoLink
-                    } else if has_extension(&relationship.target, &crate::material::AUDIO_EXTS) {
+                    } else if has_extension(&relationship.target, &crate::core::material::AUDIO_EXTS) {
                         ExternalKind::AudioLink
                     } else {
                         ExternalKind::OtherFile
@@ -635,9 +635,9 @@ fn is_media_relationship(kind: &str) -> bool {
 }
 
 fn media_kind(relationship: &Relationship) -> MediaKind {
-    if has_extension(&relationship.target, &crate::material::VIDEO_EXTS) {
+    if has_extension(&relationship.target, &crate::core::material::VIDEO_EXTS) {
         MediaKind::Video
-    } else if has_extension(&relationship.target, &crate::material::AUDIO_EXTS) {
+    } else if has_extension(&relationship.target, &crate::core::material::AUDIO_EXTS) {
         MediaKind::Audio
     } else if relationship.kind.ends_with("/video") {
         MediaKind::Video
@@ -1150,7 +1150,7 @@ pub(crate) mod fixtures {
     pub(crate) fn scratch(tag: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "presentator_pptx_analysis_{tag}_{}",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::create_dir_all(&directory).unwrap();
         directory

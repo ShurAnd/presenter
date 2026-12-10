@@ -228,7 +228,7 @@ fn presentation_group_nav_takes_priority_over_independent_local_show() {
     app.presentation_next();
     assert_eq!(
         app.show.active().unwrap().target_slide,
-        crate::material::ShowPosition::Indexed(2)
+        crate::core::material::ShowPosition::Indexed(2)
     );
     assert_eq!(app.session.show.as_ref().unwrap().page, local_page);
 }

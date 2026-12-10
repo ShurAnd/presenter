@@ -165,7 +165,7 @@ impl App {
         // Лабораторный режим: диагностическая панель сразу получает первый
         // PPTX, чтобы проверять движок без ручной настройки. Обычный Controller
         // ничего не выбирает автоматически.
-        if crate::profile::is_lab()
+        if crate::storage::profile::is_lab()
             && !self.preview_lab_auto
             && self.show.active().is_none()
             && self.preview_selected.is_none()
@@ -183,7 +183,7 @@ impl App {
         let mut desired: Option<(String, String, PathBuf, Option<u32>, bool)> = None;
         match preview.mode {
             crate::application::preview::PreviewMode::ActiveGroup => {
-                if preview.kind == Some(crate::material::MaterialKind::Video) {
+                if preview.kind == Some(crate::core::material::MaterialKind::Video) {
                     // Активное видео не является слайдовым материалом: никаких
                     // фиктивных PreviewOpen/PPTX/PDF total и миниатюр слайдов.
                     self.preview_group_source = None;
@@ -218,7 +218,7 @@ impl App {
                 }
             }
             crate::application::preview::PreviewMode::Standalone => {
-                if preview.kind == Some(crate::material::MaterialKind::Video) {
+                if preview.kind == Some(crate::core::material::MaterialKind::Video) {
                     self.preview_group_source = None;
                     self.preview_material_error = None;
                     if self
@@ -402,8 +402,8 @@ impl App {
             .is_some_and(|show| matches!(show.kind, ShowKind::Ppt(_)));
         let visual_without_com = self.preview.material().is_some_and(|material| {
             matches!(
-                crate::material::MaterialKind::from_name(&material.name),
-                Some(crate::material::MaterialKind::Pdf | crate::material::MaterialKind::Image)
+                crate::core::material::MaterialKind::from_name(&material.name),
+                Some(crate::core::material::MaterialKind::Pdf | crate::core::material::MaterialKind::Image)
             )
         });
         // У одиночного изображения позиция всегда 1; иначе после PPTX/PDF
@@ -413,7 +413,7 @@ impl App {
         }) || self
             .show
             .active()
-            .is_some_and(|active| active.kind == Some(crate::material::MaterialKind::Image));
+            .is_some_and(|active| active.kind == Some(crate::core::material::MaterialKind::Image));
         if image_show {
             self.preview.set_target(1);
         }
@@ -499,8 +499,8 @@ impl App {
         let Some(item) = self.session.items.iter().find(|item| item.id == item_id) else {
             return;
         };
-        if crate::material::MaterialKind::from_name(&item.name)
-            != Some(crate::material::MaterialKind::PowerPoint)
+        if crate::core::material::MaterialKind::from_name(&item.name)
+            != Some(crate::core::material::MaterialKind::PowerPoint)
         {
             self.ui.status = "Изображения слайдов подготавливаются только для PowerPoint".into();
             return;
@@ -612,8 +612,8 @@ impl App {
     pub(crate) fn preview_pause_for_local_show(&mut self, ctx: &egui::Context) {
         let visual_without_com = self.preview.material().is_some_and(|material| {
             matches!(
-                crate::material::MaterialKind::from_name(&material.name),
-                Some(crate::material::MaterialKind::Pdf | crate::material::MaterialKind::Image)
+                crate::core::material::MaterialKind::from_name(&material.name),
+                Some(crate::core::material::MaterialKind::Pdf | crate::core::material::MaterialKind::Image)
             )
         });
         self.preview.set_com_available(visual_without_com);
@@ -628,9 +628,9 @@ impl App {
                     let kind = self
                         .preview
                         .material()
-                        .and_then(|material| crate::material::MaterialKind::from_name(&material.name));
+                        .and_then(|material| crate::core::material::MaterialKind::from_name(&material.name));
                     let result = match kind {
-                        Some(crate::material::MaterialKind::Image) => {
+                        Some(crate::core::material::MaterialKind::Image) => {
                             self.image_preview_generations.insert(generation);
                             match image::image_dimensions(&path) {
                                 Ok((width, height)) => {
@@ -644,7 +644,7 @@ impl App {
                                 Err(error) => Err(format!("не удалось прочитать изображение: {error}")),
                             }
                         }
-                        Some(crate::material::MaterialKind::Pdf) => {
+                        Some(crate::core::material::MaterialKind::Pdf) => {
                             self.pdf_preview.open(generation, request_id, path)
                         }
                         _ => self
@@ -666,9 +666,9 @@ impl App {
                     path,
                 } => {
                     let kind = self.preview.material().and_then(|material| {
-                        crate::material::MaterialKind::from_name(&material.name)
+                        crate::core::material::MaterialKind::from_name(&material.name)
                     });
-                    if kind == Some(crate::material::MaterialKind::Image) {
+                    if kind == Some(crate::core::material::MaterialKind::Image) {
                         if let Some(key) = self.preview.pending_export_key(generation, request_id) {
                             self.preview.on_rendered(
                                 generation,
@@ -680,7 +680,7 @@ impl App {
                         } else {
                             self.preview.on_export(generation, request_id, Err("потеряна идентичность изображения".into()));
                         }
-                    } else if kind == Some(crate::material::MaterialKind::Pdf) {
+                    } else if kind == Some(crate::core::material::MaterialKind::Pdf) {
                         let key = self.preview.pending_export_key(generation, request_id);
                         let source = self.preview.material().map(|material| material.path.clone());
                         if let (Some(key), Some(source)) = (key.clone(), source) {
@@ -789,14 +789,14 @@ impl App {
     pub(crate) fn preview_select_item(&mut self, id: u64) {
         crate::jlog!("[Preview] select item id={id}");
         let Some(item) = self.session.items.iter().find(|item| item.id == id) else { return };
-        let supported = crate::material::MaterialKind::from_name(&item.name)
-            .or_else(|| crate::material::MaterialKind::from_path(&item.src))
+        let supported = crate::core::material::MaterialKind::from_name(&item.name)
+            .or_else(|| crate::core::material::MaterialKind::from_path(&item.src))
             .is_some_and(|kind| {
                 matches!(
                     kind,
-                    crate::material::MaterialKind::PowerPoint
-                        | crate::material::MaterialKind::Pdf
-                        | crate::material::MaterialKind::Image
+                    crate::core::material::MaterialKind::PowerPoint
+                        | crate::core::material::MaterialKind::Pdf
+                        | crate::core::material::MaterialKind::Image
                 )
             });
         if !supported {
@@ -1060,7 +1060,7 @@ impl App {
                         if self
                             .show
                             .active()
-                            .is_none_or(|active| active.kind != Some(crate::material::MaterialKind::Video))
+                            .is_none_or(|active| active.kind != Some(crate::core::material::MaterialKind::Video))
                         {
                             self.ui.status = format!("Предпросмотр группы: «{name}»");
                         }
@@ -1357,7 +1357,7 @@ impl App {
             self.ui.status = "Кэш предпросмотра очищен".into();
         }
         egui::CollapsingHeader::new(RichText::new("Предпросмотр (диагностика 5.2.1)").size(13.0))
-            .default_open(crate::profile::is_lab())
+            .default_open(crate::storage::profile::is_lab())
             .show(ui, |ui| {
                 let mut select = None;
                 let selected = self.ui.selected.or(self.preview_selected);
@@ -1583,7 +1583,7 @@ pub(crate) fn preview_material_fingerprint(path: &Path) -> Option<(u64, SystemTi
 mod tests {
     use super::*;
     use crate::fleet::protocol::FileMeta;
-    use crate::show_coordinator::ParticipantSeed;
+    use crate::application::show_coordinator::ParticipantSeed;
 
     static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
@@ -2111,9 +2111,9 @@ mod tests {
         let mut app = crate::test_support::test_app();
         let data = std::env::temp_dir().join(format!(
             "presentator_preview_temp_gate_{}",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
-        let temp = crate::preview_temp::PreviewTemp::open_in(&data).unwrap();
+        let temp = crate::storage::preview_temp::PreviewTemp::open_in(&data).unwrap();
         let session = temp.session_dir().to_path_buf();
         std::fs::write(session.join("snapshot.pptx"), b"bytes").unwrap();
         app.preview_temp = Some(temp);

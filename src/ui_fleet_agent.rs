@@ -57,7 +57,7 @@ pub(crate) struct AgentShutdown {
 
 impl AgentApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::new_with_ctx(&cc.egui_ctx, crate::profile::auto_connect(), main_hwnd(cc))
+        Self::new_with_ctx(&cc.egui_ctx, crate::storage::profile::auto_connect(), main_hwnd(cc))
     }
 
     /// Создать Agent внутри работающего процесса. При смене режима
@@ -72,7 +72,7 @@ impl AgentApp {
             let _ = fleet::config::save_section(&path, &cfg, fleet::config::FleetSection::Agent);
         }
         let (cache, cache_error, cache_count, cache_bytes) = match fleet::transfer::Cache::open_with_limits(
-            &crate::profile::data_dir().join("cache"),
+            &crate::storage::profile::data_dir().join("cache"),
             lab_cache_limit(),
             fleet::transfer::MAX_FILE_BYTES,
         ) {
@@ -89,9 +89,9 @@ impl AgentApp {
             main_hwnd,
             auto_connect_pending: auto_connect,
             connect_after_stop: false,
-            lab_mode: crate::profile::is_lab(),
-            lab_disconnect_at: if crate::profile::is_lab() {
-                crate::profile::cli().lab_disconnect_after.map(|s| Instant::now() + Duration::from_secs(s))
+            lab_mode: crate::storage::profile::is_lab(),
+            lab_disconnect_at: if crate::storage::profile::is_lab() {
+                crate::storage::profile::cli().lab_disconnect_after.map(|s| Instant::now() + Duration::from_secs(s))
             } else {
                 None
             },
@@ -430,9 +430,9 @@ impl AgentApp {
             return;
         }
         let mut exts: Vec<&str> = vec![fleet::offline::PACK_EXTENSION];
-        exts.extend(crate::material::POWERPOINT_EXTS);
-        exts.extend(crate::material::IMAGE_EXTS);
-        exts.extend(crate::material::VIDEO_EXTS);
+        exts.extend(crate::core::material::POWERPOINT_EXTS);
+        exts.extend(crate::core::material::IMAGE_EXTS);
+        exts.extend(crate::core::material::VIDEO_EXTS);
         exts.push("pdf");
         let Some(files) = rfd::FileDialog::new()
             .add_filter("Пакеты и материалы Presentator", &exts)
@@ -1092,7 +1092,7 @@ struct CacheClearOutcome {
 /// Лабораторный лимит кэша для контролируемой проверки нехватки места.
 /// В обычном профиле переменная окружения игнорируется.
 fn lab_cache_limit() -> u64 {
-    if !crate::profile::is_lab() {
+    if !crate::storage::profile::is_lab() {
         return fleet::transfer::MAX_CACHE_BYTES;
     }
     std::env::var("PRESENTATOR_LAB_CACHE_LIMIT_BYTES")

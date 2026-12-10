@@ -29,7 +29,7 @@ fn animation_cache_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        crate::profile::data_dir()
+        crate::storage::profile::data_dir()
             .join("cache")
             .join("pptx-animations")
     }
@@ -560,7 +560,7 @@ impl App {
     /// передаются Agent как подтверждённая телеметрия.
     pub(crate) fn refresh_animation_expectations_for_sha(&mut self, sha256: &str) {
         let Some(active) = self.show.active() else { return };
-        if active.kind != Some(crate::material::MaterialKind::PowerPoint) {
+        if active.kind != Some(crate::core::material::MaterialKind::PowerPoint) {
             return;
         }
         if !active.material.sha256.eq_ignore_ascii_case(sha256) {
@@ -885,7 +885,7 @@ mod tests {
     #[test]
     fn animation_map_disk_cache_roundtrip() {
         let _guard = animation_cache_test_guard();
-        let sha = format!("disk-{}", crate::net::unique_prefix());
+        let sha = format!("disk-{}", crate::network::net::unique_prefix());
         let mut analysis = PptxAnalysis {
             slide_count: 2,
             ..Default::default()

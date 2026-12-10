@@ -359,7 +359,7 @@ use super::*;
             .participants
             .get("agent-a")
             .unwrap();
-        assert_eq!(agent.current_position.and_then(crate::material::ShowPosition::index), Some(3));
+        assert_eq!(agent.current_position.and_then(crate::core::material::ShowPosition::index), Some(3));
         assert!(agent.pending.is_none());
 
         app.show_synchronize();
@@ -513,7 +513,7 @@ use super::*;
             linked: Vec::new(),
         });
         let readiness = app.operator_material_readiness(510).unwrap();
-        assert_eq!(readiness.kind, Some(crate::material::MaterialKind::Image));
+        assert_eq!(readiness.kind, Some(crate::core::material::MaterialKind::Image));
         assert_eq!(readiness.ready, 0);
         assert_eq!(readiness.total, 0);
         let mut next = 1;
@@ -530,7 +530,7 @@ use super::*;
         );
         assert!(plan.close.is_empty());
         assert!(app.show.next(Instant::now(), &mut || { next += 1; next }).is_err());
-        assert_eq!(app.show.active().unwrap().target_slide, crate::material::ShowPosition::Single);
+        assert_eq!(app.show.active().unwrap().target_slide, crate::core::material::ShowPosition::Single);
     }
 
     #[test]
@@ -717,22 +717,22 @@ use super::*;
             None,
             false,
             0,
-            Some(crate::material::MaterialKind::PowerPoint)
+            Some(crate::core::material::MaterialKind::PowerPoint)
         ));
         assert!(operator_navigation_allowed(
             None,
             false,
             0,
-            Some(crate::material::MaterialKind::Pdf)
+            Some(crate::core::material::MaterialKind::Pdf)
         ));
         assert!(!operator_navigation_allowed(
             None,
             false,
             0,
-            Some(crate::material::MaterialKind::Video)
+            Some(crate::core::material::MaterialKind::Video)
         ));
         assert!(operator_navigation_allowed(
-            Some(crate::material::MaterialKind::Pdf),
+            Some(crate::core::material::MaterialKind::Pdf),
             false,
             0,
             None

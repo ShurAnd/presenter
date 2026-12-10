@@ -6,8 +6,8 @@
 //! председателя здесь не хранятся и должны быть получены заново.
 
 use crate::fleet::protocol::FileMeta;
-use crate::lockfile::FileLock;
-use crate::material::{DisplayMode, MaterialKind, ShowPosition};
+use crate::storage::lockfile::FileLock;
+use crate::core::material::{DisplayMode, MaterialKind, ShowPosition};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -178,7 +178,7 @@ impl SavedActiveShow {
             }
             for retired in &self.retired {
                 validate_agent_id(&retired.agent_id)?;
-                if retired.agent_id == crate::show_coordinator::LOCAL_TARGET
+                if retired.agent_id == crate::application::show_coordinator::LOCAL_TARGET
                     || retired.show_id == 0
                 {
                     return Err("недопустимая запись retired-показа".into());
@@ -247,7 +247,7 @@ impl SavedActiveShow {
             if participant.show_id == 0 {
                 return Err("нулевой show_id участника".into());
             }
-            if participant.agent_id == crate::show_coordinator::LOCAL_TARGET {
+            if participant.agent_id == crate::application::show_coordinator::LOCAL_TARGET {
                 local += 1;
                 if participant.display_mode != DisplayMode::Native {
                     return Err("локальный Controller всегда Native".into());
@@ -272,7 +272,7 @@ impl SavedActiveShow {
         }
         for retired in &self.retired {
             validate_agent_id(&retired.agent_id)?;
-            if retired.agent_id == crate::show_coordinator::LOCAL_TARGET
+            if retired.agent_id == crate::application::show_coordinator::LOCAL_TARGET
                 || retired.show_id == 0
             {
                 return Err("недопустимая запись retired-показа".into());
@@ -346,7 +346,7 @@ pub enum LoadOutcome {
 }
 
 pub fn state_path() -> PathBuf {
-    state_path_for(&crate::profile::data_dir())
+    state_path_for(&crate::storage::profile::data_dir())
 }
 
 pub fn state_path_for(dir: &Path) -> PathBuf {
@@ -911,7 +911,7 @@ mod tests {
                     muted: None
                 },
                 SavedParticipant {
-                    agent_id: crate::show_coordinator::LOCAL_TARGET.into(),
+                    agent_id: crate::application::show_coordinator::LOCAL_TARGET.into(),
                     show_id: 21,
                     display_mode: DisplayMode::Native,
                     locally_closed: false,

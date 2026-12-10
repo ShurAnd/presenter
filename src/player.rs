@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::audio::{Audio, AudioEvent, Deck};
-use crate::net::{AudioInfo, AudioState, Cmd, TrackInfo};
+use crate::network::net::{AudioInfo, AudioState, Cmd, TrackInfo};
 
 pub struct Track {
     pub id: u64,

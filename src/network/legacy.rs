@@ -1,6 +1,6 @@
 //! Сервер, клиент, состояние сервера и резервный сервер.
 
-use super::*;
+use crate::*;
 
 impl App {
     pub(crate) fn port(&mut self) -> Option<u16> {

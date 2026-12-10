@@ -156,7 +156,7 @@ mod tests {
     #[cfg(windows)]
     fn roundtrip() {
         let sub = "Software";
-        let name = format!("Presentator_test_{}_{}", std::process::id(), crate::net::unique_prefix());
+        let name = format!("Presentator_test_{}_{}", std::process::id(), crate::network::net::unique_prefix());
         let _restore = RestoreRegistryValue {
             sub, original: super::get(sub, &name), name: name.clone(),
         };

@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::fleet::protocol::{FileMeta, VideoControl, VideoPhase, VideoStatus};
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 use std::collections::{BTreeMap, VecDeque};
 
 const OPERATOR_OPEN_TIMEOUT: Duration = Duration::from_secs(25);
@@ -549,7 +549,7 @@ pub(crate) struct PendingLocalOperatorClick {
     sha256: String,
     /// Authority, при которой было отправлено локальное намерение. Смена
     /// Chairman/Operator делает ожидание неактуальным.
-    authority: crate::show_coordinator::ControlSource,
+    authority: crate::application::show_coordinator::ControlSource,
     authority_epoch: u64,
     ppt_gen: u64,
     slide: u32,
@@ -1226,8 +1226,8 @@ impl App {
                     .iter()
                     .find(|item| item.id == item_id)
                     .is_some_and(|item| {
-                        crate::material::MaterialKind::from_name(&item.name)
-                            .or_else(|| crate::material::MaterialKind::from_path(&item.src))
+                        crate::core::material::MaterialKind::from_name(&item.name)
+                            .or_else(|| crate::core::material::MaterialKind::from_path(&item.src))
                             != Some(MaterialKind::Video)
                     })
                 {
@@ -2935,14 +2935,14 @@ impl App {
                 (
                     material.group_id,
                     material.file.sha256.to_ascii_lowercase(),
-                    EngineKind::from_material(Some(material.kind), crate::material::DisplayMode::Native),
+                    EngineKind::from_material(Some(material.kind), crate::core::material::DisplayMode::Native),
                     position,
                 )
             } else if let Some(closing) = self.operator_runtime.closing.as_ref() {
                 (
                     closing.group_id,
                     closing.material_sha256.to_ascii_lowercase(),
-                    EngineKind::from_material(Some(closing.kind), crate::material::DisplayMode::Native),
+                    EngineKind::from_material(Some(closing.kind), crate::core::material::DisplayMode::Native),
                     None,
                 )
             } else if let Some(previous) = self.operator_runtime.published_engine.as_ref() {
@@ -3859,14 +3859,14 @@ impl App {
         if active.kind != Some(MaterialKind::PowerPoint)
             || active.closing
             || self.show.control_source()
-                != crate::show_coordinator::ControlSource::Operator
+                != crate::application::show_coordinator::ControlSource::Operator
             || self.operator_runtime.material.as_ref().is_none_or(|material| {
                 material.group_id != active.group_id
                     || !material.file.sha256.eq_ignore_ascii_case(&active.material.sha256)
             })
             || !active.participants.values().any(|participant| {
                 participant.online
-                    && participant.display_mode == crate::material::DisplayMode::Native
+                    && participant.display_mode == crate::core::material::DisplayMode::Native
                     && participant.slide_sync
                     && participant.native_action
             })
@@ -3946,7 +3946,7 @@ impl App {
                     .sha256
                     .eq_ignore_ascii_case(&active.material.sha256)
                 || self.show.control_source()
-                    != crate::show_coordinator::ControlSource::Operator
+                    != crate::application::show_coordinator::ControlSource::Operator
             {
                 return false;
             }
@@ -4469,7 +4469,7 @@ impl App {
             return;
         }
         let operator_control = self.show.control_source()
-            == crate::show_coordinator::ControlSource::Operator;
+            == crate::application::show_coordinator::ControlSource::Operator;
         // Политику коррекции определяет Application Runtime. Adapter лишь
         // проверяет собственную очередь команд и исполняет адресную цель.
         let correction = active.playback.correction;
@@ -5386,7 +5386,7 @@ impl App {
         let chairman = self
             .show
             .control_source()
-            != crate::show_coordinator::ControlSource::Operator;
+            != crate::application::show_coordinator::ControlSource::Operator;
         let authority_epoch = self.show.playback.authority_epoch;
         let follow_error = self.operator_runtime.error.is_some();
         let state_allows_intent = matches!(
@@ -5542,7 +5542,7 @@ impl App {
         };
         if active.kind != Some(MaterialKind::PowerPoint)
             || self.show.control_source()
-                != crate::show_coordinator::ControlSource::Operator
+                != crate::application::show_coordinator::ControlSource::Operator
         {
             return;
         }
@@ -5661,7 +5661,7 @@ impl App {
             );
             return;
         }
-        if self.show.control_source() != crate::show_coordinator::ControlSource::Operator {
+        if self.show.control_source() != crate::application::show_coordinator::ControlSource::Operator {
             self.operator_runtime.notice =
                 Some("Локальное действие оператора не распространено: управляет председатель".into());
             jlog!(

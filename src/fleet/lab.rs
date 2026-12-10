@@ -7,7 +7,7 @@
 //! стенда не трогает чужие экземпляры Presentator.
 
 use crate::jlog;
-use crate::profile;
+use crate::storage::profile;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;

@@ -17,8 +17,8 @@ use crate::fleet::recovery::{
     STATE_VERSION,
 };
 use crate::fleet::{AgentRegistry, ControllerHandle};
-use crate::material::{DisplayMode, MaterialKind, ShowPosition};
-use crate::show_coordinator::{
+use crate::core::material::{DisplayMode, MaterialKind, ShowPosition};
+use crate::application::show_coordinator::{
     NavigationPlan, OpenCommand, ParticipantSeed, SlideCommand, StartPlan,
 };
 
@@ -177,7 +177,7 @@ impl ShowRuntime {
                 .authorize_session(&seed.agent_id, seed.session_id);
         }
         for seed in &seeds {
-            if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
+            if seed.agent_id == crate::application::show_coordinator::LOCAL_TARGET {
                 continue;
             }
             let Some(record) = registry.get(&seed.agent_id) else {
@@ -244,7 +244,7 @@ impl ShowRuntime {
         dispatch.close_sent = self.last_dispatch_sent;
         dispatch.close_failed = self.last_dispatch_failed;
         for seed in &seeds {
-            if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
+            if seed.agent_id == crate::application::show_coordinator::LOCAL_TARGET {
                 continue;
             }
             let Some(record) = registry.get(&seed.agent_id) else {
@@ -656,12 +656,12 @@ impl ShowRuntime {
         let participants: Vec<_> = saved
             .participants
             .iter()
-            .filter(|participant| participant.agent_id != crate::show_coordinator::LOCAL_TARGET)
+            .filter(|participant| participant.agent_id != crate::application::show_coordinator::LOCAL_TARGET)
             .collect();
         let retired: Vec<_> = saved
             .retired
             .iter()
-            .filter(|retired| retired.agent_id != crate::show_coordinator::LOCAL_TARGET)
+            .filter(|retired| retired.agent_id != crate::application::show_coordinator::LOCAL_TARGET)
             .collect();
         let mut seeds = Vec::with_capacity(participants.len());
         let mut modes = BTreeMap::new();
@@ -751,7 +751,7 @@ impl ShowRuntime {
         let restore_retired: Vec<_> = saved
             .retired
             .iter()
-            .filter(|retired| retired.agent_id != crate::show_coordinator::LOCAL_TARGET)
+            .filter(|retired| retired.agent_id != crate::application::show_coordinator::LOCAL_TARGET)
             .map(|retired| super::show::RestoreRetiredShow {
                 agent_id: retired.agent_id.clone(),
                 show_id: retired.show_id,
@@ -828,7 +828,7 @@ impl ShowRuntime {
         authority_epoch: u64,
     ) -> Result<(), String> {
         let snapshot = self.service.snapshot();
-        if snapshot.control_source != crate::show_coordinator::ControlSource::Operator {
+        if snapshot.control_source != crate::application::show_coordinator::ControlSource::Operator {
             return Err("локальное наблюдение оператора при чужом authority".into());
         }
         let active = snapshot
@@ -1228,7 +1228,7 @@ impl ShowRuntime {
                         session_id,
                         show_id,
                         operation_id,
-                        position: crate::material::ShowPosition::NotApplicable,
+                        position: crate::core::material::ShowPosition::NotApplicable,
                         click_index: None,
                         absolute_click: false,
                     };

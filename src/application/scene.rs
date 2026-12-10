@@ -13,7 +13,7 @@ use crate::application::show::ShowSnapshot;
 use crate::fleet::protocol::{SceneKind, SceneState, SceneTimer};
 use crate::fleet::registry::{AgentConnectionState, AgentRegistry};
 use crate::fleet::{ControllerHandle, FleetEvent};
-use crate::net::{Screen, TimerInfo};
+use crate::network::net::{Screen, TimerInfo};
 use crate::screen::Timer;
 
 /// Допустимое расхождение накопленного времени при сверке таймера после
@@ -373,7 +373,7 @@ impl SceneService {
                 .participants
                 .values()
                 .filter(|participant| {
-                    participant.agent_id != crate::show_coordinator::LOCAL_TARGET
+                    participant.agent_id != crate::application::show_coordinator::LOCAL_TARGET
                 })
                 .map(|participant| {
                     let session = registry

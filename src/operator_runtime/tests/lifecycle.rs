@@ -129,7 +129,7 @@ use super::*;
 
     #[test]
     fn operator_is_never_a_fleet_participant_or_local_target() {
-        use crate::show_coordinator::{ParticipantSeed, ShowCoordinator};
+        use crate::application::show_coordinator::{ParticipantSeed, ShowCoordinator};
         let mut coordinator = ShowCoordinator::default();
         coordinator.start(
             1,
@@ -156,7 +156,7 @@ use super::*;
                 .participants
                 .keys()
                 .all(|agent_id| agent_id != "controller-operator"
-                    && agent_id != crate::show_coordinator::LOCAL_TARGET),
+                    && agent_id != crate::application::show_coordinator::LOCAL_TARGET),
             "операторский runtime не является демонстрационным участником"
         );
     }
@@ -203,7 +203,7 @@ use super::*;
 
     #[test]
     fn stable_local_intent_is_processed_without_new_telemetry() {
-        use crate::show_coordinator::ParticipantSeed;
+        use crate::application::show_coordinator::ParticipantSeed;
         let mut app = crate::test_support::test_app();
         app.cfg.operator_show_material = true;
         let file = FileMeta {
@@ -316,7 +316,7 @@ use super::*;
 
     #[test]
     fn fast_a_b_c_d_opens_only_latest_material_after_release() {
-        use crate::show_coordinator::ParticipantSeed;
+        use crate::application::show_coordinator::ParticipantSeed;
         let mut app = crate::test_support::test_app();
         app.cfg.operator_show_material = true;
         let dir = std::env::temp_dir().join(format!(
@@ -717,7 +717,7 @@ use super::*;
         app.operator_runtime.state = OperatorRuntimeState::Hidden;
         let path = std::env::temp_dir().join(format!(
             "presentator_hidden_change_{}.pptx",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::write(&path, b"stub").unwrap();
         let id = app.session.next_id;

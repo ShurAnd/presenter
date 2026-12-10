@@ -1,7 +1,7 @@
 //! Application-owned Raster request/priority. Платформенная подготовка PNG и
 //! публикация задач в sync worker остаются в `raster.rs`/GUI adapter.
 
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 
 use super::material_snapshot::MaterialSnapshot;
 use super::preview::PreviewSnapshot;
@@ -111,7 +111,7 @@ impl RasterService {
                     .participants
                     .values()
                     .any(|participant| {
-                        participant.display_mode == crate::material::DisplayMode::Raster
+                        participant.display_mode == crate::core::material::DisplayMode::Raster
                     })
         });
         let active_item = active.and_then(|active| {
@@ -152,7 +152,7 @@ impl RasterService {
         };
         let recovery_target = active.and_then(|active| {
             let recovering = active.participants.values().any(|participant| {
-                if participant.display_mode != crate::material::DisplayMode::Raster {
+                if participant.display_mode != crate::core::material::DisplayMode::Raster {
                     return false;
                 }
                 if participant.recovery.is_some() {
@@ -160,9 +160,9 @@ impl RasterService {
                 }
                 !participant.locally_closed
                     && participant.display_transition.as_ref().is_some_and(|transition| {
-                        transition.desired == crate::material::DisplayMode::Raster
+                        transition.desired == crate::core::material::DisplayMode::Raster
                             && transition.phase
-                                != crate::show_coordinator::DisplayTransitionPhase::Failed
+                                != crate::application::show_coordinator::DisplayTransitionPhase::Failed
                     })
             });
             if !recovering {
@@ -189,7 +189,7 @@ impl RasterService {
                     .values()
                     .filter(|participant| {
                         !participant.locally_closed
-                            && participant.display_mode == crate::material::DisplayMode::Raster
+                            && participant.display_mode == crate::core::material::DisplayMode::Raster
                     })
                     .map(|participant| participant.agent_id.clone())
                     .collect()

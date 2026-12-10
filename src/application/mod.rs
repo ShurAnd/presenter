@@ -29,6 +29,7 @@ pub(crate) mod recovery;
 pub(crate) mod runtime;
 pub(crate) mod scheduler;
 pub(crate) mod show;
+pub(crate) mod show_coordinator;
 pub(crate) mod show_dispatch;
 pub(crate) mod show_runtime;
 pub(crate) mod snapshot;

@@ -24,7 +24,7 @@ pub fn path() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        path_for(&crate::profile::data_dir())
+        path_for(&crate::storage::profile::data_dir())
     }
 }
 
@@ -76,7 +76,7 @@ pub fn write(msg: &str) {
 /// Запись в журнал в духе `format!`.
 #[macro_export]
 macro_rules! jlog {
-    ($($t:tt)*) => { $crate::journal::write(&format!($($t)*)) };
+    ($($t:tt)*) => { $crate::diagnostics::journal::write(&format!($($t)*)) };
 }
 
 #[cfg(test)]

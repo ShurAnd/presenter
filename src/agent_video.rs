@@ -1012,7 +1012,7 @@ mod tests {
             std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(),
             Some("I_UNDERSTAND")
         );
-        let path = std::env::temp_dir().join(format!("presentator_bad_video_{}.mp4", crate::net::unique_prefix()));
+        let path = std::env::temp_dir().join(format!("presentator_bad_video_{}.mp4", crate::network::net::unique_prefix()));
         std::fs::write(&path, b"not a video").unwrap();
         let mut runtime = VideoRuntime::new(
             6402,

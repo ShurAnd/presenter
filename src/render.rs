@@ -85,7 +85,7 @@ pub enum Out {
     /// Esc, нажатый в слайд-шоу PowerPoint (перехвачен до PowerPoint).
     ShowEsc,
     /// Свежие показатели этого компьютера (сборщик работает, пока запущен сервер).
-    Health(crate::health::HealthInfo),
+    Health(crate::diagnostics::health::HealthInfo),
     Video { gen: u64, ev: crate::video::VideoEvent },
     /// Фон сцены загружен (номер загрузки — устаревшие отбрасываются).
     Background { gen: u64, result: Result<crate::background::Frames, String> },
@@ -137,7 +137,7 @@ pub enum Out {
     ThumbErr { id: u64, page: usize },
 }
 
-pub use crate::material::{AUDIO_EXTS, VIDEO_EXTS};
+pub use crate::core::material::{AUDIO_EXTS, VIDEO_EXTS};
 
 fn load_pdf(path: &Path) -> Result<Pdf, String> {
     let data = std::fs::read(path).map_err(|e| format!("не удалось прочитать файл: {e}"))?;
@@ -172,7 +172,7 @@ fn prepare_in_background(id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn(
 /// Миниатюра слайда PPTX из картинки, которую сохранил мост к PowerPoint, — в отдельном потоке.
 pub fn load_thumb(id: u64, page: usize, file: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
-        let loaded = std::fs::read(&file).ok().and_then(|jpg| Some((crate::net::decode_image(&jpg)?, jpg)));
+        let loaded = std::fs::read(&file).ok().and_then(|jpg| Some((crate::network::net::decode_image(&jpg)?, jpg)));
         let _ = out.send(match loaded {
             Some((image, jpg)) => Out::Thumb { id, page, image, jpg },
             None => Out::ThumbErr { id, page },
@@ -771,7 +771,7 @@ mod tests {
 
     #[test]
     fn pptx_slide_count_reports_invalid_archives() {
-        let path = std::env::temp_dir().join(format!("presentator-bad-{}.pptx", crate::net::unique_prefix()));
+        let path = std::env::temp_dir().join(format!("presentator-bad-{}.pptx", crate::network::net::unique_prefix()));
         std::fs::write(&path, b"not a zip").unwrap();
         let result = count_slides(&path);
         let _ = std::fs::remove_file(&path);
@@ -1011,7 +1011,7 @@ mod tests {
     }
 
     fn temp_pdf(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("presentator_pdf_{tag}_{}", crate::net::unique_prefix()));
+        let dir = std::env::temp_dir().join(format!("presentator_pdf_{tag}_{}", crate::network::net::unique_prefix()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shapes.pdf");
         write_synthetic_pdf(&path);
@@ -1214,7 +1214,7 @@ mod stage8_tests {
     struct Scratch(PathBuf);
     impl Scratch {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("presentator_stage8_render_{}", crate::net::unique_prefix()));
+            let dir = std::env::temp_dir().join(format!("presentator_stage8_render_{}", crate::network::net::unique_prefix()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }

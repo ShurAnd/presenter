@@ -209,7 +209,7 @@ fn write_file(path: &Path, cfg: &VinteoConfig) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("не удалось создать папку настроек: {e}"))?;
     }
-    crate::config::write_atomic(path, &text).map_err(|e| e.to_string())
+    crate::storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
 }
 
 /// Блокировочный файл рядом с настройками. Ожидание короткое (это GUI-поток),

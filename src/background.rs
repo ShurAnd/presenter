@@ -16,7 +16,7 @@ use eframe::egui::{self, ColorImage};
 use image::{AnimationDecoder, ImageFormat, RgbaImage};
 
 /// Расширения, которые можно выбрать фоном.
-pub const EXTS: [&str; 6] = crate::material::IMAGE_EXTS;
+pub const EXTS: [&str; 6] = crate::core::material::IMAGE_EXTS;
 /// Файлы фона рядом с exe — как в прежних версиях (замена вшитой картинки без программы).
 const EXE_FILES: [&str; 3] = ["background.png", "background.jpg", "background.jpeg"];
 /// Имя выбранного фона в папке настроек (плюс расширение исходного файла).
@@ -314,7 +314,7 @@ mod stage8_tests {
 
     #[test]
     fn missing_background_file_reports_readable_error() {
-        let path = std::env::temp_dir().join(format!("presentator_stage8_no_image_{}.png", crate::net::unique_prefix()));
+        let path = std::env::temp_dir().join(format!("presentator_stage8_no_image_{}.png", crate::network::net::unique_prefix()));
         assert!(load_file(&path, 1024).err().unwrap().contains("не удалось прочитать"));
     }
 

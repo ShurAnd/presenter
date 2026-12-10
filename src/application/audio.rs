@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use crate::audio::AudioEvent;
-use crate::net::{AudioInfo, Cmd};
+use crate::network::net::{AudioInfo, Cmd};
 
 #[derive(Clone, Debug)]
 pub(crate) enum AudioCommand {
@@ -64,7 +64,7 @@ pub(crate) struct AudioService {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AudioShutdownReport {
     pub(crate) tracks: usize,
-    pub(crate) state: crate::net::AudioState,
+    pub(crate) state: crate::network::net::AudioState,
     pub(crate) stop_posted: bool,
     /// libmpv/audio worker не подтверждает освобождение отдельным событием.
     /// `false` означает, что остановка только запрошена; это не доказательство

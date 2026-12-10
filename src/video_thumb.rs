@@ -509,7 +509,7 @@ mod tests {
     fn identity_changes_when_file_changes() {
         let path = std::env::temp_dir().join(format!(
             "presentator_video_thumb_identity_{}.mp4",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::write(&path, b"one").unwrap();
         let first = VideoThumbIdentity::from_path(&path).unwrap();
@@ -649,7 +649,7 @@ mod tests {
     fn corrupt_video_reports_compact_error_without_panic() {
         let path = std::env::temp_dir().join(format!(
             "presentator_video_thumb_bad_{}.mp4",
-            crate::net::unique_prefix()
+            crate::network::net::unique_prefix()
         ));
         std::fs::write(&path, b"not a video").unwrap();
         let identity = VideoThumbIdentity::from_path(&path).unwrap();

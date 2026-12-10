@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::fleet::protocol::FileMeta;
-use crate::material::MaterialKind;
+use crate::core::material::MaterialKind;
 
 use super::material_snapshot::{
     AgentReadiness, MaterialSnapshot, MaterialView, PreparationStatus, TransferStatus,
