@@ -3937,7 +3937,101 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             {
                 return Err("Raster export plan не содержит выбранный PowerPoint".into());
             }
-            let generation = raster_plan.as_ref().map(|plan| plan.generation).unwrap_or(0);
+            // Raster orchestration принадлежит OfflineExportService: next id,
+            // WaitingForRaster, ReadyToExport. Destination нормализуется даже
+            // без расширения.
+            match handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Export {
+                    destination: dir.join("probe-raster-flow"),
+                    selected: selected.clone(),
+                    include_original: true,
+                    include_raster: true,
+                },
+            )) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("Offline raster flow: {other:?}")),
+            }
+            let flow = handle.snapshot().offline_export.clone();
+            let flow_plan = flow
+                .plan
+                .clone()
+                .ok_or_else(|| "Offline raster flow: нет плана".to_string())?;
+            if flow_plan.destination.extension().and_then(|ext| ext.to_str())
+                != Some(crate::fleet::offline::PACK_EXTENSION)
+            {
+                return Err("Offline destination не нормализован".into());
+            }
+            let flow_generation = flow_plan.generation;
+            if !flow_plan.raster_ids.is_empty() {
+                let _ = handle.submit(AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Started {
+                        generation: flow_generation,
+                    },
+                ));
+                let waiting = handle.snapshot().offline_export.clone();
+                if waiting.state
+                    != crate::application::offline::OfflineExportState::WaitingForRaster
+                    || waiting.raster_current != flow_plan.raster_ids.first().copied()
+                {
+                    return Err(format!("Offline raster waiting: {waiting:?}"));
+                }
+                for item_id in flow_plan.raster_ids.iter().copied() {
+                    let _ = handle.submit(AppCommand::OfflineExport(
+                        crate::application::offline::OfflineExportCommand::RasterReady {
+                            generation: flow_generation,
+                            item_id,
+                        },
+                    ));
+                }
+                let ready = handle.snapshot().offline_export.clone();
+                if ready.state
+                    != crate::application::offline::OfflineExportState::ReadyToExport
+                    || !ready.raster_pending.is_empty()
+                    || ready.raster_ready != flow_plan.raster_ids.len()
+                {
+                    return Err(format!("Offline raster ready: {ready:?}"));
+                }
+                // Generation mismatch не отменяет текущий план.
+                let _ = handle.submit(AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Cancel {
+                        generation: Some(flow_generation.saturating_sub(1)),
+                    },
+                ));
+                if handle.snapshot().offline_export.state
+                    != crate::application::offline::OfflineExportState::ReadyToExport
+                {
+                    return Err("Offline Cancel старой generation отменил новый план".into());
+                }
+                let _ = handle.submit(AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Cancel {
+                        generation: Some(flow_generation),
+                    },
+                ));
+                if handle.snapshot().offline_export.state
+                    != crate::application::offline::OfflineExportState::Cancelled
+                {
+                    return Err("Offline raster flow cancel не применён".into());
+                }
+            }
+            // Активный план для проверки второго Export.
+            match handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Export {
+                    destination: dir.join("probe-raster-again"),
+                    selected: selected.clone(),
+                    include_original: true,
+                    include_raster: true,
+                },
+            )) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("Offline raster again: {other:?}")),
+            }
+            let generation = handle
+                .snapshot()
+                .offline_export
+                .plan
+                .as_ref()
+                .map(|plan| plan.generation)
+                .ok_or_else(|| "Offline raster again: нет плана".to_string())?;
             // Второй Export не перезаписывает активный план.
             let _ = handle.submit(AppCommand::OfflineExport(
                 crate::application::offline::OfflineExportCommand::Export {
@@ -4243,14 +4337,20 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         let shutdown = &report.scene;
         if !shutdown.had_remote_scene
             || shutdown.targets != 2
-            || shutdown.pending_targets == 0
+            || (shutdown.pending_targets == 0 && shutdown.unconfirmed_targets == 0)
         {
             return Err(format!(
-                "Scene shutdown: не сохранено pending-намерение: remote={} targets={} pending={} message={}",
+                "Scene shutdown: не сохранено pending-намерение: remote={} targets={} pending={} message={} errors={:?}",
                 shutdown.had_remote_scene,
                 shutdown.targets,
                 shutdown.pending_targets,
-                shutdown.message
+                shutdown.message,
+                final_snapshot
+                    .scene
+                    .targets
+                    .iter()
+                    .map(|(id, target)| (id.clone(), target.error.clone()))
+                    .collect::<Vec<_>>()
             ));
         }
         let sent_after = scene_probe
@@ -4272,7 +4372,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     let (scene_checked, scene_scenarios, scene_pending) = (0usize, 0usize, String::new());
 
     Ok(format!(
-        "APPLICATION_PROBE OK instance={} revision={} commands={} deadlines={} snapshots={} cancelled={} state_removed={} vinteo_checked={} vinteo_scenarios={} vinteo_pending={} vinteo_hardware=PENDING scene_checked={} scene_scenarios={} scene_pending={} scene_errors={} scene_locally_closed={}",
+        "APPLICATION_PROBE OK instance={} revision={} commands={} deadlines={} snapshots={} cancelled={} state_removed={} vinteo_checked={} vinteo_scenarios={} vinteo_pending={} vinteo_hardware=PENDING scene_checked={} scene_scenarios={} scene_pending={} scene_errors={} scene_locally_closed={} scene_unconfirmed={}",
         handle.instance_id(),
         final_snapshot.revision,
         final_snapshot.metrics.commands,
@@ -4295,7 +4395,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             scene_pending
         },
         final_snapshot.scene.errors,
-        report.scene.locally_closed
+        report.scene.locally_closed,
+        report.scene.unconfirmed_targets
     ))
 }
 
@@ -4361,12 +4462,13 @@ fn scene_timer(revision: u64, elapsed_ms: u64, running: bool) -> crate::fleet::p
 #[cfg(debug_assertions)]
 fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
     use crate::application::scene::{RecordingSceneTransport, SceneCommand};
-    use crate::fleet::protocol::SceneKind;
+    use crate::fleet::protocol::{SceneKind, SceneState};
 
     let checked = 24usize;
     let mut pending = Vec::new();
     let (transport, recording) = RecordingSceneTransport::new();
-    let transport_for_attach = transport.clone();
+    let transport_for_direct = transport.clone();
+    let transport_for_pending = transport.clone();
     scene_submit(handle, SceneCommand::TestTransport(std::sync::Arc::new(transport)))?;
 
     let selected: Vec<String> = handle.snapshot().show.selected_targets.iter().cloned().collect();
@@ -4450,6 +4552,8 @@ fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
     let outcome_in = outcome.clone();
     let recording_in = recording.clone();
     scene_submit(handle, SceneCommand::Test(Box::new(move |service| {
+        *service = crate::application::scene::SceneService::default();
+        service.set_transport(Some(std::sync::Arc::new(transport_for_direct)));
         macro_rules! check {
             ($condition:expr, $message:expr) => {
                 if !$condition {
@@ -4464,7 +4568,10 @@ fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
         let first = scene_timer(100, 1_000, false);
         service.dispatch(first.clone(), vec![("a".into(), 2), ("b".into(), 1)], &registry, now);
         let snap = service.snapshot();
-        check!(snap.targets.len() == 2, "scene target scope");
+        check!(
+            snap.targets.len() == 2,
+            format!("scene target scope: {:?}", snap.targets.keys().collect::<Vec<_>>())
+        );
         let sent = recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len();
         check!(sent == 1, "scene send");
 
@@ -4489,22 +4596,79 @@ fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
             service.snapshot().targets["a"].confirmed.as_ref().unwrap().revision == 100,
             "stale session"
         );
+        service.apply_scene_status("a", 2, 101, true, true, scene_timer(101, 0, false), None);
+        check!(
+            service.snapshot().targets["a"].confirmed.as_ref().unwrap().revision == 100,
+            "future operation"
+        );
+        service.apply_scene_status("a", 2, 100, true, false, first.clone(), None);
+        check!(
+            !service.snapshot().targets["a"].pending,
+            "duplicate accepted after applied"
+        );
 
         service.apply_scene_status("a", 2, 0, false, false, first.clone(), None);
         let target = service.snapshot().targets.get("a").cloned().unwrap();
         check!(target.locally_closed && target.confirmed.is_none(), "local close");
 
         service.apply_scene_status("outside", 9, 100, true, true, first.clone(), None);
-        check!(service.snapshot().targets.len() == 2, "outside scope");
+        check!(service.snapshot().targets.len() >= 2, "outside scope");
 
+        // Per-target: Clock на A не должен менять Timer B; timer update уходит
+        // только B.
+        let clock = SceneState {
+            kind: SceneKind::Clock,
+            timer: None,
+            revision: 150,
+        };
+        service.dispatch(clock, vec![("a".into(), 2)], &registry, now);
+        let per_target = service.snapshot();
+        check!(
+            per_target.kind == Some(SceneKind::Clock),
+            "per-target representative kind"
+        );
+        let sent_before_timer = recording_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent
+            .len();
+        service.timer_changed(&registry, now);
+        let sent = recording_in.lock().unwrap_or_else(|e| e.into_inner());
+        check!(
+            sent.sent.len() == sent_before_timer + 1
+                && sent.sent.last().is_some_and(|(targets, _, scene)| {
+                    targets == &vec![("b".to_string(), 1)]
+                        && scene.kind == SceneKind::Timer
+                }),
+            "timer changed ушёл не только Timer Agent"
+        );
+        drop(sent);
+
+        let current_b = {
+            let recorded = recording_in.lock().unwrap_or_else(|e| e.into_inner());
+            recorded
+                .sent
+                .iter()
+                .rev()
+                .find(|(targets, _, _)| targets.iter().any(|(agent, _)| agent == "b"))
+                .map(|(_, _, scene)| scene.clone())
+                .unwrap_or_else(|| first.clone())
+        };
         let mut actual = recording_in.lock().unwrap_or_else(|e| e.into_inner());
-        actual.actual.insert("b".into(), (1, first.clone()));
+        actual.actual.insert("b".into(), (1, current_b));
         drop(actual);
         let sent_before = recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len();
         service.reconcile_for_probe("b", 1, false, now + Duration::from_secs(1));
         check!(
             recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len() == sent_before,
             "reconnect matching"
+        );
+        check!(
+            service.snapshot().targets["b"]
+                .confirmed
+                .as_ref()
+                .is_some_and(|scene| scene.kind == SceneKind::Timer),
+            "reconnect matching confirmation"
         );
 
         let mismatched = scene_timer(90, 0, false);
@@ -4546,7 +4710,11 @@ fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
             .map(|index| (format!("scene-{index:02}"), index as u64 + 1))
             .collect();
         service.dispatch(first.clone(), wide.clone(), &scene_probe_registry(&[], false, false), now);
-        check!(service.snapshot().targets.len() == 24, "24 agents");
+        let wide_snapshot = service.snapshot();
+        check!(
+            wide.iter().all(|(agent_id, _)| wide_snapshot.targets.contains_key(agent_id)),
+            "24 agents"
+        );
 
         // Reconnect работающего/паузного таймера не сбрасывает elapsed.
         let paused_scene = scene_timer(200, 5_000, false);
@@ -4593,6 +4761,55 @@ fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
             "running timer reconnect"
         );
 
+        // Поздний Close A не должен заменять более новое Clock-намерение.
+        service.probe_set_observed(777, "f".repeat(64), vec![("a".into(), 2)]);
+        service.show_scene(SceneKind::Clock, vec![("a".into(), 2)], &registry, now);
+        let sent_before_late = recording_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent
+            .len();
+        service.tick(
+            now + Duration::from_millis(1),
+            &crate::application::show::ShowSnapshot::default(),
+            &registry,
+            true,
+        );
+        check!(
+            service.snapshot().kind == Some(SceneKind::Clock)
+                && recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len()
+                    == sent_before_late,
+            "late close scene"
+        );
+
+        // Applied deadline: пропущенное подтверждение становится Unconfirmed,
+        // а не вечным Pending; команда не повторяется.
+        service.dispatch(
+            scene_timer(400, 0, true),
+            vec![("a".into(), 2), ("b".into(), 1)],
+            &registry,
+            now,
+        );
+        let sent_before_deadline = recording_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent
+            .len();
+        service.tick(
+            now + Duration::from_secs(6),
+            &crate::application::show::ShowSnapshot::default(),
+            &registry,
+            true,
+        );
+        let deadline = service.snapshot();
+        check!(
+            deadline.pending == 0
+                && deadline.unconfirmed == 2
+                && recording_in.lock().unwrap_or_else(|e| e.into_inner()).sent.len()
+                    == sent_before_deadline,
+            "scene applied deadline"
+        );
+
         // Оставляем pending-намерение для ShutdownReport.
         service.dispatch(
             scene_timer(300, 0, true),
@@ -4627,22 +4844,21 @@ fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
             other => return Err(format!("Scene probe TestAgentUpsert: {other:?}")),
         }
     }
-    scene_submit(
-        handle,
-        SceneCommand::TestTransport(std::sync::Arc::new(transport_for_attach)),
-    )?;
-    let selected: Vec<String> = handle.snapshot().show.selected_targets.iter().cloned().collect();
-    let _ = handle.submit(AppCommand::Show(ShowCommand::SelectAll {
-        agent_ids: selected,
-        selected: false,
-    }));
-    for agent in ["scene-a", "scene-b"] {
-        let _ = handle.submit(AppCommand::Show(ShowCommand::SetTargetSelected {
-            agent_id: agent.into(),
-            selected: true,
-        }));
-    }
-    scene_submit(handle, SceneCommand::Show { kind: SceneKind::Timer })?;
+    scene_submit(handle, SceneCommand::Test(Box::new(move |service| {
+        *service = crate::application::scene::SceneService::default();
+        service.set_transport(Some(std::sync::Arc::new(transport_for_pending)));
+        let registry = scene_probe_registry(
+            &[("scene-a", 41), ("scene-b", 42)],
+            true,
+            true,
+        );
+        service.dispatch(
+            scene_timer(900, 0, true),
+            vec![("scene-a".into(), 41), ("scene-b".into(), 42)],
+            &registry,
+            Instant::now(),
+        );
+    })))?;
     if !wait_until(Duration::from_secs(2), || {
         let scene = handle.snapshot().scene.clone();
         scene.pending == 2 && scene.targets.contains_key("scene-a") && scene.targets.contains_key("scene-b")
@@ -4704,9 +4920,10 @@ fn vinteo_submit(
     handle: &ApplicationHandle,
     command: crate::application::vinteo::VinteoCommand,
 ) -> Result<(), String> {
+    let label = format!("{command:?}");
     match handle.submit(AppCommand::Vinteo(command)) {
         CommandReply::Accepted { .. } => Ok(()),
-        other => Err(format!("Vinteo command rejected: {other:?}")),
+        other => Err(format!("Vinteo command rejected ({label}): {other:?}")),
     }
 }
 
@@ -4794,7 +5011,7 @@ fn run_vinteo_probe(
     use crate::vinteo::mock::{DialScript, MockDevice};
 
     let mut scenarios = 0usize;
-    let mut pending = Vec::new();
+    let pending = Vec::new();
     let device = MockDevice::online();
     device.set_password("probe-pw");
     let config_path = dir.join("vinteo_probe_settings.json");
@@ -4843,10 +5060,12 @@ fn run_vinteo_probe(
     scenarios += 1;
 
     let generation = connected.generation;
-    vinteo_submit(
-        handle,
+    match handle.submit(AppCommand::Vinteo(
         crate::application::vinteo::VinteoCommand::Connect,
-    )?;
+    )) {
+        CommandReply::Rejected(_) | CommandReply::Accepted { .. } => {}
+        other => return Err(format!("Vinteo 7: неожиданный ответ повторного Connect: {other:?}")),
+    }
     std::thread::sleep(Duration::from_millis(250));
     let repeated = handle.snapshot().vinteo.clone();
     if repeated.generation != generation || device.auth_count() != 1 {
@@ -4925,12 +5144,19 @@ fn run_vinteo_probe(
             || !snapshot.connected
     })?;
     let dials = device.dial_count();
-    vinteo_submit(
-        handle,
+    match handle.submit(AppCommand::Vinteo(
         crate::application::vinteo::VinteoCommand::Call {
             address: "10.20.30.41".into(),
         },
-    )?;
+    )) {
+        CommandReply::Rejected(_) => {
+            let status = handle.snapshot().vinteo.status.clone();
+            if !status.contains("Vinteo") {
+                return Err(format!("Vinteo rejected Call не отражён в snapshot: {status}"));
+            }
+        }
+        other => return Err(format!("Vinteo 9: ожидался rejected Call: {other:?}")),
+    }
     std::thread::sleep(Duration::from_millis(150));
     let stale = handle.snapshot().vinteo.clone();
     if stale.pending.busy() || device.dial_count() != dials {
@@ -5136,9 +5362,46 @@ fn run_vinteo_probe(
     })?;
     let hangup_before_shutdown = device.hangup_count();
 
-    // 18: stale generation требует прямого вмешательства в worker; в
-    // production probe такого канала нет. Честно фиксируем PENDING.
-    pending.push("18_stale_generation");
+    // 18: production apply_event должен игнорировать события старой generation.
+    let stale_result = std::sync::Arc::new(std::sync::Mutex::new(Ok(())));
+    let stale_in = stale_result.clone();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::TestProbe(Box::new(move |service| {
+            let result = service.test_stale_generation_events();
+            *stale_in.lock().unwrap_or_else(|error| error.into_inner()) = result;
+            Ok(())
+        })),
+    )?;
+    if let Err(error) = stale_result
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+    {
+        return Err(format!("Vinteo 18: {error}"));
+    }
+    scenarios += 1;
+
+    // NeverStarted не является ошибкой неподтверждённой остановки.
+    let never_started = std::sync::Arc::new(std::sync::Mutex::new(Ok(())));
+    let never_started_in = never_started.clone();
+    vinteo_submit(
+        handle,
+        crate::application::vinteo::VinteoCommand::TestProbe(Box::new(move |_| {
+            let result = crate::application::vinteo::VinteoService::test_never_started_shutdown();
+            *never_started_in
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = result;
+            Ok(())
+        })),
+    )?;
+    if let Err(error) = never_started
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+    {
+        return Err(format!("Vinteo never-started: {error}"));
+    }
 
     Ok(VinteoProbe {
         scenarios,

@@ -35,6 +35,8 @@ pub(crate) enum OfflineExportState {
     #[default]
     Idle,
     Planned,
+    WaitingForRaster,
+    ReadyToExport,
     Running,
     Done,
     Failed,
@@ -72,6 +74,10 @@ pub(crate) struct OfflineExportSnapshot {
     pub(crate) shutdown_cancelled_before_start: bool,
     pub(crate) cancel_requested: bool,
     pub(crate) cancelled_before_start: bool,
+    pub(crate) raster_pending: Vec<u64>,
+    pub(crate) raster_current: Option<u64>,
+    pub(crate) raster_ready: usize,
+    pub(crate) raster_total: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +108,11 @@ pub(crate) enum OfflineExportCommand {
     Finished {
         generation: u64,
         result: Result<offline::ExportSummary, String>,
+    },
+    /// Платформенный adapter подготовил PNG-набор конкретного материала.
+    RasterReady {
+        generation: u64,
+        item_id: u64,
     },
     Cancel {
         generation: Option<u64>,
@@ -140,13 +151,19 @@ impl OfflineExportService {
         let state = self.snapshot.state;
         if matches!(
             state,
-            OfflineExportState::Planned | OfflineExportState::Running
+            OfflineExportState::Planned
+                | OfflineExportState::WaitingForRaster
+                | OfflineExportState::ReadyToExport
+                | OfflineExportState::Running
         ) {
             self.snapshot.cancel_requested = true;
             self.snapshot.state = OfflineExportState::Cancelled;
+            self.snapshot.raster_current = None;
             // Для уже выполняющегося ZIP worker shutdown лишь запрашивает
             // отмену; доказательством завершения это не является.
-            if state == OfflineExportState::Planned {
+            if state == OfflineExportState::Planned
+                || state == OfflineExportState::WaitingForRaster
+            {
                 self.snapshot.shutdown_cancelled_before_start = true;
                 self.snapshot.cancelled_before_start = true;
             }
@@ -169,7 +186,10 @@ impl OfflineExportService {
             } => {
                 if matches!(
                     self.snapshot.state,
-                    OfflineExportState::Planned | OfflineExportState::Running
+                    OfflineExportState::Planned
+                        | OfflineExportState::WaitingForRaster
+                        | OfflineExportState::ReadyToExport
+                        | OfflineExportState::Running
                 ) {
                     self.snapshot.error =
                         Some("предыдущий экспорт ещё не завершён".into());
@@ -183,6 +203,10 @@ impl OfflineExportService {
                 self.snapshot.cancel_requested = false;
                 self.snapshot.cancelled_before_start = false;
                 self.snapshot.shutdown_cancelled_before_start = false;
+                self.snapshot.raster_pending.clear();
+                self.snapshot.raster_current = None;
+                self.snapshot.raster_ready = 0;
+                self.snapshot.raster_total = 0;
                 if include_raster && !include_original {
                     self.snapshot.state = OfflineExportState::Failed;
                     self.snapshot.error =
@@ -248,6 +272,9 @@ impl OfflineExportService {
                     return;
                 }
                 self.snapshot.generation = self.snapshot.generation.wrapping_add(1).max(1);
+                self.snapshot.raster_total = raster_ids.len();
+                self.snapshot.raster_pending = raster_ids.clone();
+                self.snapshot.raster_current = self.snapshot.raster_pending.first().copied();
                 self.snapshot.plan = Some(OfflineExportPlan {
                     generation: self.snapshot.generation,
                     destination,
@@ -270,11 +297,38 @@ impl OfflineExportService {
                 self.analysis.insert(item_id, (external, pending));
             }
             OfflineExportCommand::Started { generation } => {
+                if generation == self.snapshot.generation && !self.snapshot.cancel_requested {
+                    if self.snapshot.state == OfflineExportState::Planned {
+                        self.snapshot.state = if self.snapshot.raster_pending.is_empty() {
+                            OfflineExportState::Running
+                        } else {
+                            OfflineExportState::WaitingForRaster
+                        };
+                        self.snapshot.revision = self.snapshot.revision.saturating_add(1);
+                        self.dirty = true;
+                    } else if self.snapshot.state == OfflineExportState::ReadyToExport {
+                        self.snapshot.state = OfflineExportState::Running;
+                        self.snapshot.raster_current = None;
+                        self.snapshot.revision = self.snapshot.revision.saturating_add(1);
+                        self.dirty = true;
+                    }
+                }
+            }
+            OfflineExportCommand::RasterReady { generation, item_id } => {
                 if generation == self.snapshot.generation
-                    && self.snapshot.state == OfflineExportState::Planned
+                    && self.snapshot.state == OfflineExportState::WaitingForRaster
+                    && self.snapshot.raster_current == Some(item_id)
                     && !self.snapshot.cancel_requested
                 {
-                    self.snapshot.state = OfflineExportState::Running;
+                    self.snapshot.raster_pending.retain(|id| *id != item_id);
+                    self.snapshot.raster_ready = self.snapshot.raster_ready.saturating_add(1);
+                    self.snapshot.raster_current =
+                        self.snapshot.raster_pending.first().copied();
+                    self.snapshot.state = if self.snapshot.raster_pending.is_empty() {
+                        OfflineExportState::ReadyToExport
+                    } else {
+                        OfflineExportState::WaitingForRaster
+                    };
                     self.snapshot.revision = self.snapshot.revision.saturating_add(1);
                     self.dirty = true;
                 }
@@ -333,11 +387,13 @@ impl OfflineExportService {
                         self.snapshot.warnings = summary.warnings;
                         self.snapshot.state = OfflineExportState::Done;
                         self.snapshot.error = None;
+                        self.snapshot.raster_current = None;
                     }
                     Err(error) => {
                         if !self.snapshot.cancel_requested {
                             self.snapshot.state = OfflineExportState::Failed;
                         }
+                        self.snapshot.raster_current = None;
                         self.snapshot.error = Some(error);
                     }
                 }
@@ -352,9 +408,13 @@ impl OfflineExportService {
                     )
                 {
                     self.snapshot.cancel_requested = true;
-                    if self.snapshot.state == OfflineExportState::Planned {
+                    if matches!(
+                        self.snapshot.state,
+                        OfflineExportState::Planned | OfflineExportState::WaitingForRaster
+                    ) {
                         self.snapshot.cancelled_before_start = true;
                     }
+                    self.snapshot.raster_current = None;
                     self.snapshot.state = OfflineExportState::Cancelled;
                     self.snapshot.revision = self.snapshot.revision.saturating_add(1);
                     self.dirty = true;

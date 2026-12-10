@@ -8,9 +8,13 @@ use std::time::{Duration, Instant};
 
 use crate::vinteo::config::{self, VinteoConfig};
 use crate::vinteo::models::{AuthState, Availability, CallState, Favorite, Freshness, PendingOp};
-use crate::vinteo::protocol::{CallParams, CallProtocol, VinteoApi};
+use crate::vinteo::protocol::{CallParams, CallProtocol};
+#[cfg(debug_assertions)]
+use crate::vinteo::protocol::VinteoApi;
+#[cfg(debug_assertions)]
+use crate::vinteo::spawn;
 use crate::vinteo::{
-    client, credentials, start, start_diagnostic, spawn, VinteoEvent, VinteoHandle, VinteoRequest,
+    client, credentials, start, start_diagnostic, VinteoEvent, VinteoHandle, VinteoRequest,
     VinteoWhat,
 };
 
@@ -89,6 +93,9 @@ pub(crate) enum VinteoCommand {
     /// runtime-потоке. В production-сборке вариант отсутствует.
     #[cfg(test)]
     Test(Box<dyn FnOnce(&mut VinteoService) + Send>),
+    /// Probe: проверить production apply_event на устаревшей generation.
+    #[cfg(debug_assertions)]
+    TestProbe(Box<dyn FnOnce(&mut VinteoService) -> Result<(), String> + Send>),
 }
 
 impl std::fmt::Debug for VinteoCommand {
@@ -113,6 +120,8 @@ impl std::fmt::Debug for VinteoCommand {
             Self::TestConfigPath(_) => "TestConfigPath",
             #[cfg(test)]
             Self::Test(_) => "Test",
+            #[cfg(debug_assertions)]
+            Self::TestProbe(_) => "TestProbe",
         };
         f.write_str(name)
     }
@@ -362,6 +371,7 @@ pub(crate) struct VinteoService {
     status: String,
     error: Option<String>,
     lifecycle: VinteoLifecycle,
+    shutdown_was_running: bool,
     revision: u64,
     dirty: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -416,6 +426,7 @@ impl Default for VinteoService {
             status: String::new(),
             error: None,
             lifecycle: VinteoLifecycle::NeverStarted,
+            shutdown_was_running: false,
             revision: 0,
             dirty: true,
             wake: Arc::new(|| {}),
@@ -595,6 +606,77 @@ impl VinteoService {
         }
     }
 
+    /// Проверить намерение до его исполнения. Возвращает причину отказа, не
+    /// меняя состояние; Runtime публикует её в snapshot как Rejected.
+    pub(crate) fn validate_command(
+        &self,
+        command: &VinteoCommand,
+        controller: bool,
+    ) -> Result<(), String> {
+        let connection_command = matches!(
+            command,
+            VinteoCommand::Connect
+                | VinteoCommand::ConnectWithPassword(_)
+                | VinteoCommand::CheckOnce
+        );
+        if connection_command && !controller {
+            return Err("управление Vinteo доступно только на машине Controller".into());
+        }
+        match command {
+            VinteoCommand::Connect | VinteoCommand::ConnectWithPassword(_) => {
+                if !self.cfg.enabled {
+                    return Err("интеграция выключена".into());
+                }
+                client::validate_base_url(&self.cfg.base_url)?;
+                if !self.closing.is_empty()
+                    || (self.requested && self.handle.is_some())
+                {
+                    return Err("подключение уже выполняется или кодек занят".into());
+                }
+                if let VinteoCommand::ConnectWithPassword(password) = command {
+                    if password.expose().is_empty() {
+                        return Err("пароль не введён".into());
+                    }
+                }
+                Ok(())
+            }
+            VinteoCommand::CheckOnce => self.can_check().map_err(str::to_string),
+            VinteoCommand::Call { address } => {
+                self.can_dial().map_err(str::to_string)?;
+                if address.trim().is_empty() {
+                    return Err("укажите адрес абонента".into());
+                }
+                Ok(())
+            }
+            VinteoCommand::HangUp => self.can_hangup().map_err(str::to_string),
+            VinteoCommand::Acknowledge => {
+                if self.can_acknowledge() {
+                    Ok(())
+                } else {
+                    Err("подтверждать нечего".into())
+                }
+            }
+            VinteoCommand::Disconnect
+            | VinteoCommand::SetEnabled(_)
+            | VinteoCommand::ApplyConfig(_)
+            | VinteoCommand::SetProtocol(_)
+            | VinteoCommand::SaveFavorite { .. }
+            | VinteoCommand::RemoveFavorite(_)
+            | VinteoCommand::ClearCredentials => Ok(()),
+            #[cfg(debug_assertions)]
+            VinteoCommand::TestApi(_)
+            | VinteoCommand::TestConfigPath(_)
+            | VinteoCommand::TestProbe(_) => Ok(()),
+            #[cfg(test)]
+            VinteoCommand::Test(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn reject(&mut self, reason: String) {
+        self.status = format!("Vinteo: {reason}");
+        self.touch();
+    }
+
     pub(crate) fn handle(&mut self, command: VinteoCommand, controller: bool) {
         match command {
             VinteoCommand::Connect => self.connect(controller),
@@ -624,6 +706,12 @@ impl VinteoService {
             }
             #[cfg(test)]
             VinteoCommand::Test(action) => action(self),
+            #[cfg(debug_assertions)]
+            VinteoCommand::TestProbe(action) => {
+                if let Err(error) = action(self) {
+                    self.status = format!("Vinteo probe: {error}");
+                }
+            }
         }
         // Даже отказ валидации меняет статус/ошибку, который GUI обязан
         // увидеть в snapshot. Команда не является длительной операцией.
@@ -730,7 +818,12 @@ impl VinteoService {
         self.touch();
     }
 
-    fn check_once(&mut self, _controller: bool) {
+    fn check_once(&mut self, controller: bool) {
+        if !controller {
+            self.status = "Vinteo: управление доступно только на машине Controller".into();
+            self.touch();
+            return;
+        }
         if let Err(reason) = self.can_check() {
             self.status = format!("Vinteo: {reason}");
             return;
@@ -776,7 +869,14 @@ impl VinteoService {
         }
     }
 
-    fn start_worker(&mut self, _controller: bool) {
+    fn start_worker(&mut self, controller: bool) {
+        if !controller {
+            self.requested = false;
+            self.diagnostic = false;
+            self.status = "Vinteo: управление доступно только на машине Controller".into();
+            self.touch();
+            return;
+        }
         self.gen = self.gen.wrapping_add(1);
         let gen = self.gen;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1465,12 +1565,18 @@ impl VinteoService {
         }
     }
 
-    pub(crate) fn shutdown(&mut self) -> VinteoShutdownReport {
-        let was_running = self.handle.is_some() || !self.closing.is_empty();
+    /// Начать shutdown без ожидания worker. Ожидание выполняется в
+    /// `finish_shutdown` после остальных прикладных результатов.
+    pub(crate) fn begin_shutdown(&mut self) {
+        self.shutdown_was_running = self.handle.is_some() || !self.closing.is_empty();
         self.requested = false;
         self.diagnostic = false;
         // Shutdown не отправляет HangUp: физический разговор на кодеке не трогаем.
         self.stop_worker();
+    }
+
+    pub(crate) fn finish_shutdown(&mut self) -> VinteoShutdownReport {
+        let was_running = self.shutdown_was_running;
         // Ограниченное ожидание фактического завершения worker'ов.
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.closing.is_empty() && Instant::now() < deadline {
@@ -1497,12 +1603,18 @@ impl VinteoService {
             release_confirmed,
             unresolved_operations: self.unresolved.len(),
             pending_operation: self.pending.busy(),
-            last_error: if release_confirmed {
+            last_error: if release_confirmed || self.lifecycle == VinteoLifecycle::NeverStarted {
                 None
             } else {
                 Some("Vinteo worker не подтвердил остановку".into())
             },
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn shutdown(&mut self) -> VinteoShutdownReport {
+        self.begin_shutdown();
+        self.finish_shutdown()
     }
 
     #[cfg(debug_assertions)]
@@ -1517,6 +1629,89 @@ impl VinteoService {
     // Тесты Vinteo исторически подготавливали состояния напрямую. После
     // переноса они делают это через runtime-поток, чтобы не появлялся второй
     // изменяемый источник истины.
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_never_started_shutdown() -> Result<(), String> {
+        let mut service = VinteoService::default();
+        let report = service.shutdown();
+        if report.lifecycle != VinteoLifecycle::NeverStarted
+            || report.stop_posted
+            || report.release_confirmed
+            || report.last_error.is_some()
+        {
+            return Err(format!("never-started shutdown: {report:?}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_stale_generation_events(&mut self) -> Result<(), String> {
+        let gen = self.gen;
+        let stale = gen.wrapping_add(1);
+        let before = (
+            self.auth,
+            self.call,
+            self.call_fresh,
+            self.pending,
+            self.pending_id,
+        );
+        self.apply_event(
+            VinteoEvent::Auth {
+                gen: stale,
+                state: AuthState::Failed,
+                note: "stale auth".into(),
+            },
+            gen,
+            Instant::now(),
+        );
+        self.apply_event(
+            VinteoEvent::Call {
+                gen: stale,
+                state: CallState::Connected,
+                peer: "stale-peer".into(),
+                started: None,
+                fresh: Freshness::Fresh,
+                note: "stale call".into(),
+                protocol: "stale".into(),
+                participant: "stale".into(),
+                participants: 9,
+            },
+            gen,
+            Instant::now(),
+        );
+        self.apply_event(
+            VinteoEvent::Operation {
+                gen: stale,
+                op: self.pending_id.saturating_add(1),
+                state: PendingOp::Reconcile,
+            },
+            gen,
+            Instant::now(),
+        );
+        self.apply_event(
+            VinteoEvent::CommandDone {
+                gen: stale,
+                op: self.pending_id.saturating_add(1),
+                what: VinteoWhat::Call,
+                ok: true,
+                uncertain: false,
+                note: "stale done".into(),
+            },
+            gen,
+            Instant::now(),
+        );
+        let after = (
+            self.auth,
+            self.call,
+            self.call_fresh,
+            self.pending,
+            self.pending_id,
+        );
+        if before != after {
+            return Err("stale generation изменила прикладное состояние".into());
+        }
+        Ok(())
+    }
 
     #[cfg(test)]
     pub(crate) fn test_set_config(&mut self, cfg: VinteoConfig) {

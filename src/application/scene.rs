@@ -20,6 +20,9 @@ use crate::screen::Timer;
 /// reconnect. Секундная рассылка ради отрисовки не нужна.
 pub(crate) const SCENE_TIMER_TOLERANCE_MS: u64 = 1_500;
 const RECONNECT_DELAY: Duration = Duration::from_millis(300);
+/// Верхняя граница ожидания Applied. По истечении намерение становится
+/// Unconfirmed и больше не повторяется автоматически.
+const APPLIED_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Транспорт сцены. Production-реализация использует существующий
 /// `ControllerHandle`; probe/test подставляют recording adapter.
@@ -166,6 +169,8 @@ pub(crate) struct SceneTarget {
     pub(crate) error: Option<String>,
     pub(crate) reconnect_at: Option<Instant>,
     pub(crate) online: bool,
+    pub(crate) pending_deadline: Option<Instant>,
+    pub(crate) unconfirmed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -215,6 +220,7 @@ pub(crate) struct SceneTargetView {
     pub(crate) confirmed: Option<SceneState>,
     pub(crate) pending: bool,
     pub(crate) locally_closed: bool,
+    pub(crate) unconfirmed: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -228,6 +234,7 @@ pub(crate) struct SceneSnapshot {
     pub(crate) local_screen: Screen,
     pub(crate) local_timer: TimerInfo,
     pub(crate) pending: usize,
+    pub(crate) unconfirmed: usize,
     pub(crate) errors: usize,
 }
 
@@ -242,6 +249,7 @@ impl Default for SceneSnapshot {
             local_screen: Screen::Background,
             local_timer: Timer::default().info(),
             pending: 0,
+            unconfirmed: 0,
             errors: 0,
         }
     }
@@ -252,6 +260,7 @@ pub(crate) struct SceneShutdownReport {
     pub(crate) had_remote_scene: bool,
     pub(crate) targets: usize,
     pub(crate) pending_targets: usize,
+    pub(crate) unconfirmed_targets: usize,
     pub(crate) locally_closed: usize,
     pub(crate) message: String,
 }
@@ -262,6 +271,7 @@ impl Default for SceneShutdownReport {
             had_remote_scene: false,
             targets: 0,
             pending_targets: 0,
+            unconfirmed_targets: 0,
             locally_closed: 0,
             message: String::new(),
         }
@@ -434,37 +444,47 @@ impl SceneService {
                 error,
                 reconnect_at: None,
                 online,
+                pending_deadline: capable.then(|| now + APPLIED_DEADLINE),
+                unconfirmed: false,
             },
             capable,
         )
     }
 
-    /// Отправить сцену строго зафиксированному набору устройств.
-    pub(crate) fn dispatch(
+    /// Обновить только адресный набор, сохраняя per-target намерения других
+    /// Agent. `send=false` используется для намерения фона после Close.
+    fn update_targets(
         &mut self,
         scene: SceneState,
         scope: Vec<(String, u64)>,
         registry: &AgentRegistry,
         now: Instant,
+        send: bool,
     ) -> usize {
         if scope.is_empty() {
-            self.remote = None;
-            self.set_message(String::new());
-            self.touch();
+            if self.remote.is_none() {
+                self.set_message(String::new());
+            }
             return 0;
         }
-        let mut targets = BTreeMap::new();
+        let mut remote = self.remote.take().unwrap_or_else(|| RemoteScene {
+            scene: scene.clone(),
+            targets: BTreeMap::new(),
+        });
         let mut supported = Vec::new();
         for (agent_id, session_id) in scope {
-            let (target, capable) =
+            let (mut target, capable) =
                 self.target_state(&agent_id, session_id, &scene, registry, now);
-            if capable {
+            target.pending = send && capable;
+            target.pending_deadline = target.pending.then(|| now + APPLIED_DEADLINE);
+            if send && capable {
                 supported.push((agent_id.clone(), target.session_id));
             }
-            targets.insert(agent_id, target);
+            remote.targets.insert(agent_id, target);
         }
+        remote.scene = scene.clone();
         let mut send_error = None;
-        let sent = if supported.is_empty() {
+        let sent = if !send || supported.is_empty() {
             0
         } else {
             let result = self.transport.as_ref().map_or_else(
@@ -476,8 +496,9 @@ impl SceneService {
                 Err(error) => {
                     send_error = Some(error.clone());
                     for (agent_id, _) in &supported {
-                        if let Some(target) = targets.get_mut(agent_id) {
+                        if let Some(target) = remote.targets.get_mut(agent_id) {
                             target.pending = false;
+                            target.pending_deadline = None;
                             target.error = Some(error.clone());
                         }
                     }
@@ -485,7 +506,6 @@ impl SceneService {
                 }
             }
         };
-        let remote = RemoteScene { scene, targets };
         let summary = remote.summary();
         self.message = if let Some(error) = send_error {
             format!("{summary}: {error}")
@@ -497,6 +517,18 @@ impl SceneService {
         self.remote = Some(remote);
         self.touch();
         sent
+    }
+
+    /// Отправить сцену строго зафиксированному набору устройств, не затрагивая
+    /// намерения Agent вне scope.
+    pub(crate) fn dispatch(
+        &mut self,
+        scene: SceneState,
+        scope: Vec<(String, u64)>,
+        registry: &AgentRegistry,
+        now: Instant,
+    ) -> usize {
+        self.update_targets(scene, scope, registry, now, true)
     }
 
     pub(crate) fn show_scene(
@@ -511,12 +543,15 @@ impl SceneService {
             SceneKind::Clock => Screen::Clock,
             SceneKind::Timer => Screen::Timer,
         });
+        // Явное намерение снимает поздний fallback закрытия старой группы.
+        self.observed = None;
         let scene = self.scene_state(kind);
         self.dispatch(scene, scope, registry, now)
     }
 
     /// Записать намерение фона без немедленной сетевой команды: штатный Close
-    /// уже оставляет Agent на фоне, а reconnect сверит цель.
+    /// уже оставляет Agent на фоне, а reconnect сверит цель. Обновляются только
+    /// Agent исходного scope; остальные per-target сцены сохраняются.
     pub(crate) fn on_group_closed(
         &mut self,
         scope: &[(String, u64)],
@@ -524,26 +559,8 @@ impl SceneService {
         now: Instant,
     ) {
         self.observed = None;
-        if scope.is_empty() {
-            return;
-        }
         let scene = self.scene_state(SceneKind::Background);
-        let mut targets = BTreeMap::new();
-        for (agent_id, session_id) in scope {
-            let (mut target, _) = self.target_state(
-                agent_id,
-                *session_id,
-                &scene,
-                registry,
-                now,
-            );
-            target.pending = false;
-            targets.insert(agent_id.clone(), target);
-        }
-        let remote = RemoteScene { scene, targets };
-        self.message = remote.summary();
-        self.remote = Some(remote);
-        self.touch();
+        self.update_targets(scene, scope.to_vec(), registry, now, false);
     }
 
     /// Новый материал получает приоритет только на своих устройствах; сцена
@@ -581,6 +598,11 @@ impl SceneService {
         if remote.targets.is_empty() {
             self.remote = None;
         } else {
+            // Глобальный kind — только UI-проекция; per-target desired остаётся
+            // авторитетным для каждого Agent.
+            if let Some(target) = remote.targets.values().next() {
+                remote.scene = target.desired.clone();
+            }
             self.message = remote.summary();
         }
         self.touch();
@@ -620,10 +642,22 @@ impl SceneService {
             .and_then(|transport| transport.actual_scene(agent_id))
             .filter(|(scene_session, _)| *scene_session == session_id)
             .map(|(_, scene)| scene);
-        if actual
+        if let Some(actual) = actual
             .as_ref()
-            .is_some_and(|actual| scene_matches(target.operation_id, &desired, actual))
+            .filter(|actual| scene_matches(target.operation_id, &desired, actual))
         {
+            if let Some(remote) = self.remote.as_mut() {
+                if let Some(target) = remote.targets.get_mut(agent_id) {
+                    target.session_id = session_id;
+                    target.confirmed = Some(actual.clone());
+                    target.pending = false;
+                    target.pending_deadline = None;
+                    target.unconfirmed = false;
+                    target.error = None;
+                }
+                self.message = remote.summary();
+            }
+            self.touch();
             return;
         }
         desired.revision = crate::application::show::next_presentation_id();
@@ -647,6 +681,8 @@ impl SceneService {
                 target.desired_at = now;
                 target.operation_id = operation_id;
                 target.pending = sent;
+                target.pending_deadline = sent.then(|| now + APPLIED_DEADLINE);
+                target.unconfirmed = false;
                 target.error = (!sent).then(|| "не удалось отправить сцену после reconnect".into());
             }
             let summary = remote.summary();
@@ -680,6 +716,13 @@ impl SceneService {
             );
             return;
         };
+        if operation_id != 0 && operation_id > target.operation_id {
+            crate::jlog!(
+                "[SceneService] UNKNOWN_FUTURE_SCENE_REVISION agent={agent_id} operation={operation_id} current={}",
+                target.operation_id
+            );
+            return;
+        }
         if operation_id != 0 && operation_id < target.operation_id {
             crate::jlog!(
                 "[SceneService] STALE_SCENE_REVISION agent={agent_id} operation={operation_id} current={}",
@@ -687,10 +730,7 @@ impl SceneService {
             );
             return;
         }
-        if target.session_id != 0
-            && target.session_id != session_id
-            && session_id < target.session_id
-        {
+        if target.session_id != 0 && target.session_id != session_id {
             crate::jlog!(
                 "[SceneService] STALE_SCENE_SESSION agent={agent_id} event={session_id} target={} operation={operation_id}",
                 target.session_id
@@ -700,9 +740,17 @@ impl SceneService {
         target.session_id = session_id;
         target.reconnect_at = None;
         if operation_id == 0 && !accepted && !applied && error.is_none() {
-            // Совместимое уведомление Agent: фон закрыт локально.
+            // Совместимое уведомление Agent: фон закрыт локально. Оно не
+            // отменяет более новое ожидающее/неподтверждённое намерение.
+            if target.pending || target.unconfirmed {
+                crate::jlog!(
+                    "[SceneService] STALE_LOCAL_CLOSE agent={agent_id} session={session_id}"
+                );
+                return;
+            }
             target.confirmed = None;
             target.pending = false;
+            target.pending_deadline = None;
             target.error = None;
             target.locally_closed = true;
             let summary = remote.summary();
@@ -716,16 +764,32 @@ impl SceneService {
         if let Some(error) = error {
             target.error = Some(error);
             target.pending = false;
+            target.pending_deadline = None;
+            target.unconfirmed = false;
         } else if applied && accepted {
-            if scene.revision >= target.operation_id {
+            if scene.revision == target.operation_id
+                && scene_matches(target.operation_id, &target.desired, &scene)
+            {
                 target.confirmed = Some(scene);
                 target.error = None;
                 target.pending = false;
+                target.pending_deadline = None;
+                target.unconfirmed = false;
             }
         } else if accepted {
-            // Команда принята, прежний материал ещё освобождается.
-            target.error = None;
-            target.pending = true;
+            // Duplicate Accepted после Applied не возвращает операцию в Pending.
+            let already_applied = target
+                .confirmed
+                .as_ref()
+                .is_some_and(|confirmed| confirmed.revision >= target.operation_id);
+            if !already_applied {
+                target.error = None;
+                target.pending = true;
+                target.unconfirmed = false;
+                target
+                    .pending_deadline
+                    .get_or_insert_with(|| Instant::now() + APPLIED_DEADLINE);
+            }
         }
         let summary = remote.summary();
         self.message = summary;
@@ -735,7 +799,7 @@ impl SceneService {
     pub(crate) fn handle_fleet_event(
         &mut self,
         event: &FleetEvent,
-        _registry: &AgentRegistry,
+        registry: &AgentRegistry,
         _now: Instant,
     ) {
         if let FleetEvent::SceneStatus {
@@ -748,6 +812,15 @@ impl SceneService {
             error,
         } = event
         {
+            if let Some(record) = registry.get(agent_id) {
+                if record.session_id != 0 && record.session_id != *session_id {
+                    crate::jlog!(
+                        "[SceneService] STALE_SCENE_REGISTRY_SESSION agent={agent_id} event={session_id} current={}",
+                        record.session_id
+                    );
+                    return;
+                }
+            }
             self.apply_scene_status(
                 agent_id,
                 *session_id,
@@ -772,6 +845,11 @@ impl SceneService {
             }
             return;
         };
+        // Closing — ещё не новый материал и не повод снимать более новое
+        // намерение Clock/Timer/Background. Ждём фактического завершения Close.
+        if active.closing {
+            return;
+        }
         let same = self.observed.as_ref().is_some_and(|observed| {
             observed.group_id == active.group_id
                 && observed.material_sha256 == active.material.sha256
@@ -801,8 +879,16 @@ impl SceneService {
                 && (!target.online
                     || record.is_some_and(|record| record.session_id != target.session_id))
             {
+                let session_changed = record
+                    .is_some_and(|record| record.session_id != target.session_id);
                 if let Some(record) = record {
                     target.session_id = record.session_id;
+                }
+                if session_changed {
+                    target.confirmed = None;
+                    target.pending = false;
+                    target.pending_deadline = None;
+                    target.unconfirmed = false;
                 }
                 if target.error.is_some() {
                     target.error = None;
@@ -848,6 +934,29 @@ impl SceneService {
         }
         self.observe_show(show, registry, now);
         self.reconcile_registry(registry, now);
+        let mut expired = false;
+        if let Some(remote) = self.remote.as_mut() {
+            for target in remote.targets.values_mut() {
+                if target.pending
+                    && target.pending_deadline.is_some_and(|deadline| deadline <= now)
+                {
+                    target.pending = false;
+                    target.pending_deadline = None;
+                    target.unconfirmed = true;
+                    target.error = Some(
+                        "Agent не подтвердил применение сцены; результат не подтверждён"
+                            .into(),
+                    );
+                    expired = true;
+                }
+            }
+        }
+        if expired {
+            if let Some(remote) = self.remote.as_ref() {
+                self.message = remote.summary();
+            }
+            self.touch();
+        }
         let due = self.remote.as_ref().and_then(|remote| {
             remote.targets.iter().find_map(|(agent_id, target)| {
                 target
@@ -862,6 +971,20 @@ impl SceneService {
                 .is_some_and(|active| active.participants.contains_key(&agent_id));
             self.reconcile_transport_target(&agent_id, session_id, active_participant, now);
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn probe_set_observed(
+        &mut self,
+        group_id: u64,
+        material_sha256: String,
+        scope: Vec<(String, u64)>,
+    ) {
+        self.observed = Some(ObservedShow {
+            group_id,
+            material_sha256,
+            scope,
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -883,16 +1006,17 @@ impl SceneService {
         now: Instant,
     ) {
         let Some(targets) = self.remote.as_ref().and_then(|remote| {
-            (remote.kind() == SceneKind::Timer).then(|| {
-                remote
-                    .targets
-                    .iter()
-                    .map(|(agent_id, target)| (agent_id.clone(), target.session_id))
-                    .collect::<Vec<_>>()
-            })
+            let targets: Vec<(String, u64)> = remote
+                .targets
+                .iter()
+                .filter(|(_, target)| target.desired.kind == SceneKind::Timer)
+                .map(|(agent_id, target)| (agent_id.clone(), target.session_id))
+                .collect();
+            (!targets.is_empty()).then_some(targets)
         }) else {
             return;
         };
+        self.observed = None;
         let scene = self.scene_state(SceneKind::Timer);
         self.dispatch(scene, targets, registry, now);
     }
@@ -912,6 +1036,7 @@ impl SceneService {
                                 confirmed: target.confirmed.clone(),
                                 pending: target.pending,
                                 locally_closed: target.locally_closed,
+                                unconfirmed: target.unconfirmed,
                                 error: target.error.clone(),
                             },
                         )
@@ -925,6 +1050,7 @@ impl SceneService {
             .map(RemoteScene::summary)
             .unwrap_or_default();
         let pending = targets.values().filter(|target| target.pending).count();
+        let unconfirmed = targets.values().filter(|target| target.unconfirmed).count();
         let errors = targets.values().filter(|target| target.error.is_some()).count();
         SceneSnapshot {
             revision: self.revision,
@@ -935,6 +1061,7 @@ impl SceneService {
             local_screen: self.local_screen,
             local_timer: self.timer_info(),
             pending,
+            unconfirmed,
             errors,
         }
     }
@@ -950,6 +1077,13 @@ impl SceneService {
                 .map_or(0, |remote| {
                     remote.targets.values().filter(|target| target.pending).count()
                 }),
+            unconfirmed_targets: self.remote.as_ref().map_or(0, |remote| {
+                remote
+                    .targets
+                    .values()
+                    .filter(|target| target.unconfirmed)
+                    .count()
+            }),
             locally_closed: self
                 .remote
                 .as_ref()
@@ -1067,7 +1201,12 @@ mod tests {
         );
         let remote = service.remote_scene_for_test().expect("scene intent");
         assert!(remote.targets.contains_key("a"));
-        assert!(!remote.targets.contains_key("b"), "B выведен из новой области");
+        assert!(
+            remote.targets.contains_key("b"),
+            "per-target намерение B вне scope сохраняется"
+        );
+        assert_eq!(remote.targets["b"].desired.revision, 100);
+        assert_eq!(remote.targets["a"].desired.revision, 200);
 
         service.apply_scene_status("a", 2, 200, true, false, second.clone(), None);
         let target = &service.remote_scene_for_test().unwrap().targets["a"];
@@ -1083,12 +1222,34 @@ mod tests {
         assert!(service.remote_scene_for_test().unwrap().targets["a"]
             .confirmed
             .is_none());
+        service.apply_scene_status("a", 3, 200, true, true, second.clone(), None);
+        assert!(
+            service.remote_scene_for_test().unwrap().targets["a"]
+                .confirmed
+                .is_none(),
+            "другая session identity не принимается"
+        );
 
         service.apply_scene_status("a", 2, 200, true, true, second.clone(), None);
         let target = &service.remote_scene_for_test().unwrap().targets["a"];
         assert_eq!(target.confirmed.as_ref().unwrap().revision, 200);
         assert_eq!(service.remote_scene_for_test().unwrap().scene.revision, 200);
         assert!(!target.pending);
+
+        // Duplicate Accepted после Applied не возвращает Pending.
+        service.apply_scene_status("a", 2, 200, true, false, second.clone(), None);
+        assert!(!service.remote_scene_for_test().unwrap().targets["a"].pending);
+
+        // Неизвестный будущий operation_id не подтверждает текущую операцию.
+        service.apply_scene_status("a", 2, 300, true, true, scene_timer(300, 0, false), None);
+        assert_eq!(
+            service.remote_scene_for_test().unwrap().targets["a"]
+                .confirmed
+                .as_ref()
+                .unwrap()
+                .revision,
+            200
+        );
 
         service.apply_scene_status("a", 2, 200, false, false, old, None);
         assert_eq!(
@@ -1167,6 +1328,86 @@ mod tests {
         );
     }
 
+    fn online_registry(agents: &[(&str, u64)]) -> AgentRegistry {
+        let mut registry = AgentRegistry::default();
+        for (agent_id, session_id) in agents {
+            let mut record = crate::fleet::registry::AgentRecord::new(agent_id, agent_id);
+            record.state = AgentConnectionState::Online;
+            record.session_id = *session_id;
+            record.capabilities.scene_control = true;
+            registry.upsert(record);
+        }
+        registry
+    }
+
+    #[test]
+    fn per_target_scenes_survive_group_close_and_timer_updates() {
+        let mut service = SceneService::default();
+        let (transport, recording) = RecordingSceneTransport::new();
+        service.set_transport(Some(Arc::new(transport)));
+        let registry = online_registry(&[("a", 1), ("b", 2)]);
+        let now = Instant::now();
+        service.dispatch(
+            scene_timer(100, 1_000, false),
+            vec![("a".into(), 1), ("b".into(), 2)],
+            &registry,
+            now,
+        );
+        let clock = SceneState {
+            kind: SceneKind::Clock,
+            timer: None,
+            revision: 200,
+        };
+        service.dispatch(clock.clone(), vec![("a".into(), 1)], &registry, now);
+        let snap = service.snapshot();
+        assert_eq!(snap.targets["a"].confirmed.as_ref().map(|s| s.kind), None);
+        assert_eq!(service.remote_scene_for_test().unwrap().targets["a"].desired.kind, SceneKind::Clock);
+        assert_eq!(service.remote_scene_for_test().unwrap().targets["b"].desired.kind, SceneKind::Timer);
+
+        let sent_before = recording.lock().unwrap().sent.len();
+        service.timer_changed(&registry, now);
+        let sent = recording.lock().unwrap();
+        assert_eq!(sent.sent.len(), sent_before + 1);
+        assert_eq!(sent.sent.last().unwrap().0, vec![("b".to_string(), 2)]);
+        drop(sent);
+        let remote = service.remote_scene_for_test().unwrap();
+        assert_eq!(remote.targets["a"].desired.kind, SceneKind::Clock);
+        assert_eq!(remote.targets["b"].desired.kind, SceneKind::Timer);
+
+        service.on_group_closed(&[("a".into(), 1)], &registry, now);
+        let remote = service.remote_scene_for_test().unwrap();
+        assert_eq!(remote.targets["a"].desired.kind, SceneKind::Background);
+        assert_eq!(remote.targets["b"].desired.kind, SceneKind::Timer);
+    }
+
+    #[test]
+    fn late_close_does_not_overwrite_newer_scene_and_applied_has_deadline() {
+        let mut service = SceneService::default();
+        let (transport, recording) = RecordingSceneTransport::new();
+        service.set_transport(Some(Arc::new(transport)));
+        let registry = online_registry(&[("a", 1)]);
+        let now = Instant::now();
+        service.observed = Some(ObservedShow {
+            group_id: 10,
+            material_sha256: "a".repeat(64),
+            scope: vec![("a".into(), 1)],
+        });
+        service.show_scene(SceneKind::Clock, vec![("a".into(), 1)], &registry, now);
+        let sent = recording.lock().unwrap().sent.len();
+        service.tick(now + Duration::from_millis(1), &ShowSnapshot::default(), &registry, true);
+        let snap = service.snapshot();
+        assert_eq!(snap.kind, Some(SceneKind::Clock));
+        assert_eq!(recording.lock().unwrap().sent.len(), sent);
+
+        let pending = service.snapshot().targets["a"].pending;
+        assert!(pending);
+        service.tick(now + Duration::from_secs(6), &ShowSnapshot::default(), &registry, true);
+        let target = service.snapshot().targets["a"].clone();
+        assert!(!target.pending);
+        assert!(target.unconfirmed);
+        assert!(target.error.is_some());
+    }
+
     #[test]
     fn scene_timer_reconnect_uses_elapsed_and_revision_tolerance() {
         let at = Instant::now();
@@ -1182,6 +1423,8 @@ mod tests {
             error: None,
             reconnect_at: None,
             online: true,
+            pending_deadline: None,
+            unconfirmed: false,
         };
         let refreshed = refreshed_scene(&target, at + Duration::from_secs(2));
         assert_eq!(refreshed.timer.as_ref().unwrap().elapsed_ms, 3_000);

@@ -378,6 +378,9 @@ pub struct ExportUi {
     pub summary: Option<ExportSummary>,
     /// Прикладные предупреждения о внешних зависимостях.
     pub warnings: Vec<String>,
+    /// Terminal result, который не удалось доставить в runtime с первого раза
+    /// (bounded retry; не теряется после удаления job handle).
+    pub pending_terminal: Option<(u64, Result<ExportSummary, String>)>,
 }
 
 pub struct PendingExport {
@@ -403,6 +406,7 @@ impl Default for ExportUi {
             error: None,
             summary: None,
             warnings: Vec::new(),
+            pending_terminal: None,
         }
     }
 }

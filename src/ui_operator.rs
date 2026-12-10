@@ -11,7 +11,6 @@ use super::*;
 pub(crate) struct PendingOfflineExport {
     pub(crate) command: crate::application::commands::CommandId,
     pub(crate) destination: PathBuf,
-    pub(crate) selected: Vec<u64>,
     pub(crate) include_original: bool,
     pub(crate) include_raster: bool,
 }
@@ -146,6 +145,17 @@ fn fixed_control_slot(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui:
         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
         |ui| add(ui),
     );
+}
+
+fn offline_pack_path(path: &std::path::Path) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(offline::PACK_EXTENSION))
+    {
+        path.to_path_buf()
+    } else {
+        path.with_extension(offline::PACK_EXTENSION)
+    }
 }
 
 fn offline_size_text(bytes: u64) -> String {
@@ -2434,7 +2444,6 @@ impl App {
                 self.pending_offline_export = Some(PendingOfflineExport {
                     command,
                     destination,
-                    selected,
                     include_original: self.offline.include_original,
                     include_raster: self.offline.include_raster,
                 });
@@ -2468,7 +2477,10 @@ impl App {
             return;
         };
         if let Some(expected) = expected {
-            if plan.destination != expected.destination {
+            if plan.destination != offline_pack_path(&expected.destination)
+                || plan.include_original != expected.include_original
+                || plan.include_raster != expected.include_raster
+            {
                 self.offline.error =
                     Some("поздний Accepted относится к другому экспорту".into());
                 return;
@@ -2511,6 +2523,8 @@ impl App {
                 current_raster: None,
                 raster_sets: Vec::new(),
             });
+            // Дальнейшую последовательность Raster определяет
+            // OfflineExportService через snapshot.raster_current/state.
             self.offline.status = "подготовка Raster-слайдов".into();
             let _ = self.application.submit(
                 crate::application::commands::AppCommand::OfflineExport(
@@ -2543,14 +2557,36 @@ impl App {
     }
 
     pub(crate) fn offline_export_cancel(&mut self) {
+        let mut cancel_generation = None;
+        let mut had_raster = false;
         if let Some(pending) = self.pending_offline_export.take() {
             self.application.cancel_command(pending.command);
+            let snapshot = self.application.snapshot().offline_export.clone();
+            if matches!(
+                snapshot.state,
+                crate::application::offline::OfflineExportState::Planned
+                    | crate::application::offline::OfflineExportState::WaitingForRaster
+            ) {
+                if let Some(plan) = snapshot.plan {
+                    if plan.destination == offline_pack_path(&pending.destination)
+                        && plan.include_original == pending.include_original
+                        && plan.include_raster == pending.include_raster
+                    {
+                        cancel_generation = Some(plan.generation);
+                        had_raster = !plan.raster_ids.is_empty();
+                    }
+                }
+            }
+        } else if self.offline.job.is_some() || self.offline.pending.is_some() {
+            if self.offline_export_generation != 0 {
+                cancel_generation = Some(self.offline_export_generation);
+                had_raster = self
+                    .offline
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| !pending.raster_ids.is_empty());
+            }
         }
-        let had_raster = self
-            .offline
-            .pending
-            .as_ref()
-            .is_some_and(|pending| !pending.raster_ids.is_empty());
         self.offline.cancel();
         if had_raster {
             let _ = self.application.submit(
@@ -2559,13 +2595,15 @@ impl App {
                 ),
             );
         }
-        let _ = self.application.submit(
-            crate::application::commands::AppCommand::OfflineExport(
-                crate::application::offline::OfflineExportCommand::Cancel {
-                    generation: Some(self.offline_export_generation),
-                },
-            ),
-        );
+        if let Some(generation) = cancel_generation {
+            let _ = self.application.submit(
+                crate::application::commands::AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Cancel {
+                        generation: Some(generation),
+                    },
+                ),
+            );
+        }
     }
     pub(crate) fn offline_export_window(&mut self, ctx: &egui::Context) {
         if !self.offline.dialog {
@@ -2715,6 +2753,24 @@ impl App {
 
     pub(crate) fn offline_export_tick(&mut self, ctx: &egui::Context) {
         self.offline_export_pending_tick();
+        if let Some((generation, result)) = self.offline.pending_terminal.clone() {
+            match self.application.submit(
+                crate::application::commands::AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Finished {
+                        generation,
+                        result,
+                    },
+                ),
+            ) {
+                crate::application::commands::CommandReply::Accepted { .. } => {
+                    self.offline.pending_terminal = None;
+                }
+                crate::application::commands::CommandReply::Pending { .. } => {}
+                crate::application::commands::CommandReply::Rejected(_)
+                | crate::application::commands::CommandReply::Cancelled { .. } => {}
+                _ => {}
+            }
+        }
         let mut finished = None;
         let mut progress = None;
         if let Some(job) = &self.offline.job {
@@ -2751,14 +2807,22 @@ impl App {
             self.offline.progress = Some(update);
         }
         if let Some(result) = &finished {
-            let _ = self.application.submit(
+            let generation = self.offline_export_generation;
+            match self.application.submit(
                 crate::application::commands::AppCommand::OfflineExport(
                     crate::application::offline::OfflineExportCommand::Finished {
-                        generation: self.offline_export_generation,
+                        generation,
                         result: result.clone(),
                     },
                 ),
-            );
+            ) {
+                crate::application::commands::CommandReply::Accepted { .. } => {}
+                _ => {
+                    // Runtime занят/остановлен: terminal result не теряется
+                    // вместе с job handle и повторяется на следующем tick.
+                    self.offline.pending_terminal = Some((generation, result.clone()));
+                }
+            }
         }
         if let Some(result) = finished {
             self.offline.job = None;
@@ -2796,10 +2860,19 @@ impl App {
                 return;
             }
         };
-        if let Some(id) = pending.current_raster {
-            if self.raster.current_item() != Some(id) {
-                // Экспорт имеет приоритет: возвращаем подготовку к выбранной
-                // презентации, если оператор переключил предпросмотр.
+        let mut export = self.application.snapshot().offline_export.clone();
+        if matches!(
+            export.state,
+            crate::application::offline::OfflineExportState::Cancelled
+                | crate::application::offline::OfflineExportState::Failed
+        ) {
+            return;
+        }
+        if let Some(id) = export.raster_current {
+            if pending.current_raster != Some(id) {
+                // Экспорт имеет приоритет: adapter готовит ровно тот материал,
+                // который назначил OfflineExportService.
+                pending.current_raster = Some(id);
                 self.raster_prepare_item(id);
             }
             if let Some(slides) = self.raster.prepared_slides(id, &self.preview) {
@@ -2812,15 +2885,20 @@ impl App {
                     });
                 }
                 pending.current_raster = None;
+                let _ = self.application.submit(
+                    crate::application::commands::AppCommand::OfflineExport(
+                        crate::application::offline::OfflineExportCommand::RasterReady {
+                            generation: self.offline_export_generation,
+                            item_id: id,
+                        },
+                    ),
+                );
+                export = self.application.snapshot().offline_export.clone();
             }
         }
-        if pending.current_raster.is_none() {
-            if let Some(id) = pending.raster_ids.pop() {
-                pending.current_raster = Some(id);
-                self.raster_prepare_item(id);
-            }
-        }
-        if pending.current_raster.is_none() && pending.raster_ids.is_empty() {
+        if export.state == crate::application::offline::OfflineExportState::ReadyToExport
+            && pending.current_raster.is_none()
+        {
             self.offline.job = Some(offline::start_export(
                 pending.destination.clone(),
                 offline::ExportRequest {
@@ -2838,10 +2916,16 @@ impl App {
             );
             self.offline.status = "упаковка пакета".into();
         } else {
+            pending.current_raster = export.raster_current;
+            if let Some(id) = pending.current_raster {
+                if self.raster.current_item() != Some(id) {
+                    self.raster_prepare_item(id);
+                }
+            }
             self.offline.progress = Some(offline::ExportProgress {
                 phase: offline::ExportPhase::Raster,
-                done: pending.raster_sets.len(),
-                total: pending.raster_sets.len() + pending.raster_ids.len() + 1,
+                done: export.raster_ready,
+                total: export.raster_total,
                 bytes: 0,
                 message: "подготовка растровых слайдов".into(),
             });

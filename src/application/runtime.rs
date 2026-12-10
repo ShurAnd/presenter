@@ -986,7 +986,7 @@ fn run_runtime(
     let preview_requests_cancelled = runtime.preview.shutdown();
     let raster_plan_cancelled = runtime.raster.shutdown();
     let offline_export_state = runtime.offline_export.shutdown();
-    let vinteo_shutdown = runtime.vinteo.shutdown();
+    runtime.vinteo.begin_shutdown();
     let scene_shutdown = runtime.scene.shutdown();
     runtime.show.shutdown_effects();
     let material_save_error = runtime.materials.shutdown(Instant::now()).err();
@@ -997,6 +997,8 @@ fn run_runtime(
     if let Some(error) = &flush_error {
         crate::jlog!("[Application] shutdown_flush_failed: {error}");
     }
+    // Ожидание Vinteo выполняется после остальных прикладных результатов.
+    let vinteo_shutdown = runtime.vinteo.finish_shutdown();
     runtime.shutdown = Some(ShutdownReport {
         flush_error,
         material_save_error,
@@ -1831,10 +1833,20 @@ fn handle_command(
             CommandReply::Accepted { operation: None }
         }
         AppCommand::Vinteo(command) => {
-            runtime
-                .vinteo
-                .handle(command, runtime.mode == AppMode::Controller);
-            CommandReply::Accepted { operation: None }
+            let controller = runtime.mode == AppMode::Controller;
+            match runtime.vinteo.validate_command(&command, controller) {
+                Ok(()) => {
+                    runtime.vinteo.handle(command, controller);
+                    CommandReply::Accepted { operation: None }
+                }
+                Err(reason) => {
+                    runtime.vinteo.reject(reason.clone());
+                    CommandReply::Rejected(AppError {
+                        code: "vinteo_rejected",
+                        message: reason,
+                    })
+                }
+            }
         }
         AppCommand::Scene(command) => {
             handle_scene_command(command, runtime, events, wake)
