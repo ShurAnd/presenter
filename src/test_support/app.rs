@@ -20,7 +20,7 @@ pub(crate) fn test_app() -> App {
     let (cli_tx, cli_rx) = channel();
     let ppt_host = ppt::Host::new(|_, _| {});
     ppt_host.test_reveal_ok.store(true, std::sync::atomic::Ordering::SeqCst);
-    let player = player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, |_| {});
+    let player = crate::engines::audio::player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, |_| {});
     let preview_cache = {
         static NEXT_PREVIEW_DIR: AtomicU64 = AtomicU64::new(1);
         let n = NEXT_PREVIEW_DIR.fetch_add(1, Ordering::SeqCst);
@@ -193,9 +193,9 @@ pub(crate) fn test_app() -> App {
         operator_runtime: crate::operator_runtime::OperatorRuntime::default(),
         shutdown_begun: false,
         preview,
-        material_identity: crate::thumbnails::MaterialIdentityBook::default(),
+        material_identity: crate::materials::thumbnails::MaterialIdentityBook::default(),
         thumbnail_store: None,
-        thumb_prep: crate::material_prep::ThumbnailPrep::default(),
+        thumb_prep: crate::materials::material_prep::ThumbnailPrep::default(),
         raster,
         offline: fleet::offline::ExportUi::default(),
         pdf_preview: pdf_preview::PdfPreview::new("hayro"),

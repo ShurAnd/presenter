@@ -454,11 +454,11 @@ use super::*;
 
     #[test]
     fn pptx_analysis_warning_neither_switches_mode_nor_blocks_presentation_open() {
-        let dir = crate::pptx_analysis::fixtures::scratch("operator-analysis");
+        let dir = crate::materials::pptx_analysis::fixtures::scratch("operator-analysis");
         let path = dir.join("animated.pptx");
-        crate::pptx_analysis::fixtures::write_pptx(
+        crate::materials::pptx_analysis::fixtures::write_pptx(
             &path,
-            &[crate::pptx_analysis::fixtures::TestSlide::new("ppt/slides/slide1.xml")],
+            &[crate::materials::pptx_analysis::fixtures::TestSlide::new("ppt/slides/slide1.xml")],
         );
         let mut app = app();
         app.show
@@ -475,10 +475,10 @@ use super::*;
             repeat: false,
             linked: Vec::new(),
         });
-        let analysis = crate::pptx_analysis::PptxAnalysis {
+        let analysis = crate::materials::pptx_analysis::PptxAnalysis {
             slide_count: 1,
             animation_slides: std::collections::BTreeSet::from([1]),
-            ..crate::pptx_analysis::PptxAnalysis::default()
+            ..crate::materials::pptx_analysis::PptxAnalysis::default()
         };
         app.pptx_analysis.set_ready(505, path, "a", analysis);
         let readiness = app.operator_material_readiness(505).unwrap();

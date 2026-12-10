@@ -16,7 +16,7 @@ use super::*;
         show.animation_analysis_sha = Some(sha.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         show.animation_analysis_rx = Some(rx);
-        let analysis = crate::pptx_analysis::PptxAnalysis {
+        let analysis = crate::materials::pptx_analysis::PptxAnalysis {
             slide_count: 4,
             animation_slides: [2u32].into_iter().collect(),
             ..Default::default()
@@ -32,7 +32,7 @@ use super::*;
         show.animation_analysis_rx = Some(rx);
         tx.send((
             "b".repeat(64),
-            Ok(crate::pptx_analysis::PptxAnalysis {
+            Ok(crate::materials::pptx_analysis::PptxAnalysis {
                 slide_count: 99,
                 ..Default::default()
             }),

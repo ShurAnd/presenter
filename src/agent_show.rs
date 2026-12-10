@@ -502,8 +502,8 @@ pub(crate) struct AgentShow {
     scene_closed_notice: Option<(u64, SceneState)>,
     /// Локальная карта анимаций, построенная по собственному проверенному
     /// PPTX Agent. Не передаётся как телеметрия и не заменяет ClickCount.
-    animation_analysis: Option<std::sync::Arc<crate::pptx_analysis::PptxAnalysis>>,
-    animation_analysis_rx: Option<Receiver<(String, Result<crate::pptx_analysis::PptxAnalysis, String>)>>,
+    animation_analysis: Option<std::sync::Arc<crate::materials::pptx_analysis::PptxAnalysis>>,
+    animation_analysis_rx: Option<Receiver<(String, Result<crate::materials::pptx_analysis::PptxAnalysis, String>)>>,
     animation_analysis_sha: Option<String>,
     /// Независимое COM-уточнение соседних слайдов (source=com_metadata).
     animation_com: BTreeMap<u32, ppt::PptAnimationMetadata>,
@@ -4379,7 +4379,7 @@ impl AgentShow {
         let path = path.to_path_buf();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let result = crate::pptx_analysis::analyze_pptx(&path);
+            let result = crate::materials::pptx_analysis::analyze_pptx(&path);
             let _ = tx.send((sha, result));
         });
         self.animation_analysis = None;

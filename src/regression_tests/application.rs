@@ -71,7 +71,7 @@ fn health_detects_disconnected_monitor_and_hung_ui() {
 
 #[test]
 fn player_playlist_reorder_and_remove_without_audio_device() {
-    let mut p = player::Player::new(true, false, 40, |_| {});
+    let mut p = crate::engines::audio::player::Player::new(true, false, 40, |_| {});
     p.add(PathBuf::from("alpha.mp3"), "A".into());
     p.add(PathBuf::from("beta.mp3"), "B".into());
     p.add(PathBuf::from("gamma.mp3"), "C".into());
@@ -86,7 +86,7 @@ fn player_playlist_reorder_and_remove_without_audio_device() {
 
 #[test]
 fn player_modes_volume_and_clear_do_not_require_audio_device() {
-    let mut p = player::Player::new(true, false, 200, |_| {});
+    let mut p = crate::engines::audio::player::Player::new(true, false, 200, |_| {});
     assert_eq!(p.info().volume, 100);
     p.add(PathBuf::from("one.mp3"), "One".into());
     p.add(PathBuf::from("two.mp3"), "Two".into());

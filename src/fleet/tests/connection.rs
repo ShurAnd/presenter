@@ -758,7 +758,7 @@ fn stage642_video_fleet_smoke() {
 fn stage7_img2_native_raster_fleet_smoke() {
     use crate::fleet::raster::{RasterSlideQuery, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
     use crate::fleet::transfer::{sha256_file_cancellable, verify_object_file, Cache};
-    use crate::preview::{PreviewCache, PreviewEngine, RASTER_1920X1080_PNG};
+    use crate::materials::preview::{PreviewCache, PreviewEngine, RASTER_1920X1080_PNG};
     use std::sync::atomic::AtomicBool;
 
     assert_eq!(
@@ -798,13 +798,13 @@ fn stage7_img2_native_raster_fleet_smoke() {
     }
 
     let (ppt_tx, ppt_rx) = channel();
-    let host = crate::ppt::Host::new(move |generation, event| {
+    let host = crate::engines::powerpoint::Host::new(move |generation, event| {
         let _ = ppt_tx.send((generation, event));
     });
     let preview_root = root.join("preview-cache");
     let mut engine = PreviewEngine::new(PreviewCache::open(&preview_root).unwrap());
     engine.select_material(&source_sha, "stage12_three_slides.pptx", &fixture);
-    let mut preparation = crate::raster::RasterPreparation::new(engine.cache().root());
+    let mut preparation = crate::materials::raster::RasterPreparation::new(engine.cache().root());
     preparation.prepare_all(1);
     let ctx = eframe::egui::Context::default();
     let mut png_exports = 0usize;
@@ -911,11 +911,11 @@ fn stage7_img2_native_raster_fleet_smoke() {
     loop {
         let (_generation, event) = ppt_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         match event {
-            crate::ppt::PptEvent::Ready(3, hwnd) => {
+            crate::engines::powerpoint::PptEvent::Ready(3, hwnd) => {
                 assert_ne!(hwnd, 0);
                 break;
             }
-            crate::ppt::PptEvent::Error(error) => panic!("обычный PPTX не запущен: {error}"),
+            crate::engines::powerpoint::PptEvent::Error(error) => panic!("обычный PPTX не запущен: {error}"),
             _ => {}
         }
     }
@@ -923,8 +923,8 @@ fn stage7_img2_native_raster_fleet_smoke() {
     loop {
         let (_generation, event) = ppt_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         match event {
-            crate::ppt::PptEvent::Pos(2, 3) => break,
-            crate::ppt::PptEvent::Error(error) => panic!("обычный PPTX не перешёл на слайд 2: {error}"),
+            crate::engines::powerpoint::PptEvent::Pos(2, 3) => break,
+            crate::engines::powerpoint::PptEvent::Error(error) => panic!("обычный PPTX не перешёл на слайд 2: {error}"),
             _ => {}
         }
     }

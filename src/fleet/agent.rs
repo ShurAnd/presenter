@@ -2698,7 +2698,7 @@ fn detect_powerpoint() -> Capability {
     }
     #[cfg(windows)]
     {
-        if crate::registry::get(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\POWERPNT.EXE", "").is_some() {
+        if crate::platform::windows::registry::get(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\POWERPNT.EXE", "").is_some() {
             return Capability::Detected;
         }
     }
@@ -2708,8 +2708,8 @@ fn detect_powerpoint() -> Capability {
 fn os_version() -> String {
     #[cfg(windows)]
     {
-        let name = crate::registry::get(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName").unwrap_or_default();
-        let build = crate::registry::get(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").unwrap_or_default();
+        let name = crate::platform::windows::registry::get(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName").unwrap_or_default();
+        let build = crate::platform::windows::registry::get(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").unwrap_or_default();
         if !name.is_empty() {
             return format!("{name} {build}").trim().to_string();
         }
@@ -2718,7 +2718,7 @@ fn os_version() -> String {
 }
 
 fn primary_screen() -> Option<String> {
-    crate::display::list().first().map(|m| m.label(1))
+    crate::platform::windows::display::list().first().map(|m| m.label(1))
 }
 
 #[cfg(test)]

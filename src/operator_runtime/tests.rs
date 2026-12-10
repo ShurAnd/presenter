@@ -81,16 +81,16 @@ use super::*;
     }
 
     fn set_animation_steps(app: &mut App, slide: u32, steps: u32, total: u32) {
-        let mut analysis = crate::pptx_analysis::PptxAnalysis {
+        let mut analysis = crate::materials::pptx_analysis::PptxAnalysis {
             slide_count: total as usize,
             ..Default::default()
         };
         analysis.slide_animations.insert(
             slide,
-            crate::pptx_analysis::SlideAnimationInfo {
+            crate::materials::pptx_analysis::SlideAnimationInfo {
                 slide,
                 estimated_steps: Some(steps),
-                confidence: crate::pptx_analysis::AnimationConfidence::Estimated,
+                confidence: crate::materials::pptx_analysis::AnimationConfidence::Estimated,
                 ..Default::default()
             },
         );

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
-use crate::audio::AudioEvent;
+use crate::engines::audio::AudioEvent;
 use crate::network::net::{AudioInfo, Cmd};
 
 #[derive(Clone, Debug)]
@@ -52,7 +52,7 @@ pub(crate) struct AudioSnapshot {
 }
 
 pub(crate) struct AudioService {
-    player: crate::player::Player,
+    player: crate::engines::audio::player::Player,
     events: Receiver<AudioEvent>,
     revision: u64,
     removal_revision: u64,
@@ -76,7 +76,7 @@ pub(crate) struct AudioShutdownReport {
 impl AudioService {
     pub(crate) fn new(list: bool, repeat: bool, volume: u8) -> Self {
         let (tx, events) = std::sync::mpsc::channel();
-        let player = crate::player::Player::new(
+        let player = crate::engines::audio::player::Player::new(
             list,
             repeat,
             volume,

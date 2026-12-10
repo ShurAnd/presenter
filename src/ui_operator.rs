@@ -20,7 +20,7 @@ use crate::fleet::protocol::{
     PresentationFocus, PresentationPhase, VideoControl, VideoPhase, VideoStatus,
 };
 use crate::fleet::registry::AgentConnectionState;
-use crate::preview::PreviewState;
+use crate::materials::preview::PreviewState;
 use crate::application::show_coordinator::{SlideSyncState, LOCAL_TARGET};
 
 const OPERATOR_VIEWPORT: &str = "operator-window";
@@ -344,7 +344,7 @@ fn visible_thumbnail_rows(
 
 fn thumbnail_key_matches(
     ready: bool,
-    key: Option<&crate::preview::PreviewKey>,
+    key: Option<&crate::materials::preview::PreviewKey>,
     expected_sha: Option<&str>,
 ) -> bool {
     ready
@@ -1161,7 +1161,7 @@ impl App {
         }
     }
 
-    fn media_thumbnail_identity(&mut self) -> Option<crate::video_thumb::VideoThumbIdentity> {
+    fn media_thumbnail_identity(&mut self) -> Option<crate::materials::video_thumb::VideoThumbIdentity> {
         let active_video = self
             .show
             .active()
@@ -1190,7 +1190,7 @@ impl App {
                         .find(|item| item.name == name)
                         .map(|item| item.src.clone())
                 })?;
-            return crate::video_thumb::VideoThumbIdentity::from_path(&path);
+            return crate::materials::video_thumb::VideoThumbIdentity::from_path(&path);
         }
         if self.show.active().is_some() {
             // Активная группа другого формата имеет приоритет над выбором.
@@ -1205,7 +1205,7 @@ impl App {
         {
             return None;
         }
-        crate::video_thumb::VideoThumbIdentity::from_path(&item.src)
+        crate::materials::video_thumb::VideoThumbIdentity::from_path(&item.src)
     }
 
     pub(crate) fn operator_tick(&mut self, now: Instant) {
@@ -3836,14 +3836,14 @@ impl App {
                 self.save_cfg();
             }
             self.operator.titlebar_dark = None;
-            crate::ppt::set_operator_focus(false);
+            crate::engines::powerpoint::set_operator_focus(false);
             return;
         }
         // Сохранённая геометрия — в точках egui. Физические прямоугольники
         // мониторов переводим в точки текущего масштаба; при отсутствии
         // сохранённого монитора окно возвращается в центр основного.
         let ppp = ctx.pixels_per_point().max(0.5);
-        let monitors: Vec<[f32; 4]> = crate::display::list()
+        let monitors: Vec<[f32; 4]> = crate::platform::windows::display::list()
             .iter()
             .map(|monitor| {
                 [
@@ -3896,7 +3896,7 @@ impl App {
                         }
                     }
                 }
-                crate::ppt::set_operator_focus(
+                crate::engines::powerpoint::set_operator_focus(
                     ctx.input(|i| i.viewport().focused.unwrap_or(false)),
                 );
                 if ctx.input(|i| i.viewport().close_requested()) {
@@ -3934,7 +3934,7 @@ impl App {
         if close {
             self.operator.open = false;
             self.operator.titlebar_dark = None;
-            crate::ppt::set_operator_focus(false);
+            crate::engines::powerpoint::set_operator_focus(false);
             if self.operator.geometry_dirty {
                 self.cfg.operator_window = self.operator.last_geometry;
                 self.operator.geometry_dirty = false;

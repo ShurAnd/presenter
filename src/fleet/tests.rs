@@ -457,9 +457,9 @@ mod presentation_tests;
 
 #[cfg(test)]
 fn wait_raster_native_event(
-    rx: &Receiver<(u64, crate::ppt::PptEvent)>,
+    rx: &Receiver<(u64, crate::engines::powerpoint::PptEvent)>,
     generation: u64,
-) -> crate::ppt::PptEvent {
+) -> crate::engines::powerpoint::PptEvent {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -473,14 +473,14 @@ fn wait_raster_native_event(
 
 #[cfg(test)]
 fn drive_raster_native_actions(
-    engine: &mut crate::preview::PreviewEngine,
-    host: &crate::ppt::Host,
-    rx: &Receiver<(u64, crate::ppt::PptEvent)>,
+    engine: &mut crate::materials::preview::PreviewEngine,
+    host: &crate::engines::powerpoint::Host,
+    rx: &Receiver<(u64, crate::engines::powerpoint::PptEvent)>,
     ctx: &eframe::egui::Context,
     png_exports: &mut usize,
 ) {
-    use crate::ppt::PptEvent;
-    use crate::preview::PreviewAction;
+    use crate::engines::powerpoint::PptEvent;
+    use crate::materials::preview::PreviewAction;
     for action in engine.tick() {
         match action {
             PreviewAction::Open { generation, request_id, path, sha256 } => {
@@ -502,7 +502,7 @@ fn drive_raster_native_actions(
                 format,
                 path,
             } => {
-                if format == crate::preview::PreviewImageFormat::Png {
+                if format == crate::materials::preview::PreviewImageFormat::Png {
                     *png_exports += 1;
                 }
                 host.preview_export(
@@ -530,7 +530,7 @@ fn drive_raster_native_actions(
                 expected_size,
                 total_slides,
             } => {
-                let result = crate::preview::verify_raster_image(
+                let result = crate::materials::preview::verify_raster_image(
                     &key,
                     &path,
                     expected_size,

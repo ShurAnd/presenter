@@ -40,8 +40,8 @@ use super::*;
         assert!(first > 40 && last < 70, "дальняя прокрутка: {first}..{last}");
         assert!(last <= 100);
 
-        let mut engine = crate::preview::PreviewEngine::new(
-            crate::preview::PreviewCache::open_with_limits(
+        let mut engine = crate::materials::preview::PreviewEngine::new(
+            crate::materials::preview::PreviewCache::open_with_limits(
                 std::env::temp_dir().join(format!(
                     "operator_virtual_{}_{}",
                     std::process::id(),
@@ -216,11 +216,11 @@ use super::*;
 
     #[test]
     fn thumbnail_texture_requires_ready_material_and_matching_sha() {
-        let key = crate::preview::PreviewKey::new(
+        let key = crate::materials::preview::PreviewKey::new(
             SHA,
             1,
-            crate::preview::THUMB_SIZE,
-            crate::preview::PREVIEW_CACHE_VERSION,
+            crate::materials::preview::THUMB_SIZE,
+            crate::materials::preview::PREVIEW_CACHE_VERSION,
         );
         assert!(
             thumbnail_key_matches(true, Some(&key), Some(SHA)),

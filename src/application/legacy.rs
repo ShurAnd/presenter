@@ -612,10 +612,10 @@ impl App {
                         let accepted = if kind == crate::core::material::MaterialKind::PowerPoint {
                             let action = match action {
                                 crate::application::playback::PlaybackNavAction::Next => {
-                                    crate::ppt::NavAction::Next
+                                    crate::engines::powerpoint::NavAction::Next
                                 }
                                 crate::application::playback::PlaybackNavAction::Previous => {
-                                    crate::ppt::NavAction::Previous
+                                    crate::engines::powerpoint::NavAction::Previous
                                 }
                             };
                             self.operator_runtime_native_action_tracked(action, Some(id))

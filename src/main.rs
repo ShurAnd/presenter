@@ -2,45 +2,31 @@
 
 mod application;
 pub(crate) use application::show_coordinator;
-mod audio;
-mod agent_image;
-mod agent_pdf;
-mod agent_raster;
 mod agent_show;
-mod agent_video;
-mod background;
 mod commands;
 mod core;
 pub(crate) use core::material;
 mod diagnostics;
 pub(crate) use diagnostics::{health, journal};
-mod display;
+mod engines;
+pub(crate) use engines::image::{agent as agent_image, background, raster as agent_raster};
+pub(crate) use engines::pdf::{agent as agent_pdf, preview as pdf_preview, render};
+pub(crate) use engines::powerpoint as ppt;
+pub(crate) use engines::video::{self, agent as agent_video};
 mod fleet;
-mod storage;
-pub(crate) use storage::{config, preview_temp, profile};
-mod material_prep;
-#[cfg(windows)]
-mod mpv;
+mod materials;
+pub(crate) use materials::{material_prep, pptx_analysis, pptx_analysis_app, preview, raster, thumbnails, video_thumb};
 mod network;
 pub(crate) use network::net;
 mod operator_runtime;
-mod pdf_preview;
-mod player;
-mod ppt;
-mod pptx_analysis;
-mod pptx_analysis_app;
-mod preview;
-mod preview_app;
-mod thumbnails;
-mod raster;
-mod registry;
-#[cfg(target_os = "windows")]
-mod pdfium_bundle;
-mod render;
+mod platform;
+pub(crate) use platform::windows::{display, watchdog};
 mod screen;
 mod stage;
 #[cfg(feature = "stage761-test-driver")]
 mod stage761_test_driver;
+mod storage;
+pub(crate) use storage::{config, preview_temp, profile};
 mod theme;
 mod dashboard;
 mod ui;
@@ -51,10 +37,7 @@ mod ui_fleet;
 mod ui_fleet_agent;
 mod ui_settings;
 mod ui_vinteo;
-mod video;
-mod video_thumb;
 mod vinteo;
-mod watchdog;
 #[cfg(test)]
 mod test_support;
 
@@ -966,7 +949,7 @@ struct RenderState {
 struct PlayerState {
     /// Test-only legacy policy object; production GUI к нему не обращается.
     #[cfg(test)]
-    engine: player::Player,
+    engine: crate::engines::audio::player::Player,
     /// Что последний раз записано в audio_<порт>.json.
     saved_audio: String,
     /// Последняя обработанная revision удалённых аудиофайлов.
@@ -1272,7 +1255,7 @@ impl App {
             })
         };
         #[cfg(test)]
-        let player = player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, |_| {});
+        let player = crate::engines::audio::player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, |_| {});
         // Предпросмотр оператора: отдельный дисковый кэш профиля, не кэш Agent.
         let (preview_cache, preview_cache_error) = match preview::PreviewCache::open_unbounded(preview::cache_dir_for_profile()) {
             Ok(cache) => (cache, None),

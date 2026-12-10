@@ -3,20 +3,20 @@ use super::*;
     #[test]
     fn animation_prefetch_window_uses_xml_map_and_current_slide() {
         let mut app = standalone_ppt_app(10, 0, Some(0), 20);
-        let mut analysis = crate::pptx_analysis::PptxAnalysis {
+        let mut analysis = crate::materials::pptx_analysis::PptxAnalysis {
             slide_count: 20,
             ..Default::default()
         };
         for slide in 1..=20u32 {
-            let mut info = crate::pptx_analysis::SlideAnimationInfo {
+            let mut info = crate::materials::pptx_analysis::SlideAnimationInfo {
                 slide,
                 estimated_steps: Some(0),
-                confidence: crate::pptx_analysis::AnimationConfidence::NoSequentialAnimations,
+                confidence: crate::materials::pptx_analysis::AnimationConfidence::NoSequentialAnimations,
                 ..Default::default()
             };
             if slide == 10 {
                 info.estimated_steps = Some(4);
-                info.confidence = crate::pptx_analysis::AnimationConfidence::Estimated;
+                info.confidence = crate::materials::pptx_analysis::AnimationConfidence::Estimated;
             }
             analysis.slide_animations.insert(slide, info);
         }

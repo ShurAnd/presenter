@@ -95,7 +95,7 @@ fn visibility_backoff(failures: u32) -> Duration {
         .saturating_mul(1u32 << shift)
         .min(OPERATOR_VISIBILITY_MAX_BACKOFF)
 }
-const OPERATOR_PDF_RENDER_VERSION: u32 = crate::preview::PREVIEW_CACHE_VERSION;
+const OPERATOR_PDF_RENDER_VERSION: u32 = crate::materials::preview::PREVIEW_CACHE_VERSION;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OperatorRuntimeState {
@@ -897,7 +897,7 @@ pub(crate) struct OperatorRuntime {
     physical_arrow_polled: Instant,
     /// XML-карта анимаций текущего материала и окно предзагрузки +/-3.
     animation_sha: Option<String>,
-    animation_map: Option<std::sync::Arc<crate::pptx_analysis::PptxAnalysis>>,
+    animation_map: Option<std::sync::Arc<crate::materials::pptx_analysis::PptxAnalysis>>,
     animation_slide: Option<u32>,
     animation_entry_seq: u64,
     animation_expected_steps: Option<u32>,
@@ -907,7 +907,7 @@ pub(crate) struct OperatorRuntime {
     animation_metadata_known: bool,
     animation_prefetched: std::collections::BTreeSet<u32>,
     /// Независимый источник `com_metadata` для соседних слайдов.
-    animation_com: BTreeMap<u32, crate::ppt::PptAnimationMetadata>,
+    animation_com: BTreeMap<u32, crate::engines::powerpoint::PptAnimationMetadata>,
     /// Слайды, для которых уже отправлен COM-запрос (успешный или нет).
     animation_com_requested: std::collections::BTreeSet<u32>,
     animation_com_inflight: Option<(u64, u32)>,
@@ -3458,7 +3458,7 @@ impl App {
         gen: u64,
         request_id: u64,
         slide: u32,
-        result: Result<crate::ppt::PptAnimationMetadata, String>,
+        result: Result<crate::engines::powerpoint::PptAnimationMetadata, String>,
     ) -> bool {
         let expected = self.operator_runtime.animation_com_inflight;
         if self.operator_runtime.generation != gen
@@ -6296,10 +6296,10 @@ impl App {
         let request_id = pdf.request_seq.wrapping_add(1).max(1);
         pdf.request_seq = request_id;
         pdf.requested = Some((page, width, height));
-        let key = crate::preview::PreviewKey::new(
+        let key = crate::materials::preview::PreviewKey::new(
             &material.file.sha256,
             page,
-            crate::preview::PreviewSize::new(width.max(16), height.max(16)),
+            crate::materials::preview::PreviewSize::new(width.max(16), height.max(16)),
             OPERATOR_PDF_RENDER_VERSION,
         );
         let result = pdf.preview.render(
