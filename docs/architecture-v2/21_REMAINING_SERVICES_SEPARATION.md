@@ -273,10 +273,10 @@ readiness, устаревший session_id, selective sync и shutdown sync work
 | Метрика | `a6a963e` | №5.6.3 |
 |---|---:|---:|
 | Rust-файлов в `src` | 185 | 186 |
-| Строк Rust | 140 145 | 142 689 |
+| Строк Rust | 140 145 | 142 713 |
 | Строк в test-only файлах | 19 166 | 19 168 |
 | Файлов application | 22 | 23 |
-| Строк application | 14 170 | 15 811 |
+| Строк application | 14 170 | 15 822 |
 | Полей `App` | 62 | 61 |
 | GUI-dependent lifecycle decisions | 0 | 0 |
 | GUI-dependent native readiness observations | 2 | 0 |
