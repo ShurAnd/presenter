@@ -3200,6 +3200,7 @@ dependencies = [
  "image",
  "pdfium-render",
  "presentator-core",
+ "presentator-platform-windows",
  "presentator-pptx",
  "quick-xml",
  "raw-window-handle",
@@ -3226,6 +3227,14 @@ version = "3.2.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "presentator-platform-windows"
+version = "3.2.0"
+dependencies = [
+ "presentator-core",
+ "windows",
 ]
 
 [[package]]
