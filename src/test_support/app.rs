@@ -190,7 +190,7 @@ pub(crate) fn test_app() -> App {
         pending_fleet_attach: None,
         pending_fleet_sync_start: None,
         operator: ui_operator::OperatorState::default(),
-        operator_runtime: crate::operator_runtime::OperatorRuntime::default(),
+        operator_runtime: crate::ui::controller::runtime::OperatorRuntime::default(),
         shutdown_begun: false,
         preview,
         material_identity: crate::materials::thumbnails::MaterialIdentityBook::default(),

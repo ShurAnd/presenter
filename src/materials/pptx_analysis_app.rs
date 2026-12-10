@@ -1,7 +1,7 @@
 use crate::*;
 use crate::materials::pptx_analysis::{MediaKind, PptxAnalysis};
 use crate::materials::preview_app::preview_material_fingerprint;
-use crate::ui_operator::warn_text_color;
+use crate::ui::controller::operator::warn_text_color;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 

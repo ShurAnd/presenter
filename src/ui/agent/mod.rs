@@ -1,7 +1,10 @@
 //! Компактное приложение Agent: подключение, кэш и удалённый показ материалов.
 //! Не содержит полный Controller, локальный аудиоплеер и Vinteo.
 
-use super::*;
+pub(crate) mod show;
+pub(crate) mod stage;
+
+use crate::*;
 use fleet::protocol::HEARTBEAT_SECS;
 use fleet::{AgentEvent, AgentLinkState, FleetState};
 

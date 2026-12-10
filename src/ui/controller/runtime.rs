@@ -5,7 +5,7 @@
 //! Материал открывается только по явной настройке «Запускать материал у
 //! оператора» и всегда в обычном оконном режиме.
 
-use super::*;
+use crate::*;
 use crate::fleet::protocol::{FileMeta, VideoControl, VideoPhase, VideoStatus};
 use crate::core::material::MaterialKind;
 use std::collections::{BTreeMap, VecDeque};
@@ -1091,7 +1091,7 @@ impl OperatorRuntime {
         // Общий монотонный источник идентификаторов: операторское поколение
         // не должно совпасть с небольшим поколением Classic/предпросмотра,
         // иначе чужое событие COM/видео будет принято за своё.
-        self.generation = crate::ui_fleet::next_presentation_id();
+        self.generation = crate::ui::controller::fleet::next_presentation_id();
         self.generation
     }
 

@@ -1,6 +1,8 @@
 //! Интерфейс главного окна: панели, вкладки, список презентаций, окна, справка, клавиши и общие кнопки.
 
-use super::*;
+pub(crate) mod commands;
+
+use crate::*;
 
 /// Карточка раздела: поверхность, рамка и мягкая тень.
 pub(crate) fn ui_card() -> egui::Frame {
@@ -167,7 +169,7 @@ fn keyboard_button(ui: &mut egui::Ui, on: bool, tip: &str) -> egui::Response {
 /// Единый стиль интерфейса (оставлено для тестов и совместимости).
 #[cfg(test)]
 pub(crate) fn configure_operator_style(ctx: &egui::Context) {
-    crate::theme::configure(ctx, false);
+    crate::ui::common::theme::configure(ctx, false);
 }
 
 /// Справка: разделы и строки «что — как».

@@ -46,7 +46,7 @@ pub fn init() {
 
 /// Записать строку. Ошибки записи молча пропускаем — журнал не должен мешать показу.
 pub fn write(msg: &str) {
-    let t = crate::screen::local_time();
+    let t = crate::ui::common::screen::local_time();
     let line = format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [{}] {}\r\n",
         t.year, t.month, t.day, t.h, t.m, t.s, t.ms, std::process::id(), msg.replace('\n', " / ")

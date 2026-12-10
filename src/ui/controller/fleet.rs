@@ -2,7 +2,7 @@
 //! окно Agent. Стиль — существующие карточки/кнопки Presentator; тяжёлых
 //! анимаций и фоновых перерисовок нет.
 
-use super::*;
+use crate::*;
 use fleet::protocol::{
     FleetCommand, SceneKind, FLEET_PROTOCOL_VERSION, HEARTBEAT_SECS,
 };
@@ -4556,7 +4556,7 @@ impl App {
         ui_card().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             self.fleet_recovery_diagnostics(ui);
-            crate::ui_settings::section_tabs(ui, &mut self.ui.fleet_page, &[
+            crate::ui::common::settings::section_tabs(ui, &mut self.ui.fleet_page, &[
                 "Устройства", "Сервер", "Безопасность и подключение", "Локальное тестирование", "Диагностика",
             ]);
             egui::ScrollArea::vertical().id_salt(("fleet_scroll", self.ui.fleet_page)).auto_shrink([false, false]).show(ui, |ui| {

@@ -4,7 +4,7 @@
 //! предпросмотр остаются в одном Controller. `ShowCoordinator` остаётся
 //! единственным источником целевого слайда, участников и синхронизации.
 
-use super::*;
+use crate::*;
 
 /// Команда OfflineExport, ожидающая подтверждения Runtime. Хранит точное
 /// намерение, чтобы поздний Accepted не запустил чужой/последний план.
@@ -1598,7 +1598,7 @@ impl App {
             .or_else(|| self.compact_status_text());
         let mode_hover = compact_group.or(restore);
         let problem_color = if self.operator_runtime.state
-            == crate::operator_runtime::OperatorRuntimeState::Failed
+            == crate::ui::controller::runtime::OperatorRuntimeState::Failed
         {
             RED
         } else {
@@ -1706,7 +1706,7 @@ impl App {
             self.operator_group_view()
         };
         if ui.available_width() < OPERATOR_WIDE_MIN_WIDTH {
-            crate::ui_settings::section_tabs(ui, &mut self.operator.compact_page, &["Материалы", "Показ", "Устройства"]);
+            crate::ui::common::settings::section_tabs(ui, &mut self.operator.compact_page, &["Материалы", "Показ", "Устройства"]);
             match self.operator.compact_page {
                 0 => self.operator_materials_panel(ui, view),
                 2 => self.operator_devices_panel(ui),

@@ -3,8 +3,8 @@
 //! Сеть к кодеку не создаётся до нажатия «Подключиться» и прекращается после
 //! «Отключиться»; переключение вкладок подключение не меняет.
 
-use super::*;
-use crate::ui_settings::section;
+use crate::*;
+use crate::ui::common::settings::section;
 use vinteo::models::{AuthState, CallState, Favorite, Freshness};
 
 /// Исторический результат разовой проверки: не выдаётся за действующую сессию.

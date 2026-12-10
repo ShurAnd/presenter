@@ -1,7 +1,7 @@
 //! Вкладка «Настройки»: экран показа, запуск, управление, журнал. Всё, что не про сеть
 //! (прежде лежало на вкладке «Сеть»).
 
-use super::*;
+use crate::*;
 
 impl App {
     pub(crate) fn settings_panel(&mut self, ui: &mut egui::Ui) {

@@ -1884,7 +1884,7 @@ impl VinteoService {
 
 fn now_text(now: Instant) -> String {
     let _ = now;
-    let t = crate::screen::local_time();
+    let t = crate::ui::common::screen::local_time();
     format!("{:02}:{:02}:{:02}", t.h, t.m, t.s)
 }
 

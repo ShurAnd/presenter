@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use fleet::AgentHandle;
@@ -5259,12 +5259,12 @@ impl AgentShow {
                     }
                     if let Some(timer) = &scene_timer {
                         scene_repaint =
-                            crate::screen::draw_timer(ui.painter(), rect, timer);
+                            crate::ui::common::screen::draw_timer(ui.painter(), rect, timer);
                     } else if scene
                         .as_ref()
                         .is_some_and(|scene| scene.kind == SceneKind::Clock)
                     {
-                        scene_repaint = Some(crate::screen::draw_clock(ui.painter(), rect));
+                        scene_repaint = Some(crate::ui::common::screen::draw_clock(ui.painter(), rect));
                     }
                 }
                 if background_close_allowed {

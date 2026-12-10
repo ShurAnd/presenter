@@ -3228,7 +3228,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         if !matches!(
             playback_adapter.last_close,
-            Some((_, crate::operator_runtime::CloseEffectOutcome::NeverCreated))
+            Some((_, crate::ui::controller::runtime::CloseEffectOutcome::NeverCreated))
         ) {
             return Err(format!(
                 "Close отменённого Open не распознан как NeverCreated: {:?}",
@@ -3257,7 +3257,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     authority_epoch: 1,
                 }
             };
-            let mut queue = crate::operator_runtime::EngineObservationQueue::default();
+            let mut queue = crate::ui::controller::runtime::EngineObservationQueue::default();
             for slide in 1..=8 {
                 queue.push(observation(1, PlaybackPhase::Active, slide));
             }
@@ -3284,7 +3284,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     first.generation.0
                 ));
             }
-            let mut queue = crate::operator_runtime::EngineObservationQueue::default();
+            let mut queue = crate::ui::controller::runtime::EngineObservationQueue::default();
             for generation in 1..=24u64 {
                 queue.push(observation(generation, PlaybackPhase::Failed, 1));
             }
@@ -3396,7 +3396,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         // Close уже освобождённого ресурса и неизвестное состояние: обе
         // классификации выполняет production ledger adapter'а.
         {
-            use crate::operator_runtime::CloseEffectOutcome;
+            use crate::ui::controller::runtime::CloseEffectOutcome;
             let (generation, group_id, sha, kind) = standalone_identity;
             let repeated = playback_adapter.close(generation, group_id, &sha, kind, 0);
             if repeated != CloseEffectOutcome::AlreadyReleased {
@@ -5617,16 +5617,16 @@ impl crate::application::show_dispatch::RasterDispatchPort for NoRaster {
 /// production GUI. Классификация Close использует production
 /// `EngineResourceLedger`, а не повторяет исправляемую логику в probe.
 struct ProbePlaybackAdapter {
-    ledger: crate::operator_runtime::EngineResourceLedger,
+    ledger: crate::ui::controller::runtime::EngineResourceLedger,
     current: Option<(u64, u64, String, MaterialKind)>,
     closing: Option<(u64, u64, String, MaterialKind)>,
-    last_close: Option<(u64, crate::operator_runtime::CloseEffectOutcome)>,
+    last_close: Option<(u64, crate::ui::controller::runtime::CloseEffectOutcome)>,
 }
 
 impl Default for ProbePlaybackAdapter {
     fn default() -> Self {
         Self {
-            ledger: crate::operator_runtime::EngineResourceLedger::default(),
+            ledger: crate::ui::controller::runtime::EngineResourceLedger::default(),
             current: None,
             closing: None,
             last_close: None,
@@ -5665,8 +5665,8 @@ impl ProbePlaybackAdapter {
         sha: &str,
         kind: MaterialKind,
         current_generation: u64,
-    ) -> crate::operator_runtime::CloseEffectOutcome {
-        use crate::operator_runtime::CloseEffectOutcome;
+    ) -> crate::ui::controller::runtime::CloseEffectOutcome {
+        use crate::ui::controller::runtime::CloseEffectOutcome;
         let outcome = if let Some(identity) = self.closing.as_ref() {
             if Self::identity_matches(&Some(identity.clone()), generation, group_id, sha, kind) {
                 CloseEffectOutcome::Started
@@ -5825,7 +5825,7 @@ fn service_playback_effects(
                 kind,
                 ..
             } => {
-                use crate::operator_runtime::CloseEffectOutcome;
+                use crate::ui::controller::runtime::CloseEffectOutcome;
                 let current_generation = adapter
                     .current
                     .as_ref()

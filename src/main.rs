@@ -1,9 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod bootstrap;
+pub(crate) use bootstrap::{agent_window_title, app_icon, load_main_config, main_hwnd, persist_app_mode, write_main_preference};
 mod application;
 pub(crate) use application::show_coordinator;
-mod agent_show;
-mod commands;
 mod core;
 pub(crate) use core::material;
 mod diagnostics;
@@ -18,28 +18,25 @@ mod materials;
 pub(crate) use materials::{material_prep, pptx_analysis, pptx_analysis_app, preview, raster, thumbnails, video_thumb};
 mod network;
 pub(crate) use network::net;
-mod operator_runtime;
 mod platform;
 pub(crate) use platform::windows::{display, watchdog};
-mod screen;
-mod stage;
 #[cfg(feature = "stage761-test-driver")]
 mod stage761_test_driver;
 mod storage;
 pub(crate) use storage::{config, preview_temp, profile};
-mod theme;
-mod dashboard;
 mod ui;
-mod ui_operator;
-mod ui_player;
-mod ui_preview;
-mod ui_fleet;
-mod ui_fleet_agent;
-mod ui_settings;
-mod ui_vinteo;
+pub(crate) use ui::shell::*;
+pub(crate) use ui::agent::{self as ui_fleet_agent, show as agent_show};
+pub(crate) use ui::common::{dashboard, screen, theme};
+pub(crate) use ui::common::preview as ui_preview;
+pub(crate) use ui::controller::{fleet as ui_fleet, operator as ui_operator, runtime as operator_runtime};
 mod vinteo;
 #[cfg(test)]
 mod test_support;
+
+fn main() -> eframe::Result {
+    bootstrap::run()
+}
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -110,132 +107,6 @@ const GOTO_TIMEOUT: Duration = Duration::from_secs(4);
 /// С «Показать курсор» курсор на сцене виден столько после последнего движения мыши.
 const CURSOR_IDLE: Duration = Duration::from_secs(3);
 const DOUBLE_ESC: Duration = Duration::from_millis(600);
-
-/// Режим для выбора лёгкого окна Agent ещё до создания App.
-fn launch_mode() -> fleet::AppMode {
-    let cfg = load_main_config();
-    resolve_app_mode(&cfg).0
-}
-
-/// Настройки этого экземпляра. С профилем «запасной» файл рядом с EXE не
-/// читаем: лабораторный профиль не должен наследовать рабочие настройки.
-fn load_main_config() -> Config {
-    let mut read = std::fs::read_to_string(config_path());
-    if read.is_err() && !profile::is_active() {
-        read = std::fs::read_to_string(app_dir().join(CONFIG_FILE));
-    }
-    read.ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-}
-
-/// Заголовок окна Agent: имя и профиль видны в панели задач.
-fn agent_window_title() -> String {
-    let cfg = fleet::config::load_from(&fleet::config::settings_path());
-    let name = if cfg.agent.name.trim().is_empty() { "Агент".to_string() } else { cfg.agent.name };
-    match profile::name() {
-        Some(p) => format!("Presentator Agent — {name} [{p}]"),
-        None => format!("Presentator Agent — {name}"),
-    }
-}
-
-/// Понятная ошибка до создания окна (некорректный профиль, занятый профиль).
-fn fatal_message(text: &str) {
-    jlog!("[Запуск] {text}");
-    #[cfg(windows)]
-    {
-        #[link(name = "user32")]
-        extern "system" {
-            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
-        }
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (t, c) = (wide(text), wide("Presentator"));
-        unsafe {
-            MessageBoxW(0, t.as_ptr(), c.as_ptr(), 0x10);
-        }
-    }
-    #[cfg(not(windows))]
-    eprintln!("{text}");
-}
-
-fn main() -> eframe::Result {
-    // Профиль должен быть разрешён до журнала, конфигурации и выбора режима.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = profile::init(&args) {
-        fatal_message(&format!("Не удалось применить профиль:\n{e}"));
-        return Ok(());
-    }
-    // Старые установки могли оставить автозапуск `--watchdog --server`.
-    // Удаляем только запись, которая указывает на этот EXE и именно на старый
-    // сценарий. Лабораторные и именованные профили глобальный Run не трогают.
-    if !profile::is_active() && !profile::is_lab() {
-        match watchdog::migrate_legacy_autostart() {
-            Ok(true) => jlog!("[Watchdog] Устаревший автозапуск удалён"),
-            Ok(false) => {}
-            Err(e) => jlog!("[Watchdog] Не удалось проверить старый автозапуск: {e}"),
-        }
-    }
-    // `--watchdog --server`: старый сценарий отключён. Watchdog-исходники
-    // сохранены для будущего автозапуска/самовосстановления Agent.
-    if args.iter().any(|a| a == "--watchdog") {
-        if args.iter().any(|a| a == "--server") {
-            jlog!("[Watchdog] Устаревший сценарий --watchdog --server отключён");
-            return Ok(());
-        }
-        watchdog::run(args.into_iter().filter(|a| a != "--watchdog").collect());
-        return Ok(());
-    }
-    // Один экземпляр на профиль; без профиля прежнее поведение сохраняется.
-    let _instance_lock = match profile::acquire_instance_lock() {
-        Ok(lock) => lock,
-        Err(e) => {
-            fatal_message(&e);
-            return Ok(());
-        }
-    };
-    journal::init();
-    // Headless-проверка прикладного runtime без окна и без пользовательского
-    // профиля восстановления. Не является штатным режимом работы.
-    if args.iter().any(|a| a == "--application-probe") {
-        match application::probe::run() {
-            Ok(message) => {
-                jlog!("{message}");
-                println!("{message}");
-            }
-            Err(error) => {
-                // Headless-режим не должен открывать модальное окно: иначе
-                // автоматическая проверка зависнет без оператора.
-                jlog!("APPLICATION_PROBE FAIL: {error}");
-                eprintln!("APPLICATION_PROBE FAIL: {error}");
-                std::process::exit(2);
-            }
-        }
-        return Ok(());
-    }
-    let initial_mode = launch_mode();
-    let light_agent = initial_mode == fleet::AppMode::Agent;
-    let (w, h) = if light_agent {
-        (AGENT_INITIAL_WIDTH, AGENT_INITIAL_HEIGHT)
-    } else {
-        (CONTROLLER_INITIAL_WIDTH, CONTROLLER_INITIAL_HEIGHT)
-    };
-    let title = if light_agent { agent_window_title() } else { format!("Presentator v{}", env!("CARGO_PKG_VERSION")) };
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(title)
-        .with_inner_size([w, h])
-        .with_min_inner_size(if light_agent { [640.0, 480.0] } else { [640.0, 430.0] })
-        .with_icon(app_icon());
-    // По центру рабочей области: иначе Windows при каскадной раскладке мог открыть окно так низко,
-    // что нижняя панель с кнопками уходила за край экрана (1080p при масштабе 150 %).
-    let geometry = initial_geometry(light_agent);
-    if let Some((pos, size)) = geometry {
-        viewport = viewport.with_position(pos).with_inner_size(size);
-    }
-    let options = eframe::NativeOptions { viewport, centered: geometry.is_none(), ..Default::default() };
-    eframe::run_native(
-        "presentator",
-        options,
-        Box::new(move |cc| Ok(Box::new(AppShell::new(cc, initial_mode)))),
-    )
-}
 
 /// Один физический Esc: keydown учитывается только после отпускания.
 /// Автоповтор удерживаемой клавиши не должен давать второе нажатие.
@@ -311,7 +182,7 @@ const AGENT_INITIAL_HEIGHT: f32 = 560.0;
 /// центральной панели) + 8 запаса. При этой ширине панели «Материалы»,
 /// «Показ» и «Устройства» видны сразу, без разворота окна вручную.
 const CONTROLLER_INITIAL_WIDTH: f32 =
-    crate::ui_operator::OPERATOR_WIDE_MIN_WIDTH + 52.0 + 20.0 + 8.0;
+    crate::ui::controller::operator::OPERATOR_WIDE_MIN_WIDTH + 52.0 + 20.0 + 8.0;
 const CONTROLLER_INITIAL_HEIGHT: f32 = 700.0;
 
 /// Движок PDF на старте: Controller всегда сначала пробует PDFium, Agent
@@ -337,52 +208,6 @@ fn fit_initial_size(
     )
 }
 
-/// Положение и размер главного окна: по центру рабочей области (экран без панели задач)
-/// и не выше неё. В логических точках — как их ждёт egui.
-fn initial_geometry(agent: bool) -> Option<(egui::Pos2, egui::Vec2)> {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
-        let mut r = RECT::default();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut RECT as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?;
-        // До создания окна процесс может ещё не учитывать масштаб — тогда Windows уже отдаёт
-        // логические единицы и системный DPI = 96; в обоих случаях деление даёт точки egui.
-        let k = windows::Win32::UI::HiDpi::GetDpiForSystem().max(96) as f32 / 96.0;
-        let (x, y) = (r.left as f32 / k, r.top as f32 / k);
-        let (w, h) = ((r.right - r.left) as f32 / k, (r.bottom - r.top) as f32 / k);
-        let (preferred, min) = if agent {
-            (
-                egui::vec2(AGENT_INITIAL_WIDTH, AGENT_INITIAL_HEIGHT),
-                egui::vec2(640.0, 480.0),
-            )
-        } else {
-            (
-                egui::vec2(CONTROLLER_INITIAL_WIDTH, CONTROLLER_INITIAL_HEIGHT),
-                egui::vec2(640.0, 430.0),
-            )
-        };
-        let size = fit_initial_size(preferred, egui::vec2(w, h), min);
-        let pos = egui::pos2(x + (w - size.x) / 2.0, y + (h - size.y - 45.0) / 2.0).max(egui::pos2(x, y));
-        Some((pos, size))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = agent;
-        None
-    }
-}
-
-/// Дескриптор главного окна — своего, а не найденного по заголовку (у двух копий программы
-/// на одном компьютере заголовки одинаковые). 0 — не Windows или не удалось.
-fn main_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match cc.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-        _ => 0,
-    }
-}
-
 /// Пока работает сервер или на экране сцена — не давать Windows гасить экран и засыпать
 /// (иначе посреди мероприятия экран показа мог погаснуть по таймеру энергосбережения).
 fn keep_awake(on: bool) {
@@ -401,16 +226,6 @@ fn keep_awake(on: bool) {
     }
     #[cfg(not(windows))]
     let _ = on;
-}
-
-/// Значок окон (тот же, что вшит в exe). Декодируется один раз.
-fn app_icon() -> Arc<egui::IconData> {
-    static ICON: std::sync::OnceLock<Arc<egui::IconData>> = std::sync::OnceLock::new();
-    ICON.get_or_init(|| {
-        let img = image::load_from_memory(include_bytes!("../assets/icon_256.png")).map(|i| i.to_rgba8());
-        Arc::new(img.map_or_else(|_| egui::IconData::default(), |i| egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }))
-    })
-    .clone()
 }
 
 fn app_dir() -> PathBuf {
@@ -1025,7 +840,7 @@ struct App {
     /// Последнее переданное runtime состояние локального PowerPoint.
     ppt_closing_reported: bool,
     pending_effect_results: std::collections::VecDeque<crate::application::effects::PlatformEffectResult>,
-    pending_show_start: Option<crate::ui_fleet::PendingShowStart>,
+    pending_show_start: Option<crate::ui::controller::fleet::PendingShowStart>,
     pending_local_operator_click: Option<operator_runtime::PendingLocalOperatorClick>,
     /// Read-only MaterialSnapshot/EventSnapshot прикладного runtime.
     material_snapshot: application::material_snapshot::MaterialSnapshot,
@@ -1980,514 +1795,6 @@ impl eframe::App for App {
         self.preview_cleanup_all_snapshots();
         self.preview_temp_finish();
     }
-}
-
-/// Результат проверки барьера: подтверждённое завершение, ожидание или предел.
-#[derive(Clone, Debug, PartialEq)]
-enum ShutdownStatus {
-    Pending,
-    Completed,
-    TimedOut(Vec<&'static str>),
-}
-
-/// Что делать при смене режима: таймаут не разрешает создавать новый runtime.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SwitchAction {
-    Wait,
-    Proceed,
-}
-
-fn switch_action(status: &ShutdownStatus) -> SwitchAction {
-    match status {
-        ShutdownStatus::Completed => SwitchAction::Proceed,
-        ShutdownStatus::Pending | ShutdownStatus::TimedOut(_) => SwitchAction::Wait,
-    }
-}
-
-/// Что делать при закрытии окна: после таймаута приложение можно безопасно закрыть
-/// (новый runtime не создаётся).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum CloseAction {
-    Wait,
-    Close,
-}
-
-fn close_action(status: &ShutdownStatus) -> CloseAction {
-    match status {
-        ShutdownStatus::Pending => CloseAction::Wait,
-        ShutdownStatus::Completed | ShutdownStatus::TimedOut(_) => CloseAction::Close,
-    }
-}
-
-/// Что делать с запросом закрытия окна. Пока барьер работает, каждый повторный
-/// запрос отменяется, но новый барьер не создаётся.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum CloseStep {
-    Ignore,
-    CancelOnly,
-    CancelAndBegin,
-}
-
-fn close_step(allow_close: bool, close_requested: bool, closing: bool) -> CloseStep {
-    if allow_close || !close_requested {
-        CloseStep::Ignore
-    } else if closing {
-        CloseStep::CancelOnly
-    } else {
-        CloseStep::CancelAndBegin
-    }
-}
-
-/// Ожидание фактического завершения подсистем без блокировки GUI.
-/// Сигналы (флаги/каналы) приходят из потоков, которые уже попросили остановиться.
-enum ShutdownItem {
-    Flag(Arc<AtomicBool>),
-    /// Поток/COM-мост шлёт `()` только при штатном завершении; разрыв канала — не успех.
-    Done(Receiver<()>),
-    /// Не удалось даже запустить поток завершения: подтверждения не будет.
-    Broken,
-}
-
-struct ShutdownPending {
-    name: &'static str,
-    started: Instant,
-    warned: bool,
-    item: ShutdownItem,
-}
-
-struct ShutdownBarrier {
-    started: Instant,
-    timeout: Duration,
-    pending: Vec<ShutdownPending>,
-    finished: bool,
-    timeout_reported: bool,
-}
-
-impl ShutdownBarrier {
-    fn new() -> Self {
-        Self::new_with_timeout(SHUTDOWN_TIMEOUT)
-    }
-
-    fn new_with_timeout(timeout: Duration) -> Self {
-        Self {
-            started: Instant::now(),
-            timeout,
-            pending: Vec::new(),
-            finished: false,
-            timeout_reported: false,
-        }
-    }
-
-    fn add_flag(&mut self, name: &'static str, flag: Arc<AtomicBool>) {
-        self.pending.push(ShutdownPending { name, started: Instant::now(), warned: false, item: ShutdownItem::Flag(flag) });
-    }
-
-    fn add_done(&mut self, name: &'static str, done: Receiver<()>) {
-        self.pending.push(ShutdownPending { name, started: Instant::now(), warned: false, item: ShutdownItem::Done(done) });
-    }
-
-    /// Выполнить блокирующее завершение в отдельном потоке и ждать его сигнал.
-    /// Ошибка запуска потока не считается завершением: подсистема остаётся в списке.
-    fn add_thread<F>(&mut self, name: &'static str, f: F)
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        let (tx, rx) = channel();
-        let started = Instant::now();
-        let spawned = std::thread::Builder::new()
-            .name(format!("shutdown-{name}").to_lowercase())
-            .spawn(move || {
-                f();
-                let _ = tx.send(());
-            });
-        match spawned {
-            Ok(_) => self.pending.push(ShutdownPending { name, started, warned: false, item: ShutdownItem::Done(rx) }),
-            Err(e) => {
-                jlog!("[Shutdown] {name} spawn_failed: {e}");
-                self.pending.push(ShutdownPending { name, started, warned: true, item: ShutdownItem::Broken });
-            }
-        }
-    }
-
-    /// Проверить состояние. Таймаут сообщается один раз; ожидание можно продолжить,
-    /// и позже подсистемы могут подтвердить завершение (`Completed`).
-    fn poll(&mut self) -> ShutdownStatus {
-        if self.finished {
-            return ShutdownStatus::Completed;
-        }
-        let mut still = Vec::new();
-        for mut p in self.pending.drain(..) {
-            let done = match &p.item {
-                ShutdownItem::Flag(f) => f.load(Ordering::SeqCst),
-                ShutdownItem::Done(rx) => match rx.try_recv() {
-                    Ok(()) => true,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => false,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        // Канал закрылся без подтверждения: поток упал/не отправил сигнал.
-                        if !p.warned {
-                            p.warned = true;
-                            jlog!("[Shutdown] {} channel_closed_without_ack", p.name);
-                        }
-                        false
-                    }
-                },
-                ShutdownItem::Broken => false,
-            };
-            if done {
-                jlog!("[Shutdown] {} elapsed={}ms", p.name, p.started.elapsed().as_millis());
-            } else {
-                still.push(p);
-            }
-        }
-        self.pending = still;
-        if self.pending.is_empty() {
-            self.finished = true;
-            jlog!("[Shutdown] Total elapsed={}ms", self.started.elapsed().as_millis());
-            return ShutdownStatus::Completed;
-        }
-        if self.started.elapsed() >= self.timeout && !self.timeout_reported {
-            self.timeout_reported = true;
-            let names: Vec<&'static str> = self.pending.iter().map(|p| p.name).collect();
-            jlog!(
-                "[Shutdown] Timeout elapsed={}ms pending={}",
-                self.started.elapsed().as_millis(),
-                names.join(",")
-            );
-            return ShutdownStatus::TimedOut(names);
-        }
-        ShutdownStatus::Pending
-    }
-}
-
-/// Общая оболочка одного процесса: внутри неё живёт либо полный Controller,
-/// либо облегчённый Agent. Смена режима не запускает второй EXE.
-enum Runtime {
-    Controller(Box<App>),
-    Agent(Box<ui_fleet_agent::AgentApp>),
-}
-
-struct SwitchPhase {
-    target: fleet::AppMode,
-    started: Instant,
-    barrier: Option<ShutdownBarrier>,
-    /// Подсистемы, не подтвердившие завершение после общего предела.
-    pending: Vec<&'static str>,
-}
-
-struct AppShell {
-    runtime: Runtime,
-    main_hwnd: isize,
-    pending_switch: Option<fleet::AppMode>,
-    switching: Option<SwitchPhase>,
-    /// Идёт штатное завершение перед закрытием окна.
-    closing: Option<ShutdownBarrier>,
-    /// Окно уже можно закрывать (не перехватываем close_requested снова).
-    allow_close: bool,
-}
-
-impl Runtime {
-    fn mode(&self) -> fleet::AppMode {
-        match self {
-            Runtime::Controller(_) => fleet::AppMode::Controller,
-            Runtime::Agent(_) => fleet::AppMode::Agent,
-        }
-    }
-
-    fn requested_switch(&mut self) -> Option<fleet::AppMode> {
-        match self {
-            Runtime::Controller(app) => app.switch_to.take(),
-            Runtime::Agent(app) => app.switch_to.take(),
-        }
-    }
-
-    fn needs_confirmation(&self) -> bool {
-        match self {
-            Runtime::Controller(app) => app.mode_switch_needs_confirmation(),
-            Runtime::Agent(app) => app.mode_switch_needs_confirmation(),
-        }
-    }
-
-    fn shutdown(&mut self) {
-        match self {
-            Runtime::Controller(app) => app.shutdown_controller(),
-            Runtime::Agent(app) => app.shutdown_agent(),
-        }
-    }
-
-    /// Идемпотентная очистка временных снимков после подтверждённого барьера.
-    /// Вызывается перед заменой runtime; при timeout cleanup останется
-    /// отложенной до следующего запуска.
-    fn finish_shutdown_cleanup(&mut self) {
-        if let Runtime::Controller(app) = self {
-            app.preview_cleanup_all_snapshots();
-            app.preview_temp_finish();
-        }
-    }
-
-    /// Начать неблокирующее завершение текущего runtime.
-    fn begin_shutdown(&mut self) -> ShutdownBarrier {
-        match self {
-            Runtime::Controller(app) => app.begin_shutdown_controller(),
-            Runtime::Agent(app) => {
-                let mut barrier = ShutdownBarrier::new();
-                let shutdown = app.begin_shutdown_agent();
-                for flag in shutdown.flags {
-                    barrier.add_flag("FleetAgent", flag);
-                }
-                if let Some(done) = shutdown.show_done {
-                    barrier.add_done("AgentShow", done);
-                }
-                barrier
-            }
-        }
-    }
-}
-
-impl eframe::App for Runtime {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        match self {
-            Runtime::Controller(app) => eframe::App::update(app.as_mut(), ctx, frame),
-            Runtime::Agent(app) => eframe::App::update(app.as_mut(), ctx, frame),
-        }
-    }
-
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.shutdown();
-        let _ = gl;
-    }
-}
-
-impl AppShell {
-    fn new(cc: &eframe::CreationContext<'_>, mode: fleet::AppMode) -> Self {
-        let runtime = match mode {
-            fleet::AppMode::Controller => Runtime::Controller(Box::new(App::new(cc))),
-            fleet::AppMode::Agent => Runtime::Agent(Box::new(ui_fleet_agent::AgentApp::new(cc))),
-        };
-        Self { runtime, main_hwnd: main_hwnd(cc), pending_switch: None, switching: None, closing: None, allow_close: false }
-    }
-
-    fn create_runtime(&mut self, ctx: &egui::Context, target: fleet::AppMode) {
-        let t = Instant::now();
-        self.runtime = match target {
-            fleet::AppMode::Controller => Runtime::Controller(Box::new(App::new_with_ctx(
-                ctx,
-                self.main_hwnd,
-                fleet::AppMode::Controller,
-                false,
-            ))),
-            fleet::AppMode::Agent => Runtime::Agent(Box::new(
-                ui_fleet_agent::AgentApp::new_with_ctx(ctx, false, self.main_hwnd),
-            )),
-        };
-        let elapsed = t.elapsed().as_millis();
-        match target {
-            fleet::AppMode::Controller => jlog!("[ModeSwitch] CreateController elapsed={elapsed}ms"),
-            fleet::AppMode::Agent => jlog!("[ModeSwitch] CreateAgent elapsed={elapsed}ms"),
-        }
-    }
-
-    fn status_overlay(ctx: &egui::Context, text: &str) {
-        egui::Area::new("mode_switch_status".into())
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(RichText::new(text).size(14.0).strong());
-            });
-    }
-
-    fn switch_confirmation_text(current: fleet::AppMode) -> &'static str {
-        match current {
-            fleet::AppMode::Controller => {
-                "Переключение в Agent остановит Fleet-сервер, лабораторные агенты, локальный показ и управление Vinteo в этом окне. Индивидуальное доверие и приглашения сохранятся. Продолжить?"
-            }
-            fleet::AppMode::Agent => {
-                "Переключение в Controller отключит этого Agent от управляющего сервера и остановит автоматическое переподключение. Продолжить?"
-            }
-        }
-    }
-}
-
-impl eframe::App for AppShell {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if self.allow_close {
-            return;
-        }
-
-        // Крестик: не закрываем окно сразу, а сначала штатно освобождаем ресурсы.
-        // Окно остаётся отзывчивым и показывает «Завершение работы…».
-        match close_step(self.allow_close, ctx.input(|i| i.viewport().close_requested()), self.closing.is_some()) {
-            CloseStep::Ignore => {}
-            CloseStep::CancelOnly => {
-                // Повторный крестик во время барьера: отменяем закрытие,
-                // но новый барьер не создаём.
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
-            }
-            CloseStep::CancelAndBegin => {
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
-                if let Some(mut phase) = self.switching.take() {
-                    // Переключение уже вышло за предел: новый runtime не создаём,
-                    // приложение можно безопасно закрыть, зафиксировав причину.
-                    if !phase.pending.is_empty() {
-                        jlog!(
-                            "[Shutdown] Закрытие без подтверждения: {}",
-                            phase.pending.join(",")
-                        );
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-                        return;
-                    }
-                    let barrier = phase.barrier.take().unwrap_or_else(|| self.runtime.begin_shutdown());
-                    jlog!("[Shutdown] Закрытие окна: начато");
-                    self.closing = Some(barrier);
-                } else {
-                    self.pending_switch = None;
-                    jlog!("[Shutdown] Закрытие окна: начато");
-                    self.closing = Some(self.runtime.begin_shutdown());
-                }
-            }
-        }
-        if let Some(barrier) = &mut self.closing {
-            let status = barrier.poll();
-            match close_action(&status) {
-                CloseAction::Close => {
-                    if let ShutdownStatus::TimedOut(pending) = &status {
-                        // Новый runtime уже не создаётся: безопасно завершаем приложение.
-                        jlog!("[Shutdown] Закрытие без подтверждения: {}", pending.join(","));
-                    }
-                    Self::status_overlay(ctx, "Завершение работы…");
-                    self.allow_close = true;
-                    self.closing = None;
-                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-                }
-                CloseAction::Wait => {
-                    Self::status_overlay(ctx, "Завершение работы…");
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                }
-            }
-            return;
-        }
-
-        if let Some(target) = self.pending_switch {
-            let mut confirm = false;
-            let mut cancel = false;
-            let text = Self::switch_confirmation_text(self.runtime.mode());
-            egui::Window::new("Смена режима")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.label(text);
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(cbutton("Переключить", BLUE)).clicked() {
-                            confirm = true;
-                        }
-                        if ui.add(cbutton("Отмена", GRAY)).clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
-            if confirm {
-                self.pending_switch = None;
-                self.switching = Some(SwitchPhase { target, started: Instant::now(), barrier: None, pending: Vec::new() });
-                ctx.request_repaint();
-            } else if cancel {
-                self.pending_switch = None;
-            }
-            return;
-        }
-
-        // Переключение режима: сначала завершаем старый runtime, затем создаём новый.
-        // Повторное переключение в это время недоступно. При таймауте новый runtime
-        // не создаётся: ждём дальше и показываем незавершённые подсистемы.
-        if self.switching.is_some() {
-            let mut phase = self.switching.take().unwrap();
-            if phase.barrier.is_none() {
-                jlog!("[ModeSwitch] {} начато", phase.target.as_str());
-                phase.barrier = Some(self.runtime.begin_shutdown());
-            }
-            let status = phase.barrier.as_mut().map(|b| b.poll()).unwrap_or(ShutdownStatus::Pending);
-            if let ShutdownStatus::TimedOut(pending) = &status {
-                jlog!(
-                    "[ModeSwitch] {} ожидает завершения: {}",
-                    phase.target.as_str(),
-                    pending.join(",")
-                );
-                phase.pending = pending.clone();
-            }
-            match switch_action(&status) {
-                SwitchAction::Proceed => {
-                    let from = self.runtime.mode();
-                    // Барьер подтвердил остановку worker/COM — только теперь
-                    // можно удалить временную область текущего экземпляра.
-                    self.runtime.finish_shutdown_cleanup();
-                    self.create_runtime(ctx, phase.target);
-                    let total = phase.started.elapsed().as_millis();
-                    persist_app_mode(phase.target);
-                    let title = match phase.target {
-                        fleet::AppMode::Controller => format!("Presentator v{}", env!("CARGO_PKG_VERSION")),
-                        fleet::AppMode::Agent => agent_window_title(),
-                    };
-                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Title(title));
-                    let name = match (from, phase.target) {
-                        (fleet::AppMode::Controller, fleet::AppMode::Agent) => "ControllerToAgent",
-                        (fleet::AppMode::Agent, fleet::AppMode::Controller) => "AgentToController",
-                        _ => "SameMode",
-                    };
-                    jlog!("[ModeSwitch] {name} total={total}ms");
-                    jlog!("[App] Режим переключён: {}", phase.target.as_str());
-                    ctx.request_repaint();
-                }
-                SwitchAction::Wait => {
-                    if phase.pending.is_empty() {
-                        Self::status_overlay(ctx, "Переключение режима…");
-                    } else {
-                        let text = format!("Ожидание завершения: {}", phase.pending.join(", "));
-                        Self::status_overlay(ctx, &text);
-                    }
-                    self.switching = Some(phase);
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                }
-            }
-            return;
-        }
-
-        self.runtime.update(ctx, frame);
-        if let Some(target) = self.runtime.requested_switch() {
-            if target == self.runtime.mode() {
-                return;
-            }
-            if self.runtime.needs_confirmation() {
-                self.pending_switch = Some(target);
-            } else {
-                self.switching = Some(SwitchPhase { target, started: Instant::now(), barrier: None, pending: Vec::new() });
-            }
-            ctx.request_repaint();
-        }
-    }
-
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.runtime.on_exit(gl);
-    }
-}
-
-fn persist_app_mode(mode: fleet::AppMode) {
-    let mut cfg = load_main_config();
-    if cfg.app_mode == mode.as_str() {
-        return;
-    }
-    cfg.app_mode = mode.as_str().into();
-    if let Err(error) = write_main_preference(&cfg) {
-        jlog!("Не удалось сохранить режим: {error}");
-    }
-}
-
-fn write_main_preference(cfg: &Config) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
-    let path = config_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    config::write_atomic(&path, &text)
 }
 
 #[cfg(test)]

@@ -459,7 +459,7 @@ impl App {
     /// Проверка identity отложенного запуска по авторитетному snapshot.
     fn pending_start_is_current(
         &self,
-        pending: &crate::ui_fleet::PendingShowStart,
+        pending: &crate::ui::controller::fleet::PendingShowStart,
     ) -> Result<(), String> {
         let snapshot = self.application.snapshot();
         if snapshot.fleet.generation != pending.context.controller_generation {
@@ -497,7 +497,7 @@ impl App {
     /// отдельной командой, а поздний/устаревший результат отбрасывается runtime.
     fn apply_platform_effects(&mut self) {
         use crate::application::effects::{EffectStatus, PlatformEffect};
-        use crate::operator_runtime::{CloseEffectOutcome, LocalControlOutcome};
+        use crate::ui::controller::runtime::{CloseEffectOutcome, LocalControlOutcome};
 
         const MAX_EFFECT_RESULTS: usize = 64;
         let snapshot = self.application.snapshot();

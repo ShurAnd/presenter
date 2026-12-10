@@ -602,8 +602,8 @@ fn stage642_video_fleet_smoke() {
     let session_a = agent_a.current_session();
     let session_b = agent_b.current_session();
     assert!(session_a != 0 && session_b != 0);
-    let mut show_a = crate::agent_show::AgentShow::new(0, Some(cache_a));
-    let mut show_b = crate::agent_show::AgentShow::new(0, Some(cache_b));
+    let mut show_a = crate::ui::agent::show::AgentShow::new(0, Some(cache_a));
+    let mut show_b = crate::ui::agent::show::AgentShow::new(0, Some(cache_b));
     let next_video_id = || {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(900_000);
@@ -622,7 +622,7 @@ fn stage642_video_fleet_smoke() {
         file
     ).unwrap();
 
-    let pump = |shows: &mut [&mut crate::agent_show::AgentShow],
+    let pump = |shows: &mut [&mut crate::ui::agent::show::AgentShow],
                 agents: &[&crate::fleet::AgentHandle]| {
         for index in 0..shows.len() {
             for (session, command) in agents[index].drain_presentation_commands() {

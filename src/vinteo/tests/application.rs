@@ -439,10 +439,10 @@ fn diagnostic_reports_history_and_freezes_timer() {
 
 #[test]
 fn diagnostic_status_text_is_historical_not_active() {
-    let ok = crate::ui_vinteo::diagnostic_status_text(true, AuthState::Authenticated);
+    let ok = crate::ui::common::vinteo::diagnostic_status_text(true, AuthState::Authenticated);
     assert!(ok.contains("Последняя проверка") && ok.contains("Постоянное подключение отсутствует"));
     assert!(!ok.contains("Авторизация выполнена"));
-    let bad = crate::ui_vinteo::diagnostic_status_text(false, AuthState::Failed);
+    let bad = crate::ui::common::vinteo::diagnostic_status_text(false, AuthState::Failed);
     assert!(bad.contains("ошибка авторизации") && bad.contains("Постоянное подключение отсутствует"));
     // Формулировка действующей сессии отличается.
     assert_ne!(ok, "Авторизация выполнена");
