@@ -1,0 +1,225 @@
+//! Application-owned Raster request/priority. Платформенная подготовка PNG и
+//! публикация задач в sync worker остаются в `raster.rs`/GUI adapter.
+
+use crate::material::MaterialKind;
+
+use super::material_snapshot::MaterialSnapshot;
+use super::preview::PreviewSnapshot;
+use super::show::ShowSnapshot;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RasterPriority {
+    #[default]
+    Idle,
+    Recovery,
+    Active,
+    Explicit,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RasterSnapshot {
+    pub(crate) revision: u64,
+    pub(crate) generation: u64,
+    pub(crate) active_need: bool,
+    pub(crate) item_id: Option<u64>,
+    pub(crate) priority: RasterPriority,
+    /// Адресные Agent, которым нужны Raster-слайды текущей группы.
+    pub(crate) target_agents: Vec<String>,
+    pub(crate) prepare_generation: u64,
+    /// Материал явного запроса подготовки (кнопка/офлайн-экспорт).
+    pub(crate) prepare_item: Option<u64>,
+    /// Recovery target: материал и слайд, который нужно подготовить первым.
+    pub(crate) recovery_target: Option<(u64, u32)>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RasterCommand {
+    /// Явная подготовка всей презентации (кнопка оператора).
+    PrepareItem(u64),
+    Cancel,
+    /// Диагностический Retry после ошибки платформенной подготовки.
+    Retry,
+}
+
+pub(crate) struct RasterService {
+    explicit: Option<(u64, u64)>,
+    prepare_attempt: u64,
+    generation: u64,
+    snapshot: RasterSnapshot,
+    dirty: bool,
+}
+
+impl Default for RasterService {
+    fn default() -> Self {
+        Self {
+            explicit: None,
+            prepare_attempt: 0,
+            generation: 0,
+            snapshot: RasterSnapshot::default(),
+            dirty: true,
+        }
+    }
+}
+
+impl RasterService {
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub(crate) fn snapshot(&self) -> RasterSnapshot {
+        self.snapshot.clone()
+    }
+
+    pub(crate) fn shutdown(&mut self) -> bool {
+        let pending = self.explicit.is_some()
+            || self.snapshot.prepare_item.is_some()
+            || self.snapshot.recovery_target.is_some()
+            || self.snapshot.active_need;
+        self.explicit = None;
+        self.snapshot = RasterSnapshot::default();
+        self.dirty = true;
+        pending
+    }
+
+    pub(crate) fn handle(&mut self, command: RasterCommand) {
+        match command {
+            RasterCommand::PrepareItem(id) => {
+                self.prepare_attempt = self.prepare_attempt.wrapping_add(1).max(1);
+                self.explicit = Some((id, self.prepare_attempt));
+                self.dirty = true;
+            }
+            RasterCommand::Cancel => {
+                self.explicit = None;
+                self.prepare_attempt = self.prepare_attempt.wrapping_add(1).max(1);
+                self.dirty = true;
+            }
+            RasterCommand::Retry => {
+                self.prepare_attempt = self.prepare_attempt.wrapping_add(1).max(1);
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        materials: &MaterialSnapshot,
+        show: &ShowSnapshot,
+        preview: &PreviewSnapshot,
+    ) {
+        let active = show.active();
+        let active_need = active.is_some_and(|active| {
+            !active.closing
+                && active.kind == Some(MaterialKind::PowerPoint)
+                && active
+                    .participants
+                    .values()
+                    .any(|participant| {
+                        participant.display_mode == crate::material::DisplayMode::Raster
+                    })
+        });
+        let active_item = active.and_then(|active| {
+            if active.kind != Some(MaterialKind::PowerPoint) {
+                return None;
+            }
+            materials
+                .materials
+                .iter()
+                .find(|material| {
+                    material.sha256.as_deref().is_some_and(|sha| {
+                        sha.eq_ignore_ascii_case(&active.material.sha256)
+                    })
+                })
+                .map(|material| material.id)
+        });
+        let explicit_item = self.explicit.and_then(|(id, attempt)| {
+            (materials.get(id).is_some_and(|material| {
+                material.kind == MaterialKind::PowerPoint
+            }))
+            .then_some((id, attempt))
+        });
+        let selected_item = preview
+            .material_id
+            .filter(|id| {
+                materials.get(*id).is_some_and(|material| {
+                    material.kind == MaterialKind::PowerPoint
+                })
+            });
+        let (item_id, priority) = if active_need {
+            (active_item.or(explicit_item.map(|(id, _)| id)), RasterPriority::Active)
+        } else if let Some((id, _)) = explicit_item {
+            (Some(id), RasterPriority::Explicit)
+        } else if selected_item.is_some() {
+            (selected_item, RasterPriority::Explicit)
+        } else {
+            (None, RasterPriority::Idle)
+        };
+        let recovery_target = active.and_then(|active| {
+            let recovering = active.participants.values().any(|participant| {
+                if participant.display_mode != crate::material::DisplayMode::Raster {
+                    return false;
+                }
+                if participant.recovery.is_some() {
+                    return true;
+                }
+                !participant.locally_closed
+                    && participant.display_transition.as_ref().is_some_and(|transition| {
+                        transition.desired == crate::material::DisplayMode::Raster
+                            && transition.phase
+                                != crate::show_coordinator::DisplayTransitionPhase::Failed
+                    })
+            });
+            if !recovering {
+                return None;
+            }
+            let slide = active.target_slide.index()?;
+            let item = materials
+                .materials
+                .iter()
+                .find(|material| {
+                    material
+                        .sha256
+                        .as_deref()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&active.material.sha256))
+                })
+                .map(|material| material.id)?;
+            Some((item, slide))
+        });
+        let explicit_generation = explicit_item.map(|(_, attempt)| attempt).unwrap_or(0);
+        let target_agents: Vec<String> = active
+            .map(|active| {
+                active
+                    .participants
+                    .values()
+                    .filter(|participant| {
+                        !participant.locally_closed
+                            && participant.display_mode == crate::material::DisplayMode::Raster
+                    })
+                    .map(|participant| participant.agent_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let changed = self.snapshot.active_need != active_need
+            || self.snapshot.item_id != item_id
+            || self.snapshot.priority != priority
+            || self.snapshot.prepare_generation != explicit_generation
+            || self.snapshot.recovery_target != recovery_target
+            || self.snapshot.target_agents != target_agents;
+        if changed {
+            self.generation = self.generation.wrapping_add(1).max(1);
+            self.dirty = true;
+        }
+        self.snapshot = RasterSnapshot {
+            revision: self.snapshot.revision.saturating_add(1),
+            generation: self.generation,
+            active_need,
+            item_id,
+            priority,
+            target_agents,
+            prepare_generation: explicit_generation,
+            prepare_item: explicit_item.map(|(id, _)| id),
+            recovery_target,
+            error: None,
+        };
+    }
+}

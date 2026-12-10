@@ -1231,7 +1231,6 @@ impl App {
                             != Some(MaterialKind::Video)
                     })
                 {
-                    self.preview_selected = Some(item_id);
                     self.preview_select_item(item_id);
                 }
                 true

@@ -1,0 +1,426 @@
+//! Application-owned preview target, priority and thumbnail plan.
+//!
+//! Платформенный `PreviewEngine`/COM/PDFium/image decoder остаются в GUI: они
+//! владеют texture cache и техническими worker'ами. Runtime владеет только
+//! прикладным решением, какой материал и какая позиция должны быть показаны,
+//! какой материал выбран пользователем и что готовить в фоне.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::material::MaterialKind;
+
+use super::material_snapshot::MaterialSnapshot;
+use super::playback::PlaybackLifecycleSnapshot;
+use super::show::ShowSnapshot;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PreviewMode {
+    #[default]
+    None,
+    /// Центральная область показывает активную Fleet-группу.
+    ActiveGroup,
+    /// Нет Fleet-группы, но открыт самостоятельный локальный показ.
+    Standalone,
+    /// Активного показа нет: показывается выбранный пользователем материал.
+    Selected,
+}
+
+impl PreviewMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ActiveGroup => "active-group",
+            Self::Standalone => "standalone",
+            Self::Selected => "selected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PreviewPriority {
+    #[default]
+    Idle,
+    Selected,
+    Standalone,
+    ActiveGroup,
+}
+
+/// Материал, для которого приложение требует подготовку миниатюр.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThumbnailNeed {
+    pub(crate) item_id: u64,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) kind: MaterialKind,
+    pub(crate) sha256: Option<String>,
+    pub(crate) expected: u32,
+    pub(crate) priority: PreviewPriority,
+}
+
+/// Read-only прикладной snapshot предпросмотра. Не содержит TextureHandle,
+/// egui Context, COM/HWND или больших графических данных.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreviewSnapshot {
+    pub(crate) revision: u64,
+    pub(crate) generation: u64,
+    pub(crate) mode: PreviewMode,
+    pub(crate) priority: PreviewPriority,
+    /// Последний явный выбор строки списка. Сохраняется, пока активен показ.
+    pub(crate) selected_material: Option<u64>,
+    pub(crate) material_id: Option<u64>,
+    pub(crate) sha256: String,
+    pub(crate) name: String,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) kind: Option<MaterialKind>,
+    pub(crate) target_slide: Option<u32>,
+    pub(crate) cache_ready: bool,
+    pub(crate) ready: bool,
+    pub(crate) error: Option<String>,
+    /// Прикладной план подготовки миниатюр: активный материал первым,
+    /// выбранный следующим, остальные — в порядке списка.
+    pub(crate) thumbnails: Vec<ThumbnailNeed>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PreviewCommand {
+    /// Пользователь выбрал строку списка. Не меняет активный центральный
+    /// preview, пока идёт показ.
+    SelectMaterial(Option<u64>),
+    /// Платформенный thumbnail cache сообщил готовый manifest.
+    ObserveCache {
+        item_id: u64,
+        sha256: String,
+        expected: u32,
+    },
+    /// Наблюдение фактической позиции standalone-показа.
+    ObserveLocalSlide {
+        sha256: String,
+        slide: u32,
+    },
+    /// Ошибка платформенного preview для конкретного поколения.
+    ReportError {
+        generation: u64,
+        message: String,
+    },
+    ClearError,
+}
+
+pub(crate) struct PreviewService {
+    selected: Option<u64>,
+    cache: BTreeMap<u64, (String, u32)>,
+    local_slide: Option<(String, u32)>,
+    error: Option<String>,
+    generation: u64,
+    snapshot: PreviewSnapshot,
+    last_selected: Option<u64>,
+    last_cache: BTreeMap<u64, (String, u32)>,
+    last_local_slide: Option<(String, u32)>,
+    dirty: bool,
+}
+
+impl Default for PreviewService {
+    fn default() -> Self {
+        Self {
+            selected: None,
+            cache: BTreeMap::new(),
+            local_slide: None,
+            error: None,
+            generation: 0,
+            snapshot: PreviewSnapshot::default(),
+            last_selected: None,
+            last_cache: BTreeMap::new(),
+            last_local_slide: None,
+            dirty: true,
+        }
+    }
+}
+
+impl PreviewService {
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub(crate) fn snapshot(&self) -> PreviewSnapshot {
+        self.snapshot.clone()
+    }
+
+    /// Отменить ещё не исполненные прикладные preview intents. Платформенные
+    /// texture/COM/PDF resources освобождаются adapter'ом в ShutdownBarrier.
+    pub(crate) fn shutdown(&mut self) -> usize {
+        let cancelled = usize::from(self.selected.is_some())
+            + usize::from(!self.snapshot.sha256.is_empty());
+        self.selected = None;
+        self.local_slide = None;
+        self.cache.clear();
+        self.snapshot = PreviewSnapshot::default();
+        self.dirty = true;
+        cancelled
+    }
+
+    pub(crate) fn handle(&mut self, command: PreviewCommand) {
+        match command {
+            PreviewCommand::SelectMaterial(id) => {
+                if self.selected != id {
+                    self.selected = id;
+                    self.error = None;
+                    self.dirty = true;
+                }
+            }
+            PreviewCommand::ObserveCache {
+                item_id,
+                sha256,
+                expected,
+            } => {
+                self.cache.insert(item_id, (sha256, expected));
+                self.dirty = true;
+            }
+            PreviewCommand::ObserveLocalSlide { sha256, slide } => {
+                self.local_slide = Some((sha256, slide.max(1)));
+                self.dirty = true;
+            }
+            PreviewCommand::ReportError {
+                generation,
+                message,
+            } => {
+                if generation == self.generation {
+                    self.error = Some(message);
+                    self.dirty = true;
+                }
+            }
+            PreviewCommand::ClearError => {
+                if self.error.take().is_some() {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Пересчитать прикладной target. Вызывается в потоке Runtime до
+    /// публикации snapshot, а не из отрисовки окна.
+    pub(crate) fn update(
+        &mut self,
+        materials: &MaterialSnapshot,
+        show: &ShowSnapshot,
+        playback: &PlaybackLifecycleSnapshot,
+    ) {
+        let mut next = PreviewSnapshot {
+            selected_material: self.selected,
+            error: self.error.clone(),
+            ..PreviewSnapshot::default()
+        };
+        let mut selected_valid = true;
+        if let Some(id) = self.selected {
+            if materials.get(id).is_none() {
+                selected_valid = false;
+            }
+        }
+        if !selected_valid {
+            self.selected = None;
+            next.selected_material = None;
+        }
+        self.cache
+            .retain(|id, _| materials.get(*id).is_some());
+
+        let active = show.active().filter(|active| !active.material.sha256.is_empty());
+        if let Some(active) = active {
+            next.mode = PreviewMode::ActiveGroup;
+            next.priority = PreviewPriority::ActiveGroup;
+            next.sha256 = active.material.sha256.to_ascii_lowercase();
+            next.name = active.material.name.clone();
+            next.kind = active.kind;
+            let material = materials
+                .materials
+                .iter()
+                .find(|material| {
+                    material
+                        .sha256
+                        .as_deref()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&active.material.sha256))
+                });
+            next.material_id = material.map(|material| material.id);
+            next.path = material.map(|material| material.src.clone());
+            next.cache_ready = material
+                .map(|material| material.id)
+                .and_then(|id| self.cache.get(&id))
+                .is_some_and(|(sha, expected)| {
+                    sha.eq_ignore_ascii_case(&active.material.sha256) && *expected > 0
+                });
+            if active.kind == Some(MaterialKind::Video) {
+                // Видео не имеет слайдовой семантики и не создаёт фиктивный
+                // PreviewOpen/PPTX/PDF total.
+                next.target_slide = None;
+                next.ready = material.is_some();
+            } else {
+                next.target_slide = if active.closing {
+                    None
+                } else if active.kind == Some(MaterialKind::Image) {
+                    Some(1)
+                } else {
+                    active.target_slide.index()
+                };
+                next.ready = material.is_some() && next.path.as_ref().is_some_and(|path| path.is_file());
+            }
+            if material.is_none() && active.kind != Some(MaterialKind::Video) {
+                next.error = Some(
+                    "локальный исходник активной группы недоступен; предпросмотр недоступен"
+                        .into(),
+                );
+            }
+        } else if playback.standalone
+            && playback.phase != super::playback::PlaybackPhase::Idle
+            && !playback.material_sha256.is_empty()
+        {
+            next.mode = PreviewMode::Standalone;
+            next.priority = PreviewPriority::Standalone;
+            next.sha256 = playback.material_sha256.to_ascii_lowercase();
+            let material = materials.materials.iter().find(|material| {
+                material
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&playback.material_sha256))
+            });
+            next.material_id = material.map(|material| material.id);
+            next.name = material.map(|material| material.name.clone()).unwrap_or_default();
+            next.path = material.map(|material| material.src.clone());
+            next.kind = playback.kind;
+            next.target_slide = if matches!(
+                playback.kind,
+                Some(MaterialKind::Video | MaterialKind::Audio)
+            ) {
+                None
+            } else if playback.kind == Some(MaterialKind::Image) {
+                Some(1)
+            } else {
+                self.local_slide
+                    .as_ref()
+                    .filter(|(sha, _)| sha.eq_ignore_ascii_case(&playback.material_sha256))
+                    .map(|(_, slide)| *slide)
+                    .or(Some(1))
+            };
+            next.cache_ready = material
+                .map(|material| material.id)
+                .and_then(|id| self.cache.get(&id))
+                .is_some_and(|(sha, expected)| {
+                    sha.eq_ignore_ascii_case(&playback.material_sha256) && *expected > 0
+                });
+            next.ready = material.is_some() && next.path.as_ref().is_some_and(|path| path.is_file());
+        } else if let Some(id) = self.selected {
+            if let Some(material) = materials.get(id) {
+                next.mode = PreviewMode::Selected;
+                next.priority = PreviewPriority::Selected;
+                next.material_id = Some(id);
+                next.sha256 = material.sha256.clone().unwrap_or_default();
+                next.name = material.name.clone();
+                next.path = Some(material.src.clone());
+                next.kind = Some(material.kind);
+                next.target_slide = if material.kind == MaterialKind::Image {
+                    Some(1)
+                } else {
+                    self.local_slide
+                        .as_ref()
+                        .filter(|(sha, _)| {
+                            !sha.is_empty()
+                                && material
+                                    .sha256
+                                    .as_deref()
+                                    .is_some_and(|current| current.eq_ignore_ascii_case(sha))
+                        })
+                        .map(|(_, slide)| *slide)
+                };
+                next.cache_ready = self
+                    .cache
+                    .get(&id)
+                    .is_some_and(|(sha, expected)| {
+                        *expected > 0
+                            && material
+                                .sha256
+                                .as_deref()
+                                .is_none_or(|current| current.eq_ignore_ascii_case(sha))
+                    });
+                next.ready =
+                    material.sha256.is_some() && material.src.is_file();
+            }
+        }
+
+        next.thumbnails = thumbnail_plan(materials, next.mode, next.material_id, self.selected);
+        next.revision = self.snapshot.revision.saturating_add(1);
+        let changed = next.mode != self.snapshot.mode
+            || next.priority != self.snapshot.priority
+            || next.material_id != self.snapshot.material_id
+            || !next.sha256.eq_ignore_ascii_case(&self.snapshot.sha256)
+            || next.target_slide != self.snapshot.target_slide
+            || next.selected_material != self.snapshot.selected_material
+            || next.ready != self.snapshot.ready
+            || next.cache_ready != self.snapshot.cache_ready
+            || next.thumbnails != self.snapshot.thumbnails
+            || next.error != self.snapshot.error;
+        if changed
+            || self.selected != self.last_selected
+            || self.cache != self.last_cache
+            || self.local_slide != self.last_local_slide
+        {
+            self.generation = self.generation.wrapping_add(1).max(1);
+            self.last_selected = self.selected;
+            self.last_cache = self.cache.clone();
+            self.last_local_slide = self.local_slide.clone();
+            self.dirty = true;
+        }
+        next.generation = self.generation;
+        self.snapshot = next;
+    }
+}
+
+fn thumbnail_expected(kind: MaterialKind, pages: usize) -> u32 {
+    match kind {
+        MaterialKind::PowerPoint | MaterialKind::Pdf => {
+            u32::try_from(pages).unwrap_or(u32::MAX).max(1)
+        }
+        MaterialKind::Video | MaterialKind::Image => 1,
+        MaterialKind::Audio => 0,
+    }
+}
+
+fn thumbnail_plan(
+    materials: &MaterialSnapshot,
+    _mode: PreviewMode,
+    active: Option<u64>,
+    selected: Option<u64>,
+) -> Vec<ThumbnailNeed> {
+    let priority_for = |id: u64| -> PreviewPriority {
+        if active == Some(id) {
+            return PreviewPriority::ActiveGroup;
+        }
+        if selected == Some(id) {
+            return PreviewPriority::Selected;
+        }
+        PreviewPriority::Idle
+    };
+    let mut plan: Vec<ThumbnailNeed> = materials
+        .materials
+        .iter()
+        .filter(|material| material.ready())
+        .filter_map(|material| {
+            let expected = thumbnail_expected(material.kind, material.pages);
+            (expected > 0).then(|| ThumbnailNeed {
+                item_id: material.id,
+                name: material.name.clone(),
+                path: material.src.clone(),
+                kind: material.kind,
+                sha256: material.sha256.clone(),
+                expected,
+                priority: priority_for(material.id),
+            })
+        })
+        .collect();
+    plan.sort_by_key(|need| {
+        let rank = match need.priority {
+            PreviewPriority::ActiveGroup => 0,
+            PreviewPriority::Standalone => 1,
+            PreviewPriority::Selected => 2,
+            PreviewPriority::Idle => 3,
+        };
+        (rank, need.item_id)
+    });
+    plan
+}

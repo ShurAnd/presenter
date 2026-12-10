@@ -221,18 +221,6 @@ impl App {
         }
     }
 
-    fn thumbnail_expected_for(item: &Item) -> u32 {
-        match crate::material::MaterialKind::from_name(&item.name)
-            .or_else(|| crate::material::MaterialKind::from_path(&item.src))
-        {
-            Some(crate::material::MaterialKind::Image | crate::material::MaterialKind::Video) => 1,
-            Some(crate::material::MaterialKind::PowerPoint | crate::material::MaterialKind::Pdf) => {
-                u32::try_from(item.pages).unwrap_or(0)
-            }
-            _ => 0,
-        }
-    }
-
     fn thumbnail_manifest(
         &self,
         task: &PrepTask,
@@ -284,28 +272,15 @@ impl App {
     /// Синхронизировать очередь с текущим списком. Идентичность берётся только
     /// из подтверждённого SHA-256; при отсутствии запрашивается асинхронно.
     pub(crate) fn thumbnail_prep_sync_queue(&mut self) {
-        let items: Vec<(u64, String, PathBuf, u64)> = self
-            .session
-            .items
-            .iter()
-            .filter_map(|item| {
-                if !matches!(item.status, Status::Ready) {
-                    return None;
-                }
-                let kind = crate::material::MaterialKind::from_name(&item.name)
-                    .or_else(|| crate::material::MaterialKind::from_path(&item.src))?;
-                matches!(
-                    kind,
-                    crate::material::MaterialKind::PowerPoint
-                        | crate::material::MaterialKind::Pdf
-                        | crate::material::MaterialKind::Video
-                        | crate::material::MaterialKind::Image
-                )
-                .then(|| (item.id, item.name.clone(), item.src.clone(), item.pages as u64))
-            })
+        // Прикладной Runtime определяет, какие материалы требуют миниатюр, и
+        // их приоритет. GUI лишь исполняет платформенную подготовку.
+        let plan = self.application.snapshot().preview.thumbnails.clone();
+        let items: Vec<(u64, String, PathBuf, u32)> = plan
+            .into_iter()
+            .map(|need| (need.item_id, need.name, need.path, need.expected))
             .collect();
 
-        for (item_id, name, path, _pages) in items {
+        for (item_id, name, path, expected) in items {
             let Some(identity) = self.material_identity.get(item_id, &path) else {
                 self.material_identity
                     .request(&mut self.preview_worker, item_id, &path);
@@ -314,8 +289,6 @@ impl App {
             let kind = crate::material::MaterialKind::from_name(&name)
                 .or_else(|| crate::material::MaterialKind::from_path(&path));
             let Some(kind) = kind else { continue };
-            let item = self.session.items.iter().find(|item| item.id == item_id);
-            let expected = item.map(Self::thumbnail_expected_for).unwrap_or(0);
             self.thumb_prep
                 .known
                 .insert(item_id, (identity.sha256.clone(), expected));
@@ -381,8 +354,12 @@ impl App {
         }
 
         // Удалить из очереди материалы, которых больше нет в списке.
-        let ids: std::collections::HashSet<u64> =
-            self.session.items.iter().map(|item| item.id).collect();
+        let ids: std::collections::HashSet<u64> = self
+            .material_snapshot
+            .materials
+            .iter()
+            .map(|material| material.id)
+            .collect();
         self.thumb_prep.queue.retain(|task| ids.contains(&task.item_id));
     }
 

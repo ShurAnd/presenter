@@ -40,10 +40,8 @@ pub(crate) struct AgentApp {
     cache_clear_reconnect: bool,
     cache_clear_rx: Option<std::sync::mpsc::Receiver<CacheClearOutcome>>,
     cache_clear_done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// 6.9: фоновый импорт офлайн-пакета/отдельных материалов.
-    cache_import: Option<fleet::offline::ImportJob>,
-    cache_import_progress: Option<fleet::offline::ImportProgress>,
-    cache_import_summary: Option<fleet::offline::ImportSummary>,
+    /// 6.9: независимый application-owned импорт офлайн-пакета/материалов.
+    cache_import: crate::application::offline::OfflineImportService,
     cache_import_error: String,
     cache_import_details: bool,
     show: agent_show::AgentShow,
@@ -112,9 +110,7 @@ impl AgentApp {
             cache_clear_reconnect: false,
             cache_clear_rx: None,
             cache_clear_done: None,
-            cache_import: None,
-            cache_import_progress: None,
-            cache_import_summary: None,
+            cache_import: crate::application::offline::OfflineImportService::default(),
             cache_import_error: String::new(),
             cache_import_details: false,
             show: agent_show::AgentShow::new(main_hwnd, cache.clone()),
@@ -139,8 +135,8 @@ impl AgentApp {
         self.disconnect();
         self.auto_connect_pending = false;
         self.lab_disconnect_at = None;
-        if let Some(job) = &self.cache_import {
-            job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.cache_import.is_running() {
+            self.cache_import.request_stop("Agent завершает работу");
         }
         if self.show_done.is_none() {
             self.show_done = self.show.stop_async();
@@ -156,9 +152,9 @@ impl AgentApp {
                 flags.push(done.clone());
             }
         }
-        if let Some(job) = &self.cache_import {
-            if !job.done.load(std::sync::atomic::Ordering::SeqCst) {
-                flags.push(job.done.clone());
+        if let Some(done) = self.cache_import.done_flag() {
+            if !done.load(std::sync::atomic::Ordering::SeqCst) {
+                flags.push(done);
             }
         }
         AgentShutdown { flags, show_done: self.show_done.take() }
@@ -430,7 +426,7 @@ impl AgentApp {
     /// Очистка кэша выполняется только после остановки Agent (файловые
     /// дескрипторы закрыты) и в отдельном worker-потоке, без mutex в GUI.
     fn import_cache_files(&mut self) {
-        if self.cache_import.is_some() {
+        if self.cache_import.is_running() {
             return;
         }
         let mut exts: Vec<&str> = vec![fleet::offline::PACK_EXTENSION];
@@ -451,17 +447,19 @@ impl AgentApp {
             self.cache_import_error = "локальный кэш недоступен".into();
             return;
         };
-        self.cache_import_progress = None;
-        self.cache_import_summary = None;
+        if !self.cache_import.start(cache, files) {
+            self.cache_import_error = "импорт уже выполняется".into();
+            return;
+        }
         self.cache_import_error.clear();
         self.cache_import_details = false;
-        self.cache_import = Some(fleet::offline::start_import(cache, files));
         jlog!("[FleetAgent] OFFLINE_IMPORT_STARTED");
     }
 
     fn agent_quick_import(&mut self, ui: &mut egui::Ui) {
-        let can = self.cache.is_some() && self.cache_import.is_none();
-        let progress_text = self.cache_import_progress.as_ref().map(|progress| {
+        let snapshot = self.cache_import.snapshot();
+        let can = self.cache.is_some() && !snapshot.running;
+        let progress_text = snapshot.progress.as_ref().map(|progress| {
             format!(
                 "Импорт: {} · {} / {} · {}",
                 progress.phase.label(),
@@ -470,7 +468,7 @@ impl AgentApp {
                 size_text(progress.bytes)
             )
         });
-        let summary_text = self.cache_import_summary.as_ref().map(|summary| {
+        let summary_text = snapshot.summary.as_ref().map(|summary| {
             format!(
                 "Импорт: добавлено {}, уже было {}, не импортировано {}",
                 summary.added, summary.already, summary.failed
@@ -493,34 +491,14 @@ impl AgentApp {
     }
 
     fn poll_cache_import(&mut self, ctx: &egui::Context) {
-        let mut progress = None;
-        let mut finished = None;
-        if let Some(job) = &self.cache_import {
-            loop {
-                match job.rx.try_recv() {
-                    Ok(fleet::offline::ImportEvent::Progress(update)) => progress = Some(update),
-                    Ok(fleet::offline::ImportEvent::Finished(summary)) => {
-                        finished = Some(summary);
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        if job.done.load(std::sync::atomic::Ordering::SeqCst) {
-                            self.cache_import_error =
-                                "импорт завершился без результата".into();
-                        }
-                        finished = Some(fleet::offline::ImportSummary::default());
-                        break;
-                    }
-                }
+        self.cache_import.poll();
+        let snapshot = self.cache_import.snapshot();
+        if let Some(error) = snapshot.error.as_ref().filter(|error| !error.is_empty()) {
+            if self.cache_import_error != *error {
+                self.cache_import_error = error.clone();
             }
         }
-        if let Some(update) = progress {
-            self.cache_import_progress = Some(update);
-        }
-        if let Some(summary) = finished {
-            self.cache_import = None;
-            self.cache_import_progress = None;
+        if let Some(summary) = snapshot.summary.as_ref().filter(|_| !snapshot.running) {
             if let Some(cache) = &self.cache {
                 let (count, bytes) = cache
                     .lock()
@@ -537,9 +515,8 @@ impl AgentApp {
                 summary.raster_added,
                 summary.cancelled
             );
-            self.cache_import_summary = Some(summary);
         }
-        if self.cache_import.is_some() {
+        if snapshot.running {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
@@ -1491,12 +1468,12 @@ impl eframe::App for AgentApp {
                             ui.label(RichText::new("Локальный кэш материалов").size(14.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let can_import = self.cache.is_some()
-                                    && self.cache_import.is_none()
+                                    && !self.cache_import.is_running()
                                     && !self.cache_clear_requested
                                     && self.cache_clear_rx.is_none();
                                 if ui
                                     .add_enabled(can_import, cbutton("Добавить в кэш", BLUE))
-                                    .on_disabled_hover_text(if self.cache_import.is_some() {
+                                    .on_disabled_hover_text(if self.cache_import.is_running() {
                                         "идёт импорт материалов"
                                     } else if self.cache.is_none() {
                                         "локальный кэш недоступен"
@@ -1545,7 +1522,8 @@ impl eframe::App for AgentApp {
                             .size(12.0)
                             .color(ui_muted()),
                         );
-                        if let Some(progress) = &self.cache_import_progress {
+                        let import_snapshot = self.cache_import.snapshot();
+                        if let Some(progress) = &import_snapshot.progress {
                             ui.add_space(4.0);
                             let total = progress.total.max(1);
                             let frac = (progress.done as f32 / total as f32).clamp(0.0, 1.0);
@@ -1567,16 +1545,11 @@ impl eframe::App for AgentApp {
                                         .color(ui_muted()),
                                 );
                                 if ui.add(cbutton("Отменить импорт", GRAY)).clicked() {
-                                    if let Some(job) = &self.cache_import {
-                                        job.cancel.store(
-                                            true,
-                                            std::sync::atomic::Ordering::SeqCst,
-                                        );
-                                    }
+                                    self.cache_import.cancel("импорт отменён оператором");
                                 }
                             });
                         }
-                        if let Some(summary) = &self.cache_import_summary {
+                        if let Some(summary) = &import_snapshot.summary {
                             let text = format!(
                                 "Импорт: добавлено {}, уже было {}, не импортировано {}{}{}",
                                 summary.added,

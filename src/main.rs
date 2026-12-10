@@ -1108,6 +1108,13 @@ struct App {
     preview_material_error: Option<String>,
     /// Презентация, выбранная в диагностической панели.
     preview_selected: Option<u64>,
+    /// Последнее отправленное наблюдение thumbnail cache / standalone slide.
+    preview_cache_reported: Option<(u64, String, u32)>,
+    preview_slide_reported: Option<(String, u32)>,
+    raster_prepare_generation_reported: u64,
+    /// Поколение application-owned offline export, к которому относятся
+    /// progress/finished от платформенного worker'а.
+    offline_export_generation: u64,
     /// Лабораторный автовыбор уже сработал: «Сбросить» не запускает его снова.
     preview_lab_auto: bool,
     /// Номер запроса хеширования — поздние результаты отбрасываются.
@@ -1479,6 +1486,10 @@ impl App {
             preview_group_source: None,
             preview_material_error: None,
             preview_selected: None,
+            preview_cache_reported: None,
+            preview_slide_reported: None,
+            raster_prepare_generation_reported: 0,
+            offline_export_generation: 0,
             preview_lab_auto: false,
             preview_hash_seq: 0,
             preview_cache_error,

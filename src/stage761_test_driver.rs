@@ -123,7 +123,7 @@ fn execute(app: &mut App, line: &str) -> String {
             app.ui.selected = Some(id);
             app.fleet_open_selected_presentation();
             app.preview_group_source = None;
-            app.preview_selected = None;
+            app.preview_select_intent(None);
             format!(
                 "item={id} active={}",
                 app.show.active().is_some_and(|active| active.material.name == name)
@@ -133,7 +133,7 @@ fn execute(app: &mut App, line: &str) -> String {
             if app.recovery_prompt().is_some() {
                 app.fleet_recovery_continue(false);
                 app.preview_group_source = None;
-                app.preview_selected = None;
+                app.preview_select_intent(None);
                 "continued".into()
             } else {
                 "no_prompt".into()
@@ -143,7 +143,7 @@ fn execute(app: &mut App, line: &str) -> String {
             if app.recovery_prompt().is_some() {
                 app.fleet_recovery_continue(true);
                 app.preview_group_source = None;
-                app.preview_selected = None;
+                app.preview_select_intent(None);
                 "finishing".into()
             } else {
                 "no_prompt".into()

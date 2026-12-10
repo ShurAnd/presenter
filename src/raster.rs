@@ -80,6 +80,9 @@ pub struct RasterPreparation {
     current_sha: Option<String>,
     retry_failed: bool,
     published: Vec<RasterSource>,
+    /// Application-owned адресный набор Agent для Raster-слайдов. `None` — все
+    /// совместимые получатели (существующая семантика Selective Sync).
+    target_agents: Option<HashSet<String>>,
     last_error: Option<String>,
 }
 
@@ -116,6 +119,7 @@ impl RasterPreparation {
             current_sha: None,
             retry_failed: false,
             published: Vec::new(),
+            target_agents: None,
             last_error: None,
         }
     }
@@ -139,8 +143,22 @@ impl RasterPreparation {
     /// Отметить, что текущей группе действительно нужен Raster. Native-only
     /// группа сбрасывает автоматическую подготовку и не создаёт PNG «на
     /// будущее»; явная подготовка сохраняется.
-    pub fn set_active_need(&mut self, need: bool) {
-        self.active_need = need;
+    /// Прикладной Selective Sync: адресный набор Agent. Пустой список
+    /// возвращает существующую семантику «все совместимые».
+    pub fn set_target_agents(&mut self, agents: Vec<String>) {
+        let next = if agents.is_empty() {
+            None
+        } else {
+            Some(agents.into_iter().collect::<HashSet<_>>())
+        };
+        if self.target_agents == next {
+            return;
+        }
+        self.target_agents = next;
+        self.published.clear();
+    }
+
+    pub fn set_active_need(&mut self, need: bool) {        self.active_need = need;
         if !need && !self.prepare_all_explicit {
             self.prepare_all = None;
             self.retry_failed = false;
@@ -635,6 +653,9 @@ impl RasterPreparation {
     }
 
     fn publish(&mut self, mut sources: Vec<RasterSource>, sync: Option<&dyn RasterSyncPort>) {
+        for source in &mut sources {
+            source.targets = self.target_agents.clone();
+        }
         sources.sort_by(|a, b| a.key.cmp(&b.key));
         if sources == self.published {
             return;

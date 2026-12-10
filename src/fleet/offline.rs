@@ -376,6 +376,8 @@ pub struct ExportUi {
     pub status: String,
     pub error: Option<String>,
     pub summary: Option<ExportSummary>,
+    /// Прикладные предупреждения о внешних зависимостях.
+    pub warnings: Vec<String>,
 }
 
 pub struct PendingExport {
@@ -400,6 +402,7 @@ impl Default for ExportUi {
             status: String::new(),
             error: None,
             summary: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -412,6 +415,7 @@ impl ExportUi {
         self.include_raster = false;
         self.error = None;
         self.summary = None;
+        self.warnings.clear();
         self.status.clear();
     }
 

@@ -278,7 +278,7 @@ impl App {
                 // Предпросмотр миниатюр привязываем к открываемому материалу
                 // до запуска показа, чтобы кэш успел подготовиться.
                 if !is_video && !is_image {
-                    self.preview_selected = Some(id);
+                    self.preview_select_intent(Some(id));
                 }
                 self.stage.esc_at = None;
                 if windowed_ppt {

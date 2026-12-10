@@ -534,12 +534,24 @@ fn sync_tick(runtime: &mut RuntimeState) {
         let _ = runtime.materials.handle(command, now);
     }
     sync_refresh(runtime);
+    refresh_preview(runtime);
 }
 
 fn sync_refresh(runtime: &mut RuntimeState) {
     runtime
         .sync
         .set_desired(runtime.materials.desired_sync_sources());
+}
+
+/// Preview target/priority/thumbnail plan вычисляются application runtime по
+/// авторитетным MaterialSnapshot/ShowSnapshot/PlaybackLifecycleSnapshot.
+fn refresh_preview(runtime: &mut RuntimeState) {
+    let (materials, _) = runtime.materials.snapshot();
+    let show = runtime.show.snapshot();
+    let playback = runtime.playback.snapshot();
+    runtime.preview.update(&materials, &show, &playback);
+    let preview = runtime.preview.snapshot();
+    runtime.raster.update(&materials, &show, &preview);
 }
 
 fn read_snapshot(cell: &Arc<RwLock<Arc<ApplicationSnapshot>>>) -> Arc<ApplicationSnapshot> {    match cell.read() {
@@ -598,6 +610,9 @@ struct RuntimeState {
     show: ShowRuntime,
     playback: super::playback_runtime::PlaybackRuntime,
     audio: super::audio::AudioService,
+    preview: super::preview::PreviewService,
+    raster: super::raster::RasterService,
+    offline_export: super::offline::OfflineExportService,
     sync: super::sync::SyncService,
     materials: MaterialRuntime,
     operations: OperationRegistry,
@@ -626,6 +641,9 @@ impl RuntimeState {
             recovery: self.recovery.view(),
             show,
             audio: self.audio.snapshot(),
+            preview: self.preview.snapshot(),
+            raster: self.raster.snapshot(),
+            offline_export: self.offline_export.snapshot(),
             sync: self.sync.snapshot(),
             materials,
             event,
@@ -687,6 +705,9 @@ fn run_runtime(
             cancelled_effects,
         ),
         audio: super::audio::AudioService::new(true, false, 74),
+        preview: super::preview::PreviewService::default(),
+        raster: super::raster::RasterService::default(),
+        offline_export: super::offline::OfflineExportService::default(),
         materials: MaterialRuntime::new(material_effects),
         sync: super::sync::SyncService::new(
             sync_port,
@@ -881,12 +902,16 @@ fn run_runtime(
 
         let metrics_due = last_metrics_publish.elapsed() >= METRICS_PUBLISH_INTERVAL;
         sync_refresh(&mut runtime);
+        refresh_preview(&mut runtime);
         let recovery_dirty = runtime.recovery.take_dirty();
         let fleet_dirty = runtime.fleet.take_dirty();
         let show_dirty = runtime.show.take_dirty();
         let playback_dirty = runtime.playback.take_dirty();
         let audio_dirty = runtime.audio.take_dirty();
         let sync_dirty = runtime.sync.take_dirty();
+        let preview_dirty = runtime.preview.take_dirty();
+        let raster_dirty = runtime.raster.take_dirty();
+        let offline_dirty = runtime.offline_export.take_dirty();
         let material_dirty = runtime.materials.take_dirty();
         if recovery_dirty
             || fleet_dirty
@@ -894,6 +919,9 @@ fn run_runtime(
             || playback_dirty
             || audio_dirty
             || sync_dirty
+            || preview_dirty
+            || raster_dirty
+            || offline_dirty
             || material_dirty
             || metrics_due
         {
@@ -919,6 +947,9 @@ fn run_runtime(
     let playback_shutdown = runtime.playback.shutdown();
     let audio_shutdown = runtime.audio.shutdown();
     let sync_shutdown = runtime.sync.shutdown();
+    let preview_requests_cancelled = runtime.preview.shutdown();
+    let raster_plan_cancelled = runtime.raster.shutdown();
+    let offline_export_state = runtime.offline_export.shutdown();
     runtime.show.shutdown_effects();
     let material_save_error = runtime.materials.shutdown(Instant::now()).err();
     if let Some(error) = &material_save_error {
@@ -936,6 +967,9 @@ fn run_runtime(
         playback: playback_shutdown,
         audio: audio_shutdown,
         sync: sync_shutdown,
+        preview_requests_cancelled,
+        raster_plan_cancelled,
+        offline_export_state,
     });
     runtime.publish(&snapshot_cell);
     done.store(true, Ordering::SeqCst);
@@ -1018,12 +1052,16 @@ fn handle_input(
             // результат в журнале. Иначе GUI, прочитавший результат, мог бы
             // увидеть ещё старый snapshot и ошибочно счесть Start устаревшим.
             sync_refresh(runtime);
+            refresh_preview(runtime);
             let recovery_dirty = runtime.recovery.take_dirty();
             let fleet_dirty = runtime.fleet.take_dirty();
             let show_dirty = runtime.show.take_dirty();
             let playback_dirty = runtime.playback.take_dirty();
             let audio_dirty = runtime.audio.take_dirty();
             let sync_dirty = runtime.sync.take_dirty();
+            let preview_dirty = runtime.preview.take_dirty();
+            let raster_dirty = runtime.raster.take_dirty();
+            let offline_dirty = runtime.offline_export.take_dirty();
             let material_dirty = runtime.materials.take_dirty();
             if recovery_dirty
                 || fleet_dirty
@@ -1031,6 +1069,9 @@ fn handle_input(
                 || playback_dirty
                 || audio_dirty
                 || sync_dirty
+                || preview_dirty
+                || raster_dirty
+                || offline_dirty
                 || material_dirty
             {
                 runtime.publish(snapshot_cell);
@@ -1561,6 +1602,21 @@ fn handle_command(
                     message: error,
                 }),
             }
+        }
+        AppCommand::Preview(command) => {
+            runtime.preview.handle(command);
+            refresh_preview(runtime);
+            CommandReply::Accepted { operation: None }
+        }
+        AppCommand::Raster(command) => {
+            runtime.raster.handle(command);
+            refresh_preview(runtime);
+            CommandReply::Accepted { operation: None }
+        }
+        AppCommand::OfflineExport(command) => {
+            let (materials, _) = runtime.materials.snapshot();
+            runtime.offline_export.handle(command, &materials);
+            CommandReply::Accepted { operation: None }
         }
         AppCommand::Sync(command) => match runtime.sync.handle(command) {
             Ok(()) => CommandReply::Accepted { operation: None },

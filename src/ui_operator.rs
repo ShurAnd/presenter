@@ -2398,94 +2398,90 @@ impl App {
             self.offline.error = Some("экспорт уже выполняется".into());
             return;
         }
-        let destination = if destination
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(offline::PACK_EXTENSION))
-        {
-            destination
-        } else {
-            destination.with_extension(offline::PACK_EXTENSION)
-        };
+        let selected: Vec<u64> = self.offline.selected.iter().copied().collect();
         self.offline.error = None;
         self.offline.summary = None;
         self.offline.progress = None;
         self.offline.status.clear();
-        let selected = self.offline.selected.clone();
-        let include_original = self.offline.include_original;
-        let include_raster = self.offline.include_raster;
-        if include_raster && !include_original {
-            self.offline.error = Some("Raster-слайды экспортируются вместе с оригиналами".into());
+        match self.application.submit(
+            crate::application::commands::AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Export {
+                    destination,
+                    selected,
+                    include_original: self.offline.include_original,
+                    include_raster: self.offline.include_raster,
+                },
+            ),
+        ) {
+            crate::application::commands::CommandReply::Accepted { .. } => {}
+            crate::application::commands::CommandReply::Rejected(error) => {
+                self.offline.error = Some(error.message);
+                return;
+            }
+            crate::application::commands::CommandReply::Pending { .. } => {
+                self.offline.status =
+                    "Экспорт принят; ожидается подтверждение прикладного runtime".into();
+                return;
+            }
+            other => {
+                self.offline.error = Some(format!("Экспорт: неожиданный ответ {other:?}"));
+                return;
+            }
+        }
+        let snapshot = self.application.snapshot().offline_export.clone();
+        let Some(plan) = snapshot.plan else {
+            self.offline.error = snapshot
+                .error
+                .or_else(|| Some("прикладной runtime не сформировал план экспорта".into()));
             return;
-        }
-        let mut materials = Vec::new();
-        let mut raster_ids = Vec::new();
-        let mut warnings = Vec::new();
-        for item in &self.session.items {
-            if !selected.contains(&item.id) {
-                continue;
-            }
-            let kind = crate::material::MaterialKind::from_name(&item.name);
-            if include_original {
-                if kind.is_some_and(|kind| kind.has_remote_runtime()) {
-                    materials.push(offline::ExportMaterial {
-                        name: item.name.clone(),
-                        path: item.src.clone(),
-                    });
-                }
-            }
-            if include_raster && kind == Some(crate::material::MaterialKind::PowerPoint) {
-                raster_ids.push(item.id);
-            }
-            if kind == Some(crate::material::MaterialKind::PowerPoint) {
-                let mut external = item.linked.len();
-                let mut analysis_pending = false;
-                match self.pptx_analysis.status(item.id) {
-                    Some(pptx_analysis_app::AnalysisStatus::Ready(analysis)) => {
-                        external = external.saturating_add(analysis.external_dependencies.len());
-                    }
-                    Some(pptx_analysis_app::AnalysisStatus::Pending)
-                    | Some(pptx_analysis_app::AnalysisStatus::Running)
-                    | None => analysis_pending = true,
-                    _ => {}
-                }
-                if external > 0 {
-                    warnings.push(format!(
-                        "{}: внешних зависимостей — {external}; перенос ссылки на другой компьютер не гарантируется",
-                        item.name
-                    ));
-                }
-                if analysis_pending {
-                    warnings.push(format!(
-                        "{}: анализ PPTX ещё не завершён, внешние зависимости могут быть не учтены",
-                        item.name
-                    ));
-                }
-            }
-        }
-        if materials.is_empty() && raster_ids.is_empty() {
-            self.offline.error = Some("не выбраны поддерживаемые материалы".into());
-            return;
-        }
+        };
+        self.offline_export_generation = plan.generation;
+        self.offline.warnings = plan.warnings.clone();
+        let materials: Vec<offline::ExportMaterial> = plan
+            .materials
+            .iter()
+            .map(|material| offline::ExportMaterial {
+                name: material.name.clone(),
+                path: material.path.clone(),
+            })
+            .collect();
         self.offline.dialog = false;
-        if raster_ids.is_empty() {
+        if plan.raster_ids.is_empty() {
             self.offline.job = Some(offline::start_export(
-                destination,
-                offline::ExportRequest { materials, raster: Vec::new(), warnings },
+                plan.destination.clone(),
+                offline::ExportRequest {
+                    materials,
+                    raster: Vec::new(),
+                    warnings: plan.warnings,
+                },
             ));
             self.offline.status = "экспорт запущен".into();
+            let _ = self.application.submit(
+                crate::application::commands::AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Started {
+                        generation: plan.generation,
+                    },
+                ),
+            );
         } else {
             self.offline.pending = Some(offline::PendingExport {
-                destination,
+                destination: plan.destination,
                 materials,
-                warnings,
-                raster_ids,
+                warnings: plan.warnings,
+                raster_ids: plan.raster_ids,
                 current_raster: None,
                 raster_sets: Vec::new(),
             });
-            self.offline.status = "подготовка растровых слайдов".into();
+            self.offline.status = "подготовка Raster-слайдов".into();
+            let _ = self.application.submit(
+                crate::application::commands::AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Started {
+                        generation: plan.generation,
+                    },
+                ),
+            );
         }
     }
-
     pub(crate) fn offline_export_window(&mut self, ctx: &egui::Context) {
         if !self.offline.dialog {
             return;
@@ -2509,35 +2505,35 @@ impl App {
         let mut select_all = false;
         let mut select_current = false;
         let mut clear = false;
-        egui::Window::new("Экспорт пакета материалов")
+        egui::Window::new("╨н╨║╤Б╨┐╨╛╤А╤В ╨┐╨░╨║╨╡╤В╨░ ╨╝╨░╤В╨╡╤А╨╕╨░╨╗╨╛╨▓")
             .collapsible(false)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "Пакет .presentatorpack содержит только материалы и Raster-метаданные. \
-                         Токены, сертификаты и настройки не включаются.",
+                        "╨Я╨░╨║╨╡╤В .presentatorpack ╤Б╨╛╨┤╨╡╤А╨╢╨╕╤В ╤В╨╛╨╗╤М╨║╨╛ ╨╝╨░╤В╨╡╤А╨╕╨░╨╗╤Л ╨╕ Raster-╨╝╨╡╤В╨░╨┤╨░╨╜╨╜╤Л╨╡. \
+                         ╨в╨╛╨║╨╡╨╜╤Л, ╤Б╨╡╤А╤В╨╕╤Д╨╕╨║╨░╤В╤Л ╨╕ ╨╜╨░╤Б╤В╤А╨╛╨╣╨║╨╕ ╨╜╨╡ ╨▓╨║╨╗╤О╤З╨░╤О╤В╤Б╤П.",
                     )
                     .size(11.0)
                     .color(ui_muted()),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Все").clicked() {
+                    if ui.button("╨Т╤Б╨╡").clicked() {
                         select_all = true;
                     }
-                    if ui.button("Выбранный в списке").clicked() {
+                    if ui.button("╨Т╤Л╨▒╤А╨░╨╜╨╜╤Л╨╣ ╨▓ ╤Б╨┐╨╕╤Б╨║╨╡").clicked() {
                         select_current = true;
                     }
-                    if ui.button("Снять").clicked() {
+                    if ui.button("╨б╨╜╤П╤В╤М").clicked() {
                         clear = true;
                     }
                 });
-                ui.checkbox(&mut self.offline.include_original, "Оригинальные материалы (Native)");
+                ui.checkbox(&mut self.offline.include_original, "╨Ю╤А╨╕╨│╨╕╨╜╨░╨╗╤М╨╜╤Л╨╡ ╨╝╨░╤В╨╡╤А╨╕╨░╨╗╤Л (Native)");
                 ui.add_enabled(
                     self.offline.include_original,
                     egui::Checkbox::new(
                         &mut self.offline.include_raster,
-                        "Растровые слайды для режима «Картинки»",
+                        "╨а╨░╤Б╤В╤А╨╛╨▓╤Л╨╡ ╤Б╨╗╨░╨╣╨┤╤Л ╨┤╨╗╤П ╤А╨╡╨╢╨╕╨╝╨░ ┬л╨Ъ╨░╤А╤В╨╕╨╜╨║╨╕┬╗",
                     ),
                 );
                 ui.separator();
@@ -2545,7 +2541,7 @@ impl App {
                     for (id, name, external) in &items {
                         let mut checked = self.offline.selected.contains(id);
                         let label = if *external {
-                            format!("{name}  ⚠ внешние ссылки")
+                            format!("{name}  тЪа ╨▓╨╜╨╡╤И╨╜╨╕╨╡ ╤Б╤Б╤Л╨╗╨║╨╕")
                         } else {
                             name.clone()
                         };
@@ -2565,7 +2561,7 @@ impl App {
                 if external_selected > 0 {
                     ui.label(
                         RichText::new(format!(
-                            "Внешние зависимости: {external_selected}. Перенос ссылки на другой компьютер не гарантируется."
+                            "╨Т╨╜╨╡╤И╨╜╨╕╨╡ ╨╖╨░╨▓╨╕╤Б╨╕╨╝╨╛╤Б╤В╨╕: {external_selected}. ╨Я╨╡╤А╨╡╨╜╨╛╤Б ╤Б╤Б╤Л╨╗╨║╨╕ ╨╜╨░ ╨┤╤А╤Г╨│╨╛╨╣ ╨║╨╛╨╝╨┐╤М╤О╤В╨╡╤А ╨╜╨╡ ╨│╨░╤А╨░╨╜╤В╨╕╤А╤Г╨╡╤В╤Б╤П."
                         ))
                         .size(10.5)
                         .color(INSERT),
@@ -2584,7 +2580,7 @@ impl App {
                         .count();
                     ui.label(
                         RichText::new(format!(
-                            "Будет подготовлено Raster: {pptx} презентаций (все слайды)."
+                            "╨С╤Г╨┤╨╡╤В ╨┐╨╛╨┤╨│╨╛╤В╨╛╨▓╨╗╨╡╨╜╨╛ Raster: {pptx} ╨┐╤А╨╡╨╖╨╡╨╜╤В╨░╤Ж╨╕╨╣ (╨▓╤Б╨╡ ╤Б╨╗╨░╨╣╨┤╤Л)."
                         ))
                         .size(10.5)
                         .color(ui_muted()),
@@ -2599,10 +2595,10 @@ impl App {
                         && (self.offline.include_original || !self.offline.include_raster)
                         && self.offline.job.is_none()
                         && self.offline.pending.is_none();
-                    if ui.add_enabled(can, cbutton("Экспортировать", BLUE)).clicked() {
+                    if ui.add_enabled(can, cbutton("╨н╨║╤Б╨┐╨╛╤А╤В╨╕╤А╨╛╨▓╨░╤В╤М", BLUE)).clicked() {
                         start = true;
                     }
-                    if ui.button("Отмена").clicked() {
+                    if ui.button("╨Ю╤В╨╝╨╡╨╜╨░").clicked() {
                         close = true;
                     }
                 });
@@ -2623,7 +2619,7 @@ impl App {
         }
         if start {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Пакет материалов Presentator", &[offline::PACK_EXTENSION])
+                .add_filter("╨Я╨░╨║╨╡╤В ╨╝╨░╤В╨╡╤А╨╕╨░╨╗╨╛╨▓ Presentator", &[offline::PACK_EXTENSION])
                 .set_file_name(format!("materials.{}", offline::PACK_EXTENSION))
                 .save_file()
             {
@@ -2654,7 +2650,29 @@ impl App {
             }
         }
         if let Some(update) = progress {
+            let _ = self.application.submit(
+                crate::application::commands::AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Progress {
+                        generation: self.offline_export_generation,
+                        phase: update.phase.label().into(),
+                        done: update.done,
+                        total: update.total,
+                        bytes: update.bytes,
+                        message: update.message.clone(),
+                    },
+                ),
+            );
             self.offline.progress = Some(update);
+        }
+        if let Some(result) = &finished {
+            let _ = self.application.submit(
+                crate::application::commands::AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Finished {
+                        generation: self.offline_export_generation,
+                        result: result.clone(),
+                    },
+                ),
+            );
         }
         if let Some(result) = finished {
             self.offline.job = None;
@@ -2725,6 +2743,13 @@ impl App {
                     warnings: pending.warnings,
                 },
             ));
+            let _ = self.application.submit(
+                crate::application::commands::AppCommand::OfflineExport(
+                    crate::application::offline::OfflineExportCommand::Started {
+                        generation: self.offline_export_generation,
+                    },
+                ),
+            );
             self.offline.status = "упаковка пакета".into();
         } else {
             self.offline.progress = Some(offline::ExportProgress {

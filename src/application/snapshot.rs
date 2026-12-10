@@ -69,6 +69,10 @@ pub(crate) struct ShutdownReport {
     pub(crate) playback: super::playback::PlaybackShutdownReport,
     pub(crate) audio: super::audio::AudioShutdownReport,
     pub(crate) sync: super::sync::SyncShutdownReport,
+    /// Отменённые прикладные preview/raster/offline операции.
+    pub(crate) preview_requests_cancelled: usize,
+    pub(crate) raster_plan_cancelled: bool,
+    pub(crate) offline_export_state: super::offline::OfflineExportState,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +86,12 @@ pub(crate) struct ApplicationSnapshot {
     pub(crate) recovery: RecoveryView,
     pub(crate) show: ShowSnapshot,
     pub(crate) audio: super::audio::AudioSnapshot,
+    /// Application-owned preview target/selection/thumbnail plan.
+    pub(crate) preview: super::preview::PreviewSnapshot,
+    /// Application-owned Raster request/priority.
+    pub(crate) raster: super::raster::RasterSnapshot,
+    /// Application-owned offline export plan/progress.
+    pub(crate) offline_export: super::offline::OfflineExportSnapshot,
     /// Application-owned Fleet sync: desired set, progress и readiness.
     pub(crate) sync: super::sync::SyncSnapshot,
     pub(crate) materials: super::material_snapshot::MaterialSnapshot,
@@ -107,6 +117,9 @@ impl ApplicationSnapshot {
             recovery,
             show: ShowSnapshot::default(),
             audio: Default::default(),
+            preview: Default::default(),
+            raster: Default::default(),
+            offline_export: Default::default(),
             sync: Default::default(),
             materials: Default::default(),
             event: Default::default(),

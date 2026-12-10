@@ -1557,7 +1557,7 @@ impl App {
             if saved.material.kind == crate::material::MaterialKind::Video {
                 self.preview_group_source = None;
                 self.preview_material_error = None;
-                self.preview_selected = None;
+                self.preview_select_intent(None);
             } else {
                 self.preview_group_source = Some(PreviewGroupSource {
                     sha256: saved.material.sha256.clone(),
@@ -1565,7 +1565,7 @@ impl App {
                     path: path.clone()
                 });
                 self.preview_material_error = None;
-                self.preview_selected = None;
+                self.preview_select_intent(None);
                 self.preview_select_item(*item_id);
             }
             self.ui.selected = Some(*item_id);
@@ -1576,7 +1576,7 @@ impl App {
                     })
                 })
             {
-                self.raster.prepare_all(*item_id);
+                let _ = self.application.submit(crate::application::commands::AppCommand::Raster(crate::application::raster::RasterCommand::PrepareItem(*item_id)));
             }
         }
         self.recovery_set_enabled(true);
@@ -1842,7 +1842,7 @@ impl App {
             // Подготовка всей выбранной презентации через 7.IMG.2. Готовность
             // не объявляется полной: отсутствующие PNG продолжают готовиться,
             // а Agent ждёт конкретный слайд.
-            self.raster.prepare_all(id);
+            let _ = self.application.submit(crate::application::commands::AppCommand::Raster(crate::application::raster::RasterCommand::PrepareItem(id)));
             self.preview_select_item(id);
         }
         let Some(material_view) = self.material_snapshot.get(id) else {
@@ -2064,7 +2064,7 @@ impl App {
         if context.kind == crate::material::MaterialKind::Video {
             self.preview_group_source = None;
             self.preview_material_error = None;
-            self.preview_selected = None;
+            self.preview_select_intent(None);
         } else if let Some(item) = self
             .session
             .items
@@ -2077,7 +2077,7 @@ impl App {
                 path: item.src.clone(),
             });
             self.preview_material_error = None;
-            self.preview_selected = None;
+            self.preview_select_intent(None);
         }
         self.ui.status = if context.skipped == 0 {
             format!("Группа {}: запуск отправлен", context.group_id)
@@ -3463,7 +3463,7 @@ impl App {
                     == Some(crate::material::MaterialKind::PowerPoint)
                 {
                     if let Some(item_id) = self.active_material_item_id() {
-                        self.raster.prepare_all(item_id);
+                        let _ = self.application.submit(crate::application::commands::AppCommand::Raster(crate::application::raster::RasterCommand::PrepareItem(item_id)));
                         self.preview_select_item(item_id);
                     }
                 }
@@ -3555,7 +3555,8 @@ impl App {
     }
 
     fn fleet_recovery_tick(&mut self) {
-        if let Some((item_id, slide)) = self.recovery_raster_target() {
+        let raster_snapshot = self.application.snapshot().raster.clone();
+        if let Some((item_id, slide)) = raster_snapshot.recovery_target {
             self.raster.set_recovery_target(item_id, slide);
         } else {
             self.raster.clear_recovery_target();
@@ -3648,31 +3649,6 @@ impl App {
                 crate::application::commands::ShowCommand::RecoveryOpen(request.clone()),
             );
         }
-    }
-
-    fn recovery_raster_target(&self) -> Option<(u64, u32)> {
-        let active = self.show.active()?;
-        if active.kind != Some(crate::material::MaterialKind::PowerPoint) {
-            return None;
-        }
-        let recovering = active.participants.values().any(|participant| {
-            if participant.display_mode != crate::material::DisplayMode::Raster {
-                return false;
-            }
-            if participant.recovery.is_some() {
-                return true;
-            }
-            !participant.locally_closed
-                && participant.display_transition.as_ref().is_some_and(|transition| {
-                    transition.desired == crate::material::DisplayMode::Raster
-                        && transition.phase != show_coordinator::DisplayTransitionPhase::Failed
-                })
-        });
-        if !recovering {
-            return None;
-        }
-        let slide = active.target_slide.index()?;
-        Some((self.active_material_item_id()?, slide))
     }
 
     pub(crate) fn recheck_active_raster(&self, agent_id: &str, slide: u32) {

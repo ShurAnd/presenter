@@ -1337,6 +1337,193 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
     }
 
+    // Application-owned Preview: активный показ имеет приоритет над выбором
+    // строки, standalone учитывается, поздний result старой generation
+    // отвергается, видео не получает слайдовую семантику.
+    {
+        use crate::application::material_snapshot::{
+            MaterialSnapshot, MaterialView, PreparationStatus, TransferStatus,
+        };
+        use crate::application::playback::{
+            EngineGeneration, PlaybackLifecycleSnapshot, PlaybackPhase,
+        };
+        use crate::application::preview::{PreviewCommand, PreviewMode, PreviewService};
+        use crate::application::show::ShowSnapshot;
+        use crate::material::ShowPosition;
+        use std::sync::Arc;
+
+        let view = |id: u64, kind: MaterialKind, sha: &str, pages: usize| MaterialView {
+            id,
+            revision: 1,
+            name: format!("preview-{id}"),
+            kind,
+            src: dir.join(format!("preview-{id}.bin")),
+            pdf: None,
+            pages,
+            status: PreparationStatus::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+            sha256: Some(sha.repeat(64)),
+            size: Some(8),
+            hash_generation: 1,
+            native_ready: true,
+            raster_ready: false,
+            raster_slides: 0,
+            transfer: TransferStatus::Missing,
+            transfer_progress: 0,
+            transfer_error: None,
+            agents: Default::default(),
+            readiness_generation: 0,
+        };
+        let a = view(1, MaterialKind::PowerPoint, "a", 3);
+        let b = view(2, MaterialKind::Pdf, "b", 2);
+        let v = view(3, MaterialKind::Video, "c", 0);
+        let materials = MaterialSnapshot {
+            revision: 1,
+            materials: Arc::new(vec![a.clone(), b.clone(), v.clone()]),
+            active_material: None,
+        };
+        let mut preview = PreviewService::default();
+        preview.handle(PreviewCommand::SelectMaterial(Some(2)));
+        preview.update(&materials, &ShowSnapshot::default(), &PlaybackLifecycleSnapshot::default());
+        if preview.snapshot().mode != PreviewMode::Selected
+            || preview.snapshot().material_id != Some(2)
+            || preview.snapshot().target_slide.is_some()
+        {
+            return Err(format!(
+                "selected preview не принадлежит Runtime: mode={} id={:?}",
+                preview.snapshot().mode.label(),
+                preview.snapshot().material_id
+            ));
+        }
+        let mut active_show = ShowSnapshot::default();
+        active_show.group_id = 77;
+        active_show.material = crate::fleet::protocol::FileMeta {
+            sha256: a.sha256.clone().unwrap(),
+            size: 8,
+            name: a.name.clone(),
+        };
+        active_show.kind = Some(MaterialKind::PowerPoint);
+        active_show.target_slide = ShowPosition::Indexed(2);
+        preview.update(&materials, &active_show, &PlaybackLifecycleSnapshot::default());
+        let active_preview = preview.snapshot();
+        if active_preview.mode != PreviewMode::ActiveGroup
+            || active_preview.material_id != Some(1)
+            || active_preview.selected_material != Some(2)
+            || active_preview.target_slide != Some(2)
+            || active_preview.thumbnails.first().map(|need| need.item_id) != Some(1)
+            || active_preview.thumbnails.get(1).map(|need| need.item_id) != Some(2)
+        {
+            return Err(format!(
+                "активный показ не имеет приоритет над выбором: mode={} active={:?} selected={:?} target={:?} plan={:?}",
+                active_preview.mode.label(),
+                active_preview.material_id,
+                active_preview.selected_material,
+                active_preview.target_slide,
+                active_preview
+                    .thumbnails
+                    .iter()
+                    .map(|need| need.item_id)
+                    .collect::<Vec<_>>()
+            ));
+        }
+        // Завершение показа возвращает выбранный preview B.
+        preview.update(&materials, &ShowSnapshot::default(), &PlaybackLifecycleSnapshot::default());
+        if preview.snapshot().mode != PreviewMode::Selected
+            || preview.snapshot().material_id != Some(2)
+        {
+            return Err("после показа не восстановлен выбранный preview B".into());
+        }
+        // Standalone playback учитывается при отсутствии Fleet-группы.
+        preview.handle(PreviewCommand::ObserveLocalSlide {
+            sha256: a.sha256.clone().unwrap(),
+            slide: 3,
+        });
+        let playback = PlaybackLifecycleSnapshot {
+            generation: EngineGeneration(5),
+            phase: PlaybackPhase::Active,
+            group_id: 0,
+            material_sha256: a.sha256.clone().unwrap(),
+            kind: Some(MaterialKind::PowerPoint),
+            standalone: true,
+            ..PlaybackLifecycleSnapshot::default()
+        };
+        preview.update(&materials, &ShowSnapshot::default(), &playback);
+        if preview.snapshot().mode != PreviewMode::Standalone
+            || preview.snapshot().target_slide != Some(3)
+        {
+            return Err(format!(
+                "standalone preview не учитывает позицию: mode={} target={:?}",
+                preview.snapshot().mode.label(),
+                preview.snapshot().target_slide
+            ));
+        }
+        let old_generation = preview.snapshot().generation;
+        preview.handle(PreviewCommand::SelectMaterial(Some(2)));
+        preview.update(&materials, &ShowSnapshot::default(), &PlaybackLifecycleSnapshot::default());
+        preview.handle(PreviewCommand::ReportError {
+            generation: old_generation,
+            message: "late preview A".into(),
+        });
+        preview.update(&materials, &ShowSnapshot::default(), &PlaybackLifecycleSnapshot::default());
+        if preview.snapshot().error.is_some() {
+            return Err("поздняя preview-ошибка старой generation применена".into());
+        }
+        let mut video_show = ShowSnapshot::default();
+        video_show.group_id = 88;
+        video_show.material = crate::fleet::protocol::FileMeta {
+            sha256: v.sha256.clone().unwrap(),
+            size: 8,
+            name: v.name.clone(),
+        };
+        video_show.kind = Some(MaterialKind::Video);
+        video_show.target_slide = ShowPosition::NotApplicable;
+        preview.update(&materials, &video_show, &PlaybackLifecycleSnapshot::default());
+        let video_preview = preview.snapshot();
+        if video_preview.target_slide.is_some()
+            || video_preview.thumbnails.len() != 3
+            || video_preview
+                .thumbnails
+                .iter()
+                .find(|need| need.item_id == 3)
+                .is_none_or(|need| need.expected != 1)
+        {
+            return Err(format!(
+                "видео получило слайдовую семантику: target={:?} plan={:?}",
+                video_preview.target_slide,
+                video_preview
+                    .thumbnails
+                    .iter()
+                    .map(|need| (need.item_id, need.expected))
+                    .collect::<Vec<_>>()
+            ));
+        }
+        // Raster plan: explicit preparation/cancel принадлежат Runtime.
+        {
+            use crate::application::raster::{RasterCommand, RasterPriority, RasterService};
+            let mut raster = RasterService::default();
+            raster.handle(RasterCommand::PrepareItem(1));
+            raster.update(&materials, &ShowSnapshot::default(), &preview.snapshot());
+            let planned = raster.snapshot();
+            if planned.prepare_item != Some(1)
+                || planned.prepare_generation == 0
+                || planned.priority != RasterPriority::Explicit
+            {
+                return Err(format!(
+                    "Raster explicit plan потерян: item={:?} generation={} priority={:?}",
+                    planned.prepare_item, planned.prepare_generation, planned.priority
+                ));
+            }
+            raster.handle(RasterCommand::Cancel);
+            raster.update(&materials, &ShowSnapshot::default(), &preview.snapshot());
+            if raster.snapshot().prepare_item.is_some() {
+                return Err("Raster Cancel не очистил plan".into());
+            }
+        }
+
+    }
+
     // Сквозной application-маршрут: ApplicationCommand → runtime →
     // production ShowService → snapshot. Сетевые команды без ControllerHandle
     // классифицируются как no_connection и не объявляются исполненными.
@@ -3568,6 +3755,172 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 ));
             }
         }
+        // Offline export/import: production archive code с маленькими реальными
+        // файлами; application service владеет планом/состоянием.
+        {
+            use crate::fleet::offline as pack;
+            let materials_snapshot = handle.snapshot().materials.clone();
+            let ppt = materials_snapshot
+                .materials
+                .iter()
+                .find(|material| material.kind == MaterialKind::PowerPoint)
+                .ok_or_else(|| "offline probe: нет PowerPoint материала".to_string())?
+                .clone();
+            let selected = vec![ppt.id];
+            let _ = handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::ObserveAnalysis {
+                    item_id: ppt.id,
+                    external: 2,
+                    pending: false,
+                },
+            ));
+            let destination = dir.join("probe-export.presentatorpack");
+            match handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Export {
+                    destination: destination.clone(),
+                    selected: selected.clone(),
+                    include_original: true,
+                    include_raster: false,
+                },
+            )) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("Offline Export: {other:?}")),
+            }
+            let plan = handle
+                .snapshot()
+                .offline_export
+                .plan
+                .clone()
+                .ok_or_else(|| "Offline Export не сформировал план".to_string())?;
+            if plan.raster_ids.iter().any(|id| *id == ppt.id) {
+                return Err("offline export без Raster включил raster_ids".into());
+            }
+            if !plan
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("внешних зависимостей — 2"))
+            {
+                return Err(format!(
+                    "external dependency warning потерян: {:?}",
+                    plan.warnings
+                ));
+            }
+            let generation = plan.generation;
+            let export_request = pack::ExportRequest {
+                materials: plan
+                    .materials
+                    .iter()
+                    .map(|material| pack::ExportMaterial {
+                        name: material.name.clone(),
+                        path: material.path.clone(),
+                    })
+                    .collect(),
+                raster: Vec::new(),
+                warnings: plan.warnings.clone(),
+            };
+            let job = pack::start_export(plan.destination.clone(), export_request);
+            let mut finished = None;
+            while finished.is_none() {
+                match job.rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(pack::ExportEvent::Progress(progress)) => {
+                        let _ = handle.submit(AppCommand::OfflineExport(
+                            crate::application::offline::OfflineExportCommand::Progress {
+                                generation,
+                                phase: progress.phase.label().into(),
+                                done: progress.done,
+                                total: progress.total,
+                                bytes: progress.bytes,
+                                message: progress.message,
+                            },
+                        ));
+                    }
+                    Ok(pack::ExportEvent::Finished(result)) => finished = Some(result),
+                    Err(error) => return Err(format!("offline export worker: {error}")),
+                }
+            }
+            let _ = handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Finished {
+                    generation,
+                    result: finished.clone().unwrap(),
+                },
+            ));
+            let export_state = handle.snapshot().offline_export.clone();
+            if export_state.state != crate::application::offline::OfflineExportState::Done
+                || !destination.is_file()
+            {
+                return Err(format!(
+                    "offline export не завершился: state={:?} file={} error={:?}",
+                    export_state.state,
+                    destination.exists(),
+                    export_state.error
+                ));
+            }
+            // Raster plan и Cancel: PNG export здесь не исполняется headless.
+            match handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Export {
+                    destination: dir.join("probe-raster.presentatorpack"),
+                    selected: selected.clone(),
+                    include_original: true,
+                    include_raster: true,
+                },
+            )) {
+                CommandReply::Accepted { .. } => {}
+                other => return Err(format!("Offline Raster Export: {other:?}")),
+            }
+            let raster_plan = handle.snapshot().offline_export.plan.clone();
+            if raster_plan
+                .as_ref()
+                .is_none_or(|plan| !plan.raster_ids.iter().any(|id| *id == ppt.id))
+            {
+                return Err("Raster export plan не содержит выбранный PowerPoint".into());
+            }
+            let generation = raster_plan.as_ref().map(|plan| plan.generation).unwrap_or(0);
+            let _ = handle.submit(AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Cancel {
+                    generation: Some(generation),
+                },
+            ));
+            if handle.snapshot().offline_export.state
+                != crate::application::offline::OfflineExportState::Cancelled
+            {
+                return Err("Raster export cancel не отражён application snapshot".into());
+            }
+
+            // Agent import через существующий SharedCache и production ZIP
+            // importer. Отдельный Controller Runtime не создаётся.
+            let cache_root = dir.join("agent-cache");
+            let cache = crate::fleet::transfer::Cache::open_with_limits(
+                &cache_root,
+                crate::fleet::transfer::MAX_CACHE_BYTES,
+                crate::fleet::transfer::MAX_FILE_BYTES,
+            )
+            .map_err(|error| format!("offline cache: {error}"))?;
+            let cache = std::sync::Arc::new(std::sync::Mutex::new(cache));
+            let mut import = crate::application::offline::OfflineImportService::default();
+            if !import.start(cache.clone(), vec![destination.clone()]) {
+                return Err("OfflineImportService не запустил импорт".into());
+            }
+            if !wait_until(Duration::from_secs(10), || {
+                import.poll();
+                !import.snapshot().running
+            }) {
+                return Err("OfflineImportService не завершил импорт".into());
+            }
+            let import_snapshot = import.snapshot();
+            if import_snapshot.error.is_some()
+                || import_snapshot
+                    .summary
+                    .as_ref()
+                    .is_none_or(|summary| summary.failed > 0)
+            {
+                return Err(format!(
+                    "Offline import ошибка: {:?}",
+                    import_snapshot.error
+                ));
+            }
+            let _ = import.shutdown(Duration::from_secs(2));
+        }
+
         // Оставляем активный playback до shutdown, чтобы проверить
         // неподтверждённое освобождение в ShutdownReport.
         match handle.submit(AppCommand::Playback(
@@ -3717,6 +4070,16 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             report.sync.desired_materials,
             report.sync.active_transfers,
             report.sync.last_error
+        ));
+    }
+    if report.offline_export_state
+        != crate::application::offline::OfflineExportState::Cancelled
+    {
+        return Err(format!(
+            "ShutdownReport потерял cancelled offline export: {:?} preview_cancelled={} raster_cancelled={}",
+            report.offline_export_state,
+            report.preview_requests_cancelled,
+            report.raster_plan_cancelled
         ));
     }
     #[cfg(debug_assertions)]

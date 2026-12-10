@@ -279,6 +279,9 @@ impl App {
             self.show = snapshot.show.clone();
         }
         self.apply_material_snapshot(&snapshot);
+        if self.preview_selected != snapshot.preview.selected_material {
+            self.preview_selected = snapshot.preview.selected_material;
+        }
         if snapshot.audio.removal_revision != self.player.applied_audio_removal {
             let applied = self.player.applied_audio_removal;
             for (revision, paths) in snapshot
