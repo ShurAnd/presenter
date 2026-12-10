@@ -6,6 +6,20 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №6 — структурная реорганизация модулей
+
+- Созданы логические группы `core`, `materials`, `engines`, `platform/windows`,
+  `storage`, `diagnostics`, `network` и `ui/{controller,agent,classic,common}`;
+  Application/Fleet/Vinteo owners и Protocol 4 сохранены.
+- Перенесены 117 файлов, тестовые suites сохранены рядом с модулями или в
+  `test_support`; обновлены crate/include paths и рекурсивный UI symbol scan.
+- `main.rs` уменьшен с 2514 до 1806 строк механическим выделением `bootstrap.rs`
+  и `ui/shell.rs`; App и порядок lifecycle не переписывались.
+- `cargo check`, all-targets, feature, Debug/Release probes, Release build,
+  UI scan и `git diff --check` PASS. Тесты, Clippy, audit, Fleet Lab и Vinteo
+  smoke не запускались. Cargo Workspace/Tauri/React/OOXML не начинались.
+- Подробности: `docs/architecture-v2/25_MODULE_REORGANIZATION.md`.
+
 ### Пакет №5.7 — итоговый аудит и Release
 
 - SceneService: closing-группа не считается новым материалом; поздний Close не
@@ -17,8 +31,9 @@
 - Offline: generation-aware Cancel, нормализация destination, Raster
   WaitingForRaster/ReadyToExport в сервисе, bounded retry terminal Finished.
 - Debug и Release application probe выполнены; Release EXE собран.
-- Физическая приёмка PENDING: `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`;
-  handoff №6: `24_PACKAGE5_AUDIT_AND_HANDOFF.md`.
+- Физическая приёмка принята владельцем на Controller и двух Agent:
+  `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`; отставание фазы анимации при
+  быстрых Next отложено до №13; handoff №6: `24_PACKAGE5_AUDIT_AND_HANDOFF.md`.
 - Тесты, Clippy, audit, Fleet Lab, Vinteo smoke не запускались.
 
 ### Пакет №5.6.5B — Scene application ownership

@@ -21,7 +21,7 @@ Presentator — переносимое Windows-приложение для по�
 | Видео | `mp4`, `m4v`, `mov`, `wmv`, `avi`, `mkv`, `mpg`, `mpeg`, `ts`, `m2ts`, `webm`, `3gp` | libmpv/MFPlay | libmpv/MFPlay, групповые команды и Seek |
 | Аудио | `mp3`, `wav`, `flac`, `ogg`, `oga`, `opus`, `m4a`, `aac`, `wma`, `aif`, `aiff`, `mka` | Локальный плеер | Удалённый runtime не реализован |
 
-Классификация и нейтральная позиция находятся в `src/material.rs`.
+Классификация и нейтральная позиция находятся в `src/core/material.rs`.
 Для PowerPoint доступны шаги Native-анимаций и управление поддерживаемыми
 встроенными медиа. Raster передаёт только номер слайда и не имитирует анимации.
 
@@ -86,8 +86,8 @@ PDFium и Hayro пересекаются намеренно. Fleet TLS и Vinteo
 
 ### Процесс и жизненный цикл
 
-`src/main.rs` — composition root: CLI, профили, `AppShell`, смена
-Controller/Agent и `ShutdownBarrier`. Режимы могут переключаться без повторного
+`src/main.rs` — composition root и `App`; `src/bootstrap.rs` — CLI/инициализация,
+`src/ui/shell.rs` — `AppShell`, смена Controller/Agent и `ShutdownBarrier`. Режимы могут переключаться без повторного
 запуска EXE, но только после подтверждённого освобождения конфликтующих ресурсов.
 Timeout не считается подтверждением завершения worker или COM-документа.
 
@@ -98,7 +98,7 @@ events, но не владеет Fleet, COM, файлами или коорди�
 
 ### Показ и навигация
 
-`ShowCoordinator` (`src/show_coordinator.rs`) владеет:
+`ShowCoordinator` (`src/application/show_coordinator.rs`) владеет:
 
 - выбранными устройствами, активной группой и прежними `retired` runtime;
 - желаемой целью и фактическими позициями участников;
@@ -114,12 +114,12 @@ events, но не владеет Fleet, COM, файлами или коорди�
 
 ### PowerPoint и предпросмотр
 
-`src/ppt.rs` содержит как действующий Native Agent/Classic, так и старый
+`src/engines/powerpoint/mod.rs` содержит как действующий Native Agent/Classic, так и старый
 операторский PowerPoint, общий COM/IDispatch, Win32-окна и headless-экспорт.
 Эти части нельзя удалять одним блоком.
 
-`src/preview.rs`, `src/preview_app.rs`, `src/material_prep.rs` и
-`src/thumbnails.rs` отвечают за идентичность по SHA-256, очереди, безопасные
+`src/materials/preview.rs`, `preview_app.rs`, `material_prep.rs` и
+`thumbnails.rs` отвечают за идентичность по SHA-256, очереди, безопасные
 снимки, дисковый кэш, миниатюры, GPU-текстуры и отмену. Preview снимки создаются
 в служебной сессионной области; чужие файлы и reparse points не перезаписываются.
 
@@ -176,7 +176,7 @@ presentator.exe --lab [--lab-agents N] [--lab-port PORT] [--auto-connect]
 
 `--profile` изолирует настройки, Fleet, Vinteo, журнал и кэш. `--lab` явно
 разрешает лабораторные функции; он не заменяет испытания физической сети.
-Полный разбор аргументов: `src/main.rs` и `src/profile.rs`.
+Полный разбор аргументов: `src/bootstrap.rs` и `src/storage/profile.rs`.
 
 ## Сборка
 
@@ -259,12 +259,16 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   `AppCommand::Scene`; `StageState.screen/timer` — adapter-проекция.
   `FleetEvent::SceneStatus`, Close → Scene и `SceneMaterialStarted`
   обрабатываются в Runtime.
-- Пакет №5.7 технически завершён: closing/per-target/deadline сцены, Vinteo
-  command validation/mode guard/stale generation, Offline generation-aware
-  cancel/destination/Raster orchestration/terminal retry. Debug и Release probe
-  выполнены, Release EXE подготовлен. Физическая приёмка — **PENDING**:
-  `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`; handoff №6 —
+- Пакет №5.7 завершён и физически принят владельцем на Controller и двух Agent.
+  Отставание визуальной фазы анимации при быстрых Next отложено до №13.
+  Приёмка: `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`; handoff:
   `24_PACKAGE5_AUDIT_AND_HANDOFF.md`.
+- Пакет №6 технически завершён: модули сгруппированы по подсистемам, тесты и
+  ресурсы сохранены, `main.rs` уменьшен механическим выделением bootstrap/shell.
+  Прикладные владельцы, Protocol 4, форматы, CLI и один EXE не изменены.
+  Debug/Release checks и probes PASS; Cargo Workspace не создавался. Структура,
+  метрики, риски и предлагаемые границы crates:
+  `docs/architecture-v2/25_MODULE_REORGANIZATION.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

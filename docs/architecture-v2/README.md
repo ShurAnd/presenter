@@ -26,15 +26,15 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   модулям, повторы параметризованы, уникальные/native-регрессии сохранены.
   `cargo check --all-targets` PASS; автоматические тесты не запускались.
   Реестр и метрики: [16_TEST_REORGANIZATION.md](16_TEST_REORGANIZATION.md).
-- **Пакет №5 — частично реализован.** Создан независимый прикладной runtime с
-  командами, событиями, snapshot и scheduler; восстановление мероприятия
-  перенесено из GUI в runtime и подтверждено headless-probe. **5.3:** Fleet
-  ingress/registry и P0 command/shutdown/limits перенесены в runtime;
-  ShowCoordinator, материалы, Vinteo, операторские движки и preview пока
-  остаются в legacy-адаптере egui. Точные границы и блокеры —
-  [17_APPLICATION_SEPARATION.md](17_APPLICATION_SEPARATION.md) и
-  [18_FLEET_SHOW_SEPARATION.md](18_FLEET_SHOW_SEPARATION.md). Пакет №6 не
-  начинать до отдельного задания и завершения оставшихся срезов №5.
+- **Пакет №5 — завершён и принят владельцем.** Application Runtime владеет
+  Fleet/Show/materials/playback/audio/sync/preview/raster/offline/Vinteo/scene;
+  физическая проверка Controller и двух Agent принята. Отставание визуальной фазы
+  анимации при быстрых Next отложено до №13. Границы и владельцы —
+  [24_PACKAGE5_AUDIT_AND_HANDOFF.md](24_PACKAGE5_AUDIT_AND_HANDOFF.md).
+- **Пакет №6 — технически завершён.** Модули сгруппированы по подсистемам, тесты,
+  ресурсы и application owners сохранены; Debug/Release checks и probes PASS.
+  Cargo Workspace не создавался. Структура, метрики и карта crates —
+  [25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md).
 
 Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
@@ -112,12 +112,13 @@ OOXML и очистки находятся в документе 15. Стары�
 находятся в `../../prototypes/ooxml-controller/`. Инструкция воспроизводимой
 сборки — в его `README.md`.
 
-## Итог пакета №5.7
+## Итоги пакетов №5–6
 
 - [23_PACKAGE5_ACCEPTANCE.md](23_PACKAGE5_ACCEPTANCE.md) — физический checklist
-  Controller/Agent/Classic и всех подсистем; все пункты PENDING до проверки.
+  Controller/Agent/Classic; результат владельца — принято на Controller и двух Agent.
 - [24_PACKAGE5_AUDIT_AND_HANDOFF.md](24_PACKAGE5_AUDIT_AND_HANDOFF.md) — карта
-  авторитетных владельцев, production routes, остаточные GUI зависимости,
-  готовность к Tauri и handoff для Kimi/№6.
-- Пакет №5 технически завершён, Release EXE подготовлен; физическая приёмка
-  PENDING. №6/Workspace/Tauri/React не начинать до принятия владельцем.
+  авторитетных владельцев, production routes и остаточные GUI зависимости.
+- [25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md) — новая структура,
+  метрики, проверки, остаточные циклы и предлагаемые границы Cargo Workspace.
+- Пакет №7, Workspace, Tauri/React и production OOXML не начаты; требуется отдельное
+  задание.

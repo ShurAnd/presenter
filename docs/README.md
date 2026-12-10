@@ -63,6 +63,18 @@
 - [`19_MATERIAL_EVENT_SEPARATION.md`](architecture-v2/19_MATERIAL_EVENT_SEPARATION.md) —
   MaterialService/EventService, preparation lifecycle, cache/sync readiness,
   MaterialSnapshot/EventSnapshot и метрики пакета №5.4.
+- [`20_ENGINE_OPERATOR_SEPARATION.md`](architecture-v2/20_ENGINE_OPERATOR_SEPARATION.md) —
+  PlaybackRuntime и платформенная граница движков.
+- [`21_REMAINING_SERVICES_SEPARATION.md`](architecture-v2/21_REMAINING_SERVICES_SEPARATION.md) —
+  итоговые владельцы Audio/Sync/Vinteo/Scene и их ограничения.
+- [`22_PREVIEW_RASTER_OFFLINE_SEPARATION.md`](architecture-v2/22_PREVIEW_RASTER_OFFLINE_SEPARATION.md) —
+  Preview/Raster/Offline application ownership.
+- [`23_PACKAGE5_ACCEPTANCE.md`](architecture-v2/23_PACKAGE5_ACCEPTANCE.md) — состав и
+  результат физической приёмки №5 владельцем.
+- [`24_PACKAGE5_AUDIT_AND_HANDOFF.md`](architecture-v2/24_PACKAGE5_AUDIT_AND_HANDOFF.md) —
+  итоговая карта application owners и production routes.
+- [`25_MODULE_REORGANIZATION.md`](architecture-v2/25_MODULE_REORGANIZATION.md) — пакет №6,
+  новая структура, метрики, зависимости и подготовка Cargo Workspace.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

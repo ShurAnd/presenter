@@ -71,12 +71,18 @@
   `AppCommand::Scene`; `StageState.screen/timer` — adapter-проекция.
   `FleetEvent::SceneStatus`, Close → Scene и `SceneMaterialStarted`
   обрабатываются в Runtime.
-- Пакет №5.7 технически завершён: SceneService closing/per-target/deadline,
-  Vinteo validation/mode/stale generation, Offline cancel/destination/Raster/
-  terminal retry. Debug и Release probe выполнены; Release EXE подготовлен.
-  Физическая приёмка **PENDING**: `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`;
-  handoff №6: `24_PACKAGE5_AUDIT_AND_HANDOFF.md`. №6, Cargo Workspace,
-  Tauri/React и production OOXML не начинать до принятия №5 владельцем.
+- Пакет №5.7 завершён и физически принят владельцем на Controller и двух Agent.
+  Известное отставание визуальной фазы анимации при быстрых Next отложено до №13.
+  Приёмка: `docs/architecture-v2/23_PACKAGE5_ACCEPTANCE.md`; handoff:
+  `24_PACKAGE5_AUDIT_AND_HANDOFF.md`.
+- Пакет №6 технически завершён: исходники сгруппированы в `core`, `materials`,
+  `engines`, `platform/windows`, `storage`, `diagnostics`, `network` и `ui`;
+  `src/application/`, `src/fleet/`, `src/vinteo/` и единственные прикладные
+  владельцы сохранены. `main.rs` содержит App/composition данных, bootstrap и
+  AppShell выделены механически. Debug/Release checks и probes PASS; тесты не
+  запускались. Структура, метрики и карта Workspace:
+  `docs/architecture-v2/25_MODULE_REORGANIZATION.md`. Cargo Workspace, Tauri/React
+  и production OOXML не начинать до отдельного задания №7.
   Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
@@ -129,27 +135,31 @@ Classic — локальная функциональность Controller, а �
 
 | Область | Основные файлы |
 |---|---|
-| Composition root, режимы, CLI, ShutdownBarrier | `src/main.rs`, `src/profile.rs` |
-| Classic, список материалов, команды | `src/commands.rs`, `src/ui.rs` |
-| Рабочее место и окно оператора | `src/ui_operator.rs`, `src/operator_runtime.rs` |
-| Группа, навигация, председатель, Restore | `src/show_coordinator.rs` |
-| Native PowerPoint, COM, HWND, экспорт | `src/ppt.rs` |
-| Agent application и сцена | `src/agent_show.rs`, `src/ui_fleet_agent.rs`, `src/stage.rs` |
-| PDF | `src/render.rs`, `src/pdf_preview.rs`, `src/agent_pdf.rs` |
-| Изображения и Raster | `src/agent_image.rs`, `src/raster.rs`, `src/agent_raster.rs` |
-| Видео и аудио | `src/video.rs`, `src/agent_video.rs`, `src/audio.rs`, `src/player.rs` |
-| Preview и миниатюры | `src/preview.rs`, `src/preview_app.rs`, `src/material_prep.rs`, `src/thumbnails.rs` |
-| PPTX XML-анализ | `src/pptx_analysis.rs`, `src/pptx_analysis_app.rs` |
+| Composition root, App, CLI, режимы, ShutdownBarrier | `src/main.rs`, `src/bootstrap.rs`, `src/ui/shell.rs`, `src/storage/profile.rs` |
+| Classic, список материалов, команды | `src/ui/classic/` |
+| Рабочее место и окно оператора | `src/ui/controller/operator.rs`, `src/ui/controller/runtime.rs` |
+| Controller Fleet UI | `src/ui/controller/fleet.rs` |
+| Группа, навигация, председатель, Restore | `src/application/show_coordinator.rs` |
+| Native PowerPoint, COM, HWND, экспорт | `src/engines/powerpoint/` |
+| Agent application и сцена | `src/ui/agent/` |
+| PDF | `src/engines/pdf/` |
+| Изображения и Raster runtime | `src/engines/image/`, `src/materials/raster.rs` |
+| Видео и аудио | `src/engines/video/`, `src/engines/audio/` |
+| Preview и миниатюры | `src/materials/` |
+| Core material DTO | `src/core/material.rs` |
+| PPTX XML-анализ | `src/materials/pptx_analysis.rs`, `src/materials/pptx_analysis_app.rs` |
 | Fleet Controller/Agent | `src/fleet/controller.rs`, `src/fleet/agent.rs` |
 | Fleet Protocol 4 | `src/fleet/protocol.rs` |
 | Передача, кэш, докачка | `src/fleet/sync.rs`, `src/fleet/transfer.rs` |
 | Доверие, TLS, приглашения | `src/fleet/trust.rs`, `src/fleet/tls.rs`, `src/fleet/enrollment.rs` |
 | Офлайн-пакеты | `src/fleet/offline.rs` |
-| Восстановление после аварии | `src/fleet/recovery.rs` |
-| Vinteo | `src/vinteo/`, `src/ui_vinteo.rs` |
-| Профили и конфигурация | `src/profile.rs`, `src/config.rs`, `src/fleet/config.rs` |
+| Восстановление после аварии | `src/application/recovery.rs`, `src/fleet/recovery.rs` |
+| Vinteo | `src/vinteo/`, `src/application/vinteo.rs`, `src/ui/common/vinteo.rs` |
+| Профили и конфигурация | `src/storage/`, `src/fleet/config.rs` |
 | Прикладной runtime, команды, snapshot, recovery | `src/application/` |
-| Платформа Windows | `src/display.rs`, `src/registry.rs`, `src/watchdog.rs`, `src/mpv.rs` |
+| Общие GUI-компоненты | `src/ui/common/` |
+| Платформа Windows | `src/platform/windows/`, `src/engines/video/mpv.rs` |
+| Диагностика и test support | `src/diagnostics/`, `src/application/probe.rs`, `src/test_support/` |
 
 Полная карта и границы будущего переноса:
 `docs/architecture-v2/01_CURRENT_ARCHITECTURE.md` и

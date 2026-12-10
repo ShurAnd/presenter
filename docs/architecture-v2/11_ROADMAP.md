@@ -120,14 +120,22 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ### 6. Реорганизация модулей и папок
 
-- **Объём:** разделить гигантские файлы по документу 07, заменить `use super::*`,
-  отделить DTO/RGBA от GPU, storage от scheduler.
-- **Зависимости:** №5. **Компоненты:** src modules, tests, include paths.
+- **Статус:** **ТЕХНИЧЕСКИ ЗАВЕРШЁН.** Модули сгруппированы в `core`, `materials`,
+  `engines`, `platform/windows`, `storage`, `diagnostics`, `network` и `ui`;
+  Application/Fleet/Vinteo owners, Protocol 4, форматы, CLI и один EXE сохранены.
+  Смешанные `impl App`/COM/GPU-файлы перенесены целиком без глубокой переработки.
+  Debug/Release checks и probes PASS; тестовый набор не запускался. Карта структуры,
+  зависимостей и будущего Workspace: [25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md).
+- **Следующий пакет:** №7 требует отдельного задания; Workspace после №6 не создан.
+- **Объём:** логические папки, механическое выделение bootstrap/shell, test paths,
+  include paths и сканер UI; без запланированных функциональных изменений.
+- **Зависимости:** принятый владельцем №5. **Компоненты:** src modules, tests, include paths.
 - **Риски:** скрытые crate-root зависимости, serde rename, include_bytes path,
   изменение приватности как скрытый рефакторинг.
-- **Готово:** каждый модуль имеет одну зону ответственности; нет изменений wire/data;
-  затронутые целевые проверки PASS.
-- **Порядок:** core DTO → storage/materials → engines → application → UI → tests.
+- **Готово:** production/test targets и feature driver компилируются; нет изменений
+  wire/data; все тестовые файлы и ignored/native сценарии сохранены.
+- **Порядок выполнен:** core/storage/diagnostics → materials/engines/platform →
+  application/UI/bootstrap/shell → test paths/scripts/resources.
 
 ### 7. Cargo Workspace
 
@@ -477,3 +485,12 @@ Fleet Protocol 4 и форматы не менялись. Debug probe PASS; Rele
 [24_PACKAGE5_AUDIT_AND_HANDOFF.md](24_PACKAGE5_AUDIT_AND_HANDOFF.md).
 
 Запрещено начинать №6/Workspace/Tauri/React до принятия №5 владельцем.
+
+## Пакет №6 — технически завершён
+
+Проведена структурная реорганизация без Cargo Workspace и запланированных
+функциональных изменений. Пакет №5 принят владельцем физически; отставание фазы
+анимации при быстрых Next остаётся отложенным до №13. Итоговая структура, метрики,
+Debug/Release probes, остаточные циклы и рекомендуемый порядок crates зафиксированы в
+[25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md). Пакет №7, Workspace,
+Tauri/React и production OOXML не начаты и требуют отдельного задания.
