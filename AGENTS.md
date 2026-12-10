@@ -63,11 +63,15 @@
   и shutdown принадлежат Application Runtime; GUI `VinteoState` — форма,
   визуальные drafts и read-only snapshot; production GUI отправляет
   `AppCommand::Vinteo`. `poll_vinteo`/`vinteo_sync` больше не вызываются из
-  production egui update. Background/Timer/Clock/BlackScreen остаются
-  GUI/platform и требуют отдельного согласованного переноса; точные блокеры:
-  `docs/architecture-v2/21_REMAINING_SERVICES_SEPARATION.md`. №5.6.5B,
-  физическая приёмка №5.7, пакет №6 и Workspace/Tauri/React не начинать.
-  Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
+  production egui update.
+- Пакет №5.6.5B перенёс сцены показа в
+  `application::scene::SceneService`: desired/confirmed state, scope Agent,
+  pending/unresolved, reconnect, локальный экран и таймер принадлежат
+  Application Runtime. GUI читает `ApplicationSnapshot.scene`, отправляет
+  `AppCommand::Scene`; `StageState.screen/timer` — adapter-проекция.
+  `FleetEvent::SceneStatus`, Close → Scene и `SceneMaterialStarted`
+  обрабатываются в Runtime. №5.7, пакет №6 и Workspace/Tauri/React не
+  начинать. Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.

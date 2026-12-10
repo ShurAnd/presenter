@@ -1,14 +1,14 @@
-# 21. Оставшиеся прикладные службы после №5.6.5A
+# 21. Оставшиеся прикладные службы после №5.6.5B
 
-Статус: **№5.6.5A выполнен; №5.6.5B и №5.7 не начинались.**
-PlaybackRuntime, Audio, Sync, Preview/Raster/Offline и Vinteo имеют
-application-владельцев. Background/Timer/Clock/BlackScreen и платформенные
-движки остаются у GUI/platform; это перечислено явно, а не выдано за готовое.
+Статус: **№5.6.5A и №5.6.5B выполнены; №5.7 не начат.**
+PlaybackRuntime, Audio, Sync, Preview/Raster/Offline, Vinteo и сцены показа
+имеют application-владельцев. Платформенные окна, текстуры и Win32 остаются
+адаптерами; физическая приёмка отложена до №5.7.
 
 Ветка: `v3.2`.
 
-- Исходный HEAD: `dfe4de00a7979eaaa5cfc11b61cf36be6accf772`.
-- HEAD кода №5.6.5A: `ad0e48abe1b2a6f190a47b8df642832e797fb95a`.
+- Исходный HEAD: `aa0c6c58aa9f9a5212b9b6e94745bffed55ddf22`.
+- HEAD кода №5.6.5B: `ed461db46b587bbff1c607853d9fcf006a9b144b`.
 - HEAD документации: указан в отчёте внешнего ревью.
 - Не начинались: №5.7, №6, Cargo Workspace, Tauri, React, production OOXML.
 - Не менялись: Fleet Protocol 4, `.fleet` v2, `.presentatorpack` v1, recovery,
@@ -178,6 +178,39 @@ Unit-тесты подготавливают состояние через runti
 production `VinteoService` с `MockApi`: проверено 19 сценариев, stale
 generation помечен PENDING; физическая проверка Vinteo остаётся PENDING.
 
+## 5A. Сцены показа — перенесены в №5.6.5B
+
+Владелец прикладного состояния сцен — `application::scene::SceneService` в
+существующем Application Runtime. Он хранит desired `SceneState`, зафиксированный
+набор Agent, per-Agent desired/confirmed/pending/locally_closed/error, revision,
+operation_id/session_id, reconnect deadlines, локальный экран и таймер.
+`RemoteScene` больше не находится в `App`; GUI получает read-only
+`ApplicationSnapshot.scene` (`SceneSnapshot`) и отправляет `AppCommand::Scene`.
+
+Команды: `Show { Background/Clock/Timer }`, `Close`, `SetLocal`, `SetTimer`,
+`RunTimer`, `ResetTimer`. Production GUI не вызывает `send_scene` напрямую.
+Закрытие материала и переключение сцены выполняет Runtime: scope фиксируется до
+`ShowCommand::Close`, Close идёт первым, Rejected Close не запускает Scene,
+Accepted/Pending сохраняют адресное намерение. `SceneMaterialStarted` больше не
+меняет `RemoteScene` в legacy GUI: SceneService обрабатывает результат Start и
+снимает сцену только с участников нового материала. `FleetEvent::SceneStatus`
+обрабатывается в Runtime до GUI forwarding; проверяются Agent, session,
+operation/revision, scope, Accepted/Applied и локальное закрытие operation_id=0.
+
+Reconnect reconciliation и таймер обслуживает `ScheduledTask::SceneTick`
+независимо от egui repaint. Совпадающее фактическое состояние не отправляется
+повторно; работающий таймер не требует секундной рассылки; пауза/возобновление
+и elapsed восстанавливаются по существующему `screen::Timer`. `StageState.screen`
+и `StageState.timer` — adapter-проекция, а не второй authoritative timer.
+Preview/Controller Window/COM/Win32, фоновая текстура, GPU, TopMost, монитор,
+курсор и Escape остаются платформенными. Classic и Agent local path сохранены.
+
+Shutdown не отправляет дополнительные Scene-команды. `SceneShutdownReport`
+фиксирует remote/targets/pending/locally_closed/message; отправленная команда не
+считается применённой. Probe использует production commands/service и recording
+transport: 24 сценария проверены, `13_pending_close` и `14_rejected_close`
+остаются PENDING, физическая приёмка окон/сети — №5.7.
+
 ## 6. Offline — не перенесён
 
 Controller export lifecycle остаётся в `ui_operator.rs`/`ExportJob`;
@@ -205,11 +238,13 @@ Application Runtime. Перенос только job poll в Runtime не дал
   revision;
 - active/unconfirmed playback и audio outcomes в ShutdownReport;
 - Vinteo: 19 проверенных сценариев через production `VinteoService` и
-  `MockApi`, stale generation — PENDING.
+  `MockApi`, stale generation — PENDING;
+- Scene: 24 проверенных сценария через production SceneService/commands и
+  recording transport; `13_pending_close` и `14_rejected_close` — PENDING.
 
-Финальный debug probe №5.6.5A:
+Финальный debug probe №5.6.5B:
 
-`APPLICATION_PROBE OK instance=117761041419796481 revision=389 commands=225 deadlines=883 snapshots=389 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING`
+`APPLICATION_PROBE OK instance=117761178898464769 revision=432 commands=251 deadlines=1079 snapshots=432 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=0 scene_locally_closed=0`
 
 Probe использует production Runtime и имитаторы внешних ресурсов; он не
 заменяет физическую приёмку COM/WSS/GPU/Vinteo. `MockApi` не является
@@ -232,6 +267,8 @@ Probe использует production Runtime и имитаторы внешни
 | Fleet publication routes | 2 | 1 (`SyncMaterials`) |
 | Audio owner | GUI `Player` | `AudioService` |
 | Vinteo owner | GUI `VinteoState` | `application::vinteo::VinteoService` (№5.6.5A) |
+| Scene owner | GUI `App.remote_scene` | `application::scene::SceneService` (№5.6.5B) |
+| Scene timer owner | GUI `StageState.timer` | `SceneService`; `StageState.timer` — adapter |
 | Offline owner | GUI/Agent jobs | GUI/Agent jobs (не перенесён) |
 | Перенесённых production workflows | 0 | 10 |
 
@@ -387,20 +424,17 @@ decoder, TextureHandle/viewport, PNG/JPEG export, ZIP worker и Vinteo.
 - Sync Start запрещён при StopPending/Unconfirmed; Stop во время Pending
   Start обрабатывается очередью команд и последующим Stop.
 
-Vinteo перенесён в №5.6.5A (см. раздел 5). Background/Timer/Clock/BlackScreen
-в этом проходе **не перенесены**:
+Vinteo перенесён в №5.6.5A (см. раздел 5), сцены показа — в №5.6.5B
+(см. раздел 5A). Background/Timer/Clock/BlackScreen как прикладные сцены
+принадлежат `SceneService`; платформенные окно, текстуры, Win32, TopMost,
+монитор, курсор и Escape остаются адаптерами. Физическая приёмка Vinteo,
+окон и сети не выполнялась.
 
-- Scene/Background/Timer/Clock/BlackScreen принадлежат GUI `RemoteScene`/
-  `ui_fleet` и Fleet-командам (`SceneKind`, `SceneTimer`), а не Application
-  Runtime. Перенос требует нового SceneService и согласования с сетевым
-  dispatch; существующий ShowCoordinator не владеет scene state.
-
-Эти пункты остаются для №5.6.5B/№5.7/отдельного согласованного пакета;
-физическая приёмка Vinteo не выполнялась. Метрики №5.6.5A: Rust-файлов 190,
-application 27 файлов; полей `App` не увеличилось (VinteoState остался GUI
-проекцией, VinteoService добавлен в RuntimeState).
+Метрики №5.6.5B: Rust-файлов 191, application 28 файлов, строк Rust 147 470
+(включая тестовые пути), полей `App` 66 (удалён `remote_scene`), прямой
+GUI `send_scene` — 0, GUI scene ticks — 0.
 
 Финальный debug probe:
-`APPLICATION_PROBE OK instance=117761041419796481 revision=389 commands=225 deadlines=883 snapshots=389 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING`.
+`APPLICATION_PROBE OK instance=117761178898464769 revision=432 commands=251 deadlines=1079 snapshots=432 cancelled=256 state_removed=true vinteo_checked=19 vinteo_scenarios=20 vinteo_pending=18_stale_generation vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=0 scene_locally_closed=0`.
 
 

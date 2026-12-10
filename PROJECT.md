@@ -151,6 +151,15 @@ HMAC-секрет Agent и приглашения. Передачи привяз
 должен менять показ или Fleet state. Не выполнять команды на действующей
 конференции без явного согласия владельца.
 
+### Сцены показа
+
+`application::scene::SceneService` владеет Background/Clock/Timer,
+desired/confirmed `SceneState`, зафиксированным scope Agent, pending,
+подтверждениями, reconnect и локальным таймером. GUI читает
+`ApplicationSnapshot.scene`, отправляет `AppCommand::Scene`, а
+`StageState.screen/timer` использует как adapter для существующего окна сцены.
+Платформенные Win32/egui/GPU ресурсы и фоновая графика остаются вне SceneService.
+
 ## CLI, профили и лабораторный режим
 
 Основные варианты:
@@ -242,8 +251,14 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   origin-aware unresolved, reconnect, favorites, credentials и shutdown.
   GUI `VinteoState` содержит форму, визуальные drafts и read-only snapshot;
   production GUI отправляет `AppCommand::Vinteo`. Пароли не попадают в
-  snapshot/Debug/журнал. Background/Timer/Clock/BlackScreen остаются
-  GUI/platform; №5.6.5B и физическая приёмка — №5.7.
+  snapshot/Debug/журнал.
+- Пакет №5.6.5B перенёс сцены показа в
+  `application::scene::SceneService`: desired/confirmed state, scope Agent,
+  pending/unresolved, reconnect, локальный экран и таймер принадлежат
+  Application Runtime. GUI читает `ApplicationSnapshot.scene` и отправляет
+  `AppCommand::Scene`; `StageState.screen/timer` — adapter-проекция.
+  `FleetEvent::SceneStatus`, Close → Scene и `SceneMaterialStarted`
+  обрабатываются в Runtime. Физическая приёмка окон/сети — №5.7.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

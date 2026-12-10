@@ -443,7 +443,24 @@ snapshot, Debug, журнал и события. `poll_vinteo`/`vinteo_sync` б�
 вызываются из production egui update; события и сроки обслуживает
 `ScheduledTask::VinteoTick`.
 
-Background, Timer, Clock и BlackScreen **не перенесены**: scene state
-принадлежит GUI `RemoteScene`/Fleet commands. Точные маршруты и блокеры — в
+Background, Timer, Clock и BlackScreen были перенесены следующим пакетом.
+Точные маршруты — в
 [21_REMAINING_SERVICES_SEPARATION.md](21_REMAINING_SERVICES_SEPARATION.md).
-№5.6.5B и физическая приёмка — №5.7.
+
+## Пакет №5.6.5B — выполнен
+
+`application::scene::SceneService` владеет desired/confirmed состоянием сцены,
+зафиксированным scope Agent, pending/unresolved, revision/operation/session,
+reconnect reconciliation, локальным экраном и таймером. `App.remote_scene`
+удалён; GUI читает `ApplicationSnapshot.scene` и отправляет
+`AppCommand::Scene`.
+
+Close → Scene, обработка `FleetEvent::SceneStatus`, `SceneMaterialStarted` и
+reconnect выполняются в Runtime; GUI не вызывает `send_scene`, не владеет
+`apply_scene_status`/`scene_reconcile_*`. `ScheduledTask::SceneTick` работает
+без egui repaint. `StageState.screen/timer` — adapter-проекция. Shutdown
+сохраняет pending-намерение и не отправляет дополнительных сцен.
+
+Probe: 24 сценария проверены, `13_pending_close` и `14_rejected_close` —
+PENDING. Физическая приёмка окон/сети — №5.7; №6 и Workspace/Tauri/React не
+начинать.

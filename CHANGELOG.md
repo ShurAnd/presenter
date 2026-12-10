@@ -6,6 +6,26 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №5.6.5B — Scene application ownership
+
+- `application::scene::SceneService` владеет desired/confirmed сценой,
+  зафиксированным scope Agent, pending/unresolved, revision/operation/session,
+  reconnect reconciliation, локальным экраном и таймером. `App.remote_scene`
+  удалён; GUI читает `ApplicationSnapshot.scene` и отправляет
+  `AppCommand::Scene`.
+- Close → Scene, обработка `FleetEvent::SceneStatus`, `SceneMaterialStarted` и
+  reconnect выполняются в Runtime. GUI больше не вызывает `send_scene` и не
+  владеет `apply_scene_status`/`scene_reconcile_*`.
+- `ScheduledTask::SceneTick` обслуживает сцены без egui repaint;
+  `StageState.screen/timer` — adapter-проекция. Таймер сохраняет countdown/
+  stopwatch, pause/resume/reset и reconnect elapsed.
+- Shutdown сохраняет pending-намерение, не выдаёт отправку за применение и не
+  отправляет дополнительные сцены.
+- Probe: 24 сценария проверены, `13_pending_close` и `14_rejected_close` —
+  PENDING. `cargo check`, all-targets, feature, probe, `scan_ui_symbols.py`,
+  `git diff --check` PASS. Тесты, Clippy, audit, Fleet Lab, Vinteo smoke и
+  Release не запускались.
+
 ### Пакет №5.6.5A — Vinteo application ownership
 
 - `application::vinteo::VinteoService` владеет cfg/cfg_path, сессионным
