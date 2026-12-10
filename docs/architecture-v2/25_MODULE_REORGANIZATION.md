@@ -7,7 +7,7 @@ crates, Tauri/React, production OOXML и исправление анимаций
 - Ветка: `v3.2`.
 - Исходный HEAD: `d173bd6bcd19c4ac9dc405907c5ba1cf2042b612`.
 - Исходный HEAD рабочего кода: `2840d03bca625718f4484d1c34f94acc9d8293dc`.
-- Итоговый HEAD кода: `8f0b41f3b6e8c9b97fb8e1a3e3974a475d0246b3`.
+- Итоговый HEAD кода: `971c66a4cc58376d186f3043dfdc16f225d44e09`.
 - Пакет №5 физически принят владельцем на Controller и двух Agent. Отставание
   визуальной фазы анимации на отдельном Agent при быстрых Next отложено до №13.
 
@@ -20,6 +20,7 @@ crates, Tauri/React, production OOXML и исправление анимаций
 | C | `c4ded9fea6b35187ba2aac68308d95188c5f07a6` | Materials, пять групп engines, Windows platform | `cargo check`, all-targets PASS |
 | D | `cc031f16086338300c570c59fb75f82abaf665a9` | Controller/Agent/Classic/common UI, bootstrap и shell | `cargo check`, all-targets PASS |
 | E | `8f0b41f3b6e8c9b97fb8e1a3e3974a475d0246b3` | Test paths, feature driver, recursive UI scanner | `cargo check`, all-targets + feature PASS |
+| Финал | `971c66a4cc58376d186f3043dfdc16f225d44e09` | Удалены две пустые строки EOF, найденные полным diff-check | все static checks PASS |
 
 Перемещения выполнены через `git mv`; адаптация импортов находится в тех же
 контрольных коммитах и видна в diff отдельно от 100%-rename файлов.
@@ -222,10 +223,10 @@ OOXML. Fleet/Vinteo нельзя выделять механически до р
 | Доменных top-level каталогов | 4 | 12 | +8 |
 | Инвентаризированных логических подсистем | 18 | 18 | без потери областей |
 | `main.rs`, строк | 2514 | 1806 | −708 |
-| `bootstrap.rs` + `ui/shell.rs` | 0 | 204 + 490 | механически выделены |
-| Production Rust lines | 125 132 | 124 871 | −261 |
+| `bootstrap.rs` + `ui/shell.rs` | 0 | 203 + 489 | механически выделены |
+| Production Rust lines | 125 132 | 124 869 | −263 |
 | Test-only Rust lines | 30 448 | 30 764 | +316 |
-| Всего Rust lines | 155 580 | 155 635 | **+55** |
+| Всего Rust lines | 155 580 | 155 633 | **+53** |
 | Production/test-only файлов | 111 / 80 | 125 / 81 | +14 mod declarations / driver reclassified |
 | Перемещено файлов (rename detection) | — | **117** | включая test trees |
 | Добавлено файлов | — | **16** | 15 source + этот документ |
@@ -233,7 +234,7 @@ OOXML. Fleet/Vinteo нельзя выделять механически до р
 
 Перемещение 310-строчного `stage761_test_driver.rs` в `test_support` объясняет
 основную часть перераспределения production → test-only. Общий объём изменился
-только на 55 строк; строки искусственно не сокращались.
+только на 53 строки; строки искусственно не сокращались.
 
 Крупнейшие production modules сохранили размеры:
 
@@ -263,7 +264,7 @@ result/snapshot contracts. В scanner разрешён уже существов
 
 ## 9. Проверки и Release
 
-Все результаты относятся к коду `8f0b41f3b6e8c9b97fb8e1a3e3974a475d0246b3`.
+Все результаты относятся к коду `971c66a4cc58376d186f3043dfdc16f225d44e09`.
 
 | Проверка | Результат |
 |---|---|
@@ -272,32 +273,35 @@ result/snapshot contracts. В scanner разрешён уже существов
 | `cargo check --all-targets --features stage761-test-driver` | PASS |
 | `python scripts/scan_ui_symbols.py` | PASS, подозрительных символов нет |
 | `git diff --check` | PASS |
-| Debug application probe | PASS, exit 0 |
-| `scripts/build_release.ps1 -SkipTests` | PASS, Release finished in 4m 45s |
+| Debug application probe | PASS, exit 0; два последовательных финальных запуска |
+| `scripts/build_release.ps1 -SkipTests` | PASS, Release finished in 4m 15s |
 | Release application probe | PASS, exit 0 |
 
-Debug probe:
+Финальный Debug probe (последний из двух последовательных PASS):
 
 ```text
-APPLICATION_PROBE OK instance=117761670146555905 revision=422 commands=255 deadlines=1059 snapshots=422 cancelled=256 state_removed=true vinteo_checked=20 vinteo_scenarios=20 vinteo_pending=none vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=2 scene_locally_closed=0 scene_unconfirmed=2
+APPLICATION_PROBE OK instance=117761759803408385 revision=423 commands=255 deadlines=1065 snapshots=423 cancelled=256 state_removed=true vinteo_checked=20 vinteo_scenarios=20 vinteo_pending=none vinteo_hardware=PENDING scene_checked=24 scene_scenarios=26 scene_pending=13_pending_close,14_rejected_close scene_errors=2 scene_locally_closed=0 scene_unconfirmed=2
 ```
 
 Release probe:
 
 ```text
-APPLICATION_PROBE OK instance=117761694121918465 revision=275 commands=198 deadlines=438 snapshots=275 cancelled=0 state_removed=true vinteo_checked=0 vinteo_scenarios=0 vinteo_pending=none vinteo_hardware=PENDING scene_checked=0 scene_scenarios=0 scene_pending=none scene_errors=9 scene_locally_closed=0 scene_unconfirmed=0
+APPLICATION_PROBE OK instance=117761758090821633 revision=270 commands=194 deadlines=438 snapshots=270 cancelled=0 state_removed=true vinteo_checked=0 vinteo_scenarios=0 vinteo_pending=none vinteo_hardware=PENDING scene_checked=0 scene_scenarios=0 scene_pending=none scene_errors=9 scene_locally_closed=0 scene_unconfirmed=0
 ```
 
-Probe не ослаблялся. Разные Debug/Release наборы диагностических сценариев являются
-существующим поведением probe; компиляция и probe не доказывают отсутствие всех
-функциональных регрессий.
+Probe не ослаблялся. Один промежуточный Debug-запуск параллельно с Release-сборкой
+завершился `FAIL: Vinteo 20: Acknowledge повторил неоднозначный POST`; два
+последовательных повтора без параллельной сборки прошли. Причина разовой гонки в этом
+пакете не установлена и не выдаётся за доказанную нагрузочную проблему. Разные
+Debug/Release наборы диагностических сценариев являются существующим поведением probe;
+компиляция и probe не доказывают отсутствие всех функциональных регрессий.
 
 Release EXE:
 
 ```text
 path=C:\rust\presenter-v3\target\release\presentator.exe
 size=84045824 bytes
-sha256=AB0EAC7C18A54D7D439BF5D4A4CE91573ADDAFB977B5FEFB764400CBBD30559D
+sha256=E1F770120C4F71F4B13650ACD2DEA36B8491BAB7FF933348628446F81176F556
 ```
 
 Не запускались по ограничению задания: `cargo test`, `cargo test --list`, частичные
