@@ -19,8 +19,10 @@ pub(crate) use presentator_vinteo::{client, models, protocol};
 pub(crate) use presentator_vinteo::worker;
 #[cfg(any(test, debug_assertions))]
 pub(crate) use presentator_vinteo::mock;
+#[cfg(debug_assertions)]
+pub(crate) use presentator_vinteo::spawn;
 pub(crate) use presentator_vinteo::{
-    spawn, start, start_diagnostic, VinteoEvent, VinteoHandle, VinteoRequest, VinteoWhat,
+    start, start_diagnostic, VinteoEvent, VinteoHandle, VinteoRequest, VinteoWhat,
 };
 #[cfg(test)]
 pub(crate) use presentator_vinteo::start_with;
