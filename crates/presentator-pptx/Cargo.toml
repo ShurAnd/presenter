@@ -1,0 +1,13 @@
+[package]
+name = "presentator-pptx"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-fixtures = []
+
+[dependencies]
+presentator-core.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+zip.workspace = true

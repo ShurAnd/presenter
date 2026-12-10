@@ -3200,6 +3200,7 @@ dependencies = [
  "image",
  "pdfium-render",
  "presentator-core",
+ "presentator-pptx",
  "quick-xml",
  "raw-window-handle",
  "rcgen",
@@ -3225,6 +3226,16 @@ version = "3.2.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "presentator-pptx"
+version = "3.2.0"
+dependencies = [
+ "presentator-core",
+ "quick-xml",
+ "serde",
+ "zip",
 ]
 
 [[package]]
