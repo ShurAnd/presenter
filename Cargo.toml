@@ -4,6 +4,7 @@ members = [
     "crates/presentator-core",
     "crates/presentator-platform-windows",
     "crates/presentator-pptx",
+    "crates/presentator-storage",
 ]
 default-members = ["."]
 resolver = "2"
@@ -16,6 +17,7 @@ edition = "2021"
 presentator-core = { path = "crates/presentator-core", version = "3.2.0" }
 presentator-platform-windows = { path = "crates/presentator-platform-windows", version = "3.2.0" }
 presentator-pptx = { path = "crates/presentator-pptx", version = "3.2.0" }
+presentator-storage = { path = "crates/presentator-storage", version = "3.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -35,6 +37,7 @@ stage761-test-driver = []
 presentator-core.workspace = true
 presentator-platform-windows.workspace = true
 presentator-pptx.workspace = true
+presentator-storage.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 hayro = { version = "0.8", features = ["embed-fonts"] }
 # PDFium 7881 вшивается в Windows-ex на этапе сборки;

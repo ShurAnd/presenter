@@ -1,59 +1,61 @@
 //! Настройки программы и список сохранённых серверов.
 
-use crate::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-pub(crate) struct Config {
-    pub(crate) ip: String,
-    pub(crate) port: String,
-    pub(crate) password: String,
+pub struct Config {
+    pub ip: String,
+    pub port: String,
+    pub password: String,
     /// Название сервера для списка (необязательно), например «Зал 1».
-    pub(crate) name: String,
-    pub(crate) windowed: bool,
+    pub name: String,
+    pub windowed: bool,
     /// Клавиши в окне программы (стрелки, PageUp/PageDown, пробел, цифры + Enter) управляют показом.
-    pub(crate) keyboard: bool,
+    pub keyboard: bool,
     /// Предпочтительный PDF-движок на этом ПК: "pdfium" или "hayro".
-    pub(crate) pdf_engine: String,
+    pub pdf_engine: String,
     /// Монитор для показа: системное имя `\\.\DISPLAY2`; пусто — основной.
-    pub(crate) monitor: String,
+    pub monitor: String,
     /// Серверы, к которым подключались, — последний использованный первым.
     #[serde(deserialize_with = "null_as_empty")]
-    pub(crate) servers: Vec<SavedServer>,
+    pub servers: Vec<SavedServer>,
     /// Совместимость со старым сетевым транспортом: выбранный резервный сервер.
-    pub(crate) reserve: String,
+    pub reserve: String,
     /// Совместимость со старым транспортом: дублирование загружаемых файлов на резерв.
-    pub(crate) mirror: bool,
+    pub mirror: bool,
     /// Плеер (на сервере): играть по списку, по кругу, громкость 0–100.
-    pub(crate) audio_list: bool,
-    pub(crate) audio_repeat: bool,
-    pub(crate) audio_volume: u8,
+    pub audio_list: bool,
+    pub audio_repeat: bool,
+    pub audio_volume: u8,
     /// Выбранный фон сцены — имя исходного файла (для показа); пусто — стандартный.
-    pub(crate) background: String,
+    pub background: String,
     /// Тёмная тема операторского окна (3.0). Светлая — по умолчанию.
-    pub(crate) dark: bool,
+    pub dark: bool,
     /// Автоматически открывать отдельное окно оператора после запуска группы.
-    pub(crate) operator_auto_open: bool,
+    pub operator_auto_open: bool,
     /// Показывать текущий материал группы в отдельном оконном runtime
     /// оператора. Это сессионная настройка: при каждом новом запуске Controller
     /// она выключена и в файл настроек не записывается. Старое встраивание и
     /// `operator_auto_open` сюда не мигрируют.
     #[serde(skip)]
-    pub(crate) operator_show_material: bool,
+    pub operator_show_material: bool,
     /// Локальный звук операторского видеоплеера. По умолчанию выключен,
     /// чтобы не создавать второй звуковой тракт в зале. На Agent не влияет.
-    pub(crate) operator_local_muted: bool,
+    pub operator_local_muted: bool,
     /// Последняя нормальная геометрия отдельного окна оператора в точках egui:
     /// `[x, y, width, height]`. `None` — использовать центрирование по умолчанию.
-    pub(crate) operator_window: Option<[f32; 4]>,
+    pub operator_window: Option<[f32; 4]>,
     /// Режим приложения: controller / agent (применяется после перезапуска).
     /// Устаревшее значение classic читается как controller.
-    pub(crate) app_mode: String,
+    pub app_mode: String,
 }
 
 /// `"servers": null` (файл правили руками или другой программой) читаем как пустой список,
 /// иначе из-за одного поля пропали бы все настройки.
-pub(crate) fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedServer>, D::Error> {
+pub fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedServer>, D::Error> {
     Ok(Option::<Vec<SavedServer>>::deserialize(d)?.unwrap_or_default())
 }
 
@@ -87,28 +89,28 @@ impl Default for Config {
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(default)]
-pub(crate) struct SavedServer {
-    pub(crate) name: String,
-    pub(crate) ip: String,
-    pub(crate) port: String,
-    pub(crate) password: String,
+pub struct SavedServer {
+    pub name: String,
+    pub ip: String,
+    pub port: String,
+    pub password: String,
 }
 
 impl SavedServer {
     /// Сервер узнаём по адресу и порту.
-    pub(crate) fn key(&self) -> String {
+    pub fn key(&self) -> String {
         format!("{}:{}", self.ip.trim(), self.port.trim())
     }
 
-    pub(crate) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         if self.name.trim().is_empty() { self.key() } else { format!("{} — {}", self.name.trim(), self.key()) }
     }
 }
 
 /// Добавить сервер в список сохранённых, не меняя порядок остальных. Такой адрес уже есть —
 /// обновить его на том же месте; список переполнен — уходит самый давний, но не только что добавленный.
-#[cfg(test)]
-pub(crate) fn upsert_server(list: &mut Vec<SavedServer>, srv: SavedServer) {
+#[cfg(any(test, debug_assertions))]
+pub fn upsert_server(list: &mut Vec<SavedServer>, srv: SavedServer) {
     let key = srv.key();
     match list.iter_mut().find(|s| s.key() == key) {
         Some(s) => *s = srv,
@@ -122,11 +124,11 @@ pub(crate) fn upsert_server(list: &mut Vec<SavedServer>, srv: SavedServer) {
 }
 
 /// Сколько серверов помнить.
-pub(crate) const MAX_SERVERS: usize = 20;
+pub const MAX_SERVERS: usize = 20;
 
 /// Добавить в `ours` серверы из `other`, которых там нет (кроме забытых в этом сеансе).
 /// Наш порядок сохраняется: свои — первыми.
-pub(crate) fn merge_servers(ours: &mut Vec<SavedServer>, other: Vec<SavedServer>, forgotten: &HashSet<String>) {
+pub fn merge_servers(ours: &mut Vec<SavedServer>, other: Vec<SavedServer>, forgotten: &HashSet<String>) {
     for srv in other {
         let key = srv.key();
         if !forgotten.contains(&key) && !ours.iter().any(|s| s.key() == key) {
@@ -138,13 +140,13 @@ pub(crate) fn merge_servers(ours: &mut Vec<SavedServer>, other: Vec<SavedServer>
 
 /// Временный файл записи — рядом с основным и с номером процесса: две копии программы
 /// на одном компьютере пишут один файл настроек и не должны мешать друг другу.
-pub(crate) fn tmp_path(path: &Path) -> PathBuf {
+pub fn tmp_path(path: &Path) -> PathBuf {
     path.with_extension(format!("json.{}.tmp", std::process::id()))
 }
 
 /// Записать файл настроек через временный файл и переименование — как `save_list` у списка:
 /// сбой посреди записи (нехватка места, выключение) оставит прежний файл целым.
-pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = tmp_path(path);
     match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)) {
         Ok(()) => Ok(()),

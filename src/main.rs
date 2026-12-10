@@ -236,7 +236,7 @@ fn app_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-pub(crate) const CONFIG_FILE: &str = "presentator_settings.json";
+pub(crate) use presentator_storage::CONFIG_FILE;
 
 /// Настройки — в каталоге данных экземпляра (профиля): по умолчанию
 /// `%APPDATA%\presenter\`, с `--profile` — `%APPDATA%\presenter\profiles\<имя>\`.
