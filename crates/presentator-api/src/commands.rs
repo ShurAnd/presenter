@@ -313,6 +313,8 @@ pub enum UserCommand {
     SetChairman { agent_id: String },
     CancelChairman,
     CaptureControl,
+    DiscardRecovery,
+    ContinueRecovery { finish: bool },
     SetTargetSelected { agent_id: String, selected: bool },
     SelectAllTargets { agent_ids: Vec<String>, selected: bool },
     SetDisplayMode { agent_id: String, mode: DisplayModeDto, active: bool },
@@ -410,6 +412,12 @@ pub trait UserWorkflowAdapter: Send + Sync {
     fn cancel_offline_import(&self) -> ApiResult<AppCommand> {
         Err(ApiError::unsupported(
             "отмена offline import принадлежит Agent composition и требует legacy adapter",
+        ))
+    }
+
+    fn continue_recovery(&self, _finish: bool) -> ApiResult<AppCommand> {
+        Err(ApiError::unsupported(
+            "Continue Recovery требует desktop restore adapter и подтверждение engine lifecycle",
         ))
     }
 
@@ -516,6 +524,10 @@ pub fn map_user_command(
         U::SetChairman { agent_id } => AppCommand::Show(ShowCommand::SetChairman(agent_id)),
         U::CancelChairman => AppCommand::Show(ShowCommand::CancelChairman),
         U::CaptureControl => AppCommand::Show(ShowCommand::CaptureControl),
+        U::DiscardRecovery => AppCommand::Recovery(
+            presentator_application::commands::RecoveryCommand::Discard,
+        ),
+        U::ContinueRecovery { finish } => adapter.continue_recovery(finish)?,
         U::SetTargetSelected { agent_id, selected } => {
             AppCommand::Show(ShowCommand::SetTargetSelected { agent_id, selected })
         }
