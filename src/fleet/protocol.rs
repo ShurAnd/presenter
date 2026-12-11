@@ -547,15 +547,7 @@ impl AuthRejectCode {
     }
 }
 
-/// Метаданные файла для автоматической синхронизации.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FileMeta {
-    /// SHA-256 содержимого в hex — идентификатор объекта.
-    pub sha256: String,
-    pub size: u64,
-    /// Исходное имя (только метаданные, не путь назначения).
-    pub name: String
-}
+pub use presentator_core::material::FileMeta;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]

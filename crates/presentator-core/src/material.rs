@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileMeta {
+    pub sha256: String,
+    pub size: u64,
+    pub name: String
+}
+
+pub const LOCAL_TARGET: &str = "controller-local";
+
 pub const POWERPOINT_EXTS: [&str; 4] = ["pptx", "ppt", "ppsx", "pps"];
 pub const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "bmp", "gif", "webp"];
 pub const VIDEO_EXTS: [&str; 12] = [

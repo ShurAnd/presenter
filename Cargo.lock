@@ -3203,6 +3203,7 @@ dependencies = [
  "presentator-diagnostics",
  "presentator-platform-windows",
  "presentator-pptx",
+ "presentator-recovery",
  "presentator-storage",
  "presentator-vinteo",
  "quick-xml",
@@ -3255,6 +3256,16 @@ dependencies = [
  "quick-xml",
  "serde",
  "zip",
+]
+
+[[package]]
+name = "presentator-recovery"
+version = "3.2.0"
+dependencies = [
+ "presentator-core",
+ "presentator-platform-windows",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

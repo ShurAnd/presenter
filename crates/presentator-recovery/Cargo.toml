@@ -1,0 +1,10 @@
+[package]
+name = "presentator-recovery"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+presentator-core.workspace = true
+presentator-platform-windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true

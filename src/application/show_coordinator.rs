@@ -16,7 +16,7 @@ use crate::application::playback::{
     PlaybackCorrection, PlaybackOperationKind, PlaybackPosition, PlaybackSnapshot, TargetOrigin,
 };
 
-pub const LOCAL_TARGET: &str = "controller-local";
+pub use presentator_core::material::LOCAL_TARGET;
 /// Ограниченная последовательность прямых Native-действий. Переполнение
 /// отклоняется явно: молча потерять Next/Previous нельзя.
 pub const MAX_NATIVE_ACTIONS: usize = 32;

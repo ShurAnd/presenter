@@ -5,6 +5,7 @@ members = [
     "crates/presentator-diagnostics",
     "crates/presentator-platform-windows",
     "crates/presentator-pptx",
+    "crates/presentator-recovery",
     "crates/presentator-storage",
     "crates/presentator-vinteo",
 ]
@@ -20,6 +21,7 @@ presentator-core = { path = "crates/presentator-core", version = "3.2.0" }
 presentator-diagnostics = { path = "crates/presentator-diagnostics", version = "3.2.0" }
 presentator-platform-windows = { path = "crates/presentator-platform-windows", version = "3.2.0" }
 presentator-pptx = { path = "crates/presentator-pptx", version = "3.2.0" }
+presentator-recovery = { path = "crates/presentator-recovery", version = "3.2.0" }
 presentator-storage = { path = "crates/presentator-storage", version = "3.2.0" }
 presentator-vinteo = { path = "crates/presentator-vinteo", version = "3.2.0" }
 serde = { version = "1", features = ["derive"] }
@@ -44,6 +46,7 @@ presentator-core.workspace = true
 presentator-diagnostics.workspace = true
 presentator-platform-windows.workspace = true
 presentator-pptx.workspace = true
+presentator-recovery.workspace = true
 presentator-storage.workspace = true
 presentator-vinteo.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }

@@ -1113,7 +1113,7 @@ impl App {
         let application = {
             let wake_ctx = ctx.clone();
             let store = (mode == fleet::AppMode::Controller)
-                .then(|| fleet::recovery::state_path());
+                .then(|| fleet::recovery::state_path_for(&profile::data_dir()));
             application::runtime::ApplicationHandle::start(
                 mode,
                 store,
