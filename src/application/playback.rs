@@ -1,189 +1,18 @@
-﻿//! Read-only playback contract and application-owned position authority.
+//! Read-only playback contract and application-owned position authority.
 //!
 //! Platform adapters (COM/PowerPoint, PDFium, mpv/MFPlay, windows and GPU
-//! resources) remain in the GUI thread. This module contains only serialisable
-//! identity/position/operation data and is safe to place in ApplicationSnapshot.
-//! The local engine reports observations here through commands; it must not
-//! decide the authoritative show position on its own.
+//! resources) remain in the GUI thread. Neutral engine identity and observations
+//! have their single implementation in `presentator-engine-api`; this module
+//! keeps application authority, correction policy and lifecycle snapshots.
 
 use std::time::Instant;
 
-use crate::core::material::{DisplayMode, MaterialKind, ShowPosition};
+use crate::core::material::{DisplayMode, MaterialKind};
 
-/// Engine family used by the current material. It deliberately contains no
-/// HWND, COM interface, texture or buffer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum EngineKind {
-    #[default]
-    None,
-    NativePowerPoint,
-    Pdf,
-    Image,
-    Video,
-    Audio,
-    Raster,
-}
-
-impl EngineKind {
-    pub(crate) fn from_material(kind: Option<MaterialKind>, mode: DisplayMode) -> Self {
-        match (kind, mode) {
-            (_, DisplayMode::Raster) => Self::Raster,
-            (Some(MaterialKind::PowerPoint), _) => Self::NativePowerPoint,
-            (Some(MaterialKind::Pdf), _) => Self::Pdf,
-            (Some(MaterialKind::Image), _) => Self::Image,
-            (Some(MaterialKind::Video), _) => Self::Video,
-            (Some(MaterialKind::Audio), _) => Self::Audio,
-            (None, _) => Self::None,
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::NativePowerPoint => "native-powerpoint",
-            Self::Pdf => "pdf",
-            Self::Image => "image",
-            Self::Video => "video",
-            Self::Audio => "audio",
-            Self::Raster => "raster",
-        }
-    }
-
-    pub(crate) fn capabilities(self) -> EngineCapabilities {
-        match self {
-            Self::None => EngineCapabilities::default(),
-            Self::NativePowerPoint => EngineCapabilities {
-                navigation: true,
-                animation_step: true,
-                video_playback: false,
-                seek: false,
-                mute: false,
-                embedded_media: true,
-                raster: false,
-            },
-            Self::Pdf | Self::Raster => EngineCapabilities {
-                navigation: true,
-                animation_step: false,
-                video_playback: false,
-                seek: false,
-                mute: false,
-                embedded_media: false,
-                raster: self == Self::Raster,
-            },
-            Self::Image => EngineCapabilities {
-                navigation: false,
-                animation_step: false,
-                video_playback: false,
-                seek: false,
-                mute: false,
-                embedded_media: false,
-                raster: false,
-            },
-            Self::Video => EngineCapabilities {
-                navigation: false,
-                animation_step: false,
-                video_playback: true,
-                seek: true,
-                mute: true,
-                embedded_media: false,
-                raster: false,
-            },
-            Self::Audio => EngineCapabilities {
-                navigation: false,
-                animation_step: false,
-                video_playback: false,
-                seek: true,
-                mute: true,
-                embedded_media: false,
-                raster: false,
-            },
-        }
-    }
-}
-
-/// Typed capabilities instead of forcing every adapter to implement operations
-/// that are meaningless for its material. The future OOXML adapter maps the
-/// same set to its own animation model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct EngineCapabilities {
-    pub(crate) navigation: bool,
-    pub(crate) animation_step: bool,
-    pub(crate) video_playback: bool,
-    pub(crate) seek: bool,
-    pub(crate) mute: bool,
-    pub(crate) embedded_media: bool,
-    pub(crate) raster: bool,
-}
-
-/// Monotonic generation of a platform engine instance. It is assigned by the
-/// adapter when it creates/recreates the engine, so late results from a closed
-/// engine cannot be mistaken for the current one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct EngineGeneration(pub(crate) u64);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PlaybackPhase {
-    #[default]
-    Idle,
-    Preparing,
-    Opening,
-    Active,
-    Closing,
-    Failed,
-    /// Результат отправленной операции не подтверждён до deadline.
-    Unconfirmed,
-}
-
-impl PlaybackPhase {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Preparing => "preparing",
-            Self::Opening => "opening",
-            Self::Active => "active",
-            Self::Closing => "closing",
-            Self::Failed => "failed",
-            Self::Unconfirmed => "unconfirmed",
-        }
-    }
-}
-
-/// Platform adapter -> application observation. It carries identity and
-/// position only; HWND/COM/textures stay in the adapter.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LocalEngineObservation {
-    pub(crate) group_id: u64,
-    pub(crate) material_sha256: String,
-    pub(crate) generation: EngineGeneration,
-    pub(crate) kind: EngineKind,
-    pub(crate) phase: PlaybackPhase,
-    pub(crate) position: Option<PlaybackPosition>,
-    pub(crate) authority_epoch: u64,
-}
-
-/// Application-visible position. `None` means "not applicable/unknown"; it is
-/// never converted into slide 0 or a synthetic click.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PlaybackPosition {
-    pub(crate) slide: Option<u32>,
-    pub(crate) click: Option<i32>,
-    pub(crate) click_count: Option<i32>,
-}
-
-impl PlaybackPosition {
-    pub(crate) fn from_show(
-        position: ShowPosition,
-        click: Option<i32>,
-        click_count: Option<i32>,
-    ) -> Self {
-        Self {
-            slide: position.index(),
-            click,
-            click_count,
-        }
-    }
-
-}
+pub(crate) use presentator_engine_api::{
+    EngineCapabilities, EngineGeneration, EngineKind, EngineObservation as LocalEngineObservation,
+    PlaybackPhase, PlaybackPosition,
+};
 
 /// Who is allowed to change the authoritative desired position.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,7 +219,7 @@ pub(crate) fn release_observation(
         group_id,
         material_sha256: material_sha256.to_ascii_lowercase(),
         generation,
-        kind: EngineKind::from_material(Some(kind), crate::core::material::DisplayMode::Native),
+        kind: EngineKind::from_material(Some(kind), DisplayMode::Native),
         phase,
         position: None,
         authority_epoch,

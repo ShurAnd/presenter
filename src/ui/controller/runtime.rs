@@ -624,18 +624,9 @@ struct EngineLifecycleRecord {
     state: EngineResourceState,
 }
 
-/// Результат адресного Close для конкретного поколения.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CloseEffectOutcome {
-    /// Ресурс существует и закрывается; terminal придёт позже.
-    Started,
-    /// Ресурс этого поколения уже подтверждённо освобождён.
-    AlreadyReleased,
-    /// Open был отменён до создания ресурса.
-    NeverCreated,
-    /// Нельзя доказать отсутствие ресурса.
-    Unknown,
-}
+/// Результат адресного Close для конкретного поколения. Нейтральный контракт
+/// имеет единственную реализацию в engine API; ledger остаётся в этом adapter.
+pub(crate) use presentator_engine_api::ReleaseOutcome as CloseEffectOutcome;
 
 /// Ограниченный журнал lifecycle поколений. Не заменяет `closing`: он лишь
 /// позволяет отличить «ресурса нет» от «состояние неизвестно». Один backend

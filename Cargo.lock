@@ -3201,6 +3201,7 @@ dependencies = [
  "pdfium-render",
  "presentator-core",
  "presentator-diagnostics",
+ "presentator-engine-api",
  "presentator-fleet",
  "presentator-platform-windows",
  "presentator-pptx",
@@ -3231,6 +3232,13 @@ dependencies = [
 
 [[package]]
 name = "presentator-diagnostics"
+version = "3.2.0"
+dependencies = [
+ "presentator-core",
+]
+
+[[package]]
+name = "presentator-engine-api"
 version = "3.2.0"
 dependencies = [
  "presentator-core",
