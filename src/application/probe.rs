@@ -83,10 +83,17 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     let text = serde_json::to_vec(&saved).map_err(|error| format!("probe state JSON: {error}"))?;
     std::fs::write(&state_path, text).map_err(|error| format!("probe state write: {error}"))?;
 
+    let dependencies = super::runtime::ApplicationDependencies::new(
+        Arc::new(presentator_platform_windows::SystemClock),
+        Arc::new(crate::engines::audio::player::PlayerAudioPortFactory),
+        Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        dir.join("vinteo_settings.json"),
+    );
     let handle = ApplicationHandle::start(
         AppMode::Controller,
         Some(state_path.clone()),
         Arc::new(|| {}),
+        dependencies.clone(),
     );
     #[cfg(debug_assertions)]
     let vinteo_probe;
@@ -4202,7 +4209,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     // Vinteo: production service + MockApi внутри Application Runtime.
     #[cfg(debug_assertions)]
     {
-        vinteo_probe = run_vinteo_probe(&handle, dir)?;
+        vinteo_probe = run_vinteo_probe(&handle, dir, &dependencies)?;
     }
     // Scene: production commands/service, scheduler и recording transport.
     #[cfg(debug_assertions)]
@@ -5053,6 +5060,7 @@ fn stored_credential(path: &std::path::Path) -> Option<String> {
 fn run_vinteo_probe(
     handle: &ApplicationHandle,
     dir: &std::path::Path,
+    dependencies: &super::runtime::ApplicationDependencies,
 ) -> Result<VinteoProbe, String> {
     use crate::vinteo::mock::{DialScript, MockDevice};
 
@@ -5431,10 +5439,16 @@ fn run_vinteo_probe(
     // NeverStarted не является ошибкой неподтверждённой остановки.
     let never_started = std::sync::Arc::new(std::sync::Mutex::new(Ok(())));
     let never_started_in = never_started.clone();
+    let never_dependencies = dependencies.clone();
+    let never_config_path = dir.join("never-started-vinteo.json");
     vinteo_submit(
         handle,
         crate::application::vinteo::VinteoCommand::TestProbe(Box::new(move |_| {
-            let result = crate::application::vinteo::VinteoService::test_never_started_shutdown();
+            let result = crate::application::vinteo::VinteoService::test_never_started_shutdown(
+                never_dependencies.clock.clone(),
+                never_dependencies.secrets.clone(),
+                never_config_path,
+            );
             *never_started_in
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = result;

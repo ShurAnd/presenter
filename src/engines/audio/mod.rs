@@ -7,24 +7,7 @@ pub(crate) mod player;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 
-/// Какой из двух проигрывателей.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Deck {
-    Main = 0,
-    Insert = 1,
-}
-
-/// События движка. `gen` — номер загрузки (у каждой новой — свой), события старых отбрасываются.
-#[derive(Debug)]
-pub enum AudioEvent {
-    /// Позиция и длительность в секундах (сообщается при смене секунды или паузы).
-    Pos { deck: Deck, gen: u64, pos: f64, dur: f64 },
-    /// Трек доиграл до конца.
-    Ended { deck: Deck, gen: u64 },
-    /// Остановлено по команде (после затухания).
-    Stopped { deck: Deck, gen: u64 },
-    Error { deck: Deck, gen: u64, msg: String },
-}
+pub use presentator_engine_api::{AudioEvent, Deck};
 
 enum ACmd {
     Load { deck: Deck, gen: u64, path: PathBuf, repeat: bool },

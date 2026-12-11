@@ -1124,6 +1124,12 @@ impl App {
                 mode,
                 store,
                 Arc::new(move || wake_ctx.request_repaint()),
+                application::runtime::ApplicationDependencies::new(
+                    Arc::new(presentator_platform_windows::SystemClock),
+                    Arc::new(crate::engines::audio::player::PlayerAudioPortFactory),
+                    Arc::new(presentator_platform_windows::DpapiSecretProtector),
+                    vinteo::config::settings_path(),
+                ),
             )
         };
         let mut app = Self {

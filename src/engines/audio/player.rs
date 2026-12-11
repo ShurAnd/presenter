@@ -328,6 +328,65 @@ impl Player {
     }
 }
 
+pub(crate) struct PlayerAudioPortFactory;
+
+impl crate::application::audio::AudioPortFactory for PlayerAudioPortFactory {
+    fn create(
+        &self,
+        list: bool,
+        repeat: bool,
+        volume: u8,
+    ) -> crate::application::audio::AudioPortConnection {
+        let (tx, events) = std::sync::mpsc::channel();
+        let player = Player::new(list, repeat, volume, move |event| {
+            let _ = tx.send(event);
+        });
+        crate::application::audio::AudioPortConnection {
+            port: Box::new(player),
+            events,
+        }
+    }
+}
+
+impl crate::application::audio::AudioPort for Player {
+    fn add(&mut self, src: PathBuf, name: String) {
+        Player::add(self, src, name);
+    }
+
+    fn apply(&mut self, command: AudioCommand) -> Vec<PathBuf> {
+        Player::apply(self, command)
+    }
+
+    fn on_event(&mut self, event: AudioEvent) -> bool {
+        Player::on_event(self, event)
+    }
+
+    fn configure(&mut self, list: bool, repeat: bool, volume: u8) {
+        self.list = list;
+        self.repeat = repeat;
+        self.volume = volume.min(100);
+    }
+
+    fn info(&self) -> AudioInfo {
+        Player::info(self)
+    }
+
+    fn message(&self) -> Option<String> {
+        self.message.clone()
+    }
+
+    fn tracks(&self) -> Vec<crate::application::audio::AudioTrackView> {
+        self.tracks
+            .iter()
+            .map(|track| crate::application::audio::AudioTrackView {
+                id: track.id,
+                name: track.name.clone(),
+                src: track.src.clone(),
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 #[path = "player_flow_tests.rs"]
 mod flow_tests;

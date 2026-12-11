@@ -6,16 +6,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::vinteo::config::{self, VinteoConfig};
-use crate::vinteo::models::{AuthState, Availability, CallState, Favorite, Freshness, PendingOp};
-use crate::vinteo::protocol::{CallParams, CallProtocol};
+use presentator_core::{Clock, SecretProtector};
+use presentator_vinteo::config::{self, VinteoConfig};
+use presentator_vinteo::models::{
+    AuthState, Availability, CallState, Favorite, Freshness, PendingOp,
+};
+use presentator_vinteo::protocol::{CallParams, CallProtocol};
 #[cfg(debug_assertions)]
-use crate::vinteo::protocol::VinteoApi;
+use presentator_vinteo::protocol::VinteoApi;
 #[cfg(debug_assertions)]
-use crate::vinteo::spawn;
-use crate::vinteo::{
-    client, credentials, start, start_diagnostic, VinteoEvent, VinteoHandle, VinteoRequest,
-    VinteoWhat,
+use presentator_vinteo::spawn;
+use presentator_vinteo::{
+    client, start, start_diagnostic, VinteoEvent, VinteoHandle, VinteoRequest, VinteoWhat,
 };
 
 const MAX_EVENTS_PER_TICK: usize = 256;
@@ -329,7 +331,9 @@ struct UnresolvedOp {
 
 pub(crate) struct VinteoService {
     cfg: VinteoConfig,
-    cfg_path: Option<std::path::PathBuf>,
+    cfg_path: std::path::PathBuf,
+    clock: Arc<dyn Clock>,
+    secrets: Arc<dyn SecretProtector>,
     session_secret: Option<SessionSecret>,
     gen: u64,
     requested: bool,
@@ -379,12 +383,18 @@ pub(crate) struct VinteoService {
     test_api: Option<Arc<dyn Fn(&VinteoConfig, Arc<AtomicBool>) -> Result<Box<dyn VinteoApi>, String> + Send + Sync>>,
 }
 
-impl Default for VinteoService {
-    fn default() -> Self {
-        let cfg = config::load();
+impl VinteoService {
+    pub(crate) fn new(
+        clock: Arc<dyn Clock>,
+        secrets: Arc<dyn SecretProtector>,
+        cfg_path: std::path::PathBuf,
+    ) -> Self {
+        let cfg = config::load_from(&cfg_path);
         Self {
             cfg,
-            cfg_path: None,
+            cfg_path,
+            clock,
+            secrets,
             session_secret: None,
             gen: 0,
             requested: false,
@@ -472,7 +482,7 @@ impl VinteoService {
             self.status = "Vinteo: сохранённый пароль относится к другому устройству или логину — введите пароль заново".into();
             return None;
         }
-        match credentials::unprotect(blob) {
+        match self.secrets.unprotect(blob) {
             Ok(secret) => {
                 if let Some(k) = key {
                     self.session_secret = Some(SessionSecret { key: k, secret: secret.clone() });
@@ -579,7 +589,7 @@ impl VinteoService {
     }
 
     fn path(&self) -> std::path::PathBuf {
-        self.cfg_path.clone().unwrap_or_else(config::settings_path)
+        self.cfg_path.clone()
     }
 
     fn update_config(&mut self, change: impl FnOnce(&mut VinteoConfig)) -> Result<(), String> {
@@ -702,7 +712,7 @@ impl VinteoService {
             }
             #[cfg(debug_assertions)]
             VinteoCommand::TestConfigPath(path) => {
-                self.cfg_path = Some(path);
+                self.cfg_path = path;
             }
             #[cfg(test)]
             VinteoCommand::Test(action) => action(self),
@@ -755,7 +765,7 @@ impl VinteoService {
             return;
         }
         if self.cfg.save_password {
-            match credentials::protect(&password) {
+            match self.secrets.protect(&password) {
                 Ok(blob) => {
                     let origin = client::origin_key(&self.cfg.base_url).unwrap_or_default();
                     let username = self.cfg.username.trim().to_string();
@@ -1155,7 +1165,7 @@ impl VinteoService {
         );
         if save_password {
             if let Some(password) = typed {
-                match credentials::protect(password) {
+                match self.secrets.protect(password) {
                     Ok(b) => {
                         blob = Some(b);
                         session = Some(password.to_string());
@@ -1171,7 +1181,7 @@ impl VinteoService {
                 warning = "для нового кодека пароль не задан — укажите его в настройках".into();
             } else if blob.is_none() {
                 if let Some(secret) = &session {
-                    match credentials::protect(secret) {
+                    match self.secrets.protect(secret) {
                         Ok(b) => blob = Some(b),
                         Err(e) => {
                             self.status = format!("Vinteo: пароль не сохранён: {e}");
@@ -1180,7 +1190,7 @@ impl VinteoService {
                     }
                 }
             } else if session.is_none() {
-                match credentials::unprotect(blob.as_deref().unwrap_or_default()) {
+                match self.secrets.unprotect(blob.as_deref().unwrap_or_default()) {
                     Ok(p) => session = Some(p),
                     Err(e) => {
                         self.status = format!("Vinteo: сохранённый пароль не удалось расшифровать: {e} — введите пароль заново");
@@ -1302,7 +1312,7 @@ impl VinteoService {
                 self.auth_required = auth_required;
                 self.hardware_tested = hardware_tested;
                 if state == Availability::Online {
-                    self.last_ok_text = now_text(now);
+                    self.last_ok_text = self.now_text(now);
                 }
                 self.touch();
             }
@@ -1326,7 +1336,7 @@ impl VinteoService {
             VinteoEvent::StateOk { gen: g } if g == gen => {
                 if self.call_fresh.is_fresh() {
                     self.call_confirmed_at = Some(now);
-                    self.call_ok_text = now_text(now);
+                    self.call_ok_text = self.now_text(now);
                 }
                 self.touch();
             }
@@ -1371,7 +1381,7 @@ impl VinteoService {
                 self.participants = participants;
                 if fresh == Freshness::Fresh {
                     self.call_confirmed_at = Some(now);
-                    self.call_ok_text = now_text(now);
+                    self.call_ok_text = self.now_text(now);
                     if state == CallState::Connected && self.call_at.is_none() {
                         self.call_at = Some(match started.and_then(|d| now.checked_sub(d)) {
                             Some(at) => (at, true),
@@ -1401,7 +1411,7 @@ impl VinteoService {
                     if self.call != CallState::Unknown {
                         self.call_fresh = Freshness::Stale;
                     }
-                    self.last_check_text = now_text(now);
+                    self.last_check_text = self.now_text(now);
                     let auth_ok = matches!(self.auth, AuthState::Authenticated | AuthState::NotRequired);
                     let state_ok = self.call != CallState::Unknown && self.call_note.is_empty();
                     self.last_check_ok = Some(auth_ok && state_ok);
@@ -1625,14 +1635,24 @@ impl VinteoService {
         self.test_api = Some(factory);
     }
 
+    fn now_text(&self, now: Instant) -> String {
+        let _ = now;
+        let t = self.clock.now();
+        format!("{:02}:{:02}:{:02}", t.h, t.m, t.s)
+    }
+
     // ---- Unit-test hooks -------------------------------------------------
     // Тесты Vinteo исторически подготавливали состояния напрямую. После
     // переноса они делают это через runtime-поток, чтобы не появлялся второй
     // изменяемый источник истины.
 
     #[cfg(debug_assertions)]
-    pub(crate) fn test_never_started_shutdown() -> Result<(), String> {
-        let mut service = VinteoService::default();
+    pub(crate) fn test_never_started_shutdown(
+        clock: Arc<dyn Clock>,
+        secrets: Arc<dyn SecretProtector>,
+        path: std::path::PathBuf,
+    ) -> Result<(), String> {
+        let mut service = VinteoService::new(clock, secrets, path);
         let report = service.shutdown();
         if report.lifecycle != VinteoLifecycle::NeverStarted
             || report.stop_posted
@@ -1732,7 +1752,7 @@ impl VinteoService {
 
     #[cfg(test)]
     pub(crate) fn test_set_cfg_path(&mut self, path: std::path::PathBuf) {
-        self.cfg_path = Some(path);
+        self.cfg_path = path;
     }
 
     #[cfg(test)]
@@ -1880,12 +1900,6 @@ impl VinteoService {
     pub(crate) fn test_tick(&mut self) {
         self.tick(Instant::now(), true);
     }
-}
-
-fn now_text(now: Instant) -> String {
-    let _ = now;
-    let t = presentator_platform_windows::local_time();
-    format!("{:02}:{:02}:{:02}", t.h, t.m, t.s)
 }
 
 fn parse_range(value: &str, name: &str, min: f64, max: f64) -> Result<f64, String> {

@@ -3,7 +3,7 @@ mod image;
 mod media;
 pub mod powerpoint;
 
-pub use media::{AudioCommand, AudioInfo, AudioState, TrackInfo};
+pub use media::{AudioCommand, AudioEvent, AudioInfo, AudioState, Deck, TrackInfo};
 pub use contracts::{
     EngineCapabilities, EngineGeneration, EngineIdentity, EngineKind, EngineObservation,
     EngineOperation, EngineRequest, ExecutionOutcome, PlaybackPhase, PlaybackPosition,

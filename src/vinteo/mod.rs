@@ -10,22 +10,18 @@
 //! `application::vinteo::VinteoService`; Vinteo не трогает показ и Fleet state.
 
 pub(crate) mod config;
+#[cfg(test)]
 pub(crate) mod credentials;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use presentator_vinteo::{client, models, protocol};
+pub(crate) use presentator_vinteo::{models, protocol};
 #[cfg(test)]
-pub(crate) use presentator_vinteo::worker;
+pub(crate) use presentator_vinteo::{
+    client, start_with, worker, VinteoEvent, VinteoHandle, VinteoRequest, VinteoWhat,
+};
 #[cfg(any(test, debug_assertions))]
 pub(crate) use presentator_vinteo::mock;
-#[cfg(debug_assertions)]
-pub(crate) use presentator_vinteo::spawn;
-pub(crate) use presentator_vinteo::{
-    start, start_diagnostic, VinteoEvent, VinteoHandle, VinteoRequest, VinteoWhat,
-};
-#[cfg(test)]
-pub(crate) use presentator_vinteo::start_with;
 pub(crate) use config::VinteoConfig;
 
 use super::*;

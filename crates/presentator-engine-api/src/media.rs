@@ -1,5 +1,19 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Deck {
+    Main = 0,
+    Insert = 1,
+}
+
+#[derive(Debug)]
+pub enum AudioEvent {
+    Pos { deck: Deck, gen: u64, pos: f64, dur: f64 },
+    Ended { deck: Deck, gen: u64 },
+    Stopped { deck: Deck, gen: u64 },
+    Error { deck: Deck, gen: u64, msg: String },
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub enum AudioState {
     #[default]

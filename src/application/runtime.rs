@@ -15,6 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::fleet::AppMode;
+use presentator_core::{Clock, SecretProtector};
 
 use super::commands::{
     AppCommand, AppError, CommandId, CommandReply, FleetCommand, RecoveryCommand,
@@ -113,6 +114,25 @@ impl FleetWake {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ApplicationDependencies {
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) audio: Arc<dyn super::audio::AudioPortFactory>,
+    pub(crate) secrets: Arc<dyn SecretProtector>,
+    pub(crate) vinteo_config_path: PathBuf,
+}
+
+impl ApplicationDependencies {
+    pub(crate) fn new(
+        clock: Arc<dyn Clock>,
+        audio: Arc<dyn super::audio::AudioPortFactory>,
+        secrets: Arc<dyn SecretProtector>,
+        vinteo_config_path: PathBuf,
+    ) -> Self {
+        Self { clock, audio, secrets, vinteo_config_path }
+    }
+}
+
 pub(crate) struct ApplicationHandle {
     instance_id: u64,
     tx: SyncSender<RuntimeInput>,
@@ -143,6 +163,7 @@ impl ApplicationHandle {
         mode: AppMode,
         store_path: Option<PathBuf>,
         wake: Arc<dyn Fn() + Send + Sync>,
+        dependencies: ApplicationDependencies,
     ) -> Self {
         static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         let instance_id = crate::fleet::recovery::now_unix_ms()
@@ -199,6 +220,7 @@ impl ApplicationHandle {
                     thread_cancelled_effects,
                     thread_sync_port,
                     thread_wake,
+                    dependencies,
                 );
             })
             .map_err(|error| {
@@ -687,6 +709,7 @@ fn run_runtime(
     cancelled_effects: super::effects::CancelledEffectSet,
     sync_port: Arc<Mutex<Option<Sender<crate::fleet::sync::Input>>>>,
     wake_tx: SyncSender<RuntimeInput>,
+    dependencies: ApplicationDependencies,
 ) {
     let playback_effects = effects.clone();
     let controller_generation = fleet.snapshot().generation;
@@ -699,7 +722,16 @@ fn run_runtime(
         })
     };
     let vinteo_wake = sync_wake.clone();
-    let mut runtime = RuntimeState {        instance_id,
+    // Фабрика вызывается именно здесь: concrete Player и его worker ownership
+    // не переносятся из GUI в runtime-поток.
+    let audio = super::audio::AudioService::new(dependencies.audio.as_ref(), true, false, 74);
+    let vinteo = super::vinteo::VinteoService::new(
+        dependencies.clock,
+        dependencies.secrets,
+        dependencies.vinteo_config_path,
+    );
+    let mut runtime = RuntimeState {
+        instance_id,
         mode,
         recovery,
         fleet,
@@ -708,11 +740,11 @@ fn run_runtime(
             playback_effects,
             cancelled_effects,
         ),
-        audio: super::audio::AudioService::new(true, false, 74),
+        audio,
         preview: super::preview::PreviewService::default(),
         raster: super::raster::RasterService::default(),
         offline_export: super::offline::OfflineExportService::default(),
-        vinteo: super::vinteo::VinteoService::default(),
+        vinteo,
         scene: super::scene::SceneService::default(),
         materials: MaterialRuntime::new(material_effects),
         sync: super::sync::SyncService::new(

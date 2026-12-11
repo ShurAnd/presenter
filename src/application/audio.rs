@@ -1,15 +1,16 @@
 //! Application-owned audio playlist and playback policy.
 //!
-//! `audio::Audio`/libmpv remains the platform engine. `player::Player` is the
-//! existing policy object; this service owns it inside Application Runtime so
+//! `audio::Audio`/libmpv remains the platform engine. This service owns the
+//! existing policy object through `AudioPort` inside Application Runtime so
 //! the GUI cannot maintain a second authoritative track list.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
-use crate::engines::audio::AudioEvent;
-use presentator_engine_api::{AudioCommand as PlayerCommand, AudioInfo, AudioState};
+use presentator_engine_api::{
+    AudioCommand as PlayerCommand, AudioEvent, AudioInfo, AudioState,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) enum AudioCommand {
@@ -51,8 +52,27 @@ pub(crate) struct AudioSnapshot {
     pub(crate) removal_batches: VecDeque<(u64, Vec<PathBuf>)>,
 }
 
+pub(crate) struct AudioPortConnection {
+    pub(crate) port: Box<dyn AudioPort>,
+    pub(crate) events: Receiver<AudioEvent>,
+}
+
+pub(crate) trait AudioPort {
+    fn add(&mut self, src: PathBuf, name: String);
+    fn apply(&mut self, command: PlayerCommand) -> Vec<PathBuf>;
+    fn on_event(&mut self, event: AudioEvent) -> bool;
+    fn configure(&mut self, list: bool, repeat: bool, volume: u8);
+    fn info(&self) -> AudioInfo;
+    fn message(&self) -> Option<String>;
+    fn tracks(&self) -> Vec<AudioTrackView>;
+}
+
+pub(crate) trait AudioPortFactory: Send + Sync {
+    fn create(&self, list: bool, repeat: bool, volume: u8) -> AudioPortConnection;
+}
+
 pub(crate) struct AudioService {
-    player: crate::engines::audio::player::Player,
+    player: Box<dyn AudioPort>,
     events: Receiver<AudioEvent>,
     revision: u64,
     removal_revision: u64,
@@ -74,18 +94,15 @@ pub(crate) struct AudioShutdownReport {
 }
 
 impl AudioService {
-    pub(crate) fn new(list: bool, repeat: bool, volume: u8) -> Self {
-        let (tx, events) = std::sync::mpsc::channel();
-        let player = crate::engines::audio::player::Player::new(
-            list,
-            repeat,
-            volume,
-            move |event| {
-                let _ = tx.send(event);
-            },
-        );
+    pub(crate) fn new(
+        factory: &dyn AudioPortFactory,
+        list: bool,
+        repeat: bool,
+        volume: u8,
+    ) -> Self {
+        let AudioPortConnection { port, events } = factory.create(list, repeat, volume);
         Self {
-            player,
+            player: port,
             events,
             revision: 1,
             removal_revision: 0,
@@ -101,7 +118,7 @@ impl AudioService {
 
     pub(crate) fn sync_sources(&self) -> Vec<super::material_runtime::MaterialSyncSource> {
         self.player
-            .tracks
+            .tracks()
             .iter()
             .filter_map(|track| {
                 let name = if crate::fleet::transfer::is_supported_name(&track.name) {
@@ -123,17 +140,8 @@ impl AudioService {
         AudioSnapshot {
             revision: self.revision,
             info: self.player.info(),
-            message: self.player.message.clone(),
-            tracks: self
-                .player
-                .tracks
-                .iter()
-                .map(|track| AudioTrackView {
-                    id: track.id,
-                    name: track.name.clone(),
-                    src: track.src.clone(),
-                })
-                .collect(),
+            message: self.player.message(),
+            tracks: self.player.tracks(),
             removal_revision: self.removal_revision,
             removed_paths: self.last_removed.clone(),
             removal_batches: self.removal_batches.clone(),
@@ -163,9 +171,7 @@ impl AudioService {
                 repeat,
                 volume,
             } => {
-                self.player.list = list;
-                self.player.repeat = repeat;
-                self.player.volume = volume.min(100);
+                self.player.configure(list, repeat, volume);
                 self.touch();
                 return Ok(Vec::new());
             }
@@ -221,7 +227,7 @@ impl AudioService {
             stop_posted: true,
             // Audio engine не выдаёт подтверждения освобождения libmpv.
             release_confirmed: false,
-            message: self.player.message.clone(),
+            message: self.player.message(),
         }
     }
 

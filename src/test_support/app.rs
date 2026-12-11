@@ -31,10 +31,24 @@ pub(crate) fn test_app() -> App {
     let raster = raster::RasterPreparation::new(preview_cache.root());
     let preview = preview::PreviewEngine::new(preview_cache);
     let preview_worker = preview::PreviewWorker::new(out_tx.clone(), || {});
+    let vinteo_config_path = {
+        static NEXT_CONFIG: AtomicU64 = AtomicU64::new(1);
+        std::env::temp_dir().join(format!(
+            "presentator-test-vinteo-{}-{}.json",
+            std::process::id(),
+            NEXT_CONFIG.fetch_add(1, Ordering::SeqCst)
+        ))
+    };
     let application = application::runtime::ApplicationHandle::start(
         fleet::AppMode::Controller,
         None,
         Arc::new(|| {}),
+        application::runtime::ApplicationDependencies::new(
+            Arc::new(presentator_platform_windows::SystemClock),
+            Arc::new(crate::engines::audio::player::PlayerAudioPortFactory),
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            vinteo_config_path,
+        ),
     );
     // Тесты не должны зависеть от пользовательского vinteo_settings.json.
     let _ = application.submit(application::commands::AppCommand::Vinteo(

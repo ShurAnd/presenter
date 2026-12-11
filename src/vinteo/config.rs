@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-pub(crate) use presentator_vinteo::config::{load_from, update, VinteoConfig};
+pub(crate) use presentator_vinteo::config::{load_from, VinteoConfig};
 #[cfg(test)]
-pub(crate) use presentator_vinteo::config::save_to;
+pub(crate) use presentator_vinteo::config::{save_to, update};
 
 /// Файл настроек ВКС: та же папка, что у основных настроек.
 pub(crate) fn settings_path() -> PathBuf {
