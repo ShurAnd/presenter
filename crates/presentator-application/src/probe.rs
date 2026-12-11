@@ -28,6 +28,13 @@ struct ProbeSavedItem {
     repeat: bool,
 }
 
+static PROBE_AUDIO_APPLY_DELAY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_probe_audio_apply_delay(ms: u64) {
+    PROBE_AUDIO_APPLY_DELAY_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[derive(Clone, Default)]
 struct ProbeAudioPortFactory {
     created_on: Arc<std::sync::Mutex<Option<String>>>,
@@ -67,6 +74,10 @@ impl super::audio::AudioPort for ProbeAudioPort {
 
     fn apply(&mut self, command: presentator_engine_api::AudioCommand) -> Vec<std::path::PathBuf> {
         use presentator_engine_api::{AudioCommand, AudioState};
+        let delay = PROBE_AUDIO_APPLY_DELAY_MS.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
         match command {
             AudioCommand::Remove { id } => {
                 let mut removed = Vec::new();

@@ -247,10 +247,12 @@ fn run_in(dir: &Path) -> Result<String, String> {
     check(&mut checks, "06_invalid_command")?;
 
     // 7: Queued/Pending/Accepted — разные фазы одного CommandId.
-    #[cfg(debug_assertions)]
+    presentator_application::probe::set_probe_audio_apply_delay(120);
     api.handle
-        .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(120)))
-        .map_err(|error| format!("diagnostic hold: {error:?}"))?;
+        .try_submit(AppCommand::Audio(
+            presentator_application::audio::AudioCommand::Toggle,
+        ))
+        .map_err(|error| format!("pending audio gate: {error:?}"))?;
     let basic = api
         .submit(CommandRequest {
             api_version: APPLICATION_API_VERSION,
@@ -267,13 +269,7 @@ fn run_in(dir: &Path) -> Result<String, String> {
             request_id: "basic-accepted".into(),
         })
         .map_err(|error| error.to_string())?;
-    #[cfg(debug_assertions)]
     require(pending.status == CommandStatus::Pending, "ожидался Pending")?;
-    #[cfg(not(debug_assertions))]
-    require(
-        matches!(pending.status, CommandStatus::Pending | CommandStatus::Accepted),
-        "неожиданная фаза после Queued",
-    )?;
     let accepted = wait_receipt(&api, "basic-accepted", CommandStatus::Accepted)?;
     check(&mut checks, "07_queued_pending_accepted")?;
     let mut overflow_subscription = api
@@ -281,28 +277,39 @@ fn run_in(dir: &Path) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
 
     // 8: bounded input возвращает Busy, уже принятые команды не теряются.
-    #[cfg(debug_assertions)]
+    presentator_application::probe::set_probe_audio_apply_delay(250);
     api.handle
-        .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(250)))
-        .map_err(|error| format!("busy hold: {error:?}"))?;
-    let mut queued_ids = Vec::new();
-    for _ in 0..256 {
-        match api.handle.try_submit(AppCommand::Audio(
+        .try_submit(AppCommand::Audio(
             presentator_application::audio::AudioCommand::Toggle,
-        )) {
-            Ok(id) => queued_ids.push(id),
-            Err(_) => break,
+        ))
+        .map_err(|error| format!("busy audio gate: {error:?}"))?;
+    let mut queued_ids = Vec::new();
+    let mut busy = None;
+    for attempt in 0..4 {
+        for _ in 0..1024 {
+            match api.handle.try_submit(AppCommand::Audio(
+                presentator_application::audio::AudioCommand::Toggle,
+            )) {
+                Ok(id) => queued_ids.push(id),
+                Err(_) => break,
+            }
         }
+        let request_id = format!("busy-rejected-{attempt}");
+        let receipt = api
+            .submit(CommandRequest {
+                api_version: APPLICATION_API_VERSION,
+                runtime_instance_id: api.runtime_instance_id(),
+                request_id: request_id.clone(),
+                command: UserCommand::AudioToggle,
+            })
+            .map_err(|error| error.to_string())?;
+        if receipt.status == CommandStatus::Busy {
+            busy = Some(receipt);
+            break;
+        }
+        wait_receipt(&api, &request_id, CommandStatus::Accepted)?;
     }
-    let busy = api
-        .submit(CommandRequest {
-            api_version: APPLICATION_API_VERSION,
-            runtime_instance_id: api.runtime_instance_id(),
-            request_id: "busy-rejected".into(),
-            command: UserCommand::AudioToggle,
-        })
-        .map_err(|error| error.to_string())?;
-    require(busy.status == CommandStatus::Busy, "переполнение не вернуло Busy")?;
+    require(busy.is_some(), "переполнение не вернуло Busy")?;
     require(
         wait_until(Duration::from_secs(4), || {
             queued_ids
@@ -367,11 +374,13 @@ fn run_in(dir: &Path) -> Result<String, String> {
     check(&mut checks, "10_result_evicted_from_history")?;
 
     // 11–13: cancellation только pending intent; unknown id не регистрируется.
-    #[cfg(debug_assertions)]
     {
+        presentator_application::probe::set_probe_audio_apply_delay(150);
         api.handle
-            .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(150)))
-            .map_err(|error| format!("cancel hold: {error:?}"))?;
+            .try_submit(AppCommand::Audio(
+                presentator_application::audio::AudioCommand::Toggle,
+            ))
+            .map_err(|error| format!("cancel audio gate: {error:?}"))?;
         let cancel = api
             .submit(CommandRequest {
                 api_version: APPLICATION_API_VERSION,
@@ -866,15 +875,16 @@ fn run_in(dir: &Path) -> Result<String, String> {
 
     // 28: Stop request отделён от confirmed stopped и ShutdownReport.
     let stale_request = accepted.clone();
-    #[cfg(debug_assertions)]
+    presentator_application::probe::set_probe_audio_apply_delay(200);
     api.handle
-        .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(200)))
-        .map_err(|error| format!("shutdown hold: {error:?}"))?;
+        .try_submit(AppCommand::Audio(
+            presentator_application::audio::AudioCommand::Toggle,
+        ))
+        .map_err(|error| format!("shutdown audio gate: {error:?}"))?;
     drop(subscription_a);
     drop(subscription_b);
     drop(slow);
     let stopping = api.request_shutdown();
-    #[cfg(debug_assertions)]
     require(stopping.unconfirmed, "shutdown сразу объявлен подтверждённым")?;
     require(
         wait_until(Duration::from_secs(5), || {
