@@ -45,7 +45,7 @@ fn probe_image_buffer_contract() -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?
     .with_identity(17, 23);
-    if padded.request_id != Some(17) || padded.generation != Some(23) {
+    if padded.request_id() != Some(17) || padded.generation() != Some(23) {
         return Err("image buffer identity потеряна".into());
     }
     let projected = crate::ui::common::image::into_color_image(padded)

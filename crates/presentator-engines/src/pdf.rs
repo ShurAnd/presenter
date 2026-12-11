@@ -127,12 +127,12 @@ pub fn to_jpeg(image: &ImageBuffer) -> Result<Vec<u8>, String> {
 }
 
 fn straight_rgba(image: &ImageBuffer) -> Result<image::RgbaImage, String> {
-    let row_len = image.width as usize * image.format.bytes_per_pixel();
+    let row_len = image.width() as usize * image.format().bytes_per_pixel();
     let mut rgba = Vec::with_capacity(image.packed_len().map_err(|error| error.to_string())?);
-    for row in 0..image.height as usize {
-        let start = row * image.row_stride;
-        let pixels = image.data.get(start..start + row_len).ok_or("image row exceeds buffer")?;
-        match image.format {
+    for row in 0..image.height() as usize {
+        let start = row * image.row_stride();
+        let pixels = image.data().get(start..start + row_len).ok_or("image row exceeds buffer")?;
+        match image.format() {
             PixelFormat::Rgb8 => {
                 for rgb in pixels.chunks_exact(3) {
                     rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
@@ -140,7 +140,7 @@ fn straight_rgba(image: &ImageBuffer) -> Result<image::RgbaImage, String> {
             }
             PixelFormat::Rgba8 => {
                 for pixel in pixels.chunks_exact(4) {
-                    match image.alpha {
+                    match image.alpha() {
                         AlphaRepresentation::Straight => rgba.extend_from_slice(pixel),
                         AlphaRepresentation::Premultiplied => {
                             let alpha = pixel[3];
@@ -160,7 +160,7 @@ fn straight_rgba(image: &ImageBuffer) -> Result<image::RgbaImage, String> {
             }
         }
     }
-    image::RgbaImage::from_raw(image.width, image.height, rgba)
+    image::RgbaImage::from_raw(image.width(), image.height(), rgba)
         .ok_or_else(|| "invalid RGBA buffer".into())
 }
 

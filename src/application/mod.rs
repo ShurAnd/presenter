@@ -14,7 +14,6 @@ pub(crate) mod effects;
 pub(crate) mod event_session;
 pub(crate) mod events;
 pub(crate) mod fleet;
-pub(crate) mod legacy;
 pub(crate) mod material_runtime;
 pub(crate) mod material_snapshot;
 pub(crate) mod materials;

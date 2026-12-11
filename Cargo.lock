@@ -3245,6 +3245,7 @@ name = "presentator-engine-api"
 version = "3.2.0"
 dependencies = [
  "presentator-core",
+ "presentator-diagnostics",
  "serde",
 ]
 

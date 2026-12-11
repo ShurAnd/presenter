@@ -1,5 +1,6 @@
 mod contracts;
 mod image;
+mod lifecycle;
 mod media;
 pub mod powerpoint;
 
@@ -10,3 +11,4 @@ pub use contracts::{
     ReleaseOutcome, RequestId,
 };
 pub use image::{AlphaRepresentation, ImageBuffer, ImageBufferError, PixelFormat};
+pub use lifecycle::{EngineObservationQueue, EngineResourceLedger, EngineResourceState};

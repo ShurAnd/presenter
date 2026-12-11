@@ -24,14 +24,14 @@ pub enum AlphaRepresentation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageBuffer {
-    pub width: u32,
-    pub height: u32,
-    pub format: PixelFormat,
-    pub alpha: AlphaRepresentation,
-    pub row_stride: usize,
-    pub data: Vec<u8>,
-    pub request_id: Option<u64>,
-    pub generation: Option<u64>,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    alpha: AlphaRepresentation,
+    row_stride: usize,
+    data: Vec<u8>,
+    request_id: Option<u64>,
+    generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,31 +54,7 @@ impl ImageBuffer {
         row_stride: usize,
         data: Vec<u8>,
     ) -> Result<Self, ImageBufferError> {
-        if width == 0 || height == 0 {
-            return Err(ImageBufferError("image dimensions must be non-zero".into()));
-        }
-        if format == PixelFormat::Rgb8 && alpha != AlphaRepresentation::None {
-            return Err(ImageBufferError("RGB buffer cannot declare alpha".into()));
-        }
-        if format == PixelFormat::Rgba8 && alpha == AlphaRepresentation::None {
-            return Err(ImageBufferError("RGBA buffer must declare alpha representation".into()));
-        }
-        let packed_stride = (width as usize)
-            .checked_mul(format.bytes_per_pixel())
-            .ok_or_else(|| ImageBufferError("image row stride overflow".into()))?;
-        if row_stride < packed_stride {
-            return Err(ImageBufferError("image row stride is shorter than a packed row".into()));
-        }
-        let required = row_stride
-            .checked_mul(height as usize)
-            .ok_or_else(|| ImageBufferError("image buffer length overflow".into()))?;
-        if data.len() != required {
-            return Err(ImageBufferError(format!(
-                "image buffer length mismatch: expected {required}, got {}",
-                data.len()
-            )));
-        }
-        Ok(Self {
+        let buffer = Self {
             width,
             height,
             format,
@@ -87,7 +63,9 @@ impl ImageBuffer {
             data,
             request_id: None,
             generation: None,
-        })
+        };
+        buffer.validate()?;
+        Ok(buffer)
     }
 
     pub fn rgba_straight(width: u32, height: u32, data: Vec<u8>) -> Result<Self, ImageBufferError> {
@@ -126,6 +104,71 @@ impl ImageBuffer {
         self.request_id = Some(request_id);
         self.generation = Some(generation);
         self
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    pub fn alpha(&self) -> AlphaRepresentation {
+        self.alpha
+    }
+
+    pub fn row_stride(&self) -> usize {
+        self.row_stride
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    pub fn request_id(&self) -> Option<u64> {
+        self.request_id
+    }
+
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    pub fn validate(&self) -> Result<(), ImageBufferError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(ImageBufferError("image dimensions must be non-zero".into()));
+        }
+        if self.format == PixelFormat::Rgb8 && self.alpha != AlphaRepresentation::None {
+            return Err(ImageBufferError("RGB buffer cannot declare alpha".into()));
+        }
+        if self.format == PixelFormat::Rgba8 && self.alpha == AlphaRepresentation::None {
+            return Err(ImageBufferError("RGBA buffer must declare alpha representation".into()));
+        }
+        let packed_stride = (self.width as usize)
+            .checked_mul(self.format.bytes_per_pixel())
+            .ok_or_else(|| ImageBufferError("image row stride overflow".into()))?;
+        if self.row_stride < packed_stride {
+            return Err(ImageBufferError("image row stride is shorter than a packed row".into()));
+        }
+        let required = self
+            .row_stride
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| ImageBufferError("image buffer length overflow".into()))?;
+        if self.data.len() != required {
+            return Err(ImageBufferError(format!(
+                "image buffer length mismatch: expected {required}, got {}",
+                self.data.len()
+            )));
+        }
+        Ok(())
     }
 
     pub fn packed_len(&self) -> Result<usize, ImageBufferError> {

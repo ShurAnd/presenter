@@ -2,11 +2,11 @@ use eframe::egui::ColorImage;
 use presentator_engine_api::{AlphaRepresentation, ImageBuffer, PixelFormat};
 
 pub(crate) fn into_color_image(buffer: ImageBuffer) -> Result<ColorImage, String> {
-    let size = [buffer.width as usize, buffer.height as usize];
     let packed = pack(buffer)?;
+    let size = [packed.width, packed.height];
     match packed.format {
         PixelFormat::Rgb8 => {
-            let pixels = packed.width as usize * packed.height as usize;
+            let pixels = packed.width * packed.height;
             let mut rgba = Vec::with_capacity(pixels.saturating_mul(4));
             for rgb in packed.data.chunks_exact(3) {
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
@@ -25,26 +25,55 @@ pub(crate) fn into_color_image(buffer: ImageBuffer) -> Result<ColorImage, String
     }
 }
 
-fn pack(mut buffer: ImageBuffer) -> Result<ImageBuffer, String> {
+struct Projection {
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    alpha: AlphaRepresentation,
+    data: Vec<u8>,
+}
+
+fn pack(buffer: ImageBuffer) -> Result<Projection, String> {
+    buffer.validate().map_err(|error| error.to_string())?;
+    let width = buffer.width() as usize;
+    let height = buffer.height() as usize;
+    let format = buffer.format();
+    let alpha = buffer.alpha();
+    let row_len = width
+        .checked_mul(format.bytes_per_pixel())
+        .ok_or_else(|| "image row length overflow".to_string())?;
     if buffer.is_packed() {
-        return Ok(buffer);
+        return Ok(Projection {
+            width,
+            height,
+            format,
+            alpha,
+            data: buffer.into_data(),
+        });
     }
-    let row_len = buffer.width as usize * buffer.format.bytes_per_pixel();
     let packed_len = buffer.packed_len().map_err(|error| error.to_string())?;
     let mut packed = Vec::with_capacity(packed_len);
-    for row in 0..buffer.height as usize {
-        let start = row * buffer.row_stride;
-        let end = start + row_len;
+    for row in 0..height {
+        let start = row
+            .checked_mul(buffer.row_stride())
+            .ok_or_else(|| "image row offset overflow".to_string())?;
+        let end = start
+            .checked_add(row_len)
+            .ok_or_else(|| "image row end overflow".to_string())?;
         packed.extend_from_slice(
             buffer
-                .data
+                .data()
                 .get(start..end)
                 .ok_or_else(|| "image row exceeds buffer".to_string())?,
         );
     }
-    buffer.data = packed;
-    buffer.row_stride = row_len;
-    Ok(buffer)
+    Ok(Projection {
+        width,
+        height,
+        format,
+        alpha,
+        data: packed,
+    })
 }
 
 #[cfg(test)]
