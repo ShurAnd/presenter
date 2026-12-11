@@ -454,3 +454,16 @@ event delivery получил EventSeq/fan-out и гарантированный
 виден в lifecycle. Существующие desktop Start/Pending Start и GUI routes сохранены.
 Network protocol, пользовательские форматы, движки, визуальный GUI и анимационные
 алгоритмы не менялись. Самостоятельная физическая приёмка не выполнялась.
+
+## 15. Артефакты и остановка
+
+- Review ZIP: `review_packages/Presentator_application_api_20261211_195056.zip`.
+- Полный Git diff: `review_packages/Presentator_application_api_20261211_195056.diff`.
+- Фактические SHA-256 и размеры ZIP/diff: одноимённые `.sha256` sidecars и
+  `Presentator_application_api_20261211_195056.hashes.txt`.
+- ZIP содержит изменённые исходники/документы, manifests/lock, полный diff,
+  metadata, Workspace/dependency trees, checks/probe logs и metrics. EXE, target
+  целиком, node_modules, секреты, credentials, private keys, пользовательские
+  материалы и unchanged vendored OOXML не включаются.
+
+Push, merge и tag не выполнялись. Пакет остановлен для внешнего ревью.
