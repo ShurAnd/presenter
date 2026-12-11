@@ -10,7 +10,7 @@ use super::auth;
 use super::config::AgentSettings;
 use super::protocol::{
     decode_controller, encode, AgentCapabilities, AgentHello, AgentToController, AuthRejectCode,
-    Capability, ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent,
+    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent,
     ChairmanMediaCommand,
     CommandOutcome, ControllerToAgent, FileMeta, FileOfferResult, FleetCommand,
     PresentationCommand, PresentationPhase, PresentationStatus, SceneState, FLEET_PROTOCOL_VERSION,
@@ -115,6 +115,13 @@ impl Default for AgentSnapshot {
             scene: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AgentPlatformInfo {
+    pub capabilities: AgentCapabilities,
+    pub os_version: String,
+    pub primary_screen: Option<String>,
 }
 
 pub const AGENT_EVENT_QUEUE: usize = 128;
@@ -816,8 +823,9 @@ pub fn start(
     ev: SyncSender<AgentEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     secrets: Arc<dyn SecretProtector>,
+    platform: AgentPlatformInfo,
 ) -> AgentHandle {
-    start_with_cache(settings, secret, ev, wake, None, secrets)
+    start_with_cache(settings, secret, ev, wake, None, secrets, platform)
 }
 
 /// Запуск Agent с локальным кэшем файлов (этап 3).
@@ -828,6 +836,7 @@ pub fn start_with_cache(
     wake: Arc<dyn Fn() + Send + Sync>,
     cache: Option<SharedCache>,
     secrets: Arc<dyn SecretProtector>,
+    platform: AgentPlatformInfo,
 ) -> AgentHandle {
     let signals = Signals {
         cancel: Arc::new(AtomicBool::new(false)),
@@ -899,7 +908,7 @@ pub fn start_with_cache(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
             presentation_rx, session_thread, chairman_thread, chairman_navigation_thread,
             chairman_notify_thread, chairman_ack_thread, rejection_rx, presentation_release_rx,
-            secrets,
+            secrets, platform,
         ));
         done_thread.store(true, Ordering::SeqCst);
     });
@@ -1056,6 +1065,7 @@ async fn run_agent(
     mut rejection_rx: tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     mut presentation_release_rx: tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
     secrets: Arc<dyn SecretProtector>,
+    platform: AgentPlatformInfo,
 ) {
     let mut attempt = 0usize;
     let mut busy_streak = 0u32;
@@ -1106,6 +1116,7 @@ async fn run_agent(
             &mut rejection_rx,
             &mut presentation_release_rx,
             secrets.as_ref(),
+            &platform,
         )
         .await;
         trusted = outcome.trusted;
@@ -1294,7 +1305,7 @@ async fn run_agent(
     }
     if signals.cancel.load(Ordering::SeqCst) {
         if let Some(request_id) = pending_request {
-            let _ = cancel_pending_request(&settings, &secret, &request_id).await;
+            let _ = cancel_pending_request(&settings, &secret, &request_id, &platform).await;
         }
     }
     if let Some((state, note)) = final_state {
@@ -1399,10 +1410,15 @@ async fn connect_wss(settings: &AgentSettings) -> Result<AgentWs, Failure> {
 /// Короткая попытка аутентифицированно отменить pending-запрос при ручном
 /// отключении. Ошибка сети не отменяет локальную остановку: Controller всё
 /// равно освободит резерв по TTL.
-async fn cancel_pending_request(settings: &AgentSettings, secret: &str, request_id: &str) -> Result<(), String> {
+async fn cancel_pending_request(
+    settings: &AgentSettings,
+    secret: &str,
+    request_id: &str,
+    platform: &AgentPlatformInfo,
+) -> Result<(), String> {
     let work = async {
         let mut ws = connect_wss(settings).await.map_err(|_| "нет соединения".to_string())?;
-        let text = encode(&AgentToController::Hello(build_hello(settings, false))).map_err(|e| e.to_string())?;
+        let text = encode(&AgentToController::Hello(build_hello(settings, false, platform))).map_err(|e| e.to_string())?;
         ws.send(Message::Text(text.into())).await.map_err(|e| e.to_string())?;
         let ack = ws.next().await.ok_or_else(|| "нет HelloAck".to_string())?.map_err(|e| e.to_string())?;
         match ack {
@@ -1437,7 +1453,11 @@ async fn cancel_pending_request(settings: &AgentSettings, secret: &str, request_
         .map_err(|_| "тайм-аут отмены ожидающего запроса".to_string())?
 }
 
-fn build_hello(settings: &AgentSettings, manual: bool) -> AgentHello {
+fn build_hello(
+    settings: &AgentSettings,
+    manual: bool,
+    platform: &AgentPlatformInfo,
+) -> AgentHello {
     AgentHello {
         agent_id: settings.agent_id.clone(),
         name: if settings.name.trim().is_empty() { "Агент".into() } else { settings.name.clone() },
@@ -1445,9 +1465,9 @@ fn build_hello(settings: &AgentSettings, manual: bool) -> AgentHello {
         app_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: FLEET_PROTOCOL_VERSION,
         arch: std::env::consts::ARCH.into(),
-        os_version: os_version(),
-        primary_screen: primary_screen(),
-        capabilities: capabilities(),
+        os_version: platform.os_version.clone(),
+        primary_screen: platform.primary_screen.clone(),
+        capabilities: platform.capabilities.clone(),
         manual,
     }
 }
@@ -1484,6 +1504,7 @@ async fn run_once(
     rejection_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     presentation_release_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
     secrets: &dyn SecretProtector,
+    platform: &AgentPlatformInfo,
 ) -> RunOutcome {
     session_shared.store(0, Ordering::SeqCst);
     *chairman_authority.lock().unwrap_or_else(|error| error.into_inner()) = None;
@@ -1522,7 +1543,7 @@ async fn run_once(
         note: "защищённое соединение установлено, проверка Controller".into(),
     });
     (wake)();
-    let hello = build_hello(settings, manual);
+    let hello = build_hello(settings, manual, platform);
     if let Err(f) = send_full(&mut ws, &AgentToController::Hello(hello), signals).await {
         return fail(f, trusted);
     }
@@ -1860,7 +1881,7 @@ async fn run_once(
                                     jlog!("[FleetAgent] Лаборатория: команда {command_id} намеренно проигнорирована");
                                     continue;
                                 }
-                                let (status, message) = execute(settings, ev, &command, wake, snapshot);
+                                let (status, message) = execute(settings, ev, &command, wake, snapshot, platform);
                                 let _ = send_split(&mut sink, &AgentToController::CommandResult {
                                     command_id, agent_id: settings.agent_id.clone(), status, message,
                                 }).await;
@@ -2578,6 +2599,7 @@ fn execute(
     command: &FleetCommand,
     wake: &Arc<dyn Fn() + Send + Sync>,
     snapshot: &SharedAgentSnapshot,
+    platform: &AgentPlatformInfo,
 ) -> (CommandOutcome, String) {
     match command {
         FleetCommand::Ping => (CommandOutcome::Ok, format!("pong от {}", settings.agent_id)),
@@ -2593,7 +2615,7 @@ fn execute(
                 settings.name,
                 env!("CARGO_PKG_VERSION"),
                 FLEET_PROTOCOL_VERSION,
-                primary_screen().unwrap_or_else(|| "неизвестен".into())
+                platform.primary_screen.clone().unwrap_or_else(|| "неизвестен".into())
             ),
         ),
     }
@@ -2668,87 +2690,9 @@ async fn send_split(sink: &mut AgentSink, msg: &AgentToController) -> Result<(),
         .map_err(|_| ())
 }
 
-fn capabilities() -> AgentCapabilities {
-    AgentCapabilities {
-        powerpoint: detect_powerpoint(),
-        pdf: true,
-        video: true,
-        image: true,
-        // Поддержка программы объявляется отдельно от фактического наличия PowerPoint.
-        remote_show: true,
-        file_transfer: true,
-        slide_sync: true,
-        slide_animations: true,
-        embedded_media: true,
-        show_return: true,
-        raster_slides: true,
-        raster_show: true,
-        video_show: true,
-        video_seek: true,
-        chairman_control: true,
-        chairman_ack: true,
-        chairman_video: true,
-        resume_transfer: true,
-        absolute_click: true,
-        native_action: true,
-        scene_control: true,
-        remote_show_materials: vec![
-            crate::core::material::MaterialKind::PowerPoint,
-            crate::core::material::MaterialKind::Pdf,
-            crate::core::material::MaterialKind::Image,
-        ],
-    }
-}
-
-/// Безопасная проверка наличия PowerPoint без запуска приложения.
-fn detect_powerpoint() -> Capability {
-    let candidates = [
-        r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE",
-        r"C:\Program Files (x86)\Microsoft Office\root\Office16\POWERPNT.EXE",
-    ];
-    if candidates.iter().any(|p| std::path::Path::new(p).is_file()) {
-        return Capability::Detected;
-    }
-    #[cfg(windows)]
-    {
-        if crate::platform::windows::registry::get(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\POWERPNT.EXE", "").is_some() {
-            return Capability::Detected;
-        }
-    }
-    Capability::Unknown
-}
-
-fn os_version() -> String {
-    #[cfg(windows)]
-    {
-        let name = crate::platform::windows::registry::get(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName").unwrap_or_default();
-        let build = crate::platform::windows::registry::get(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").unwrap_or_default();
-        if !name.is_empty() {
-            return format!("{name} {build}").trim().to_string();
-        }
-    }
-    std::env::consts::OS.into()
-}
-
-fn primary_screen() -> Option<String> {
-    crate::platform::windows::display::list().first().map(|m| m.label(1))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn image_capability_does_not_depend_on_powerpoint() {
-        let current = capabilities();
-        assert!(current.supports_remote_show(crate::core::material::MaterialKind::Image));
-        let without_powerpoint = AgentCapabilities {
-            powerpoint: Capability::Unavailable,
-            ..current
-        };
-        assert!(without_powerpoint.supports_remote_show(crate::core::material::MaterialKind::Image));
-        assert!(!without_powerpoint.supports_remote_show(crate::core::material::MaterialKind::PowerPoint));
-    }
 
     #[test]
     fn incoming_timeout_is_independent_and_bounded() {

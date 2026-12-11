@@ -391,6 +391,7 @@ fn operator_disconnect_kicks_session_and_requires_explicit_reconnect() {
         tx2,
         Arc::new(|| {}),
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Default::default(),
     );
     assert!(wait_agent(&arx2, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
     assert!(matches!(store.authenticated("disconnect-me", SECRET), crate::fleet::trust::AuthCheck::Trusted(_)));
@@ -564,6 +565,7 @@ fn operator_device_name_survives_hello_and_reconnect() {
         tx,
         Arc::new(|| {}),
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Default::default(),
     );
     assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
     assert!(wait_snapshot(&h, 4.0, |s| s.agents.get("named").is_some_and(|r| r.name == "Имя оператора")).is_some());

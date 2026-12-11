@@ -251,6 +251,7 @@ fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Recei
         tx,
         Arc::new(|| {}),
         Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Default::default(),
     );
     (h, rx)
 }
@@ -273,6 +274,7 @@ fn start_agent_cached(
         Arc::new(|| {}),
         Some(cache),
         Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Default::default(),
     );
     (h, rx)
 }

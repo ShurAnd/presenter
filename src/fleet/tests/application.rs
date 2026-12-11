@@ -74,6 +74,7 @@ fn new_secret_save_failure_prevents_enrollment() {
         tx,
         Arc::new(|| {}),
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Default::default(),
     );
     assert!(
         wait_agent(&arx, 6.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Error, ref note } if note.contains("сохранить"))).is_some(),
@@ -101,6 +102,7 @@ fn trusted_agent_with_saved_token_uses_authenticate_after_drop() {
         tx,
         Arc::new(|| {}),
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Default::default(),
     );
     assert!(wait_agent(&arx, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
     assert_eq!(store.enroll_calls(), 0, "доверенный Agent не отправляет EnrollmentRequest");

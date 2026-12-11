@@ -5001,6 +5001,7 @@ impl App {
             tx,
             wake,
             std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            crate::platform::windows::agent::platform_info(),
         ));
         self.fleet.agent.rx = Some(rx);
         self.fleet.agent.state = AgentLinkState::Connecting;

@@ -283,6 +283,7 @@ use super::*;
             events_tx,
             Arc::new(|| {}),
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Default::default(),
         );
         agent.stop();
         let mut show = empty_show();
@@ -345,6 +346,7 @@ use super::*;
             events_tx,
             Arc::new(|| {}),
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Default::default(),
         );
         agent.stop();
         let mut show = empty_show();
@@ -926,6 +928,7 @@ use super::*;
             events,
             Arc::new(|| {}),
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Default::default(),
         );
         agent.stop();
         let mut show = empty_show();
