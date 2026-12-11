@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-use presentator_application::commands::{CommandReply, CommandId as InternalCommandId};
+use presentator_application::commands::{
+    AppCommand, CommandReply, CommandId as InternalCommandId,
+};
 use presentator_application::runtime::{ApplicationHandle, CommandLookup};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +13,7 @@ use crate::error::{from_internal, ApiError, ApiErrorCode, ApiResult};
 use crate::identity::{
     CommandId, OperationId, RuntimeInstanceId, SnapshotRevision,
 };
+use crate::secrets::SecretCommandRequest;
 use crate::version::APPLICATION_API_VERSION;
 
 const REQUEST_HISTORY_CAPACITY: usize = 256;
@@ -202,8 +205,40 @@ impl ApplicationApi {
         if let Some(command_id) = history.expired.get(&request.request_id).copied() {
             return Ok(self.unavailable_receipt(&request.request_id, command_id));
         }
-        history.ensure_capacity(&self.handle)?;
         let command = map_user_command(request.command, self.adapter.as_ref())?;
+        self.submit_mapped(&mut history, request.request_id, fingerprint, command)
+    }
+
+    pub fn submit_secret(&self, request: SecretCommandRequest) -> ApiResult<CommandReceipt> {
+        self.validate(request.api_version, &request.runtime_instance_id)?;
+        validate_request_id(&request.request_id)?;
+        let fingerprint = request.command.fingerprint();
+        let mut history = self.try_requests()?;
+        if let Some(entry) = history.entries.get(&request.request_id) {
+            if entry.fingerprint != fingerprint {
+                return Err(ApiError::invalid(
+                    "request_id уже использован для другой команды",
+                ));
+            }
+            let command_id = entry.command_id;
+            let request_id = request.request_id.clone();
+            return Ok(self.receipt_for(&request_id, command_id));
+        }
+        if let Some(command_id) = history.expired.get(&request.request_id).copied() {
+            return Ok(self.unavailable_receipt(&request.request_id, command_id));
+        }
+        let command = request.command.into_internal();
+        self.submit_mapped(&mut history, request.request_id, fingerprint, command)
+    }
+
+    fn submit_mapped(
+        &self,
+        history: &mut RequestHistory,
+        request_id: String,
+        fingerprint: String,
+        command: AppCommand,
+    ) -> ApiResult<CommandReceipt> {
+        history.ensure_capacity(&self.handle)?;
         let command_id = match self.handle.try_submit(command) {
             Ok(id) => id,
             Err(error) => {
@@ -216,7 +251,7 @@ impl ApplicationApi {
                 return Ok(CommandReceipt {
                     api_version: APPLICATION_API_VERSION,
                     runtime_instance_id: self.runtime_instance_id(),
-                    request_id: request.request_id,
+                    request_id,
                     command_id: None,
                     status,
                     operation: None,
@@ -229,7 +264,7 @@ impl ApplicationApi {
         let receipt = CommandReceipt {
             api_version: APPLICATION_API_VERSION,
             runtime_instance_id: self.runtime_instance_id(),
-            request_id: request.request_id.clone(),
+            request_id: request_id.clone(),
             command_id: Some(CommandId::from_u64(command_id.0)),
             status: CommandStatus::Queued,
             operation: None,
@@ -238,7 +273,7 @@ impl ApplicationApi {
             error: None,
         };
         history.insert(
-            request.request_id,
+            request_id,
             RequestEntry {
                 command_id,
                 fingerprint,

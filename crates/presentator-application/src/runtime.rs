@@ -595,6 +595,10 @@ impl ApplicationHandle {
     /// Попросить runtime завершиться. Никогда не блокирует GUI: stop flag
     /// проверяется циклом, а `Wake` лишь ускоряет пробуждение. Подтверждением
     /// является только `done_flag` после финальной записи.
+    pub fn shutdown_requested(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
     pub fn request_shutdown(&self) {
         if self.done.load(Ordering::SeqCst) {
             return;

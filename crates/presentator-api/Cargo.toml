@@ -6,8 +6,10 @@ edition.workspace = true
 [dependencies]
 presentator-application.workspace = true
 presentator-core.workspace = true
+presentator-diagnostics.workspace = true
 presentator-engine-api.workspace = true
 presentator-fleet.workspace = true
+presentator-storage.workspace = true
 presentator-vinteo.workspace = true
 serde.workspace = true
 serde_json.workspace = true
