@@ -6,9 +6,14 @@
 pub mod commands;
 pub mod error;
 pub mod identity;
+pub mod submission;
 pub mod version;
 
 pub use commands::{map_user_command, UserCommand, UserWorkflowAdapter};
 pub use error::{ApiError, ApiErrorCode, ApiResult};
 pub use identity::*;
+pub use submission::{
+    ApplicationApi, CancelCommandRequest, CancellationReceipt, CancellationStatus, CommandReceipt,
+    CommandRequest, CommandResultRequest, CommandStatus, ShowDispatchDto,
+};
 pub use version::{ApiVersioned, APPLICATION_API_VERSION};

@@ -58,27 +58,54 @@ enum RuntimeInput {
     Wake,
 }
 
-/// Ограниченная история результатов команд. Позволяет после `Pending`
-/// определить фактический результат, не повторяя потенциально выполненную
-/// команду.
+#[derive(Clone, Debug)]
+pub enum CommandLookup {
+    Pending,
+    Ready(CommandReply),
+    Expired,
+    Unknown,
+}
+
+/// Ограниченная история результатов и зарегистрированных queue identities.
+/// Произвольный внешний CommandId не попадает в cancelled set: cancel допустим
+/// только для команды, которая действительно была поставлена этим handle.
 #[derive(Default)]
 struct CommandJournal {
     order: VecDeque<CommandId>,
     replies: BTreeMap<CommandId, CommandReply>,
-    /// Команда ещё не исполнена, но GUI уже отменил намерение (например,
-    /// Close во время Pending Start). Runtime проверяет набор до применения.
+    pending: std::collections::BTreeSet<CommandId>,
+    expired_order: VecDeque<CommandId>,
+    expired: std::collections::BTreeSet<CommandId>,
     cancelled: std::collections::HashSet<CommandId>,
 }
 
 impl CommandJournal {
-    fn record(&mut self, id: CommandId, reply: CommandReply) {
+    fn register(&mut self, id: CommandId) {
+        self.pending.insert(id);
+        self.expired.remove(&id);
+    }
+
+    fn unregister(&mut self, id: CommandId) {
+        self.pending.remove(&id);
         self.cancelled.remove(&id);
+    }
+
+    fn record(&mut self, id: CommandId, reply: CommandReply) {
+        self.unregister(id);
         if self.replies.insert(id, reply).is_none() {
             self.order.push_back(id);
         }
         while self.order.len() > COMMAND_HISTORY_CAPACITY {
             if let Some(oldest) = self.order.pop_front() {
                 self.replies.remove(&oldest);
+                if self.expired.insert(oldest) {
+                    self.expired_order.push_back(oldest);
+                }
+            }
+        }
+        while self.expired_order.len() > COMMAND_HISTORY_CAPACITY {
+            if let Some(oldest) = self.expired_order.pop_front() {
+                self.expired.remove(&oldest);
             }
         }
     }
@@ -87,8 +114,21 @@ impl CommandJournal {
         self.replies.get(&id).cloned()
     }
 
+    fn lookup(&self, id: CommandId) -> CommandLookup {
+        if let Some(reply) = self.get(id) {
+            return CommandLookup::Ready(reply);
+        }
+        if self.pending.contains(&id) {
+            return CommandLookup::Pending;
+        }
+        if self.expired.contains(&id) {
+            return CommandLookup::Expired;
+        }
+        CommandLookup::Unknown
+    }
+
     fn request_cancel(&mut self, id: CommandId) -> bool {
-        if self.replies.contains_key(&id) {
+        if !self.pending.contains(&id) || self.replies.contains_key(&id) {
             return false;
         }
         self.cancelled.insert(id);
@@ -281,12 +321,26 @@ impl ApplicationHandle {
         }
         let id = CommandId(self.next_command.fetch_add(1, Ordering::SeqCst));
         let (reply_tx, reply_rx) = sync_channel(1);
+        self.journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .register(id);
         // Команда пользователя не должна теряться молча. Очередь ограничена;
         // при полном канале честно сообщаем busy, не выдавая команду за принятую.
         match self.tx.try_send(RuntimeInput::Command { id, command, reply: reply_tx }) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => return CommandReply::Rejected(AppError::busy()),
+            Err(TrySendError::Full(_)) => {
+                self.journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .unregister(id);
+                return CommandReply::Rejected(AppError::busy());
+            }
             Err(TrySendError::Disconnected(_)) => {
+                self.journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .unregister(id);
                 return CommandReply::Rejected(AppError::stopped());
             }
         }
@@ -306,6 +360,13 @@ impl ApplicationHandle {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(command)
+    }
+
+    pub fn command_lookup(&self, command: CommandId) -> CommandLookup {
+        self.journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .lookup(command)
     }
 
     /// Отменить ещё не применённую команду. Уже исполненная команда не
@@ -340,12 +401,24 @@ impl ApplicationHandle {
         }
         let id = CommandId(self.next_command.fetch_add(1, Ordering::SeqCst));
         let (reply_tx, _reply_rx) = sync_channel(1);
+        self.journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .register(id);
         match self.tx.try_send(RuntimeInput::Command { id, command, reply: reply_tx }) {
             Ok(()) => Ok(id),
             Err(TrySendError::Full(RuntimeInput::Command { command, .. })) => {
+                self.journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .unregister(id);
                 Err((AppError::busy(), command))
             }
             Err(TrySendError::Disconnected(RuntimeInput::Command { command, .. })) => {
+                self.journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .unregister(id);
                 Err((AppError::stopped(), command))
             }
             Err(TrySendError::Full(RuntimeInput::Wake))
@@ -370,6 +443,10 @@ impl ApplicationHandle {
         }
         let id = CommandId(self.next_command.fetch_add(1, Ordering::SeqCst));
         let (reply_tx, _reply_rx) = sync_channel(1);
+        self.journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .register(id);
         match self.material_tx.try_send(RuntimeInput::Command {
             id,
             command,
@@ -380,9 +457,17 @@ impl ApplicationHandle {
                 Ok(id)
             }
             Err(TrySendError::Full(RuntimeInput::Command { command, .. })) => {
+                self.journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .unregister(id);
                 Err((AppError::busy(), command))
             }
             Err(TrySendError::Disconnected(RuntimeInput::Command { command, .. })) => {
+                self.journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .unregister(id);
                 Err((AppError::stopped(), command))
             }
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
