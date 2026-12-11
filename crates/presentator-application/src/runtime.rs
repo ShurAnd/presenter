@@ -212,6 +212,26 @@ impl ApplicationHandle {
         wake: Arc<dyn Fn() + Send + Sync>,
         dependencies: ApplicationDependencies,
     ) -> Self {
+        Self::start_impl(mode, store_path, wake, dependencies, false)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn test_startup_failure(
+        mode: AppMode,
+        store_path: Option<PathBuf>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        dependencies: ApplicationDependencies,
+    ) -> Self {
+        Self::start_impl(mode, store_path, wake, dependencies, true)
+    }
+
+    fn start_impl(
+        mode: AppMode,
+        store_path: Option<PathBuf>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        dependencies: ApplicationDependencies,
+        fail_thread_spawn: bool,
+    ) -> Self {
         static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         let instance_id = presentator_recovery::now_unix_ms()
             .wrapping_shl(16)
@@ -249,36 +269,41 @@ impl ApplicationHandle {
         let thread_sync_port = sync_port.clone();
         let thread_wake = tx.clone();
         let mut startup_failed = None;
-        let join = match thread::Builder::new()
-            .name("application-runtime".into())
-            .spawn(move || {
-                run_runtime(
-                    instance_id,
-                    mode,
-                    recovery,
-                    fleet,
-                    thread_snapshot,
-                    rx,
-                    material_rx,
-                    event_tx,
-                    effect_tx,
-                    material_effect_tx,
-                    thread_stop,
-                    thread_done,
-                    done_tx,
-                    wake,
-                    thread_journal,
-                    thread_cancelled_effects,
-                    thread_sync_port,
-                    thread_wake,
-                    dependencies,
-                );
-            }) {
-            Ok(join) => Some(join),
-            Err(error) => {
-                presentator_diagnostics::jlog!("[Application] runtime spawn_failed: {error}");
-                startup_failed = Some(error.to_string());
-                None
+        let join = if fail_thread_spawn {
+            startup_failed = Some("диагностический отказ создания runtime thread".into());
+            None
+        } else {
+            match thread::Builder::new()
+                .name("application-runtime".into())
+                .spawn(move || {
+                    run_runtime(
+                        instance_id,
+                        mode,
+                        recovery,
+                        fleet,
+                        thread_snapshot,
+                        rx,
+                        material_rx,
+                        event_tx,
+                        effect_tx,
+                        material_effect_tx,
+                        thread_stop,
+                        thread_done,
+                        done_tx,
+                        wake,
+                        thread_journal,
+                        thread_cancelled_effects,
+                        thread_sync_port,
+                        thread_wake,
+                        dependencies,
+                    );
+                }) {
+                Ok(join) => Some(join),
+                Err(error) => {
+                    presentator_diagnostics::jlog!("[Application] runtime spawn_failed: {error}");
+                    startup_failed = Some(error.to_string());
+                    None
+                }
             }
         };
         if join.is_none() {
@@ -1536,7 +1561,7 @@ fn plan_selected_start(
             .ok_or_else(|| "SHA-256 материала ещё не подтверждён".to_string())?;
         (file, record.kind, record.slide_total(), record.src.clone())
     };
-    if !runtime.sync.snapshot().active || runtime.fleet.handle().is_none() {
+    if !runtime.sync.snapshot().active || !runtime.fleet.snapshot().server_running {
         return Err("Fleet-сервер и синхронизация должны быть запущены".into());
     }
     let show = runtime.show.snapshot();

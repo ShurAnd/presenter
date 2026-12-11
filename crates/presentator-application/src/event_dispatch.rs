@@ -35,17 +35,20 @@ impl Subscriber {
         }
     }
 
-    fn push(&mut self, event: SequencedApplicationEvent) {
-        if let Some(first) = self.gap_first.take() {
-            if self.events.len() < self.capacity {
-                self.events.push_back(SequencedApplicationEvent {
-                    sequence: first,
-                    event: ApplicationEvent::EventGap,
-                });
-            } else {
-                self.gap_first = Some(first);
-            }
+    fn flush_gap(&mut self) {
+        let Some(first) = self.gap_first.take() else { return };
+        if self.events.len() < self.capacity {
+            self.events.push_back(SequencedApplicationEvent {
+                sequence: first,
+                event: ApplicationEvent::EventGap,
+            });
+        } else {
+            self.gap_first = Some(first);
         }
+    }
+
+    fn push(&mut self, event: SequencedApplicationEvent) {
+        self.flush_gap();
         if self.events.len() >= self.capacity {
             self.gap_first.get_or_insert(event.sequence);
             return;
@@ -56,6 +59,7 @@ impl Subscriber {
     fn drain(&mut self, limit: usize) -> Vec<SequencedApplicationEvent> {
         let mut events = Vec::with_capacity(limit.min(self.events.len()));
         while events.len() < limit {
+            self.flush_gap();
             let Some(event) = self.events.pop_front() else { break };
             events.push(event);
         }

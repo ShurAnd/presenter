@@ -90,6 +90,21 @@ pub(crate) fn run() -> eframe::Result {
             return Ok(());
         }
     };
+    // Headless-проверка стабильного Application API поверх того же Runtime.
+    if args.iter().any(|a| a == "--application-api-probe") {
+        match presentator_api::probe::run() {
+            Ok(message) => {
+                jlog!("{message}");
+                println!("{message}");
+            }
+            Err(error) => {
+                jlog!("APPLICATION_API_PROBE FAIL: {error}");
+                eprintln!("APPLICATION_API_PROBE FAIL: {error}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
     // Headless-проверка прикладного runtime без окна и без пользовательского
     // профиля восстановления. Не является штатным режимом работы.
     if args.iter().any(|a| a == "--application-probe") {

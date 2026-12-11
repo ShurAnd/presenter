@@ -3199,6 +3199,7 @@ dependencies = [
  "hayro",
  "image",
  "pdfium-render",
+ "presentator-api",
  "presentator-application",
  "presentator-core",
  "presentator-diagnostics",
@@ -3238,6 +3239,7 @@ dependencies = [
  "presentator-vinteo",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

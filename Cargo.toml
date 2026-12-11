@@ -41,6 +41,7 @@ serde_json = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 quick-xml = "0.41"
 base64 = "0.22"
+sha2 = "0.10"
 getrandom = "0.3"
 reqwest = { version = "0.12", features = ["blocking", "cookies", "multipart", "gzip", "deflate"] }
 
@@ -55,6 +56,7 @@ edition.workspace = true
 stage761-test-driver = []
 
 [dependencies]
+presentator-api.workspace = true
 presentator-application.workspace = true
 presentator-core.workspace = true
 presentator-diagnostics.workspace = true
@@ -85,7 +87,7 @@ zip.workspace = true
 # OOXML: потоковый XML-парсер без DTD/entity expansion и сетевого разрешения entities.
 quick-xml.workspace = true
 raw-window-handle = "0.6"
-sha2 = "0.10"
+sha2.workspace = true
 
 [dev-dependencies]
 presentator-pptx = { workspace = true, features = ["test-fixtures"] }

@@ -286,6 +286,17 @@ impl presentator_storage::ports::FileSafety for ProbeFileSafety {
     }
 }
 
+pub fn probe_dependencies(dir: &std::path::Path) -> super::runtime::ApplicationDependencies {
+    super::runtime::ApplicationDependencies::new(
+        Arc::new(ProbeClock),
+        Arc::new(ProbeAudioPortFactory::default()),
+        Arc::new(ProbeSecretProtector),
+        Arc::new(ProbeFileLockProvider),
+        Arc::new(ProbeConfigFileLockProvider),
+        dir.join("vinteo_settings.json"),
+    )
+}
+
 pub fn run() -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!(
         "presentator-application-probe-{}",
