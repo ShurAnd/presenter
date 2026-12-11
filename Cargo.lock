@@ -3196,12 +3196,12 @@ dependencies = [
  "base64 0.22.1",
  "eframe",
  "futures-util",
- "getrandom 0.3.4",
  "hayro",
  "image",
  "pdfium-render",
  "presentator-core",
  "presentator-diagnostics",
+ "presentator-fleet",
  "presentator-platform-windows",
  "presentator-pptx",
  "presentator-recovery",
@@ -3209,19 +3209,15 @@ dependencies = [
  "presentator-vinteo",
  "quick-xml",
  "raw-window-handle",
- "rcgen",
  "rfd",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
- "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
  "windows",
  "winresource",
- "x509-parser",
  "zip",
 ]
 
@@ -3238,6 +3234,30 @@ name = "presentator-diagnostics"
 version = "3.2.0"
 dependencies = [
  "presentator-core",
+]
+
+[[package]]
+name = "presentator-fleet"
+version = "3.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "getrandom 0.3.4",
+ "presentator-core",
+ "presentator-diagnostics",
+ "presentator-platform-windows",
+ "presentator-storage",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "x509-parser",
+ "zip",
 ]
 
 [[package]]

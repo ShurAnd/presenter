@@ -4,10 +4,10 @@
 //! SHA-256 хеш временного токена. Pending-запросы живут ограниченное время в
 //! памяти Controller и не блокируют доверенные подключения.
 
-use crate::fleet::auth;
-use crate::fleet::enrollment::{now_unix, token_hash};
-use crate::fleet::protocol::AgentCapabilities;
-use crate::jlog;
+use crate::auth;
+use crate::enrollment::{now_unix, token_hash};
+use crate::protocol::AgentCapabilities;
+use presentator_diagnostics::jlog;
 use presentator_core::SecretProtector;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -383,9 +383,9 @@ pub struct SecurityStore {
     path: PathBuf,
     inner: Mutex<Inner>,
     secrets: Arc<dyn SecretProtector>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fail_next_save: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     enroll_calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -534,8 +534,8 @@ impl SecurityStore {
             // загрузки: ошибка записи не должна оставлять скрытое расхождение.
             let text = serde_json::to_string_pretty(&file)
                 .map_err(|e| format!("реестр доверия не сериализован: {e}"))?;
-            let _lock = crate::storage::lockfile::FileLock::acquire(path)?;
-            crate::storage::config::write_atomic(path, &text)
+            let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
+            presentator_storage::config::write_atomic(path, &text)
                 .map_err(|e| format!("не удалось сохранить миграцию реестра: {e}"))?;
             jlog!("[FleetTrust] Удалено аннулированных приглашений при миграции: {removed_revoked}");
         }
@@ -545,9 +545,9 @@ impl SecurityStore {
             path: path.to_path_buf(),
             inner: Mutex::new(Inner { file, pending: Vec::new(), expired_attempts: Vec::new() }),
             secrets,
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             fail_next_save: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             enroll_calls: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
@@ -556,14 +556,14 @@ impl SecurityStore {
     /// восстановлении повреждённой идентичности вместе с новым ControllerId.
     pub fn create_empty(path: &Path, controller_id: &str) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&TrustFile::new(controller_id)).map_err(|e| e.to_string())?;
-        let _lock = crate::storage::lockfile::FileLock::acquire(path)?;
+        let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        crate::storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
+        presentator_storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn new_in_memory(controller_id: &str) -> Arc<Self> {
         Arc::new(Self {
             path: PathBuf::new(),
@@ -578,12 +578,12 @@ impl SecurityStore {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn inject_save_failure(&self) {
         self.fail_next_save.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn enroll_calls(&self) -> usize {
         self.enroll_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -597,7 +597,7 @@ impl SecurityStore {
     }
 
     fn save_locked(&self, inner: &Inner) -> Result<(), String> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if self.fail_next_save.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err("тестовая ошибка сохранения реестра доверия".into());
         }
@@ -605,11 +605,11 @@ impl SecurityStore {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(&inner.file).map_err(|e| e.to_string())?;
-        let _lock = crate::storage::lockfile::FileLock::acquire(&self.path)?;
+        let _lock = presentator_platform_windows::file_lock::FileLock::acquire(&self.path)?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        crate::storage::config::write_atomic(&self.path, &text).map_err(|e| e.to_string())
+        presentator_storage::config::write_atomic(&self.path, &text).map_err(|e| e.to_string())
     }
 
     /// Подготовить, сохранить и только затем опубликовать новое состояние.
@@ -860,7 +860,7 @@ impl SecurityStore {
         manual_policy: bool,
         manual_request: bool,
     ) -> Result<EnrollmentDecision, EnrollmentFailure> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.enroll_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if attempt.agent_id.trim().is_empty() || attempt.secret.len() < 32 || attempt.invite_token.len() < 16 {
             return Err(EnrollmentFailure::BadRequest("некорректные обязательные поля".into()));
@@ -1068,7 +1068,7 @@ impl SecurityStore {
         g.pending.iter().map(PendingDevice::summary).collect()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn authenticated(&self, agent_id: &str, secret: &str) -> AuthCheck {
         let now = now_unix();
         let mut g = self.lock();
@@ -1338,7 +1338,7 @@ impl SecurityStore {
     }
 
     /// Для тестов: добавить доверенное устройство напрямую, без приглашения.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn add_trusted_for_test(&self, agent_id: &str, secret: &str) -> Result<(), String> {
         let now = now_unix();
         let mut g = self.lock();
@@ -1481,7 +1481,7 @@ mod tests {
         assert!(matches!(store.authenticated("agent", &secret), AuthCheck::OperatorDisconnected));
         // Явный Connect снимает состояние и сохраняет прежний секрет.
         assert!(matches!(
-            store.authenticate_proof("agent", "c", &crate::fleet::auth::proof(&secret, "c", "agent", crate::fleet::protocol::FLEET_PROTOCOL_VERSION), crate::fleet::protocol::FLEET_PROTOCOL_VERSION, true),
+            store.authenticate_proof("agent", "c", &crate::auth::proof(&secret, "c", "agent", crate::protocol::FLEET_PROTOCOL_VERSION), crate::protocol::FLEET_PROTOCOL_VERSION, true),
             AuthCheck::Trusted(_)
         ));
         assert!(matches!(store.authenticated("agent", &secret), AuthCheck::Trusted(_)));
@@ -1660,12 +1660,12 @@ mod tests {
             .unwrap();
         let old = "1".repeat(64);
         assert!(store.enroll(attempt("gen", &old, &token), false, false).is_ok());
-        let old_proof = crate::fleet::auth::proof(&old, "c", "gen", crate::fleet::protocol::FLEET_PROTOCOL_VERSION);
+        let old_proof = crate::auth::proof(&old, "c", "gen", crate::protocol::FLEET_PROTOCOL_VERSION);
         let old_check = store.authenticate_proof(
             "gen",
             "c",
             &old_proof,
-            crate::fleet::protocol::FLEET_PROTOCOL_VERSION,
+            crate::protocol::FLEET_PROTOCOL_VERSION,
             false,
         );
         let old_gen = match old_check {
@@ -1683,7 +1683,7 @@ mod tests {
                 "gen",
                 "c",
                 &old_proof,
-                crate::fleet::protocol::FLEET_PROTOCOL_VERSION,
+                crate::protocol::FLEET_PROTOCOL_VERSION,
                 false
             ),
             AuthCheck::InvalidSecret
@@ -1953,16 +1953,16 @@ mod tests {
             .unwrap();
         let secret = "6".repeat(64);
         assert!(store.enroll(attempt("race", &secret, &token), false, false).is_ok());
-        let proof = crate::fleet::auth::proof(&secret, "challenge", "race", crate::fleet::protocol::FLEET_PROTOCOL_VERSION);
+        let proof = crate::auth::proof(&secret, "challenge", "race", crate::protocol::FLEET_PROTOCOL_VERSION);
         assert!(matches!(
-            store.authenticate_proof("race", "challenge", &proof, crate::fleet::protocol::FLEET_PROTOCOL_VERSION, false),
+            store.authenticate_proof("race", "challenge", &proof, crate::protocol::FLEET_PROTOCOL_VERSION, false),
             AuthCheck::Trusted(_)
         ));
         // Между проверкой секрета и регистрацией сессии устройство удалено.
         store.delete_device("race").unwrap();
         assert_eq!(store.session_state("race"), SessionState::Removed);
         assert!(matches!(
-            store.authenticate_proof("race", "challenge", &proof, crate::fleet::protocol::FLEET_PROTOCOL_VERSION, false),
+            store.authenticate_proof("race", "challenge", &proof, crate::protocol::FLEET_PROTOCOL_VERSION, false),
             AuthCheck::Removed
         ));
     }
@@ -1980,11 +1980,11 @@ mod tests {
         ));
         let pending = store.pending();
         let request_id = pending[0].request_id.clone();
-        let bad = crate::fleet::auth::cancel_proof(&"0".repeat(64), &request_id, "cancel-me", crate::fleet::protocol::FLEET_PROTOCOL_VERSION);
-        assert!(store.cancel_pending("cancel-me", &request_id, &bad, crate::fleet::protocol::FLEET_PROTOCOL_VERSION).is_err());
+        let bad = crate::auth::cancel_proof(&"0".repeat(64), &request_id, "cancel-me", crate::protocol::FLEET_PROTOCOL_VERSION);
+        assert!(store.cancel_pending("cancel-me", &request_id, &bad, crate::protocol::FLEET_PROTOCOL_VERSION).is_err());
         assert_eq!(store.pending_count(), 1);
-        let proof = crate::fleet::auth::cancel_proof(&secret, &request_id, "cancel-me", crate::fleet::protocol::FLEET_PROTOCOL_VERSION);
-        store.cancel_pending("cancel-me", &request_id, &proof, crate::fleet::protocol::FLEET_PROTOCOL_VERSION).unwrap();
+        let proof = crate::auth::cancel_proof(&secret, &request_id, "cancel-me", crate::protocol::FLEET_PROTOCOL_VERSION);
+        store.cancel_pending("cancel-me", &request_id, &proof, crate::protocol::FLEET_PROTOCOL_VERSION).unwrap();
         assert_eq!(store.pending_count(), 0);
         assert_eq!(store.invites()[0].used, 0);
         // Место снова доступно.

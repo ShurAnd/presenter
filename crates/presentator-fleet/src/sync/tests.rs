@@ -1,13 +1,22 @@
 use super::*;
-    use crate::fleet::protocol::FileOfferResult;
-    use crate::fleet::transfer::decode_chunk;
+    use crate::protocol::FileOfferResult;
+    use crate::transfer::decode_chunk;
     use sha2::{Digest, Sha256};
     use std::time::Duration;
+
+    fn unique_prefix() -> String {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        format!("{ms}_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 
     pub(crate) fn scratch(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "presentator_sync_{tag}_{}",
-            crate::network::net::unique_prefix()
+            unique_prefix()
         ));
         std::fs::create_dir_all(&p).unwrap();
         p

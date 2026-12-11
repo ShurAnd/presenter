@@ -217,7 +217,7 @@ pub fn save_to(path: &std::path::Path, cfg: &FleetConfig) -> Result<(), String> 
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("не удалось создать папку настроек: {e}"))?;
     }
-    crate::storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
+    presentator_storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
 }
 
 /// Какой раздел общего файла имеет право менять процесс. Один атомарный rename
@@ -234,7 +234,7 @@ pub enum FleetSection {
 /// Старый `fleet_settings.json` с обоими разделами читается и мигрирует
 /// естественным образом; AgentId и DPAPI-blob не теряются.
 pub fn save_section(path: &std::path::Path, cfg: &FleetConfig, section: FleetSection) -> Result<(), String> {
-    let _lock = crate::storage::lockfile::FileLock::acquire(path)?;
+    let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
     let mut disk = load_from(path);
     match section {
         FleetSection::Controller => disk.controller = cfg.controller.clone(),
@@ -264,7 +264,7 @@ pub fn save_section(path: &std::path::Path, cfg: &FleetConfig, section: FleetSec
 /// которые мог изменить GUI. Используется сетевым клиентом при сохранении
 /// нового индивидуального секрета/состояния доверия.
 fn update_agent_file(path: &std::path::Path, f: impl FnOnce(&mut AgentSettings)) -> Result<(), String> {
-    let _lock = crate::storage::lockfile::FileLock::acquire(path)?;
+    let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
     let mut disk = load_from(path);
     f(&mut disk.agent);
     save_to(path, &disk)
@@ -276,7 +276,7 @@ pub fn persist_agent_secret(
     trusted: bool,
     controller_id: &str,
 ) -> Result<(), String> {
-    let _lock = crate::storage::lockfile::FileLock::acquire(path)?;
+    let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
     let mut disk = load_from(path);
     if !disk.agent.controller_id.is_empty() && disk.agent.controller_id != controller_id {
         return Err("сохранённый секрет принадлежит другому ControllerId".into());
@@ -293,7 +293,7 @@ pub fn persist_agent_secret(
 /// Явно записать Agent-раздел вместе с секретом/доверием. Используется только
 /// импортом нового файла и первичной подготовкой профиля.
 pub fn save_agent_with_secrets(path: &std::path::Path, cfg: &FleetConfig) -> Result<(), String> {
-    let _lock = crate::storage::lockfile::FileLock::acquire(path)?;
+    let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
     let mut disk = load_from(path);
     disk.agent = cfg.agent.clone();
     save_to(path, &disk)

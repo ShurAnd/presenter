@@ -3,6 +3,7 @@ members = [
     ".",
     "crates/presentator-core",
     "crates/presentator-diagnostics",
+    "crates/presentator-fleet",
     "crates/presentator-platform-windows",
     "crates/presentator-pptx",
     "crates/presentator-recovery",
@@ -19,6 +20,7 @@ edition = "2021"
 [workspace.dependencies]
 presentator-core = { path = "crates/presentator-core", version = "3.2.0" }
 presentator-diagnostics = { path = "crates/presentator-diagnostics", version = "3.2.0" }
+presentator-fleet = { path = "crates/presentator-fleet", version = "3.2.0" }
 presentator-platform-windows = { path = "crates/presentator-platform-windows", version = "3.2.0" }
 presentator-pptx = { path = "crates/presentator-pptx", version = "3.2.0" }
 presentator-recovery = { path = "crates/presentator-recovery", version = "3.2.0" }
@@ -45,6 +47,7 @@ stage761-test-driver = []
 [dependencies]
 presentator-core.workspace = true
 presentator-diagnostics.workspace = true
+presentator-fleet.workspace = true
 presentator-platform-windows.workspace = true
 presentator-pptx.workspace = true
 presentator-recovery.workspace = true
@@ -59,13 +62,8 @@ rfd = "0.15"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }
 tokio-tungstenite = "0.26"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-x509-parser = "0.18"
-time = { version = "0.3", features = ["std"] }
 base64.workspace = true
 futures-util = "0.3"
-getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }

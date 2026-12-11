@@ -1,0 +1,24 @@
+[package]
+name = "presentator-fleet"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+presentator-core.workspace = true
+presentator-diagnostics.workspace = true
+presentator-platform-windows.workspace = true
+presentator-storage.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }
+tokio-tungstenite = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+x509-parser = "0.18"
+time = { version = "0.3", features = ["std"] }
+base64.workspace = true
+futures-util = "0.3"
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+zip.workspace = true

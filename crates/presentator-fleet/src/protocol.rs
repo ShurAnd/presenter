@@ -5,7 +5,7 @@
 //! Диагностика, передача файлов и типизированный удалённый PowerPoint.
 //! Произвольное выполнение команд и путей запрещено.
 
-use crate::core::material::{DisplayMode, MaterialKind};
+use presentator_core::material::{DisplayMode, MaterialKind};
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола агентов. Не зависит от версии приложения.
@@ -1545,7 +1545,7 @@ mod tests {
 #[cfg(test)]
 mod raster_protocol_tests {
     use super::*;
-    use crate::fleet::raster::{RasterSlideMetadata, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
+    use crate::raster::{RasterSlideMetadata, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 
     #[test]
     fn raster_offer_is_optional_and_capability_defaults_to_false() {

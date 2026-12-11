@@ -118,7 +118,7 @@ use super::*;
         let file = root.join("deck.pptx");
         let data: Vec<u8> = (0..(CHUNK_BYTES * 3 + 777)).map(|i| (i % 197) as u8).collect();
         std::fs::write(&file, &data).unwrap();
-        let sha = crate::fleet::transfer::hex(&Sha256::digest(&data));
+        let sha = crate::transfer::hex(&Sha256::digest(&data));
         let handle = Handle::start(Arc::new(|| {}));
         handle.set_materials(vec![MaterialSource {
             key: "i:1".into(),
@@ -278,7 +278,7 @@ use super::*;
         let file = root.join("deck.pptx");
         let data: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 239) as u8).collect();
         std::fs::write(&file, &data).unwrap();
-        let sha = crate::fleet::transfer::hex(&Sha256::digest(&data));
+        let sha = crate::transfer::hex(&Sha256::digest(&data));
         let handle = Handle::start_with_limits(Arc::new(|| {}), 1, 1);
         handle.set_materials(vec![MaterialSource {
             key: "i:1".into(),
@@ -365,7 +365,7 @@ use super::*;
         let file = root.join("video.mp4");
         let data: Vec<u8> = (0..(CHUNK_BYTES * 2 + 777)).map(|i| (i % 251) as u8).collect();
         std::fs::write(&file, &data).unwrap();
-        let sha = crate::fleet::transfer::hex(&Sha256::digest(&data));
+        let sha = crate::transfer::hex(&Sha256::digest(&data));
         let handle = Handle::start(Arc::new(|| {}));
         handle.set_materials(vec![MaterialSource {
             key: "i:2".into(),
@@ -522,7 +522,7 @@ use super::*;
             },
         });
         wait_ready(&handle, "i:2", 1);
-        assert_eq!(second_file.sha256, crate::fleet::transfer::hex(&Sha256::digest(&b_data)));
+        assert_eq!(second_file.sha256, crate::transfer::hex(&Sha256::digest(&b_data)));
 
         // Повторяем только неудачный A; источник уже доступен.
         handle.retry();
@@ -556,7 +556,7 @@ use super::*;
         let file = root.join("deck.pptx");
         let first = b"first version".to_vec();
         std::fs::write(&file, &first).unwrap();
-        let sha1 = crate::fleet::transfer::hex(&Sha256::digest(&first));
+        let sha1 = crate::transfer::hex(&Sha256::digest(&first));
         let handle = Handle::start(Arc::new(|| {}));
         handle.set_materials(vec![MaterialSource {
             key: "i:1".into(),
@@ -603,7 +603,7 @@ use super::*;
             }
         };
         assert_ne!(new_sha, sha1);
-        assert_eq!(new_sha, crate::fleet::transfer::hex(&Sha256::digest(&second)));
+        assert_eq!(new_sha, crate::transfer::hex(&Sha256::digest(&second)));
         let _ = handle.sender().send(Input::Response {
             agent_id: "agent-test".into(),
             session_id: 7,

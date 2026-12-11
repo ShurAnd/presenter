@@ -29,11 +29,11 @@ pub(crate) const CANCELLED_TTL: Duration = Duration::from_secs(120);
 pub(crate) const CANCELLED_MAX: usize = 128;
 /// Как часто менеджер просыпается для проверки тайм-аутов.
 const TICK: Duration = Duration::from_millis(100);
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static TEST_SEND_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(test)]
-pub(crate) fn test_set_send_delay(ms: u64) {
+#[cfg(any(test, debug_assertions))]
+pub fn test_set_send_delay(ms: u64) {
     TEST_SEND_DELAY_MS.store(ms, Ordering::SeqCst);
 }
 
@@ -445,7 +445,7 @@ pub struct Handle {
 }
 
 impl Handle {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Handle {
         Self::start_with_limits(wake, MAX_ACTIVE_TRANSFERS as u8, 0)
     }
@@ -499,7 +499,7 @@ impl Handle {
             .send(Input::SetMaterialsWithGenerations { materials, generations });
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn set_materials(&self, materials: Vec<MaterialSource>) {
         self.set_materials_with_generations(materials, HashMap::new());
     }
@@ -681,7 +681,7 @@ impl Manager {
                     self.max_parallel = usize::from(max_parallel.clamp(1, MAX_ACTIVE_TRANSFERS as u8));
                     self.bandwidth
                         .set_rate(u64::from(rate_mbit).saturating_mul(1_000_000) / 8);
-                    crate::jlog!(
+                    presentator_diagnostics::jlog!(
                         "[FileSync] LIMITS parallel={} rate_mbit={rate_mbit}",
                         self.max_parallel
                     );
@@ -710,7 +710,7 @@ impl Manager {
             let _ = t.join();
         }
         self.publish(true);
-        crate::jlog!("[FileSync] STOP");
+        presentator_diagnostics::jlog!("[FileSync] STOP");
     }
 
     fn set_materials(
@@ -807,7 +807,7 @@ impl Manager {
         if let Some(state) = agent.raster_files.get_mut(&key) {
             state.state = FileState::Unknown;
         }
-        crate::jlog!(
+        presentator_diagnostics::jlog!(
             "[FileSync] RASTER_RECHECK agent={agent_id} material={material_key} slide={slide} profile={profile} v{export_version}"
         );
         self.publish(true);
@@ -841,7 +841,7 @@ impl Manager {
             }
         }
         for key in removed {
-            crate::jlog!("[FileSync] RASTER_CANCEL key={key}");
+            presentator_diagnostics::jlog!("[FileSync] RASTER_CANCEL key={key}");
         }
         self.publish(true);
     }
@@ -884,7 +884,7 @@ impl Manager {
             return;
         };
         if self.materials[idx].hash_token != done.token {
-            crate::jlog!(
+            presentator_diagnostics::jlog!(
                 "[FileSync] HASH_STALE key={} request_generation={} current_generation={}",
                 done.key,
                 done.generation,
@@ -906,7 +906,7 @@ impl Manager {
                     m.mtime_ms = mtime;
                     m.local_error = None;
                     new_sha = Some(sha.clone());
-                    crate::jlog!("[FileSync] HASH key={} size={} sha={}", m.key, size, &sha[..sha.len().min(12)]);
+                    presentator_diagnostics::jlog!("[FileSync] HASH key={} size={} sha={}", m.key, size, &sha[..sha.len().min(12)]);
                 }
                 Ok(_) => {
                     // Файл менялся во время хеширования — повторим один раз.
@@ -926,7 +926,7 @@ impl Manager {
                     }
                 }
                 Err(e) => {
-                    crate::jlog!("[FileSync] HASH_FAIL key={} reason={e}", m.key);
+                    presentator_diagnostics::jlog!("[FileSync] HASH_FAIL key={} reason={e}", m.key);
                     m.local_error = Some(e);
                     m.sha = None;
                 }
@@ -1044,7 +1044,7 @@ impl Manager {
         if cancel_ack {
             let id = agent.cancelling.as_ref().map(|c| c.transfer_id).unwrap_or(0);
             agent.cancelling = None;
-            crate::jlog!("[FileSync] CANCEL_ACK agent={agent_id} transfer={id}");
+            presentator_diagnostics::jlog!("[FileSync] CANCEL_ACK agent={agent_id} transfer={id}");
             self.publish(true);
             return;
         }
@@ -1069,7 +1069,7 @@ impl Manager {
                     if source_current() {
                         agent.known.insert(sha.clone());
                         record_active_result(agent, key, sha.clone(), raster, FileState::Ready);
-                        crate::jlog!("[FileSync] CACHED agent={agent_id} sha={}", &sha[..sha.len().min(12)]);
+                        presentator_diagnostics::jlog!("[FileSync] CACHED agent={agent_id} sha={}", &sha[..sha.len().min(12)]);
                     } else {
                         stale = Some((key.clone(), sha.clone(), raster.clone()));
                     }
@@ -1123,7 +1123,7 @@ impl Manager {
                 } else if sha256.eq_ignore_ascii_case(&sha) {
                     agent.known.insert(sha.clone());
                     record_active_result(agent, key, sha.clone(), raster, FileState::Ready);
-                    crate::jlog!("[FileSync] READY agent={agent_id} sha={}", &sha[..sha.len().min(12)]);
+                    presentator_diagnostics::jlog!("[FileSync] READY agent={agent_id} sha={}", &sha[..sha.len().min(12)]);
                 } else {
                     record_active_result(
                         agent,
@@ -1137,7 +1137,7 @@ impl Manager {
             TransferResponse::Failed { transfer_id, reason } if transfer_id == tid => {
                 halt_active(active);
                 record_active_result(agent, key, sha.clone(), raster, FileState::Failed(reason.clone()));
-                crate::jlog!("[FileSync] FAILED agent={agent_id} sha={} reason={reason}", &sha[..sha.len().min(12)]);
+                presentator_diagnostics::jlog!("[FileSync] FAILED agent={agent_id} sha={} reason={reason}", &sha[..sha.len().min(12)]);
             }
             _ => {
                 agent.active = Some(active);
@@ -1180,7 +1180,7 @@ impl Manager {
                 a.files.remove(old_sha);
             }
         }
-        crate::jlog!("[FileSync] SOURCE_CHANGED key={key}");
+        presentator_diagnostics::jlog!("[FileSync] SOURCE_CHANGED key={key}");
         self.hash_pending_materials();
         self.publish(true);
     }
@@ -1197,7 +1197,7 @@ impl Manager {
         request_cancel(agent, transfer_id, "ошибка Controller при передаче");
         halt_active(active);
         record_active_result(agent, key, sha, raster, FileState::Failed(reason.into()));
-        crate::jlog!("[FileSync] LOCAL_FAIL agent={agent_id} reason={reason}");
+        presentator_diagnostics::jlog!("[FileSync] LOCAL_FAIL agent={agent_id} reason={reason}");
         self.publish(true);
     }
 
@@ -1239,7 +1239,7 @@ impl Manager {
             }
             self.hash_pending_materials();
         }
-        crate::jlog!("[FileSync] SOURCE_CHANGED key={key}");
+        presentator_diagnostics::jlog!("[FileSync] SOURCE_CHANGED key={key}");
         self.publish(true);
     }
 
@@ -1352,7 +1352,7 @@ impl Manager {
                 continue;
             }
             cancel.reset_sent = true;
-            crate::jlog!(
+            presentator_diagnostics::jlog!(
                 "[FileSync] CANCEL_ACK_TIMEOUT agent={agent_id} transfer={} — сброс сессии",
                 cancel.transfer_id
             );
@@ -1564,7 +1564,7 @@ impl Manager {
             resume_from: 0,
             thread,
         });
-        crate::jlog!(
+        presentator_diagnostics::jlog!(
             "[FileSync] START agent={agent_id} transfer={transfer_id} sha={} raster={}",
             &candidate.sha[..candidate.sha.len().min(12)],
             candidate.raster.is_some()
@@ -1997,7 +1997,7 @@ fn transfer_worker(
             return;
         }
         sent += n as u64;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         {
             let delay = TEST_SEND_DELAY_MS.load(Ordering::SeqCst);
             if delay > 0 {
@@ -2066,7 +2066,7 @@ mod tests;
 #[cfg(test)]
 mod raster_tests {
     use super::*;
-    use crate::fleet::raster::{RasterSlideMetadata, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
+    use crate::raster::{RasterSlideMetadata, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
     use sha2::{Digest, Sha256};
 
     fn task(root: &PathBuf, item: u64, slide: u32, data: &[u8], priority: RasterPriority) -> RasterSource {
@@ -2244,7 +2244,7 @@ mod raster_tests {
 
     #[test]
     fn raster_slide_checked_requires_source_profile_and_export_version() {
-        use crate::fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
+        use crate::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
         let mut slide = HashMap::new();
         slide.insert(3, RasterSlideTransferState::Ready);
         let mut agents = HashMap::new();

@@ -5,8 +5,8 @@
 //! индивидуальных секретов агентов или исполняемых команд. Токен приглашения —
 //! временный bearer-credential, поэтому файл считается чувствительным.
 
-use crate::fleet::tls;
-use crate::fleet::protocol::FLEET_PROTOCOL_VERSION;
+use crate::tls;
+use crate::protocol::FLEET_PROTOCOL_VERSION;
 use presentator_core::SecretProtector;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -61,7 +61,7 @@ pub fn now_unix() -> u64 {
 
 pub fn token_hash(token: &str) -> String {
     use sha2::{Digest, Sha256};
-    crate::fleet::auth::hex(&Sha256::digest(token.as_bytes()))
+    crate::auth::hex(&Sha256::digest(token.as_bytes()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -135,7 +135,7 @@ pub fn write(path: &std::path::Path, file: &EnrollmentFile) -> Result<(), String
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    crate::storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
+    presentator_storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
 }
 
 pub fn validate(file: &EnrollmentFile) -> Result<(), String> {
@@ -270,7 +270,7 @@ pub fn apply_to_agent_settings(
     next.enrollment_token_blob = Some(secrets.protect(&file.enrollment.token)?);
     next.secret_blob = None;
     if next.agent_secret_blob.is_none() {
-        let secret = crate::fleet::auth::generate_secret();
+        let secret = crate::auth::generate_secret();
         next.agent_secret_blob = Some(secrets.protect(&secret)?);
     }
     if next.name.trim().is_empty() {
@@ -283,7 +283,7 @@ pub fn apply_to_agent_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::tls;
+    use crate::tls;
 
     fn sample() -> EnrollmentFile {
         let id = tls::generate("Test Controller", 0).unwrap();
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn applying_file_preserves_agent_id_and_stores_only_dpapi_token() {
         let f = sample();
-        let mut settings = crate::fleet::config::AgentSettings {
+        let mut settings = crate::config::AgentSettings {
             agent_id: "own-agent-id".into(),
             name: "Планшет".into(),
             ..Default::default()
@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn same_controller_new_certificate_preserves_individual_trust() {
         let f = sample();
-        let mut settings = crate::fleet::config::AgentSettings::default();
+        let mut settings = crate::config::AgentSettings::default();
         apply_to_agent_settings(&mut settings, &f, &presentator_platform_windows::DpapiSecretProtector).unwrap();
         settings.trusted = true;
         let secret = settings.agent_secret_blob.clone();
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn failed_apply_does_not_change_working_settings() {
-        let mut settings = crate::fleet::config::AgentSettings {
+        let mut settings = crate::config::AgentSettings {
             server: "old.example".into(),
             port: 15000,
             agent_id: "stable-agent".into(),

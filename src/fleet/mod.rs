@@ -4,29 +4,13 @@
 //! Подключение нескольких Agent, HMAC-авторизация, heartbeat, переподключение,
 //! диагностика, автоматическая передача файлов и удалённый PowerPoint.
 
-pub mod agent;
-pub mod auth;
-pub mod config;
-pub mod controller;
-pub mod enrollment;
+pub use presentator_fleet::*;
+pub use presentator_core::AppMode;
+
 pub mod lab;
-pub mod offline;
-pub mod protocol;
 pub mod recovery;
-pub mod raster;
-pub mod registry;
-pub mod sync;
-pub mod tls;
-pub mod transfer;
-pub mod trust;
 #[cfg(test)]
 mod tests;
-
-pub use agent::{AgentEvent, AgentHandle, AgentLinkState};
-pub use config::{AgentSettings, ControllerSettings, FleetConfig};
-pub use controller::{ControllerHandle, FleetEvent};
-pub use registry::AgentRegistry;
-pub use presentator_core::AppMode;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

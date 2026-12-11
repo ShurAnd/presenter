@@ -5,8 +5,8 @@
 //! из файла подключения: проверяются точный DER, SHA-256 fingerprint, срок
 //! действия и подписи TLS handshake. Незашифрованный WS не поддерживается.
 
-use crate::fleet::auth;
-use crate::jlog;
+use crate::auth;
+use presentator_diagnostics::jlog;
 use presentator_core::SecretProtector;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -246,7 +246,7 @@ pub fn save(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    crate::storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
+    presentator_storage::config::write_atomic(path, &text).map_err(|e| e.to_string())
 }
 
 impl ControllerIdentity {

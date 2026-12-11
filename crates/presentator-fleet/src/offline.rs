@@ -11,7 +11,7 @@ use super::raster::RasterSlideMetadata;
 use super::transfer::{
     self, sha256_file_cancellable, SharedCache, MAX_CACHE_BYTES, MAX_FILE_BYTES,
 };
-use crate::core::material::MaterialKind;
+use presentator_core::material::MaterialKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1481,10 +1481,19 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    fn unique_prefix() -> String {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        format!("{ms}_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
     fn scratch(tag: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "presentator_offline_{tag}_{}",
-            crate::network::net::unique_prefix()
+            unique_prefix()
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
@@ -1683,8 +1692,8 @@ mod tests {
             presentation_sha256: sha_bytes(deck),
             slide: 1,
             total_slides: 1,
-            profile: crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-            export_version: crate::fleet::raster::RASTER_EXPORT_VERSION,
+            profile: crate::raster::RASTER_PROFILE_1920X1080.into(),
+            export_version: crate::raster::RASTER_EXPORT_VERSION,
             width: 1920,
             height: 1080,
             image_sha256: sha_bytes(png),

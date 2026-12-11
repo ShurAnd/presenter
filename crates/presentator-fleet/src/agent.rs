@@ -19,7 +19,7 @@ use super::protocol::{
 use super::raster::{RasterSlideMetadata, RasterSlideQuery};
 use super::transfer::{decode_chunk, verify_object_file, Incoming, PartialCheckpoint, SharedCache};
 use super::tls;
-use crate::jlog;
+use presentator_diagnostics::jlog;
 use presentator_core::SecretProtector;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
@@ -324,7 +324,7 @@ impl AgentHandle {
             .map_err(|_| "сетевой клиент Agent остановлен".to_string())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn chairman_authority(&self) -> Option<ChairmanAuthorityState> {
         self.chairman_update().and_then(|(_, state)| state)
     }
@@ -428,21 +428,21 @@ impl AgentHandle {
     }
 
     /// Дешёвый клонируемый доступ к cache worker для фонового RasterRuntime.
-    pub(crate) fn raster_resolver(&self) -> RasterResolver {
+    pub fn raster_resolver(&self) -> RasterResolver {
         RasterResolver { jobs: self.cache_jobs.clone() }
     }
 }
 
 /// Отдельный от AgentHandle клон-канал: его Drop не останавливает Agent.
 #[derive(Clone)]
-pub(crate) struct RasterResolver {
+pub struct RasterResolver {
     jobs: Option<tokio::sync::mpsc::UnboundedSender<CacheJob>>
 }
 
 impl RasterResolver {
     /// Возвращает проверенный PNG уже удержанным от вытеснения. Вызывающий
     /// обязан снять pin после завершения чтения и декодирования.
-    pub(crate) fn resolve_pinned(
+    pub fn resolve_pinned(
         &self,
         query: RasterSlideQuery,
     ) -> std::sync::mpsc::Receiver<Result<super::transfer::RasterCandidate, String>> {
@@ -471,35 +471,35 @@ fn incoming_idle_expired(last_activity: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_activity) > INCOMING_IDLE_TIMEOUT
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 const TEST_FINISH_MARKER: &str = "__finish_delay__.pptx";
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 const TEST_CACHE_DELAY: Duration = Duration::from_millis(1500);
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static TEST_FINISH_STARTED: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static TEST_VERIFY_STARTED: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static TEST_VERIFY_SHA: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-#[cfg(test)]
-pub(crate) fn test_reset_finish_delay() {
+#[cfg(any(test, debug_assertions))]
+pub fn test_reset_finish_delay() {
     TEST_FINISH_STARTED.store(false, Ordering::SeqCst);
 }
 
-#[cfg(test)]
-pub(crate) fn test_finish_delay_started() -> bool {
+#[cfg(any(test, debug_assertions))]
+pub fn test_finish_delay_started() -> bool {
     TEST_FINISH_STARTED.load(Ordering::SeqCst)
 }
 
-#[cfg(test)]
-pub(crate) fn test_set_verify_delay(sha: Option<String>) {
+#[cfg(any(test, debug_assertions))]
+pub fn test_set_verify_delay(sha: Option<String>) {
     *TEST_VERIFY_SHA.lock().unwrap_or_else(|e| e.into_inner()) = sha;
     TEST_VERIFY_STARTED.store(false, Ordering::SeqCst);
 }
 
-#[cfg(test)]
-pub(crate) fn test_verify_delay_started() -> bool {
+#[cfg(any(test, debug_assertions))]
+pub fn test_verify_delay_started() -> bool {
     TEST_VERIFY_STARTED.load(Ordering::SeqCst)
 }
 
@@ -588,13 +588,13 @@ struct PendingFinish {
     cancelled: bool,
 }
 
-pub(crate) fn presentation_command_session_ok(command_session: u64, current_session: u64) -> bool {
+pub fn presentation_command_session_ok(command_session: u64, current_session: u64) -> bool {
     command_session != 0 && command_session == current_session
 }
 
 /// Оставить только команды текущей сессии, сохранив её идентификатор до момента
 /// принятия AgentShow. Пустая/нулевая сессия не исполняет ничего.
-pub(crate) fn current_presentation_commands(
+pub fn current_presentation_commands(
     commands: Vec<(u64, PresentationCommand)>,
     current_session: u64,
 ) -> Vec<(u64, PresentationCommand)> {
@@ -651,7 +651,7 @@ fn cache_worker(
     while let Some(job) = jobs.blocking_recv() {
         match job {
             CacheJob::Verify { session_id, transfer_id, sha, size, path } => {
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 {
                     let delay = TEST_VERIFY_SHA
                         .lock()
@@ -699,7 +699,7 @@ fn cache_worker(
                 });
             }
             CacheJob::Finish { session_id, transfer_id, name, sha, raster, incoming } => {
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if name == TEST_FINISH_MARKER {
                     TEST_FINISH_STARTED.store(true, Ordering::SeqCst);
                     std::thread::sleep(TEST_CACHE_DELAY);
@@ -1728,7 +1728,7 @@ async fn run_once(
     agent_snapshot_lock(snapshot).show_return = None;
     *pending_request = None;
     if let Some(path) = settings.source_path.as_deref() {
-        if let Err(e) = crate::fleet::config::persist_agent_trusted(path, true) {
+        if let Err(e) = crate::config::persist_agent_trusted(path, true) {
             jlog!("[FleetAgent] Не удалось сохранить состояние Trusted: {e}");
         }
     }
@@ -2549,7 +2549,7 @@ fn session_outcome_none(trusted: bool) -> RunOutcome {
 
 fn mark_untrusted(settings: &AgentSettings) {
     if let Some(path) = settings.source_path.as_deref() {
-        if let Err(e) = crate::fleet::config::persist_agent_trusted(path, false) {
+        if let Err(e) = crate::config::persist_agent_trusted(path, false) {
             jlog!("[FleetAgent] Не удалось сохранить состояние Untrusted: {e}");
         }
     }
@@ -2569,7 +2569,7 @@ fn rotate_secret(
     // Критично: сохранить секрет до отправки EnrollmentRequest. При ошибке
     // Controller не должен узнать новый секрет.
     if let Some(path) = settings.source_path.as_deref() {
-        crate::fleet::config::persist_agent_secret(path, &secret_blob, false, &settings.controller_id)
+        crate::config::persist_agent_secret(path, &secret_blob, false, &settings.controller_id)
             .map_err(|e| format!("не удалось сохранить новый индивидуальный секрет: {e}"))?;
     }
     *secret = new_secret;
@@ -2774,8 +2774,8 @@ mod tests {
             source_path: Some(path.clone()),
             ..Default::default()
         };
-        let cfg = crate::fleet::config::FleetConfig { agent: settings.clone(), ..Default::default() };
-        crate::fleet::config::save_to(&path, &cfg).unwrap();
+        let cfg = crate::config::FleetConfig { agent: settings.clone(), ..Default::default() };
+        crate::config::save_to(&path, &cfg).unwrap();
         let (tx, _rx) = std::sync::mpsc::sync_channel(1);
         tx.try_send(AgentEvent::Activity).unwrap(); // очередь событий заполнена
         let snapshot = Arc::new(std::sync::Mutex::new(AgentSnapshot::default()));
@@ -2789,7 +2789,7 @@ mod tests {
         &snapshot,
         &presentator_platform_windows::DpapiSecretProtector,
     ).unwrap();
-        let disk = crate::fleet::config::load_from(&path);
+        let disk = crate::config::load_from(&path);
         assert!(disk.agent.agent_secret_blob.is_some(), "секрет сохранён до события");
         assert!(!disk.agent.trusted);
         let _ = std::fs::remove_dir_all(&dir);

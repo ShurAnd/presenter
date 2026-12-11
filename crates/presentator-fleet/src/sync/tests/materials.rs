@@ -67,7 +67,7 @@ use super::*;
         let root = scratch("cached_stale");
         let file = root.join("deck.pptx");
         std::fs::write(&file, b"one").unwrap();
-        let old_sha = crate::fleet::transfer::hex(&Sha256::digest(b"one"));
+        let old_sha = crate::transfer::hex(&Sha256::digest(b"one"));
         let handle = Handle::start(Arc::new(|| {}));
         handle.set_materials(vec![MaterialSource {
             key: "i:1".into(),
@@ -91,7 +91,7 @@ use super::*;
             session_id: 7,
             response: TransferResponse::OfferResult { transfer_id: id, result: FileOfferResult::Cached },
         });
-        let new_sha = crate::fleet::transfer::hex(&Sha256::digest(b"version two is longer"));
+        let new_sha = crate::transfer::hex(&Sha256::digest(b"version two is longer"));
         let new_offer = recv_tokio(&mut ctrl_rx, Duration::from_secs(5)).expect("FileOffer v2");
         let (new_id, offered_sha) = match new_offer {
             ControllerToAgent::FileOffer { transfer_id, file, .. } => (transfer_id, file.sha256),

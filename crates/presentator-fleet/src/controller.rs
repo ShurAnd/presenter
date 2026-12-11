@@ -14,8 +14,8 @@ use super::registry::{AgentConnectionState, AgentRecord as Record};
 use super::tls::ControllerIdentity;
 use super::trust::{AuthCheck, EnrollmentAttempt, EnrollmentDecision, EnrollmentFailure, SecurityStore, SessionState};
 use super::ControllerSettings;
-use crate::jlog;
-use crate::core::material::MaterialKind;
+use presentator_diagnostics::jlog;
+use presentator_core::material::MaterialKind;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -674,7 +674,7 @@ impl ControllerHandle {
 
     /// Забрать все готовые подтверждения управляющих операций. Отдельная
     /// очередь не зависит от переполнения `FleetEvent`.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn drain_control_results(&self) -> Vec<ControlResultRecord> {
         self.drain_control_results_limit(usize::MAX)
     }
@@ -775,7 +775,7 @@ impl Drop for ControllerHandle {
 }
 
 /// Запустить сервер. Ошибка привязки порта приходит событием `ServerError`.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub fn start(
     settings: ControllerSettings,
     identity: ControllerIdentity,
@@ -1705,7 +1705,7 @@ async fn run_server(
                                 }
                             );
                             let raster_open =
-                                command.display_mode() == crate::core::material::DisplayMode::Raster;
+                                command.display_mode() == presentator_core::material::DisplayMode::Raster;
                             let open_kind = match &command {
                                 PresentationCommand::Open { file, .. } => Some(MaterialKind::from_name(&file.name)),
                                 _ => None,
@@ -1765,7 +1765,7 @@ async fn run_server(
                             });
                             if rejection.is_some() || !sent {
                                 let error = rejection.unwrap_or_else(|| "очередь команд Agent заполнена".into());
-                                crate::jlog!(
+                                presentator_diagnostics::jlog!(
                                     "[FleetController] PRESENTATION_REJECTED agent={id} session={bound_session} operation={} show={} reason={error}",
                                     command.operation_id(),
                                     command.show_id()
@@ -2772,7 +2772,7 @@ mod tests {
 
     #[test]
     fn snapshot_keeps_shown_b_when_late_idle_a_arrives() {
-        use crate::fleet::protocol::{PresentationPhase, PresentationStatus};
+        use crate::protocol::{PresentationPhase, PresentationStatus};
         let snapshot: SharedSnapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
         let mut record = Record::new("agent-a", "Agent A");
         record.session_id = 7;
@@ -2808,8 +2808,8 @@ mod tests {
 
     #[test]
     fn cancelled_offer_is_dropped_and_next_transfer_proceeds() {
-        use crate::fleet::protocol::FileMeta;
-        use crate::fleet::sync::SessionData;
+        use crate::protocol::FileMeta;
+        use crate::sync::SessionData;
         let t = Instant::now();
         let mut cancelled = CancelledTransfers::default();
         cancelled.mark_at(7, t);
@@ -2825,9 +2825,9 @@ mod tests {
             file: meta,
             raster: None,
         }));
-        let old_chunk = crate::fleet::transfer::encode_chunk(7, 0, b"abc");
+        let old_chunk = crate::transfer::encode_chunk(7, 0, b"abc");
         assert!(cancelled.drops_data(&SessionData::Chunk(old_chunk)));
-        let next_chunk = crate::fleet::transfer::encode_chunk(8, 0, b"abc");
+        let next_chunk = crate::transfer::encode_chunk(8, 0, b"abc");
         assert!(!cancelled.drops_data(&SessionData::Chunk(next_chunk)));
         assert!(cancelled.drops_data(&SessionData::Control(ControllerToAgent::FileFinish {
             transfer_id: 7,
@@ -2836,12 +2836,12 @@ mod tests {
             transfer_id: 8,
         })));
         // Срок и объём служебного состояния ограничены.
-        assert!(cancelled.contains_at(7, t + crate::fleet::sync::CANCELLED_TTL));
-        assert!(!cancelled.contains_at(7, t + crate::fleet::sync::CANCELLED_TTL + Duration::from_millis(1)));
-        for i in 0..(crate::fleet::sync::CANCELLED_MAX + 20) {
+        assert!(cancelled.contains_at(7, t + crate::sync::CANCELLED_TTL));
+        assert!(!cancelled.contains_at(7, t + crate::sync::CANCELLED_TTL + Duration::from_millis(1)));
+        for i in 0..(crate::sync::CANCELLED_MAX + 20) {
             cancelled.mark_at(1000 + i as u64, t);
         }
-        assert!(cancelled.entries.len() <= crate::fleet::sync::CANCELLED_MAX);
+        assert!(cancelled.entries.len() <= crate::sync::CANCELLED_MAX);
     }
 
     #[test]

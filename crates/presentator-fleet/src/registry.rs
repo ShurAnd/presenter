@@ -296,7 +296,7 @@ impl AgentRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::protocol::CommandOutcome;
+    use crate::protocol::CommandOutcome;
 
     fn rec(id: &str, session: u64) -> AgentRecord {
         let mut r = AgentRecord::new(id, id);

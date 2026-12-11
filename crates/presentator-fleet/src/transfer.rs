@@ -6,7 +6,7 @@
 
 use super::protocol::FileMeta;
 use super::raster::{manifest_key, RasterManifest, RasterSlideMetadata, RasterSlideQuery};
-use crate::core::material::MaterialKind;
+use presentator_core::material::MaterialKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -334,7 +334,7 @@ pub struct Cache {
 impl Cache {
     /// Открыть кэш с обычными лимитами (используется тестами и как значения
     /// по умолчанию для профиля без лабораторных ограничений).
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn open(root: &Path) -> Result<Self, String> {
         Self::open_with_limits(root, MAX_CACHE_BYTES, MAX_FILE_BYTES)
     }
@@ -582,7 +582,7 @@ impl Cache {
 
     /// Фактически сохранённое непрерывное смещение пригодной частичной копии.
     /// Не использует metadata.len(): файл заранее расширен до полного размера.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn partial_offset(&self, sha: &str, size: u64) -> Option<u64> {
         let sha = sha.to_ascii_lowercase();
         let (part, sidecar) = partial_paths(&self.incoming, &sha, size);
@@ -724,7 +724,7 @@ impl Cache {
 
     /// Полная проверка готовности (размер + фактический SHA-256). Блокирующая:
     /// только для тестов/диагностики, не для GUI и сетевого потока.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn is_ready(&self, sha: &str, size: u64) -> bool {
         if !self.cached_candidate(sha, size) {
             return false;
@@ -912,7 +912,7 @@ impl Cache {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn begin_resume(
         &mut self,
         sha: &str,
@@ -1298,10 +1298,19 @@ fn free_space(path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
+    fn unique_prefix() -> String {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        format!(
+            "{}_{}",
+            now_unix_ms(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
     pub(crate) fn scratch(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "presentator_cache_{tag}_{}",
-            crate::network::net::unique_prefix()
+            unique_prefix()
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -1988,7 +1997,7 @@ mod tests {
 #[cfg(test)]
 mod raster_cache_tests {
     use super::*;
-    use crate::fleet::raster::{RasterSlideQuery, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
+    use crate::raster::{RasterSlideQuery, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 
     fn metadata(source: &str, slide: u32, total: u32, data: &[u8]) -> RasterSlideMetadata {
         RasterSlideMetadata {

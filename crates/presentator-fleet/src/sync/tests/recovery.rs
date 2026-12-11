@@ -267,7 +267,7 @@ use super::*;
         let root = scratch("refresh_on_connect");
         let file = root.join("deck.pptx");
         std::fs::write(&file, b"version one").unwrap();
-        let old_sha = crate::fleet::transfer::hex(&Sha256::digest(b"version one"));
+        let old_sha = crate::transfer::hex(&Sha256::digest(b"version one"));
         let handle = Handle::start(Arc::new(|| {}));
         handle.set_materials(vec![MaterialSource {
             key: "i:1".into(),
@@ -289,7 +289,7 @@ use super::*;
 
         // Источник изменился без вызова set_materials; подключается новый Agent.
         std::fs::write(&file, b"version two is longer").unwrap();
-        let new_sha = crate::fleet::transfer::hex(&Sha256::digest(b"version two is longer"));
+        let new_sha = crate::transfer::hex(&Sha256::digest(b"version two is longer"));
         let (mut ctrl2, _data2, _cancel2) = agent_online_as(&handle, "agent-2", 2);
 
         let offer_new = recv_tokio(&mut ctrl2, Duration::from_secs(5)).expect("FileOffer v2 agent-2");
