@@ -52,6 +52,12 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   и форматы сохранены. Checks, два Debug probe, Release build/probe PASS; тесты не
   запускались, не-Windows check PENDING. Границы и handoff №8.3 —
   [28_FLEET_AND_RECOVERY_BOUNDARIES.md](28_FLEET_AND_RECOVERY_BOUNDARIES.md).
+- **Пакет №8.3 — технически завершён.** Workspace содержит 12 members и 11 libraries;
+  neutral engine/image/media contracts, Materials и PDF renderer отделены от GUI,
+  Windows adapters расширены. Прикладные владельцы и форматы сохранены. Checks,
+  два Debug probe, Release build/probe PASS; neutral Linux checks PASS, Fleet/Vinteo
+  non-Windows PENDING. Границы и handoff №8.4 —
+  [29_MATERIALS_AND_ENGINE_BOUNDARIES.md](29_MATERIALS_AND_ENGINE_BOUNDARIES.md).
 
 Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
@@ -129,7 +135,7 @@ OOXML и очистки находятся в документе 15. Стары�
 находятся в `../../prototypes/ooxml-controller/`. Инструкция воспроизводимой
 сборки — в его `README.md`.
 
-## Итоги пакетов №5–8.1
+## Итоги пакетов №5–8.3
 
 - [23_PACKAGE5_ACCEPTANCE.md](23_PACKAGE5_ACCEPTANCE.md) — физический checklist
   Controller/Agent/Classic; результат владельца — принято на Controller и двух Agent.
@@ -141,4 +147,8 @@ OOXML и очистки находятся в документе 15. Стары�
   crate boundaries, dependency graph, метрики и конкретный план устранения циклов.
 - [27_PLATFORM_FOUNDATIONS.md](27_PLATFORM_FOUNDATIONS.md) — Storage, Diagnostics,
   Vinteo, Windows adapter, dependency trees, метрики и handoff №8.2.
-- Пакет №8.2, Tauri/React и production OOXML не начаты; требуется отдельное задание.
+- [28_FLEET_AND_RECOVERY_BOUNDARIES.md](28_FLEET_AND_RECOVERY_BOUNDARIES.md) —
+  Fleet/Recovery boundaries и handoff №8.3.
+- [29_MATERIALS_AND_ENGINE_BOUNDARIES.md](29_MATERIALS_AND_ENGINE_BOUNDARIES.md) —
+  Materials, engine contracts, PDF/Windows adapters и handoff №8.4.
+- Пакет №8.4, Tauri/React и production OOXML не начаты; требуется отдельное задание.

@@ -73,8 +73,8 @@ Classic — прежняя локальная функциональность �
 - Rust 2021, Cargo Workspace: корневой binary package и библиотеки
   `presentator-core`, `presentator-pptx`, `presentator-storage`,
   `presentator-diagnostics`, `presentator-vinteo`, `presentator-platform-windows`,
-  `presentator-fleet`, `presentator-recovery`;
-  версия задана в `Cargo.toml`.
+  `presentator-fleet`, `presentator-recovery`, `presentator-engine-api`,
+  `presentator-materials`, `presentator-engines`; версия задана в `Cargo.toml`.
 - eframe/egui — текущий GUI Controller, Agent и Classic.
 - Microsoft PowerPoint COM и Win32 — Native PowerPoint, HWND, фокус, мониторы.
 - PDFium 7881 через `pdfium-render`; Hayro — альтернативный PDF renderer.
@@ -299,6 +299,14 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   сохранены. Checks, два Debug probe, Release build/probe PASS; не-Windows check
   PENDING. Границы, метрики и handoff №8.3:
   `docs/architecture-v2/28_FLEET_AND_RECOVERY_BOUNDARIES.md`.
+- Пакет №8.3 выделил `presentator-engine-api`, `presentator-materials` и
+  `presentator-engines`: Workspace содержит 12 members и 11 libraries. Neutral
+  engine/image/media contracts, cache/decode/snapshot/thumbnail components и
+  PDFium/Hayro renderer отделены от egui; registry/display/PDFium закреплены за
+  Windows adapter. COM/media workers, единственные application owners, форматы и
+  один EXE сохранены. Checks, два Debug probe, Release build/probe PASS; neutral
+  Linux checks PASS, Fleet/Vinteo non-Windows PENDING. Границы и handoff №8.4:
+  `docs/architecture-v2/29_MATERIALS_AND_ENGINE_BOUNDARIES.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

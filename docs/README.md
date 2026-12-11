@@ -81,6 +81,9 @@
   №8.1, Storage/Diagnostics/Vinteo/Windows adapter, метрики и handoff №8.2.
 - [`28_FLEET_AND_RECOVERY_BOUNDARIES.md`](architecture-v2/28_FLEET_AND_RECOVERY_BOUNDARIES.md) —
   пакет №8.2, Fleet/Recovery crates, security/filesystem boundaries, метрики и handoff №8.3.
+- [`29_MATERIALS_AND_ENGINE_BOUNDARIES.md`](architecture-v2/29_MATERIALS_AND_ENGINE_BOUNDARIES.md) —
+  пакет №8.3, neutral engine/image contracts, Materials/PDF и Windows adapters,
+  метрики, кроссплатформенные проверки и handoff №8.4.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

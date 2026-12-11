@@ -6,6 +6,21 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №8.3 — Materials, Engine contracts и Windows adapters
+
+- Workspace расширен до 12 members и 11 libraries: добавлены реально используемые
+  `presentator-engine-api`, `presentator-materials` и `presentator-engines`.
+  PDFium/Hayro renderer, neutral image buffers, preview/thumbnail caches и
+  PowerPoint/Video/Audio contracts отделены от GUI без переписывания движков.
+- Registry/display/PDFium перенесены в Windows adapter; Application освобождён от
+  desktop Raster/Scene imports. COM workers, application owners, Protocol 4,
+  форматы, один EXE и embedded payload сохранены.
+- Workspace/`--locked` checks, отдельные crate checks, два Debug probe, Release
+  build/probe и UI scan PASS. Neutral Linux checks PASS; Fleet/Vinteo non-Windows
+  PENDING по OpenSSL/ring toolchain. Подробности, метрики и handoff №8.4:
+  `docs/architecture-v2/29_MATERIALS_AND_ENGINE_BOUNDARIES.md`. Тесты, Clippy,
+  audit, Fleet Lab и Vinteo smoke не запускались; пакет №8.4 не начат.
+
 ### Пакет №8.2 — Fleet и Recovery boundaries
 
 - Workspace расширен до 9 members и 8 libraries: добавлены реально используемые

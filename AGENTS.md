@@ -109,7 +109,14 @@
   Runtime и прикладные владельцы не перемещены. Checks, два Debug probe, Release
   build/probe PASS; тесты не запускались; не-Windows check PENDING. Границы,
   метрики и handoff №8.3: `docs/architecture-v2/28_FLEET_AND_RECOVERY_BOUNDARIES.md`.
-  Пакет №8.3 не начинать.
+- Пакет №8.3 технически завершён: Workspace содержит 12 members и 11 libraries.
+  `presentator-engine-api` владеет neutral engine/image/media contracts,
+  `presentator-materials` — cache/decode/snapshot/thumbnail components,
+  `presentator-engines` — PDFium/Hayro renderer без egui. Registry/display/PDFium
+  перенесены в Windows adapter; COM/media workers и прикладные владельцы сохранены.
+  Checks, два Debug probe, Release build/probe PASS; neutral Linux checks PASS,
+  Fleet/Vinteo non-Windows PENDING по OpenSSL/ring toolchain. Handoff №8.4:
+  `docs/architecture-v2/29_MATERIALS_AND_ENGINE_BOUNDARIES.md`. Пакет №8.4 не начинать.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
@@ -141,9 +148,9 @@ Classic — локальная функциональность Controller, а �
 - Cargo Workspace содержит корневой binary package `presentator` и libraries
   `presentator-core`/`presentator-pptx`/`presentator-storage`/
   `presentator-diagnostics`/`presentator-vinteo`/`presentator-platform-windows`/
-  `presentator-fleet`/`presentator-recovery`;
-  приложение по-прежнему собирается в один
-  `presentator.exe`. Общий `Cargo.lock` находится в корне.
+  `presentator-fleet`/`presentator-recovery`/`presentator-engine-api`/
+  `presentator-materials`/`presentator-engines`; приложение по-прежнему собирается
+  в один `presentator.exe`. Общий `Cargo.lock` находится в корне.
 - Controller и Agent выбираются через `--mode controller|agent`; `--mode classic`
   остаётся совместимым alias Controller. Переключение возможно внутри процесса
   после подтверждённого освобождения ресурсов.
@@ -173,10 +180,11 @@ Classic — локальная функциональность Controller, а �
 | Группа, навигация, председатель, Restore | `src/application/show_coordinator.rs` |
 | Native PowerPoint, COM, HWND, экспорт | `src/engines/powerpoint/` |
 | Agent application и сцена | `src/ui/agent/` |
-| PDF | `src/engines/pdf/` |
+| PDF renderer | `crates/presentator-engines/src/pdf.rs`, desktop adapter `src/engines/pdf/render.rs` |
+| Neutral engine/image/media contracts | `crates/presentator-engine-api/` |
 | Изображения и Raster runtime | `src/engines/image/`, `src/materials/raster.rs` |
 | Видео и аудио | `src/engines/video/`, `src/engines/audio/` |
-| Preview и миниатюры | `src/materials/` |
+| Preview cache/decode, thumbnails, preparation DTO | `crates/presentator-materials/`, adapters `src/materials/` |
 | Core material DTO, FileMeta, LOCAL_TARGET, AppMode, Timer, safe_name | `crates/presentator-core/`, совместимые re-exports в `src/core/`, `src/fleet/`, `src/application/show_coordinator.rs`, `src/network/net.rs`, `src/ui/common/screen.rs` |
 | PPTX XML-анализ | `crates/presentator-pptx/`, `src/materials/pptx_analysis_app.rs` |
 | Fleet Controller/Agent | `crates/presentator-fleet/src/controller.rs`, `crates/presentator-fleet/src/agent.rs` |
@@ -189,7 +197,7 @@ Classic — локальная функциональность Controller, а �
 | Профили и конфигурация | `crates/presentator-storage/`, `src/storage/`, `crates/presentator-fleet/src/config.rs` |
 | Журнал и диагностика | `crates/presentator-diagnostics/`, `src/diagnostics/` |
 | Vinteo transport/models/worker | `crates/presentator-vinteo/` |
-| Local time, FileLock, ConfigFileLock, DPAPI, file safety | `crates/presentator-platform-windows/` |
+| Local time, FileLock, ConfigFileLock, DPAPI, file safety, display, registry, PDFium bundle | `crates/presentator-platform-windows/` |
 | Прикладной runtime, команды, snapshot, recovery | `src/application/` |
 | Общие GUI-компоненты | `src/ui/common/` |
 | Платформа Windows | `src/platform/windows/`, `src/engines/video/mpv.rs` |

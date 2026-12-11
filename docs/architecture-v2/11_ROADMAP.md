@@ -177,7 +177,15 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   изменены. Checks, два Debug probe, Release build/probe PASS; не-Windows check
   PENDING. Границы, метрики и handoff №8.3:
   [28_FLEET_AND_RECOVERY_BOUNDARIES.md](28_FLEET_AND_RECOVERY_BOUNDARIES.md).
-  Пакет №8.3 не начат.
+- **Статус №8.3:** **ТЕХНИЧЕСКИ ЗАВЕРШЁН.** Созданы реально используемые
+  `presentator-engine-api`, `presentator-materials` и `presentator-engines`;
+  Workspace содержит 12 members и 11 libraries. Neutral engine/image/media
+  contracts, PDFium/Hayro renderer и material caches отделены от GUI; Windows
+  adapters расширены. Прикладные владельцы, COM/media workers и форматы сохранены.
+  Checks, два Debug probe, Release build/probe PASS; neutral Linux checks PASS,
+  Fleet/Vinteo non-Windows PENDING. Границы, метрики и handoff №8.4:
+  [29_MATERIALS_AND_ENGINE_BOUNDARIES.md](29_MATERIALS_AND_ENGINE_BOUNDARIES.md).
+  Пакет №8.4 не начат.
 - **Объём:** SecretProtector, Window/Monitor/Process/Health/FileSafety ports;
   изолировать COM/HWND/DPAPI/MF/Jobs/registry; core без windows crate.
 - **Зависимости:** №7. **Компоненты:** platform-windows, engines, storage, fleet.
