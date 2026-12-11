@@ -3233,7 +3233,6 @@ dependencies = [
  "presentator-diagnostics",
  "presentator-engine-api",
  "presentator-fleet",
- "presentator-materials",
  "presentator-recovery",
  "presentator-storage",
  "presentator-vinteo",

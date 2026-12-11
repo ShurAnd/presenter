@@ -7,7 +7,6 @@ edition.workspace = true
 presentator-core.workspace = true
 presentator-diagnostics.workspace = true
 presentator-engine-api.workspace = true
-presentator-materials.workspace = true
 presentator-fleet.workspace = true
 presentator-recovery.workspace = true
 presentator-storage.workspace = true
