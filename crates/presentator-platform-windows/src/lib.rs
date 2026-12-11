@@ -1,6 +1,7 @@
 mod clock;
 mod config_lock;
 pub mod file_lock;
+pub mod file_safety;
 mod secrets;
 
 pub use clock::{local_time, SystemClock};

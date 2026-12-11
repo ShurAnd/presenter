@@ -453,12 +453,7 @@ pub fn start_server(
 }
 
 pub(crate) fn safe_name(name: &str) -> String {
-    let n: String = name
-        .chars()
-        .map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c })
-        .collect();
-    let n = n.trim().trim_matches('.').to_string();
-    if n.is_empty() { "file".into() } else { n }
+    presentator_core::file_name::safe_name(name)
 }
 
 pub fn unique_prefix() -> String {
