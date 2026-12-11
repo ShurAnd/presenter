@@ -3226,6 +3226,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "presentator-api"
+version = "3.2.0"
+dependencies = [
+ "presentator-application",
+ "presentator-core",
+ "presentator-fleet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "presentator-application"
 version = "3.2.0"
 dependencies = [

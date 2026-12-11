@@ -1,6 +1,7 @@
 [workspace]
 members = [
     ".",
+    "crates/presentator-api",
     "crates/presentator-application",
     "crates/presentator-core",
     "crates/presentator-diagnostics",
@@ -22,6 +23,7 @@ version = "3.2.0"
 edition = "2021"
 
 [workspace.dependencies]
+presentator-api = { path = "crates/presentator-api", version = "3.2.0" }
 presentator-application = { path = "crates/presentator-application", version = "3.2.0" }
 presentator-core = { path = "crates/presentator-core", version = "3.2.0" }
 presentator-diagnostics = { path = "crates/presentator-diagnostics", version = "3.2.0" }

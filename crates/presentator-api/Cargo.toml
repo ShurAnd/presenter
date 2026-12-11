@@ -1,0 +1,11 @@
+[package]
+name = "presentator-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+presentator-application.workspace = true
+presentator-core.workspace = true
+presentator-fleet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
