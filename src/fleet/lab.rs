@@ -443,7 +443,7 @@ pub fn prepare_profile(
     // Не накапливаем служебные приглашения прошлых запусков этого агента.
     security.delete_lab_invites_for_agent(&cfg.agent.agent_id)?;
     let trusted = security.is_trusted(&cfg.agent.agent_id);
-    let has_secret = cfg.agent.agent_secret().is_some();
+    let has_secret = cfg.agent.agent_secret(&presentator_platform_windows::DpapiSecretProtector).is_some();
     let invite_id;
     if trusted && has_secret {
         // Повторный запуск доверенного лабораторного агента: индивидуальный

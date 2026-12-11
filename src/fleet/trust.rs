@@ -8,6 +8,7 @@ use crate::fleet::auth;
 use crate::fleet::enrollment::{now_unix, token_hash};
 use crate::fleet::protocol::AgentCapabilities;
 use crate::jlog;
+use presentator_core::SecretProtector;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -381,6 +382,7 @@ struct Inner {
 pub struct SecurityStore {
     path: PathBuf,
     inner: Mutex<Inner>,
+    secrets: Arc<dyn SecretProtector>,
     #[cfg(test)]
     fail_next_save: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -443,6 +445,7 @@ fn accept_inner(
     pending: PendingDevice,
     invite: &Invite,
     name_override: Option<String>,
+    secrets: &dyn SecretProtector,
 ) -> Result<TrustedSummary, String> {
     let now = now_unix();
     if inner.file.devices.len() >= MAX_TRUSTED
@@ -450,7 +453,7 @@ fn accept_inner(
     {
         return Err("достигнут предел числа доверенных устройств".into());
     }
-    let secret_blob = presentator_platform_windows::protect(&pending.secret)?;
+    let secret_blob = secrets.protect(&pending.secret)?;
     let generation = inner.file.next_generation.saturating_add(1);
     inner.file.next_generation = generation;
     let operator_name = name_override.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
@@ -486,7 +489,11 @@ fn accept_inner(
 }
 
 impl SecurityStore {
-    pub fn load(path: &Path, controller_id: &str) -> Result<Arc<Self>, String> {
+    pub fn load(
+        path: &Path,
+        controller_id: &str,
+        secrets: Arc<dyn SecretProtector>,
+    ) -> Result<Arc<Self>, String> {
         let mut file = if path.exists() {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| format!("реестр доверия недоступен: {e}"))?;
@@ -537,6 +544,7 @@ impl SecurityStore {
         Ok(Arc::new(Self {
             path: path.to_path_buf(),
             inner: Mutex::new(Inner { file, pending: Vec::new(), expired_attempts: Vec::new() }),
+            secrets,
             #[cfg(test)]
             fail_next_save: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -564,6 +572,7 @@ impl SecurityStore {
                 pending: Vec::new(),
                 expired_attempts: Vec::new(),
             }),
+            secrets: Arc::new(presentator_platform_windows::DpapiSecretProtector),
             fail_next_save: std::sync::atomic::AtomicBool::new(false),
             enroll_calls: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -866,7 +875,7 @@ impl SecurityStore {
             if device.blocked {
                 return Err(EnrollmentFailure::Blocked);
             }
-            let stored = presentator_platform_windows::unprotect(&device.secret_blob)
+            let stored = self.secrets.unprotect(&device.secret_blob)
                 .map_err(|_| EnrollmentFailure::BadRequest("секрет устройства недоступен".into()))?;
             if !auth::constant_time_eq(stored.as_bytes(), attempt.secret.as_bytes()) {
                 return Err(EnrollmentFailure::AlreadyRegistered);
@@ -962,7 +971,7 @@ impl SecurityStore {
         }
         // Автоматическое подтверждение допустимого запроса. Политика берётся
         // из текущих настроек Controller, а не из файла/приглашения.
-        accept_inner(&mut next, pending, &invite, None).map_err(EnrollmentFailure::BadRequest)?;
+        accept_inner(&mut next, pending, &invite, None, self.secrets.as_ref()).map_err(EnrollmentFailure::BadRequest)?;
         self.commit_locked(&mut g, next).map_err(EnrollmentFailure::BadRequest)?;
         jlog!("[FleetTrust] Автоматически зарегистрировано устройство {}", attempt.agent_id);
         Ok(EnrollmentDecision::Accepted { already_trusted: false })
@@ -1006,7 +1015,7 @@ impl SecurityStore {
         let mut next = g.clone();
         Self::cleanup_locked(&mut next, now);
         let (pending, invite) = Self::validate_pending_for_approval(now, &next, request_id)?;
-        let summary = accept_inner(&mut next, pending, &invite, name_override)?;
+        let summary = accept_inner(&mut next, pending, &invite, name_override, self.secrets.as_ref())?;
         self.commit_locked(&mut g, next)?;
         Ok(summary)
     }
@@ -1025,7 +1034,7 @@ impl SecurityStore {
         for request_id in request_ids {
             let result = Self::validate_pending_for_approval(now, &next, request_id).and_then(|(pending, invite)| {
                 let name = names.get(request_id).cloned();
-                accept_inner(&mut next, pending, &invite, name)
+                accept_inner(&mut next, pending, &invite, name, self.secrets.as_ref())
             });
             match result {
                 Ok(_) => approved += 1,
@@ -1068,7 +1077,7 @@ impl SecurityStore {
             if device.blocked {
                 return AuthCheck::Blocked;
             }
-            let Ok(stored) = presentator_platform_windows::unprotect(&device.secret_blob) else {
+            let Ok(stored) = self.secrets.unprotect(&device.secret_blob) else {
                 return AuthCheck::InvalidSecret;
             };
             if !auth::constant_time_eq(stored.as_bytes(), secret.as_bytes()) {
@@ -1112,7 +1121,7 @@ impl SecurityStore {
             if device.blocked {
                 return AuthCheck::Blocked;
             }
-            let Ok(stored) = presentator_platform_windows::unprotect(&device.secret_blob) else {
+            let Ok(stored) = self.secrets.unprotect(&device.secret_blob) else {
                 return AuthCheck::InvalidSecret;
             };
             if !auth::verify_proof(&stored, challenge, agent_id, protocol_version, proof) {
@@ -1333,7 +1342,7 @@ impl SecurityStore {
     pub fn add_trusted_for_test(&self, agent_id: &str, secret: &str) -> Result<(), String> {
         let now = now_unix();
         let mut g = self.lock();
-        let secret_blob = presentator_platform_windows::protect(secret)?;
+        let secret_blob = self.secrets.protect(secret)?;
         g.file.devices.retain(|d| d.agent_id != agent_id);
         let controller_id = g.file.controller_id.clone();
         let generation = g.file.next_generation.saturating_add(1);
@@ -1393,7 +1402,11 @@ mod tests {
     fn trust_and_invites_persist_without_plaintext_secret() {
         let dir = temp("persist");
         let path = dir.join("fleet_trust.json");
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         let (inv, token) = store
             .create_invite("Invite", Some(now_unix() + 3600), 2, false, Vec::new(), false)
             .unwrap();
@@ -1403,7 +1416,11 @@ mod tests {
         assert!(!text.contains(&secret), "индивидуальный секрет не хранится открыто");
         assert!(!text.contains(&token), "токен приглашения хранится только как хеш");
         drop(store);
-        let again = SecurityStore::load(&path, "controller-1").unwrap();
+        let again = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         assert_eq!(again.trusted_count(), 1);
         assert!(matches!(again.authenticated("agent-1", &secret), AuthCheck::Trusted(_)));
         assert_eq!(again.invites()[0].id, inv.id);
@@ -1448,7 +1465,11 @@ mod tests {
     fn disconnect_delete_and_reregistration_are_persisted_and_enforced() {
         let dir = temp("delete");
         let path = dir.join("fleet_trust.json");
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         let (inv, token) = store
             .create_invite("Invite", Some(now_unix() + 3600), 1, false, Vec::new(), false)
             .unwrap();
@@ -1482,7 +1503,11 @@ mod tests {
         assert!(matches!(store.authenticated("agent", &new_secret), AuthCheck::Trusted(_)));
         assert!(matches!(store.authenticated("agent", &secret), AuthCheck::InvalidSecret));
 
-        let again = SecurityStore::load(&path, "controller-1").unwrap();
+        let again = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         assert!(matches!(again.authenticated("agent", &new_secret), AuthCheck::Trusted(_)));
         assert_eq!(again.invites()[0].used, 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1535,7 +1560,11 @@ mod tests {
     fn save_failure_does_not_publish_in_memory_changes() {
         let dir = temp("savefail");
         let path = dir.join("fleet_trust.json");
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         store.inject_save_failure();
         assert!(store.create_invite("Invite", None, 1, false, Vec::new(), false).is_err());
         assert!(store.invites().is_empty());
@@ -1571,13 +1600,21 @@ mod tests {
     fn filled_invite_survives_restart_and_frees_after_delete() {
         let dir = temp("filledreload");
         let path = dir.join("fleet_trust.json");
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         let (invite, token) = store
             .create_invite("Filled", None, 1, false, Vec::new(), false)
             .unwrap();
         assert!(store.enroll(attempt("one", &"1".repeat(64), &token), false, false).is_ok());
         drop(store);
-        let again = SecurityStore::load(&path, "controller-1").unwrap();
+        let again = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         let summary = again.invites().into_iter().find(|i| i.id == invite.id).unwrap();
         assert_eq!(again.invite_state(&summary), InviteState::Full);
         again.delete_device("one").unwrap();
@@ -1659,7 +1696,11 @@ mod tests {
         let dir = temp("emptytrust");
         let path = dir.join("fleet_trust.json");
         SecurityStore::create_empty(&path, "controller-1").unwrap();
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         assert_eq!(store.trusted_count(), 0);
         let blocker = dir.join("blocked");
         std::fs::write(&blocker, b"not a directory").unwrap();
@@ -1671,7 +1712,11 @@ mod tests {
     fn agent_name_updates_unless_operator_renamed_then_reset_restores() {
         let dir = temp("names");
         let path = dir.join("fleet_trust.json");
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         let (_, token) = store
             .create_invite("Invite", None, 1, false, Vec::new(), false)
             .unwrap();
@@ -1697,7 +1742,11 @@ mod tests {
 
         // Имя и отсутствие пользовательского переименования сохраняются.
         drop(store);
-        let again = SecurityStore::load(&path, "controller-1").unwrap();
+        let again = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         let summary = again.trusted().into_iter().find(|d| d.agent_id == "named").unwrap();
         assert_eq!(summary.name, "Agent B");
         assert_eq!(summary.agent_name, "Agent B");
@@ -1749,7 +1798,11 @@ mod tests {
     fn revoke_failure_does_not_report_false_success() {
         let dir = temp("revokefail");
         let path = dir.join("fleet_trust.json");
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         let (invite, _) = store
             .create_invite("Invite", None, 1, false, Vec::new(), false)
             .unwrap();
@@ -1763,7 +1816,11 @@ mod tests {
     fn revoked_invites_are_removed_during_load_migration() {
         let dir = temp("revokedmigration");
         let path = dir.join("fleet_trust.json");
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         let (revoked, _) = store
             .create_invite("Revoked", None, 10, false, Vec::new(), false)
             .unwrap();
@@ -1779,7 +1836,11 @@ mod tests {
             }
         }
         std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
-        let loaded = SecurityStore::load(&path, "controller-1").unwrap();
+        let loaded = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         assert!(loaded.invite_exists(&active.id));
         assert!(!loaded.invite_exists(&revoked.id));
         let disk: TrustFile = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2061,7 +2122,11 @@ mod tests {
             capabilities: AgentCapabilities::default(),
         });
         std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
-        let store = SecurityStore::load(&path, "controller-1").unwrap();
+        let store = SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).unwrap();
         assert_eq!(store.trusted_count(), 1, "разблокированное legacy-устройство сохранено");
         assert!(matches!(store.authenticated("legacy-ok", &"a".repeat(64)), AuthCheck::Trusted(_)));
         assert!(matches!(store.authenticated("legacy-blocked", &"a".repeat(64)), AuthCheck::Removed));
@@ -2077,7 +2142,11 @@ mod tests {
         let dir = temp("corrupt");
         let path = dir.join("fleet_trust.json");
         std::fs::write(&path, "{broken").unwrap();
-        assert!(SecurityStore::load(&path, "controller-1").is_err());
+        assert!(SecurityStore::load(
+            &path,
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
         let _ = std::fs::remove_dir_all(&dir);
     }

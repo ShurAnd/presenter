@@ -3196,6 +3196,7 @@ dependencies = [
  "base64 0.22.1",
  "eframe",
  "futures-util",
+ "getrandom 0.3.4",
  "hayro",
  "image",
  "pdfium-render",

@@ -117,8 +117,12 @@ fn old_stage2_fleet_file_connects_to_current_controller() {
     assert_eq!(parsed.format_version, 1);
     assert_eq!(parsed.fleet_protocol_version, 3);
     let mut settings = agent_settings(port, "old-file", "Old file", true);
-    crate::fleet::enrollment::apply_to_agent_settings(&mut settings, &parsed).unwrap();
-    let secret = settings.agent_secret().expect("секрет создан при импорте");
+    crate::fleet::enrollment::apply_to_agent_settings(
+        &mut settings,
+        &parsed,
+        &presentator_platform_windows::DpapiSecretProtector,
+    ).unwrap();
+    let secret = settings.agent_secret(&presentator_platform_windows::DpapiSecretProtector).expect("секрет создан при импорте");
     let (ah, arx) = start_agent(settings, &secret);
     assert!(
         wait_agent(&arx, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some(),

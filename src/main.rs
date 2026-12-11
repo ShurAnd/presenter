@@ -1012,8 +1012,12 @@ impl App {
             cfg.app_mode = mode.as_str().into();
         }
         // Отдельный файл настроек агентов; классический конфиг не затрагивается.
-        let fleet_path = fleet::config::settings_path();
-        let mut fleet_cfg = fleet::config::load_for_profile(&fleet_path, mode == fleet::AppMode::Controller);
+        let fleet_path = fleet::settings_path();
+        let mut fleet_cfg = fleet::config::load_for_profile(
+            &fleet_path,
+            mode == fleet::AppMode::Controller,
+            profile::is_active(),
+        );
         if profile::is_lab() && mode == fleet::AppMode::Controller && fleet_cfg.controller.listen.trim().is_empty() {
             // Лабораторный Controller по умолчанию слушает только loopback.
             // Обычный Controller без --lab этим не затрагивается.
@@ -1330,10 +1334,19 @@ impl App {
                 None => "Presentator Controller".into(),
             };
             let validity_years = app.fleet.controller.cfg.certificate_validity_years;
-            match fleet::tls::load_or_create(&fleet::identity_file(), &display_name, validity_years) {
+            match fleet::tls::load_or_create(
+                &fleet::identity_file(),
+                &display_name,
+                validity_years,
+                &presentator_platform_windows::DpapiSecretProtector,
+            ) {
                 Ok(id) => {
                     let controller_id = id.info.controller_id.clone();
-                    match fleet::trust::SecurityStore::load(&fleet::trust_file(), &controller_id) {
+                    match fleet::trust::SecurityStore::load(
+                        &fleet::trust_file(),
+                        &controller_id,
+                        Arc::new(presentator_platform_windows::DpapiSecretProtector),
+                    ) {
                         Ok(store) => {
                             if app.fleet.controller.cfg.manual_approval.is_none()
                                 && store.has_legacy_manual_invites()
@@ -1346,7 +1359,7 @@ impl App {
                     }
                     app.fleet.controller.identity = Some(id);
                     if app.fleet.controller.export_address.trim().is_empty() {
-                        app.fleet.controller.export_address = fleet::default_export_address();
+                        app.fleet.controller.export_address = fleet::default_export_address(profile::is_lab());
                     }
                 }
                 Err(e) => app.fleet.controller.identity_error = e,

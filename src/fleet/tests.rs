@@ -245,7 +245,13 @@ fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Recei
         settings.trusted = true;
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
-    let h = agent::start(settings, secret.into(), tx, Arc::new(|| {}));
+    let h = agent::start(
+        settings,
+        secret.into(),
+        tx,
+        Arc::new(|| {}),
+        Arc::new(presentator_platform_windows::DpapiSecretProtector),
+    );
     (h, rx)
 }
 
@@ -260,7 +266,14 @@ fn start_agent_cached(
         settings.trusted = true;
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
-    let h = agent::start_with_cache(settings, secret.into(), tx, Arc::new(|| {}), Some(cache));
+    let h = agent::start_with_cache(
+        settings,
+        secret.into(),
+        tx,
+        Arc::new(|| {}),
+        Some(cache),
+        Arc::new(presentator_platform_windows::DpapiSecretProtector),
+    );
     (h, rx)
 }
 

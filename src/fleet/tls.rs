@@ -7,6 +7,7 @@
 
 use crate::fleet::auth;
 use crate::jlog;
+use presentator_core::SecretProtector;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -138,17 +139,22 @@ pub fn certificate_days_left(der: &[u8]) -> Option<i64> {
 
 /// Загрузить идентичность или создать её один раз. Повреждённая идентичность —
 /// ошибка: скрытая замена ключа запрещена.
-pub fn load_or_create(path: &Path, display_name: &str, validity_years: u32) -> Result<ControllerIdentity, String> {
+pub fn load_or_create(
+    path: &Path,
+    display_name: &str,
+    validity_years: u32,
+    secrets: &dyn SecretProtector,
+) -> Result<ControllerIdentity, String> {
     if path.exists() {
-        return load(path);
+        return load(path, secrets);
     }
     let identity = generate(display_name, validity_years)?;
-    save(path, &identity)?;
+    save(path, &identity, secrets)?;
     jlog!("[FleetTLS] Создана постоянная идентичность Controller {}", identity.info.controller_id);
     Ok(identity)
 }
 
-pub fn load(path: &Path) -> Result<ControllerIdentity, String> {
+pub fn load(path: &Path, secrets: &dyn SecretProtector) -> Result<ControllerIdentity, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("идентичность Controller недоступна: {e}. Восстановление только явным действием"))?;
     let file: IdentityFile = serde_json::from_str(&text)
@@ -159,7 +165,7 @@ pub fn load(path: &Path) -> Result<ControllerIdentity, String> {
     let cert_der = B64
         .decode(file.certificate_der_base64.as_bytes())
         .map_err(|_| "сертификат идентичности повреждён".to_string())?;
-    let key_b64 = presentator_platform_windows::unprotect(&file.private_key_blob)
+    let key_b64 = secrets.unprotect(&file.private_key_blob)
         .map_err(|e| format!("приватный ключ Controller не расшифрован: {e}"))?;
     let key_der = B64.decode(key_b64.as_bytes()).map_err(|_| "приватный ключ повреждён".to_string())?;
     let not_after = certificate_not_after(&cert_der)?;
@@ -221,8 +227,12 @@ fn generate_inner(
     Ok(ControllerIdentity { info, key_der })
 }
 
-pub fn save(path: &Path, identity: &ControllerIdentity) -> Result<(), String> {
-    let key_blob = presentator_platform_windows::protect(&B64.encode(&identity.key_der))?;
+pub fn save(
+    path: &Path,
+    identity: &ControllerIdentity,
+    secrets: &dyn SecretProtector,
+) -> Result<(), String> {
+    let key_blob = secrets.protect(&B64.encode(&identity.key_der))?;
     let file = IdentityFile {
         format: IDENTITY_FORMAT.into(),
         format_version: IDENTITY_FORMAT_VERSION,
@@ -353,8 +363,8 @@ mod tests {
     fn identity_is_persistent_and_cert_is_valid() {
         let dir = temp("persist");
         let path = dir.join("identity.json");
-        let a = load_or_create(&path, "Controller", 0).unwrap();
-        let b = load_or_create(&path, "Controller", 0).unwrap();
+        let a = load_or_create(&path, "Controller", 0, &presentator_platform_windows::DpapiSecretProtector).unwrap();
+        let b = load_or_create(&path, "Controller", 0, &presentator_platform_windows::DpapiSecretProtector).unwrap();
         assert_eq!(a.info.controller_id, b.info.controller_id);
         assert_eq!(a.info.fingerprint, b.info.fingerprint);
         assert_eq!(a.info.certificate_der, b.info.certificate_der);
@@ -368,7 +378,7 @@ mod tests {
         let dir = temp("damaged");
         let path = dir.join("identity.json");
         std::fs::write(&path, r#"{"format":"bad"}"#).unwrap();
-        assert!(load_or_create(&path, "Controller", 0).is_err());
+        assert!(load_or_create(&path, "Controller", 0, &presentator_platform_windows::DpapiSecretProtector).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"format":"bad"}"#);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -376,8 +386,8 @@ mod tests {
     #[test]
     fn profiles_get_independent_identities() {
         let dir = temp("independent");
-        let a = load_or_create(&dir.join("a.json"), "A", 0).unwrap();
-        let b = load_or_create(&dir.join("b.json"), "B", 0).unwrap();
+        let a = load_or_create(&dir.join("a.json"), "A", 0, &presentator_platform_windows::DpapiSecretProtector).unwrap();
+        let b = load_or_create(&dir.join("b.json"), "B", 0, &presentator_platform_windows::DpapiSecretProtector).unwrap();
         assert_ne!(a.info.controller_id, b.info.controller_id);
         assert_ne!(a.info.fingerprint, b.info.fingerprint);
         let _ = std::fs::remove_dir_all(&dir);
@@ -421,14 +431,14 @@ mod tests {
         let dir = temp("savefail");
         let path = dir.join("identity.json");
         let good = generate("Good", 0).unwrap();
-        save(&path, &good).unwrap();
+        save(&path, &good, &presentator_platform_windows::DpapiSecretProtector).unwrap();
         let before = std::fs::read(&path).unwrap();
         let blocker = dir.join("blocked");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let other = generate("Other", 1).unwrap();
-        assert!(save(&blocker.join("identity.json"), &other).is_err());
+        assert!(save(&blocker.join("identity.json"), &other, &presentator_platform_windows::DpapiSecretProtector).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert!(load(&path).is_ok());
+        assert!(load(&path, &presentator_platform_windows::DpapiSecretProtector).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

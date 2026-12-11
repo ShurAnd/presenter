@@ -10,27 +10,8 @@ use sha2::{Digest, Sha256};
 /// Случайные байты из системного криптографического источника.
 pub fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
-    #[cfg(windows)]
-    {
-        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-        // Системный генератор Windows; при ошибке — отказ, а не предсказуемый fallback.
-        if unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_err() {
-            panic!("системный генератор случайных чисел недоступен");
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        // На не-Windows (CI) используем std-энтропию времени/адресов; сборка целевая Windows.
-        use std::hash::{Hash, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let mut seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        for b in &mut buf {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            seed.hash(&mut h);
-            (&*buf as *const _ as usize).hash(&mut h);
-            seed = h.finish() as u128;
-            *b = (seed & 0xFF) as u8;
-        }
+    if getrandom::fill(&mut buf).is_err() {
+        panic!("системный генератор случайных чисел недоступен");
     }
     buf
 }

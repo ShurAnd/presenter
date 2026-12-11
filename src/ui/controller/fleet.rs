@@ -3682,7 +3682,11 @@ impl App {
             Ok(())
         };
         // Атомарная запись согласованной пары «сертификат + приватный ключ».
-        if let Err(e) = fleet::tls::save(&identity_path, &identity) {
+        if let Err(e) = fleet::tls::save(
+            &identity_path,
+            &identity,
+            &presentator_platform_windows::DpapiSecretProtector,
+        ) {
             let rolled = rollback(had_identity, had_trust);
             self.fleet.controller.security_message = match rolled {
                 Ok(()) => format!(
@@ -3708,7 +3712,11 @@ impl App {
                 };
                 return;
             }
-            match fleet::trust::SecurityStore::load(&trust_path, &identity.info.controller_id) {
+            match fleet::trust::SecurityStore::load(
+                &trust_path,
+                &identity.info.controller_id,
+                std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            ) {
                 Ok(store) => self.fleet.controller.security = Some(store),
                 Err(e) => {
                     let rolled = rollback(had_identity, had_trust);
@@ -4917,7 +4925,7 @@ impl App {
     // ------------------------------------------------------------ Agent
 
     fn agent_secret(&mut self) -> Option<String> {
-        if let Some(s) = self.fleet.agent.cfg.agent_secret() {
+        if let Some(s) = self.fleet.agent.cfg.agent_secret(&presentator_platform_windows::DpapiSecretProtector) {
             return Some(s);
         }
         if !self.fleet.agent.secret_plain.is_empty() {
@@ -4987,7 +4995,13 @@ impl App {
         let (tx, rx) = std::sync::mpsc::sync_channel(fleet::agent::AGENT_EVENT_QUEUE);
         let c = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
-        self.fleet.agent.handle = Some(fleet::agent::start(self.fleet.agent.cfg.clone(), secret, tx, wake));
+        self.fleet.agent.handle = Some(fleet::agent::start(
+            self.fleet.agent.cfg.clone(),
+            secret,
+            tx,
+            wake,
+            std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        ));
         self.fleet.agent.rx = Some(rx);
         self.fleet.agent.state = AgentLinkState::Connecting;
         self.fleet.agent.note = "подключение…".into();

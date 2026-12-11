@@ -7,6 +7,7 @@
 
 use crate::fleet::tls;
 use crate::fleet::protocol::FLEET_PROTOCOL_VERSION;
+use presentator_core::SecretProtector;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -240,7 +241,11 @@ pub fn is_loopback_address(address: &str) -> bool {
 /// Применить проверенный файл к настройкам Agent. Функция не выполняет
 /// сетевых операций и не меняет AgentId. Временный токен сохраняется только
 /// как DPAPI-blob; при смене Controller старое индивидуальное доверие стирается.
-pub fn apply_to_agent_settings(settings: &mut super::config::AgentSettings, file: &EnrollmentFile) -> Result<(), String> {
+pub fn apply_to_agent_settings(
+    settings: &mut super::config::AgentSettings,
+    file: &EnrollmentFile,
+    secrets: &dyn SecretProtector,
+) -> Result<(), String> {
     validate(file)?;
     // Все изменения готовятся в копии: ошибка DPAPI/импорта не должна менять
     // рабочую конфигурацию Agent.
@@ -262,11 +267,11 @@ pub fn apply_to_agent_settings(settings: &mut super::config::AgentSettings, file
     next.enrollment_id = file.enrollment.id.clone();
     next.enrollment_expires_at = file.enrollment.expires_at;
     next.enrollment_require_approval = file.enrollment.require_approval;
-    next.enrollment_token_blob = Some(presentator_platform_windows::protect(&file.enrollment.token)?);
+    next.enrollment_token_blob = Some(secrets.protect(&file.enrollment.token)?);
     next.secret_blob = None;
     if next.agent_secret_blob.is_none() {
         let secret = crate::fleet::auth::generate_secret();
-        next.agent_secret_blob = Some(presentator_platform_windows::protect(&secret)?);
+        next.agent_secret_blob = Some(secrets.protect(&secret)?);
     }
     if next.name.trim().is_empty() {
         next.name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Агент".into());
@@ -344,17 +349,17 @@ mod tests {
             name: "Планшет".into(),
             ..Default::default()
         };
-        apply_to_agent_settings(&mut settings, &f).unwrap();
+        apply_to_agent_settings(&mut settings, &f, &presentator_platform_windows::DpapiSecretProtector).unwrap();
         assert_eq!(settings.agent_id, "own-agent-id");
         assert_eq!(settings.controller_id, f.controller.id);
         assert_eq!(settings.server, "192.0.2.10");
-        assert!(settings.enrollment_token().is_some());
-        assert!(settings.agent_secret().is_some());
+        assert!(settings.enrollment_token(&presentator_platform_windows::DpapiSecretProtector).is_some());
+        assert!(settings.agent_secret(&presentator_platform_windows::DpapiSecretProtector).is_some());
         assert!(settings.enrollment_token_blob.as_deref().is_some_and(|b| !b.contains(&f.enrollment.token)));
         let secret_before = settings.agent_secret_blob.clone();
         let mut other = f.clone();
         other.controller.id = "other-controller".into();
-        apply_to_agent_settings(&mut settings, &other).unwrap();
+        apply_to_agent_settings(&mut settings, &other, &presentator_platform_windows::DpapiSecretProtector).unwrap();
         assert_ne!(settings.agent_secret_blob, secret_before, "доверие старого Controller не переносится");
         assert_eq!(settings.agent_id, "own-agent-id");
     }
@@ -363,7 +368,7 @@ mod tests {
     fn same_controller_new_certificate_preserves_individual_trust() {
         let f = sample();
         let mut settings = crate::fleet::config::AgentSettings::default();
-        apply_to_agent_settings(&mut settings, &f).unwrap();
+        apply_to_agent_settings(&mut settings, &f, &presentator_platform_windows::DpapiSecretProtector).unwrap();
         settings.trusted = true;
         let secret = settings.agent_secret_blob.clone();
         let other = tls::generate("Same Controller New Cert", 0).unwrap();
@@ -375,7 +380,7 @@ mod tests {
         updated.controller.certificate_sha256 = other.info.fingerprint.clone();
         updated.controller.certificate_not_after = other.info.not_after.clone();
         // ControllerId прежний: это замена сертификата, а не другой Controller.
-        apply_to_agent_settings(&mut settings, &updated).unwrap();
+        apply_to_agent_settings(&mut settings, &updated, &presentator_platform_windows::DpapiSecretProtector).unwrap();
         assert_eq!(settings.agent_secret_blob, secret, "индивидуальный секрет сохранён");
         assert!(settings.trusted, "доверие не уничтожено");
         assert_eq!(settings.certificate_sha256, other.info.fingerprint);
@@ -416,7 +421,7 @@ mod tests {
         };
         let mut bad = sample();
         bad.controller.transport = "ws".into();
-        assert!(apply_to_agent_settings(&mut settings, &bad).is_err());
+        assert!(apply_to_agent_settings(&mut settings, &bad, &presentator_platform_windows::DpapiSecretProtector).is_err());
         assert_eq!(settings.server, "old.example");
         assert_eq!(settings.port, 15000);
         assert_eq!(settings.controller_id, "old-controller");

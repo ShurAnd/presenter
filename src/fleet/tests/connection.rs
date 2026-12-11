@@ -385,7 +385,13 @@ fn operator_disconnect_kicks_session_and_requires_explicit_reconnect() {
     );
     // Доверие сохранено; явный Connect использует прежний секрет без регистрации.
     let (tx2, arx2) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
-    let ah2 = agent::start(settings, SECRET.into(), tx2, Arc::new(|| {}));
+    let ah2 = agent::start(
+        settings,
+        SECRET.into(),
+        tx2,
+        Arc::new(|| {}),
+        std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+    );
     assert!(wait_agent(&arx2, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
     assert!(matches!(store.authenticated("disconnect-me", SECRET), crate::fleet::trust::AuthCheck::Trusted(_)));
     ah.stop();
@@ -552,7 +558,13 @@ fn operator_device_name_survives_hello_and_reconnect() {
     let mut settings = settings;
     settings.trusted = true;
     let (tx, arx2) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
-    let ah2 = agent::start(settings, secret, tx, Arc::new(|| {}));
+    let ah2 = agent::start(
+        settings,
+        secret,
+        tx,
+        Arc::new(|| {}),
+        std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+    );
     assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
     assert!(wait_snapshot(&h, 4.0, |s| s.agents.get("named").is_some_and(|r| r.name == "Имя оператора")).is_some());
     ah2.stop();

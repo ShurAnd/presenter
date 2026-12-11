@@ -5,6 +5,7 @@
 
 use super::auth;
 use super::protocol::DEFAULT_PORT;
+use presentator_core::SecretProtector;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -141,14 +142,14 @@ impl AgentSettings {
         base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).ok()
     }
 
-    pub fn agent_secret(&self) -> Option<String> {
+    pub fn agent_secret(&self, secrets: &dyn SecretProtector) -> Option<String> {
         let blob = self.agent_secret_blob.as_deref()?;
-        presentator_platform_windows::unprotect(blob).ok()
+        secrets.unprotect(blob).ok()
     }
 
-    pub fn enrollment_token(&self) -> Option<String> {
+    pub fn enrollment_token(&self, secrets: &dyn SecretProtector) -> Option<String> {
         let blob = self.enrollment_token_blob.as_deref()?;
-        presentator_platform_windows::unprotect(blob).ok()
+        secrets.unprotect(blob).ok()
     }
 
     /// Готов ли профиль к WSS-подключению (есть закреплённый сертификат).
@@ -201,13 +202,6 @@ impl FleetConfig {
         self.agent.migrate_trust();
         self
     }
-}
-
-pub fn settings_path() -> PathBuf {
-    crate::config_path()
-        .parent()
-        .map(|p| p.join("fleet_settings.json"))
-        .unwrap_or_else(|| crate::app_dir().join("fleet_settings.json"))
 }
 
 pub fn load_from(path: &std::path::Path) -> FleetConfig {
@@ -312,10 +306,14 @@ pub fn persist_agent_trusted(path: &std::path::Path, trusted: bool) -> Result<()
 /// Настройки лабораторного профиля при первом создании: Controller слушает
 /// только loopback, Agent подключается к loopback. Уже существующие настройки
 /// (в том числе рабочего профиля) никогда не переписываются.
-pub fn load_for_profile(path: &std::path::Path, controller_mode: bool) -> FleetConfig {
+pub fn load_for_profile(
+    path: &std::path::Path,
+    controller_mode: bool,
+    isolated_profile: bool,
+) -> FleetConfig {
     let existed = path.exists();
     let mut cfg = load_from(path);
-    if !existed && crate::storage::profile::is_active() {
+    if !existed && isolated_profile {
         if controller_mode {
             cfg.agent.server = "127.0.0.1".into();
             cfg.controller.listen = "127.0.0.1".into();

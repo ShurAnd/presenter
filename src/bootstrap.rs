@@ -18,7 +18,7 @@ pub(crate) fn load_main_config() -> Config {
 
 /// Заголовок окна Agent: имя и профиль видны в панели задач.
 pub(crate) fn agent_window_title() -> String {
-    let cfg = fleet::config::load_from(&fleet::config::settings_path());
+    let cfg = fleet::config::load_from(&fleet::settings_path());
     let name = if cfg.agent.name.trim().is_empty() { "Агент".to_string() } else { cfg.agent.name };
     match profile::name() {
         Some(p) => format!("Presentator Agent — {name} [{p}]"),

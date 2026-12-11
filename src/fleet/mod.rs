@@ -236,7 +236,7 @@ impl FleetState {
         self.cfg.agent = self.agent.cfg.clone();
         let res = match &self.cfg_path {
             Some(p) => config::save_agent_with_secrets(p, &self.cfg),
-            None => config::save_agent_with_secrets(&config::settings_path(), &self.cfg),
+            None => config::save_agent_with_secrets(&settings_path(), &self.cfg),
         };
         if let Err(e) = &res {
             self.agent.status = format!("настройки не сохранены: {e}");
@@ -259,7 +259,7 @@ impl FleetState {
         }
         let res = match &self.cfg_path {
             Some(p) => config::save_section(p, &self.cfg, section),
-            None => config::save_section(&config::settings_path(), &self.cfg, section),
+            None => config::save_section(&settings_path(), &self.cfg, section),
         };
         if let Err(e) = &res {
             self.controller.status = format!("настройки не сохранены: {e}");
@@ -278,8 +278,8 @@ impl Default for FleetState {
 /// Адрес для файла подключения: loopback для лаборатории, иначе первичный
 /// локальный IPv4, который можно изменить вручную. VPN/виртуальные адаптеры
 /// оператор видит и корректирует сам.
-pub fn default_export_address() -> String {
-    if crate::storage::profile::is_lab() {
+pub fn default_export_address(lab_mode: bool) -> String {
+    if lab_mode {
         return "127.0.0.1".into();
     }
     let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else { return String::new() };
@@ -292,12 +292,16 @@ pub fn default_export_address() -> String {
     String::new()
 }
 
+pub fn settings_path() -> PathBuf {
+    crate::storage::profile::paths().fleet_settings()
+}
+
 pub fn identity_file() -> PathBuf {
-    crate::storage::profile::data_dir().join("fleet_identity.json")
+    crate::storage::profile::paths().fleet_identity()
 }
 
 pub fn trust_file() -> PathBuf {
-    crate::storage::profile::data_dir().join("fleet_trust.json")
+    crate::storage::profile::paths().fleet_trust()
 }
 
 /// Путь резервной копии рядом с исходным файлом: `<name>.bak`.

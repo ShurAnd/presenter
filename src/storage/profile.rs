@@ -11,7 +11,8 @@ use std::sync::OnceLock;
 
 pub(crate) use presentator_storage::profile::{
     check_case_collision, dir_for, instance_lock_path, lab_agent_display_name,
-    lab_agent_profile_name, parse_args, paths_for, validate_name, CliOptions, PROFILES_DIR,
+    lab_agent_profile_name, parse_args, paths_for, validate_name, CliOptions, ProfilePaths,
+    PROFILES_DIR,
 };
 #[cfg(test)]
 pub(crate) use presentator_storage::profile::MAX_PROFILE_NAME;
@@ -35,6 +36,10 @@ pub(crate) fn base_root() -> PathBuf {
 /// Каталог данных текущего экземпляра (профиля или прежний общий).
 pub(crate) fn data_dir() -> PathBuf {
     STATE.get().map(|s| s.dir.clone()).unwrap_or_else(base_root)
+}
+
+pub(crate) fn paths() -> ProfilePaths {
+    ProfilePaths { dir: data_dir() }
 }
 
 pub(crate) fn name() -> Option<&'static str> {

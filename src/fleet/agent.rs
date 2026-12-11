@@ -20,6 +20,7 @@ use super::raster::{RasterSlideMetadata, RasterSlideQuery};
 use super::transfer::{decode_chunk, verify_object_file, Incoming, PartialCheckpoint, SharedCache};
 use super::tls;
 use crate::jlog;
+use presentator_core::SecretProtector;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -809,8 +810,14 @@ fn cache_worker(
 
 /// Явное подключение агента. Постоянного автозапуска при старте программы нет;
 /// `--auto-connect` включает его только для явно лабораторного экземпляра.
-pub fn start(settings: AgentSettings, secret: String, ev: SyncSender<AgentEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> AgentHandle {
-    start_with_cache(settings, secret, ev, wake, None)
+pub fn start(
+    settings: AgentSettings,
+    secret: String,
+    ev: SyncSender<AgentEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    secrets: Arc<dyn SecretProtector>,
+) -> AgentHandle {
+    start_with_cache(settings, secret, ev, wake, None, secrets)
 }
 
 /// Запуск Agent с локальным кэшем файлов (этап 3).
@@ -820,6 +827,7 @@ pub fn start_with_cache(
     ev: SyncSender<AgentEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     cache: Option<SharedCache>,
+    secrets: Arc<dyn SecretProtector>,
 ) -> AgentHandle {
     let signals = Signals {
         cancel: Arc::new(AtomicBool::new(false)),
@@ -891,6 +899,7 @@ pub fn start_with_cache(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
             presentation_rx, session_thread, chairman_thread, chairman_navigation_thread,
             chairman_notify_thread, chairman_ack_thread, rejection_rx, presentation_release_rx,
+            secrets,
         ));
         done_thread.store(true, Ordering::SeqCst);
     });
@@ -1046,6 +1055,7 @@ async fn run_agent(
     chairman_ack_enabled: Arc<AtomicBool>,
     mut rejection_rx: tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     mut presentation_release_rx: tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
+    secrets: Arc<dyn SecretProtector>,
 ) {
     let mut attempt = 0usize;
     let mut busy_streak = 0u32;
@@ -1095,6 +1105,7 @@ async fn run_agent(
             &chairman_ack_enabled,
             &mut rejection_rx,
             &mut presentation_release_rx,
+            secrets.as_ref(),
         )
         .await;
         trusted = outcome.trusted;
@@ -1156,7 +1167,7 @@ async fn run_agent(
             }
             Some(Failure::DeviceRemoved(reason)) => {
                 mark_untrusted(&settings);
-                if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot) {
+                if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot, secrets.as_ref()) {
                     emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
                         state: AgentLinkState::Error,
                         note: e,
@@ -1187,7 +1198,7 @@ async fn run_agent(
                 }
                 super::protocol::DisconnectReason::DeviceRemoved => {
                     mark_untrusted(&settings);
-                    if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot) {
+                    if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot, secrets.as_ref()) {
                         emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
                             state: AgentLinkState::Error,
                             note: e,
@@ -1472,6 +1483,7 @@ async fn run_once(
     chairman_ack_enabled: &Arc<AtomicBool>,
     rejection_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     presentation_release_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
+    secrets: &dyn SecretProtector,
 ) -> RunOutcome {
     session_shared.store(0, Ordering::SeqCst);
     *chairman_authority.lock().unwrap_or_else(|error| error.into_inner()) = None;
@@ -1531,7 +1543,7 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
     };
 
-    let token = settings.enrollment_token();
+    let token = settings.enrollment_token(secrets);
     let had_token = token.is_some();
     emit_agent_event(snapshot, ev, wake, AgentEvent::State {
         state: AgentLinkState::Connecting,
@@ -1602,7 +1614,7 @@ async fn run_once(
                 Some(AuthRejectCode::DeviceRemoved) => {
                     if manual && had_token {
                         mark_untrusted(settings);
-                        match rotate_secret(settings, secret, ev, wake, snapshot) {
+                        match rotate_secret(settings, secret, ev, wake, snapshot, secrets) {
                             Ok(()) => RunOutcome {
                                 connected: false,
                                 manual_stop: false,
@@ -2528,9 +2540,10 @@ fn rotate_secret(
     ev: &SyncSender<AgentEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     snapshot: &SharedAgentSnapshot,
+    secrets: &dyn SecretProtector,
 ) -> Result<(), String> {
     let new_secret = auth::generate_secret();
-    let secret_blob = presentator_platform_windows::protect(&new_secret)
+    let secret_blob = secrets.protect(&new_secret)
         .map_err(|e| format!("не удалось защитить новый индивидуальный секрет: {e}"))?;
     // Критично: сохранить секрет до отправки EnrollmentRequest. При ошибке
     // Controller не должен узнать новый секрет.
@@ -2824,7 +2837,14 @@ mod tests {
         let snapshot = Arc::new(std::sync::Mutex::new(AgentSnapshot::default()));
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let mut secret = "old".repeat(16);
-        rotate_secret(&settings, &mut secret, &tx, &wake, &snapshot).unwrap();
+        rotate_secret(
+        &settings,
+        &mut secret,
+        &tx,
+        &wake,
+        &snapshot,
+        &presentator_platform_windows::DpapiSecretProtector,
+    ).unwrap();
         let disk = crate::fleet::config::load_from(&path);
         assert!(disk.agent.agent_secret_blob.is_some(), "секрет сохранён до события");
         assert!(!disk.agent.trusted);

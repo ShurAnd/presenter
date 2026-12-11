@@ -159,6 +159,15 @@ impl ProfilePaths {
     pub fn fleet_settings(&self) -> PathBuf {
         self.dir.join("fleet_settings.json")
     }
+    pub fn fleet_identity(&self) -> PathBuf {
+        self.dir.join("fleet_identity.json")
+    }
+    pub fn fleet_trust(&self) -> PathBuf {
+        self.dir.join("fleet_trust.json")
+    }
+    pub fn recovery_state(&self) -> PathBuf {
+        self.dir.join("fleet_active_show.json")
+    }
     pub fn app_settings(&self) -> PathBuf {
         self.dir.join(CONFIG_FILE)
     }

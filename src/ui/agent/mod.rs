@@ -69,8 +69,8 @@ impl AgentApp {
         let dark = load_main_config().dark;
         apply_titlebar(main_hwnd, dark);
         theme::configure(ctx, dark);
-        let path = fleet::config::settings_path();
-        let mut cfg = fleet::config::load_for_profile(&path, false);
+        let path = fleet::settings_path();
+        let mut cfg = fleet::config::load_for_profile(&path, false, crate::storage::profile::is_active());
         if cfg.ensure_agent_id() {
             let _ = fleet::config::save_section(&path, &cfg, fleet::config::FleetSection::Agent);
         }
@@ -614,7 +614,7 @@ impl AgentApp {
         // сначала подхватываем значение с диска, чтобы не сгенерировать
         // секрет поверх уже сохранённого сетью.
         self.refresh_agent_secret_from_disk();
-        if let Some(secret) = self.fleet.agent.cfg.agent_secret() {
+        if let Some(secret) = self.fleet.agent.cfg.agent_secret(&presentator_platform_windows::DpapiSecretProtector) {
             return Some(secret);
         }
         let secret = fleet::auth::generate_secret();
@@ -681,7 +681,12 @@ impl AgentApp {
         let c = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
         self.fleet.agent.handle = Some(fleet::agent::start_with_cache(
-            self.fleet.agent.cfg.clone(), secret, tx, wake, self.cache.clone(),
+            self.fleet.agent.cfg.clone(),
+            secret,
+            tx,
+            wake,
+            self.cache.clone(),
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
         ));
         self.fleet.agent.rx = Some(rx);
         self.fleet.agent.state = AgentLinkState::Connecting;
@@ -760,7 +765,11 @@ impl AgentApp {
             self.disconnect_connection(true);
         }
         let previous = self.fleet.agent.cfg.clone();
-        if let Err(e) = fleet::enrollment::apply_to_agent_settings(&mut self.fleet.agent.cfg, &file) {
+        if let Err(e) = fleet::enrollment::apply_to_agent_settings(
+            &mut self.fleet.agent.cfg,
+            &file,
+            &presentator_platform_windows::DpapiSecretProtector,
+        ) {
             self.fleet.agent.status = format!("настройки не применены: {e}");
             return false;
         }

@@ -39,7 +39,7 @@ fn deleted_agent_persists_new_secret_before_reregistration() {
     assert_ne!(disk.agent.agent_secret_blob, old_blob, "на диске новый секрет");
     assert!(!disk.agent.trusted);
     assert!(disk.agent.enrollment_token_blob.is_some(), "приглашение сохранено");
-    let new_secret = disk.agent.agent_secret().unwrap();
+    let new_secret = disk.agent.agent_secret(&presentator_platform_windows::DpapiSecretProtector).unwrap();
     // Ручной Connect с диском (GUI-событие не участвует) завершает регистрацию.
     let (ah2, arx2) = start_agent(disk.agent.clone(), &new_secret);
     assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
@@ -68,7 +68,13 @@ fn new_secret_save_failure_prevents_enrollment() {
     settings.enrollment_token_blob = Some(presentator_platform_windows::protect(&"t".repeat(64)).unwrap());
     settings.source_path = Some(blocker.join("fleet_settings.json"));
     let (tx, arx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
-    let ah = agent::start(settings, SECRET.into(), tx, Arc::new(|| {}));
+    let ah = agent::start(
+        settings,
+        SECRET.into(),
+        tx,
+        Arc::new(|| {}),
+        std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+    );
     assert!(
         wait_agent(&arx, 6.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Error, ref note } if note.contains("сохранить"))).is_some(),
         "ошибка сохранения нового секрета показана"
@@ -89,7 +95,13 @@ fn trusted_agent_with_saved_token_uses_authenticate_after_drop() {
     settings.trusted = true;
     settings.enrollment_token_blob = Some(presentator_platform_windows::protect(&"t".repeat(64)).unwrap());
     let (tx, arx) = std::sync::mpsc::sync_channel(agent::AGENT_EVENT_QUEUE);
-    let ah = agent::start(settings, SECRET.into(), tx, Arc::new(|| {}));
+    let ah = agent::start(
+        settings,
+        SECRET.into(),
+        tx,
+        Arc::new(|| {}),
+        std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+    );
     assert!(wait_agent(&arx, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
     assert_eq!(store.enroll_calls(), 0, "доверенный Agent не отправляет EnrollmentRequest");
     ah.simulate_drop();
@@ -213,12 +225,23 @@ fn successful_recovery_publishes_consistent_identity_and_empty_trust() {
     let identity_path = dir.join("fleet_identity.json");
     let trust_path = dir.join("fleet_trust.json");
     let identity = crate::fleet::tls::generate("Recovered Controller", 0).unwrap();
-    crate::fleet::tls::save(&identity_path, &identity).unwrap();
+    crate::fleet::tls::save(
+        &identity_path,
+        &identity,
+        &presentator_platform_windows::DpapiSecretProtector,
+    ).unwrap();
     SecurityStore::create_empty(&trust_path, &identity.info.controller_id).unwrap();
-    let loaded_identity = crate::fleet::tls::load(&identity_path).unwrap();
+    let loaded_identity = crate::fleet::tls::load(
+        &identity_path,
+        &presentator_platform_windows::DpapiSecretProtector,
+    ).unwrap();
     assert_eq!(loaded_identity.info.controller_id, identity.info.controller_id);
     assert_eq!(loaded_identity.info.fingerprint, identity.info.fingerprint);
-    let store = SecurityStore::load(&trust_path, &identity.info.controller_id).unwrap();
+    let store = SecurityStore::load(
+        &trust_path,
+        &identity.info.controller_id,
+        std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+    ).unwrap();
     assert_eq!(store.trusted_count(), 0);
     assert!(store.pending().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
