@@ -74,7 +74,8 @@ Classic — прежняя локальная функциональность �
   `presentator-core`, `presentator-pptx`, `presentator-storage`,
   `presentator-diagnostics`, `presentator-vinteo`, `presentator-platform-windows`,
   `presentator-fleet`, `presentator-recovery`, `presentator-engine-api`,
-  `presentator-materials`, `presentator-engines`; версия задана в `Cargo.toml`.
+  `presentator-materials`, `presentator-engines`, `presentator-application`;
+  версия задана в `Cargo.toml`.
 - eframe/egui — текущий GUI Controller, Agent и Classic.
 - Microsoft PowerPoint COM и Win32 — Native PowerPoint, HWND, фокус, мониторы.
 - PDFium 7881 через `pdfium-render`; Hayro — альтернативный PDF renderer.
@@ -103,7 +104,7 @@ events, но не владеет Fleet, COM, файлами или коорди�
 
 ### Показ и навигация
 
-`ShowCoordinator` (`src/application/show_coordinator.rs`) владеет:
+`ShowCoordinator` (`crates/presentator-application/src/show_coordinator.rs`) владеет:
 
 - выбранными устройствами, активной группой и прежними `retired` runtime;
 - желаемой целью и фактическими позициями участников;
@@ -154,14 +155,14 @@ composition, legacy UI и Lab. Доверие включает сертифик�
 `crates/presentator-vinteo/` реализует HTTP-протокол ГТ2-1080, вызовы,
 завершение, модели и worker; настройки используют Storage, а DPAPI находится в
 `presentator-platform-windows`. GUI-форма остаётся в `src/vinteo/`. Прикладным владельцем
-является `application::vinteo::VinteoService` в Application Runtime; GUI
+является `presentator_application::vinteo::VinteoService` в Application Runtime; GUI
 читает `VinteoSnapshot` и отправляет `AppCommand::Vinteo`. Рабочий worker не
 должен менять показ или Fleet state. Не выполнять команды на действующей
 конференции без явного согласия владельца.
 
 ### Сцены показа
 
-`application::scene::SceneService` владеет Background/Clock/Timer,
+`presentator_application::scene::SceneService` владеет Background/Clock/Timer,
 desired/confirmed `SceneState`, зафиксированным scope Agent, pending,
 подтверждениями, reconnect и локальным таймером. GUI читает
 `ApplicationSnapshot.scene`, отправляет `AppCommand::Scene`, а
@@ -307,6 +308,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   один EXE сохранены. Checks, два Debug probe, Release build/probe PASS; neutral
   Linux checks PASS, Fleet/Vinteo non-Windows PENDING. Границы и handoff №8.4:
   `docs/architecture-v2/29_MATERIALS_AND_ENGINE_BOUNDARIES.md`.
+- Пакет №8.4 выделил реально используемую `presentator-application`: Workspace
+  содержит 13 members и 12 libraries. Application Runtime и все прикладные владельцы
+  работают без egui App; AudioPort/factory, Clock/secrets и нейтральные lock/file
+  safety передаются composition. Legacy/probe desktop части отделены, queue/ledger
+  едины. Checks, два Debug probe и Release build/probe PASS; девять neutral Linux
+  checks PASS, Application/Fleet/Vinteo non-Windows PENDING. Итог №8 и handoff №9:
+  `docs/architecture-v2/30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

@@ -6,6 +6,22 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №8.4 — Application Runtime и завершение platform boundaries
+
+- Workspace расширен до 13 members и 12 libraries: существующий Application Runtime
+  и все владельцы выделены в реально используемую `presentator-application`.
+  AudioPort/factory создаётся в runtime thread; Clock/secrets/config и нейтральные
+  FileLock/ConfigFileLock/FileSafety передаются composition. Legacy и desktop probe
+  отделены, queue/ledger и ImageBuffer invariants закреплены в Engine API.
+- Normal dependencies Application/Fleet/Recovery/Vinteo не требуют Windows adapter;
+  Recovery mutex захватывается и освобождается в writer-потоке. Protocol 4, форматы,
+  CLI, один EXE и embedded payload сохранены.
+- Workspace/`--locked` checks, feature/all-target checks, два Debug probe, Release
+  build/probe и UI scan PASS. Девять neutral Linux checks PASS; Application/Fleet/
+  Vinteo non-Windows PENDING по OpenSSL/ring toolchain. Итоговый аудит №8 и handoff
+  №9: `docs/architecture-v2/30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md`.
+  Тесты, Clippy, audit, Fleet Lab и Vinteo smoke не запускались; пакет №9 не начат.
+
 ### Пакет №8.3 — Materials, Engine contracts и Windows adapters
 
 - Workspace расширен до 12 members и 11 libraries: добавлены реально используемые

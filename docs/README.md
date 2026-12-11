@@ -84,6 +84,8 @@
 - [`29_MATERIALS_AND_ENGINE_BOUNDARIES.md`](architecture-v2/29_MATERIALS_AND_ENGINE_BOUNDARIES.md) —
   пакет №8.3, neutral engine/image contracts, Materials/PDF и Windows adapters,
   метрики, кроссплатформенные проверки и handoff №8.4.
+- [`30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md`](architecture-v2/30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md) —
+  пакет №8.4, Application crate, platform boundaries, итоговый аудит №8 и handoff №9.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

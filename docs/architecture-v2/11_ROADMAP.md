@@ -185,7 +185,14 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   Checks, два Debug probe, Release build/probe PASS; neutral Linux checks PASS,
   Fleet/Vinteo non-Windows PENDING. Границы, метрики и handoff №8.4:
   [29_MATERIALS_AND_ENGINE_BOUNDARIES.md](29_MATERIALS_AND_ENGINE_BOUNDARIES.md).
-  Пакет №8.4 не начат.
+- **Статус №8.4:** **ТЕХНИЧЕСКИ ЗАВЕРШЁН.** Workspace содержит 13 members и
+  12 libraries; существующий Application Runtime выделен в реально используемую
+  `presentator-application`. AudioPort/factory, Clock/secrets и нейтральные platform
+  contracts передаются composition; legacy/probe desktop части отделены, queue/ledger
+  едины. Checks, два Debug probe, Release build/probe PASS; девять neutral Linux
+  checks PASS, Application/Fleet/Vinteo non-Windows PENDING. Итоговый статус №8,
+  метрики и handoff №9: [30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md](30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md).
+  Пакет №9 не начат.
 - **Объём:** SecretProtector, Window/Monitor/Process/Health/FileSafety ports;
   изолировать COM/HWND/DPAPI/MF/Jobs/registry; core без windows crate.
 - **Зависимости:** №7. **Компоненты:** platform-windows, engines, storage, fleet.

@@ -116,7 +116,16 @@
   перенесены в Windows adapter; COM/media workers и прикладные владельцы сохранены.
   Checks, два Debug probe, Release build/probe PASS; neutral Linux checks PASS,
   Fleet/Vinteo non-Windows PENDING по OpenSSL/ring toolchain. Handoff №8.4:
-  `docs/architecture-v2/29_MATERIALS_AND_ENGINE_BOUNDARIES.md`. Пакет №8.4 не начинать.
+  `docs/architecture-v2/29_MATERIALS_AND_ENGINE_BOUNDARIES.md`.
+- Пакет №8.4 технически завершён: Workspace содержит 13 members и 12 libraries.
+  `presentator-application` — единственный production Application Runtime и все
+  прикладные владельцы из №5. AudioPort/factory, Clock/SecretProtector и нейтральные
+  FileLock/ConfigFileLock/FileSafety передаются composition. Legacy/probe desktop
+  части отделены, queue/ledger едины в Engine API. Checks, два Debug probe и
+  Release build/probe PASS; девять neutral Linux checks PASS, Application/Fleet/
+  Vinteo non-Windows PENDING. Итоговый статус №8, метрики и handoff №9:
+  `docs/architecture-v2/30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md`.
+  Пакет №9 и Tauri/React не начинать.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
@@ -149,8 +158,9 @@ Classic — локальная функциональность Controller, а �
   `presentator-core`/`presentator-pptx`/`presentator-storage`/
   `presentator-diagnostics`/`presentator-vinteo`/`presentator-platform-windows`/
   `presentator-fleet`/`presentator-recovery`/`presentator-engine-api`/
-  `presentator-materials`/`presentator-engines`; приложение по-прежнему собирается
-  в один `presentator.exe`. Общий `Cargo.lock` находится в корне.
+  `presentator-materials`/`presentator-engines`/`presentator-application`;
+  приложение по-прежнему собирается в один `presentator.exe`. Общий `Cargo.lock`
+  находится в корне.
 - Controller и Agent выбираются через `--mode controller|agent`; `--mode classic`
   остаётся совместимым alias Controller. Переключение возможно внутри процесса
   после подтверждённого освобождения ресурсов.
@@ -177,7 +187,7 @@ Classic — локальная функциональность Controller, а �
 | Classic, список материалов, команды | `src/ui/classic/` |
 | Рабочее место и окно оператора | `src/ui/controller/operator.rs`, `src/ui/controller/runtime.rs` |
 | Controller Fleet UI | `src/ui/controller/fleet.rs` |
-| Группа, навигация, председатель, Restore | `src/application/show_coordinator.rs` |
+| Группа, навигация, председатель, Restore | `crates/presentator-application/src/show_coordinator.rs` |
 | Native PowerPoint, COM, HWND, экспорт | `src/engines/powerpoint/` |
 | Agent application и сцена | `src/ui/agent/` |
 | PDF renderer | `crates/presentator-engines/src/pdf.rs`, desktop adapter `src/engines/pdf/render.rs` |
@@ -185,23 +195,24 @@ Classic — локальная функциональность Controller, а �
 | Изображения и Raster runtime | `src/engines/image/`, `src/materials/raster.rs` |
 | Видео и аудио | `src/engines/video/`, `src/engines/audio/` |
 | Preview cache/decode, thumbnails, preparation DTO | `crates/presentator-materials/`, adapters `src/materials/` |
-| Core material DTO, FileMeta, LOCAL_TARGET, AppMode, Timer, safe_name | `crates/presentator-core/`, совместимые re-exports в `src/core/`, `src/fleet/`, `src/application/show_coordinator.rs`, `src/network/net.rs`, `src/ui/common/screen.rs` |
+| Core material DTO, FileMeta, LOCAL_TARGET, AppMode, Timer, safe_name | `crates/presentator-core/`, совместимые re-exports в `src/core/`, `src/fleet/`, `crates/presentator-application/src/show_coordinator.rs`, `src/network/net.rs`, `src/ui/common/screen.rs` |
 | PPTX XML-анализ | `crates/presentator-pptx/`, `src/materials/pptx_analysis_app.rs` |
 | Fleet Controller/Agent | `crates/presentator-fleet/src/controller.rs`, `crates/presentator-fleet/src/agent.rs` |
 | Fleet Protocol 4 | `crates/presentator-fleet/src/protocol.rs` |
 | Передача, кэш, докачка | `crates/presentator-fleet/src/sync.rs`, `crates/presentator-fleet/src/transfer.rs` |
 | Доверие, TLS, приглашения | `crates/presentator-fleet/src/trust.rs`, `crates/presentator-fleet/src/tls.rs`, `crates/presentator-fleet/src/enrollment.rs` |
 | Офлайн-пакеты | `crates/presentator-fleet/src/offline.rs` |
-| Восстановление после аварии | `src/application/recovery.rs`, `crates/presentator-recovery/` |
-| Vinteo application/GUI | `src/vinteo/`, `src/application/vinteo.rs`, `src/ui/common/vinteo.rs` |
+| Восстановление после аварии | `crates/presentator-application/src/recovery.rs`, `crates/presentator-recovery/` |
+| Vinteo application/GUI | `src/vinteo/`, `crates/presentator-application/src/vinteo.rs`, `src/ui/common/vinteo.rs` |
 | Профили и конфигурация | `crates/presentator-storage/`, `src/storage/`, `crates/presentator-fleet/src/config.rs` |
 | Журнал и диагностика | `crates/presentator-diagnostics/`, `src/diagnostics/` |
 | Vinteo transport/models/worker | `crates/presentator-vinteo/` |
 | Local time, FileLock, ConfigFileLock, DPAPI, file safety, display, registry, PDFium bundle | `crates/presentator-platform-windows/` |
-| Прикладной runtime, команды, snapshot, recovery | `src/application/` |
+| Прикладной runtime, команды, snapshot, recovery | `crates/presentator-application/`, compatibility re-export `src/application/mod.rs` |
+| Legacy App adapter и desktop application probe | `src/ui/legacy.rs`, `src/diagnostics/application.rs` |
 | Общие GUI-компоненты | `src/ui/common/` |
 | Платформа Windows | `src/platform/windows/`, `src/engines/video/mpv.rs` |
-| Диагностика и test support | `src/diagnostics/`, `src/application/probe.rs`, `src/test_support/` |
+| Диагностика и test support | `src/diagnostics/`, `crates/presentator-application/src/probe.rs`, `src/test_support/` |
 
 Полная карта и границы будущего переноса:
 `docs/architecture-v2/01_CURRENT_ARCHITECTURE.md` и

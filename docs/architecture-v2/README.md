@@ -58,6 +58,12 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   два Debug probe, Release build/probe PASS; neutral Linux checks PASS, Fleet/Vinteo
   non-Windows PENDING. Границы и handoff №8.4 —
   [29_MATERIALS_AND_ENGINE_BOUNDARIES.md](29_MATERIALS_AND_ENGINE_BOUNDARIES.md).
+- **Пакет №8.4 — технически завершён.** Workspace содержит 13 members и 12 libraries;
+  существующий Application Runtime выделен в `presentator-application`. AudioPort,
+  Clock/secrets и нейтральные platform contracts передаются composition; legacy/probe
+  desktop части отделены. Checks, два Debug probe, Release build/probe PASS; девять
+  neutral Linux checks PASS, Application/Fleet/Vinteo non-Windows PENDING. Итог №8
+  и handoff №9 — [30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md](30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md).
 
 Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
@@ -135,7 +141,7 @@ OOXML и очистки находятся в документе 15. Стары�
 находятся в `../../prototypes/ooxml-controller/`. Инструкция воспроизводимой
 сборки — в его `README.md`.
 
-## Итоги пакетов №5–8.3
+## Итоги пакетов №5–8.4
 
 - [23_PACKAGE5_ACCEPTANCE.md](23_PACKAGE5_ACCEPTANCE.md) — физический checklist
   Controller/Agent/Classic; результат владельца — принято на Controller и двух Agent.
@@ -151,4 +157,6 @@ OOXML и очистки находятся в документе 15. Стары�
   Fleet/Recovery boundaries и handoff №8.3.
 - [29_MATERIALS_AND_ENGINE_BOUNDARIES.md](29_MATERIALS_AND_ENGINE_BOUNDARIES.md) —
   Materials, engine contracts, PDF/Windows adapters и handoff №8.4.
-- Пакет №8.4, Tauri/React и production OOXML не начаты; требуется отдельное задание.
+- [30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md](30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md) —
+  Application crate, platform boundaries, итоговый аудит №8 и handoff №9.
+- Пакет №9, Tauri/React и production OOXML не начаты; требуется отдельное задание.
