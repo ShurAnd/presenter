@@ -74,8 +74,9 @@ Classic — прежняя локальная функциональность �
   `presentator-core`, `presentator-pptx`, `presentator-storage`,
   `presentator-diagnostics`, `presentator-vinteo`, `presentator-platform-windows`,
   `presentator-fleet`, `presentator-recovery`, `presentator-engine-api`,
-  `presentator-materials`, `presentator-engines`, `presentator-application`;
-  версия задана в `Cargo.toml`.
+  `presentator-materials`, `presentator-engines`, `presentator-application`,
+  `presentator-api`; версия задана в `Cargo.toml`. Application API имеет
+  самостоятельную frontend contract version 1.
 - eframe/egui — текущий GUI Controller, Agent и Classic.
 - Microsoft PowerPoint COM и Win32 — Native PowerPoint, HWND, фокус, мониторы.
 - PDFium 7881 через `pdfium-render`; Hayro — альтернативный PDF renderer.
@@ -101,6 +102,13 @@ Timeout не считается подтверждением завершени�
 Это известное ограничение, а не целевой дизайн. Architecture v2 требует
 независимый Application Runtime: GUI отправляет commands и получает snapshots/
 events, но не владеет Fleet, COM, файлами или координатором.
+
+`presentator-api` реализует стабильный Application API v1 поверх единственного
+Runtime: пользовательские и trusted команды разделены, идентификаторы u64 передаются
+строками, подписки имеют EventSeq/EventGap и bounded queues, snapshots/resources
+не содержат секретов и platform handles. Диагностический вход —
+`presentator.exe --application-api-probe`. Handoff:
+`docs/architecture-v2/31_APPLICATION_API.md`.
 
 ### Показ и навигация
 
@@ -181,6 +189,8 @@ presentator.exe --mode classic
 presentator.exe --add <файл>
 presentator.exe --profile <имя>
 presentator.exe --lab [--lab-agents N] [--lab-port PORT] [--auto-connect]
+presentator.exe --application-probe
+presentator.exe --application-api-probe
 ```
 
 `--profile` изолирует настройки, Fleet, Vinteo, журнал и кэш. `--lab` явно
@@ -315,6 +325,14 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   едины. Checks, два Debug probe и Release build/probe PASS; девять neutral Linux
   checks PASS, Application/Fleet/Vinteo non-Windows PENDING. Итог №8 и handoff №9:
   `docs/architecture-v2/30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md`.
+- Пакет №9 создал реально используемую `presentator-api`: Workspace содержит 14
+  members и 13 libraries. Application API v1 предоставляет typed commands/secret
+  inputs, runtime-planned Start, единую навигацию, JS-safe identities, bounded
+  correlation/cancellation, EventSeq/subscriptions/EventGap, stable snapshots/
+  readiness, preview resources и trusted platform/lifecycle contracts. Два Debug
+  Application probe, API probe 29/29, Release build/probes PASS; non-Windows API
+  check PENDING по OpenSSL. Полный handoff №10:
+  `docs/architecture-v2/31_APPLICATION_API.md`. Пакет №10 не начат.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

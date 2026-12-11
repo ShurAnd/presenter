@@ -6,6 +6,22 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №9 — стабильный Application API
+
+- Workspace расширен до 14 members и 13 libraries: `presentator-api` предоставляет
+  Application API v1 поверх существующего Runtime, не создавая вторых владельцев.
+  Добавлены typed UserCommand/secret inputs, runtime-planned Start, единая навигация,
+  JS-safe identities, bounded correlation/cancellation и nonblocking submission.
+- EventSeq/subscriptions/EventGap, stable snapshots/readiness, preview resources,
+  trusted effect/lifecycle contracts и `--application-api-probe` реально используются.
+  Frontend не получает ParticipantSeed, internal observations, transport handles или
+  debug commands. Fleet Protocol 4, форматы, CLI, egui и один EXE сохранены.
+- Workspace checks, два Debug Application probe, API probe 29/29, Release build и
+  Release probes PASS; Release API diagnostics — 28 сценариев. Non-Windows API check
+  PENDING по прежнему OpenSSL sysroot. Тесты, Clippy, audit, Fleet Lab и Vinteo smoke
+  не запускались. Полный handoff №10: `docs/architecture-v2/31_APPLICATION_API.md`;
+  машинный contract: `31_APPLICATION_API_CONTRACT.json`. Пакет №10 не начат.
+
 ### Пакет №8.4 — Application Runtime и завершение platform boundaries
 
 - Workspace расширен до 13 members и 12 libraries: существующий Application Runtime

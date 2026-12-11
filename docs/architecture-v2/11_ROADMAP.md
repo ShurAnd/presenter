@@ -204,6 +204,18 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ### 9. Application API
 
+- **Статус:** **ТЕХНИЧЕСКИ ЗАВЕРШЁН.** Workspace содержит 14 members и
+  13 libraries; `presentator-api` реально используется production CLI поверх
+  единственного Application Runtime. Application API v1 разделяет пользовательские,
+  trusted и internal commands; Start формируется в Runtime, u64 identities являются
+  decimal strings, submission/cancellation bounded, EventSeq/subscriptions/EventGap,
+  stable snapshots/readiness, preview resources и trusted effect/lifecycle contracts
+  реализованы. Два Debug Application probe и API probe 29/29 PASS; Release build,
+  Application probe и API probe 28/28 PASS. Non-Windows API check PENDING по OpenSSL
+  sysroot. Полные границы, остаточные legacy dependencies и задачи №10:
+  [31_APPLICATION_API.md](31_APPLICATION_API.md), машинный контракт:
+  [31_APPLICATION_API_CONTRACT.json](31_APPLICATION_API_CONTRACT.json).
+  Пакет №10 и Tauri/React не начаты.
 - **Объём:** AppCommand/Event/Snapshot, CommandResult, operation ids, progress,
   cancellation, revisions, reconnect/gap, headless ApplicationHandle.
 - **Зависимости:** №5–8. **Компоненты:** api/application, legacy UI adapter.

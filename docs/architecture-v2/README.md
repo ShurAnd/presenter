@@ -64,8 +64,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   desktop части отделены. Checks, два Debug probe, Release build/probe PASS; девять
   neutral Linux checks PASS, Application/Fleet/Vinteo non-Windows PENDING. Итог №8
   и handoff №9 — [30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md](30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md).
+- **Пакет №9 — технически завершён.** Workspace содержит 14 members и 13 libraries;
+  `presentator-api` предоставляет Application API v1 поверх единственного Runtime.
+  Команды/identities/subscriptions/snapshots/resources и trusted boundaries реально
+  используются; Debug API probe 29/29, Release 28/28, остальные checks/probes PASS.
+  Полный handoff №10 — [31_APPLICATION_API.md](31_APPLICATION_API.md).
 
-Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,
+Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
 владельца до отдельного разрешения.
 
@@ -159,4 +164,7 @@ OOXML и очистки находятся в документе 15. Стары�
   Materials, engine contracts, PDF/Windows adapters и handoff №8.4.
 - [30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md](30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md) —
   Application crate, platform boundaries, итоговый аудит №8 и handoff №9.
-- Пакет №9, Tauri/React и production OOXML не начаты; требуется отдельное задание.
+- [31_APPLICATION_API.md](31_APPLICATION_API.md) — стабильный Application API v1,
+  frontend/trusted/internal boundaries, diagnostics и handoff №10; машинный контракт —
+  [31_APPLICATION_API_CONTRACT.json](31_APPLICATION_API_CONTRACT.json).
+- Пакет №10, Tauri/React и production OOXML не начаты; требуется отдельное задание.

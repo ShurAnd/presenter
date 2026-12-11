@@ -125,7 +125,15 @@
   Release build/probe PASS; девять neutral Linux checks PASS, Application/Fleet/
   Vinteo non-Windows PENDING. Итоговый статус №8, метрики и handoff №9:
   `docs/architecture-v2/30_APPLICATION_CRATE_AND_PLATFORM_BOUNDARIES.md`.
-  Пакет №9 и Tauri/React не начинать.
+- Пакет №9 технически завершён: Workspace содержит 14 members и 13 libraries.
+  `presentator-api` предоставляет Application API v1 поверх единственного Runtime:
+  типизированные UserCommand/secret inputs, runtime-planned Start, JS-safe string
+  identities, bounded correlation/cancellation, EventSeq/subscriptions/EventGap,
+  stable snapshots/readiness, preview resources, trusted effect/lifecycle contracts.
+  Debug API probe — 29 сценариев, Release — 28; два Application Debug probe и
+  Release probes PASS. Application API Linux check PENDING по прежнему OpenSSL
+  sysroot. Границы, JSON contract и handoff №10:
+  `docs/architecture-v2/31_APPLICATION_API.md`. Пакет №10 и Tauri/React не начинать.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
@@ -158,14 +166,16 @@ Classic — локальная функциональность Controller, а �
   `presentator-core`/`presentator-pptx`/`presentator-storage`/
   `presentator-diagnostics`/`presentator-vinteo`/`presentator-platform-windows`/
   `presentator-fleet`/`presentator-recovery`/`presentator-engine-api`/
-  `presentator-materials`/`presentator-engines`/`presentator-application`;
-  приложение по-прежнему собирается в один `presentator.exe`. Общий `Cargo.lock`
+  `presentator-materials`/`presentator-engines`/`presentator-application`/
+  `presentator-api`; приложение по-прежнему собирается в один `presentator.exe`.
+  Application API frontend contract — **1**. Общий `Cargo.lock`
   находится в корне.
 - Controller и Agent выбираются через `--mode controller|agent`; `--mode classic`
   остаётся совместимым alias Controller. Переключение возможно внутри процесса
   после подтверждённого освобождения ресурсов.
 - Текущий GUI использует eframe/egui. Прикладные события пока применяются в GUI
-  tick; новый код не должен углублять эту зависимость.
+  tick; новый код не должен углублять эту зависимость. Стабильный внешний API —
+  `presentator-api` v1; внутренние AppCommand и observations не открывать frontend.
 - Целевой Controller: независимый Application Runtime и API, Tauri 2,
   React + TypeScript, WebView2. OOXML будет TypeScript-адаптером, а не
   обязательной зависимостью Rust core.
@@ -209,6 +219,7 @@ Classic — локальная функциональность Controller, а �
 | Vinteo transport/models/worker | `crates/presentator-vinteo/` |
 | Local time, FileLock, ConfigFileLock, DPAPI, file safety, display, registry, PDFium bundle | `crates/presentator-platform-windows/` |
 | Прикладной runtime, команды, snapshot, recovery | `crates/presentator-application/`, compatibility re-export `src/application/mod.rs` |
+| Стабильный Application API v1, frontend DTO, subscriptions, resources, trusted adapters | `crates/presentator-api/`, handoff `docs/architecture-v2/31_APPLICATION_API.md` |
 | Legacy App adapter и desktop application probe | `src/ui/legacy.rs`, `src/diagnostics/application.rs` |
 | Общие GUI-компоненты | `src/ui/common/` |
 | Платформа Windows | `src/platform/windows/`, `src/engines/video/mpv.rs` |

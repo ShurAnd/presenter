@@ -1,0 +1,456 @@
+# 31. Пакет №9 — стабильный Application API и frontend boundary
+
+Статус: **технически завершён; ожидается внешнее ревью**. Ветка `v3.2`, исходный
+HEAD `3c00e5b0588d177fee7957c242425d4fd142f68d`, итоговый HEAD кода
+`6a86086`. Пакет №10, Tauri, React, production OOXML, Android/Linux Agent, PPTX
+Merger и исправление анимационной фазы не начинались.
+
+Application API имеет самостоятельную версию **1**. Версия приложения остаётся
+3.2.0, Fleet Protocol — 4, `.fleet` — 2, `.presentatorpack` — 1, recovery — 1.
+
+## 1. Реальная архитектура
+
+Workspace содержит 14 packages: корневой `presentator` и 13 production libraries.
+Новый crate `presentator-api` используется корневым CLI
+`--application-api-probe` и находится в production dependency tree одного EXE.
+
+```text
+presentator-application (единственный Runtime и прикладные владельцы)
+        ↑
+presentator-api (stable DTO, commands, subscriptions, trusted adapters)
+        ↑
+presentator (один EXE, CLI, egui/будущий Tauri composition)
+```
+
+API crate не зависит от egui, eframe, Tauri, React, App, COM, HWND и concrete
+Windows media engines. Второй Runtime, ShowCoordinator, FleetService, PreviewService
+и второй список материалов не создаются.
+
+Три уровня строго разделены:
+
+1. **Frontend DTO** — `UserCommand`, `SecretCommandRequest`, snapshots, receipts,
+   event envelopes, lifecycle и preview references.
+2. **Trusted Rust composition** — `UserWorkflowAdapter`, `TrustedEffectDispatcher`,
+   `PlatformEffectExecutor`, `MaterialEffectExecutor`, AudioPort/Clock/secrets/locks,
+   Fleet transport composition и preview bytes.
+3. **Internal Runtime** — `AppCommand`, internal observations, `ParticipantSeed`,
+   workers, raw recovery, ControllerHandle и platform/material effects. Они не
+   сериализуются для JavaScript.
+
+## 2. Идентификаторы и совместимость
+
+`JsId` сериализует все потенциально большие `u64` только как каноническую
+десятичную JSON string. Это относится к RuntimeInstanceId, CommandId, OperationId
+(instance + sequence), EventSeq, SnapshotRevision, GroupId, ShowId, MaterialId,
+EngineGeneration, AuthorityEpoch, SessionId, EffectId, SubscriptionId и generation/
+revision полям. Числа JSON/f64 не используются. Проверены `2^53` и `u64::MAX`.
+
+API version обязателен в каждом request/response. Неизвестная версия отклоняется
+`invalid_version`; нельзя пытаться разобрать payload по более новой схеме.
+`runtime_instance_id` обязателен: после restart старый id возвращает
+`stale_identity`, а frontend обязан сбросить snapshots, subscriptions и pending
+request identities.
+
+В версии 1 поля, перечисленные в DTO, обязательны, кроме полей `Option`, которые
+опускаются при `None`. Совместимое расширение — добавление нового optional поля;
+frontend игнорирует неизвестные поля snapshot/event DTO. Requests используют
+`deny_unknown_fields` там, где свободный ввод мог бы скрыть ошибку. Новые enum
+variants и изменение смысла существующих полей требуют новой API version.
+
+## 3. Каталог пользовательских команд
+
+Serde representation: `{"type":"snake_case_name","params":{...}}`; unit-команды
+не имеют `params`. Каталог также находится в
+`31_APPLICATION_API_CONTRACT.json`.
+
+| Область | `UserCommand` variants |
+|---|---|
+| Материалы | `add_materials`, `remove_material`, `rename_material`, `move_material`, `set_material_repeat`, `prepare_material`, `retry_material_preparation`, `cancel_material_preparation`, `select_preview_material`, `prepare_raster`, `cancel_raster_preparation` |
+| Мероприятие | `new_event`, `open_event`, `save_event`, `save_event_as`, `close_event` |
+| Показ | `start_show`, `close_show`, `force_finish`, `next`, `previous`, `go_to_slide`, `synchronize`, `restore_all`, `restore_device`, `set_chairman`, `cancel_chairman`, `capture_control`, `discard_recovery`, `continue_recovery` |
+| Цели/режимы | `set_target_selected`, `select_all_targets`, `set_display_mode` |
+| Локальный показ | `open_standalone`, `close_standalone`, `reopen_standalone`, `set_local_playback_enabled` |
+| Видео/медиа | `video_control`, `embedded_media_control`; VideoControl: `start`, `pause`, `resume`, `stop`, `restart`, `set_muted`, `seek` |
+| Аудио | `audio_add`, `audio_remove`, `audio_move`, `audio_clear`, `audio_play`, `audio_insert`, `audio_end_insert`, `audio_toggle`, `audio_stop`, `audio_next`, `audio_previous`, `audio_seek`, `audio_set_mode`, `audio_set_volume` |
+| Сцена/таймер | `show_scene`, `close_scene`, `set_local_scene`, `set_timer`, `run_timer`, `reset_timer` |
+| Fleet/Sync | `start_fleet`, `stop_fleet`, `forget_agent`, `rename_agent`, `start_sync`, `stop_sync`, `retry_sync`, `set_sync_limits`, `recheck_raster` |
+| Offline | `offline_export`, `cancel_offline_export`, `offline_import`, `cancel_offline_import` |
+| Vinteo | `vinteo_connect`, `vinteo_disconnect`, `vinteo_check_once`, `vinteo_call`, `vinteo_hang_up`, `vinteo_acknowledge`, `vinteo_set_enabled`, `vinteo_apply_settings`, `vinteo_set_protocol`, `vinteo_save_favorite`, `vinteo_remove_favorite`, `vinteo_clear_credentials` |
+| Secret input | `vinteo_connect_with_password`, `vinteo_apply_settings` с `password`; только `SecretCommandRequest`, не обычный `UserCommand` |
+
+`start_show` принимает только `material_id`, список `{agent_id, display_mode?}`.
+Frontend не передаёт GroupId/ShowId/ParticipantSeed/SessionId/capabilities/recovery
+hint/FileMeta/SHA-256/Controller generation. `plan_selected_start` в
+`presentator-application/src/runtime.rs` использует Material/Fleet/Sync snapshots,
+проверяет readiness, online/offline участников, capabilities и lifecycle, создаёт
+обычный Start и вызывает тот же `ShowRuntime::start`, что и desktop.
+
+`next`/`previous` — одна семантическая команда. В runtime-потоке она выбирает
+групповой Show либо standalone Playback. Frontend не отправляет пару local+Fleet
+команд и не выбирает алгоритм PowerPoint-анимаций.
+
+Запрещённые для frontend команды отсутствуют в enum: Fleet Attach, EffectResult,
+material identity observations, LocalNative/LocalEngine observations, raw recovery,
+ParticipantSeed, TestAgentUpsert, DiagnosticHold и mock injection. Их JSON имена
+отклоняются serde.
+
+## 4. Submission и correlation
+
+Пример запроса:
+
+```json
+{
+  "api_version": 1,
+  "runtime_instance_id": "117768609158135809",
+  "request_id": "operator-start-0001",
+  "command": {
+    "type": "start_show",
+    "params": {
+      "material_id": "42",
+      "targets": [{"agent_id": "agent-7", "display_mode": "native"}]
+    }
+  }
+}
+```
+
+Первый ответ после неблокирующего `try_submit`:
+
+```json
+{
+  "api_version": 1,
+  "runtime_instance_id": "117768609158135809",
+  "request_id": "operator-start-0001",
+  "command_id": "549",
+  "status": "queued"
+}
+```
+
+Последующий `command_result` по тем же version/instance/request_id:
+
+```json
+{
+  "api_version": 1,
+  "runtime_instance_id": "117768609158135809",
+  "request_id": "operator-start-0001",
+  "command_id": "549",
+  "status": "accepted",
+  "operation": {
+    "runtime_instance_id": "117768609158135809",
+    "sequence": "3"
+  },
+  "dispatch": {
+    "sent": 1,
+    "failed": 0,
+    "open_sent": 1,
+    "open_failed": 0,
+    "close_sent": 0,
+    "close_failed": 0
+  },
+  "snapshot_revision": "512"
+}
+```
+
+Статусы: `queued`, `pending`, `accepted`, `rejected`, `cancelled`,
+`runtime_stopped`, `busy`, `result_unavailable`, `unknown_command`.
+
+- Queued означает только запись в bounded input.
+- Accepted означает применение команды Runtime, не физическое завершение.
+- Operation `dispatched` означает сетевую отправку, не подтверждение Agent.
+- `busy` не сохраняет request как принятый; повтор возможен после освобождения.
+- При `result_unavailable` нельзя автоматически повторять Next/Previous, Call,
+  HangUp, StartShow, Offline export или ForceFinish: сначала сверить snapshot.
+- Exactly-once после перезапуска процесса не обещается.
+
+Request history и CommandJournal ограничены 256 записями каждый; tombstones
+также bounded. Duplicate request id с тем же payload возвращает исходный CommandId
+и актуальный/неопределённый результат без повторного действия. Другой payload с
+тем же id отклоняется. Secret duplicate сравнивает только public identity; пароль
+и его hash в history не сохраняются.
+
+## 5. Cancellation
+
+`cancel` принимает version, RuntimeInstanceId и CommandId. Ответы:
+`requested`, `cancelled`, `already_applied`, `unknown_command`,
+`result_unavailable`, `runtime_stopped`.
+
+`requested` — только просьба отменить ещё не применённое намерение. Фактической
+отменой является последующий command receipt `cancelled`. Уже завершённую работу
+нужно завершать явными CloseShow/StopSync/CancelOfflineExport и другими workflow.
+CommandId регистрируется до queue send, поэтому произвольный id не попадает в
+cancelled set. Pending/cancelled/history память ограничена.
+
+## 6. Events и восстановление после gap
+
+Envelope:
+
+```json
+{
+  "api_version": 1,
+  "runtime_instance_id": "117768609158135809",
+  "sequence": "814",
+  "snapshot_revision": "512",
+  "event": {"type": "state_changed", "params": {"revision": "512"}}
+}
+```
+
+Типы: `command_rejected`, `state_changed`, `operation_finished`, `event_gap`,
+`runtime_stopped`. EventSeq монотонно увеличивается внутри Runtime; попытки,
+отброшенные из-за переполнения, тоже расходуют последовательность. Snapshot
+revision имеет отдельное назначение и не заменяется EventSeq.
+
+`EventDispatcher` — единственный consumer исходного receiver. Legacy `drain_events`
+и каждая подписка получают независимые копии. Очередь Runtime — 512, subscriber
+queue выбирается в диапазоне 1..1024, batch — до 256. Медленный subscriber не
+блокирует Runtime или других клиентов и получает `event_gap`, даже если после
+переполнения больше нет событий.
+
+Жизненный цикл:
+
+1. `snapshot_and_subscribe(capacity)` атомарно возвращает полный snapshot и cursor;
+   новые события после снимка попадают уже в подписку.
+2. Дубликаты и старые out-of-order события (`sequence <= cursor`) пропускаются.
+3. Пропуск sequence или явный `event_gap` выставляет `resync_required`.
+4. При gap frontend прекращает применять дельты, заново вызывает
+   `snapshot_and_subscribe`, заменяет state и продолжает с нового cursor.
+5. При смене RuntimeInstanceId старая подписка и request identities сбрасываются.
+
+Platform/material effects по этому каналу не передаются: у них trusted consumer.
+
+## 7. Snapshot schema
+
+`ApplicationSnapshotDto` — read-only projection, не derive Serialize внутреннего
+`ApplicationSnapshot`. Пути исходников, Arc/Mutex, Instant, handles, HWND/COM/GPU,
+SecretProtector, channels и debug mutable state отсутствуют. Instant преобразуется
+в elapsed/remaining milliseconds; monotonic timestamp процесса не передаётся.
+
+| Поле | Содержимое |
+|---|---|
+| `api_version`, `runtime_instance_id`, `revision`, `lifecycle`, `mode` | Contract identity, Starting/Running/StartupFailed/ShuttingDown/Stopped/Unconfirmed, Controller/Agent |
+| `materials` | revision, items, active_material_id; id/name/kind/status/pages/repeat/SHA/size/generation/readiness/transfer/per-Agent state; исходный path не входит |
+| `event` | мероприятие, dirty/save state и selected material |
+| `active_show` | group/material identity, target, elapsed, participants, session/show ids, modes, actual phase, pending/recovery/errors |
+| `selected_targets` | цели следующего показа, отдельно от участников активного |
+| `playback` | group/material/engine/generation/authority, lifecycle, desired/observed position и pending |
+| `navigation` | next/previous/go_to readiness и total slides |
+| `preview` | selected material, фактический target, generation/page/readiness, thumbnail metadata и optional opaque resource |
+| `fleet` | lifecycle, registry, per-Agent capabilities/session/state; transport handles отсутствуют |
+| `sync` | worker lifecycle/generations, desired count, transfers/errors/agents и stop confirmation |
+| `audio` | tracks/current/state/position/duration/mode/volume/readiness |
+| `scene` | desired/confirmed per-Agent scene, local screen/timer, pending/unconfirmed/errors |
+| `vinteo` | public settings, favorites, has_password flags, auth/call/pending/stale/can_*; пароля/DPAPI нет |
+| `offline` | export generation/state/plan/warnings/progress/cancel; import availability |
+| `recovery` | prompt/enabled/finish/write/tracking/error/material hints без raw SavedActiveShow |
+| `operations` | bounded id/kind/label/state/message |
+| `shutdown` | confirmed outcome и ошибки/неподтверждённые ресурсы по подсистемам |
+| `readiness` | can_start/close/next/previous/seek/restore/synchronize/call/hang_up с reason code |
+| `metrics` | iterations/commands/observations/deadlines/snapshots/event_gaps как strings |
+
+`ReadinessStateDto`: `disconnected`, `preparing`, `transferring`, `ready`,
+`showing`, `sync_required`, `error`, `unconfirmed`, `not_participating`.
+«Ready» не выводится из факта отправки команды. Причины недоступности:
+`no_active_show`, `no_ready_material`, `no_targets`, `fleet_not_running`,
+`recovery_pending`, `preparing`, `unsupported`, `busy`, `not_connected`,
+`not_participating`, `already_running`, `closing`, `navigation_boundary`,
+`operation_pending`.
+
+Выбранный список, активный материал, preview target, участники активного показа
+и цели следующего показа являются разными полями. Выбор следующего файла не
+меняет активный показ.
+
+## 8. Preview resource delivery
+
+JSON snapshot содержит только `PreviewResourceRef`: resource id, RuntimeInstanceId,
+preview generation, optional MaterialId, lowercase SHA-256, page, kind и optional
+EngineGeneration. Путь и пиксели отсутствуют.
+
+`preview_resource(request)`:
+
+1. проверяет API version/instance и целостность opaque id;
+2. сравнивает всю identity с актуальным preview target;
+3. отклоняет A прежнего поколения как `stale_identity`;
+4. вызывает `UserWorkflowAdapter::preview_resource` только после совпадения;
+5. проверяет identity ответа, width/height, PNG/JPEG signature и размер
+   1 байт..16 MiB.
+
+Возвращаемые bytes идут отдельным trusted resource call, не Base64 в каждом
+snapshot. HTTP server и произвольный resource path отсутствуют. Thumbnail plan
+содержит material id, kind, SHA, expected pages и priority; фактическую выдачу
+изображений подключает Tauri resource protocol в №10.
+
+## 9. Trusted platform contracts
+
+- `PlatformEffectExecutor` / `MaterialEffectExecutor` — только назначенный Rust
+  adapter thread, не JavaScript invoke.
+- `TrustedEffectDispatcher::pump` — неблокирующий scheduling независимо от React
+  render; cancelled/deadline checks, bounded backlog, retained terminal results,
+  отдельный material result reserve.
+- `effect_identity` — EffectId, generation, group/material, kind и вычисленный
+  deadline remaining. Stale completion обрабатывает существующий Runtime.
+- `AudioPort`/`AudioPortFactory`, `Clock`, `SecretProtector`,
+  `FileLockProvider`/`ConfigFileLockProvider`/`FileSafety` — прежние contracts.
+- `UserWorkflowAdapter` — slides root, Fleet composition, Agent offline import,
+  Continue Recovery и preview bytes. Default `unsupported` явно обозначает
+  неподключённый legacy workflow.
+- `OoxmlPlayerObservation` — будущий ограниченный контракт с player instance,
+  generation, authority и expected operation. OOXML integration не реализована.
+
+COM ownership, HWND/window ownership, thread affinity и release confirmation не
+переносятся на произвольный async worker. Реальные Windows executors остаются в
+`src/ui/legacy.rs` и `src/ui/controller/runtime.rs`; recording executors в probe
+заменяют только внешние операции.
+
+## 10. Startup, shutdown и secrets
+
+`ApplicationRuntimeOwner::start_with` возвращает существующий API при повторном
+открытии frontend window и не вызывает фабрику второй Runtime. При неподтверждённой
+остановке запуск запрещён. Lifecycle различает Starting, Running, StartupFailed,
+ShuttingDown, Stopped и Unconfirmed. Ошибка thread spawn не выдаётся за Running.
+
+`request_shutdown` только ставит Stop request. Подтверждение — `confirmed_stopped`
+и `ShutdownDto` с recovery/material errors и per-service unconfirmed flags.
+`shutdown_blocking` остаётся для legacy, но frontend event loop им не блокируется.
+
+Секретные входы существуют только в `SecretCommandRequest`. Они не имеют
+Serialize, имеют redacted Debug и очищают собственный String buffer после
+передачи в существующий `VinteoPassword`. Пароли, Agent secrets, enrollment tokens,
+private keys, DPAPI blobs, session secrets и Authorization headers не попадают в
+snapshots/events/journal/error payloads. Общие diagnostics не возвращают пути
+исходников; file-picker/export пути существуют только в явных workflow.
+
+Стабильные `ApiErrorCode`: `invalid_version`, `invalid_request`, `unsupported`,
+`not_ready`, `busy`, `stale_identity`, `invalid_scope`, `operation_limit`,
+`access_denied`, `cancelled`, `timeout`, `unconfirmed`, `internal_error`,
+`runtime_stopped`, `result_unavailable`, `unknown_command`,
+`unknown_subscription`, `resource_not_found`.
+
+## 11. Диагностика
+
+CLI:
+
+```text
+presentator.exe --application-probe
+presentator.exe --application-api-probe
+```
+
+API probe использует настоящий production Runtime и 29 Debug сценариев:
+startup без egui, initial snapshot, JSON, JS-safe u64, invalid version/command,
+Queued/Pending/Accepted, Busy, duplicate, eviction, cancel до/после, unknown id,
+overflow, gap без активности, reconnect, две подписки, медленный subscriber,
+restart/stale ids, Start без seeds, Rejected Start, Next/Previous, effect identity,
+stale effect, preview validation, secret redaction, запрет internal commands,
+shutdown confirmed/unconfirmed и startup failure. Release выполняет 28 сценариев;
+принудительный startup failure доступен только в Debug. Все существующие
+Application probe scenarios сохраняются.
+
+## 12. Workflows, которым ещё нужен legacy adapter
+
+| Workflow | Что подключить в №10 |
+|---|---|
+| Fleet Controller start/stop | `fleet_controller_start`/`fleet_controller_stop` в `src/ui/controller/fleet.rs`; создать единственный transport, затем `FleetCommand::Attach/Detach` через `UserWorkflowAdapter`, сохранить Sync Start continuation и done flags |
+| Fleet manual policy, enrollment, trust/credentials | `fleet_apply_manual_policy`, `fleet_export_enrollment` и SecurityStore composition; secrets только отдельным trusted channel |
+| Agent start/stop и offline import/cancel | `fleet_agent_start`/`fleet_agent_stop`, существующий `OfflineImportService` и SharedCache в Agent composition; Controller Runtime вторым не создавать |
+| Continue Recovery | `fleet_recovery_continue(finish)`: TakePrompt, RestoreSaved/RecoveryCleanup, source checks, actual engine release и finish policy; команда уже есть, без adapter возвращает `unsupported` |
+| Preview/thumbnail bytes | существующие PreviewEngine/thumbnail store и texture-free PNG/JPEG delivery; `UserWorkflowAdapter::preview_resource` с identity validation |
+| File dialogs/roots | `work_dir.join(SLIDES_DIR)` и существующие file pickers; frontend получает path только выбранного файла |
+| Windows effects | перенести вызовы `apply_platform_effects`, `apply_material_effects`, terminal/observation routes из `src/ui/legacy.rs` в executors назначенного thread |
+| Pending desktop Start post-commit | `poll_pending_show_start`, animation expectations, operator source/preview policy; использовать Runtime identity, не повторный Start |
+| Vinteo credentials/settings forms | существующий `VinteoService` уже подключён; Tauri должен лишь передать public/secret inputs и отобразить snapshot |
+| Scene windows/GPU/background | SceneService уже подключён; сохранить StageState adapter, monitors и window ownership |
+
+## 13. Конкретный план пакета №10
+
+1. Tauri composition и сохранение одного `ApplicationRuntimeOwner` между окнами.
+2. Versioned IPC bridge для commands/results/snapshots и секретный input channel.
+3. Tauri event dispatcher на базе `snapshot_and_subscribe`, reconnect/gap handling.
+4. Назначенный local platform effect thread и перенос Windows executors.
+5. Opaque resource protocol и thumbnail/preview delivery без Base64 snapshots.
+6. Window close semantics, nonblocking shutdown и mode switch после release.
+7. Один EXE с offline React assets, embedded PDFium/libmpv и прежними resources.
+8. WebView2 detection/fallback только Controller; Agent не должен зависеть от него.
+9. Подключение оставшихся legacy workflows из таблицы выше с физической приёмкой.
+
+Tauri/React и production OOXML в рамках этого handoff не начинаются.
+
+## 14. Проверки и итоговые метрики
+
+Проверки выполнялись последовательно. `cargo test`, `cargo test --list`, частичные
+тесты, Clippy, cargo audit, Fleet Lab и Vinteo smoke не запускались. `cargo update`
+не выполнялся. Первый Release API probe выявил недетерминированный Busy сценарий;
+причина устранена задержкой внешнего recording AudioPort, финальные Debug/Release
+прогоны приведены ниже. Linux check остановлен на отсутствующем OpenSSL sysroot и
+является PENDING, а не PASS.
+
+| Проверка | Результат |
+|---|---|
+| Baseline `cargo check` и Debug application probe | PASS |
+| `cargo metadata --no-deps --format-version 1` | PASS, 14 members |
+| `cargo check --locked` / `--workspace` / `--workspace --all-targets` | PASS |
+| `cargo check --locked --workspace --all-targets --features presentator/stage761-test-driver` | PASS |
+| `presentator-api` и `presentator-application` all-target checks | PASS |
+| Dependency trees API/Application/workspace/desktop | PASS, сохранены |
+| Два последовательных Debug application probe | PASS / PASS |
+| Debug application API probe | PASS, 29/29 |
+| `scripts/build_release.ps1 -SkipTests` | PASS |
+| Release application probe | PASS |
+| Release application API probe | PASS, 28/28; startup failure — Debug-only |
+| `python scripts/scan_ui_symbols.py` | PASS |
+| `git diff --check` | PASS |
+| Linux `x86_64-unknown-linux-gnu` API check | PENDING: `openssl-sys 0.9.118`, отсутствует sysroot |
+
+Финальный Debug API probe:
+
+```text
+APPLICATION_API_PROBE OK scenarios=29 instance=117768695195893761 restart_instance=117768695357505538 json_roundtrip=true start_show=accepted navigation=next_previous event_gaps=89 secret_redacted=true shutdown=confirmed startup_failure=checked
+```
+
+Финальные Release probes:
+
+```text
+APPLICATION_PROBE OK instance=117768652539428865 revision=269 commands=194 deadlines=438 snapshots=269 cancelled=0 state_removed=true vinteo_checked=0 vinteo_scenarios=0 vinteo_pending=none vinteo_hardware=PENDING scene_checked=0 scene_scenarios=0 scene_pending=none scene_errors=9 scene_locally_closed=0 scene_unconfirmed=0
+DESKTOP_APPLICATION_PROBE OK image_projection=2 audio_adapter=PlayerAudioPortFactory media_device=not_required
+APPLICATION_API_PROBE OK scenarios=28 instance=117768653042089985 restart_instance=117768653208485890 json_roundtrip=true start_show=accepted navigation=next_previous event_gaps=95 secret_redacted=true shutdown=confirmed startup_failure=debug_only
+```
+
+Release EXE:
+
+```text
+path=C:\rust\presenter-v3\target\release\presentator.exe
+size=87233536 bytes
+sha256=2BFA51288F19F301F7D58A6AF0720A2FE880A64116F9A6E10D6C103F44691E23
+```
+
+Методика совпадает с №8.4: Git blob `.rs` в `src` + `crates`, строки по LF;
+test-only — `tests`, `flow_tests`, `regression_tests`, `test_support`, `*_tests.rs`,
+`tests.rs`, `regression_tests.rs`; inline tests остаются в production файлах.
+Сравнение строго с `3c00e5b`:
+
+| Метрика | Исходный HEAD | Итог кода |
+|---|---:|---:|
+| Workspace members | 13 | **14** |
+| Production libraries | 12 | **13** |
+| Rust-файлов | 250 | **264** |
+| Production/test-only файлов | 169 / 81 | **183 / 81** |
+| Production Rust lines | 126 790 | **132 648** |
+| Test-only Rust lines | 30 894 | **30 894** |
+| Desktop production/test lines | 66 366 / 22 765 | **66 381 / 22 765** |
+| Libraries production/test lines | 60 424 / 8 129 | **66 267 / 8 129** |
+| API production lines / bytes | 0 / 0 | **5 200 / 187 475** |
+| External UserCommand variants | 0 | **84** |
+| Secret command variants | 0 | **2** |
+| Stable serde DTO types | 0 | **88** |
+| Frontend event types | 0 | **5** |
+| Diagnostic scenarios Debug/Release | 0 / 0 | **29 / 28** |
+| Third-party version changes | — | **0** |
+| Собственные dependency cycles | 0 | **0** |
+
+В `Cargo.lock` добавлен только собственный package `presentator-api 3.2.0`;
+сторонние packages и версии не изменились. `sha2` используется уже существующей
+версией через Workspace dependency. Production dependency graph приведён в разделе 1;
+API не содержит GUI/Tauri/concrete Windows adapters.
+
+Функциональные изменения ограничены новым API boundary: Runtime получил StartSelected
+и единый Navigation/Video route, CommandJournal регистрирует pending/expired identities,
+event delivery получил EventSeq/fan-out и гарантированный EventGap, thread spawn failure
+виден в lifecycle. Существующие desktop Start/Pending Start и GUI routes сохранены.
+Network protocol, пользовательские форматы, движки, визуальный GUI и анимационные
+алгоритмы не менялись. Самостоятельная физическая приёмка не выполнялась.
