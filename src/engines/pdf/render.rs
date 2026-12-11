@@ -1,80 +1,22 @@
-//! Фоновая подготовка файлов (подсчёт страниц и слайдов) и многопоточный рендер страниц PDF.
+//! Desktop material preparation and GUI adapter for the neutral PDF renderer.
 
 use std::path::{Path, PathBuf};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::Condvar;
 
 use eframe::egui::ColorImage;
-use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::Pdf;
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use pdfium_render::prelude::{PdfDocument, PdfPoints, Pdfium, PdfRenderConfig};
+#[cfg(test)]
+use pdfium_render::prelude::Pdfium;
+use presentator_engine_api::ImageBuffer;
+use presentator_engines::pdf::{PdfEvent, PdfEventSink};
 
-/// Исполнитель PDF (сохранён в локальной конфигурации сервера показа).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PdfEngine {
-    #[default]
-    Pdfium,
-    Hayro,
-}
-
-impl PdfEngine {
-    pub fn from_config(value: &str) -> Self {
-        if value.eq_ignore_ascii_case("hayro") { Self::Hayro } else { Self::Pdfium }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Pdfium => "pdfium", Self::Hayro => "hayro" }
-    }
-    pub fn label(self) -> &'static str {
-        match self { Self::Pdfium => "PDFium", Self::Hayro => "Hayro" }
-    }
-}
-
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct PageKey {
-    pub id: u64,
-    pub page: usize,
-    pub w: u32,
-    pub h: u32,
-    /// Миниатюра для превью у оператора (готовится и в JPEG — для клиентов).
-    pub thumb: bool,
-    /// Какая часть страницы: (лево, верх, право, низ) в десятитысячных долях; `FULL_VIEW` — вся.
-    /// При увеличении рендерится только видимый кусок — в разрешении экрана, поэтому чётко.
-    pub view: [u16; 4],
-}
-
-/// Вся страница.
-pub const FULL_VIEW: [u16; 4] = [0, 0, 10000, 10000];
-
-/// Ступени увеличения слайда.
-pub const ZOOMS: [f32; 7] = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
-
-/// Видимая часть страницы при увеличении `zoom` вокруг центра `center` (доли страницы):
-/// (лево, верх, право, низ) в долях страницы. `aspect` — ширина страницы к высоте, `screen` — размер
-/// экрана. При 100 % — вся страница; центр сдвигается так, чтобы за край страницы не выходить.
-pub fn viewport(aspect: f32, screen: (f32, f32), zoom: f32, center: (f32, f32)) -> [f32; 4] {
-    let (sw, sh) = (screen.0.max(1.0), screen.1.max(1.0));
-    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { sw / sh };
-    // Размер страницы на экране при 100 % (вписана целиком) и при увеличении.
-    let (fw, fh) = if aspect > sw / sh { (sw, sw / aspect) } else { (sh * aspect, sh) };
-    let (vw, vh) = ((sw / (fw * zoom)).min(1.0), (sh / (fh * zoom)).min(1.0));
-    let cx = center.0.clamp(vw / 2.0, 1.0 - vw / 2.0);
-    let cy = center.1.clamp(vh / 2.0, 1.0 - vh / 2.0);
-    [cx - vw / 2.0, cy - vh / 2.0, cx + vw / 2.0, cy + vh / 2.0]
-}
-
-/// Видимая часть — в ключ страницы (десятитысячные доли).
-pub fn view_key(v: [f32; 4]) -> [u16; 4] {
-    v.map(|x| (x.clamp(0.0, 1.0) * 10000.0).round() as u16)
-}
-
-/// Размер миниатюры превью: страница вписывается в эту рамку.
-pub const THUMB_W: u32 = 480;
-pub const THUMB_H: u32 = 270;
+pub use presentator_engines::pdf::{
+    viewport, view_key, PdfEngine, PageKey, FULL_VIEW, THUMB_H, THUMB_W, ZOOMS,
+};
 
 pub enum Out {
     /// `linked` — у PPTX: видео и звук по ссылке на файлы, которых нет на этом компьютере.
@@ -139,11 +81,6 @@ pub enum Out {
 
 pub use crate::core::material::{AUDIO_EXTS, VIDEO_EXTS};
 
-fn load_pdf(path: &Path) -> Result<Pdf, String> {
-    let data = std::fs::read(path).map_err(|e| format!("не удалось прочитать файл: {e}"))?;
-    Pdf::new(data).map_err(|e| format!("не удалось открыть PDF: {e:?}"))
-}
-
 /// Готовит остальные форматы в отдельном потоке, PDFium-файлы обрабатывает
 /// PDFium-поток (чтобы не обращаться к PDFium одновременно из разных потоков).
 fn spawn_prepare(id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -168,6 +105,7 @@ fn spawn_prepare(id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn() + Send
 fn prepare_in_background(id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) {
     let _ = spawn_prepare(id, src, out, wake);
 }
+
 
 /// Миниатюра слайда PPTX из картинки, которую сохранил мост к PowerPoint, — в отдельном потоке.
 pub fn load_thumb(id: u64, page: usize, file: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) {
@@ -195,42 +133,30 @@ pub fn load_image(id: u64, gen: u64, path: PathBuf, max_side: u32, out: Sender<O
     });
 }
 
-/// Миниатюра (вписана в THUMB_W×THUMB_H) и она же в JPEG.
+
 fn thumb_of(img: &ColorImage) -> Option<(ColorImage, Vec<u8>)> {
-    let (w, h) = (img.size[0] as u32, img.size[1] as u32);
-    let rgba = image::RgbaImage::from_raw(w, h, img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect())?;
-    let k = (THUMB_W as f32 / w as f32).min(THUMB_H as f32 / h as f32).min(1.0);
-    let (tw, th) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
-    let small = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
-    let thumb = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], small.as_raw());
-    let jpg = to_jpeg(&thumb).ok()?;
-    Some((thumb, jpg))
+    let image = neutral_image(img).ok()?;
+    let (thumb, jpg) = presentator_engines::pdf::thumb_of(&image)?;
+    let image = crate::ui::common::image::into_color_image(thumb).ok()?;
+    Some((image, jpg))
 }
 
-/// Изображение страницы → JPEG для отправки клиентам.
+#[cfg(test)]
 fn to_jpeg(image: &ColorImage) -> Result<Vec<u8>, String> {
-    let rgb: Vec<u8> = image.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
-    let mut buf = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82)
-        .encode(&rgb, image.size[0] as u32, image.size[1] as u32, image::ExtendedColorType::Rgb8)
-        .map_err(|e| e.to_string())?;
-    Ok(buf)
+    presentator_engines::pdf::to_jpeg(&neutral_image(image)?)
+}
+
+fn neutral_image(image: &ColorImage) -> Result<ImageBuffer, String> {
+    let [width, height] = image.size;
+    let data: Vec<u8> = image.pixels.iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
+    ImageBuffer::rgba_straight(width as u32, height as u32, data).map_err(|error| error.to_string())
 }
 
 fn prepare_inner(src: &Path) -> Result<(Option<PathBuf>, usize, Option<(f64, f64)>), String> {
     let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "pdf" => {
-            let pdf = load_pdf(src)?;
-            let pages = pdf.pages();
-            let count = pages.len();
-            if count == 0 {
-                return Err("в файле нет страниц".into());
-            }
-            let size = pages.get(0).map(|page| page.render_dimensions()).and_then(|(w, h)| {
-                (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
-                    .then_some((w as f64, h as f64))
-            });
+            let (count, size) = presentator_engines::pdf::inspect_pdf(src)?;
             Ok((Some(src.to_path_buf()), count, size))
         }
         // PPTX показывает сам PowerPoint; здесь только считаем слайды для списка.
@@ -252,6 +178,7 @@ fn prepare_inner(src: &Path) -> Result<(Option<PathBuf>, usize, Option<(f64, f64
         _ => Err("неподдерживаемый формат".into()),
     }
 }
+
 
 /// Видео и звук, вставленные в PPTX **ссылкой** на файл (а не внутрь презентации), которых нет на
 /// этом компьютере: «имя файла (слайд N)», по порядку слайдов. На сервер уходит только сам PPTX —
@@ -287,45 +214,6 @@ fn count_slides(src: &Path) -> Result<usize, String> {
     crate::materials::pptx_analysis::analyze_pptx(src).map(|analysis| analysis.slide_count)
 }
 
-/// Рендерит страницу так, чтобы она целиком вписалась в w×h пикселей.
-pub fn render_page(pdf: &Pdf, key: PageKey) -> Result<ColorImage, String> {
-    let pages = pdf.pages();
-    let page = pages.get(key.page).ok_or("нет такой страницы")?;
-    let (pw, ph) = page.render_dimensions();
-    if pw <= 0.0 || ph <= 0.0 {
-        return Err("страница нулевого размера".into());
-    }
-    if key.view != FULL_VIEW {
-        return render_region(page, pw, ph, key);
-    }
-    let scale = (key.w as f32 / pw).min(key.h as f32 / ph).min(65000.0 / pw.max(ph)).max(0.01);
-    let settings = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
-    let cache = RenderCache::new();
-    let pix = hayro::render(page, &cache, &InterpreterSettings::default(), &RenderSettings::default(), &settings);
-    let size = [pix.width() as usize, pix.height() as usize];
-    Ok(ColorImage::from_rgba_premultiplied(size, pix.data_as_u8_slice()))
-}
-
-/// Кусок страницы (`key.view`), вписанный в `key.w`×`key.h`: только он и рендерится — в разрешении
-/// экрана, поэтому при любом увеличении чётко, а время и память — как у обычной страницы.
-fn render_region(page: &hayro::hayro_syntax::page::Page, pw: f32, ph: f32, key: PageKey) -> Result<ColorImage, String> {
-    use hayro::hayro_interpret::util::TransformExt;
-    use hayro::kurbo::Affine;
-    use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
-    let v = key.view.map(|x| x as f64 / 10000.0);
-    let (rx, ry) = (v[0] * pw as f64, v[1] * ph as f64);
-    let (rw, rh) = (((v[2] - v[0]) * pw as f64).max(1.0), ((v[3] - v[1]) * ph as f64).max(1.0));
-    let s = (key.w as f64 / rw).min(key.h as f64 / rh);
-    let (w, h) = ((rw * s).round().clamp(1.0, 16384.0) as u16, (rh * s).round().clamp(1.0, 16384.0) as u16);
-    let transform = Affine::translate((-rx * s, -ry * s)) * Affine::scale(s) * page.initial_transform(true).to_kurbo();
-    let cache = RenderCache::new();
-    let mut ctx = RenderContext::new(w, h);
-    hayro::render_into(page, &cache, &InterpreterSettings::default(), &RenderSettings::default(), &mut ctx, transform);
-    ctx.flush();
-    let mut pix = Pixmap::new(w, h);
-    ctx.render_with(&mut pix, &mut Resources::default(), RasterizerSettings { target_init: TargetInit::Clear(WHITE), ..Default::default() });
-    Ok(ColorImage::from_rgba_premultiplied([w as usize, h as usize], pix.data_as_u8_slice()))
-}
 
 /// Прочитать крупную картинку слайда PowerPoint (для увеличения) в отдельном потоке.
 pub fn load_ppt_zoom(gen: u64, page: usize, path: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) {
@@ -339,181 +227,100 @@ pub fn load_ppt_zoom(gen: u64, page: usize, path: PathBuf, out: Sender<Out>, wak
     });
 }
 
-/// Подготовка PDFium и рендер идут в одном выделенном потоке. Это важно:
-/// глобальное состояние PDFium небезопасно для параллельных вызовов из разных
-/// потоков. Для Hayro остаётся прежний пул до четырёх потоков.
-pub struct Renderer {
-    shared: Arc<Shared>,
-    pdfium_ready: bool,
-    pdfium_error: Option<String>,
-    /// Потоки рендера: нужны, чтобы подтвердить фактическое завершение при смене режима.
-    workers: Vec<std::thread::JoinHandle<()>>,
-}
 
-/// PDFium-render использует process-wide bindings, но сам PDFium не обязан быть
-/// потокобезопасным. При смене Controller старый worker может ещё завершаться,
-/// поэтому все операции сериализуем.
-static PDFIUM_SERIAL: Mutex<()> = Mutex::new(());
-
-struct Shared {
-    queue: Mutex<Queue>,
-    cv: Condvar,
-    /// Controller пересоздан или приложение закрывается: фоновые PDF-потоки
-    /// должны завершиться, чтобы не накапливаться при смене режима.
-    stop: AtomicBool,
-    /// Открытый документ и epoch очереди — один на все потоки Hayro.
-    hayro_doc: Mutex<Option<(PathBuf, u64, Arc<Pdf>)>>,
-    prepare_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
-}
-
-struct Queue {
-    pdf: Option<PathBuf>,
-    jobs: Vec<PageKey>,
-    busy: HashSet<(u64, PageKey)>,
-    /// Ключи, которые GUI запрашивал последним кадром. Результат, переставший
-    /// быть нужным (сменился масштаб/страница/показ), не доставляется.
-    wanted: HashSet<PageKey>,
-    /// Версия очереди: прежние результаты после переключения PDF/движка не показываются.
-    epoch: u64,
-    engine: PdfEngine,
-    pdfium_prepares: Vec<(u64, PathBuf)>,
-}
-
-impl Default for Queue {
-    fn default() -> Self {
-        Self {
-            pdf: None, jobs: Vec::new(), busy: HashSet::new(), wanted: HashSet::new(),
-            epoch: 0, engine: PdfEngine::Hayro, pdfium_prepares: Vec::new(),
+fn map_pdf_event(event: PdfEvent) -> Out {
+    match event {
+        PdfEvent::Prepared { id, result } => Out::Prepared { id, result, linked: Vec::new() },
+        PdfEvent::PdfSize { id, width, height } => Out::PdfSize { id, width, height },
+        PdfEvent::Page { key, image } => match crate::ui::common::image::into_color_image(image) {
+            Ok(image) => Out::Page { key, image },
+            Err(msg) => Out::PageErr { key, msg },
+        },
+        PdfEvent::PageErr { key, msg } => Out::PageErr { key, msg },
+        PdfEvent::Thumb { id, page, image, jpg } => {
+            match crate::ui::common::image::into_color_image(image) {
+                Ok(image) => Out::Thumb { id, page, image, jpg },
+                Err(_) => Out::ThumbErr { id, page },
+            }
         }
+        PdfEvent::ThumbErr { id, page } => Out::ThumbErr { id, page },
     }
+}
+
+/// Существующий desktop API сохранён; независимый renderer исполняет только PDF.
+pub struct Renderer {
+    inner: presentator_engines::pdf::Renderer,
+    prepare_workers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 impl Renderer {
     pub fn new(out: Sender<Out>, wake: impl Fn() + Send + Sync + 'static, preferred: &str) -> Renderer {
-        let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue::default()), cv: Condvar::new(),
-            stop: AtomicBool::new(false),
-            hayro_doc: Mutex::new(None),
-            prepare_workers: Mutex::new(Vec::new()),
+        let sink: PdfEventSink = Arc::new(move |event| {
+            let _ = out.send(map_pdf_event(event));
         });
-        let wake = Arc::new(wake);
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4);
-        let mut handles = Vec::with_capacity(workers + 1);
-        for _ in 0..workers {
-            let (shared, out, wake) = (shared.clone(), out.clone(), wake.clone());
-            if let Ok(h) = std::thread::Builder::new().name("pdf-hayro".into()).spawn(move || hayro_worker(&shared, &out, &*wake)) {
-                handles.push(h);
-            }
+        #[cfg(windows)]
+        let pdfium_library = || crate::platform::windows::pdfium_bundle::extract_pdfium().map(Some);
+        #[cfg(not(windows))]
+        let pdfium_library = || Ok(None);
+        Self {
+            inner: presentator_engines::pdf::Renderer::new(sink, wake, preferred, pdfium_library),
+            prepare_workers: Arc::new(Mutex::new(Vec::new())),
         }
-
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        {
-            let (shared, out, wake) = (shared.clone(), out.clone(), wake.clone());
-            if let Ok(h) = std::thread::Builder::new().name("pdf-pdfium".into()).spawn(move || pdfium_worker(&shared, &out, &*wake, ready_tx)) {
-                handles.push(h);
-            }
-        }
-        // PDFium загружается только в PDFium-потоке, один раз за сеанс.
-        let availability = ready_rx.recv().unwrap_or_else(|_| Err("поток PDFium не запустился".into()));
-        let pdfium_error = availability.err();
-        let pdfium_ready = pdfium_error.is_none();
-        {
-            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if pdfium_ready && PdfEngine::from_config(preferred) == PdfEngine::Pdfium {
-                q.engine = PdfEngine::Pdfium;
-            }
-        }
-        Renderer { shared, pdfium_ready, pdfium_error, workers: handles }
     }
 
     pub fn engine(&self) -> PdfEngine {
-        self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).engine
+        self.inner.engine()
     }
 
     pub fn pdfium_error(&self) -> Option<&str> {
-        self.pdfium_error.as_deref()
+        self.inner.pdfium_error()
     }
 
     pub fn set_engine(&self, engine: PdfEngine) -> Result<(), String> {
-        if engine == PdfEngine::Pdfium && !self.pdfium_ready {
-            return Err(format!("PDFium недоступен: {}", self.pdfium_error.as_deref().unwrap_or("библиотека не загружена")));
-        }
-        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.engine != engine {
-            q.engine = engine;
-            q.epoch = q.epoch.wrapping_add(1);
-            q.jobs.clear();
-            q.wanted.clear();
-            drop(q);
-            self.shared.hayro_doc.lock().unwrap_or_else(|e| e.into_inner()).take();
-            self.shared.cv.notify_all();
-        }
-        Ok(())
+        self.inner.set_engine(engine)
     }
 
-    /// Подготовка файлов для списка. Для PDF используется тот же движок, что и
-    /// для показа: Hayro может не распознать PDF, который PDFium умеет открыть.
     pub fn prepare(&self, id: u64, src: PathBuf, out: Sender<Out>, wake: impl Fn() + Send + 'static) {
-        let pdf = src.extension().is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("pdf"));
+        let pdf = src.extension().is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("pdf"));
         if pdf && self.engine() == PdfEngine::Pdfium {
-            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.pdfium_prepares.push((id, src));
-            self.shared.cv.notify_all();
-        } else {
-            match spawn_prepare(id, src, out.clone(), wake) {
-                Ok(handle) => self.shared.prepare_workers.lock().unwrap_or_else(|e| e.into_inner()).push(handle),
-                Err(error) => {
-                    let _ = out.send(Out::Prepared {
-                        id,
-                        result: Err(format!("не удалось запустить подготовку PDF: {error}")),
-                        linked: Vec::new(),
-                    });
-                }
+            self.inner.prepare(id, src);
+            return;
+        }
+        match spawn_prepare(id, src, out.clone(), wake) {
+            Ok(handle) => self.prepare_workers.lock().unwrap_or_else(|e| e.into_inner()).push(handle),
+            Err(error) => {
+                let _ = out.send(Out::Prepared {
+                    id,
+                    result: Err(format!("не удалось запустить подготовку PDF: {error}")),
+                    linked: Vec::new(),
+                });
             }
         }
     }
 
-    /// Какие страницы нужны сейчас, по убыванию важности.
     pub fn want(&self, pdf: &Path, keys: Vec<PageKey>) {
-        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.pdf.as_deref() != Some(pdf) {
-            q.epoch = q.epoch.wrapping_add(1);
-            q.pdf = Some(pdf.to_path_buf());
-        }
-        q.wanted = keys.iter().copied().collect();
-        let jobs: Vec<PageKey> = keys.into_iter().filter(|k| !q.busy.contains(&(q.epoch, *k))).collect();
-        if q.jobs == jobs { return; }
-        q.jobs = jobs;
-        if !q.jobs.is_empty() { self.shared.cv.notify_all(); }
+        self.inner.want(pdf, keys);
     }
 
     pub fn cancel(&self) {
-        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.epoch = q.epoch.wrapping_add(1);
-        q.jobs.clear();
-        q.wanted.clear();
-        q.pdf = None;
-        drop(q);
-        self.shared.hayro_doc.lock().unwrap_or_else(|e| e.into_inner()).take();
-        self.shared.cv.notify_all();
+        self.inner.cancel();
     }
 
-    /// Остановить потоки рендера и вернуть сигнал их фактического завершения.
-    /// Не блокирует GUI: ждать можно в координаторе завершения.
     pub fn stop_async(&mut self) -> Option<std::sync::mpsc::Receiver<()>> {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        self.shared.cv.notify_all();
-        let mut handles = std::mem::take(&mut self.workers);
-        handles.extend(std::mem::take(&mut *self.shared.prepare_workers.lock().unwrap_or_else(|e| e.into_inner())));
+        let inner = self.inner.stop_async();
+        let handles = std::mem::take(&mut *self.prepare_workers.lock().unwrap_or_else(|e| e.into_inner()));
         if handles.is_empty() {
-            return None;
+            return inner;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
-            .name("render-shutdown".into())
+            .name("render-prepare-shutdown".into())
             .spawn(move || {
-                for h in handles {
-                    let _ = h.join();
+                for handle in handles {
+                    let _ = handle.join();
+                }
+                if let Some(inner) = inner {
+                    let _ = inner.recv();
                 }
                 let _ = tx.send(());
             })
@@ -524,229 +331,60 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        // Если никто не ждёт (обычный выход), потоки всё равно завершаются и не копятся.
         let _ = self.stop_async();
     }
 }
 
-fn next_job(shared: &Shared, engine: PdfEngine) -> Option<(PageKey, PathBuf, u64)> {
-    let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if shared.stop.load(Ordering::SeqCst) {
-            return None;
-        }
-        if !q.jobs.is_empty() && q.engine == engine {
-            let key = q.jobs.remove(0);
-            let epoch = q.epoch;
-            q.busy.insert((epoch, key));
-            return Some((key, q.pdf.clone().unwrap_or_default(), epoch));
-        }
-        let (guard, _) = shared
-            .cv
-            .wait_timeout(q, std::time::Duration::from_millis(100))
-            .unwrap_or_else(|e| e.into_inner());
-        q = guard;
+#[cfg(test)]
+impl std::ops::Deref for Renderer {
+    type Target = presentator_engines::pdf::Renderer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
     }
 }
 
-fn result_is_current(q: &Queue, epoch: u64, path: &Path, key: PageKey) -> bool {
-    q.epoch == epoch && q.pdf.as_deref() == Some(path) && q.wanted.contains(&key)
+#[cfg(test)]
+use presentator_engines::pdf::{result_is_current, Queue, Shared, PDFIUM_SERIAL};
+
+#[cfg(test)]
+fn load_pdf(path: &Path) -> Result<hayro::hayro_syntax::Pdf, String> {
+    presentator_engines::pdf::load_pdf(path)
 }
 
-fn deliver(shared: &Shared, out: &Sender<Out>, wake: &(dyn Fn() + Send + Sync),
-           key: PageKey, path: &Path, epoch: u64, result: Result<ColorImage, String>) {
-    let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-    q.busy.remove(&(epoch, key));
-    let current = result_is_current(&q, epoch, path, key);
-    drop(q);
-    if !current { return; }
-    let (id, page) = (key.id, key.page);
-    let ev = match result {
-        Ok(image) if key.thumb => match to_jpeg(&image) {
-            Ok(jpg) => Out::Thumb { id, page, image, jpg },
-            Err(_) => Out::ThumbErr { id, page },
-        },
-        Ok(image) => Out::Page { key, image },
-        Err(_) if key.thumb => Out::ThumbErr { id, page },
-        Err(msg) => Out::PageErr { key, msg },
-    };
-    let _ = out.send(ev);
-    wake();
+#[cfg(test)]
+fn render_page(pdf: &hayro::hayro_syntax::Pdf, key: PageKey) -> Result<ColorImage, String> {
+    presentator_engines::pdf::render_page(pdf, key)
+        .and_then(crate::ui::common::image::into_color_image)
 }
 
-fn hayro_worker(shared: &Shared, out: &Sender<Out>, wake: &(dyn Fn() + Send + Sync)) {
-    while let Some((key, path, epoch)) = next_job(shared, PdfEngine::Hayro) {
-        let doc = {
-            let mut d = shared.hayro_doc.lock().unwrap_or_else(|e| e.into_inner());
-            match d.as_ref().filter(|(p, cached_epoch, _)| *p == path && *cached_epoch == epoch) {
-                Some((_, _, pdf)) => Ok(pdf.clone()),
-                None => load_pdf(&path).map(|pdf| {
-                    let pdf = Arc::new(pdf);
-                    *d = Some((path.clone(), epoch, pdf.clone()));
-                    pdf
-                }),
-            }
-        };
-        let res = doc.and_then(|pdf| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_page(&pdf, key)))
-                .unwrap_or_else(|_| Err("ошибка Hayro при отрисовке страницы".into()))
-        });
-        deliver(shared, out, wake, key, &path, epoch, res);
-    }
+#[cfg(test)]
+fn render_pdfium_page(
+    doc: &pdfium_render::prelude::PdfDocument<'_>,
+    key: PageKey,
+) -> Result<ColorImage, String> {
+    presentator_engines::pdf::render_pdfium_page(doc, key)
+        .and_then(crate::ui::common::image::into_color_image)
 }
 
-/// PDFium используется только отсюда — его документ остаётся открытым между
-/// слайдами, чтобы дорогие PDF не разбирались заново при каждом перелистывании.
-fn pdfium_worker(shared: &Shared, out: &Sender<Out>, wake: &(dyn Fn() + Send + Sync),
-                 ready: std::sync::mpsc::SyncSender<Result<(), String>>) {
-    // Windows: PDFium поставляется ВНУТРИ presentator.exe; никакие DLL возле
-    // программы не нужны. Как и libmpv, он извлекается в служебный каталог
-    // LOCALAPPDATA, а загружается по полному пути. Системные DLL не ищем:
-    // это исключает случайную загрузку другой несовместимой версии PDFium.
-    #[cfg(target_os = "windows")]
-    let bindings = crate::platform::windows::pdfium_bundle::extract_pdfium()
-        .and_then(|path| Pdfium::bind_to_library(&path)
-            .map_err(|e| format!("не удалось загрузить встроенный PDFium: {e:?}")));
-    #[cfg(not(target_os = "windows"))]
-    let bindings = Pdfium::bind_to_system_library()
-        .map_err(|e| format!("PDFium не найден: {e:?}"));
-    // Повторное создание Controller в одном процессе не должно быть фатальным:
-    // pdfium-render хранит bindings в process-wide OnceCell, поэтому при
-    // AlreadyInitialized переиспользуем существующую инициализацию.
-    let pdfium = match bindings {
-        Ok(bindings) => Pdfium::new(bindings),
-        Err(e) if format!("{e:?}").contains("PdfiumLibraryBindingsAlreadyInitialized") => {
-            Pdfium::default()
+#[cfg(test)]
+fn deliver(
+    shared: &Shared,
+    out: &Sender<Out>,
+    wake: &(dyn Fn() + Send + Sync),
+    key: PageKey,
+    path: &Path,
+    epoch: u64,
+    result: Result<ColorImage, String>,
+) {
+    let result = result.map(|image| neutral_image(&image).expect("valid test image"));
+    let sink: PdfEventSink = Arc::new({
+        let out = out.clone();
+        move |event| {
+            let _ = out.send(map_pdf_event(event));
         }
-        Err(e) => {
-            let _ = ready.send(Err(format!("{e:?}")));
-            return;
-        }
-    };
-    let _ = ready.send(Ok(()));
-    let mut cached: Option<(PathBuf, u64, PdfDocument<'_>)> = None;
-    'worker: loop {
-        if shared.stop.load(Ordering::SeqCst) {
-            break;
-        }
-        enum Work { Prepare(u64, PathBuf, u64), Page(PageKey, PathBuf, u64) }
-        let task = {
-            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if shared.stop.load(Ordering::SeqCst) {
-                    break 'worker;
-                }
-                if cached.as_ref().is_some_and(|(_, epoch, _)| *epoch != q.epoch) {
-                    cached = None;
-                }
-                // Показ важнее предварительного подсчёта страниц других файлов.
-                if !q.jobs.is_empty() && q.engine == PdfEngine::Pdfium {
-                    let key = q.jobs.remove(0);
-                    let epoch = q.epoch;
-                    q.busy.insert((epoch, key));
-                    break Work::Page(key, q.pdf.clone().unwrap_or_default(), epoch);
-                }
-                if !q.pdfium_prepares.is_empty() {
-                    let (id, path) = q.pdfium_prepares.remove(0);
-                    break Work::Prepare(id, path, q.epoch);
-                }
-                let (guard, _) = shared
-                    .cv
-                    .wait_timeout(q, std::time::Duration::from_millis(100))
-                    .unwrap_or_else(|e| e.into_inner());
-                q = guard;
-            }
-        };
-        let (path, epoch) = match &task {
-            Work::Prepare(_, path, epoch) | Work::Page(_, path, epoch) => (path.clone(), *epoch),
-        };
-        let _pdfium_serial = PDFIUM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        if cached.as_ref().is_none_or(|(p, cached_epoch, _)| p != &path || *cached_epoch != epoch) {
-            cached = None; // Сначала закрываем прошлый документ, освобождая память.
-            if let Ok(doc) = pdfium.load_pdf_from_file(&path, None) {
-                cached = Some((path.clone(), epoch, doc));
-            }
-        }
-        let opened = cached
-            .as_ref()
-            .filter(|(p, cached_epoch, _)| p == &path && *cached_epoch == epoch)
-            .map(|(_, _, d)| d);
-        match task {
-            Work::Prepare(id, _, _) => {
-                let mut size = None;
-                let result = opened.ok_or_else(|| "PDFium не смог открыть документ".to_string())
-                    .and_then(|doc| {
-                        let pages = doc.pages().len() as usize;
-                        if pages == 0 { Err("в PDF нет страниц".into()) }
-                        else {
-                            if let Ok(page) = doc.pages().get(0) {
-                                let (w, h) = (page.width().value as f64, page.height().value as f64);
-                                if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
-                                    size = Some((w, h));
-                                }
-                            }
-                            Ok((Some(path.clone()), pages))
-                        }
-                    });
-                if let Some((width, height)) = size {
-                    let _ = out.send(Out::PdfSize { id, width, height });
-                }
-                let _ = out.send(Out::Prepared { id, result, linked: Vec::new() });
-                wake();
-            }
-            Work::Page(key, _, epoch) => {
-                let result = opened.ok_or_else(|| "PDFium не смог открыть документ".to_string())
-                    .and_then(|doc| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_pdfium_page(doc, key)))
-                            .unwrap_or_else(|_| Err("ошибка PDFium при отрисовке страницы".into()))
-                    });
-                deliver(shared, out, wake, key, &path, epoch, result);
-            }
-        }
-    }
-}
-
-/// Одна страница или её видимый фрагмент, без огромных промежуточных битмапов.
-/// Для увеличения используем set_origin() и маленький конечный битмап.
-fn render_pdfium_page(doc: &PdfDocument<'_>, key: PageKey) -> Result<ColorImage, String> {
-    let index = i32::try_from(key.page).map_err(|_| "номер страницы слишком большой")?;
-    let page = doc.pages().get(index).map_err(|e| format!("нет такой страницы: {e:?}"))?;
-    let (pw, ph) = (page.width().value as f64, page.height().value as f64);
-    if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
-        return Err("страница PDF нулевого размера".into());
-    }
-    let v = key.view.map(|n| n as f64 / 10000.0);
-    let (rx, ry) = (v[0] * pw, v[1] * ph);
-    let (rw, rh) = ((v[2] - v[0]) * pw, (v[3] - v[1]) * ph);
-    if rw <= 0.0 || rh <= 0.0 || key.w == 0 || key.h == 0 {
-        return Err("неверная видимая часть PDF".into());
-    }
-    let scale = (key.w as f64 / rw).min(key.h as f64 / rh);
-    // Ограничение памяти и размера PdfiumBitmap при аномальных PDF.
-    let (w, h) = ((rw * scale).round().clamp(1.0, 8192.0) as i32,
-                  (rh * scale).round().clamp(1.0, 8192.0) as i32);
-    if (w as u64) * (h as u64) > 33_554_432 {
-        return Err("страница слишком велика для рендера (лимит 32 Мпикс)".into());
-    }
-    // Важно: масштаб вычисляем после округления пикселей, чтобы края совпадали.
-    let actual_scale = (w as f64 / rw).min(h as f64 / rh) as f32;
-    // PDFium рисует страницу матричным путём (form data выключены), а в этом
-    // режиме set_origin() не применяется вовсе — смещение видимой области
-    // должно быть частью самой матрицы: сначала масштаб, затем сдвиг к (rx, ry).
-    let config = PdfRenderConfig::new()
-        .set_fixed_size(w, h)
-        .translate(PdfPoints::new(-rx as f32), PdfPoints::new(-ry as f32))
-        .and_then(|c| c.scale(actual_scale, actual_scale))
-        .map_err(|e| format!("ошибка настройки PDFium: {e:?}"))?;
-    let bitmap = page.render_with_config(&config)
-        .map_err(|e| format!("ошибка PDFium при отрисовке страницы: {e:?}"))?;
-    let width = bitmap.width() as usize;
-    let height = bitmap.height() as usize;
-    let rgba = bitmap.as_rgba_bytes();
-    if rgba.len() != width.saturating_mul(height).saturating_mul(4) {
-        return Err("PDFium вернул буфер неожиданного размера".into());
-    }
-    Ok(ColorImage::from_rgba_unmultiplied([width, height], &rgba))
+    });
+    presentator_engines::pdf::deliver(shared, &sink, wake, key, path, epoch, result);
 }
 
 #[cfg(test)]

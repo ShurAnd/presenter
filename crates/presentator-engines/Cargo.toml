@@ -1,0 +1,10 @@
+[package]
+name = "presentator-engines"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+presentator-engine-api.workspace = true
+hayro = { version = "0.8", features = ["embed-fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+pdfium-render = { version = "=0.9.5", default-features = false, features = ["pdfium_7881", "thread_safe"] }

@@ -3202,6 +3202,7 @@ dependencies = [
  "presentator-core",
  "presentator-diagnostics",
  "presentator-engine-api",
+ "presentator-engines",
  "presentator-fleet",
  "presentator-materials",
  "presentator-platform-windows",
@@ -3244,6 +3245,16 @@ name = "presentator-engine-api"
 version = "3.2.0"
 dependencies = [
  "presentator-core",
+]
+
+[[package]]
+name = "presentator-engines"
+version = "3.2.0"
+dependencies = [
+ "hayro",
+ "image",
+ "pdfium-render",
+ "presentator-engine-api",
 ]
 
 [[package]]

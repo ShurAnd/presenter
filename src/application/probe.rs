@@ -32,7 +32,53 @@ pub(crate) fn run() -> Result<String, String> {
     result
 }
 
+fn probe_image_buffer_contract() -> Result<(), String> {
+    use presentator_engine_api::{AlphaRepresentation, ImageBuffer, PixelFormat};
+
+    let padded = ImageBuffer::new(
+        2,
+        1,
+        PixelFormat::Rgba8,
+        AlphaRepresentation::Straight,
+        12,
+        vec![10, 20, 30, 40, 50, 60, 70, 80, 99, 99, 99, 99],
+    )
+    .map_err(|error| error.to_string())?
+    .with_identity(17, 23);
+    if padded.request_id != Some(17) || padded.generation != Some(23) {
+        return Err("image buffer identity потеряна".into());
+    }
+    let projected = crate::ui::common::image::into_color_image(padded)
+        .map_err(|error| format!("padded RGBA projection: {error}"))?;
+    let expected = eframe::egui::ColorImage::from_rgba_unmultiplied(
+        [2, 1],
+        &[10, 20, 30, 40, 50, 60, 70, 80],
+    );
+    if projected.size != expected.size || projected.pixels != expected.pixels {
+        return Err("padded RGBA projection отличается от существующей GUI-проекции".into());
+    }
+
+    let premultiplied = ImageBuffer::rgba_premultiplied(1, 1, vec![128, 64, 32, 128])
+        .map_err(|error| error.to_string())?;
+    let projected = crate::ui::common::image::into_color_image(premultiplied)
+        .map_err(|error| format!("premultiplied projection: {error}"))?;
+    let expected = eframe::egui::ColorImage::from_rgba_premultiplied(
+        [1, 1],
+        &[128, 64, 32, 128],
+    );
+    if projected.pixels != expected.pixels {
+        return Err("premultiplied projection отличается от существующей GUI-проекции".into());
+    }
+    if ImageBuffer::rgba_straight(2, 2, vec![0; 15]).is_ok()
+        || ImageBuffer::rgba_straight(u32::MAX, 2, Vec::new()).is_ok()
+    {
+        return Err("image buffer принял неверную длину или переполнение".into());
+    }
+    Ok(())
+}
+
 fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<String, String> {
+    probe_image_buffer_contract()?;
     let saved = probe_state();
     let text = serde_json::to_vec(&saved).map_err(|error| format!("probe state JSON: {error}"))?;
     std::fs::write(&state_path, text).map_err(|error| format!("probe state write: {error}"))?;

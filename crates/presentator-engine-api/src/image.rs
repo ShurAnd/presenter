@@ -69,12 +69,8 @@ impl ImageBuffer {
         if row_stride < packed_stride {
             return Err(ImageBufferError("image row stride is shorter than a packed row".into()));
         }
-        let rows = (height as usize)
-            .checked_sub(1)
-            .ok_or_else(|| ImageBufferError("invalid image height".into()))?;
         let required = row_stride
-            .checked_mul(rows)
-            .and_then(|prefix| prefix.checked_add(packed_stride))
+            .checked_mul(height as usize)
             .ok_or_else(|| ImageBufferError("image buffer length overflow".into()))?;
         if data.len() != required {
             return Err(ImageBufferError(format!(
@@ -168,7 +164,7 @@ mod tests {
             PixelFormat::Rgba8,
             AlphaRepresentation::Premultiplied,
             12,
-            vec![0; 20],
+            vec![0; 24],
         )
         .is_ok());
     }
