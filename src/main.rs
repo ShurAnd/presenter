@@ -1090,7 +1090,9 @@ impl App {
         };
         let raster = raster::RasterPreparation::new(preview_cache.root());
         let preview = preview::PreviewEngine::new(preview_cache);
-        let thumbnail_store = match thumbnails::ThumbnailStore::open() {
+        let thumbnail_store = match thumbnails::ThumbnailStore::open_at(
+            profile::data_dir().join("cache").join("thumbnails").join("v1"),
+        ) {
             Ok(store) => Some(store),
             Err(error) => {
                 jlog!("[Thumbnails] manifest store недоступен: {error}");

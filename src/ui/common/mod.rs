@@ -1,4 +1,5 @@
 pub(crate) mod dashboard;
+pub(crate) mod image;
 pub(crate) mod player;
 pub(crate) mod preview;
 pub(crate) mod screen;

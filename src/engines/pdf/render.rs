@@ -104,7 +104,7 @@ pub enum Out {
         generation: u64,
         request_id: u64,
         key: crate::materials::preview::PreviewKey,
-        result: Result<ColorImage, String>,
+        result: Result<presentator_engine_api::ImageBuffer, String>,
     },
     PreviewRasterVerified {
         generation: u64,

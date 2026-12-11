@@ -3203,6 +3203,7 @@ dependencies = [
  "presentator-diagnostics",
  "presentator-engine-api",
  "presentator-fleet",
+ "presentator-materials",
  "presentator-platform-windows",
  "presentator-pptx",
  "presentator-recovery",
@@ -3228,6 +3229,7 @@ version = "3.2.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -3266,6 +3268,19 @@ dependencies = [
  "tokio-tungstenite",
  "x509-parser",
  "zip",
+]
+
+[[package]]
+name = "presentator-materials"
+version = "3.2.0"
+dependencies = [
+ "image",
+ "presentator-core",
+ "presentator-diagnostics",
+ "presentator-engine-api",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

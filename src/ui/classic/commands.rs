@@ -2589,6 +2589,7 @@ impl App {
                     self.render.thumb_failed.insert((id, page));
                 }
                 Out::PreviewDecoded { generation, request_id, key, result } => {
+                    let result = result.and_then(crate::ui::common::image::into_color_image);
                     self.preview
                         .on_decode(generation, request_id, ctx, &key, result);
                 }

@@ -65,31 +65,7 @@ pub fn decode_chunk(buf: &[u8]) -> Result<(u64, u64, &[u8]), String> {
 
 /// Потоковый SHA-256 с проверкой отмены между блоками: завершение Fleet
 /// не должно ждать полного хеширования многогигабайтного файла.
-pub fn sha256_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("не удалось открыть файл: {e}"))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("хеширование отменено".into());
-        }
-        let n = f.read(&mut buf).map_err(|e| format!("ошибка чтения файла: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex(&hasher.finalize()))
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
+pub use presentator_core::{hex, sha256_file_cancellable};
 
 /// Проверить, что объект кэша — обычный файл заявленного размера и его
 /// фактический SHA-256 совпадает. Длительная операция: вызывать только

@@ -4,6 +4,7 @@ members = [
     "crates/presentator-core",
     "crates/presentator-diagnostics",
     "crates/presentator-engine-api",
+    "crates/presentator-materials",
     "crates/presentator-fleet",
     "crates/presentator-platform-windows",
     "crates/presentator-pptx",
@@ -22,6 +23,7 @@ edition = "2021"
 presentator-core = { path = "crates/presentator-core", version = "3.2.0" }
 presentator-diagnostics = { path = "crates/presentator-diagnostics", version = "3.2.0" }
 presentator-engine-api = { path = "crates/presentator-engine-api", version = "3.2.0" }
+presentator-materials = { path = "crates/presentator-materials", version = "3.2.0" }
 presentator-fleet = { path = "crates/presentator-fleet", version = "3.2.0" }
 presentator-platform-windows = { path = "crates/presentator-platform-windows", version = "3.2.0" }
 presentator-pptx = { path = "crates/presentator-pptx", version = "3.2.0" }
@@ -50,6 +52,7 @@ stage761-test-driver = []
 presentator-core.workspace = true
 presentator-diagnostics.workspace = true
 presentator-engine-api.workspace = true
+presentator-materials.workspace = true
 presentator-fleet.workspace = true
 presentator-platform-windows.workspace = true
 presentator-pptx.workspace = true
