@@ -412,6 +412,15 @@ pub trait UserWorkflowAdapter: Send + Sync {
             "отмена offline import принадлежит Agent composition и требует legacy adapter",
         ))
     }
+
+    fn preview_resource(
+        &self,
+        _resource: &crate::resources::PreviewResourceRef,
+    ) -> ApiResult<crate::resources::PreviewResource> {
+        Err(ApiError::unsupported(
+            "preview bytes требует trusted desktop resource adapter",
+        ))
+    }
 }
 
 pub fn map_user_command(

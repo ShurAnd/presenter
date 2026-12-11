@@ -3231,6 +3231,7 @@ version = "3.2.0"
 dependencies = [
  "presentator-application",
  "presentator-core",
+ "presentator-engine-api",
  "presentator-fleet",
  "presentator-vinteo",
  "serde",

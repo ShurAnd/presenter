@@ -198,6 +198,7 @@ pub struct ApplicationHandle {
     join: Option<JoinHandle<()>>,
     next_command: AtomicU64,
     journal: Arc<Mutex<CommandJournal>>,
+    startup_failed: Option<String>,
 }
 
 impl ApplicationHandle {
@@ -247,7 +248,8 @@ impl ApplicationHandle {
         let thread_cancelled_effects = cancelled_effects.clone();
         let thread_sync_port = sync_port.clone();
         let thread_wake = tx.clone();
-        let join = thread::Builder::new()
+        let mut startup_failed = None;
+        let join = match thread::Builder::new()
             .name("application-runtime".into())
             .spawn(move || {
                 run_runtime(
@@ -271,12 +273,14 @@ impl ApplicationHandle {
                     thread_wake,
                     dependencies,
                 );
-            })
-            .map_err(|error| {
+            }) {
+            Ok(join) => Some(join),
+            Err(error) => {
                 presentator_diagnostics::jlog!("[Application] runtime spawn_failed: {error}");
-                error
-            })
-            .ok();
+                startup_failed = Some(error.to_string());
+                None
+            }
+        };
         if join.is_none() {
             // Runtime не существует: нельзя оставлять ложное ожидание в
             // ShutdownBarrier. Восстановление в этом запуске недоступно.
@@ -299,7 +303,12 @@ impl ApplicationHandle {
             join,
             next_command: AtomicU64::new(1),
             journal,
+            startup_failed,
         }
+    }
+
+    pub fn startup_failed(&self) -> Option<&str> {
+        self.startup_failed.as_deref()
     }
 
     pub fn instance_id(&self) -> u64 {

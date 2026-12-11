@@ -163,7 +163,7 @@ impl RequestHistory {
 
 pub struct ApplicationApi {
     pub(crate) handle: Arc<ApplicationHandle>,
-    adapter: Arc<dyn UserWorkflowAdapter>,
+    pub(crate) adapter: Arc<dyn UserWorkflowAdapter>,
     requests: Mutex<RequestHistory>,
 }
 
@@ -296,7 +296,7 @@ impl ApplicationApi {
         })
     }
 
-    fn validate(&self, api_version: u32, instance: &RuntimeInstanceId) -> ApiResult<()> {
+    pub(crate) fn validate(&self, api_version: u32, instance: &RuntimeInstanceId) -> ApiResult<()> {
         if api_version != APPLICATION_API_VERSION {
             return Err(ApiError::new(
                 ApiErrorCode::InvalidVersion,
