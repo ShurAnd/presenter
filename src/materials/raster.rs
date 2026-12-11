@@ -2,9 +2,7 @@ use crate::fleet::raster::{
     manifest_key, RasterManifest, RasterSlideMetadata, RASTER_EXPORT_VERSION,
     RASTER_PROFILE_1920X1080,
 };
-use crate::fleet::sync::{
-    Snapshot as SyncSnapshot, RasterPriority, RasterSlideTransferState, RasterSource,
-};
+use crate::fleet::sync::{RasterPriority, RasterSlideTransferState, RasterSource};
 use crate::materials::preview::{
     PreviewEngine, PreviewKey, PreviewPriority, PreviewState, RasterImageMetadata,
     RASTER_1920X1080_PNG,
@@ -15,18 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::application::raster::RasterSyncPort;
-
-/// Существующий worker как порт: используется интеграционными тестами Raster.
-/// Production GUI передаёт ApplicationHandle, а не собственный handle.
-impl RasterSyncPort for crate::fleet::sync::Handle {
-    fn raster_snapshot(&self) -> SyncSnapshot {
-        self.snapshot()
-    }
-
-    fn set_raster_tasks(&self, sources: Vec<RasterSource>) {
-        self.set_raster_tasks(sources);
-    }
-}
 
 const MAX_PENDING_RASTER: usize = 12;
 

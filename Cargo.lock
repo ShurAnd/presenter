@@ -3199,6 +3199,7 @@ dependencies = [
  "hayro",
  "image",
  "pdfium-render",
+ "presentator-application",
  "presentator-core",
  "presentator-diagnostics",
  "presentator-engine-api",
@@ -3222,6 +3223,22 @@ dependencies = [
  "windows",
  "winresource",
  "zip",
+]
+
+[[package]]
+name = "presentator-application"
+version = "3.2.0"
+dependencies = [
+ "presentator-core",
+ "presentator-diagnostics",
+ "presentator-engine-api",
+ "presentator-fleet",
+ "presentator-materials",
+ "presentator-recovery",
+ "presentator-storage",
+ "presentator-vinteo",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

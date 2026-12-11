@@ -20,7 +20,7 @@ pub(crate) use presentator_vinteo::{models, protocol};
 pub(crate) use presentator_vinteo::{
     client, start_with, worker, VinteoEvent, VinteoHandle, VinteoRequest, VinteoWhat,
 };
-#[cfg(any(test, debug_assertions))]
+#[cfg(test)]
 pub(crate) use presentator_vinteo::mock;
 pub(crate) use config::VinteoConfig;
 

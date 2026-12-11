@@ -1,0 +1,870 @@
+use super::*;
+
+fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
+    ParticipantSeed {
+        agent_id: id.into(),
+        session_id: 1,
+        show_id,
+        slide_sync: true,
+        chairman_control: true,
+        raster_show: true,
+        chairman_ack: false,
+    }
+}
+
+    #[test]
+    fn group_raster_pdf_and_chairman_keep_expected_availability() {
+        // Смешанная группа: Native-анимации ведут кнопки, Raster не мешает.
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("b".to_string(), DisplayMode::Raster)
+        ]);
+        c.start_with_modes(1, file(), vec![seed("a", 10), seed("b", 20)], &modes);
+        enable_animation(&mut c, &["a"]);
+        let mut native = status_click(10, 1, 0, 2, 0, 1);
+        native.total_slides = Some(1);
+        c.on_status("a", &native, now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true }
+        );
+        let mut done = status_click(10, 1, 2, 2, 0, 2);
+        done.total_slides = Some(1);
+        c.on_status("a", &done, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false }
+        );
+
+        // Raster без Native: обычные границы слайдов.
+        let mut c = ShowCoordinator::default();
+        let raster_modes = BTreeMap::from([("a".to_string(), DisplayMode::Raster)]);
+        c.start_with_modes(1, file(), vec![seed("a", 10)], &raster_modes);
+        let mut first = raster_status(10, 1, 0, 1);
+        first.total_slides = Some(3);
+        c.on_status("a", &first, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true }
+        );
+        let mut id = 6900;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        c.go_to(3, now, &mut next).unwrap();
+        let mut last = raster_status(10, 3, 0, 2);
+        last.total_slides = Some(3);
+        c.on_status("a", &last, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false }
+        );
+
+        // PDF: обычные границы страниц.
+        let mut c = ShowCoordinator::default();
+        let pdf = FileMeta { name: "deck.pdf".into(), ..file() };
+        c.start(1, pdf, vec![seed("a", 10)]);
+        let mut first = status(10, 1, 0, 1);
+        first.total_slides = Some(3);
+        c.on_status("a", &first, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: false, next: true }
+        );
+        let mut id = 6950;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        c.go_to(3, now, &mut next).unwrap();
+        let mut last = status(10, 3, 0, 2);
+        last.total_slides = Some(3);
+        c.on_status("a", &last, now);
+        assert_eq!(
+            c.navigation_availability(),
+            NavigationAvailability { prev: true, next: false }
+        );
+
+        // Действующий председатель блокирует кнопки оператора.
+        let (mut chairman, now) = chairman_group();
+        complete_assignment(&mut chairman, "a", now).unwrap();
+        assert_eq!(
+            chairman.navigation_availability(),
+            NavigationAvailability::default()
+        );
+    }
+
+    #[test]
+    fn chairman_assignment_does_not_switch_other_participants() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), seed("b", 20)],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Native),
+            ])
+        );
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        assert_eq!(
+            c.active().unwrap().participants["b"].display_mode,
+            DisplayMode::Native,
+            "назначение председателя сохраняет Native остальных"
+        );
+    }
+
+    #[test]
+    fn chairman_switch_a_to_b_does_not_restart_third_participant() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![
+                chairman_seed("a", 10),
+                chairman_seed("b", 20),
+                seed("c", 30),
+            ],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Raster),
+                ("c".to_string(), DisplayMode::Raster),
+            ])
+        );
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        c.authorize_session("c", 1);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        let c_show = c.active().unwrap().participants["c"].show_id;
+        assert!(c.begin_chairman_transfer("b", now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(c.active().unwrap().participants["a"].display_mode, DisplayMode::Native);
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Native);
+        assert!(
+            c.active().unwrap().participants["a"].display_transition.is_none(),
+            "бывший председатель остаётся Native без переключения"
+        );
+        assert!(c.active().unwrap().participants["b"].display_transition.is_some());
+        assert!(c.active().unwrap().participants["c"].display_transition.is_none());
+        assert_eq!(c.active().unwrap().participants["c"].show_id, c_show);
+        complete_assignment(&mut c, "b", now).unwrap();
+        assert_eq!(c.control_source(), ControlSource::Chairman("b".into()));
+        assert_eq!(c.active().unwrap().participants["c"].show_id, c_show);
+    }
+
+    #[test]
+    fn chairman_target_change_during_preparation_uses_latest() {
+        let (mut c, now) = chairman_group();
+        let mut next_id = 5000;
+        let mut next = || {
+            next_id += 1;
+            next_id
+        };
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        c.go_to(5, now, &mut next).unwrap();
+        force_all_ready(&mut c);
+        complete_assignment(&mut c, "a", now).unwrap();
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(5));
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 5000;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        let plan = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 1, 10), now, &mut next)
+            .unwrap();
+        assert_eq!(plan.commands[0].position, 10);
+    }
+
+    #[test]
+    fn chairman_fast_a_b_c_uses_last_intent_and_ignores_stale_ack() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![
+                chairman_seed("a", 10),
+                chairman_seed("b", 20),
+                chairman_seed("c", 30),
+            ],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Raster),
+                ("c".to_string(), DisplayMode::Raster),
+            ])
+        );
+        for id in ["a", "b", "c"] {
+            c.authorize_session(id, 1);
+        }
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        assert!(c.begin_chairman_transfer("b", now).unwrap());
+        force_all_ready(&mut c);
+        let b_state = c.chairman_prepare_tick(now).unwrap().expect("b authority");
+        assert!(c.begin_chairman_transfer("c", now).unwrap());
+        assert_eq!(c.chairman_transfer().unwrap().candidate, "c");
+        force_all_ready(&mut c);
+        let c_state = c.chairman_prepare_tick(now).unwrap().expect("c authority");
+        assert!(c_state.authority_epoch > b_state.authority_epoch);
+        let stale = ChairmanAuthorityAck {
+            state: Some(b_state),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("b", 1, &stale, now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        complete_assignment(&mut c, "c", now).unwrap();
+        assert_eq!(c.control_source(), ControlSource::Chairman("c".into()));
+    }
+
+    #[test]
+    fn chairman_delivery_failures_are_bounded() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        for _ in 0..3 {
+            c.on_chairman_authority_delivered(
+                "a",
+                1,
+                &Some(state.clone()),
+                &Err("очередь заполнена".into()),
+                now
+            );
+        }
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(
+            c.chairman_transfer().unwrap().phase,
+            ChairmanTransferPhase::Failed
+        );
+        assert!(c.chairman_transfer().unwrap().error.is_some());
+        // Повторная попытка явно начинает новую подготовку.
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        assert_eq!(
+            c.chairman_transfer().unwrap().phase,
+            ChairmanTransferPhase::Preparing
+        );
+    }
+
+    #[test]
+    fn chairman_ack_timeout_issues_new_epoch_and_ignores_old_ack() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let first = c.chairman_prepare_tick(now).unwrap().unwrap();
+        let later = now + CHAIRMAN_AUTHORITY_TIMEOUT + Duration::from_millis(1);
+        assert!(c.chairman_prepare_tick(later).unwrap().is_none());
+        let retry = later + CHAIRMAN_RETRY_DELAY + Duration::from_millis(1);
+        let second = c.chairman_prepare_tick(retry).unwrap().unwrap();
+        assert!(second.authority_epoch > first.authority_epoch);
+        let old_ack = ChairmanAuthorityAck {
+            state: Some(first),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("a", 1, &old_ack, retry).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        let new_ack = ChairmanAuthorityAck {
+            state: Some(second),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(c.on_chairman_ack("a", 1, &new_ack, retry).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+    }
+
+    #[test]
+    fn chairman_pptx_replacement_preserves_device_with_new_epoch() {
+        let (mut c, now) = chairman_group();
+        let old_epoch = complete_assignment(&mut c, "a", now).unwrap();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("b".to_string(), DisplayMode::Raster),
+        ]);
+        let plan = c.start_with_modes(
+            2,
+            other_file(),
+            vec![chairman_seed("a", 30), seed("b", 40)],
+            &modes
+        );
+        assert!(plan.close.is_empty());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(c.chairman_appointment(), Some("a"));
+        assert_eq!(c.active().unwrap().material, other_file());
+        assert_eq!(
+            c.active().unwrap().participants["a"].display_mode,
+            DisplayMode::Native
+        );
+        assert_eq!(
+            c.active().unwrap().participants["b"].display_mode,
+            DisplayMode::Raster
+        );
+        assert!(c.chairman_transfer().is_some());
+        let new_epoch = complete_assignment(&mut c, "a", now).unwrap();
+        assert!(new_epoch > old_epoch, "новый материал получает новое поколение");
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+    }
+
+    #[test]
+    fn chairman_close_during_transfer_clears_everything() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        c.close_active();
+        assert!(c.chairman_transfer().is_none());
+        assert!(c.chairman_appointment().is_none());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert!(c.active().unwrap().closing);
+    }
+
+    #[test]
+    fn chairman_legacy_chairman_without_ack_activates_after_delivery() {
+        let mut c = ShowCoordinator::default();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![chairman_legacy_seed("a", 10), seed("b", 20)],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Raster),
+            ])
+        );
+        c.authorize_session("a", 1);
+        c.authorize_session("b", 1);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        assert!(!c.chairman_transfer().unwrap().requires_ack);
+        c.on_chairman_authority_delivered("a", 1, &Some(state), &Ok(()), now);
+        assert!(c.chairman_prepare_tick(now).unwrap().is_none());
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+    }
+
+    #[test]
+    fn chairman_navigation_does_not_clear_pending_controller_command() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        {
+            let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+            participant.pending = Some(PendingSlide {
+                operation_id: 777,
+                target_slide: 5,
+                target_click: None,
+                absolute_click: false,
+                sent: true,
+                accepted: false,
+                deadline: now + SLIDE_CONFIRM_TIMEOUT,
+                error: None,
+                force: true
+            });
+            participant.inflight = Some((777, 5));
+        }
+        let mut id = 6000;
+        let mut next = || { id += 1; id };
+        let mut stale = chairman_event(epoch, 1, 6);
+        stale.goto_operation_id = 0;
+        let plan = c
+            .on_chairman_navigation("a", 1, &stale, now, &mut next)
+            .unwrap();
+        assert!(plan.commands.is_empty());
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.pending.is_some());
+        assert!(participant.inflight.is_some());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        // Событие, наблюдённое уже после завершения GoTo Controller, является
+        // самостоятельным переходом и освобождает операцию.
+        let mut after_goto = chairman_event(epoch, 2, 6);
+        after_goto.goto_operation_id = 777;
+        let plan = c
+            .on_chairman_navigation("a", 1, &after_goto, now, &mut next)
+            .unwrap();
+        assert_eq!(plan.commands[0].position, 6);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.pending.is_none());
+        assert!(participant.inflight.is_none());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(6));
+    }
+
+    #[test]
+    fn chairman_invalid_ack_does_not_activate_or_change_target() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        let before = c.active().unwrap().target_slide;
+        c.active.as_mut().unwrap().total_slides = Some(5);
+        let out_of_range = ChairmanAuthorityAck {
+            state: Some(state.clone()),
+            applied: true,
+            slide: Some(99),
+            sequence: 0,
+            error: None
+        };
+        assert!(c.on_chairman_ack("a", 1, &out_of_range, now).is_err());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(c.active().unwrap().target_slide, before);
+        let wrong_session = ChairmanAuthorityAck {
+            state: Some(state),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("a", 2, &wrong_session, now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert_eq!(c.active().unwrap().target_slide, before);
+    }
+
+    #[test]
+    fn chairman_ack_position_change_without_operator_intent_is_adopted() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+        // Председатель успел перейти на слайд 4 после проверки готовности,
+        // но до применения полномочий; цель оператора не менялась.
+        let ack = ChairmanAuthorityAck {
+            state: Some(state),
+            applied: true,
+            slide: Some(4),
+            sequence: 0,
+            error: None
+        };
+        let mut id = 7000;
+        let mut next = || { id += 1; id };
+        let (active, plan) = c
+            .on_chairman_ack_reconciled("a", 1, &ack, now, &mut next)
+            .unwrap();
+        assert!(active);
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(4));
+        assert!(plan.commands.iter().all(|command| command.agent_id == "b"));
+        assert_eq!(plan.commands[0].position, 4);
+    }
+
+    #[test]
+    fn chairman_operator_target_change_during_ack_reissues_authority() {
+        let (mut c, now) = chairman_group();
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        force_all_ready(&mut c);
+        let first = c.chairman_prepare_tick(now).unwrap().unwrap();
+        let mut id = 7100;
+        let mut next = || { id += 1; id };
+        c.go_to(5, now, &mut next).unwrap();
+        let stale = ChairmanAuthorityAck {
+            state: Some(first.clone()),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None
+        };
+        assert!(!c.on_chairman_ack("a", 1, &stale, now).unwrap());
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        force_all_ready(&mut c);
+        let retry = now + CHAIRMAN_RETRY_DELAY + Duration::from_millis(1);
+        let second = c.chairman_prepare_tick(retry).unwrap().unwrap();
+        assert!(second.authority_epoch > first.authority_epoch);
+        let ack = ChairmanAuthorityAck {
+            state: Some(second),
+            applied: true,
+            slide: Some(5),
+            sequence: 0,
+            error: None
+        };
+        assert!(c.on_chairman_ack("a", 1, &ack, retry).unwrap());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(5));
+    }
+
+    #[test]
+    fn chairman_navigation_updates_group_without_reverse_goto() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 4000;
+        let mut next = || { id += 1; id };
+        let plan = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 1, 3), now, &mut next)
+            .unwrap();
+        assert!(plan.commands.iter().all(|command| command.agent_id == "b"),
+            "председатель не получает обратный GoTo");
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, 3);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+        assert_eq!(c.sync_summary(), Some((1, 2)));
+        let mut confirmed = status(10, 3, 0, 2);
+        confirmed.session_id = 1;
+        let repeat = c.on_status("a", &confirmed, now);
+        assert!(repeat.commands.is_empty(), "подтверждение статуса не создаёт команду");
+        assert!(c.chairman_state_for_agent("a").is_some());
+    }
+
+    #[test]
+    fn chairman_click_updates_native_steps_and_raster_slide_only() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("b".to_string(), DisplayMode::Native),
+            ("c".to_string(), DisplayMode::Raster),
+        ]);
+        c.start_with_modes(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), chairman_seed("b", 20), seed("c", 30)],
+            &modes
+        );
+        c.update_slide_animation_capability("a", true);
+        c.update_slide_animation_capability("b", true);
+        for id in ["a", "b", "c"] {
+            c.authorize_session(id, 1);
+        }
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
+        c.on_status("b", &status_click(20, 1, 0, 3, 0, 1), now);
+        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        assert!(
+            c.request_display_mode("a", DisplayMode::Raster, now).is_err(),
+            "действующего председателя нельзя переключить в Raster"
+        );
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 4200;
+        let mut next = || { id += 1; id };
+
+        let mut click = chairman_event(epoch, 1, 1);
+        click.click_index = Some(1);
+        click.click_count = Some(3);
+        let plan = c.on_chairman_navigation("a", 1, &click, now, &mut next).unwrap();
+        assert_eq!(c.active().unwrap().target_click, Some(1));
+        assert_eq!(
+            plan.commands.len(),
+            1,
+            "Raster не получает шаг анимации: {:?}",
+            plan.commands
+        );
+        assert_eq!(plan.commands[0].agent_id, "b");
+        assert_eq!(plan.commands[0].click_index, Some(1));
+        assert!(!plan.commands.iter().any(|command| command.agent_id == "a"));
+
+        let mut hyperlink = chairman_event(epoch, 2, 2);
+        hyperlink.click_index = Some(0);
+        hyperlink.click_count = Some(3);
+        let plan = c.on_chairman_navigation("a", 1, &hyperlink, now, &mut next).unwrap();
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+        assert_eq!(c.active().unwrap().target_click, Some(0));
+        let b = plan
+            .commands
+            .iter()
+            .find(|command| command.agent_id == "b")
+            .expect("Native получает шаг");
+        assert_eq!(b.click_index, Some(0));
+        let c_command = plan
+            .commands
+            .iter()
+            .find(|command| command.agent_id == "c")
+            .expect("Raster получает новый слайд");
+        assert_eq!(c_command.position, ShowPosition::Indexed(2));
+        assert_eq!(c_command.click_index, None);
+    }
+
+    #[test]
+    fn chairman_media_targets_selected_shape_without_loop() {
+        use presentator_fleet::protocol::{ChairmanMediaCommand, MediaControl};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), chairman_seed("b", 20)]
+        );
+        c.update_embedded_media_capability("a", true);
+        c.update_embedded_media_capability("b", true);
+        for id in ["a", "b"] {
+            c.authorize_session(id, 1);
+        }
+        c.on_status(
+            "a",
+            &status_with_media(10, 1, vec![media_obj(5, true), media_obj(6, false)], 1),
+            now
+        );
+        c.on_status(
+            "b",
+            &status_with_media(20, 1, vec![media_obj(5, true), media_obj(6, false)], 1),
+            now
+        );
+        complete_assignment(&mut c, "a", now).unwrap();
+        let quiet = c.on_status(
+            "a",
+            &status_with_media(10, 1, vec![media_obj(5, true), media_obj(6, false)], 2),
+            now
+        );
+        assert!(
+            quiet.media.is_empty(),
+            "изменение Player.State не создаёт групповое медианамерение"
+        );
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 4300;
+        let mut next = || { id += 1; id };
+        assert!(
+            c.media_control(1, 5, MediaControl::Play, &mut next).is_err(),
+            "оператор не конкурирует с председателем"
+        );
+        let command = ChairmanMediaCommand {
+            show_id: 10,
+            presentation_sha256: file().sha256,
+            slide: 1,
+            shape_id: 6,
+            authority_epoch: epoch,
+            sequence: 1,
+            control: MediaControl::Restart
+        };
+        let plan = c
+            .on_chairman_media_command("a", 1, &command, &mut next)
+            .unwrap();
+        assert_eq!(plan.media.len(), 2, "явная команда идёт и председателю, и Native-участнику");
+        assert!(plan.media.iter().any(|command| command.agent_id == "a"));
+        assert!(plan.media.iter().any(|command| command.agent_id == "b"));
+        assert!(plan.media.iter().all(|command| command.shape_id == 6));
+        assert!(plan
+            .media
+            .iter()
+            .all(|command| command.control == MediaControl::Restart));
+        assert_ne!(
+            plan.media[0].operation_id,
+            plan.media[1].operation_id,
+            "каждое устройство получает отдельную операцию"
+        );
+        let repeat = c
+            .on_chairman_media_command("a", 1, &command, &mut next)
+            .unwrap();
+        assert!(repeat.media.is_empty(), "повторная sequence не выполняется");
+        let mut wrong_shape = command.clone();
+        wrong_shape.sequence = 2;
+        wrong_shape.shape_id = 99;
+        assert!(c
+            .on_chairman_media_command("a", 1, &wrong_shape, &mut next)
+            .is_err());
+        let mut wrong_slide = command.clone();
+        wrong_slide.sequence = 2;
+        wrong_slide.slide = 2;
+        assert!(c
+            .on_chairman_media_command("a", 1, &wrong_slide, &mut next)
+            .is_err());
+        let mut wrong_sha = command.clone();
+        wrong_sha.sequence = 2;
+        wrong_sha.presentation_sha256 = "b".repeat(64);
+        assert!(c
+            .on_chairman_media_command("a", 1, &wrong_sha, &mut next)
+            .is_err());
+        c.capture_control().unwrap();
+        let mut after_revoke = command.clone();
+        after_revoke.sequence = 3;
+        assert!(c
+            .on_chairman_media_command("a", 1, &after_revoke, &mut next)
+            .is_err());
+    }
+
+    #[test]
+    fn chairman_media_executes_on_single_native_and_skips_raster() {
+        use presentator_fleet::protocol::{ChairmanMediaCommand, MediaControl};
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let modes = BTreeMap::from([
+            ("a".to_string(), DisplayMode::Native),
+            ("c".to_string(), DisplayMode::Raster),
+        ]);
+        c.start_with_modes(
+            1,
+            file(),
+            vec![chairman_seed("a", 10), seed("c", 30)],
+            &modes
+        );
+        c.update_embedded_media_capability("a", true);
+        for id in ["a", "c"] {
+            c.authorize_session(id, 1);
+        }
+        c.on_status(
+            "a",
+            &status_with_media(10, 1, vec![media_obj(5, true)], 1),
+            now
+        );
+        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        complete_assignment(&mut c, "a", now).unwrap();
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 4320;
+        let mut next = || { id += 1; id };
+        let command = ChairmanMediaCommand {
+            show_id: 10,
+            presentation_sha256: file().sha256,
+            slide: 1,
+            shape_id: 5,
+            authority_epoch: epoch,
+            sequence: 1,
+            control: MediaControl::Play
+        };
+        let plan = c
+            .on_chairman_media_command("a", 1, &command, &mut next)
+            .unwrap();
+        assert_eq!(plan.media.len(), 1, "Raster не получает MediaControl");
+        assert_eq!(plan.media[0].agent_id, "a");
+        assert_eq!(plan.media[0].control, MediaControl::Play);
+    }
+
+    #[test]
+    fn chairman_ordinary_agent_and_stale_epoch_do_not_change_target() {
+        let (mut c, now) = chairman_group();
+        let mut id = 4100;
+        let mut next = || { id += 1; id };
+        complete_assignment(&mut c, "a", now).unwrap();
+        let mut old_epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let before = c.active().unwrap().target_slide;
+        assert!(c
+            .on_chairman_navigation("b", 1, &chairman_event(old_epoch, 1, 5), now, &mut next)
+            .is_err());
+        let mut wrong_sha = chairman_event(old_epoch, 1, 5);
+        wrong_sha.presentation_sha256 = "b".repeat(64);
+        assert!(c
+            .on_chairman_navigation("a", 1, &wrong_sha, now, &mut next)
+            .is_err());
+        let mut wrong_show = chairman_event(old_epoch, 1, 5);
+        wrong_show.show_id = 99;
+        assert!(c
+            .on_chairman_navigation("a", 1, &wrong_show, now, &mut next)
+            .is_err());
+        assert_eq!(c.active().unwrap().target_slide, before);
+        c.capture_control().unwrap();
+        old_epoch = 1;
+        assert!(c
+            .on_chairman_navigation("a", 1, &chairman_event(old_epoch, 2, 6), now, &mut next)
+            .is_err());
+        assert_eq!(c.active().unwrap().target_slide, before, "старый epoch игнорируется");
+        assert_eq!(c.control_source(), ControlSource::Operator);
+    }
+
+    #[test]
+    fn chairman_arbitrary_slide_jump_and_fast_changes_use_latest_target() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
+        let mut id = 4300;
+        let mut next = || { id += 1; id };
+        let first = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 1, 10), now, &mut next)
+            .unwrap();
+        assert!(first.commands.iter().all(|command| command.agent_id == "b"));
+        assert_eq!(first.commands[0].position, 10);
+        let back = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 2, 3), now, &mut next)
+            .unwrap();
+        assert!(back.commands.iter().all(|command| command.agent_id == "b"));
+        assert_eq!(back.commands[0].position, 3);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
+        assert!(c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 2, 10), now, &mut next)
+            .is_ok_and(|plan| plan.commands.is_empty()), "устаревшая последовательность не применяется");
+    }
+
+    #[test]
+    fn video_chairman_assignment_rejects_missing_runtime_and_reissues_for_new_material() {
+        use presentator_fleet::protocol::VideoPhase;
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, video_file(), vec![video_chair_seed("a", 10)]);
+        enable_video_chairman(&mut c, &["a"]);
+        c.authorize_session("a", 1);
+        assert!(
+            c.begin_chairman_transfer("a", now)
+                .unwrap_err()
+                .contains("VideoRuntime")
+        );
+        c.on_status("a", &video_chair_status(10, VideoPhase::Ready, 1, Some(false), None), now);
+        assert!(c.begin_chairman_transfer("a", now).unwrap());
+        let first = c.chairman_prepare_tick(now).unwrap().expect("authority");
+        c.on_chairman_authority_delivered("a", 1, &Some(first.clone()), &Ok(()), now);
+        c.on_chairman_ack_reconciled(
+            "a",
+            1,
+            &presentator_fleet::protocol::ChairmanAuthorityAck {
+                state: Some(first.clone()),
+                applied: true,
+                slide: None,
+                sequence: 0,
+                error: None
+            },
+            now,
+            &mut || 1
+        )
+        .unwrap();
+        // Новый доклад с тем же проверенным видео: назначение сохраняется,
+        // старое право отзывается и epoch выдаётся заново.
+        c.start(2, video_file(), vec![video_chair_seed("a", 30)]);
+        enable_video_chairman(&mut c, &["a"]);
+        assert_eq!(c.chairman_appointment(), Some("a"));
+        assert!(c.chairman_state_for_agent("a").is_none());
+        c.on_status("a", &video_chair_status(30, VideoPhase::Ready, 1, Some(false), None), now);
+        c.authorize_session("a", 1);
+        // start_with_modes уже создала подготовку для сохранённого назначения;
+        // повторный begin может вернуть false, но новое право всё равно выдаётся.
+        let _ = c.begin_chairman_transfer("a", now).unwrap();
+        let second = c.chairman_prepare_tick(now).unwrap().expect("new authority");
+        assert!(
+            second.authority_epoch > first.authority_epoch,
+            "epoch не переносится на новый материал"
+        );
+        assert_eq!(second.show_id, 30);
+    }
+
+    #[test]
+    fn video_chairman_appointment_survives_ppt_video_ppt_without_old_epoch() {
+        let (mut c, now) = chairman_group();
+        let first_epoch = complete_assignment(&mut c, "a", now).unwrap();
+        let video = FileMeta {
+            sha256: "9".repeat(64),
+            size: 2048,
+            name: "clip.mp4".into()
+        };
+        c.start(2, video, vec![video_chair_seed("a", 40)]);
+        enable_video_chairman(&mut c, &["a"]);
+        assert_eq!(c.chairman_appointment(), Some("a"));
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        let transfer = c.chairman_transfer().expect("video authority prepared");
+        assert_eq!(transfer.kind, MaterialKind::Video);
+        assert_eq!(
+            c.chairman_state_for_agent("a"),
+            None,
+            "старый epoch не переносится"
+        );
+        // Затем возврат к PowerPoint: назначение сохраняется и снова требует
+        // отдельного подтверждения для нового материала.
+        c.start(3, file(), vec![chairman_seed("a", 50)]);
+        assert_eq!(c.chairman_appointment(), Some("a"));
+        let transfer = c.chairman_transfer().expect("ppt authority prepared");
+        assert_eq!(transfer.kind, MaterialKind::PowerPoint);
+        assert!(first_epoch > 0);
+    }

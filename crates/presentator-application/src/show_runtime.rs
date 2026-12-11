@@ -1,0 +1,1579 @@
+//! Application-owned show execution: единственный ShowService, сетевой
+//! dispatcher и платформенные эффекты. Runtime вызывает этот модуль только со
+//! своего потока; GUI получает immutable ShowSnapshot и типизированные effects.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use presentator_fleet::protocol::{
+    FileMeta, MediaControl, NativeAction, PresentationPhase, PresentationStatus, ShowReturnState,
+    VideoControl,
+};
+use presentator_recovery::{
+    now_unix_ms, SavedActiveShow, SavedMaterial, SavedParticipant, SavedPhase, SavedRetired,
+    STATE_VERSION,
+};
+use presentator_fleet::{AgentRegistry, ControllerHandle};
+use presentator_core::material::{DisplayMode, MaterialKind, ShowPosition};
+use crate::show_coordinator::{
+    NavigationPlan, OpenCommand, ParticipantSeed, SlideCommand, StartPlan,
+};
+
+use super::commands::{ShowDispatch, ShowRecoveryHint};
+
+use super::effects::{EffectId, EffectStatus, PendingEffect, PlatformEffect, PlatformEffectResult};
+use super::show::{
+    next_presentation_id, reserve_presentation_id_above, ShowService, ShowSnapshot,
+};
+use super::show_dispatch::{
+    execute_actions, DispatchParticipant, DispatchView, FleetCommandSink, RasterDispatchPort,
+};
+
+const PRESENTATION_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+const PRESENTATION_CLOSE_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_PENDING_EFFECTS: usize = 64;
+const EFFECT_CONFIRM_DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug)]
+struct PendingPresentation {
+    session_id: u64,
+    show_id: u64,
+    kind: PendingKind,
+    result_deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingKind {
+    Open,
+    Close,
+}
+
+pub struct ShowRuntime {
+    service: ShowService,
+    effects: SyncSender<PlatformEffect>,
+    handle: Option<Arc<ControllerHandle>>,
+    generation: u64,
+    pending_effects: BTreeMap<EffectId, PendingEffect>,
+    pending_presentations: BTreeMap<(String, u64), PendingPresentation>,
+    ppt_closing: bool,
+    last_effect_error: Option<String>,
+    last_effect_status: Option<String>,
+    last_dispatch_sent: usize,
+    last_dispatch_failed: usize,
+    return_sent: HashMap<String, (u64, Option<ShowReturnState>)>,
+    last_chairman_send: Option<(String, u64, Instant)>,
+    recovery_hint: Option<ShowRecoveryHint>,
+    view_revision: Cell<u64>,
+    dirty: bool,
+}
+
+impl ShowRuntime {
+    pub fn new(
+            effects: SyncSender<PlatformEffect>,
+    ) -> Self {
+        Self {
+            service: ShowService::default(),
+            effects,
+            handle: None,
+            generation: 0,
+            pending_effects: BTreeMap::new(),
+            pending_presentations: BTreeMap::new(),
+            ppt_closing: false,
+            last_effect_error: None,
+            last_effect_status: None,
+            last_dispatch_sent: 0,
+            last_dispatch_failed: 0,
+            return_sent: HashMap::new(),
+            last_chairman_send: None,
+            recovery_hint: None,
+            view_revision: Cell::new(0),
+            dirty: true,
+        }
+    }
+
+    pub fn snapshot(&self) -> ShowSnapshot {
+        let revision = self.view_revision.get().wrapping_add(1).max(1);
+        self.view_revision.set(revision);
+        let mut snapshot = self.service.snapshot();
+        snapshot.revision = revision;
+        snapshot.platform_error = self.last_effect_error.clone();
+        snapshot.last_effect_status = self.last_effect_status.clone();
+        snapshot.pending_confirmations = self.pending_presentations.len();
+        snapshot.dispatch_failures = self.last_dispatch_failed;
+        snapshot.pending_effects = self
+            .pending_effects
+            .iter()
+            .map(|(id, pending)| pending.view(*id))
+            .collect();
+        snapshot
+    }
+
+    pub fn build_recovery_snapshot(
+        &self,
+        hint: Option<&ShowRecoveryHint>,
+        force_closing: bool,
+        chairman_hint: Option<String>,
+    ) -> Option<SavedActiveShow> {
+        recovery_snapshot(&self.service.snapshot(), hint, force_closing, chairman_hint)
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn set_handle(
+        &mut self,
+        handle: Option<Arc<ControllerHandle>>,
+        generation: u64,
+    ) {
+        if self.generation != generation {
+            for (_, pending) in std::mem::take(&mut self.pending_effects) {
+                self.last_effect_status =
+                    Some(format!("{}: cancelled (generation changed)", pending.kind));
+            }
+        }
+        self.handle = handle;
+        self.generation = generation;
+        self.pending_presentations.clear();
+        self.return_sent.clear();
+        if self.last_effect_status.is_some() {
+            self.dirty = true;
+        }
+        self.dirty = true;
+    }
+
+    pub fn set_ppt_closing(&mut self, closing: bool) {
+        if self.ppt_closing != closing {
+            self.ppt_closing = closing;
+            if closing {
+                self.service.clear_local_observation();
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        group_id: u64,
+        material: FileMeta,
+        seeds: Vec<ParticipantSeed>,
+        modes: &BTreeMap<String, DisplayMode>,
+        recovery: &mut super::recovery::RecoveryService,
+        hint: Option<&ShowRecoveryHint>,
+        registry: &AgentRegistry,
+        now: Instant,
+    ) -> Result<(StartPlan, ShowDispatch), String> {
+        let transaction = self.service.begin_transaction();
+        let previous_hint = self.recovery_hint.clone();
+        self.recovery_hint = hint.cloned();
+        let plan = self.service.start_with_modes(group_id, material.clone(), seeds.clone(), modes);
+        // Сессия авторизуется для всех seeds, но capabilities применяются
+        // только от актуальной Online-записи registry с тем же session_id.
+        for seed in &seeds {
+            self.service
+                .authorize_session(&seed.agent_id, seed.session_id);
+        }
+        for seed in &seeds {
+            if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
+                continue;
+            }
+            let Some(record) = registry.get(&seed.agent_id) else {
+                presentator_diagnostics::jlog!(
+                    "[ShowRuntime] SHOW_CAPABILITIES_SKIPPED group={} agent={} session={} reason=no_registry_record",
+                    group_id,
+                    seed.agent_id,
+                    seed.session_id
+                );
+                continue;
+            };
+            if record.state != presentator_fleet::registry::AgentConnectionState::Online {
+                presentator_diagnostics::jlog!(
+                    "[ShowRuntime] SHOW_CAPABILITIES_SKIPPED group={} agent={} session={} reason=agent_offline",
+                    group_id,
+                    seed.agent_id,
+                    seed.session_id
+                );
+                continue;
+            }
+            if record.session_id != seed.session_id {
+                presentator_diagnostics::jlog!(
+                    "[ShowRuntime] SHOW_CAPABILITIES_SKIPPED group={} agent={} session={} registry_session={} reason=stale_session",
+                    group_id,
+                    seed.agent_id,
+                    seed.session_id,
+                    record.session_id
+                );
+                continue;
+            }
+            self.apply_agent_capabilities(record);
+        }
+        let capability_snapshot = self.service.snapshot();
+        for seed in &seeds {
+            let Some(participant) = capability_snapshot.participants.get(&seed.agent_id) else {
+                continue;
+            };
+            presentator_diagnostics::jlog!(
+                "[ShowRuntime] SHOW_PARTICIPANT_CAPABILITIES group={} agent={} session={} slide_sync={} animation_sync={} native_action={} absolute_click={} video_seek={} embedded_media={} chairman_video={}",
+                group_id,
+                participant.agent_id,
+                participant.session_id,
+                participant.slide_sync,
+                participant.animation_sync,
+                participant.native_action,
+                participant.absolute_click,
+                participant.video_seek,
+                participant.embedded_media,
+                participant.chairman_video
+            );
+        }
+        let saved = recovery_snapshot(&self.service.snapshot(), hint, false, None);
+        if let Err(error) = recovery.save_critical(saved.as_ref(), false) {
+            self.service.rollback(transaction);
+            self.recovery_hint = previous_hint;
+            return Err(error);
+        }
+        self.service.commit(transaction);
+        let mut next = || next_presentation_id();
+        let mut dispatch = ShowDispatch::default();
+        let mut close_plan = NavigationPlan::default();
+        close_plan.close = plan.close.clone();
+        self.dispatch_plan(close_plan, registry, now, &mut next);
+        dispatch.close_sent = self.last_dispatch_sent;
+        dispatch.close_failed = self.last_dispatch_failed;
+        for seed in &seeds {
+            if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
+                continue;
+            }
+            let Some(record) = registry.get(&seed.agent_id) else {
+                dispatch.open_failed += 1;
+                continue;
+            };
+            if record.state != presentator_fleet::registry::AgentConnectionState::Online
+                || record.session_id != seed.session_id
+            {
+                self.service.on_offline(&seed.agent_id, seed.session_id);
+                dispatch.open_failed += 1;
+                continue;
+            }
+            let mode = self
+                .service
+                .snapshot()
+                .participants
+                .get(&seed.agent_id)
+                .map_or(DisplayMode::Native, |participant| participant.display_mode);
+            let kind = MaterialKind::from_name(&material.name);
+            let total_slides = match kind {
+                Some(MaterialKind::PowerPoint | MaterialKind::Pdf) => self
+                    .recovery_hint
+                    .as_ref()
+                    .and_then(|hint| hint.total_slides)
+                    .or_else(|| self.service.snapshot().total_slides),
+                _ => None,
+            };
+            let command = OpenCommand {
+                agent_id: seed.agent_id.clone(),
+                session_id: seed.session_id,
+                show_id: seed.show_id,
+                operation_id: next_presentation_id(),
+                intent_seq: self.service.snapshot().intent_seq,
+                file: material.clone(),
+                display_mode: mode,
+                slide: (mode == DisplayMode::Raster).then_some(1),
+                total_slides,
+            };
+            presentator_diagnostics::jlog!(
+                "[ShowRuntime] OPEN_COMMAND agent={} show={} slide={:?} total_slides={:?}",
+                command.agent_id,
+                command.show_id,
+                command.slide,
+                command.total_slides
+            );
+            let mut plan = NavigationPlan::default();
+            plan.open.push(command);
+            self.dispatch_plan(plan, registry, now, &mut next);
+            dispatch.open_sent += self.last_dispatch_sent;
+            dispatch.open_failed += self.last_dispatch_failed;
+        }
+        dispatch.sent = dispatch.open_sent + dispatch.close_sent;
+        dispatch.failed = dispatch.open_failed + dispatch.close_failed;
+        let effect_id = self.allocate_effect();
+        self.push_effect(
+            PlatformEffect::SceneMaterialStarted {
+                id: effect_id,
+                generation: self.generation,
+                group_id,
+                material_sha256: material.sha256.clone(),
+                expires_at: now + EFFECT_CONFIRM_DEADLINE,
+            },
+            now,
+        );
+        self.dirty = true;
+        Ok((plan, dispatch))
+    }
+
+    pub fn close(
+        &mut self,
+        saved: Option<Arc<presentator_recovery::SavedActiveShow>>,
+        recovery: &mut super::recovery::RecoveryService,
+        registry: &AgentRegistry,
+        now: Instant,
+    ) -> Result<(StartPlan, ShowDispatch), String> {
+        // Close после отменённого Pending Start — идемпотентный no-op: шоу
+        // ещё не стало активным, поэтому durable-запись не требуется.
+        if self.service.active().is_none() && self.service.retired().next().is_none() {
+            return Ok((StartPlan::default(), ShowDispatch::default()));
+        }
+        let (group_id, material_sha256) = self
+            .service
+            .active()
+            .map(|active| (active.group_id, active.material.sha256.clone()))
+            .unwrap_or_default();
+        let saved = saved.or_else(|| {
+            self.build_recovery_snapshot(self.recovery_hint.as_ref(), true, None)
+                .map(Arc::new)
+        });
+        let transaction = self.service.begin_transaction();
+        let plan = self.service.close_active();
+        if let Err(error) = recovery.save_critical(saved.as_deref(), true) {
+            self.service.rollback(transaction);
+            return Err(error);
+        }
+        self.service.commit(transaction);
+        let effect_id = self.allocate_effect();
+        self.push_effect(
+            PlatformEffect::CloseLocalGroup {
+                id: effect_id,
+                generation: self.generation,
+                group_id,
+                material_sha256: material_sha256.clone(),
+                expires_at: now + EFFECT_CONFIRM_DEADLINE,
+            },
+            now,
+        );
+        let mut next = || next_presentation_id();
+        let mut close_plan = NavigationPlan::default();
+        close_plan.close = plan.close.clone();
+        self.dispatch_plan(close_plan, registry, now, &mut next);
+        self.dirty = true;
+        Ok((
+            plan,
+            ShowDispatch {
+                sent: self.last_dispatch_sent,
+                failed: self.last_dispatch_failed,
+                open_sent: 0,
+                open_failed: 0,
+                close_sent: self.last_dispatch_sent,
+                close_failed: self.last_dispatch_failed,
+            },
+        ))
+    }
+
+    pub fn force_finish(
+        &mut self,
+        saved: Option<Arc<presentator_recovery::SavedActiveShow>>,
+        recovery: &mut super::recovery::RecoveryService,
+        registry: &AgentRegistry,
+        now: Instant,
+    ) -> Result<(StartPlan, ShowDispatch), String> {
+        let (group_id, material_sha256) = self
+            .service
+            .active()
+            .map(|active| (active.group_id, active.material.sha256.clone()))
+            .unwrap_or_default();
+        let saved = saved.or_else(|| {
+            self.build_recovery_snapshot(self.recovery_hint.as_ref(), true, None)
+                .map(Arc::new)
+        });
+        let transaction = self.service.begin_transaction();
+        let plan = self.service.force_finish_active();
+        if let Err(error) = recovery.save_critical(saved.as_deref(), true) {
+            self.service.rollback(transaction);
+            return Err(error);
+        }
+        self.service.commit(transaction);
+        let effect_id = self.allocate_effect();
+        self.push_effect(
+            PlatformEffect::CloseLocalGroup {
+                id: effect_id,
+                generation: self.generation,
+                group_id,
+                material_sha256: material_sha256.clone(),
+                expires_at: now + EFFECT_CONFIRM_DEADLINE,
+            },
+            now,
+        );
+        let mut next = || next_presentation_id();
+        let mut close_plan = NavigationPlan::default();
+        close_plan.close = plan.close.clone();
+        self.dispatch_plan(close_plan, registry, now, &mut next);
+        self.dirty = true;
+        Ok((
+            plan,
+            ShowDispatch {
+                sent: self.last_dispatch_sent,
+                failed: self.last_dispatch_failed,
+                open_sent: 0,
+                open_failed: 0,
+                close_sent: self.last_dispatch_sent,
+                close_failed: self.last_dispatch_failed,
+            },
+        ))
+    }
+
+    pub fn next(
+        &mut self,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let mut next = || next_presentation_id();
+        let plan = self.service.next(now, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        Ok(plan)
+    }
+
+    pub fn prev(
+        &mut self,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let mut next = || next_presentation_id();
+        let plan = self.service.prev(now, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        Ok(plan)
+    }
+
+    pub fn go_to(
+        &mut self,
+        number: u32,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let mut next = || next_presentation_id();
+        let plan = self.service.go_to(number, now, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        Ok(plan)
+    }
+
+    pub fn native_action(
+        &mut self,
+        action: NativeAction,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let started = Instant::now();
+        let mut next = || next_presentation_id();
+        let plan = self.service.native_action(action, now, &mut next)?;
+        let applied_at = Instant::now();
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        let finished_at = Instant::now();
+        // Monotonic локальные интервалы: границу приёма команды, применение
+        // ShowCoordinator и фактическую отправку. Timestamp Agent сравнивается
+        // отдельно и не требует синхронизации часов двух компьютеров.
+        presentator_diagnostics::jlog!(
+            "[ShowRuntime] NATIVE_ACTION_DISPATCH action={action:?} apply_us={} dispatch_us={} sent={} failed={} pending={}",
+            applied_at.duration_since(started).as_micros(),
+            finished_at.duration_since(applied_at).as_micros(),
+            self.last_dispatch_sent,
+            self.last_dispatch_failed,
+            plan.native_actions.len()
+        );
+        Ok(plan)
+    }
+
+    pub fn synchronize(
+        &mut self,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let mut next = || next_presentation_id();
+        let plan = self.service.synchronize(now, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        Ok(plan)
+    }
+
+    pub fn restore(
+        &mut self,
+        agent_id: Option<&str>,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let mut next = || next_presentation_id();
+        let plan = self.service.restore(agent_id, now, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        Ok(plan)
+    }
+
+    pub fn set_chairman(
+        &mut self,
+        agent_id: &str,
+        now: Instant,
+    ) -> Result<bool, String> {
+        self.service.begin_chairman_transfer(agent_id, now)
+    }
+
+    pub fn cancel_chairman(&mut self) -> Result<(), String> {
+        self.service.cancel_chairman_transfer()
+    }
+
+    pub fn capture_control(&mut self) -> Result<(), String> {
+        self.service.capture_control()
+    }
+
+    pub fn video_control(
+        &mut self,
+        agent_id: Option<&str>,
+        control: VideoControl,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let mut next = || next_presentation_id();
+        let plan = self.service.video_control(agent_id, control, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        if agent_id.is_none() {
+            if let Some(active) = self.service.snapshot().active() {
+                let effect_id = self.allocate_effect();
+                self.push_effect(
+                    PlatformEffect::VideoControl {
+                        id: effect_id,
+                        generation: self.generation,
+                        group_id: active.group_id,
+                        // Локальный video effect принадлежит группе/материалу,
+                        // а не отдельному Agent show_id.
+                        material_sha256: active.material.sha256.clone(),
+                        control,
+                        expires_at: now + EFFECT_CONFIRM_DEADLINE,
+                    },
+                    now,
+                );
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn media_control(
+        &mut self,
+        slide: u32,
+        shape_id: i32,
+        control: MediaControl,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let mut next = || next_presentation_id();
+        let plan = self.service.media_control(slide, shape_id, control, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        Ok(plan)
+    }
+
+    pub fn set_target_selected(&mut self, agent_id: &str, selected: bool) {
+        self.service.set_target_selected(agent_id, selected);
+        self.dirty = true;
+    }
+
+    pub fn select_all(&mut self, agent_ids: Vec<String>, selected: bool) {
+        self.service.select_all(agent_ids, selected);
+        self.dirty = true;
+    }
+
+    pub fn set_next_display_mode(&mut self, agent_id: &str, mode: DisplayMode) {
+        self.service.set_next_display_mode(agent_id, mode);
+        self.dirty = true;
+    }
+
+    pub fn recovery_note_error(&mut self, agent_id: &str, error: String) {
+        self.service.recovery_note_error(agent_id, error);
+        self.dirty = true;
+    }
+
+    pub fn recovery_open(
+        &mut self,
+        request: OpenCommand,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) {
+        let mut next = || next_presentation_id();
+        let plan = self
+            .service
+            .recovery_open_plan(&request, now, &mut next);
+        self.dispatch_plan(plan, registry, now, &mut next);
+        self.dirty = true;
+    }
+
+    pub fn transition_open(
+        &mut self,
+        agent_id: &str,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<(), String> {
+        let mut next = || next_presentation_id();
+        match self.service.transition_open_plan(agent_id, now, &mut next)? {
+            Some(plan) => self.dispatch_plan(plan, registry, now, &mut next),
+            None => {}
+        }
+        Ok(())
+    }
+
+    pub fn transition_close(
+        &mut self,
+        agent_id: &str,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<(), String> {
+        let mut next = || next_presentation_id();
+        match self.service.transition_close_command(agent_id, now, &mut next) {
+            Ok(Some(command)) => {
+                let mut plan = NavigationPlan::default();
+                plan.close.push(command);
+                self.dispatch_plan(plan, registry, now, &mut next);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.service.transition_close_failed(agent_id, error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn transition_failed(&mut self, agent_id: &str, error: String) {
+        self.service.transition_failed(agent_id, error);
+        self.dirty = true;
+    }
+
+    pub fn restore_saved(
+        &mut self,
+        saved: &presentator_recovery::SavedActiveShow,
+        finish: bool,
+        registry: &AgentRegistry,
+    ) {
+        let max_id = saved
+            .group_id
+            .max(saved.participants.iter().map(|p| p.show_id).max().unwrap_or(0))
+            .max(saved.retired.iter().map(|r| r.show_id).max().unwrap_or(0));
+        reserve_presentation_id_above(max_id);
+        let participants: Vec<_> = saved
+            .participants
+            .iter()
+            .filter(|participant| participant.agent_id != crate::show_coordinator::LOCAL_TARGET)
+            .collect();
+        let retired: Vec<_> = saved
+            .retired
+            .iter()
+            .filter(|retired| retired.agent_id != crate::show_coordinator::LOCAL_TARGET)
+            .collect();
+        let mut seeds = Vec::with_capacity(participants.len());
+        let mut modes = BTreeMap::new();
+        for participant in &participants {
+            let capabilities = registry
+                .get(&participant.agent_id)
+                .map(|record| record.capabilities.clone());
+            seeds.push(ParticipantSeed {
+                agent_id: participant.agent_id.clone(),
+                session_id: 0,
+                show_id: participant.show_id,
+                slide_sync: capabilities
+                    .as_ref()
+                    .is_none_or(|capabilities| capabilities.slide_sync),
+                chairman_control: capabilities
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.supports_chairman_control()),
+                raster_show: participant.display_mode == DisplayMode::Raster,
+                chairman_ack: capabilities
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.supports_chairman_ack()),
+            });
+            modes.insert(participant.agent_id.clone(), participant.display_mode);
+        }
+        self.recovery_hint = Some(ShowRecoveryHint {
+            source: saved.material.source.clone(),
+            item_id: saved.material.item_id,
+            total_slides: saved.total,
+        });
+        self.service.start_with_modes(
+            saved.group_id,
+            saved.material.file_meta(),
+            seeds,
+            &modes,
+        );
+        let restore_participants: Vec<_> = participants
+            .iter()
+            .map(|participant| super::show::RestoreParticipant {
+                agent_id: participant.agent_id.clone(),
+                show_id: participant.show_id,
+                locally_closed: participant.locally_closed,
+                muted: (saved.material.kind == MaterialKind::Video)
+                    .then_some(participant.muted)
+                    .flatten(),
+            })
+            .collect();
+        self.service
+            .restore_saved_participants(&restore_participants);
+        let restore_retired: Vec<_> = retired
+            .iter()
+            .map(|retired| super::show::RestoreRetiredShow {
+                agent_id: retired.agent_id.clone(),
+                show_id: retired.show_id,
+                material: retired.material.file_meta(),
+            })
+            .collect();
+        self.service.restore_retired_shows(&restore_retired);
+        let elapsed = saved.started_at_unix_ms.map(|started| {
+            Duration::from_millis(
+                now_unix_ms()
+                    .saturating_sub(started)
+                    .min(u64::MAX),
+            )
+        });
+        self.service.restore_active_state(
+            saved.show_position(),
+            saved.total,
+            elapsed.map(|_| Instant::now()),
+            elapsed,
+            finish || saved.is_closing(),
+            saved.click_index,
+            saved.click_count,
+        );
+        self.authorize_registry(registry);
+        self.dirty = true;
+    }
+
+    pub fn restore_cleanup(
+        &mut self,
+        saved: &presentator_recovery::SavedActiveShow,
+        registry: &AgentRegistry,
+    ) {
+        let max_id = saved
+            .group_id
+            .max(saved.retired.iter().map(|retired| retired.show_id).max().unwrap_or(0));
+        reserve_presentation_id_above(max_id);
+        let restore_retired: Vec<_> = saved
+            .retired
+            .iter()
+            .filter(|retired| retired.agent_id != crate::show_coordinator::LOCAL_TARGET)
+            .map(|retired| super::show::RestoreRetiredShow {
+                agent_id: retired.agent_id.clone(),
+                show_id: retired.show_id,
+                material: retired.material.file_meta(),
+            })
+            .collect();
+        self.service.restore_retired_shows(&restore_retired);
+        self.authorize_registry(registry);
+        self.dirty = true;
+    }
+
+    fn authorize_registry(&mut self, registry: &AgentRegistry) {
+        for record in registry.agents() {
+            if record.state != presentator_fleet::registry::AgentConnectionState::Online {
+                continue;
+            }
+            self.apply_agent_capabilities(record);
+        }
+    }
+
+    /// Единственная точка применения всех объявленных Agent capabilities.
+    /// Вызывается после создания участников и при восстановлении; session_id
+    /// уже должен быть проверен вызывающим кодом.
+    fn apply_agent_capabilities(&mut self, record: &presentator_fleet::registry::AgentRecord) {
+        self.service
+            .authorize_session(&record.agent_id, record.session_id);
+        self.service.update_remote_capabilities(
+            &record.agent_id,
+            record.capabilities.slide_sync,
+            record.capabilities.supports_chairman_control(),
+            record.capabilities.supports_raster_show(),
+            record.capabilities.supports_chairman_ack(),
+        );
+        self.service.update_video_chairman_capability(
+            &record.agent_id,
+            record.capabilities.supports_video_chairman(),
+        );
+        self.service.update_video_seek_capability(
+            &record.agent_id,
+            record.capabilities.supports_video_seek(),
+        );
+        self.service.update_slide_animation_capability(
+            &record.agent_id,
+            record.capabilities.supports_slide_animations(),
+        );
+        self.service.update_native_action_capability(
+            &record.agent_id,
+            record.capabilities.supports_native_action(),
+        );
+        self.service.update_absolute_click_capability(
+            &record.agent_id,
+            record.capabilities.absolute_click,
+        );
+        self.service.update_embedded_media_capability(
+            &record.agent_id,
+            record.capabilities.supports_embedded_media(),
+        );
+    }
+
+    pub fn request_display_mode(
+        &mut self,
+        agent_id: &str,
+        mode: DisplayMode,
+        now: Instant,
+    ) -> Result<(), String> {
+        self.service.request_display_mode(agent_id, mode, now)
+    }
+
+    fn local_observation_current(
+        &self,
+        group_id: u64,
+        material_sha256: &str,
+        engine_generation: u64,
+        authority_epoch: u64,
+    ) -> Result<(), String> {
+        let snapshot = self.service.snapshot();
+        if snapshot.control_source != crate::show_coordinator::ControlSource::Operator {
+            return Err("локальное наблюдение оператора при чужом authority".into());
+        }
+        let active = snapshot
+            .active()
+            .ok_or("нет активной группы показа")?;
+        if active.group_id != group_id {
+            return Err("локальное наблюдение относится к прежней группе".into());
+        }
+        if !active
+            .material
+            .sha256
+            .eq_ignore_ascii_case(material_sha256)
+        {
+            return Err("локальное наблюдение относится к прежнему материалу".into());
+        }
+        if snapshot.playback.authority_epoch != authority_epoch {
+            return Err("локальное наблюдение относится к прежнему authority".into());
+        }
+        let expected_generation = snapshot.playback.engine_generation.0;
+        if expected_generation != 0 && expected_generation != engine_generation {
+            return Err("локальное наблюдение относится к прежнему engine generation".into());
+        }
+        Ok(())
+    }
+
+    pub fn local_observation(
+        &mut self,
+        group_id: u64,
+        material_sha256: &str,
+        engine_generation: u64,
+        authority_epoch: u64,
+        slide: u32,
+        click: Option<i32>,
+        count: Option<i32>,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        self.local_observation_current(
+            group_id,
+            material_sha256,
+            engine_generation,
+            authority_epoch,
+        )?;
+        let mut next = || next_presentation_id();
+        let plan = self
+            .service
+            .observe_local_native_position(slide, click, count, now, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        Ok(plan)
+    }
+
+    pub fn local_click(
+        &mut self,
+        group_id: u64,
+        material_sha256: &str,
+        engine_generation: u64,
+        authority_epoch: u64,
+        number: u32,
+        click: i32,
+        count: Option<i32>,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        self.local_observation_current(
+            group_id,
+            material_sha256,
+            engine_generation,
+            authority_epoch,
+        )?;
+        let mut next = || next_presentation_id();
+        let plan = self
+            .service
+            .local_operator_click(number, click, count, now, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        Ok(plan)
+    }
+
+    pub fn local_engine(
+        &mut self,
+        observation: crate::playback::LocalEngineObservation,
+        now: Instant,
+    ) {
+        self.service.observe_local_engine(observation, now);
+        self.dirty = true;
+    }
+
+    pub fn set_animation_expectations(
+        &mut self,
+        expectations: BTreeMap<u32, u32>,
+    ) {
+        self.service.set_animation_expectations(expectations);
+        self.dirty = true;
+    }
+
+    pub fn handle_fleet_event(
+        &mut self,
+        event: &presentator_fleet::FleetEvent,
+        registry: &AgentRegistry,
+        now: Instant,
+    ) {
+        let mut next = || next_presentation_id();
+        let outcome = self.service.handle_fleet_event(event, registry, now, &mut next);
+        let changed = outcome.changed;
+        let local_video = outcome.local_video;
+        for plan in outcome.plans {
+            self.dispatch_plan(plan, registry, now, &mut next);
+        }
+        if let Some(control) = local_video {
+            if let Some(active) = self.service.snapshot().active() {
+                let effect_id = self.allocate_effect();
+                self.push_effect(
+                    PlatformEffect::VideoControl {
+                        id: effect_id,
+                        generation: self.generation,
+                        group_id: active.group_id,
+                        material_sha256: active.material.sha256.clone(),
+                        control,
+                        expires_at: now + EFFECT_CONFIRM_DEADLINE,
+                    },
+                    now,
+                );
+            }
+        }
+        if let presentator_fleet::FleetEvent::PresentationState { agent_id, status } = event {
+            let key = (agent_id.clone(), status.operation_id);
+            if let Some(pending) = self.pending_presentations.get_mut(&key) {
+                if pending.session_id == status.session_id && pending.show_id == status.show_id {
+                    if presentation_completed(status, pending.kind) {
+                        self.pending_presentations.remove(&key);
+                    }
+                }
+            }
+        }
+        if let presentator_fleet::FleetEvent::PresentationRejected {
+            agent_id,
+            operation_id,
+            ..
+        } = event
+        {
+            self.pending_presentations
+                .remove(&(agent_id.clone(), *operation_id));
+        }
+        if let presentator_fleet::FleetEvent::ChairmanAuthorityDelivery { result, .. } = event {
+            if result.is_ok() {
+                self.dirty = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) {
+        self.service.expire(now);
+        self.service.expire_transitions(now);
+        self.service.restore_tick(now);
+        let _ = self.service.validate_chairman();
+        if self.service.chairman_transfer().is_none() {
+            self.last_chairman_send = None;
+        }
+        match self.service.chairman_prepare_tick(now) {
+            Ok(Some(state)) => {
+                if let Some(transfer) = self.service.chairman_transfer() {
+                    let agent_id = transfer.candidate.clone();
+                    let retry_due = self.last_chairman_send.as_ref().is_none_or(
+                        |(sent_agent, sent_session, sent_at)| {
+                            sent_agent != &agent_id
+                                || *sent_session != transfer.session_id
+                                || now.saturating_duration_since(*sent_at) >= Duration::from_secs(2)
+                        },
+                    );
+                    if transfer.delivered || !retry_due {
+                        // Ожидаем ack; повтор не чаще одного раза в 2 секунды.
+                    } else if let Some(record) = registry.get(&agent_id) {
+                        if record.state == presentator_fleet::registry::AgentConnectionState::Online
+                            && record.session_id == transfer.session_id
+                        {
+                            let sink = self
+                                .handle
+                                .as_deref()
+                                .map(|handle| handle as &dyn FleetCommandSink);
+                            if let Some(sink) = sink {
+                                match sink.chairman_authority(
+                                    &agent_id,
+                                    record.session_id,
+                                    Some(&state),
+                                ) {
+                                    Ok(()) => {
+                                        self.last_chairman_send = Some((
+                                            agent_id.clone(),
+                                            record.session_id,
+                                            now,
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        self.service.chairman_authority_delivery_failed(
+                                            &agent_id,
+                                            record.session_id,
+                                            &Some(state),
+                                            error,
+                                            now,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.last_effect_error = Some(format!("подготовка председателя: {error}"));
+            }
+        }
+        let mut next = || next_presentation_id();
+        let plan = self.service.sync_transition_targets(now, &mut next);
+        self.dispatch_plan(plan, registry, now, &mut next);
+        let close = self.service.retired_close_requests(now, &mut next);
+        if !close.is_empty() {
+            let mut plan = NavigationPlan::default();
+            plan.close = close;
+            self.dispatch_plan(plan, registry, now, &mut next);
+        }
+        self.send_return_states(registry, now);
+        self.expire_pending(registry, now);
+        self.expire_effects(now);
+        self.dirty = true;
+    }
+
+    fn expire_effects(&mut self, now: Instant) {
+        let expired: Vec<EffectId> = self
+            .pending_effects
+            .iter()
+            .filter(|(_, pending)| now >= pending.deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        let had_expired = !expired.is_empty();
+        for id in expired {
+            if let Some(pending) = self.pending_effects.remove(&id) {
+                self.last_effect_status = Some(format!(
+                    "{}: {} (deadline)",
+                    pending.kind,
+                    EffectStatus::Unconfirmed.label()
+                ));
+                self.last_effect_error =
+                    Some("платформенный эффект не подтверждён до deadline".into());
+            }
+        }
+        if had_expired {
+            self.dirty = true;
+        }
+    }
+
+    pub fn shutdown_effects(&mut self) {
+        for (_, pending) in std::mem::take(&mut self.pending_effects) {
+            self.last_effect_status =
+                Some(format!("{}: cancelled (shutdown)", pending.kind));
+        }
+        self.dirty = true;
+    }
+
+    pub fn complete_effect(
+        &mut self,
+        result: PlatformEffectResult,
+    ) {
+        let Some(pending) = self.pending_effects.remove(&result.id) else {
+            // Повторный completion не должен повторно менять состояние.
+            return;
+        };
+        if pending.generation != result.generation || result.generation != self.generation {
+            // Поздний результат старого Controller не применяется к новому.
+            self.last_effect_status = Some(format!(
+                "{}: cancelled (stale generation)",
+                pending.kind
+            ));
+            self.dirty = true;
+            return;
+        }
+        let keep_pending = result.status == EffectStatus::Dispatched
+            && pending.deadline > Instant::now();
+        self.last_effect_status = Some(format!(
+            "{}: {}",
+            pending.kind,
+            result.status.label()
+        ));
+        match result.status {
+            EffectStatus::Completed | EffectStatus::Dispatched => {
+                self.last_effect_error = None;
+            }
+            EffectStatus::Failed => {
+                self.last_effect_error = result
+                    .error
+                    .or_else(|| Some("платформенный эффект завершился ошибкой".into()));
+            }
+            EffectStatus::Cancelled => {
+                self.last_effect_error = None;
+            }
+            EffectStatus::Unconfirmed | EffectStatus::Queued => {
+                self.last_effect_error = Some(
+                    result
+                        .error
+                        .unwrap_or_else(|| "результат платформенного эффекта не подтверждён".into()),
+                );
+            }
+        }
+        if keep_pending {
+            // Dispatch не доказывает завершение локального движка. Ждём
+            // отдельный completion до deadline, иначе эффект станет unconfirmed.
+            self.pending_effects.insert(result.id, pending);
+        }
+        self.dirty = true;
+    }
+
+    fn send_return_states(&mut self, registry: &AgentRegistry, _now: Instant) {
+        let sink = self
+            .handle
+            .as_deref()
+            .map(|handle| handle as &dyn FleetCommandSink);
+        let Some(sink) = sink else {
+            self.return_sent.clear();
+            return;
+        };
+        for record in registry.agents() {
+            if record.state != presentator_fleet::registry::AgentConnectionState::Online
+                || !record.capabilities.show_return
+            {
+                self.return_sent.remove(&record.agent_id);
+                continue;
+            }
+            let state = self.service.return_state(&record.agent_id);
+            if self.return_sent.get(&record.agent_id)
+                == Some(&(record.session_id, state.clone()))
+            {
+                continue;
+            }
+            if sink
+                .show_return(
+                    &record.agent_id,
+                    record.session_id,
+                    state.as_ref(),
+                )
+                .is_ok()
+            {
+                self.return_sent
+                    .insert(record.agent_id.clone(), (record.session_id, state));
+            }
+        }
+    }
+
+    fn expire_pending(&mut self, registry: &AgentRegistry, now: Instant) {
+        let mut expired = Vec::new();
+        for ((agent_id, operation_id), pending) in &self.pending_presentations {
+            if now < pending.result_deadline {
+                continue;
+            }
+            expired.push((
+                agent_id.clone(),
+                *operation_id,
+                pending.session_id,
+                pending.show_id,
+                pending.kind,
+            ));
+        }
+        for (agent_id, operation_id, session_id, show_id, kind) in expired {
+            self.pending_presentations
+                .remove(&(agent_id.clone(), operation_id));
+            let error = "истёк срок подтверждения Agent".to_string();
+            match kind {
+                PendingKind::Open => {
+                    let recovery = self.service.recovery_open_timeout(
+                        &agent_id,
+                        session_id,
+                        show_id,
+                        operation_id,
+                        error.clone(),
+                    );
+                    if !recovery {
+                        if let Some(record) = registry.get(&agent_id) {
+                            if record.session_id == session_id {
+                                self.service.on_open_error(
+                                    &agent_id,
+                                    session_id,
+                                    show_id,
+                                    error,
+                                );
+                            }
+                        }
+                    }
+                }
+                PendingKind::Close => {
+                    let command = SlideCommand {
+                        agent_id: agent_id.clone(),
+                        session_id,
+                        show_id,
+                        operation_id,
+                        position: presentator_core::material::ShowPosition::NotApplicable,
+                        click_index: None,
+                        absolute_click: false,
+                    };
+                    self.service.on_retired_close_failed(&command, now);
+                }
+            }
+        }
+    }
+
+    fn dispatch_plan(
+        &mut self,
+        plan: NavigationPlan,
+        registry: &AgentRegistry,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) {
+        let snapshot = self.service.snapshot();
+        let view = DispatchView {
+            ppt_closing: self.ppt_closing,
+            powerpoint: snapshot.kind == Some(MaterialKind::PowerPoint),
+            participants: snapshot
+                .participants
+                .values()
+                .map(|participant| DispatchParticipant {
+                    agent_id: participant.agent_id.clone(),
+                    display_mode: participant.display_mode,
+                    animation_sync: participant.animation_sync,
+                })
+                .collect(),
+            sessions: registry
+                .agents()
+                .iter()
+                .map(|record| (record.agent_id.clone(), record.session_id))
+                .collect(),
+        };
+        let sink = self
+            .handle
+            .as_deref()
+            .map(|handle| handle as &dyn FleetCommandSink);
+        let mut raster = RuntimeRasterPort {
+            effects: &mut self.effects,
+            generation: self.generation,
+            group_id: snapshot.group_id,
+            material_sha256: snapshot.material.sha256.clone(),
+            pending: &mut self.pending_effects,
+            error: &mut self.last_effect_error,
+        };
+        let result = execute_actions(
+            &plan.close,
+            &plan.open,
+            &plan.transition_open,
+            &plan.media,
+            &plan.native_actions,
+            &plan.video,
+            &plan.commands,
+            &view,
+            sink,
+            &mut raster,
+        );
+        if !plan.close.is_empty() {
+            for command in &plan.close {
+                if result.failures.iter().any(|failure| {
+                    failure.kind == "close"
+                        && failure.agent_id == command.agent_id
+                        && failure.operation_id == command.operation_id
+                }) {
+                    self.service.on_retired_close_failed(command, now);
+                } else {
+                    self.pending_presentations.insert(
+                        (command.agent_id.clone(), command.operation_id),
+                        PendingPresentation {
+                            session_id: command.session_id,
+                            show_id: command.show_id,
+                            kind: PendingKind::Close,
+                            result_deadline: now + PRESENTATION_CLOSE_TIMEOUT,
+                        },
+                    );
+                }
+            }
+        }
+        for command in plan.open.iter().chain(plan.transition_open.iter()) {
+            if result.failures.iter().any(|failure| {
+                (failure.kind == "open" || failure.kind == "transition")
+                    && failure.agent_id == command.agent_id
+                    && failure.operation_id == command.operation_id
+            }) {
+                continue;
+            }
+            self.pending_presentations.insert(
+                (command.agent_id.clone(), command.operation_id),
+                PendingPresentation {
+                    session_id: command.session_id,
+                    show_id: command.show_id,
+                    kind: PendingKind::Open,
+                    result_deadline: now
+                        + PRESENTATION_OPEN_TIMEOUT
+                        + if command.display_mode == DisplayMode::Raster {
+                            Duration::from_secs(90)
+                        } else {
+                            Duration::ZERO
+                        },
+                },
+            );
+        }
+        for failure in &result.failures {
+            presentator_diagnostics::jlog!(
+                "[ShowRuntime] DISPATCH_FAILED kind={} agent={} operation={} show={} error={}",
+                failure.kind,
+                failure.agent_id,
+                failure.operation_id,
+                failure.show_id,
+                failure.error
+            );
+            if failure.video_failure {
+                self.service.video_command_failed_at(
+                    &failure.agent_id,
+                    failure.operation_id,
+                    failure.error.clone(),
+                );
+            }
+        }
+        if let Some(notice) = plan.notice {
+            self.last_effect_error = Some(notice);
+        }
+        self.last_dispatch_sent = result.sent;
+        self.last_dispatch_failed = result.failed();
+        if result.failed() > 0 {
+            self.last_effect_error = Some(format!(
+                "не удалось отправить команд {} получателям",
+                result.failed()
+            ));
+        }
+        self.dirty = true;
+        let _ = next_operation;
+    }
+
+    fn allocate_effect(&mut self) -> EffectId {
+        crate::effects::next_effect_id()
+    }
+
+    fn push_effect(&mut self, effect: PlatformEffect, _now: Instant) {
+        if self.pending_effects.len() >= MAX_PENDING_EFFECTS {
+            self.last_effect_error = Some("очередь платформенных эффектов заполнена".into());
+            self.last_effect_status = Some(format!(
+                "{}: {}",
+                effect.kind(),
+                EffectStatus::Failed.label()
+            ));
+            return;
+        }
+        let id = effect.id();
+        let generation = effect.generation();
+        let kind = effect.kind();
+        let pending = PendingEffect {
+            generation,
+            kind,
+            deadline: effect.expires_at(),
+        };
+        match self.effects.try_send(effect) {
+            Ok(()) => {
+                self.pending_effects.insert(id, pending);
+            }
+            Err(TrySendError::Full(_)) => {
+                self.last_effect_error = Some("очередь платформенных эффектов заполнена".into());
+                self.last_effect_status = Some(format!(
+                    "{}: {}",
+                    kind,
+                    EffectStatus::Failed.label()
+                ));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.last_effect_error = Some("GUI не принимает платформенные эффекты".into());
+                self.last_effect_status = Some(format!(
+                    "{}: {}",
+                    kind,
+                    EffectStatus::Failed.label()
+                ));
+            }
+        }
+    }
+}
+
+struct RuntimeRasterPort<'a> {
+    effects: &'a mut SyncSender<PlatformEffect>,
+    generation: u64,
+    group_id: u64,
+    material_sha256: String,
+    pending: &'a mut BTreeMap<EffectId, PendingEffect>,
+    error: &'a mut Option<String>,
+}
+
+impl RasterDispatchPort for RuntimeRasterPort<'_> {
+    fn recheck_active_raster(&mut self, agent_id: &str, slide: u32) {
+        let id = crate::effects::next_effect_id();
+        let expires_at = Instant::now() + EFFECT_CONFIRM_DEADLINE;
+        let effect = PlatformEffect::RasterRecheck {
+            id,
+            generation: self.generation,
+            group_id: self.group_id,
+            material_sha256: self.material_sha256.clone(),
+            agent_id: agent_id.into(),
+            slide,
+            expires_at,
+        };
+        if self.pending.len() >= MAX_PENDING_EFFECTS {
+            *self.error = Some("очередь платформенных эффектов заполнена".into());
+            return;
+        }
+        let pending = PendingEffect {
+            generation: self.generation,
+            kind: effect.kind(),
+            deadline: expires_at,
+        };
+        match self.effects.try_send(effect) {
+            Ok(()) => {
+                self.pending.insert(id, pending);
+            }
+            Err(TrySendError::Full(_)) => {
+                *self.error = Some("очередь платформенных эффектов заполнена".into());
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                *self.error = Some("GUI не принимает платформенные эффекты".into());
+            }
+        }
+    }
+}
+
+fn recovery_snapshot(
+    snapshot: &ShowSnapshot,
+    hint: Option<&ShowRecoveryHint>,
+    force_closing: bool,
+    chairman_hint: Option<String>,
+) -> Option<SavedActiveShow> {
+    if snapshot.group_id == 0 || snapshot.material.name.is_empty() {
+        return None;
+    }
+    let material = &snapshot.material;
+    let kind = snapshot
+        .kind
+        .or_else(|| MaterialKind::from_name(&material.name))?;
+    if !matches!(
+        kind,
+        MaterialKind::PowerPoint | MaterialKind::Pdf | MaterialKind::Image | MaterialKind::Video
+    ) {
+        return None;
+    }
+    let mut position = match snapshot.target_slide {
+        ShowPosition::Indexed(slide) => Some(slide.max(1)),
+        ShowPosition::Single | ShowPosition::NotApplicable => None,
+    };
+    let (single, total, click_index, click_count) = match kind {
+        // Video не имеет слайдовой позиции даже если старая телеметрия или
+        // damage в предыдущем snapshot содержали total/click.
+        MaterialKind::Video => {
+            position = None;
+            (false, None, None, None)
+        }
+        MaterialKind::Image => (true, Some(1), None, None),
+        MaterialKind::PowerPoint | MaterialKind::Pdf => (
+            false,
+            hint.and_then(|hint| hint.total_slides)
+                .or(snapshot.total_slides),
+            snapshot.target_click.or(snapshot.restore_click),
+            snapshot.target_click_count,
+        ),
+        MaterialKind::Audio => return None,
+    };
+    let saved_started = snapshot.started_elapsed(Instant::now()).map(|elapsed| {
+        now_unix_ms().saturating_sub(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+    });
+    let saved_material = SavedMaterial {
+        sha256: material.sha256.clone(),
+        size: material.size,
+        name: material.name.clone(),
+        kind,
+        source: hint.and_then(|hint| hint.source.clone()),
+        item_id: hint.and_then(|hint| hint.item_id),
+    };
+    let participants: Vec<SavedParticipant> = snapshot
+        .participants
+        .values()
+        .map(|participant| SavedParticipant {
+            agent_id: participant.agent_id.clone(),
+            show_id: participant.show_id,
+            display_mode: participant.display_mode,
+            locally_closed: participant.locally_closed,
+            muted: (kind == MaterialKind::Video).then_some(participant.video.desired_muted),
+        })
+        .collect();
+    if participants.is_empty() {
+        return None;
+    }
+    let retired: Vec<SavedRetired> = snapshot
+        .retired
+        .iter()
+        .filter_map(|retired| {
+            let kind = MaterialKind::from_name(&retired.material.name)?;
+            Some(SavedRetired {
+                agent_id: retired.participant.agent_id.clone(),
+                show_id: retired.participant.show_id,
+                material: SavedMaterial {
+                    sha256: retired.material.sha256.clone(),
+                    size: retired.material.size,
+                    name: retired.material.name.clone(),
+                    kind,
+                    source: None,
+                    item_id: None,
+                },
+            })
+        })
+        .collect();
+    Some(SavedActiveShow {
+        version: STATE_VERSION,
+        phase: if force_closing || snapshot.closing {
+            SavedPhase::Closing
+        } else {
+            SavedPhase::Active
+        },
+        group_id: snapshot.group_id,
+        material: saved_material,
+        position,
+        single,
+        total,
+        click_index,
+        click_count,
+        participants,
+        retired,
+        started_at_unix_ms: saved_started,
+        saved_at_unix_ms: now_unix_ms(),
+        chairman_appointment: snapshot
+            .chairman_appointment
+            .clone()
+            .or(chairman_hint),
+    })
+}
+
+fn presentation_completed(status: &PresentationStatus, kind: PendingKind) -> bool {
+    match kind {
+        PendingKind::Open => matches!(
+            status.phase,
+            PresentationPhase::Shown | PresentationPhase::Failed | PresentationPhase::Idle
+        ),
+        PendingKind::Close => matches!(
+            status.phase,
+            PresentationPhase::Idle | PresentationPhase::Failed
+        ),
+    }
+}
