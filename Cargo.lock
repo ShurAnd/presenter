@@ -3301,6 +3301,8 @@ version = "3.2.0"
 dependencies = [
  "base64 0.22.1",
  "presentator-core",
+ "presentator-diagnostics",
+ "sha2",
  "windows",
 ]
 
