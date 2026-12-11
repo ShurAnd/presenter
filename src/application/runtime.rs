@@ -514,7 +514,7 @@ impl Drop for ApplicationHandle {
 
 /// Платформенная Raster-подготовка публикует производные PNG через
 /// существующий application-owned sync worker. Второй handle не создаётся.
-impl crate::materials::raster::RasterSyncPort for ApplicationHandle {
+impl super::raster::RasterSyncPort for ApplicationHandle {
     fn raster_snapshot(&self) -> crate::fleet::sync::Snapshot {
         self.sync_snapshot().snapshot.unwrap_or_default()
     }

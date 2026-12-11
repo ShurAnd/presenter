@@ -155,16 +155,7 @@ impl From<Cmd> for presentator_engine_api::AudioCommand {
     }
 }
 
-/// Что на сцене сервера, когда показа нет.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
-pub enum Screen {
-    #[default]
-    Background,
-    Clock,
-    Timer,
-}
-
-pub use presentator_core::TimerInfo;
+pub use presentator_core::{Screen, TimerInfo};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum VideoState {

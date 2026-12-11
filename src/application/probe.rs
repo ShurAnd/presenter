@@ -4279,7 +4279,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     }
     if report.audio.tracks == 0
         || !report.audio.stop_posted
-        || report.audio.state != crate::network::net::AudioState::Stopped
+        || report.audio.state != presentator_engine_api::AudioState::Stopped
         || report.audio.message.is_some()
     {
         return Err(format!(
@@ -4531,9 +4531,9 @@ fn run_scene_probe(handle: &ApplicationHandle) -> Result<SceneProbe, String> {
 
     // Background / Clock / Timer и зафиксированный selected scope.
     for (kind, screen) in [
-        (SceneKind::Background, crate::network::net::Screen::Background),
-        (SceneKind::Clock, crate::network::net::Screen::Clock),
-        (SceneKind::Timer, crate::network::net::Screen::Timer),
+        (SceneKind::Background, presentator_core::Screen::Background),
+        (SceneKind::Clock, presentator_core::Screen::Clock),
+        (SceneKind::Timer, presentator_core::Screen::Timer),
     ] {
         scene_submit(handle, SceneCommand::Show { kind })?;
         let snap = handle.snapshot().scene.clone();

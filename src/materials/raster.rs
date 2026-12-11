@@ -14,13 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Порт платформенной подготовки Raster к application-owned sync worker.
-/// GUI-адаптер не владеет sync handle: он передаёт tasks существующему worker'у
-/// и читает его snapshot через Application Runtime.
-pub(crate) trait RasterSyncPort {
-    fn raster_snapshot(&self) -> SyncSnapshot;
-    fn set_raster_tasks(&self, sources: Vec<RasterSource>);
-}
+use crate::application::raster::RasterSyncPort;
 
 /// Существующий worker как порт: используется интеграционными тестами Raster.
 /// Production GUI передаёт ApplicationHandle, а не собственный handle.

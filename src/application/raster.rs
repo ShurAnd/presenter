@@ -2,10 +2,18 @@
 //! публикация задач в sync worker остаются в `raster.rs`/GUI adapter.
 
 use crate::core::material::MaterialKind;
+use crate::fleet::sync::{RasterSource, Snapshot as SyncSnapshot};
 
 use super::material_snapshot::MaterialSnapshot;
 use super::preview::PreviewSnapshot;
 use super::show::ShowSnapshot;
+
+/// Порт существующего application-owned sync worker для платформенной
+/// RasterPreparation. Выбор desired target остаётся в RasterService.
+pub(crate) trait RasterSyncPort {
+    fn raster_snapshot(&self) -> SyncSnapshot;
+    fn set_raster_tasks(&self, sources: Vec<RasterSource>);
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RasterPriority {
