@@ -7,6 +7,14 @@
 
 use super::commands::{CommandId, OperationId};
 
+pub type EventSeq = u64;
+
+#[derive(Clone, Debug)]
+pub struct SequencedApplicationEvent {
+    pub sequence: EventSeq,
+    pub event: ApplicationEvent,
+}
+
 #[derive(Clone, Debug)]
 pub enum ApplicationEvent {
     /// Команда отклонена до исполнения.

@@ -123,6 +123,7 @@ impl<'de> Deserialize<'de> for JsId {
 pub type RuntimeInstanceId = JsId;
 pub type CommandId = JsId;
 pub type EventSeq = JsId;
+pub type SubscriptionId = JsId;
 pub type SnapshotRevision = JsId;
 pub type GroupId = JsId;
 pub type ShowId = JsId;

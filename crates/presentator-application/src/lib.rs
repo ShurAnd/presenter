@@ -11,6 +11,7 @@
 pub mod audio;
 pub mod commands;
 pub mod effects;
+pub mod event_dispatch;
 pub mod event_session;
 pub mod events;
 pub mod fleet;

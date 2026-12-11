@@ -23,7 +23,8 @@ use super::commands::{
     RecoveryObservation, ShowCommand, COMMAND_REPLY_TIMEOUT,
 };
 use super::effects::PlatformEffect;
-use super::events::{ApplicationEvent, OperationOutcome};
+use super::event_dispatch::{EventDispatcher, EventStreamError, EventSubscriptionCursor};
+use super::events::{ApplicationEvent, OperationOutcome, SequencedApplicationEvent};
 use super::fleet::{FleetForward, FleetService};
 use super::material_runtime::{MaterialEffect, MaterialRuntime};
 use super::operations::OperationRegistry;
@@ -182,7 +183,7 @@ pub struct ApplicationHandle {
     instance_id: u64,
     tx: SyncSender<RuntimeInput>,
     material_tx: SyncSender<RuntimeInput>,
-    events: Receiver<ApplicationEvent>,
+    events: EventDispatcher,
     fleet_events: Receiver<FleetForward>,
     platform_effects: Receiver<PlatformEffect>,
     material_effects: Receiver<MaterialEffect>,
@@ -285,7 +286,7 @@ impl ApplicationHandle {
             instance_id,
             tx,
             material_tx,
-            events,
+            events: EventDispatcher::new(events),
             fleet_events,
             platform_effects,
             material_effects,
@@ -544,16 +545,37 @@ impl ApplicationHandle {
     }
 
 
-    /// Неблокирующее чтение событий; не более `limit` за кадр.
+    /// Legacy consumer того же единственного dispatcher. Подписки получают
+    /// независимые копии и не теряют события из-за этого вызова.
     pub fn drain_events(&self, limit: usize) -> Vec<ApplicationEvent> {
-        let mut events = Vec::new();
-        while events.len() < limit {
-            match self.events.try_recv() {
-                Ok(event) => events.push(event),
-                Err(_) => break,
-            }
-        }
-        events
+        self.events.drain_legacy(limit)
+    }
+
+    pub fn subscribe_events(&self, capacity: usize) -> EventSubscriptionCursor {
+        self.events.subscribe(capacity)
+    }
+
+    pub fn snapshot_and_subscribe(
+        &self,
+        capacity: usize,
+    ) -> (Arc<ApplicationSnapshot>, EventSubscriptionCursor) {
+        self.events.snapshot_and_subscribe(&self.snapshot, capacity)
+    }
+
+    pub fn drain_event_subscription(
+        &self,
+        subscription_id: u64,
+        limit: usize,
+    ) -> Result<Vec<SequencedApplicationEvent>, EventStreamError> {
+        self.events.drain(subscription_id, limit)
+    }
+
+    pub fn unsubscribe_events(&self, subscription_id: u64) -> bool {
+        self.events.unsubscribe(subscription_id)
+    }
+
+    pub fn event_subscription_count(&self) -> usize {
+        self.events.subscription_count()
     }
 
     /// Флаг фактического выхода runtime для ShutdownBarrier.
@@ -687,27 +709,46 @@ fn publish_snapshot(
     snapshot
 }
 
+fn sequenced(next_sequence: &mut u64, event: ApplicationEvent) -> SequencedApplicationEvent {
+    let sequence = (*next_sequence).max(1);
+    *next_sequence = sequence
+        .checked_add(1)
+        .expect("Application EventSeq exhausted");
+    SequencedApplicationEvent { sequence, event }
+}
+
+fn send_pending_gap(
+    tx: &SyncSender<SequencedApplicationEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    gap_pending: &mut bool,
+    next_sequence: &mut u64,
+    metrics: &mut RuntimeMetrics,
+) {
+    if !*gap_pending {
+        return;
+    }
+    match tx.try_send(sequenced(next_sequence, ApplicationEvent::EventGap)) {
+        Ok(()) => {
+            *gap_pending = false;
+            wake();
+        }
+        Err(TrySendError::Full(_)) => {
+            metrics.event_gaps = metrics.event_gaps.saturating_add(1);
+        }
+        Err(TrySendError::Disconnected(_)) => {}
+    }
+}
+
 fn send_event(
-    tx: &SyncSender<ApplicationEvent>,
+    tx: &SyncSender<SequencedApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     event: ApplicationEvent,
     gap_pending: &mut bool,
+    next_sequence: &mut u64,
     metrics: &mut RuntimeMetrics,
 ) {
-    if *gap_pending {
-        match tx.try_send(ApplicationEvent::EventGap) {
-            Ok(()) => {
-                *gap_pending = false;
-                wake();
-            }
-            Err(TrySendError::Full(_)) => {
-                metrics.event_gaps = metrics.event_gaps.saturating_add(1);
-                return;
-            }
-            Err(TrySendError::Disconnected(_)) => return,
-        }
-    }
-    match tx.try_send(event) {
+    send_pending_gap(tx, wake, gap_pending, next_sequence, metrics);
+    match tx.try_send(sequenced(next_sequence, event)) {
         Ok(()) => wake(),
         Err(TrySendError::Full(_)) => {
             *gap_pending = true;
@@ -738,6 +779,7 @@ struct RuntimeState {
     shutting_down: bool,
     shutdown: Option<ShutdownReport>,
     gap_pending: bool,
+    next_event_seq: u64,
     journal: Arc<Mutex<CommandJournal>>,
 }
 
@@ -774,11 +816,32 @@ impl RuntimeState {
 
     fn event(
         &mut self,
-        events: &SyncSender<ApplicationEvent>,
+        events: &SyncSender<SequencedApplicationEvent>,
         wake: &Arc<dyn Fn() + Send + Sync>,
         event: ApplicationEvent,
     ) {
-        send_event(events, wake, event, &mut self.gap_pending, &mut self.metrics);
+        send_event(
+            events,
+            wake,
+            event,
+            &mut self.gap_pending,
+            &mut self.next_event_seq,
+            &mut self.metrics,
+        );
+    }
+
+    fn flush_event_gap(
+        &mut self,
+        events: &SyncSender<SequencedApplicationEvent>,
+        wake: &Arc<dyn Fn() + Send + Sync>,
+    ) {
+        send_pending_gap(
+            events,
+            wake,
+            &mut self.gap_pending,
+            &mut self.next_event_seq,
+            &mut self.metrics,
+        );
     }
 }
 
@@ -791,7 +854,7 @@ fn run_runtime(
     snapshot_cell: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     input: Receiver<RuntimeInput>,
     material_input: Receiver<RuntimeInput>,
-    events: SyncSender<ApplicationEvent>,
+    events: SyncSender<SequencedApplicationEvent>,
     effects: SyncSender<PlatformEffect>,
     material_effects: SyncSender<MaterialEffect>,
     stop: Arc<AtomicBool>,
@@ -852,6 +915,7 @@ fn run_runtime(
         shutting_down: false,
         shutdown: None,
         gap_pending: false,
+        next_event_seq: 1,
         journal,
     };
     runtime.vinteo.set_wake(vinteo_wake);
@@ -1091,6 +1155,9 @@ fn run_runtime(
             runtime.event(&events, &wake, ApplicationEvent::StateChanged { revision: runtime.revision });
             last_metrics_publish = Instant::now();
         }
+        // Gap доставляется даже если после переполнения больше нет прикладной
+        // активности: ожидание нового события не скрывает потерю последовательности.
+        runtime.flush_event_gap(&events, &wake);
         if immediate {
             continue;
         }
@@ -1140,9 +1207,9 @@ fn run_runtime(
         scene: scene_shutdown,
     });
     runtime.publish(&snapshot_cell);
+    runtime.event(&events, &wake, ApplicationEvent::RuntimeStopped);
     done.store(true, Ordering::SeqCst);
     let _ = done_tx.send(());
-    let _ = events.try_send(ApplicationEvent::RuntimeStopped);
     wake();
 }
 
@@ -1170,7 +1237,7 @@ fn cancel_pending_commands(input: &Receiver<RuntimeInput>, runtime: &mut Runtime
 fn handle_input(
     message: RuntimeInput,
     runtime: &mut RuntimeState,
-    events: &SyncSender<ApplicationEvent>,
+    events: &SyncSender<SequencedApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     snapshot_cell: &Arc<RwLock<Arc<ApplicationSnapshot>>>,
     stop: &AtomicBool,
@@ -1296,7 +1363,7 @@ fn dispatch_outcome(
 fn handle_scene_command(
     command: super::scene::SceneCommand,
     runtime: &mut RuntimeState,
-    events: &SyncSender<ApplicationEvent>,
+    events: &SyncSender<SequencedApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> CommandReply {
     use super::scene::SceneCommand;
@@ -1557,7 +1624,7 @@ fn plan_selected_start(
 fn handle_show_command(
     command: ShowCommand,
     runtime: &mut RuntimeState,
-    events: &SyncSender<ApplicationEvent>,
+    events: &SyncSender<SequencedApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> CommandReply {
     let now = Instant::now();
@@ -1980,7 +2047,7 @@ fn handle_show_command(
 
 fn finish_show_operation(
     runtime: &mut RuntimeState,
-    events: &SyncSender<ApplicationEvent>,
+    events: &SyncSender<SequencedApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     operation: super::commands::OperationId,
     command: &'static str,
@@ -2002,7 +2069,7 @@ fn finish_show_operation(
 fn handle_command(
     command: AppCommand,
     runtime: &mut RuntimeState,
-    events: &SyncSender<ApplicationEvent>,
+    events: &SyncSender<SequencedApplicationEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> CommandReply {
     match command {

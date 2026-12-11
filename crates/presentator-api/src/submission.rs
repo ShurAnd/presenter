@@ -162,7 +162,7 @@ impl RequestHistory {
 }
 
 pub struct ApplicationApi {
-    handle: Arc<ApplicationHandle>,
+    pub(crate) handle: Arc<ApplicationHandle>,
     adapter: Arc<dyn UserWorkflowAdapter>,
     requests: Mutex<RequestHistory>,
 }

@@ -5,12 +5,14 @@
 
 pub mod commands;
 pub mod error;
+pub mod events;
 pub mod identity;
 pub mod submission;
 pub mod version;
 
 pub use commands::{map_user_command, UserCommand, UserWorkflowAdapter};
 pub use error::{ApiError, ApiErrorCode, ApiResult};
+pub use events::{EventBatch, EventEnvelope, EventSubscription, FrontendEvent, OperationOutcomeDto};
 pub use identity::*;
 pub use submission::{
     ApplicationApi, CancelCommandRequest, CancellationReceipt, CancellationStatus, CommandReceipt,
