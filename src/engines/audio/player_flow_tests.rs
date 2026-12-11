@@ -1,5 +1,6 @@
 //! Stage 5: player state transitions and stale event filtering, without libmpv/audio hardware.
 use super::*;
+use crate::network::net::Cmd;
 
 fn mock() -> Player {
     Player::new(false, false, 70, |_| {})

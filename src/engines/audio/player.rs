@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::engines::audio::{Audio, AudioEvent, Deck};
-use crate::network::net::{AudioInfo, AudioState, Cmd, TrackInfo};
+use presentator_engine_api::{AudioCommand, AudioInfo, AudioState, TrackInfo};
 
 pub struct Track {
     pub id: u64,
@@ -103,41 +103,41 @@ impl Player {
     }
 
     /// Команда плеера. Возвращает файлы, которые больше не нужны (удалённые из списка).
-    pub fn apply(&mut self, cmd: Cmd) -> Vec<PathBuf> {
-        match cmd {
-            Cmd::AudioPlay { id } => self.play(id),
-            Cmd::AudioInsert { id } => self.insert(id),
-            Cmd::AudioEndInsert => {
+    pub fn apply(&mut self, cmd: impl Into<AudioCommand>) -> Vec<PathBuf> {
+        match cmd.into() {
+            AudioCommand::Play { id } => self.play(id),
+            AudioCommand::Insert { id } => self.insert(id),
+            AudioCommand::EndInsert => {
                 if self.ins.track.is_some() {
                     self.halt(Deck::Insert);
                     self.end_insert();
                 }
             }
-            Cmd::AudioToggle => self.toggle(),
-            Cmd::AudioStop => self.stop(),
-            Cmd::AudioNext => self.step(true),
-            Cmd::AudioPrev => self.step(false),
-            Cmd::AudioSeek { secs } => {
+            AudioCommand::Toggle => self.toggle(),
+            AudioCommand::Stop => self.stop(),
+            AudioCommand::Next => self.step(true),
+            AudioCommand::Previous => self.step(false),
+            AudioCommand::Seek { secs } => {
                 let deck = if self.ins.track.is_some() { Deck::Insert } else { Deck::Main };
                 if self.engine.is_some() {
                     self.engine().seek(deck, secs as f64);
                 }
             }
-            Cmd::AudioMode { list, repeat } => {
+            AudioCommand::Mode { list, repeat } => {
                 (self.list, self.repeat) = (list, repeat);
                 if self.engine.is_some() {
                     let lf = self.loop_file();
                     self.engine().repeat(Deck::Main, lf);
                 }
             }
-            Cmd::AudioVolume { volume } => {
+            AudioCommand::Volume { volume } => {
                 self.volume = volume.min(100);
                 if self.engine.is_some() {
                     let v = self.volume;
                     self.engine().volume(v);
                 }
             }
-            Cmd::AudioRemove { id } => {
+            AudioCommand::Remove { id } => {
                 if self.main.track == Some(id) {
                     self.halt(Deck::Main);
                     self.main.track = None;
@@ -150,7 +150,7 @@ impl Player {
                     return vec![self.tracks.remove(pos).src];
                 }
             }
-            Cmd::AudioMove { id, up } => {
+            AudioCommand::Move { id, up } => {
                 if let Some(pos) = self.tracks.iter().position(|t| t.id == id) {
                     if up && pos > 0 {
                         self.tracks.swap(pos, pos - 1);
@@ -159,14 +159,14 @@ impl Player {
                     }
                 }
             }
-            Cmd::AudioClear => {
+            AudioCommand::Clear => {
                 self.halt(Deck::Main);
                 self.halt(Deck::Insert);
                 self.main = DeckState { gen: self.main.gen, ..Default::default() };
                 self.end_insert();
                 return std::mem::take(&mut self.tracks).into_iter().map(|t| t.src).collect();
             }
-            _ => {}
+            AudioCommand::Ignored => {}
         }
         Vec::new()
     }

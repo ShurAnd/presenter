@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use crate::engines::audio::AudioEvent;
-use crate::network::net::{AudioInfo, Cmd};
+use presentator_engine_api::{AudioCommand as PlayerCommand, AudioInfo, AudioState};
 
 #[derive(Clone, Debug)]
 pub(crate) enum AudioCommand {
@@ -64,7 +64,7 @@ pub(crate) struct AudioService {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AudioShutdownReport {
     pub(crate) tracks: usize,
-    pub(crate) state: crate::network::net::AudioState,
+    pub(crate) state: AudioState,
     pub(crate) stop_posted: bool,
     /// libmpv/audio worker не подтверждает освобождение отдельным событием.
     /// `false` означает, что остановка только запрошена; это не доказательство
@@ -169,19 +169,19 @@ impl AudioService {
                 self.touch();
                 return Ok(Vec::new());
             }
-            AudioCommand::Remove { id } => Cmd::AudioRemove { id },
-            AudioCommand::Move { id, up } => Cmd::AudioMove { id, up },
-            AudioCommand::Clear => Cmd::AudioClear,
-            AudioCommand::Play { id } => Cmd::AudioPlay { id },
-            AudioCommand::Insert { id } => Cmd::AudioInsert { id },
-            AudioCommand::EndInsert => Cmd::AudioEndInsert,
-            AudioCommand::Toggle => Cmd::AudioToggle,
-            AudioCommand::Stop => Cmd::AudioStop,
-            AudioCommand::Next => Cmd::AudioNext,
-            AudioCommand::Prev => Cmd::AudioPrev,
-            AudioCommand::Seek { secs } => Cmd::AudioSeek { secs },
-            AudioCommand::SetMode { list, repeat } => Cmd::AudioMode { list, repeat },
-            AudioCommand::SetVolume { volume } => Cmd::AudioVolume { volume: volume.min(100) },
+            AudioCommand::Remove { id } => PlayerCommand::Remove { id },
+            AudioCommand::Move { id, up } => PlayerCommand::Move { id, up },
+            AudioCommand::Clear => PlayerCommand::Clear,
+            AudioCommand::Play { id } => PlayerCommand::Play { id },
+            AudioCommand::Insert { id } => PlayerCommand::Insert { id },
+            AudioCommand::EndInsert => PlayerCommand::EndInsert,
+            AudioCommand::Toggle => PlayerCommand::Toggle,
+            AudioCommand::Stop => PlayerCommand::Stop,
+            AudioCommand::Next => PlayerCommand::Next,
+            AudioCommand::Prev => PlayerCommand::Previous,
+            AudioCommand::Seek { secs } => PlayerCommand::Seek { secs },
+            AudioCommand::SetMode { list, repeat } => PlayerCommand::Mode { list, repeat },
+            AudioCommand::SetVolume { volume } => PlayerCommand::Volume { volume: volume.min(100) },
         };
         let removed = self.player.apply(cmd);
         if !removed.is_empty() {
@@ -212,7 +212,7 @@ impl AudioService {
 
     pub(crate) fn shutdown(&mut self) -> AudioShutdownReport {
         let info_before = self.player.info();
-        let _ = self.player.apply(Cmd::AudioStop);
+        let _ = self.player.apply(PlayerCommand::Stop);
         self.touch();
         AudioShutdownReport {
             tracks: info_before.tracks.len(),

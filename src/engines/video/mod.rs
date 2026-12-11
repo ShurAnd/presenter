@@ -135,82 +135,107 @@ impl Video {
         }
     }
 
-    fn send(&self, c: VCmd) {
-        let _ = self.tx.send(c);
+    fn send(&self, command: VCmd) -> presentator_engine_api::ExecutionOutcome {
+        use presentator_engine_api::ExecutionOutcome;
+        let result = self.tx.send(command);
         #[cfg(windows)]
         win::wake(self.thread);
+        match result {
+            Ok(()) => ExecutionOutcome::Dispatched,
+            Err(error) => ExecutionOutcome::Failed(error.to_string()),
+        }
+    }
+
+    fn execute(&self, operation: presentator_engine_api::EngineOperation) -> presentator_engine_api::ExecutionOutcome {
+        use presentator_engine_api::{EngineOperation, ExecutionOutcome};
+        match operation {
+            EngineOperation::Close => self.send(VCmd::Quit),
+            EngineOperation::Seek { seconds, relative: true } => self.send(VCmd::Seek(seconds)),
+            EngineOperation::Seek { seconds, relative: false } => self.send(VCmd::SeekTo(seconds)),
+            EngineOperation::Pause => self.send(VCmd::Pause),
+            EngineOperation::Resume => self.send(VCmd::Resume),
+            EngineOperation::Stop => self.send(VCmd::Stop),
+            EngineOperation::Mute(muted) => self.send(VCmd::SetMuted(muted)),
+            EngineOperation::Open
+            | EngineOperation::Cancel
+            | EngineOperation::Next
+            | EngineOperation::Previous
+            | EngineOperation::Restore(_) => {
+                ExecutionOutcome::Failed("операция не поддерживается видеодвижком".into())
+            }
+        }
     }
 
     /// Вывести видео поверх сцены и начать воспроизведение.
     pub fn play(&self) {
-        self.send(VCmd::Start);
+        let _ = self.send(VCmd::Start);
     }
 
     /// Поднять активное видео после того, как оператор вернул фокус клавиатуры сцене.
     pub fn raise(&self) {
-        self.send(VCmd::Raise);
+        let _ = self.send(VCmd::Raise);
     }
 
     /// Повтор по кругу: включить или выключить (можно и во время воспроизведения).
     pub fn set_repeat(&self, on: bool) {
-        self.send(VCmd::Repeat(on));
+        let _ = self.send(VCmd::Repeat(on));
     }
 
     /// Пауза / продолжить.
     pub fn toggle(&self) {
-        self.send(VCmd::Toggle);
+        let _ = self.send(VCmd::Toggle);
     }
 
     /// Перемотка на `secs` секунд вперёд (или назад, если отрицательно).
     pub fn seek(&self, secs: f64) {
-        self.send(VCmd::Seek(secs));
+        let _ = self.execute(presentator_engine_api::EngineOperation::Seek { seconds: secs, relative: true });
     }
 
     pub fn seek_to(&self, secs: f64) {
-        self.send(VCmd::SeekTo(secs));
+        let _ = self.execute(presentator_engine_api::EngineOperation::Seek { seconds: secs, relative: false });
     }
 
     /// Абсолютная пауза: повторный вызов не возобновляет видео.
     pub fn pause(&self) {
-        self.send(VCmd::Pause);
+        let _ = self.execute(presentator_engine_api::EngineOperation::Pause);
     }
 
     /// Абсолютное продолжение: повторный вызов не ставит видео на паузу.
     pub fn resume(&self) {
-        self.send(VCmd::Resume);
+        let _ = self.execute(presentator_engine_api::EngineOperation::Resume);
     }
 
     /// Остановить воспроизведение и подготовить начало; окно остаётся над фоном.
     pub fn stop(&self) {
-        self.send(VCmd::Stop);
+        let _ = self.execute(presentator_engine_api::EngineOperation::Stop);
     }
 
     /// Начать с начала. Идемпотентность по operation_id обеспечивает Agent
     /// VideoRuntime; сам движок выполняет явный restart.
     pub fn restart(&self) {
-        self.send(VCmd::Restart);
+        let _ = self.send(VCmd::Restart);
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.send(VCmd::SetMuted(muted));
+        let _ = self.execute(presentator_engine_api::EngineOperation::Mute(muted));
     }
 
     /// Скрыть/показать именно окно операторского видео без остановки
     /// воспроизведения и без перезапуска движка.
     pub fn set_visible(&self, visible: bool) {
-        self.send(VCmd::SetVisible(visible));
+        let _ = self.send(VCmd::SetVisible(visible));
     }
 
     /// Запросить закрытие и подтверждение `Closed` от worker.
     pub fn close(&self) {
-        self.send(VCmd::Quit);
+        let _ = self.execute(presentator_engine_api::EngineOperation::Close);
     }
 
     /// Неблокирующее подтверждение фактического завершения worker-потока.
     /// Используется ShutdownBarrier; само по себе не доказывает освобождение
     /// видеоповерхности, но поток завершается только после Drop Player/окна.
     pub fn stop_async(&mut self) -> Option<Receiver<()>> {
-        self.send(VCmd::Quit);
+        let _ = self.send(VCmd::Quit);
         self.done.take()
     }
 }

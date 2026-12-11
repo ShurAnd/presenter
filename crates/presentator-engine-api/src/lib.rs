@@ -1,6 +1,9 @@
 mod contracts;
 mod image;
+mod media;
+pub mod powerpoint;
 
+pub use media::{AudioCommand, AudioInfo, AudioState, TrackInfo};
 pub use contracts::{
     EngineCapabilities, EngineGeneration, EngineIdentity, EngineKind, EngineObservation,
     EngineOperation, EngineRequest, ExecutionOutcome, PlaybackPhase, PlaybackPosition,

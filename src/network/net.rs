@@ -129,57 +129,28 @@ pub struct MediaInfo {
     pub rect: [f32; 4],
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
-pub enum AudioState {
-    #[default]
-    Stopped,
-    Playing,
-    Paused,
-    /// Идёт плавное затухание после «Стоп».
-    Stopping,
-}
+pub use presentator_engine_api::{AudioInfo, AudioState};
+#[cfg(test)]
+pub use presentator_engine_api::TrackInfo;
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct TrackInfo {
-    pub id: u64,
-    pub name: String,
-}
-
-/// Состояние плеера на сервере.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
-pub struct AudioInfo {
-    pub tracks: Vec<TrackInfo>,
-    /// Трек «музыки» (выбран для игры), его состояние, позиция и длительность в секундах.
-    pub current: Option<u64>,
-    pub state: AudioState,
-    pub pos: u32,
-    pub dur: u32,
-    /// Вставка, пока она звучит (музыка на это время на паузе).
-    pub insert: Option<u64>,
-    pub insert_state: AudioState,
-    pub insert_pos: u32,
-    pub insert_dur: u32,
-    pub list: bool,
-    pub repeat: bool,
-    pub volume: u8,
-}
-
-impl Default for AudioInfo {
-    fn default() -> Self {
-        Self {
-            tracks: Vec::new(),
-            current: None,
-            state: AudioState::Stopped,
-            pos: 0,
-            dur: 0,
-            insert: None,
-            insert_state: AudioState::Stopped,
-            insert_pos: 0,
-            insert_dur: 0,
-            list: true,
-            repeat: false,
-            volume: 100,
+impl From<Cmd> for presentator_engine_api::AudioCommand {
+    fn from(command: Cmd) -> Self {
+        use presentator_engine_api::AudioCommand as Neutral;
+        match command {
+            Cmd::AudioPlay { id } => Neutral::Play { id },
+            Cmd::AudioInsert { id } => Neutral::Insert { id },
+            Cmd::AudioEndInsert => Neutral::EndInsert,
+            Cmd::AudioToggle => Neutral::Toggle,
+            Cmd::AudioStop => Neutral::Stop,
+            Cmd::AudioNext => Neutral::Next,
+            Cmd::AudioPrev => Neutral::Previous,
+            Cmd::AudioSeek { secs } => Neutral::Seek { secs },
+            Cmd::AudioMode { list, repeat } => Neutral::Mode { list, repeat },
+            Cmd::AudioVolume { volume } => Neutral::Volume { volume },
+            Cmd::AudioRemove { id } => Neutral::Remove { id },
+            Cmd::AudioMove { id, up } => Neutral::Move { id, up },
+            Cmd::AudioClear => Neutral::Clear,
+            _ => Neutral::Ignored,
         }
     }
 }
