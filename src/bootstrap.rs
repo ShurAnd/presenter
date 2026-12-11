@@ -93,7 +93,9 @@ pub(crate) fn run() -> eframe::Result {
     // Headless-проверка прикладного runtime без окна и без пользовательского
     // профиля восстановления. Не является штатным режимом работы.
     if args.iter().any(|a| a == "--application-probe") {
-        match application::probe::run() {
+        match application::probe::run().and_then(|message| {
+            diagnostics::application::run().map(|desktop| format!("{message}\n{desktop}"))
+        }) {
             Ok(message) => {
                 jlog!("{message}");
                 println!("{message}");
