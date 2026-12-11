@@ -72,7 +72,8 @@ Classic — прежняя локальная функциональность �
 
 - Rust 2021, Cargo Workspace: корневой binary package и библиотеки
   `presentator-core`, `presentator-pptx`, `presentator-storage`,
-  `presentator-diagnostics`, `presentator-vinteo`, `presentator-platform-windows`;
+  `presentator-diagnostics`, `presentator-vinteo`, `presentator-platform-windows`,
+  `presentator-fleet`, `presentator-recovery`;
   версия задана в `Cargo.toml`.
 - eframe/egui — текущий GUI Controller, Agent и Classic.
 - Microsoft PowerPoint COM и Win32 — Native PowerPoint, HWND, фокус, мониторы.
@@ -130,8 +131,10 @@ events, но не владеет Fleet, COM, файлами или коорди�
 ### Fleet и данные
 
 Fleet Protocol 4 использует JSON-сообщения ограниченного размера и бинарные
-блоки для файлов. Доверие включает сертификат Controller, pinning, отдельный
-HMAC-секрет Agent и приглашения. Передачи привязаны к `session_id` и
+блоки для файлов. Production-реализация находится в `crates/presentator-fleet/`,
+а durable ActiveShowStore — в `crates/presentator-recovery/`; desktop сохраняет
+composition, legacy UI и Lab. Доверие включает сертификат Controller, pinning,
+отдельный HMAC-секрет Agent и приглашения. Передачи привязаны к `session_id` и
 `transfer_id`, поддерживают отмену, параллелизм, ограничение скорости и докачку.
 
 Кэш Agent находится в `%APPDATA%\presenter\profiles\<profile>\cache\` для именованного
@@ -287,6 +290,15 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   Workspace checks, два Debug probe, Release build/probe PASS; не-Windows check
   PENDING. Границы, метрики и handoff №8.2:
   `docs/architecture-v2/27_PLATFORM_FOUNDATIONS.md`.
+- Пакет №8.2 выделил реально используемые `presentator-fleet` и
+  `presentator-recovery`: Workspace содержит 9 members и 8 libraries. Fleet transport,
+  Protocol 4, config/trust, Transfer/Cache/Sync/Offline и durable ActiveShowStore
+  отделены от GUI/App/desktop profile и конкретных Windows API. SecretProtector,
+  Agent capabilities, profile paths и filesystem safety имеют явные границы;
+  слабый не-Windows CSPRNG удалён. Application Runtime и прикладные владельцы
+  сохранены. Checks, два Debug probe, Release build/probe PASS; не-Windows check
+  PENDING. Границы, метрики и handoff №8.3:
+  `docs/architecture-v2/28_FLEET_AND_RECOVERY_BOUNDARIES.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

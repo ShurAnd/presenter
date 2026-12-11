@@ -100,7 +100,16 @@
   DPAPI-реализацией. `VinteoService` и Application Runtime не перемещены; Fleet не
   зависит от Vinteo credentials. Checks, два Debug probe, Release build/probe PASS;
   тесты не запускались; не-Windows check PENDING. Границы, метрики и handoff №8.2:
-  `docs/architecture-v2/27_PLATFORM_FOUNDATIONS.md`. Пакет №8.2 не начинать.
+  `docs/architecture-v2/27_PLATFORM_FOUNDATIONS.md`.
+- Пакет №8.2 технически завершён: Workspace содержит 9 members и 8 libraries.
+  `presentator-fleet` — единственная production-реализация Protocol 4, WSS/TLS,
+  trust/config, Transfer/Cache/Sync/Offline; `presentator-recovery` — единственный
+  durable ActiveShowStore. Profile paths, SecretProtector и Agent capabilities
+  передаются через явные границы; слабый не-Windows CSPRNG удалён. Application
+  Runtime и прикладные владельцы не перемещены. Checks, два Debug probe, Release
+  build/probe PASS; тесты не запускались; не-Windows check PENDING. Границы,
+  метрики и handoff №8.3: `docs/architecture-v2/28_FLEET_AND_RECOVERY_BOUNDARIES.md`.
+  Пакет №8.3 не начинать.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
@@ -131,7 +140,8 @@ Classic — локальная функциональность Controller, а �
 
 - Cargo Workspace содержит корневой binary package `presentator` и libraries
   `presentator-core`/`presentator-pptx`/`presentator-storage`/
-  `presentator-diagnostics`/`presentator-vinteo`/`presentator-platform-windows`;
+  `presentator-diagnostics`/`presentator-vinteo`/`presentator-platform-windows`/
+  `presentator-fleet`/`presentator-recovery`;
   приложение по-прежнему собирается в один
   `presentator.exe`. Общий `Cargo.lock` находится в корне.
 - Controller и Agent выбираются через `--mode controller|agent`; `--mode classic`
@@ -167,19 +177,19 @@ Classic — локальная функциональность Controller, а �
 | Изображения и Raster runtime | `src/engines/image/`, `src/materials/raster.rs` |
 | Видео и аудио | `src/engines/video/`, `src/engines/audio/` |
 | Preview и миниатюры | `src/materials/` |
-| Core material DTO, AppMode, Timer | `crates/presentator-core/`, совместимые re-exports в `src/core/`, `src/fleet/mod.rs`, `src/network/net.rs`, `src/ui/common/screen.rs` |
+| Core material DTO, FileMeta, LOCAL_TARGET, AppMode, Timer, safe_name | `crates/presentator-core/`, совместимые re-exports в `src/core/`, `src/fleet/`, `src/application/show_coordinator.rs`, `src/network/net.rs`, `src/ui/common/screen.rs` |
 | PPTX XML-анализ | `crates/presentator-pptx/`, `src/materials/pptx_analysis_app.rs` |
-| Fleet Controller/Agent | `src/fleet/controller.rs`, `src/fleet/agent.rs` |
-| Fleet Protocol 4 | `src/fleet/protocol.rs` |
-| Передача, кэш, докачка | `src/fleet/sync.rs`, `src/fleet/transfer.rs` |
-| Доверие, TLS, приглашения | `src/fleet/trust.rs`, `src/fleet/tls.rs`, `src/fleet/enrollment.rs` |
-| Офлайн-пакеты | `src/fleet/offline.rs` |
-| Восстановление после аварии | `src/application/recovery.rs`, `src/fleet/recovery.rs` |
+| Fleet Controller/Agent | `crates/presentator-fleet/src/controller.rs`, `crates/presentator-fleet/src/agent.rs` |
+| Fleet Protocol 4 | `crates/presentator-fleet/src/protocol.rs` |
+| Передача, кэш, докачка | `crates/presentator-fleet/src/sync.rs`, `crates/presentator-fleet/src/transfer.rs` |
+| Доверие, TLS, приглашения | `crates/presentator-fleet/src/trust.rs`, `crates/presentator-fleet/src/tls.rs`, `crates/presentator-fleet/src/enrollment.rs` |
+| Офлайн-пакеты | `crates/presentator-fleet/src/offline.rs` |
+| Восстановление после аварии | `src/application/recovery.rs`, `crates/presentator-recovery/` |
 | Vinteo application/GUI | `src/vinteo/`, `src/application/vinteo.rs`, `src/ui/common/vinteo.rs` |
-| Профили и конфигурация | `crates/presentator-storage/`, `src/storage/`, `src/fleet/config.rs` |
+| Профили и конфигурация | `crates/presentator-storage/`, `src/storage/`, `crates/presentator-fleet/src/config.rs` |
 | Журнал и диагностика | `crates/presentator-diagnostics/`, `src/diagnostics/` |
 | Vinteo transport/models/worker | `crates/presentator-vinteo/` |
-| Local time, FileLock, ConfigFileLock, DPAPI | `crates/presentator-platform-windows/` |
+| Local time, FileLock, ConfigFileLock, DPAPI, file safety | `crates/presentator-platform-windows/` |
 | Прикладной runtime, команды, snapshot, recovery | `src/application/` |
 | Общие GUI-компоненты | `src/ui/common/` |
 | Платформа Windows | `src/platform/windows/`, `src/engines/video/mpv.rs` |

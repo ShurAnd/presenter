@@ -79,6 +79,8 @@
   Workspace, независимые core/PPTX crates, проверки и карта разделения для №8.
 - [`27_PLATFORM_FOUNDATIONS.md`](architecture-v2/27_PLATFORM_FOUNDATIONS.md) — пакет
   №8.1, Storage/Diagnostics/Vinteo/Windows adapter, метрики и handoff №8.2.
+- [`28_FLEET_AND_RECOVERY_BOUNDARIES.md`](architecture-v2/28_FLEET_AND_RECOVERY_BOUNDARIES.md) —
+  пакет №8.2, Fleet/Recovery crates, security/filesystem boundaries, метрики и handoff №8.3.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

@@ -46,6 +46,12 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   Checks, два Debug probe, Release build/probe PASS; тесты не запускались,
   не-Windows check PENDING. Границы и handoff №8.2 —
   [27_PLATFORM_FOUNDATIONS.md](27_PLATFORM_FOUNDATIONS.md).
+- **Пакет №8.2 — технически завершён.** Workspace содержит 9 members и 8 libraries;
+  Fleet Protocol/transport/cache/sync/offline и durable Recovery выделены в реально
+  используемые crates без GUI/App/desktop profile dependencies. Прикладные владельцы
+  и форматы сохранены. Checks, два Debug probe, Release build/probe PASS; тесты не
+  запускались, не-Windows check PENDING. Границы и handoff №8.3 —
+  [28_FLEET_AND_RECOVERY_BOUNDARIES.md](28_FLEET_AND_RECOVERY_BOUNDARIES.md).
 
 Инварианты: приложение **3.2.0**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением

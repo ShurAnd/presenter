@@ -168,7 +168,16 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   Diagnostics/Vinteo не зависят от UI, Fleet не зависит от Vinteo credentials.
   Checks, два Debug probe, Release build/probe PASS; не-Windows check PENDING.
   Границы, метрики и карта Fleet/Recovery для №8.2:
-  [27_PLATFORM_FOUNDATIONS.md](27_PLATFORM_FOUNDATIONS.md). Пакет №8.2 не начат.
+  [27_PLATFORM_FOUNDATIONS.md](27_PLATFORM_FOUNDATIONS.md).
+- **Статус №8.2:** **ТЕХНИЧЕСКИ ЗАВЕРШЁН.** Созданы реально используемые
+  `presentator-fleet` и `presentator-recovery`; Workspace содержит 9 members и
+  8 libraries. Protocol/config/trust/transfer/sync/offline и durable recovery store
+  отделены от GUI/App/desktop profile и конкретных Windows API через явные ports.
+  Application Runtime и прикладные владельцы сохранены; Protocol 4 и форматы не
+  изменены. Checks, два Debug probe, Release build/probe PASS; не-Windows check
+  PENDING. Границы, метрики и handoff №8.3:
+  [28_FLEET_AND_RECOVERY_BOUNDARIES.md](28_FLEET_AND_RECOVERY_BOUNDARIES.md).
+  Пакет №8.3 не начат.
 - **Объём:** SecretProtector, Window/Monitor/Process/Health/FileSafety ports;
   изолировать COM/HWND/DPAPI/MF/Jobs/registry; core без windows crate.
 - **Зависимости:** №7. **Компоненты:** platform-windows, engines, storage, fleet.

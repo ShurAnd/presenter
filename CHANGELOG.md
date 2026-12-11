@@ -6,6 +6,20 @@
 
 ## Architecture v2 — 2026-12
 
+### Пакет №8.2 — Fleet и Recovery boundaries
+
+- Workspace расширен до 9 members и 8 libraries: добавлены реально используемые
+  `presentator-fleet` и `presentator-recovery`; прежние application owners и один EXE
+  сохранены. Protocol 4, `.fleet` 2, pack 1 и recovery format v1 не изменены.
+- Fleet отделён от GUI/App/desktop profile/Windows capabilities и classic network;
+  SecretProtector и platform information передаются явно, слабый не-Windows CSPRNG
+  удалён. Durable recovery сохраняет ordering, atomic write, locks, debounce и flush.
+- Workspace/`--locked` checks, отдельные crate checks, два Debug probe, Release
+  build/probe, UI scan и `git diff --check` PASS. Не-Windows check PENDING; физическая
+  приёмка не повторялась. Подробности, метрики и handoff №8.3:
+  `docs/architecture-v2/28_FLEET_AND_RECOVERY_BOUNDARIES.md`. Тесты, Clippy, audit,
+  Fleet Lab и Vinteo smoke не запускались; пакет №8.3 не начат.
+
 ### Пакет №8.1 — платформенные основания
 
 - Workspace расширен до 7 members: добавлены реально используемые
