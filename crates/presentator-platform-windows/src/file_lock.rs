@@ -74,6 +74,29 @@ impl FileLock {
     }
 }
 
+impl presentator_storage::ports::FileLockGuard for FileLock {}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsFileLockProvider;
+
+impl presentator_storage::ports::FileLockProvider for WindowsFileLockProvider {
+    fn acquire(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn presentator_storage::ports::FileLockGuard>, String> {
+        FileLock::acquire(path).map(|lock| Box::new(lock) as Box<dyn presentator_storage::ports::FileLockGuard>)
+    }
+
+    fn acquire_with(
+        &self,
+        path: &Path,
+        wait: Duration,
+    ) -> Result<Box<dyn presentator_storage::ports::FileLockGuard>, String> {
+        FileLock::acquire_with(path, wait)
+            .map(|lock| Box::new(lock) as Box<dyn presentator_storage::ports::FileLockGuard>)
+    }
+}
+
 impl Drop for FileLock {
     fn drop(&mut self) {
         #[cfg(windows)]

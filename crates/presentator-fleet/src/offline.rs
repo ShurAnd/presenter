@@ -1655,7 +1655,7 @@ mod tests {
         .unwrap();
         assert_eq!(export.objects, 1);
         let cache_root = scratch("roundtrip-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let first = import_paths(&cache, &[dest.clone()], &cancel, &mut |_| {});
         assert_eq!(first.added, 1, "errors: {:?}", first.errors);
         assert_eq!(first.failed, 0);
@@ -1718,7 +1718,7 @@ mod tests {
         )
         .unwrap();
         let cache_root = scratch("raster-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let summary = import_paths(&cache, &[dest], &cancel, &mut |_| {});
         assert_eq!(summary.added, 2, "errors: {:?}", summary.errors);
         assert_eq!(summary.raster_added, 1);
@@ -1750,7 +1750,7 @@ mod tests {
             &[(&manifest.materials[0].object, data)],
         );
         let cache_root = scratch("bad-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let cancel = AtomicBool::new(false);
         let summary = import_paths(&cache, &[dest], &cancel, &mut |_| {});
         assert_eq!(summary.added, 0);
@@ -1782,7 +1782,7 @@ mod tests {
             &[(&manifest.materials[0].object, data)],
         );
         let cache_root = scratch("pinned-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let object = {
             let mut c = cache.lock().unwrap();
             let mut incoming = c.begin(1, &sha, data.len() as u64, "deck.pptx").unwrap();
@@ -1812,7 +1812,7 @@ mod tests {
         let data = b"standalone deck";
         std::fs::write(&deck, data).unwrap();
         let cache_root = scratch("standalone-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let cancel = AtomicBool::new(false);
         let first = import_paths(&cache, &[deck.clone()], &cancel, &mut |_| {});
         assert_eq!(first.added, 1, "errors: {:?}", first.errors);
@@ -1868,7 +1868,7 @@ mod tests {
             ],
         );
         let cache_root = scratch("partial-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let cancel = AtomicBool::new(false);
         let summary = import_paths(&cache, &[pack], &cancel, &mut |_| {});
         assert_eq!(summary.added, 1, "errors: {:?}", summary.errors);
@@ -1887,7 +1887,7 @@ mod tests {
         let pack = root.join("network.presentatorpack");
         raw_pack(&pack, &manifest, &[(&manifest.materials[0].object, data)]);
         let cache_root = scratch("partial-network-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let mut incoming = {
             let mut c = cache.lock().unwrap();
             c.begin(7, &sha, data.len() as u64, "deck.pptx").unwrap()
@@ -1918,7 +1918,7 @@ mod tests {
         let pack = root.join("cancel.presentatorpack");
         raw_pack(&pack, &manifest, &[(&manifest.materials[0].object, data)]);
         let cache_root = scratch("cancel-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root).unwrap()));
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let cancel = AtomicBool::new(true);
         let summary = import_paths(&cache, &[pack], &cancel, &mut |_| {});
         assert!(summary.cancelled);

@@ -6,7 +6,7 @@
 //! председателя здесь не хранятся и должны быть получены заново.
 
 use presentator_core::material::{DisplayMode, FileMeta, MaterialKind, ShowPosition, LOCAL_TARGET};
-use presentator_platform_windows::file_lock::FileLock;
+use presentator_storage::ports::FileLockProvider;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -457,7 +457,7 @@ fn write_durable(
 
 pub struct ActiveShowStore {
     path: PathBuf,
-    _lock: Option<Arc<FileLock>>,
+    writer_lock: bool,
     tx: Option<SyncSender<(u64, Vec<u8>)>>,
     results: Receiver<SaveResult>,
     gate: Arc<Mutex<WriteGate>>,
@@ -484,7 +484,7 @@ impl ActiveShowStore {
         let (_results_tx, results) = std::sync::mpsc::channel();
         Self {
             path: PathBuf::new(),
-            _lock: None,
+            writer_lock: false,
             tx: None,
             results,
             gate: Arc::new(Mutex::new(WriteGate::default())),
@@ -515,47 +515,58 @@ impl ActiveShowStore {
         store
     }
 
-    pub fn open(path: PathBuf) -> Self {
-        let mut write_disabled = None;
-        let lock = match FileLock::acquire_with(&path, Duration::ZERO) {
-            Ok(lock) => Some(Arc::new(lock)),
-            Err(error) => {
-                write_disabled = Some(format!(
-                    "запись состояния отключена: {error}"
-                ));
-                None
-            }
-        };
+    pub fn open(path: PathBuf, locks: Arc<dyn FileLockProvider>) -> Self {
         let gate = Arc::new(Mutex::new(WriteGate::default()));
         let (results_tx, results) = std::sync::mpsc::channel();
-        let tx = if let Some(writer_lock) = lock.as_ref().cloned() {
-            let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(1);
-            let path = path.clone();
-            let gate = gate.clone();
-            std::thread::Builder::new()
-                .name("fleet-active-show-save".into())
-                .spawn(move || {
-                    // Блокировка живёт вместе с worker: даже после Drop store
-                    // поздняя запись не выполнится без владения writer lock.
-                    let _writer_lock = writer_lock;
-                    while let Ok((seq, bytes)) = rx.recv() {
-                        let result = write_durable(&path, seq, &bytes, &gate);
-                        let saved_at = result.as_ref().copied().unwrap_or(0);
-                        let result = result.map(|_| ());
-                        let _ = results_tx.send(SaveResult { seq, saved_at, result });
+        let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker_path = path.clone();
+        let worker_gate = gate.clone();
+        let worker = std::thread::Builder::new()
+            .name("fleet-active-show-save".into())
+            .spawn(move || {
+                // Windows mutex захватывается и освобождается одним writer-потоком.
+                // Guard не переносится между потоками и не требует Send/Sync.
+                match locks.acquire_with(&worker_path, Duration::ZERO) {
+                    Ok(writer_lock) => {
+                        if ready_tx.send(Ok(())).is_err() {
+                            return;
+                        }
+                        let _writer_lock = writer_lock;
+                        while let Ok((seq, bytes)) = rx.recv() {
+                            let result = write_durable(&worker_path, seq, &bytes, &worker_gate);
+                            let saved_at = result.as_ref().copied().unwrap_or(0);
+                            let result = result.map(|_| ());
+                            let _ = results_tx.send(SaveResult { seq, saved_at, result });
+                        }
                     }
-                })
-                .err()
-                .map(|error| {
-                    write_disabled = Some(format!("worker сохранения не запущен: {error}"));
-                });
-            Some(tx)
-        } else {
-            None
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
+                }
+            });
+        let mut write_disabled = None;
+        let tx = match worker {
+            Err(error) => {
+                write_disabled = Some(format!("worker сохранения не запущен: {error}"));
+                None
+            }
+            Ok(_) => match ready_rx.recv() {
+                Ok(Ok(())) => Some(tx),
+                Ok(Err(error)) => {
+                    write_disabled = Some(format!("запись состояния отключена: {error}"));
+                    None
+                }
+                Err(error) => {
+                    write_disabled = Some(format!("worker сохранения не подтвердил writer lock: {error}"));
+                    None
+                }
+            },
         };
+        let writer_lock = tx.is_some();
         Self {
             path,
-            _lock: lock,
+            writer_lock,
             tx,
             results,
             gate,
@@ -798,7 +809,7 @@ impl ActiveShowStore {
     /// После подтверждённого завершения состояние удаляется. Если удалить файл
     /// нельзя, пишется безопасная запись Completed, которая не воскрешает показ.
     pub fn clear_completed(&mut self) -> Result<(), String> {
-        if self._lock.is_none() {
+        if !self.writer_lock {
             let error = self
                 .last_error()
                 .unwrap_or("нет владения writer lock для очистки состояния")
@@ -863,6 +874,10 @@ impl Drop for ActiveShowStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn locks() -> Arc<dyn FileLockProvider> {
+        Arc::new(presentator_platform_windows::WindowsFileLockProvider)
+    }
 
     fn dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -999,7 +1014,7 @@ mod tests {
     fn completed_clear_blocks_late_worker_write_and_requires_lock() {
         let dir = dir("clear");
         let path = state_path_for(&dir);
-        let mut store = ActiveShowStore::open(path.clone());
+        let mut store = ActiveShowStore::open(path.clone(), locks());
         let active = state();
         store.request_critical(&active).unwrap();
         let active_bytes = serde_json::to_vec(&active).unwrap();
@@ -1041,7 +1056,7 @@ mod tests {
     fn debounced_store_writes_latest_state() {
         let dir = dir("debounce");
         let path = state_path_for(&dir);
-        let mut store = ActiveShowStore::open(path.clone());
+        let mut store = ActiveShowStore::open(path.clone(), locks());
         let mut value = state();
         store.request(&value).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1188,11 +1203,11 @@ mod tests {
     fn two_stores_cannot_write_one_profile_state() {
         let dir = dir("lock");
         let path = state_path_for(&dir);
-        let mut first = ActiveShowStore::open(path.clone());
+        let mut first = ActiveShowStore::open(path.clone(), locks());
         first.request_critical(&state()).unwrap();
         let path2 = path.clone();
         let second_disabled = std::thread::spawn(move || {
-            let mut second = ActiveShowStore::open(path2);
+            let mut second = ActiveShowStore::open(path2, locks());
             second.request_critical(&state()).is_err() && second.write_disabled()
         })
         .join()

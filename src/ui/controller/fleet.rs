@@ -3702,6 +3702,7 @@ impl App {
             if let Err(e) = fleet::trust::SecurityStore::create_empty(
                 &trust_path,
                 &identity.info.controller_id,
+                &presentator_platform_windows::WindowsFileLockProvider,
             ) {
                 let rolled = rollback(had_identity, had_trust);
                 self.fleet.controller.security_message = match rolled {
@@ -3716,6 +3717,7 @@ impl App {
                 &trust_path,
                 &identity.info.controller_id,
                 std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+                std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
             ) {
                 Ok(store) => self.fleet.controller.security = Some(store),
                 Err(e) => {
@@ -4983,6 +4985,7 @@ impl App {
                 &blob,
                 false,
                 &self.fleet.agent.cfg.controller_id,
+                &presentator_platform_windows::WindowsFileLockProvider,
             ) {
                 self.fleet.agent.status = format!("секрет не сохранён: {e}");
                 return;
@@ -5001,6 +5004,7 @@ impl App {
             tx,
             wake,
             std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
             crate::platform::windows::agent::platform_info(),
         ));
         self.fleet.agent.rx = Some(rx);
@@ -5461,7 +5465,10 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let holder_path = path.clone();
         let holder = std::thread::spawn(move || {
-            let store = fleet::recovery::ActiveShowStore::open(holder_path);
+            let store = fleet::recovery::ActiveShowStore::open(
+                holder_path,
+                std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+            );
             opened_tx.send(()).unwrap();
             let _ = release_rx.recv();
             drop(store);

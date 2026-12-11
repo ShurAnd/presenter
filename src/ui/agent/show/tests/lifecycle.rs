@@ -283,6 +283,7 @@ use super::*;
             events_tx,
             Arc::new(|| {}),
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
             Default::default(),
         );
         agent.stop();
@@ -346,6 +347,7 @@ use super::*;
             events_tx,
             Arc::new(|| {}),
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
             Default::default(),
         );
         agent.stop();
@@ -928,6 +930,7 @@ use super::*;
             events,
             Arc::new(|| {}),
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
             Default::default(),
         );
         agent.stop();

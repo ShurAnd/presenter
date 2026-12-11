@@ -21,6 +21,7 @@ use super::transfer::{decode_chunk, verify_object_file, Incoming, PartialCheckpo
 use super::tls;
 use presentator_diagnostics::jlog;
 use presentator_core::SecretProtector;
+use presentator_storage::ports::FileLockProvider;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -823,9 +824,10 @@ pub fn start(
     ev: SyncSender<AgentEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     secrets: Arc<dyn SecretProtector>,
+    file_locks: Arc<dyn FileLockProvider>,
     platform: AgentPlatformInfo,
 ) -> AgentHandle {
-    start_with_cache(settings, secret, ev, wake, None, secrets, platform)
+    start_with_cache(settings, secret, ev, wake, None, secrets, file_locks, platform)
 }
 
 /// Запуск Agent с локальным кэшем файлов (этап 3).
@@ -836,6 +838,7 @@ pub fn start_with_cache(
     wake: Arc<dyn Fn() + Send + Sync>,
     cache: Option<SharedCache>,
     secrets: Arc<dyn SecretProtector>,
+    file_locks: Arc<dyn FileLockProvider>,
     platform: AgentPlatformInfo,
 ) -> AgentHandle {
     let signals = Signals {
@@ -908,7 +911,7 @@ pub fn start_with_cache(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
             presentation_rx, session_thread, chairman_thread, chairman_navigation_thread,
             chairman_notify_thread, chairman_ack_thread, rejection_rx, presentation_release_rx,
-            secrets, platform,
+            secrets, file_locks, platform,
         ));
         done_thread.store(true, Ordering::SeqCst);
     });
@@ -1065,6 +1068,7 @@ async fn run_agent(
     mut rejection_rx: tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     mut presentation_release_rx: tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
     secrets: Arc<dyn SecretProtector>,
+    file_locks: Arc<dyn FileLockProvider>,
     platform: AgentPlatformInfo,
 ) {
     let mut attempt = 0usize;
@@ -1116,6 +1120,7 @@ async fn run_agent(
             &mut rejection_rx,
             &mut presentation_release_rx,
             secrets.as_ref(),
+            file_locks.as_ref(),
             &platform,
         )
         .await;
@@ -1177,8 +1182,8 @@ async fn run_agent(
                 break;
             }
             Some(Failure::DeviceRemoved(reason)) => {
-                mark_untrusted(&settings);
-                if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot, secrets.as_ref()) {
+                mark_untrusted(&settings, file_locks.as_ref());
+                if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot, secrets.as_ref(), file_locks.as_ref()) {
                     emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
                         state: AgentLinkState::Error,
                         note: e,
@@ -1208,8 +1213,8 @@ async fn run_agent(
                     break;
                 }
                 super::protocol::DisconnectReason::DeviceRemoved => {
-                    mark_untrusted(&settings);
-                    if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot, secrets.as_ref()) {
+                    mark_untrusted(&settings, file_locks.as_ref());
+                    if let Err(e) = rotate_secret(&settings, &mut secret, &ev, &wake, &snapshot, secrets.as_ref(), file_locks.as_ref()) {
                         emit_agent_event(&snapshot, &ev, &wake, AgentEvent::State {
                             state: AgentLinkState::Error,
                             note: e,
@@ -1504,6 +1509,7 @@ async fn run_once(
     rejection_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     presentation_release_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
     secrets: &dyn SecretProtector,
+    file_locks: &dyn FileLockProvider,
     platform: &AgentPlatformInfo,
 ) -> RunOutcome {
     session_shared.store(0, Ordering::SeqCst);
@@ -1634,8 +1640,8 @@ async fn run_once(
                 }
                 Some(AuthRejectCode::DeviceRemoved) => {
                     if manual && had_token {
-                        mark_untrusted(settings);
-                        match rotate_secret(settings, secret, ev, wake, snapshot, secrets) {
+                        mark_untrusted(settings, file_locks);
+                        match rotate_secret(settings, secret, ev, wake, snapshot, secrets, file_locks) {
                             Ok(()) => RunOutcome {
                                 connected: false,
                                 manual_stop: false,
@@ -1728,7 +1734,7 @@ async fn run_once(
     agent_snapshot_lock(snapshot).show_return = None;
     *pending_request = None;
     if let Some(path) = settings.source_path.as_deref() {
-        if let Err(e) = crate::config::persist_agent_trusted(path, true) {
+        if let Err(e) = crate::config::persist_agent_trusted(path, true, file_locks) {
             jlog!("[FleetAgent] Не удалось сохранить состояние Trusted: {e}");
         }
     }
@@ -2547,9 +2553,9 @@ fn session_outcome_none(trusted: bool) -> RunOutcome {
     }
 }
 
-fn mark_untrusted(settings: &AgentSettings) {
+fn mark_untrusted(settings: &AgentSettings, file_locks: &dyn FileLockProvider) {
     if let Some(path) = settings.source_path.as_deref() {
-        if let Err(e) = crate::config::persist_agent_trusted(path, false) {
+        if let Err(e) = crate::config::persist_agent_trusted(path, false, file_locks) {
             jlog!("[FleetAgent] Не удалось сохранить состояние Untrusted: {e}");
         }
     }
@@ -2562,6 +2568,7 @@ fn rotate_secret(
     wake: &Arc<dyn Fn() + Send + Sync>,
     snapshot: &SharedAgentSnapshot,
     secrets: &dyn SecretProtector,
+    file_locks: &dyn FileLockProvider,
 ) -> Result<(), String> {
     let new_secret = auth::generate_secret();
     let secret_blob = secrets.protect(&new_secret)
@@ -2569,7 +2576,7 @@ fn rotate_secret(
     // Критично: сохранить секрет до отправки EnrollmentRequest. При ошибке
     // Controller не должен узнать новый секрет.
     if let Some(path) = settings.source_path.as_deref() {
-        crate::config::persist_agent_secret(path, &secret_blob, false, &settings.controller_id)
+        crate::config::persist_agent_secret(path, &secret_blob, false, &settings.controller_id, file_locks)
             .map_err(|e| format!("не удалось сохранить новый индивидуальный секрет: {e}"))?;
     }
     *secret = new_secret;
@@ -2788,6 +2795,7 @@ mod tests {
         &wake,
         &snapshot,
         &presentator_platform_windows::DpapiSecretProtector,
+        &presentator_platform_windows::WindowsFileLockProvider,
     ).unwrap();
         let disk = crate::config::load_from(&path);
         assert!(disk.agent.agent_secret_blob.is_some(), "секрет сохранён до события");

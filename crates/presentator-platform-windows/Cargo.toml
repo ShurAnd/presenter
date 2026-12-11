@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 presentator-core.workspace = true
 presentator-diagnostics.workspace = true
+presentator-storage.workspace = true
 base64.workspace = true
 sha2 = "0.10"
 

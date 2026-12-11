@@ -214,8 +214,8 @@ mod tests {
         cb.agent.name = "Тестовый агент 02".into();
         cb.agent.server = "127.0.0.1".into();
         cb.agent.secret_blob = Some("dpapi-blob-b".into());
-        crate::fleet::config::save_section(&a.fleet_settings(), &ca, crate::fleet::config::FleetSection::Agent).unwrap();
-        crate::fleet::config::save_section(&b.fleet_settings(), &cb, crate::fleet::config::FleetSection::Agent).unwrap();
+        crate::fleet::config::save_section(&a.fleet_settings(), &ca, crate::fleet::config::FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
+        crate::fleet::config::save_section(&b.fleet_settings(), &cb, crate::fleet::config::FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
         let la = crate::fleet::config::load_from(&a.fleet_settings());
         let lb = crate::fleet::config::load_from(&b.fleet_settings());
         assert_eq!(la.agent.agent_id, "id-a");

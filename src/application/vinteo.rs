@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use presentator_core::{Clock, SecretProtector};
+use presentator_storage::ports::ConfigFileLockProvider;
 use presentator_vinteo::config::{self, VinteoConfig};
 use presentator_vinteo::models::{
     AuthState, Availability, CallState, Favorite, Freshness, PendingOp,
@@ -334,6 +335,7 @@ pub(crate) struct VinteoService {
     cfg_path: std::path::PathBuf,
     clock: Arc<dyn Clock>,
     secrets: Arc<dyn SecretProtector>,
+    config_locks: Arc<dyn ConfigFileLockProvider>,
     session_secret: Option<SessionSecret>,
     gen: u64,
     requested: bool,
@@ -387,6 +389,7 @@ impl VinteoService {
     pub(crate) fn new(
         clock: Arc<dyn Clock>,
         secrets: Arc<dyn SecretProtector>,
+        config_locks: Arc<dyn ConfigFileLockProvider>,
         cfg_path: std::path::PathBuf,
     ) -> Self {
         let cfg = config::load_from(&cfg_path);
@@ -395,6 +398,7 @@ impl VinteoService {
             cfg_path,
             clock,
             secrets,
+            config_locks,
             session_secret: None,
             gen: 0,
             requested: false,
@@ -595,7 +599,7 @@ impl VinteoService {
     fn update_config(&mut self, change: impl FnOnce(&mut VinteoConfig)) -> Result<(), String> {
         let old_key = Self::device_key(&self.cfg);
         let path = self.path();
-        match config::update(&path, change) {
+        match config::update(&path, self.config_locks.as_ref(), change) {
             Ok(cfg) => {
                 self.cfg = cfg;
                 if old_key != Self::device_key(&self.cfg) {
@@ -1650,9 +1654,10 @@ impl VinteoService {
     pub(crate) fn test_never_started_shutdown(
         clock: Arc<dyn Clock>,
         secrets: Arc<dyn SecretProtector>,
+        config_locks: Arc<dyn ConfigFileLockProvider>,
         path: std::path::PathBuf,
     ) -> Result<(), String> {
-        let mut service = VinteoService::new(clock, secrets, path);
+        let mut service = VinteoService::new(clock, secrets, config_locks, path);
         let report = service.shutdown();
         if report.lifecycle != VinteoLifecycle::NeverStarted
             || report.stop_posted

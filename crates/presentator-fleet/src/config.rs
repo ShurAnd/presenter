@@ -6,6 +6,7 @@
 use super::auth;
 use super::protocol::DEFAULT_PORT;
 use presentator_core::SecretProtector;
+use presentator_storage::ports::FileLockProvider;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -233,8 +234,13 @@ pub enum FleetSection {
 /// Сохранить только свой раздел, не затирая параллельно изменённый чужой.
 /// Старый `fleet_settings.json` с обоими разделами читается и мигрирует
 /// естественным образом; AgentId и DPAPI-blob не теряются.
-pub fn save_section(path: &std::path::Path, cfg: &FleetConfig, section: FleetSection) -> Result<(), String> {
-    let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
+pub fn save_section(
+    path: &std::path::Path,
+    cfg: &FleetConfig,
+    section: FleetSection,
+    locks: &dyn FileLockProvider,
+) -> Result<(), String> {
+    let _lock = locks.acquire(path)?;
     let mut disk = load_from(path);
     match section {
         FleetSection::Controller => disk.controller = cfg.controller.clone(),
@@ -263,8 +269,12 @@ pub fn save_section(path: &std::path::Path, cfg: &FleetConfig, section: FleetSec
 /// Точечно обновить Agent-профиль, не перезаписывая более свежие поля,
 /// которые мог изменить GUI. Используется сетевым клиентом при сохранении
 /// нового индивидуального секрета/состояния доверия.
-fn update_agent_file(path: &std::path::Path, f: impl FnOnce(&mut AgentSettings)) -> Result<(), String> {
-    let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
+fn update_agent_file(
+    path: &std::path::Path,
+    locks: &dyn FileLockProvider,
+    f: impl FnOnce(&mut AgentSettings),
+) -> Result<(), String> {
+    let _lock = locks.acquire(path)?;
     let mut disk = load_from(path);
     f(&mut disk.agent);
     save_to(path, &disk)
@@ -275,8 +285,9 @@ pub fn persist_agent_secret(
     secret_blob: &str,
     trusted: bool,
     controller_id: &str,
+    locks: &dyn FileLockProvider,
 ) -> Result<(), String> {
-    let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
+    let _lock = locks.acquire(path)?;
     let mut disk = load_from(path);
     if !disk.agent.controller_id.is_empty() && disk.agent.controller_id != controller_id {
         return Err("сохранённый секрет принадлежит другому ControllerId".into());
@@ -292,15 +303,23 @@ pub fn persist_agent_secret(
 
 /// Явно записать Agent-раздел вместе с секретом/доверием. Используется только
 /// импортом нового файла и первичной подготовкой профиля.
-pub fn save_agent_with_secrets(path: &std::path::Path, cfg: &FleetConfig) -> Result<(), String> {
-    let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
+pub fn save_agent_with_secrets(
+    path: &std::path::Path,
+    cfg: &FleetConfig,
+    locks: &dyn FileLockProvider,
+) -> Result<(), String> {
+    let _lock = locks.acquire(path)?;
     let mut disk = load_from(path);
     disk.agent = cfg.agent.clone();
     save_to(path, &disk)
 }
 
-pub fn persist_agent_trusted(path: &std::path::Path, trusted: bool) -> Result<(), String> {
-    update_agent_file(path, |agent| agent.trusted = trusted)
+pub fn persist_agent_trusted(
+    path: &std::path::Path,
+    trusted: bool,
+    locks: &dyn FileLockProvider,
+) -> Result<(), String> {
+    update_agent_file(path, locks, |agent| agent.trusted = trusted)
 }
 
 /// Настройки лабораторного профиля при первом создании: Controller слушает
@@ -368,14 +387,14 @@ mod tests {
         controller.controller.listen = "127.0.0.1".into();
         controller.controller.port = 15901;
         controller.controller.secret_blob = Some("dpapi-controller".into());
-        save_section(&path, &controller, FleetSection::Controller).unwrap();
+        save_section(&path, &controller, FleetSection::Controller, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
 
         // Второй процесс пишет только свой раздел, не читая чужой в память.
         let mut agent = FleetConfig::default();
         agent.agent.name = "Тестовый агент 01".into();
         agent.agent.agent_id = "agent-fixed-id".into();
         agent.agent.secret_blob = Some("dpapi-agent".into());
-        save_section(&path, &agent, FleetSection::Agent).unwrap();
+        save_section(&path, &agent, FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
 
         let disk = load_from(&path);
         assert_eq!(disk.controller.listen, "127.0.0.1");
@@ -400,7 +419,7 @@ mod tests {
                 let mut cfg = FleetConfig::default();
                 cfg.controller.port = 16000 + i;
                 cfg.controller.secret_blob = Some("controller-dpapi".into());
-                save_section(&p1, &cfg, FleetSection::Controller).unwrap();
+                save_section(&p1, &cfg, FleetSection::Controller, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
             }
         });
         let agent = std::thread::spawn(move || {
@@ -410,7 +429,7 @@ mod tests {
                 cfg.agent.agent_id = "concurrent-agent-id".into();
                 cfg.agent.name = format!("Агент {i}");
                 cfg.agent.secret_blob = Some("agent-dpapi".into());
-                save_section(&p2, &cfg, FleetSection::Agent).unwrap();
+                save_section(&p2, &cfg, FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
             }
         });
         controller.join().unwrap();
@@ -437,13 +456,13 @@ mod tests {
         cfg.agent.trusted = true;
         save_to(&path, &cfg).unwrap();
         // Сетевой клиент сохранил новый секрет B; GUI-событие потеряно.
-        persist_agent_secret(&path, "new-B", false, "controller-1").unwrap();
+        persist_agent_secret(&path, "new-B", false, "controller-1", &presentator_platform_windows::WindowsFileLockProvider).unwrap();
         // GUI сохраняет устаревшую копию с другим именем и старым секретом.
         let mut gui = load_from(&path);
         gui.agent.name = "New name".into();
         gui.agent.agent_secret_blob = Some("stale-A".into());
         gui.agent.trusted = true;
-        save_section(&path, &gui, FleetSection::Agent).unwrap();
+        save_section(&path, &gui, FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
         let disk = load_from(&path);
         assert_eq!(disk.agent.name, "New name", "пользовательские настройки сохранены");
         assert_eq!(disk.agent.agent_secret_blob.as_deref(), Some("new-B"), "секрет B не перезаписан");
@@ -463,7 +482,7 @@ mod tests {
         cfg.agent.enrollment_id = "invite-1".into();
         cfg.agent.enrollment_token_blob = Some("dpapi-token".into());
         save_to(&path, &cfg).unwrap();
-        persist_agent_secret(&path, "dpapi-new-secret", false, &cfg.agent.controller_id).unwrap();
+        persist_agent_secret(&path, "dpapi-new-secret", false, &cfg.agent.controller_id, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
         let disk = load_from(&path);
         assert_eq!(disk.agent.name, "Планшет");
         assert_eq!(disk.agent.server, "192.0.2.10");
@@ -471,7 +490,7 @@ mod tests {
         assert_eq!(disk.agent.enrollment_token_blob.as_deref(), Some("dpapi-token"));
         assert_eq!(disk.agent.agent_secret_blob.as_deref(), Some("dpapi-new-secret"));
         assert!(!disk.agent.trusted);
-        persist_agent_trusted(&path, true).unwrap();
+        persist_agent_trusted(&path, true, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
         assert!(load_from(&path).agent.trusted);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -483,7 +502,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let blocker = dir.join("blocked");
         std::fs::write(&blocker, b"not a directory").unwrap();
-        assert!(persist_agent_secret(&blocker.join("fleet_settings.json"), "blob", false, "controller-1").is_err());
+        assert!(persist_agent_secret(&blocker.join("fleet_settings.json"), "blob", false, "controller-1", &presentator_platform_windows::WindowsFileLockProvider).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -524,7 +543,7 @@ mod tests {
         assert_eq!(disk.agent.agent_id, "legacy-id");
         assert_eq!(disk.agent.secret_blob.as_deref(), Some("old-agent"));
         disk.controller.port = 15910;
-        save_section(&path, &disk, FleetSection::Controller).unwrap();
+        save_section(&path, &disk, FleetSection::Controller, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
         let again = load_from(&path);
         assert_eq!(again.agent.agent_id, "legacy-id", "миграция не теряет AgentId");
         assert_eq!(again.agent.secret_blob.as_deref(), Some("old-agent"), "DPAPI-секрет сохранён");

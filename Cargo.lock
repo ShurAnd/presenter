@@ -3302,6 +3302,7 @@ dependencies = [
  "base64 0.22.1",
  "presentator-core",
  "presentator-diagnostics",
+ "presentator-storage",
  "sha2",
  "windows",
 ]
@@ -3322,6 +3323,7 @@ version = "3.2.0"
 dependencies = [
  "presentator-core",
  "presentator-platform-windows",
+ "presentator-storage",
  "serde",
  "serde_json",
 ]

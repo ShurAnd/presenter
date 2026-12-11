@@ -8,5 +8,7 @@ pub mod registry;
 mod secrets;
 
 pub use clock::{local_time, SystemClock};
-pub use config_lock::ConfigFileLock;
+pub use config_lock::{ConfigFileLock, WindowsConfigFileLockProvider};
+pub use file_lock::WindowsFileLockProvider;
+pub use file_safety::WindowsFileSafety;
 pub use secrets::{protect, unprotect, DpapiSecretProtector};

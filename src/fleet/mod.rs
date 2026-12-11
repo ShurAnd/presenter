@@ -219,8 +219,8 @@ impl FleetState {
     pub fn save_agent_with_secrets(&mut self) -> Result<(), String> {
         self.cfg.agent = self.agent.cfg.clone();
         let res = match &self.cfg_path {
-            Some(p) => config::save_agent_with_secrets(p, &self.cfg),
-            None => config::save_agent_with_secrets(&settings_path(), &self.cfg),
+            Some(p) => config::save_agent_with_secrets(p, &self.cfg, &presentator_platform_windows::WindowsFileLockProvider),
+            None => config::save_agent_with_secrets(&settings_path(), &self.cfg, &presentator_platform_windows::WindowsFileLockProvider),
         };
         if let Err(e) = &res {
             self.agent.status = format!("настройки не сохранены: {e}");
@@ -242,8 +242,8 @@ impl FleetState {
             self.cfg.agent.agent_id = self.agent.cfg.agent_id.clone();
         }
         let res = match &self.cfg_path {
-            Some(p) => config::save_section(p, &self.cfg, section),
-            None => config::save_section(&settings_path(), &self.cfg, section),
+            Some(p) => config::save_section(p, &self.cfg, section, &presentator_platform_windows::WindowsFileLockProvider),
+            None => config::save_section(&settings_path(), &self.cfg, section, &presentator_platform_windows::WindowsFileLockProvider),
         };
         if let Err(e) = &res {
             self.controller.status = format!("настройки не сохранены: {e}");

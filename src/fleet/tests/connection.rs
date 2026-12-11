@@ -391,6 +391,7 @@ fn operator_disconnect_kicks_session_and_requires_explicit_reconnect() {
         tx2,
         Arc::new(|| {}),
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         Default::default(),
     );
     assert!(wait_agent(&arx2, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
@@ -523,7 +524,11 @@ fn busy_port_reports_error_without_panic() {
             transfer_rate_limit_mbit: 0,
         },
         test_identity().clone(),
-        SecurityStore::new_in_memory(&test_identity().info.controller_id),
+        SecurityStore::new_in_memory(
+            &test_identity().info.controller_id,
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        ),
         tx,
         Arc::new(|| {}),
     );
@@ -565,6 +570,7 @@ fn operator_device_name_survives_hello_and_reconnect() {
         tx,
         Arc::new(|| {}),
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         Default::default(),
     );
     assert!(wait_agent(&arx2, 8.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
@@ -599,8 +605,8 @@ fn stage642_video_fleet_smoke() {
         name: "video_10s.mp4".into(),
         path: fixture.clone(),
     }]);
-    let cache_a = Arc::new(Mutex::new(Cache::open(&root.join("cache-a")).unwrap()));
-    let cache_b = Arc::new(Mutex::new(Cache::open(&root.join("cache-b")).unwrap()));
+    let cache_a = Arc::new(Mutex::new(Cache::open(&root.join("cache-a"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
+    let cache_b = Arc::new(Mutex::new(Cache::open(&root.join("cache-b"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let (agent_a, _events_a) = start_agent_cached(agent_settings(port, "video-a", "Video A", false), SECRET, cache_a.clone());
     let (agent_b, _events_b) = start_agent_cached(agent_settings(port, "video-b", "Video B", false), SECRET, cache_b.clone());
     wait_sync(&sync, 20.0, |snapshot| {
@@ -789,7 +795,7 @@ fn stage7_img2_native_raster_fleet_smoke() {
     std::fs::create_dir_all(&root).unwrap();
     let source_sha = sha256_file_cancellable(&fixture, &AtomicBool::new(false)).unwrap();
     let cache_root = root.join("agent-cache");
-    let cache = Arc::new(Mutex::new(Cache::open(&cache_root).unwrap()));
+    let cache = Arc::new(Mutex::new(Cache::open(&cache_root, std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let sync = sync::Handle::start(Arc::new(|| {}));
     let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
     let port = addr_port(&addr);
@@ -881,7 +887,7 @@ fn stage7_img2_native_raster_fleet_smoke() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(agent.finished());
-    let reopened_cache = Arc::new(Mutex::new(Cache::open(&cache_root).unwrap()));
+    let reopened_cache = Arc::new(Mutex::new(Cache::open(&cache_root, std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let (agent2, _agent_rx2) = start_agent_cached(agent_cfg, SECRET, reopened_cache.clone());
     wait_sync(&sync, 20.0, |snapshot| {
         snapshot.raster.values().any(|status| {

@@ -46,6 +46,21 @@ impl ConfigFileLock {
     }
 }
 
+impl presentator_storage::ports::ConfigFileLockGuard for ConfigFileLock {}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsConfigFileLockProvider;
+
+impl presentator_storage::ports::ConfigFileLockProvider for WindowsConfigFileLockProvider {
+    fn acquire(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn presentator_storage::ports::ConfigFileLockGuard>, String> {
+        ConfigFileLock::acquire(path)
+            .map(|lock| Box::new(lock) as Box<dyn presentator_storage::ports::ConfigFileLockGuard>)
+    }
+}
+
 impl Drop for ConfigFileLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);

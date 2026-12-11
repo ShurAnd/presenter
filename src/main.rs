@@ -1024,7 +1024,7 @@ impl App {
             fleet_cfg.controller.listen = "127.0.0.1".into();
         }
         if fleet_cfg.ensure_agent_id() {
-            let _ = fleet::config::save_section(&fleet_path, &fleet_cfg, fleet::config::FleetSection::Agent);
+            let _ = fleet::config::save_section(&fleet_path, &fleet_cfg, fleet::config::FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider);
         }
         let fleet = fleet::FleetState::new(fleet_cfg, Some(fleet_path));
 
@@ -1128,6 +1128,8 @@ impl App {
                     Arc::new(presentator_platform_windows::SystemClock),
                     Arc::new(crate::engines::audio::player::PlayerAudioPortFactory),
                     Arc::new(presentator_platform_windows::DpapiSecretProtector),
+                    Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+                    Arc::new(presentator_platform_windows::WindowsConfigFileLockProvider),
                     vinteo::config::settings_path(),
                 ),
             )
@@ -1354,6 +1356,7 @@ impl App {
                         &fleet::trust_file(),
                         &controller_id,
                         Arc::new(presentator_platform_windows::DpapiSecretProtector),
+                        Arc::new(presentator_platform_windows::WindowsFileLockProvider),
                     ) {
                         Ok(store) => {
                             if app.fleet.controller.cfg.manual_approval.is_none()

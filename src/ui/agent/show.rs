@@ -5490,7 +5490,7 @@ mod pdf_lifecycle_tests {
     #[test]
     fn pdf_pin_is_released_only_by_actual_worker_confirmation() {
         let root = std::env::temp_dir().join(format!("presentator_pdf_pin_{}", crate::network::net::unique_prefix()));
-        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root).unwrap()));
+        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root, std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let file = FileMeta { sha256: "a".repeat(64), size: 1, name: "a.pdf".into() };
         let mut show = AgentShow::new(0, Some(cache.clone()));
         assert!(show.pin_file(&file));
@@ -5534,7 +5534,7 @@ mod pdf_lifecycle_tests {
     #[test]
     fn image_pin_is_released_only_by_worker_confirmation() {
         let root = std::env::temp_dir().join(format!("presentator_image_pin_{}", crate::network::net::unique_prefix()));
-        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root).unwrap()));
+        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root, std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let file = FileMeta { sha256: "b".repeat(64), size: 1, name: "photo.png".into() };
         let mut show = AgentShow::new(0, Some(cache.clone()));
         assert!(show.pin_file(&file));
@@ -5578,7 +5578,7 @@ mod pdf_lifecycle_tests {
     #[test]
     fn video_pin_is_released_only_by_worker_confirmation() {
         let root = std::env::temp_dir().join(format!("presentator_video_pin_{}", crate::network::net::unique_prefix()));
-        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root).unwrap()));
+        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root, std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let file = FileMeta { sha256: "c".repeat(64), size: 1, name: "clip.mp4".into() };
         let mut show = AgentShow::new(0, Some(cache.clone()));
         assert!(show.pin_file(&file));
@@ -5885,7 +5885,7 @@ mod pdf_lifecycle_tests {
     #[test]
     fn disconnected_pdf_release_channel_is_not_proof_of_resource_release() {
         let root = std::env::temp_dir().join(format!("presentator_pdf_pin_lost_{}", crate::network::net::unique_prefix()));
-        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root).unwrap()));
+        let cache = Arc::new(std::sync::Mutex::new(fleet::transfer::Cache::open(&root, std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let file = FileMeta { sha256: "b".repeat(64), size: 1, name: "b.pdf".into() };
         let mut show = AgentShow::new(0, Some(cache.clone()));
         show.pin_file(&file);

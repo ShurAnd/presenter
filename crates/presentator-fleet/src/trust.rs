@@ -9,6 +9,7 @@ use crate::enrollment::{now_unix, token_hash};
 use crate::protocol::AgentCapabilities;
 use presentator_diagnostics::jlog;
 use presentator_core::SecretProtector;
+use presentator_storage::ports::FileLockProvider;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -383,6 +384,7 @@ pub struct SecurityStore {
     path: PathBuf,
     inner: Mutex<Inner>,
     secrets: Arc<dyn SecretProtector>,
+    locks: Arc<dyn FileLockProvider>,
     #[cfg(any(test, debug_assertions))]
     fail_next_save: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
@@ -493,6 +495,7 @@ impl SecurityStore {
         path: &Path,
         controller_id: &str,
         secrets: Arc<dyn SecretProtector>,
+        locks: Arc<dyn FileLockProvider>,
     ) -> Result<Arc<Self>, String> {
         let mut file = if path.exists() {
             let text = std::fs::read_to_string(path)
@@ -534,7 +537,7 @@ impl SecurityStore {
             // загрузки: ошибка записи не должна оставлять скрытое расхождение.
             let text = serde_json::to_string_pretty(&file)
                 .map_err(|e| format!("реестр доверия не сериализован: {e}"))?;
-            let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
+            let _lock = locks.acquire(path)?;
             presentator_storage::config::write_atomic(path, &text)
                 .map_err(|e| format!("не удалось сохранить миграцию реестра: {e}"))?;
             jlog!("[FleetTrust] Удалено аннулированных приглашений при миграции: {removed_revoked}");
@@ -545,6 +548,7 @@ impl SecurityStore {
             path: path.to_path_buf(),
             inner: Mutex::new(Inner { file, pending: Vec::new(), expired_attempts: Vec::new() }),
             secrets,
+            locks,
             #[cfg(any(test, debug_assertions))]
             fail_next_save: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
@@ -554,9 +558,13 @@ impl SecurityStore {
 
     /// Создать новый пустой реестр на диске. Используется только при явном
     /// восстановлении повреждённой идентичности вместе с новым ControllerId.
-    pub fn create_empty(path: &Path, controller_id: &str) -> Result<(), String> {
+    pub fn create_empty(
+        path: &Path,
+        controller_id: &str,
+        locks: &dyn FileLockProvider,
+    ) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&TrustFile::new(controller_id)).map_err(|e| e.to_string())?;
-        let _lock = presentator_platform_windows::file_lock::FileLock::acquire(path)?;
+        let _lock = locks.acquire(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -564,7 +572,11 @@ impl SecurityStore {
     }
 
     #[cfg(any(test, debug_assertions))]
-    pub fn new_in_memory(controller_id: &str) -> Arc<Self> {
+    pub fn new_in_memory(
+        controller_id: &str,
+        secrets: Arc<dyn SecretProtector>,
+        locks: Arc<dyn FileLockProvider>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             path: PathBuf::new(),
             inner: Mutex::new(Inner {
@@ -572,7 +584,8 @@ impl SecurityStore {
                 pending: Vec::new(),
                 expired_attempts: Vec::new(),
             }),
-            secrets: Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            secrets,
+            locks,
             fail_next_save: std::sync::atomic::AtomicBool::new(false),
             enroll_calls: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -605,7 +618,7 @@ impl SecurityStore {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(&inner.file).map_err(|e| e.to_string())?;
-        let _lock = presentator_platform_windows::file_lock::FileLock::acquire(&self.path)?;
+        let _lock = self.locks.acquire(&self.path)?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -1406,6 +1419,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         let (inv, token) = store
             .create_invite("Invite", Some(now_unix() + 3600), 2, false, Vec::new(), false)
@@ -1420,6 +1434,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         assert_eq!(again.trusted_count(), 1);
         assert!(matches!(again.authenticated("agent-1", &secret), AuthCheck::Trusted(_)));
@@ -1429,7 +1444,11 @@ mod tests {
 
     #[test]
     fn lost_response_recovery_does_not_consume_limit_twice() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (inv, token) = store
             .create_invite("Invite", Some(now_unix() + 3600), 1, false, Vec::new(), false)
             .unwrap();
@@ -1447,7 +1466,11 @@ mod tests {
 
     #[test]
     fn wrong_secret_cannot_capture_registered_agent() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Invite", Some(now_unix() + 3600), 2, false, Vec::new(), false)
             .unwrap();
@@ -1469,6 +1492,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         let (inv, token) = store
             .create_invite("Invite", Some(now_unix() + 3600), 1, false, Vec::new(), false)
@@ -1507,6 +1531,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         assert!(matches!(again.authenticated("agent", &new_secret), AuthCheck::Trusted(_)));
         assert_eq!(again.invites()[0].used, 1);
@@ -1516,7 +1541,11 @@ mod tests {
 
     #[test]
     fn rejected_pending_request_requires_explicit_connect() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Invite", Some(now_unix() + 3600), 1, true, Vec::new(), false)
             .unwrap();
@@ -1534,7 +1563,11 @@ mod tests {
 
     #[test]
     fn limit_counts_current_devices_not_history_and_frees_on_delete() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (invite, token) = store
             .create_invite("Invite", None, 2, false, Vec::new(), false)
             .unwrap();
@@ -1564,6 +1597,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         store.inject_save_failure();
         assert!(store.create_invite("Invite", None, 1, false, Vec::new(), false).is_err());
@@ -1573,7 +1607,11 @@ mod tests {
 
     #[test]
     fn filled_indefinite_invite_is_not_evicted_and_reuses_freed_seat() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (filled, token) = store
             .create_invite("Filled", None, 1, false, Vec::new(), false)
             .unwrap();
@@ -1604,6 +1642,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         let (invite, token) = store
             .create_invite("Filled", None, 1, false, Vec::new(), false)
@@ -1614,6 +1653,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         let summary = again.invites().into_iter().find(|i| i.id == invite.id).unwrap();
         assert_eq!(again.invite_state(&summary), InviteState::Full);
@@ -1624,7 +1664,11 @@ mod tests {
 
     #[test]
     fn pending_expiry_is_terminal_until_explicit_connect() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Invite", None, 1, true, Vec::new(), false)
             .unwrap();
@@ -1654,7 +1698,11 @@ mod tests {
 
     #[test]
     fn trust_generation_changes_on_delete_and_reregistration() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Invite", None, 1, false, Vec::new(), false)
             .unwrap();
@@ -1695,16 +1743,17 @@ mod tests {
     fn create_empty_trust_file_is_loadable_and_errors_are_not_hidden() {
         let dir = temp("emptytrust");
         let path = dir.join("fleet_trust.json");
-        SecurityStore::create_empty(&path, "controller-1").unwrap();
+        SecurityStore::create_empty(&path, "controller-1", &presentator_platform_windows::WindowsFileLockProvider).unwrap();
         let store = SecurityStore::load(
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         assert_eq!(store.trusted_count(), 0);
         let blocker = dir.join("blocked");
         std::fs::write(&blocker, b"not a directory").unwrap();
-        assert!(SecurityStore::create_empty(&blocker.join("trust.json"), "controller-1").is_err());
+        assert!(SecurityStore::create_empty(&blocker.join("trust.json"), "controller-1", &presentator_platform_windows::WindowsFileLockProvider).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1716,6 +1765,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         let (_, token) = store
             .create_invite("Invite", None, 1, false, Vec::new(), false)
@@ -1746,6 +1796,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         let summary = again.trusted().into_iter().find(|d| d.agent_id == "named").unwrap();
         assert_eq!(summary.name, "Agent B");
@@ -1756,7 +1807,11 @@ mod tests {
 
     #[test]
     fn revoke_invite_removes_registry_entry_and_cancels_pending() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (invite, token) = store
             .create_invite("Invite", None, 2, true, Vec::new(), false)
             .unwrap();
@@ -1776,7 +1831,11 @@ mod tests {
 
     #[test]
     fn revoke_all_clears_invites_but_keeps_trusted_agents() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("One", None, 1, false, Vec::new(), false)
             .unwrap();
@@ -1802,6 +1861,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         let (invite, _) = store
             .create_invite("Invite", None, 1, false, Vec::new(), false)
@@ -1820,6 +1880,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         let (revoked, _) = store
             .create_invite("Revoked", None, 10, false, Vec::new(), false)
@@ -1840,6 +1901,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         assert!(loaded.invite_exists(&active.id));
         assert!(!loaded.invite_exists(&revoked.id));
@@ -1850,7 +1912,11 @@ mod tests {
 
     #[test]
     fn lab_invites_do_not_accumulate_for_same_agent() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, _) = store
             .create_invite("Lab A", None, 1, false, vec!["lab-a".into()], true)
             .unwrap();
@@ -1876,7 +1942,11 @@ mod tests {
 
     #[test]
     fn manual_approval_without_edit_leaves_name_agent_owned() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Manual", None, 1, true, Vec::new(), false)
             .unwrap();
@@ -1899,7 +1969,11 @@ mod tests {
 
     #[test]
     fn bulk_approval_without_edit_keeps_agent_names_authoritative() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Bulk", None, 2, true, Vec::new(), false)
             .unwrap();
@@ -1924,7 +1998,11 @@ mod tests {
 
     #[test]
     fn explicit_operator_name_still_wins_after_manual_approval() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Manual", None, 1, true, Vec::new(), false)
             .unwrap();
@@ -1947,7 +2025,11 @@ mod tests {
 
     #[test]
     fn auth_then_delete_cannot_register_new_session() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Invite", None, 1, false, Vec::new(), false)
             .unwrap();
@@ -1969,7 +2051,11 @@ mod tests {
 
     #[test]
     fn pending_cancel_requires_proof_and_frees_reservation() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (invite, token) = store
             .create_invite("Invite", None, 1, true, Vec::new(), false)
             .unwrap();
@@ -1997,7 +2083,11 @@ mod tests {
 
     #[test]
     fn approve_all_snapshots_requests_and_reports_partial_result() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (invite, token) = store
             .create_invite("Invite", None, 3, true, Vec::new(), false)
             .unwrap();
@@ -2037,7 +2127,11 @@ mod tests {
 
     #[test]
     fn approve_all_uses_fixed_request_ids_and_leaves_new_request_pending() {
-        let store = SecurityStore::new_in_memory("controller-1");
+        let store = SecurityStore::new_in_memory(
+            "controller-1",
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        );
         let (_, token) = store
             .create_invite("Invite", None, 10, true, Vec::new(), false)
             .unwrap();
@@ -2126,6 +2220,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).unwrap();
         assert_eq!(store.trusted_count(), 1, "разблокированное legacy-устройство сохранено");
         assert!(matches!(store.authenticated("legacy-ok", &"a".repeat(64)), AuthCheck::Trusted(_)));
@@ -2146,6 +2241,7 @@ mod tests {
             &path,
             "controller-1",
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         ).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
         let _ = std::fs::remove_dir_all(&dir);

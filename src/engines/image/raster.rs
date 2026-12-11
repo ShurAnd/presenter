@@ -651,7 +651,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let cache = std::sync::Arc::new(Mutex::new(
-            crate::fleet::transfer::Cache::open(&root).unwrap(),
+            crate::fleet::transfer::Cache::open(&root, std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap(),
         ));
         let sha = "a".repeat(64);
         cache.lock().unwrap().pin(&sha);

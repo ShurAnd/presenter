@@ -163,7 +163,11 @@ fn enrollment_pending_then_operator_approval_registers_agent() {
 #[test]
 fn enrollment_limit_expiry_revoke_and_trust_revocation() {
     let idn = test_identity();
-    let store = SecurityStore::new_in_memory(&idn.info.controller_id);
+    let store = SecurityStore::new_in_memory(
+        &idn.info.controller_id,
+        std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+    );
     let invite = |store: &SecurityStore, max: u32, expires: u64| {
         store
             .create_invite("unit", Some(expires), max, false, Vec::new(), false)

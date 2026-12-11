@@ -47,6 +47,8 @@ pub(crate) fn test_app() -> App {
             Arc::new(presentator_platform_windows::SystemClock),
             Arc::new(crate::engines::audio::player::PlayerAudioPortFactory),
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+            Arc::new(presentator_platform_windows::WindowsConfigFileLockProvider),
             vinteo_config_path,
         ),
     );

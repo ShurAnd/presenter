@@ -72,12 +72,13 @@ impl AgentApp {
         let path = fleet::settings_path();
         let mut cfg = fleet::config::load_for_profile(&path, false, crate::storage::profile::is_active());
         if cfg.ensure_agent_id() {
-            let _ = fleet::config::save_section(&path, &cfg, fleet::config::FleetSection::Agent);
+            let _ = fleet::config::save_section(&path, &cfg, fleet::config::FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider);
         }
         let (cache, cache_error, cache_count, cache_bytes) = match fleet::transfer::Cache::open_with_limits(
             &crate::storage::profile::data_dir().join("cache"),
             lab_cache_limit(),
             fleet::transfer::MAX_FILE_BYTES,
+            std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety),
         ) {
             Ok(c) => {
                 let (count, bytes) = c.stats();
@@ -636,6 +637,7 @@ impl AgentApp {
             &blob,
             false,
             &self.fleet.agent.cfg.controller_id,
+            &presentator_platform_windows::WindowsFileLockProvider,
         ) {
             self.fleet.agent.status = format!("секрет не сохранён: {e}");
             return None;
@@ -687,6 +689,7 @@ impl AgentApp {
             wake,
             self.cache.clone(),
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
             crate::platform::windows::agent::platform_info(),
         ));
         self.fleet.agent.rx = Some(rx);

@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 presentator-core.workspace = true
 presentator-diagnostics.workspace = true
-presentator-platform-windows.workspace = true
 presentator-storage.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }
 tokio-tungstenite = "0.26"
@@ -22,3 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 zip.workspace = true
+
+[dev-dependencies]
+presentator-platform-windows.workspace = true

@@ -174,7 +174,7 @@ fn cancelled_during_finish_waits_for_ack_then_transfers_next_file() {
     let b_data = b"next file payload".to_vec();
     std::fs::write(&a, &a_data).unwrap();
     std::fs::write(&b, &b_data).unwrap();
-    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let sync = sync::Handle::start(Arc::new(|| {}));
     let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
     let port = addr_port(&addr);
@@ -242,7 +242,7 @@ fn cancelled_during_verify_allows_next_file_and_keeps_valid_cache() {
     std::fs::write(&a, &a_data).unwrap();
     std::fs::write(&b, &b_data).unwrap();
     let a_sha = hex(&Sha256::digest(&a_data));
-    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     {
         let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut inc = c.begin(1, &a_sha, a_data.len() as u64, "cached.pptx").unwrap();
@@ -324,7 +324,7 @@ fn offline_pack_import_is_reused_by_network_without_content_transfer() {
         &mut |_| {},
     )
     .expect("export pack");
-    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let imported = offline::import_paths(&cache, &[pack], &cancel, &mut |_| {});
     assert_eq!(imported.added, 2, "errors: {:?}", imported.errors);
     assert_eq!(imported.failed, 0);
@@ -398,7 +398,7 @@ fn interrupted_transfer_resumes_from_confirmed_offset() {
         .collect();
     std::fs::write(&source, &data).unwrap();
     let sha = hex(&Sha256::digest(&data));
-    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let sync = sync::Handle::start(Arc::new(|| {}));
     let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
     let port = addr_port(&addr);
@@ -489,7 +489,7 @@ fn agent_cache_verifies_sha_and_repairs_corruption_after_reconnect() {
     let data: Vec<u8> = (0..20_000).map(|i| (i % 233) as u8).collect();
     std::fs::write(&source, &data).unwrap();
     let sha = hex(&Sha256::digest(&data));
-    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let sync = sync::Handle::start(Arc::new(|| {}));
     let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
     let port = addr_port(&addr);
@@ -566,7 +566,7 @@ fn automatic_file_sync_delivers_verified_materials_to_agent_cache() {
     let pdf_data: Vec<u8> = (0..70_000).map(|i| (i % 241) as u8).collect();
     std::fs::write(&pdf, &pdf_data).unwrap();
 
-    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache")).unwrap()));
+    let cache = Arc::new(Mutex::new(Cache::open(&root.join("cache"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let sync = sync::Handle::start(Arc::new(|| {}));
     let (controller, _events, addr, _security) = start_controller_sync(0, Some(sync.sender()));
     let port = addr_port(&addr);
@@ -647,7 +647,7 @@ fn resolve_material_rejects_substituted_pinned_alias() {
     ];
     for (extension, data, forged, requested_name) in cases {
         let root = std::env::temp_dir().join(format!("presentator_{extension}_alias_substitute_{}", crate::network::net::unique_prefix()));
-        let cache = Arc::new(Mutex::new(Cache::open(&root).unwrap()));
+        let cache = Arc::new(Mutex::new(Cache::open(&root, std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
         let sha = hex(&Sha256::digest(data));
         {
             let mut c = cache.lock().unwrap();

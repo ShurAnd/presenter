@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::fleet::AppMode;
 use presentator_core::{Clock, SecretProtector};
+use presentator_storage::ports::{ConfigFileLockProvider, FileLockProvider};
 
 use super::commands::{
     AppCommand, AppError, CommandId, CommandReply, FleetCommand, RecoveryCommand,
@@ -119,6 +120,8 @@ pub(crate) struct ApplicationDependencies {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) audio: Arc<dyn super::audio::AudioPortFactory>,
     pub(crate) secrets: Arc<dyn SecretProtector>,
+    pub(crate) file_locks: Arc<dyn FileLockProvider>,
+    pub(crate) config_locks: Arc<dyn ConfigFileLockProvider>,
     pub(crate) vinteo_config_path: PathBuf,
 }
 
@@ -127,9 +130,11 @@ impl ApplicationDependencies {
         clock: Arc<dyn Clock>,
         audio: Arc<dyn super::audio::AudioPortFactory>,
         secrets: Arc<dyn SecretProtector>,
+        file_locks: Arc<dyn FileLockProvider>,
+        config_locks: Arc<dyn ConfigFileLockProvider>,
         vinteo_config_path: PathBuf,
     ) -> Self {
-        Self { clock, audio, secrets, vinteo_config_path }
+        Self { clock, audio, secrets, file_locks, config_locks, vinteo_config_path }
     }
 }
 
@@ -170,8 +175,11 @@ impl ApplicationHandle {
             .wrapping_shl(16)
             .wrapping_add(NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed));
         let recovery = match store_path {
-            Some(path) => RecoveryService::open(path),
-            None => RecoveryService::disabled("состояние восстановления отключено для этого режима"),
+            Some(path) => RecoveryService::open(path, dependencies.file_locks.clone()),
+            None => RecoveryService::disabled(
+                "состояние восстановления отключено для этого режима",
+                dependencies.file_locks.clone(),
+            ),
         };
         let (mut fleet, fleet_events) = FleetService::new();
         let snapshot = Arc::new(RwLock::new(Arc::new(ApplicationSnapshot::initial(
@@ -728,6 +736,7 @@ fn run_runtime(
     let vinteo = super::vinteo::VinteoService::new(
         dependencies.clock,
         dependencies.secrets,
+        dependencies.config_locks,
         dependencies.vinteo_config_path,
     );
     let mut runtime = RuntimeState {

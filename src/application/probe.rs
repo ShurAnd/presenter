@@ -87,6 +87,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         Arc::new(presentator_platform_windows::SystemClock),
         Arc::new(crate::engines::audio::player::PlayerAudioPortFactory),
         Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        Arc::new(presentator_platform_windows::WindowsConfigFileLockProvider),
         dir.join("vinteo_settings.json"),
     );
     let handle = ApplicationHandle::start(
@@ -4143,6 +4145,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 &cache_root,
                 crate::fleet::transfer::MAX_CACHE_BYTES,
                 crate::fleet::transfer::MAX_FILE_BYTES,
+                std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety),
             )
             .map_err(|error| format!("offline cache: {error}"))?;
             let cache = std::sync::Arc::new(std::sync::Mutex::new(cache));
@@ -5447,6 +5450,7 @@ fn run_vinteo_probe(
             let result = crate::application::vinteo::VinteoService::test_never_started_shutdown(
                 never_dependencies.clock.clone(),
                 never_dependencies.secrets.clone(),
+                never_dependencies.config_locks.clone(),
                 never_config_path,
             );
             *never_started_in

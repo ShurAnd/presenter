@@ -7,7 +7,7 @@ fn chairman_authority_roundtrips_real_agent_session() {
         crate::network::net::unique_prefix()
     ));
     std::fs::create_dir_all(&root).unwrap();
-    let cache = Arc::new(Mutex::new(crate::fleet::transfer::Cache::open(&root.join("cache")).unwrap()));
+    let cache = Arc::new(Mutex::new(crate::fleet::transfer::Cache::open(&root.join("cache"), std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
     let (controller, events, addr, _security) = start_controller_sync(0, None);
     let port = addr_port(&addr);
     let cfg = agent_settings(port, "chair-agent", "Chair Agent", false);

@@ -30,7 +30,11 @@ fn test_security(port: u16) -> Arc<SecurityStore> {
     let map = TEST_STORES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
     g.entry(port)
-        .or_insert_with(|| SecurityStore::new_in_memory(&test_identity().info.controller_id))
+        .or_insert_with(|| SecurityStore::new_in_memory(
+            &test_identity().info.controller_id,
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        ))
         .clone()
 }
 
@@ -100,7 +104,11 @@ fn start_controller_with(
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(controller::EVENT_QUEUE);
     let security = if port == 0 {
-        SecurityStore::new_in_memory(&test_identity().info.controller_id)
+        SecurityStore::new_in_memory(
+            &test_identity().info.controller_id,
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        )
     } else {
         test_security(port)
     };
@@ -136,7 +144,11 @@ fn start_controller_sync(
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(controller::EVENT_QUEUE);
     let security = if port == 0 {
-        SecurityStore::new_in_memory(&test_identity().info.controller_id)
+        SecurityStore::new_in_memory(
+            &test_identity().info.controller_id,
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        )
     } else {
         test_security(port)
     };
@@ -251,6 +263,7 @@ fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Recei
         tx,
         Arc::new(|| {}),
         Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         Default::default(),
     );
     (h, rx)
@@ -274,6 +287,7 @@ fn start_agent_cached(
         Arc::new(|| {}),
         Some(cache),
         Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         Default::default(),
     );
     (h, rx)

@@ -6,7 +6,7 @@
 //! не на каждом кадре и не на выходе из любой копии.
 
 use super::models::Favorite;
-use presentator_platform_windows::ConfigFileLock as FileLock;
+use presentator_storage::ports::ConfigFileLockProvider;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -172,8 +172,12 @@ pub fn load_from(path: &std::path::Path) -> VinteoConfig {
 }
 
 #[cfg(any(test, debug_assertions))]
-pub fn save_to(path: &Path, cfg: &VinteoConfig) -> Result<(), String> {
-    let _lock = FileLock::acquire(path)?;
+pub fn save_to(
+    path: &Path,
+    locks: &dyn ConfigFileLockProvider,
+    cfg: &VinteoConfig,
+) -> Result<(), String> {
+    let _lock = locks.acquire(path)?;
     write_file(path, cfg)
 }
 
@@ -181,8 +185,12 @@ pub fn save_to(path: &Path, cfg: &VinteoConfig) -> Result<(), String> {
 /// (этап 2, VK-06). Так две копии Presentator, меняющие разные поля одного файла
 /// (избранное, пароль, адрес), не затирают изменения друг друга устаревшим снимком.
 /// Возвращает конфигурацию, которая фактически легла на диск.
-pub fn update(path: &Path, change: impl FnOnce(&mut VinteoConfig)) -> Result<VinteoConfig, String> {
-    let _lock = FileLock::acquire(path)?;
+pub fn update(
+    path: &Path,
+    locks: &dyn ConfigFileLockProvider,
+    change: impl FnOnce(&mut VinteoConfig),
+) -> Result<VinteoConfig, String> {
+    let _lock = locks.acquire(path)?;
     let mut cfg = load_from(path);
     change(&mut cfg);
     write_file(path, &cfg)?;

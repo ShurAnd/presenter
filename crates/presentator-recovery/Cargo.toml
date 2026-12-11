@@ -5,6 +5,9 @@ edition.workspace = true
 
 [dependencies]
 presentator-core.workspace = true
-presentator-platform-windows.workspace = true
+presentator-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+presentator-platform-windows.workspace = true

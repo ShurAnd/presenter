@@ -1,5 +1,18 @@
 use std::path::Path;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsFileSafety;
+
+impl presentator_storage::ports::FileSafety for WindowsFileSafety {
+    fn is_plain_dir(&self, path: &Path) -> bool {
+        is_plain_dir(path)
+    }
+
+    fn free_space(&self, path: &Path) -> Option<u64> {
+        free_space(path)
+    }
+}
+
 pub fn is_plain_dir(path: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else { return false };
     if !metadata.file_type().is_dir() {

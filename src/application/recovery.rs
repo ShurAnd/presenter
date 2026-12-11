@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::fleet::recovery::{self, ActiveShowStore, LoadOutcome, SavedActiveShow};
+use presentator_storage::ports::FileLockProvider;
 
 use super::commands::RecoveryObservation;
 use super::snapshot::RecoveryView;
@@ -21,6 +22,8 @@ const FINISH_POLL: Duration = Duration::from_secs(1);
 
 pub(crate) struct RecoveryService {
     store: ActiveShowStore,
+    #[cfg(test)]
+    locks: Arc<dyn FileLockProvider>,
     prompt: Option<Arc<SavedActiveShow>>,
     enabled: bool,
     load_error: Option<String>,
@@ -39,9 +42,11 @@ pub(crate) struct RecoveryService {
 }
 
 impl RecoveryService {
-    pub(crate) fn open(path: PathBuf) -> Self {
+    pub(crate) fn open(path: PathBuf, locks: Arc<dyn FileLockProvider>) -> Self {
         let mut service = Self {
-            store: ActiveShowStore::open(path),
+            store: ActiveShowStore::open(path, locks.clone()),
+            #[cfg(test)]
+            locks,
             prompt: None,
             enabled: false,
             load_error: None,
@@ -64,9 +69,11 @@ impl RecoveryService {
 
     /// Runtime без доступа к файлу (например, Agent). Сохранение отключено,
     /// но интерфейсные состояния остаются определёнными.
-    pub(crate) fn disabled(reason: &str) -> Self {
+    pub(crate) fn disabled(reason: &str, _locks: Arc<dyn FileLockProvider>) -> Self {
         Self {
             store: ActiveShowStore::disabled(reason),
+            #[cfg(test)]
+            locks: _locks,
             prompt: None,
             enabled: false,
             load_error: None,
@@ -146,7 +153,7 @@ impl RecoveryService {
 
     #[cfg(test)]
     pub(crate) fn replace_store_for_tests(&mut self, path: std::path::PathBuf) {
-        self.store = ActiveShowStore::open(path);
+        self.store = ActiveShowStore::open(path, self.locks.clone());
         self.reload();
     }
 

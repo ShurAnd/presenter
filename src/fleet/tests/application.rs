@@ -74,6 +74,7 @@ fn new_secret_save_failure_prevents_enrollment() {
         tx,
         Arc::new(|| {}),
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         Default::default(),
     );
     assert!(
@@ -102,6 +103,7 @@ fn trusted_agent_with_saved_token_uses_authenticate_after_drop() {
         tx,
         Arc::new(|| {}),
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
         Default::default(),
     );
     assert!(wait_agent(&arx, 5.0, |e| matches!(e, AgentEvent::State { state: AgentLinkState::Connected, .. })).is_some());
@@ -208,7 +210,7 @@ fn identity_backup_survives_failed_recovery_then_restores_originals() {
     std::fs::remove_file(&trust_path).unwrap();
     let blocker = dir.join("blocked");
     std::fs::write(&blocker, b"not a directory").unwrap();
-    assert!(SecurityStore::create_empty(&blocker.join("fleet_trust.json"), "controller-1").is_err());
+    assert!(SecurityStore::create_empty(&blocker.join("fleet_trust.json"), "controller-1", &presentator_platform_windows::WindowsFileLockProvider).is_err());
     // Откат возвращает повреждённый оригинал и прежний реестр.
     crate::fleet::restore_file(&identity_path).unwrap();
     crate::fleet::restore_file(&trust_path).unwrap();
@@ -232,7 +234,7 @@ fn successful_recovery_publishes_consistent_identity_and_empty_trust() {
         &identity,
         &presentator_platform_windows::DpapiSecretProtector,
     ).unwrap();
-    SecurityStore::create_empty(&trust_path, &identity.info.controller_id).unwrap();
+    SecurityStore::create_empty(&trust_path, &identity.info.controller_id, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
     let loaded_identity = crate::fleet::tls::load(
         &identity_path,
         &presentator_platform_windows::DpapiSecretProtector,
@@ -243,6 +245,7 @@ fn successful_recovery_publishes_consistent_identity_and_empty_trust() {
         &trust_path,
         &identity.info.controller_id,
         std::sync::Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        std::sync::Arc::new(presentator_platform_windows::WindowsFileLockProvider),
     ).unwrap();
     assert_eq!(store.trusted_count(), 0);
     assert!(store.pending().is_empty());

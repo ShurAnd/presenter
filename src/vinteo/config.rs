@@ -4,8 +4,27 @@
 use std::path::PathBuf;
 
 pub(crate) use presentator_vinteo::config::{load_from, VinteoConfig};
+
 #[cfg(test)]
-pub(crate) use presentator_vinteo::config::{save_to, update};
+pub(crate) fn save_to(path: &std::path::Path, cfg: &VinteoConfig) -> Result<(), String> {
+    presentator_vinteo::config::save_to(
+        path,
+        &presentator_platform_windows::WindowsConfigFileLockProvider,
+        cfg,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn update(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut VinteoConfig),
+) -> Result<VinteoConfig, String> {
+    presentator_vinteo::config::update(
+        path,
+        &presentator_platform_windows::WindowsConfigFileLockProvider,
+        change,
+    )
+}
 
 /// Файл настроек ВКС: та же папка, что у основных настроек.
 pub(crate) fn settings_path() -> PathBuf {

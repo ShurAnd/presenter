@@ -7,6 +7,7 @@
 use super::protocol::FileMeta;
 use super::raster::{manifest_key, RasterManifest, RasterSlideMetadata, RasterSlideQuery};
 use presentator_core::material::MaterialKind;
+use presentator_storage::ports::FileSafety;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -99,12 +100,6 @@ fn now_unix_ms() -> u64 {
         .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(1)
         .max(1)
-}
-
-/// Обычный каталог, а не symlink/reparse point: кэш не должен уводить запись
-/// за пределы управляемого каталога профиля.
-fn plain_dir(path: &Path) -> bool {
-    presentator_platform_windows::file_safety::is_plain_dir(path)
 }
 
 fn plain_file(path: &Path) -> bool {
@@ -302,6 +297,7 @@ pub struct Cache {
     index: CacheIndex,
     max_bytes: u64,
     max_file: u64,
+    file_safety: Arc<dyn FileSafety>,
     /// Сколько активных показов используют SHA-256. В памяти: после перезапуска
     /// процесса физическое использование файла всё равно проверяется отдельно.
     pins: HashMap<String, usize>,
@@ -311,14 +307,19 @@ impl Cache {
     /// Открыть кэш с обычными лимитами (используется тестами и как значения
     /// по умолчанию для профиля без лабораторных ограничений).
     #[cfg(any(test, debug_assertions))]
-    pub fn open(root: &Path) -> Result<Self, String> {
-        Self::open_with_limits(root, MAX_CACHE_BYTES, MAX_FILE_BYTES)
+    pub fn open(root: &Path, file_safety: Arc<dyn FileSafety>) -> Result<Self, String> {
+        Self::open_with_limits(root, MAX_CACHE_BYTES, MAX_FILE_BYTES, file_safety)
     }
 
-    pub fn open_with_limits(root: &Path, max_bytes: u64, max_file: u64) -> Result<Self, String> {
+    pub fn open_with_limits(
+        root: &Path,
+        max_bytes: u64,
+        max_file: u64,
+        file_safety: Arc<dyn FileSafety>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(root)
             .map_err(|e| format!("не удалось создать каталог кэша: {e}"))?;
-        if !plain_dir(root) {
+        if !file_safety.is_plain_dir(root) {
             return Err("корневой каталог кэша имеет недопустимый тип (symlink/reparse point)".into());
         }
         let objects = root.join("objects");
@@ -327,7 +328,7 @@ impl Cache {
             .map_err(|e| format!("не удалось создать objects кэша: {e}"))?;
         std::fs::create_dir_all(&incoming)
             .map_err(|e| format!("не удалось создать incoming кэша: {e}"))?;
-        if !plain_dir(&objects) || !plain_dir(&incoming) {
+        if !file_safety.is_plain_dir(&objects) || !file_safety.is_plain_dir(&incoming) {
             return Err("управляемый каталог кэша имеет недопустимый тип (symlink/reparse point)".into());
         }
         let index_path = root.join("index.json");
@@ -357,6 +358,7 @@ impl Cache {
             index,
             max_bytes,
             max_file,
+            file_safety,
             pins: HashMap::new(),
         };
         // Индекс мог быть повреждён или потерян — готовые объекты на диске
@@ -372,7 +374,7 @@ impl Cache {
     /// Очистить непригодные/устаревшие частичные копии. Вызывается только при
     /// открытии кэша, когда активных передач ещё нет.
     fn prune_incoming(&mut self) {
-        if !plain_dir(&self.incoming) {
+        if !self.file_safety.is_plain_dir(&self.incoming) {
             return;
         }
         let Ok(entries) = std::fs::read_dir(&self.incoming) else { return };
@@ -421,7 +423,7 @@ impl Cache {
     }
 
     fn rebuild_index_from_objects(&mut self) {
-        if !plain_dir(&self.objects) {
+        if !self.file_safety.is_plain_dir(&self.objects) {
             return;
         }
         let Ok(rd) = std::fs::read_dir(&self.objects) else { return };
@@ -456,7 +458,7 @@ impl Cache {
     }
 
     fn prune_invalid(&mut self) {
-        if !plain_dir(&self.objects) {
+        if !self.file_safety.is_plain_dir(&self.objects) {
             self.index.objects.clear();
             self.index.raster_manifests.clear();
             let _ = self.save_index();
@@ -538,7 +540,7 @@ impl Cache {
     /// Это НЕ доказательство целостности: перед ответом Cached обязательна
     /// фактическая проверка SHA-256 (в worker, не в GUI/сессии).
     pub fn cached_candidate(&self, sha: &str, size: u64) -> bool {
-        if !plain_dir(&self.objects) {
+        if !self.file_safety.is_plain_dir(&self.objects) {
             return false;
         }
         let Some(obj) = self.index.objects.get(sha) else { return false };
@@ -678,7 +680,7 @@ impl Cache {
         if source == target {
             return Ok(source);
         }
-        if !plain_dir(&self.objects) || !plain_file(&source) {
+        if !self.file_safety.is_plain_dir(&self.objects) || !plain_file(&source) {
             return Err("объект кэша изменился перед запуском".into());
         }
         if std::fs::symlink_metadata(&target).is_ok() {
@@ -752,7 +754,7 @@ impl Cache {
                 self.max_file / (1024 * 1024 * 1024)
             ));
         }
-        if !plain_dir(&self.incoming) {
+        if !self.file_safety.is_plain_dir(&self.incoming) {
             return Err("каталог incoming кэша имеет недопустимый тип".into());
         }
         let (_, used) = self.stats();
@@ -765,7 +767,7 @@ impl Cache {
                 self.max_bytes / (1024 * 1024 * 1024)
             ));
         }
-        if let Some(free) = free_space(&self.incoming) {
+        if let Some(free) = self.file_safety.free_space(&self.incoming) {
             if free < size.saturating_add(16 * 1024 * 1024) {
                 return Err("на диске Agent недостаточно свободного места".into());
             }
@@ -803,7 +805,7 @@ impl Cache {
         if size > self.max_file {
             return Err(format!("файл больше лимита {} ГиБ", self.max_file / (1024 * 1024 * 1024)));
         }
-        if !plain_dir(&self.incoming) {
+        if !self.file_safety.is_plain_dir(&self.incoming) {
             return Err("каталог incoming кэша имеет недопустимый тип".into());
         }
         let sha = sha.to_ascii_lowercase();
@@ -821,7 +823,7 @@ impl Cache {
                 self.max_bytes / (1024 * 1024 * 1024)
             ));
         }
-        if let Some(free) = free_space(&self.incoming) {
+        if let Some(free) = self.file_safety.free_space(&self.incoming) {
             // Небольшой запас на индекс и служебные файлы.
             if free < size.saturating_add(16 * 1024 * 1024) {
                 return Err("на диске Agent недостаточно свободного места".into());
@@ -864,7 +866,7 @@ impl Cache {
     /// Быстрые пути и метаданные пригодной части без чтения/хеширования
     /// префикса. Длительная работа выполняется вне блокировки Cache.
     pub(crate) fn partial_parts(&self, sha: &str, size: u64) -> Option<(PathBuf, PathBuf, PartialMeta)> {
-        if size > self.max_file || !plain_dir(&self.incoming) {
+        if size > self.max_file || !self.file_safety.is_plain_dir(&self.incoming) {
             return None;
         }
         let sha = sha.to_ascii_lowercase();
@@ -902,7 +904,7 @@ impl Cache {
     }
 
     fn save_index(&self) -> Result<(), String> {
-        if !plain_dir(&self.root) {
+        if !self.file_safety.is_plain_dir(&self.root) {
             return Err("корневой каталог кэша имеет недопустимый тип".into());
         }
         let text = serde_json::to_string_pretty(&self.index).map_err(|e| e.to_string())?;
@@ -933,7 +935,7 @@ impl Cache {
     /// Ручная очистка управляемого кэша (исходные файлы Controller не затрагиваются).
     /// Возвращает ошибку, если хотя бы один файл остался; успех не заявляется ложно.
     pub fn clear(&mut self) -> Result<(), String> {
-        if !plain_dir(&self.root) || !plain_dir(&self.objects) || !plain_dir(&self.incoming) {
+        if !self.file_safety.is_plain_dir(&self.root) || !self.file_safety.is_plain_dir(&self.objects) || !self.file_safety.is_plain_dir(&self.incoming) {
             return Err("каталог кэша имеет недопустимый тип (symlink/reparse point); очистка отменена".into());
         }
         if !self.pins.is_empty() {
@@ -945,7 +947,7 @@ impl Cache {
                 Ok(rd) => {
                     for e in rd.flatten() {
                         let p = e.path();
-                        let is_plain_directory = plain_dir(&p);
+                        let is_plain_directory = self.file_safety.is_plain_dir(&p);
                         let result = if is_plain_directory {
                             std::fs::remove_dir_all(&p)
                         } else {
@@ -1185,7 +1187,7 @@ impl VerifiedObject {
 
     pub fn publish(mut self, cache: &mut Cache) -> Result<PathBuf, String> {
         let part = self.part.take().ok_or_else(|| "объект уже опубликован".to_string())?;
-        if !plain_dir(&cache.objects) {
+        if !cache.file_safety.is_plain_dir(&cache.objects) {
             let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(&self.sidecar);
             return Err("каталог objects кэша имеет недопустимый тип".into());
@@ -1266,10 +1268,6 @@ fn dir_bytes(path: &Path) -> u64 {
         .sum()
 }
 
-fn free_space(path: &Path) -> Option<u64> {
-    presentator_platform_windows::file_safety::free_space(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,12 +1308,12 @@ mod tests {
         let root = scratch("publish");
         let data = b"hello cache";
         let path = {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             ingest(&mut c, 1, "Доклад.pptx", data).unwrap()
         };
         assert_eq!(std::fs::read(&path).unwrap(), data);
         assert!(path.file_name().unwrap().to_string_lossy().ends_with(".pptx"));
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let sha = hex(&Sha256::digest(data));
         assert!(c.is_ready(&sha, data.len() as u64));
         let _ = std::fs::remove_dir_all(&root);
@@ -1324,7 +1322,7 @@ mod tests {
     #[test]
     fn cache_rejects_bad_hash_and_removes_part() {
         let root = scratch("badhash");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let data = b"payload";
         let sha = hex(&Sha256::digest(b"other"));
         let mut inc = c.begin(7, &sha, data.len() as u64, "x.pdf").unwrap();
@@ -1338,7 +1336,7 @@ mod tests {
     #[test]
     fn cache_rejects_offset_and_overflow() {
         let root = scratch("offset");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let data = b"123456";
         let sha = hex(&Sha256::digest(data));
         let mut inc = c.begin(3, &sha, data.len() as u64, "a.bin").unwrap();
@@ -1352,7 +1350,7 @@ mod tests {
     #[test]
     fn cache_enforces_file_and_total_limits() {
         let root = scratch("limits");
-        let mut c = Cache::open_with_limits(&root, 5, 5).unwrap();
+        let mut c = Cache::open_with_limits(&root, 5, 5, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(c.begin(1, "aa", 6, "big.pdf").is_err());
         let mut inc = c.begin(2, "bb", 5, "ok.pdf").unwrap();
         inc.append(0, b"12345").unwrap();
@@ -1368,10 +1366,10 @@ mod tests {
     #[test]
     fn cache_cleans_stale_parts_and_detects_missing_object() {
         let root = scratch("stale");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let path = ingest(&mut c, 1, "x.pdf", b"data").unwrap();
         std::fs::write(root.join("incoming/99.part"), b"partial").unwrap();
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(!root.join("incoming/99.part").exists());
         assert!(c.is_ready(&hex(&Sha256::digest(b"data")), 4));
         std::fs::remove_file(&path).unwrap();
@@ -1385,7 +1383,7 @@ mod tests {
         let outside = scratch("clear_src");
         let src = outside.join("user.pdf");
         std::fs::write(&src, b"user data").unwrap();
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         ingest(&mut c, 1, "x.pdf", b"cached").unwrap();
         c.clear().unwrap();
         assert_eq!(c.stats().0, 0);
@@ -1414,7 +1412,7 @@ mod tests {
         assert_eq!(safe_ext("script.exe"), "");
         assert_eq!(safe_ext("../../evil.pdf"), "pdf");
         let root = scratch("ext");
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let p = c.object_path("deadbeef", &safe_ext("run.exe"));
         assert_eq!(p.file_name().unwrap(), "deadbeef");
         let _ = std::fs::remove_dir_all(&root);
@@ -1426,7 +1424,7 @@ mod tests {
         let data = b"identical payload";
         let sha = hex(&Sha256::digest(data));
         {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             let path = ingest(&mut c, 1, "Первый.pptx", data).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), data);
             // Второе имя с тем же содержимым: готовый объект уже существует.
@@ -1436,7 +1434,7 @@ mod tests {
             assert_eq!(same, path);
             c.note_name(&sha, "Второй.pptx").unwrap();
         }
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert_eq!(c.stats(), (1, data.len() as u64));
         assert!(c.index.objects[&sha].name.ends_with("Второй.pptx"));
         let _ = std::fs::remove_dir_all(&root);
@@ -1447,7 +1445,7 @@ mod tests {
         let root = scratch("material_resolve");
         let data = b"known material bytes";
         let sha = hex(&Sha256::digest(data));
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let original = ingest(&mut c, 1, "document.pdf", data).unwrap();
         let file = FileMeta { sha256: sha.clone(), size: data.len() as u64, name: "document.pdf".into() };
         assert_eq!(c.material_candidate(&file).unwrap(), original);
@@ -1463,7 +1461,7 @@ mod tests {
         let root = scratch("ppt_alias");
         let data = b"same presentation bytes";
         let sha = hex(&Sha256::digest(data));
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let original = ingest(&mut c, 1, "Доклад.pptx", data).unwrap();
         let ppsx = FileMeta { sha256: sha.clone(), size: data.len() as u64, name: "Доклад.ppsx".into() };
         let candidate = c.material_candidate(&ppsx).unwrap();
@@ -1475,7 +1473,7 @@ mod tests {
         assert!(original.exists());
         assert_eq!(c.stats(), (1, data.len() as u64));
         drop(c);
-        let mut reopened = Cache::open(&root).unwrap();
+        let mut reopened = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert_eq!(reopened.ensure_material_alias(&ppsx).unwrap(), alias);
         assert_eq!(reopened.stats(), (1, data.len() as u64));
         let _ = std::fs::remove_dir_all(&root);
@@ -1484,7 +1482,7 @@ mod tests {
     #[test]
     fn presentation_resolution_rejects_bad_identity_format_missing_and_partial_files() {
         let root = scratch("ppt_resolve_reject");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let valid = FileMeta { sha256: "a".repeat(64), size: 4, name: "deck.pptx".into() };
         assert!(c.material_candidate(&valid).is_err());
         assert!(c.material_candidate(&FileMeta { sha256: "bad".into(), ..valid.clone() }).is_err());
@@ -1505,7 +1503,7 @@ mod tests {
     #[test]
     fn presentation_path_is_built_from_cache_not_controller_path() {
         let root = scratch("ppt_safe_path");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let data = b"safe bytes";
         let sha = hex(&Sha256::digest(data));
         ingest(&mut c, 1, "deck.pptx", data).unwrap();
@@ -1523,7 +1521,7 @@ mod tests {
     #[test]
     fn same_name_different_content_creates_new_object() {
         let root = scratch("same_name");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let a = ingest(&mut c, 1, "Доклад.pdf", b"version one").unwrap();
         let b = ingest(&mut c, 2, "Доклад.pdf", b"version two").unwrap();
         assert_ne!(a, b);
@@ -1536,12 +1534,12 @@ mod tests {
     #[test]
     fn unicode_name_is_kept_as_metadata() {
         let root = scratch("unicode");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let name = "Презентация «Отчёт» 2026.pptx";
         let path = ingest(&mut c, 1, name, b"unicode").unwrap();
         let sha = hex(&Sha256::digest(b"unicode"));
         assert!(path.starts_with(root.join("objects")));
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert_eq!(c.index.objects[&sha].name, name);
         assert_eq!(c.index.objects[&sha].ext, "pptx");
         let _ = std::fs::remove_dir_all(&root);
@@ -1553,11 +1551,11 @@ mod tests {
         let data = b"all bytes already here";
         let sha = hex(&Sha256::digest(data));
         {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             let mut inc = c.begin(1, &sha, data.len() as u64, "deck.pptx").unwrap();
             inc.append(0, data).unwrap();
         }
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let inc = c
             .begin_resume(&sha, data.len() as u64, "deck.pptx")
             .unwrap()
@@ -1575,11 +1573,11 @@ mod tests {
         for offset in [200usize, 1000, 1800] {
             let root = scratch(&format!("partial_offsets_{offset}"));
             {
-                let mut c = Cache::open(&root).unwrap();
+                let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
                 let mut inc = c.begin(1, &sha, data.len() as u64, "deck.pptx").unwrap();
                 inc.append(0, &data[..offset]).unwrap();
             }
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             let mut inc = c
                 .begin_resume(&sha, data.len() as u64, "deck.pptx")
                 .unwrap()
@@ -1598,7 +1596,7 @@ mod tests {
         let data = b"discard me";
         let sha = hex(&Sha256::digest(data));
         let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let mut inc = c.begin(1, &sha, data.len() as u64, "x.pdf").unwrap();
         inc.append(0, &data[..4]).unwrap();
         inc.discard();
@@ -1614,14 +1612,14 @@ mod tests {
         let sha = hex(&Sha256::digest(data));
         let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
         {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             let mut inc = c.begin(1, &sha, data.len() as u64, "x.pdf").unwrap();
             inc.append(0, &data[..5]).unwrap();
         }
         let mut meta: PartialMeta = serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
         meta.received = 8;
         std::fs::write(&sidecar, serde_json::to_string(&meta).unwrap()).unwrap();
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(c.begin_resume(&sha, data.len() as u64, "x.pdf").unwrap().is_none());
         assert!(!part.exists());
         assert!(!sidecar.exists());
@@ -1635,12 +1633,12 @@ mod tests {
         let sha = hex(&Sha256::digest(data));
         let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
         {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             let mut inc = c.begin(1, &sha, data.len() as u64, "x.pdf").unwrap();
             inc.append(0, &data[..5]).unwrap();
         }
         std::fs::write(&sidecar, b"{not-json").unwrap();
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(!part.exists(), "повреждённые метаданные удалены");
         assert!(c.begin_resume(&sha, data.len() as u64, "x.pdf").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -1653,7 +1651,7 @@ mod tests {
         let sha = hex(&Sha256::digest(data));
         let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
         {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             let mut inc = c.begin(1, &sha, data.len() as u64, "x.pdf").unwrap();
             inc.append(0, &data[..4]).unwrap();
         }
@@ -1662,7 +1660,7 @@ mod tests {
             PARTIAL_TTL.as_millis().min(u128::from(u64::MAX)) as u64 + 1
         );
         std::fs::write(&sidecar, serde_json::to_string(&meta).unwrap()).unwrap();
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(!part.exists(), "устаревшая часть не занимает кэш");
         assert!(!sidecar.exists());
         drop(c);
@@ -1678,7 +1676,7 @@ mod tests {
         let sha = hex(&Sha256::digest(data));
         let (part, sidecar) = partial_paths(&root.join("incoming"), &sha, data.len() as u64);
         {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             let mut inc = c.begin(5, &sha, data.len() as u64, "x.pdf").unwrap();
             inc.append(0, &data[..4]).unwrap();
             assert!(!c.is_ready(&sha, data.len() as u64));
@@ -1686,7 +1684,7 @@ mod tests {
         }
         assert!(part.exists(), "частичная копия сохранена для докачки");
         assert!(sidecar.exists(), "метаданные частичной копии сохранены");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(!c.is_ready(&sha, data.len() as u64));
         let mut resumed = c.begin_resume(&sha, data.len() as u64, "x.pdf")
             .unwrap()
@@ -1705,7 +1703,7 @@ mod tests {
         let root = scratch("missing");
         let data = b"abcdef";
         let sha = hex(&Sha256::digest(data));
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         {
             let mut inc = c.begin(6, &sha, data.len() as u64, "x.pdf").unwrap();
             inc.append(0, b"abc").unwrap();
@@ -1719,7 +1717,7 @@ mod tests {
     #[test]
     fn incoming_bytes_count_against_cache_limit() {
         let root = scratch("incoming_limit");
-        let mut c = Cache::open_with_limits(&root, 10, 10).unwrap();
+        let mut c = Cache::open_with_limits(&root, 10, 10, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let inc = c.begin(1, "aa", 8, "a.pdf").unwrap();
         // 8 из 10 заняты незавершённой передачей — второй файл не помещается.
         let err = match c.begin(2, "bb", 5, "b.pdf") {
@@ -1735,7 +1733,7 @@ mod tests {
     #[test]
     fn malicious_name_cannot_escape_objects_directory() {
         let root = scratch("traversal");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let path = ingest(&mut c, 1, "../../../Windows/System32/evil.pdf", b"safe").unwrap();
         assert!(path.starts_with(root.join("objects")));
         assert!(!path.to_string_lossy().contains(".."));
@@ -1749,11 +1747,11 @@ mod tests {
         let data = b"recover me";
         let sha = hex(&Sha256::digest(data));
         {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             ingest(&mut c, 1, "Доклад.pptx", data).unwrap();
         }
         std::fs::remove_file(root.join("index.json")).unwrap();
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(c.is_ready(&sha, data.len() as u64));
         assert_eq!(c.stats(), (1, data.len() as u64));
         let _ = std::fs::remove_dir_all(&root);
@@ -1773,11 +1771,11 @@ mod tests {
         let data = b"valid data";
         let sha = hex(&Sha256::digest(data));
         let path = {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             ingest(&mut c, 1, "deck.pptx", data).unwrap()
         };
         corrupt_with_same_metadata(&path, b"EVIL DATA!");
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(c.cached_candidate(&sha, data.len() as u64), "метаданные выглядят валидно");
         assert!(!c.is_ready(&sha, data.len() as u64), "фактический SHA-256 должен выявить порчу");
         let _ = std::fs::remove_dir_all(&root);
@@ -1789,12 +1787,12 @@ mod tests {
         let data = b"cached payload";
         let sha = hex(&Sha256::digest(data));
         let path = {
-            let mut c = Cache::open(&root).unwrap();
+            let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             ingest(&mut c, 1, "deck.pptx", data).unwrap()
         };
         corrupt_with_same_metadata(&path, b"BROKEN DATA!!!");
         std::fs::remove_file(root.join("index.json")).unwrap();
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(c.cached_candidate(&sha, data.len() as u64));
         assert!(!c.is_ready(&sha, data.len() as u64));
 
@@ -1802,11 +1800,11 @@ mod tests {
         let root2 = scratch("lost_index_valid");
         let sha2 = hex(&Sha256::digest(data));
         {
-            let mut c = Cache::open(&root2).unwrap();
+            let mut c = Cache::open(&root2, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
             ingest(&mut c, 1, "deck.pptx", data).unwrap();
         }
         std::fs::remove_file(root2.join("index.json")).unwrap();
-        let c = Cache::open(&root2).unwrap();
+        let c = Cache::open(&root2, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(c.is_ready(&sha2, data.len() as u64));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
@@ -1822,7 +1820,7 @@ mod tests {
             "a".repeat(64)
         );
         std::fs::write(root.join("index.json"), malicious).unwrap();
-        let c = Cache::open(&root).unwrap();
+        let c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert_eq!(c.stats().0, 0, "записи без существующих объектов удалены");
         assert!(!root.join("../../escape").exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -1834,7 +1832,7 @@ mod tests {
         std::fs::create_dir_all(root.join("objects")).unwrap();
         std::fs::create_dir_all(root.join("incoming")).unwrap();
         std::fs::create_dir_all(root.join("index.json")).unwrap();
-        assert!(Cache::open(&root).is_err());
+        assert!(Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1843,7 +1841,7 @@ mod tests {
     fn clear_reports_error_when_file_cannot_be_removed() {
         use std::os::windows::fs::OpenOptionsExt as _;
         let root = scratch("clear_error");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let path = ingest(&mut c, 1, "x.pdf", b"locked").unwrap();
         let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
         let err = c.clear().unwrap_err();
@@ -1871,7 +1869,7 @@ mod tests {
     #[test]
     fn pinned_presentation_blocks_cache_clear_invalidate_and_alias_replacement() {
         let root = scratch("pin_show");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let data = b"pinned presentation bytes";
         let path = ingest(&mut c, 1, "deck.pptx", data).unwrap();
         let sha = hex(&Sha256::digest(data));
@@ -1895,7 +1893,7 @@ mod tests {
     #[test]
     fn publish_refuses_to_replace_object_used_by_active_show() {
         let root = scratch("pin_publish");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let data = b"same object in use";
         let path = ingest(&mut c, 1, "deck.pptx", data).unwrap();
         let sha = hex(&Sha256::digest(data));
@@ -1913,7 +1911,7 @@ mod tests {
     #[test]
     fn publish_replaces_existing_unpinned_object() {
         let root = scratch("publish_replace");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let data = b"replace verified object";
         let path = ingest(&mut c, 1, "deck.pdf", data).unwrap();
         let sha = hex(&Sha256::digest(data));
@@ -1929,7 +1927,7 @@ mod tests {
     #[test]
     fn failed_publish_keeps_previous_verified_object() {
         let root = scratch("publish_keep_old");
-        let mut c = Cache::open(&root).unwrap();
+        let mut c = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let data = b"previous verified object";
         let path = ingest(&mut c, 1, "deck.pdf", data).unwrap();
         let sha = hex(&Sha256::digest(data));
@@ -1957,8 +1955,8 @@ mod tests {
     fn different_cache_roots_are_isolated() {
         let a_root = scratch("profile_a");
         let b_root = scratch("profile_b");
-        let mut a = Cache::open(&a_root).unwrap();
-        let b = Cache::open(&b_root).unwrap();
+        let mut a = Cache::open(&a_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
+        let b = Cache::open(&b_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let sha = ingest(&mut a, 1, "a.pptx", b"profile a").unwrap();
         assert!(a.is_ready(&hex(&Sha256::digest(b"profile a")), 9));
         assert!(!b.is_ready(&hex(&Sha256::digest(b"profile a")), 9));
@@ -2005,7 +2003,7 @@ mod raster_cache_tests {
     fn manifest_survives_reopen_and_deduplicates_identical_slide_bytes() {
         let root = tests::scratch("raster_manifest_reopen");
         let data = b"same verified png";
-        let mut cache = Cache::open(&root).unwrap();
+        let mut cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let object = tests::ingest(&mut cache, 1, "slide-1.png", data).unwrap();
         for slide in 1..=2 {
             cache.note_raster(&file(data, slide), &metadata("a", slide, 2, data)).unwrap();
@@ -2017,7 +2015,7 @@ mod raster_cache_tests {
         assert!(manifest.is_complete());
         drop(cache);
 
-        let cache = Cache::open(&root).unwrap();
+        let cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         let candidate = cache.raster_candidate(&query("a", 2)).unwrap();
         assert_eq!(candidate.path, object);
         assert!(verify_object_file(
@@ -2042,7 +2040,7 @@ mod raster_cache_tests {
         let root = tests::scratch("raster_manifest_partial");
         let first = b"first png";
         let second = b"second png";
-        let mut cache = Cache::open(&root).unwrap();
+        let mut cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         tests::ingest(&mut cache, 1, "slide-1.png", first).unwrap();
         tests::ingest(&mut cache, 2, "slide-2.png", second).unwrap();
         cache.note_raster(&file(first, 1), &metadata("a", 1, 2, first)).unwrap();
@@ -2057,7 +2055,7 @@ mod raster_cache_tests {
         assert!(cache.raster_candidate(&query("a", 1)).is_ok());
         assert!(cache.raster_candidate(&query("a", 2)).is_err());
         drop(cache);
-        let cache = Cache::open(&root).unwrap();
+        let cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         assert!(cache.raster_candidate(&query("a", 2)).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2066,7 +2064,7 @@ mod raster_cache_tests {
     fn raster_metadata_must_match_offer_and_existing_object() {
         let root = tests::scratch("raster_manifest_validation");
         let data = b"png bytes";
-        let mut cache = Cache::open(&root).unwrap();
+        let mut cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
         tests::ingest(&mut cache, 1, "slide.png", data).unwrap();
         let valid = metadata("a", 1, 1, data);
         assert!(cache.note_raster(&file(data, 1), &valid).is_ok());

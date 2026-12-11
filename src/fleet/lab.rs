@@ -494,7 +494,7 @@ pub fn prepare_profile(
         cfg.agent.enrollment_require_approval = false;
         invite_id = invite.id;
     }
-    fleet_config::save_agent_with_secrets(&path, &cfg)?;
+    fleet_config::save_agent_with_secrets(&path, &cfg, &presentator_platform_windows::WindowsFileLockProvider)?;
     if !existed {
         jlog!("[FleetLab] Создан лабораторный профиль {profile_name}");
     }
