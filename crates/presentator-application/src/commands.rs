@@ -133,6 +133,13 @@ pub struct ShowRecoveryHint {
 
 #[derive(Clone, Debug)]
 pub enum ShowCommand {
+    /// Пользовательский запуск без frontend-formed identity/capabilities.
+    /// Runtime формирует обычный Start из авторитетных Material/Fleet snapshots.
+    StartSelected {
+        material_id: u64,
+        targets: Vec<String>,
+        modes: BTreeMap<String, DisplayMode>,
+    },
     Start {
         group_id: u64,
         /// Материал берётся из авторитетного MaterialService runtime, а не из
@@ -230,6 +237,12 @@ pub enum ShowCommand {
     EffectResult(PlatformEffectResult),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationCommand {
+    Next,
+    Previous,
+}
+
 /// Прикладные команды Runtime. Показ, восстановление и Fleet registry
 /// исполняются application-владельцами; GUI не вызывает их mutable API напрямую.
 ///
@@ -239,6 +252,11 @@ pub enum AppCommand {
     Recovery(RecoveryCommand),
     Fleet(FleetCommand),
     Show(ShowCommand),
+    Navigate(NavigationCommand),
+    VideoControl {
+        agent_id: Option<String>,
+        control: VideoControl,
+    },
     Playback(crate::playback::PlaybackCommand),
     Audio(crate::audio::AudioCommand),
     Preview(crate::preview::PreviewCommand),

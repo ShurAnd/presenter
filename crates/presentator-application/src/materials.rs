@@ -88,6 +88,15 @@ impl MaterialRecord {
         self.status == PreparationStatus::Ready
     }
 
+    pub fn agent_ready(&self, agent_id: &str) -> bool {
+        self.readiness_generation == self.hash_generation
+            && self.sha256.is_some()
+            && self
+                .agents
+                .get(agent_id)
+                .is_some_and(|agent| agent.ready)
+    }
+
     pub fn slide_total(&self) -> Option<u32> {
         match self.kind {
             MaterialKind::PowerPoint | MaterialKind::Pdf => {

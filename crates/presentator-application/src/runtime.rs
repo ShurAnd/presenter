@@ -1335,6 +1335,140 @@ fn handle_scene_command(
     }
 }
 
+fn plan_selected_start(
+    runtime: &mut RuntimeState,
+    registry: &presentator_fleet::AgentRegistry,
+    material_id: u64,
+    targets: Vec<String>,
+    modes: std::collections::BTreeMap<String, presentator_core::material::DisplayMode>,
+) -> Result<ShowCommand, String> {
+    if runtime.mode != AppMode::Controller {
+        return Err("запуск группы доступен только в режиме Controller".into());
+    }
+    let recovery = runtime.recovery.view();
+    if recovery.prompt.is_some() || recovery.load_error.is_some() {
+        return Err("сначала завершите выбор восстановления мероприятия".into());
+    }
+    if targets.is_empty() {
+        return Err("выберите устройства на панели целей показа".into());
+    }
+    let (_file, kind, total_slides, source) = {
+        let record = runtime
+            .materials
+            .get(material_id)
+            .ok_or_else(|| "материал отсутствует в прикладном списке".to_string())?;
+        if !record.ready() {
+            return Err("материал ещё не подготовлен прикладным runtime".into());
+        }
+        if !record.kind.has_remote_runtime() {
+            return Err(format!(
+                "удалённый показ формата «{}» пока не реализован",
+                record.kind.label()
+            ));
+        }
+        let file = record
+            .file_meta()
+            .ok_or_else(|| "SHA-256 материала ещё не подтверждён".to_string())?;
+        (file, record.kind, record.slide_total(), record.src.clone())
+    };
+    if !runtime.sync.snapshot().active || runtime.fleet.handle().is_none() {
+        return Err("Fleet-сервер и синхронизация должны быть запущены".into());
+    }
+    let show = runtime.show.snapshot();
+    let mut seeds = Vec::new();
+    let mut selected_modes = std::collections::BTreeMap::new();
+    let mut raster_unsupported = 0usize;
+    let mut video_unsupported = 0usize;
+    let mut native_unsupported = 0usize;
+    for agent_id in targets {
+        if agent_id == crate::show_coordinator::LOCAL_TARGET {
+            return Err("локальный участник выбирается отдельной политикой Controller".into());
+        }
+        let Some(agent) = registry.get(&agent_id) else { continue };
+        let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
+            modes
+                .get(&agent_id)
+                .copied()
+                .unwrap_or_else(|| show.next_display_mode(&agent_id))
+        } else {
+            presentator_core::material::DisplayMode::Native
+        };
+        let online = agent.state == presentator_fleet::registry::AgentConnectionState::Online;
+        let existing_offline = !online && show.active().is_some_and(|active| {
+            active.participants.contains_key(&agent_id)
+        });
+        let supported = if mode == presentator_core::material::DisplayMode::Raster {
+            agent.capabilities.supports_raster_show()
+        } else {
+            agent.capabilities.supports_remote_show(kind)
+        };
+        if !supported {
+            if mode == presentator_core::material::DisplayMode::Raster {
+                raster_unsupported += 1;
+            } else if kind == presentator_core::material::MaterialKind::Video {
+                video_unsupported += 1;
+            } else if kind == presentator_core::material::MaterialKind::PowerPoint
+                && agent.capabilities.supports_raster_show()
+            {
+                native_unsupported += 1;
+            }
+            continue;
+        }
+        let material_view = runtime
+            .materials
+            .get(material_id)
+            .ok_or_else(|| "материал отсутствует в прикладном списке".to_string())?;
+        let native_ready = material_view.agent_ready(&agent_id);
+        if (!online && !existing_offline)
+            || (online
+                && mode == presentator_core::material::DisplayMode::Native
+                && !native_ready)
+        {
+            continue;
+        }
+        seeds.push(crate::show_coordinator::ParticipantSeed {
+            agent_id: agent_id.clone(),
+            session_id: agent.session_id,
+            show_id: super::show::next_presentation_id(),
+            slide_sync: agent.capabilities.slide_sync,
+            chairman_control: agent.capabilities.supports_chairman_control(),
+            raster_show: agent.capabilities.supports_raster_show(),
+            chairman_ack: agent.capabilities.supports_chairman_ack(),
+        });
+        selected_modes.insert(agent_id, mode);
+    }
+    if seeds.is_empty() {
+        return Err(if video_unsupported > 0 {
+            "ни одно выбранное устройство не поддерживает удалённое видео".into()
+        } else if raster_unsupported > 0 {
+            "ни одно выбранное устройство не поддерживает выбранный режим Raster".into()
+        } else if native_unsupported > 0 {
+            "Native PowerPoint недоступен; выберите режим Raster".into()
+        } else {
+            "ни одно выбранное устройство не готово к показу".into()
+        });
+    }
+    if selected_modes
+        .values()
+        .any(|mode| *mode == presentator_core::material::DisplayMode::Raster)
+    {
+        runtime
+            .raster
+            .handle(super::raster::RasterCommand::PrepareItem(material_id));
+    }
+    Ok(ShowCommand::Start {
+        group_id: super::show::next_presentation_id(),
+        material_id,
+        seeds,
+        modes: selected_modes,
+        recovery_hint: Some(crate::commands::ShowRecoveryHint {
+            source: Some(source.to_string_lossy().into_owned()),
+            item_id: Some(material_id),
+            total_slides,
+        }),
+    })
+}
+
 fn handle_show_command(
     command: ShowCommand,
     runtime: &mut RuntimeState,
@@ -1349,7 +1483,21 @@ fn handle_show_command(
             message,
         })
     };
+    let command = match command {
+        ShowCommand::StartSelected {
+            material_id,
+            targets,
+            modes,
+        } => match plan_selected_start(runtime, &registry, material_id, targets, modes) {
+            Ok(command) => command,
+            Err(error) => return reject(error),
+        },
+        command => command,
+    };
     match command {
+        ShowCommand::StartSelected { .. } => {
+            unreachable!("StartSelected is converted to Start before dispatch")
+        }
         ShowCommand::Start {
             group_id,
             material_id,
@@ -1832,6 +1980,69 @@ fn handle_command(
         }
         AppCommand::Show(command) => {
             handle_show_command(command, runtime, events, wake)
+        }
+        AppCommand::Navigate(command) => {
+            if runtime.show.snapshot().active().is_some() {
+                return handle_show_command(
+                    match command {
+                        crate::commands::NavigationCommand::Next => ShowCommand::Next,
+                        crate::commands::NavigationCommand::Previous => ShowCommand::Previous,
+                    },
+                    runtime,
+                    events,
+                    wake,
+                );
+            }
+            let action = match command {
+                crate::commands::NavigationCommand::Next => {
+                    super::playback::PlaybackNavAction::Next
+                }
+                crate::commands::NavigationCommand::Previous => {
+                    super::playback::PlaybackNavAction::Previous
+                }
+            };
+            let show = runtime.show.snapshot();
+            let (materials, _) = runtime.materials.snapshot();
+            match runtime.playback.command(
+                super::playback::PlaybackCommand::Step { action },
+                &show,
+                &materials,
+            ) {
+                Ok(()) => CommandReply::Accepted { operation: None },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "playback_rejected",
+                    message: error,
+                }),
+            }
+        }
+        AppCommand::VideoControl { agent_id, control } => {
+            if runtime.show.snapshot().active().is_some() {
+                return handle_show_command(
+                    ShowCommand::VideoControl { agent_id, control },
+                    runtime,
+                    events,
+                    wake,
+                );
+            }
+            if agent_id.is_some() {
+                return CommandReply::Rejected(AppError {
+                    code: "show_rejected",
+                    message: "адресная групповая видеокоманда требует активный показ".into(),
+                });
+            }
+            let show = runtime.show.snapshot();
+            let (materials, _) = runtime.materials.snapshot();
+            match runtime.playback.command(
+                super::playback::PlaybackCommand::VideoControl { control },
+                &show,
+                &materials,
+            ) {
+                Ok(()) => CommandReply::Accepted { operation: None },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "playback_rejected",
+                    message: error,
+                }),
+            }
         }
         AppCommand::Playback(command) => {
             let show = runtime.show.snapshot();

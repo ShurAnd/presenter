@@ -3232,6 +3232,7 @@ dependencies = [
  "presentator-application",
  "presentator-core",
  "presentator-fleet",
+ "presentator-vinteo",
  "serde",
  "serde_json",
 ]
