@@ -184,17 +184,24 @@ pub struct ApplicationHandle {
     tx: SyncSender<RuntimeInput>,
     material_tx: SyncSender<RuntimeInput>,
     events: EventDispatcher,
-    fleet_events: Receiver<FleetForward>,
-    platform_effects: Receiver<PlatformEffect>,
-    material_effects: Receiver<MaterialEffect>,
+    // Receivers are wrapped so the shared handle is Sync for the Tauri
+    // composition. Only one trusted adapter consumer thread drains effects; the
+    // mutex protects that single-consumer contract and makes Arc<Handle> Send.
+    fleet_events: Mutex<Receiver<FleetForward>>,
+    platform_effects: Mutex<Receiver<PlatformEffect>>,
+    material_effects: Mutex<Receiver<MaterialEffect>>,
     cancelled_effects: super::effects::CancelledEffectSet,
+    /// Debug/probe-only producer for deterministic effect backpressure tests.
+    /// Production runtime remains the only owner of effect scheduling.
+    #[cfg(debug_assertions)]
+    test_platform_effects: SyncSender<PlatformEffect>,
     snapshot: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     /// Sender sync worker'а, созданного Application Runtime. GUI получает его
     /// только для передачи в Controller server, не владея lifecycle.
     sync_port: Arc<Mutex<Option<Sender<presentator_fleet::sync::Input>>>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
-    done_rx: Receiver<()>,
+    done_rx: Mutex<Receiver<()>>,
     join: Option<JoinHandle<()>>,
     next_command: AtomicU64,
     journal: Arc<Mutex<CommandJournal>>,
@@ -254,6 +261,8 @@ impl ApplicationHandle {
         let (material_tx, material_rx) = sync_channel(MATERIAL_RESULT_CAPACITY);
         let (event_tx, events) = sync_channel(EVENT_CAPACITY);
         let (effect_tx, platform_effects) = sync_channel(EFFECT_CAPACITY);
+        #[cfg(debug_assertions)]
+        let test_platform_effects = effect_tx.clone();
         let (material_effect_tx, material_effects) = sync_channel(EFFECT_CAPACITY);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -316,15 +325,17 @@ impl ApplicationHandle {
             tx,
             material_tx,
             events: EventDispatcher::new(events),
-            fleet_events,
-            platform_effects,
-            material_effects,
+            fleet_events: Mutex::new(fleet_events),
+            platform_effects: Mutex::new(platform_effects),
+            material_effects: Mutex::new(material_effects),
             cancelled_effects,
+            #[cfg(debug_assertions)]
+            test_platform_effects,
             snapshot,
             sync_port,
             stop,
             done,
-            done_rx,
+            done_rx: Mutex::new(done_rx),
             join,
             next_command: AtomicU64::new(1),
             journal,
@@ -535,7 +546,10 @@ impl ApplicationHandle {
     pub fn drain_fleet_events(&self, limit: usize) -> Vec<FleetForward> {
         let mut events = Vec::new();
         while events.len() < limit {
-            match self.fleet_events.try_recv() {
+            match match self.fleet_events.lock() {
+                Ok(receiver) => receiver.try_recv(),
+                Err(error) => error.into_inner().try_recv(),
+            } {
                 Ok(event) => events.push(event),
                 Err(_) => break,
             }
@@ -553,7 +567,10 @@ impl ApplicationHandle {
     pub fn drain_platform_effects(&self, limit: usize) -> Vec<PlatformEffect> {
         let mut effects = Vec::new();
         while effects.len() < limit {
-            match self.platform_effects.try_recv() {
+            match match self.platform_effects.lock() {
+                Ok(receiver) => receiver.try_recv(),
+                Err(error) => error.into_inner().try_recv(),
+            } {
                 Ok(effect) => effects.push(effect),
                 Err(_) => break,
             }
@@ -565,12 +582,27 @@ impl ApplicationHandle {
         super::effects::take_effect_cancelled(&self.cancelled_effects, id)
     }
 
+    /// Diagnostics-only: enqueue already-identified platform effects to verify
+    /// bounded backpressure. Не является production scheduling route.
+    #[cfg(debug_assertions)]
+    pub fn test_push_platform_effect(
+        &self,
+        effect: PlatformEffect,
+    ) -> Result<(), String> {
+        self.test_platform_effects
+            .try_send(effect)
+            .map_err(|error| format!("test platform effect: {error}"))
+    }
+
     /// Effects подготовки/identity/синхронизации материалов. GUI исполняет их
     /// существующими workers и возвращает terminal result с generation.
     pub fn drain_material_effects(&self, limit: usize) -> Vec<MaterialEffect> {
         let mut effects = Vec::new();
         while effects.len() < limit {
-            match self.material_effects.try_recv() {
+            match match self.material_effects.lock() {
+                Ok(receiver) => receiver.try_recv(),
+                Err(error) => error.into_inner().try_recv(),
+            } {
                 Ok(effect) => effects.push(effect),
                 Err(_) => break,
             }
@@ -643,7 +675,10 @@ impl ApplicationHandle {
             // ждать второй сигнал канала.
             return self.snapshot().shutdown.clone();
         }
-        let confirmed = self.done_rx.recv_timeout(Duration::from_secs(8)).is_ok();
+        let confirmed = match self.done_rx.lock() {
+            Ok(receiver) => receiver.recv_timeout(Duration::from_secs(8)).is_ok(),
+            Err(error) => error.into_inner().recv_timeout(Duration::from_secs(8)).is_ok(),
+        };
         if confirmed {
             if let Some(join) = self.join.take() {
                 let _ = join.join();
@@ -802,6 +837,7 @@ struct RuntimeState {
     recovery: RecoveryService,
     fleet: FleetService,
     show: ShowRuntime,
+    participation: super::participation::ParticipationService,
     playback: super::playback_runtime::PlaybackRuntime,
     audio: super::audio::AudioService,
     preview: super::preview::PreviewService,
@@ -837,6 +873,7 @@ impl RuntimeState {
             fleet: self.fleet.snapshot(),
             recovery: self.recovery.view(),
             show,
+            participation: self.participation.snapshot(),
             audio: self.audio.snapshot(),
             preview: self.preview.snapshot(),
             raster: self.raster.snapshot(),
@@ -931,6 +968,7 @@ fn run_runtime(
         recovery,
         fleet,
         show: ShowRuntime::new(effects),
+        participation: super::participation::ParticipationService::default(),
         playback: super::playback_runtime::PlaybackRuntime::new(
             playback_effects,
             cancelled_effects,
@@ -1097,8 +1135,19 @@ fn run_runtime(
                     scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
                 }
                 ScheduledTask::ShowTick => {
+                    let now = Instant::now();
                     let registry = runtime.fleet.snapshot().registry;
-                    runtime.show.tick(Instant::now(), &registry);
+                    runtime.show.tick(now, &registry);
+                    let (materials, _) = runtime.materials.snapshot();
+                    let sync = runtime.sync.snapshot();
+                    runtime
+                        .show
+                        .pump_recovery(now, &registry, &materials, &sync);
+                    reconcile_auto_participants(
+                        &mut runtime,
+                        &registry,
+                        now,
+                    );
                     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
                 }
                 ScheduledTask::PlaybackTick => {
@@ -1166,6 +1215,7 @@ fn run_runtime(
         let recovery_dirty = runtime.recovery.take_dirty();
         let fleet_dirty = runtime.fleet.take_dirty();
         let show_dirty = runtime.show.take_dirty();
+        let participation_dirty = runtime.participation.take_dirty();
         let playback_dirty = runtime.playback.take_dirty();
         let audio_dirty = runtime.audio.take_dirty();
         let sync_dirty = runtime.sync.take_dirty();
@@ -1178,6 +1228,7 @@ fn run_runtime(
         if recovery_dirty
             || fleet_dirty
             || show_dirty
+            || participation_dirty
             || playback_dirty
             || audio_dirty
             || sync_dirty
@@ -1525,6 +1576,108 @@ fn handle_scene_command(
     }
 }
 
+enum AutoStartPlan {
+    Remote(ShowCommand),
+    Local { material_id: u64 },
+}
+
+fn plan_auto_start(
+    runtime: &mut RuntimeState,
+    registry: &presentator_fleet::AgentRegistry,
+    material_id: u64,
+) -> Result<AutoStartPlan, String> {
+    let targets: Vec<String> = registry
+        .agents()
+        .iter()
+        .filter(|agent| {
+            agent.state == presentator_fleet::registry::AgentConnectionState::Online
+                && runtime.participation.show_enabled(&agent.agent_id)
+        })
+        .map(|agent| agent.agent_id.clone())
+        .collect();
+    if targets.is_empty() {
+        if runtime.playback.local_enabled() {
+            return Ok(AutoStartPlan::Local { material_id });
+        }
+        return Err(
+            "нет подключённых Agent с разрешённым показом; включите экран, локальный показ оператора или проверьте подключение"
+                .into(),
+        );
+    }
+    plan_selected_start(
+        runtime,
+        registry,
+        material_id,
+        targets,
+        std::collections::BTreeMap::new(),
+    )
+    .map(AutoStartPlan::Remote)
+}
+
+fn start_local_standalone(
+    runtime: &mut RuntimeState,
+    material_id: u64,
+) -> CommandReply {
+    if runtime.mode != AppMode::Controller {
+        return CommandReply::Rejected(AppError {
+            code: "show_local_rejected",
+            message: "локальный показ доступен только в режиме Controller".into(),
+        });
+    }
+    let recovery = runtime.recovery.view();
+    if recovery.prompt.is_some() || recovery.load_error.is_some() {
+        return CommandReply::Rejected(AppError {
+            code: "show_local_rejected",
+            message: "сначала завершите выбор восстановления мероприятия".into(),
+        });
+    }
+    let show = runtime.show.snapshot();
+    if show.active().is_some() {
+        return CommandReply::Rejected(AppError {
+            code: "show_local_rejected",
+            message: "активный групповой показ уже существует".into(),
+        });
+    }
+    let (materials, _) = runtime.materials.snapshot();
+    let Some(record) = runtime.materials.get(material_id) else {
+        return CommandReply::Rejected(AppError {
+            code: "show_local_rejected",
+            message: "материал отсутствует в прикладном списке".into(),
+        });
+    };
+    if !record.ready() || record.file_meta().is_none() {
+        return CommandReply::Rejected(AppError {
+            code: "show_local_rejected",
+            message: "материал ещё не подготовлен прикладным runtime".into(),
+        });
+    }
+    if !matches!(
+        record.kind,
+        presentator_core::material::MaterialKind::PowerPoint
+            | presentator_core::material::MaterialKind::Pdf
+            | presentator_core::material::MaterialKind::Video
+            | presentator_core::material::MaterialKind::Image
+    ) {
+        return CommandReply::Rejected(AppError {
+            code: "show_local_rejected",
+            message: "этот формат не поддерживается локальным показом оператора".into(),
+        });
+    }
+    match runtime.playback.command(
+        super::playback::PlaybackCommand::OpenStandalone {
+            item_id: material_id,
+        },
+        &show,
+        &materials,
+    ) {
+        Ok(()) => CommandReply::Accepted { operation: None },
+        Err(error) => CommandReply::Rejected(AppError {
+            code: "show_local_start_failed",
+            message: error,
+        }),
+    }
+}
+
 fn plan_selected_start(
     runtime: &mut RuntimeState,
     registry: &presentator_fleet::AgentRegistry,
@@ -1573,6 +1726,10 @@ fn plan_selected_start(
     for agent_id in targets {
         if agent_id == crate::show_coordinator::LOCAL_TARGET {
             return Err("локальный участник выбирается отдельной политикой Controller".into());
+        }
+        if !runtime.participation.show_enabled(&agent_id) {
+            // Ручное отключение оператора имеет приоритет над любым Start plan.
+            continue;
         }
         let Some(agent) = registry.get(&agent_id) else { continue };
         let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
@@ -1659,6 +1816,207 @@ fn plan_selected_start(
     })
 }
 
+fn set_agent_show_enabled(
+    runtime: &mut RuntimeState,
+    registry: &presentator_fleet::AgentRegistry,
+    agent_id: &str,
+    enabled: bool,
+    now: Instant,
+) -> Result<(), String> {
+    if agent_id.is_empty()
+        || agent_id.len() > 256
+        || agent_id == crate::show_coordinator::LOCAL_TARGET
+    {
+        return Err("недопустимый идентификатор Agent".into());
+    }
+    let known = registry.get(agent_id).is_some()
+        || runtime.participation.is_manual_exclusion(agent_id)
+        || runtime.show.snapshot().participants.contains_key(agent_id)
+        || runtime
+            .show
+            .snapshot()
+            .retired()
+            .any(|retired| retired.participant.agent_id == agent_id);
+    if !known {
+        return Err("Agent не найден в авторитетном registry".into());
+    }
+    let changed = runtime
+        .participation
+        .set_show_enabled(agent_id, enabled)?;
+    let snapshot = runtime.show.snapshot();
+    let Some(active) = snapshot.active() else {
+        if changed {
+            runtime.participation.begin_change(
+                agent_id,
+                if enabled {
+                    super::participation::ParticipationChange::Enabling
+                } else {
+                    super::participation::ParticipationChange::Disabling
+                },
+            );
+            runtime.participation.complete_change(agent_id);
+        }
+        return Ok(());
+    };
+    if active.closing {
+        // Решение сохраняется; текущая закрывающаяся группа не меняется.
+        runtime.participation.complete_change(agent_id);
+        return Ok(());
+    }
+    if enabled {
+        if active.participants.contains_key(agent_id) {
+            runtime.participation.complete_change(agent_id);
+            runtime.participation.clear_error(agent_id);
+            return Ok(());
+        }
+        let Some(agent) = registry.get(agent_id) else {
+            runtime
+                .participation
+                .note_error(agent_id, "Agent не найден в registry; участие применится после подключения");
+            return Ok(());
+        };
+        if agent.state != presentator_fleet::registry::AgentConnectionState::Online {
+            runtime
+                .participation
+                .note_error(agent_id, "Agent не подключён; участие применится после подключения");
+            return Ok(());
+        }
+        let kind = active
+            .kind
+            .ok_or_else(|| "активный материал не определён".to_string())?;
+        let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
+            active.next_display_mode(agent_id)
+        } else {
+            presentator_core::material::DisplayMode::Native
+        };
+        let supported = if mode == presentator_core::material::DisplayMode::Raster {
+            agent.capabilities.supports_raster_show()
+        } else {
+            agent.capabilities.supports_remote_show(kind)
+        };
+        if !supported {
+            let error = format!(
+                "Agent не поддерживает актуальный режим показа ({:?})",
+                mode
+            );
+            runtime.participation.note_error(agent_id, error.clone());
+            return Err(error);
+        }
+        runtime.participation.begin_change(
+            agent_id,
+            super::participation::ParticipationChange::Enabling,
+        );
+        let seed = crate::show_coordinator::ParticipantSeed {
+            agent_id: agent_id.to_string(),
+            session_id: agent.session_id,
+            show_id: super::show::next_presentation_id(),
+            slide_sync: agent.capabilities.slide_sync,
+            chairman_control: agent.capabilities.supports_chairman_control(),
+            raster_show: agent.capabilities.supports_raster_show(),
+            chairman_ack: agent.capabilities.supports_chairman_ack(),
+        };
+        match runtime
+            .show
+            .include_participant(seed, mode, now, registry)
+        {
+            Ok(()) => {
+                runtime.participation.complete_change(agent_id);
+                runtime.participation.clear_error(agent_id);
+                Ok(())
+            }
+            Err(error) => {
+                runtime.participation.note_error(agent_id, error.clone());
+                Err(error)
+            }
+        }
+    } else {
+        if !active.participants.contains_key(agent_id) {
+            runtime.participation.complete_change(agent_id);
+            return Ok(());
+        }
+        runtime.participation.begin_change(
+            agent_id,
+            super::participation::ParticipationChange::Disabling,
+        );
+        match runtime.show.exclude_participant(agent_id, now, registry) {
+            Ok(()) => {
+                runtime.participation.complete_change(agent_id);
+                Ok(())
+            }
+            Err(error) => {
+                runtime.participation.note_error(agent_id, error.clone());
+                Err(error)
+            }
+        }
+    }
+}
+
+fn reconcile_auto_participants(
+    runtime: &mut RuntimeState,
+    registry: &presentator_fleet::AgentRegistry,
+    now: Instant,
+) {
+    if runtime.mode != AppMode::Controller || !runtime.show.auto_plan() {
+        return;
+    }
+    let snapshot = runtime.show.snapshot();
+    let Some(active) = snapshot.active() else {
+        return;
+    };
+    if active.closing {
+        return;
+    }
+    let Some(kind) = active.kind else { return };
+    for agent in registry.agents() {
+        if agent.state != presentator_fleet::registry::AgentConnectionState::Online {
+            continue;
+        }
+        if !runtime.participation.show_enabled(&agent.agent_id)
+            || active.participants.contains_key(&agent.agent_id)
+        {
+            continue;
+        }
+        let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
+            snapshot.next_display_mode(&agent.agent_id)
+        } else {
+            presentator_core::material::DisplayMode::Native
+        };
+        let supported = if mode == presentator_core::material::DisplayMode::Raster {
+            agent.capabilities.supports_raster_show()
+        } else {
+            agent.capabilities.supports_remote_show(kind)
+        };
+        if !supported {
+            runtime.participation.note_error(
+                &agent.agent_id,
+                format!("Agent не поддерживает режим {mode:?}"),
+            );
+            continue;
+        }
+        let seed = crate::show_coordinator::ParticipantSeed {
+            agent_id: agent.agent_id.clone(),
+            session_id: agent.session_id,
+            show_id: super::show::next_presentation_id(),
+            slide_sync: agent.capabilities.slide_sync,
+            chairman_control: agent.capabilities.supports_chairman_control(),
+            raster_show: agent.capabilities.supports_raster_show(),
+            chairman_ack: agent.capabilities.supports_chairman_ack(),
+        };
+        match runtime
+            .show
+            .include_participant(seed, mode, now, registry)
+        {
+            Ok(()) => {
+                runtime.participation.complete_change(&agent.agent_id);
+                runtime.participation.clear_error(&agent.agent_id);
+            }
+            Err(error) => runtime
+                .participation
+                .note_error(&agent.agent_id, error),
+        }
+    }
+}
+
 fn handle_show_command(
     command: ShowCommand,
     runtime: &mut RuntimeState,
@@ -1673,7 +2031,18 @@ fn handle_show_command(
             message,
         })
     };
+    let mut auto_start = false;
     let command = match command {
+        ShowCommand::StartAuto { material_id } => {
+            auto_start = true;
+            match plan_auto_start(runtime, &registry, material_id) {
+                Ok(AutoStartPlan::Remote(command)) => command,
+                Ok(AutoStartPlan::Local { material_id }) => {
+                    return start_local_standalone(runtime, material_id);
+                }
+                Err(error) => return reject(error),
+            }
+        }
         ShowCommand::StartSelected {
             material_id,
             targets,
@@ -1685,6 +2054,9 @@ fn handle_show_command(
         command => command,
     };
     match command {
+        ShowCommand::StartAuto { .. } => {
+            unreachable!("StartAuto is converted to Start before dispatch")
+        }
         ShowCommand::StartSelected { .. } => {
             unreachable!("StartSelected is converted to Start before dispatch")
         }
@@ -1756,6 +2128,7 @@ fn handle_show_command(
             }
             match result {
                 Ok((_, dispatch)) => {
+                    runtime.show.set_auto_plan(auto_start);
                     let _ = runtime.materials.handle(
                         super::material_runtime::MaterialCommand::SetActiveMaterial {
                             id: Some(material_id),
@@ -1779,6 +2152,26 @@ fn handle_show_command(
             }
         }
         ShowCommand::Close { saved } => {
+            if runtime.show.snapshot().active().is_none()
+                && runtime.playback.snapshot().phase
+                    != presentator_engine_api::PlaybackPhase::Idle
+            {
+                let show = runtime.show.snapshot();
+                let (materials, _) = runtime.materials.snapshot();
+                return match runtime.playback.command(
+                    super::playback::PlaybackCommand::CloseCurrent {
+                        reason: "close_show".into(),
+                    },
+                    &show,
+                    &materials,
+                ) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => CommandReply::Rejected(AppError {
+                        code: "close_show_local_failed",
+                        message: error,
+                    }),
+                };
+            }
             let operation = match runtime.operations.begin(
                 runtime.instance_id,
                 "show_close",
@@ -1807,6 +2200,7 @@ fn handle_show_command(
             finish_show_operation(runtime, events, wake, operation, "Close", summary);
             match result {
                 Ok((_, dispatch)) => {
+                    runtime.show.set_auto_plan(false);
                     let _ = runtime.materials.handle(
                         super::material_runtime::MaterialCommand::SetActiveMaterial { id: None },
                         now,
@@ -1829,6 +2223,26 @@ fn handle_show_command(
             }
         }
         ShowCommand::ForceFinish { saved } => {
+            if runtime.show.snapshot().active().is_none()
+                && runtime.playback.snapshot().phase
+                    != presentator_engine_api::PlaybackPhase::Idle
+            {
+                let show = runtime.show.snapshot();
+                let (materials, _) = runtime.materials.snapshot();
+                return match runtime.playback.command(
+                    super::playback::PlaybackCommand::CloseCurrent {
+                        reason: "force_finish_local".into(),
+                    },
+                    &show,
+                    &materials,
+                ) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => CommandReply::Rejected(AppError {
+                        code: "force_finish_local_failed",
+                        message: error,
+                    }),
+                };
+            }
             let operation = match runtime.operations.begin(
                 runtime.instance_id,
                 "show_force_finish",
@@ -1864,6 +2278,7 @@ fn handle_show_command(
             );
             match result {
                 Ok((_, dispatch)) => {
+                    runtime.show.set_auto_plan(false);
                     let _ = runtime.materials.handle(
                         super::material_runtime::MaterialCommand::SetActiveMaterial { id: None },
                         now,
@@ -1966,6 +2381,38 @@ fn handle_show_command(
                 CommandReply::Accepted { operation: None }
             }
         }
+        ShowCommand::SetAgentShowEnabled { agent_id, enabled } => {
+            match set_agent_show_enabled(runtime, &registry, &agent_id, enabled, now) {
+                Ok(()) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
+        ShowCommand::SetAllAgentsShowEnabled { enabled } => {
+            let ids: Vec<String> = registry
+                .agents()
+                .iter()
+                .map(|agent| agent.agent_id.clone())
+                .collect();
+            if !enabled
+                && runtime
+                    .participation
+                    .snapshot()
+                    .disabled
+                    .len()
+                    .saturating_add(ids.len())
+                    > super::participation::MAX_PARTICIPATION_ENTRIES
+            {
+                return reject("слишком много Agent с отключённым показом".into());
+            }
+            for agent_id in ids {
+                if let Err(error) =
+                    set_agent_show_enabled(runtime, &registry, &agent_id, enabled, now)
+                {
+                    return reject(error);
+                }
+            }
+            CommandReply::Accepted { operation: None }
+        }
         ShowCommand::SetTargetSelected { agent_id, selected } => {
             runtime.show.set_target_selected(&agent_id, selected);
             CommandReply::Accepted { operation: None }
@@ -2042,7 +2489,73 @@ fn handle_show_command(
             runtime.show.transition_failed(&agent_id, error);
             CommandReply::Accepted { operation: None }
         }
+        ShowCommand::ContinueRecovery { finish } => {
+            let (prompt, finish_pending) = runtime.recovery.take_prompt();
+            let Some(saved) = prompt else {
+                return reject("ожидающее восстановление отсутствует".into());
+            };
+            let mut effective = (*saved).clone();
+            let before = effective.participants.len();
+            effective.participants.retain(|participant| {
+                participant.agent_id == crate::show_coordinator::LOCAL_TARGET
+                    || runtime.participation.show_enabled(&participant.agent_id)
+            });
+            if effective.participants.len() != before {
+                presentator_diagnostics::jlog!(
+                    "[Recovery] MANUAL_EXCLUSION_KEPT saved={} active={}",
+                    before,
+                    effective.participants.len()
+                );
+            }
+            runtime
+                .recovery
+                .set_chairman_hint(effective.chairman_appointment.clone());
+            runtime.recovery.set_material_hint(
+                effective.material.source.clone(),
+                effective.material.item_id,
+            );
+            runtime
+                .recovery
+                .set_finish_pending(finish || finish_pending || effective.is_closing());
+            runtime.recovery.set_source_error(None);
+            if effective.is_cleanup() {
+                runtime.show.restore_cleanup(&effective, &registry);
+            } else {
+                runtime.show.restore_saved(
+                    &effective,
+                    finish || finish_pending,
+                    &registry,
+                );
+                if let Err(error) = runtime.recovery.save_critical(
+                    Some(&Arc::new(effective)),
+                    finish || finish_pending,
+                ) {
+                    runtime.show.recovery_note_error(
+                        "",
+                        format!("восстановление: ошибка записи состояния: {error}"),
+                    );
+                }
+            }
+            runtime.recovery.set_enabled(true);
+            CommandReply::Accepted { operation: None }
+        }
         ShowCommand::RestoreSaved { saved, finish } => {
+            // Ручное отключение приоритетнее сохранённого участника. Retired
+            // записи сохраняются: их Close всё равно должен быть подтверждён.
+            let mut effective = (*saved).clone();
+            let before = effective.participants.len();
+            effective.participants.retain(|participant| {
+                participant.agent_id == crate::show_coordinator::LOCAL_TARGET
+                    || runtime.participation.show_enabled(&participant.agent_id)
+            });
+            if effective.participants.len() != before {
+                presentator_diagnostics::jlog!(
+                    "[Recovery] MANUAL_EXCLUSION_KEPT saved={} active={}",
+                    before,
+                    effective.participants.len()
+                );
+            }
+            let saved = Arc::new(effective);
             runtime.show.restore_saved(&saved, finish, &registry);
             if let Err(error) = runtime.recovery.save_critical(
                 Some(&saved),
@@ -2265,6 +2778,11 @@ fn handle_command(
             CommandReply::Accepted { operation: None }
         }
         AppCommand::Raster(command) => {
+            if let super::raster::RasterCommand::PrepareItem(id) = command {
+                // Raster preparation uses the same PreviewEngine material
+                // selection; selecting only in the legacy GUI is insufficient.
+                runtime.preview.handle(super::preview::PreviewCommand::SelectMaterial(Some(id)));
+            }
             runtime.raster.handle(command);
             refresh_preview(runtime);
             CommandReply::Accepted { operation: None }

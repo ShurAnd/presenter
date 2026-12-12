@@ -148,7 +148,17 @@ impl PlaybackPosition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VideoObservation {
+    pub position: f64,
+    pub duration: f64,
+    pub playing: bool,
+    pub stopped: bool,
+    pub muted: Option<bool>,
+    pub seek_available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct EngineObservation {
     pub group_id: u64,
     pub material_sha256: String,
@@ -156,6 +166,7 @@ pub struct EngineObservation {
     pub kind: EngineKind,
     pub phase: PlaybackPhase,
     pub position: Option<PlaybackPosition>,
+    pub video: Option<VideoObservation>,
     pub authority_epoch: u64,
 }
 

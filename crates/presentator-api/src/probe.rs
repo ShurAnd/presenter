@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use presentator_application::commands::{
     AppCommand, CommandReply, FleetCommand, ShowCommand,
@@ -187,6 +186,106 @@ fn run_in(dir: &Path) -> Result<String, String> {
     )?;
     check(&mut checks, "02_initial_snapshot")?;
 
+    // P0 backpressure: once a terminal result encounters Busy, already drained
+    // effects must remain in the runtime queue and execute exactly once later.
+    #[cfg(debug_assertions)]
+    {
+        let before = identities
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len();
+        api.handle
+            .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(900)))
+            .map_err(|error| format!("backpressure hold: {error:?}"))?;
+        presentator_application::probe::set_probe_audio_apply_delay(0);
+        let mut accepted = 0usize;
+        while accepted < 600 {
+            match api.handle.try_submit(AppCommand::Audio(
+                presentator_application::audio::AudioCommand::Toggle,
+            )) {
+                Ok(_) => accepted += 1,
+                Err(_) => break,
+            }
+        }
+        require(accepted > 0, "backpressure: input queue не заполнилась")?;
+        let effects_count = 12u64;
+        for index in 0..effects_count {
+            api.handle
+                .test_push_platform_effect(
+                    presentator_application::effects::PlatformEffect::SceneMaterialStarted {
+                        id: 90_000 + index,
+                        generation: 1,
+                        group_id: 0,
+                        material_sha256: "0".repeat(64),
+                        expires_at: Instant::now() + Duration::from_secs(10),
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let first = effects.pump(16);
+        require(
+            first.pending_results > 0,
+            "backpressure: Busy не создал pending result",
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut delivered = 0usize;
+        while Instant::now() < deadline {
+            let report = effects.pump(32);
+            delivered = identities
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .len()
+                .saturating_sub(before);
+            if report.pending_results == 0 && delivered >= effects_count as usize {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        require(
+            delivered == effects_count as usize,
+            format!(
+                "backpressure потерял effects: executed={delivered} expected={effects_count}"
+            ),
+        )?;
+        check(&mut checks, "30_effect_backpressure_no_loss")?;
+    }
+
+    // P0 request identity: after both request history and tombstones evict an
+    // entry, an old client_sequence must not execute as a new intention.
+    {
+        let session = "probe-frontend-session";
+        for index in 0..600u64 {
+            let sequence = index + 1;
+            let request_id = format!("evict-{index}");
+            api.submit(CommandRequest {
+                api_version: APPLICATION_API_VERSION,
+                runtime_instance_id: api.runtime_instance_id(),
+                request_id: request_id.clone(),
+                frontend_session_id: Some(session.into()),
+                client_sequence: Some(JsId::from_u64(sequence)),
+                command: UserCommand::SetLocalPlaybackEnabled { enabled: true },
+            })
+            .map_err(|error| format!("eviction submit {index}: {error}"))?;
+            wait_receipt(&api, &request_id, CommandStatus::Accepted)?;
+        }
+        let replay = api.submit(CommandRequest {
+            api_version: APPLICATION_API_VERSION,
+            runtime_instance_id: api.runtime_instance_id(),
+            request_id: "evict-0".into(),
+            frontend_session_id: Some(session.into()),
+            client_sequence: Some(JsId::from_u64(1)),
+            command: UserCommand::Next,
+        });
+        require(
+            replay.as_ref().err().is_some_and(|error| {
+                error.code == ApiErrorCode::ResultUnavailable
+            }),
+            "устаревший client_sequence после eviction не отклонён",
+        )?;
+        check(&mut checks, "31_request_sequence_survives_eviction")?;
+    }
+
     // 3: полный stable snapshot и пользовательская команда проходят JSON.
     let snapshot_json = serde_json::to_string(&initial).map_err(|error| error.to_string())?;
     let snapshot_roundtrip: crate::ApplicationSnapshotDto =
@@ -222,6 +321,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
         api_version: APPLICATION_API_VERSION + 1,
         runtime_instance_id: api.runtime_instance_id(),
         request_id: "invalid-version".into(),
+        frontend_session_id: None,
+        client_sequence: None,
         command: UserCommand::Next,
     });
     require(
@@ -236,6 +337,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
         api_version: APPLICATION_API_VERSION,
         runtime_instance_id: api.runtime_instance_id(),
         request_id: "invalid-command".into(),
+        frontend_session_id: None,
+        client_sequence: None,
         command: UserCommand::GoToSlide { slide: 0 },
     });
     require(
@@ -258,6 +361,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
             api_version: APPLICATION_API_VERSION,
             runtime_instance_id: api.runtime_instance_id(),
             request_id: "basic-accepted".into(),
+            frontend_session_id: None,
+            client_sequence: None,
             command: UserCommand::AudioSetVolume { volume: 73 },
         })
         .map_err(|error| error.to_string())?;
@@ -300,6 +405,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
                 api_version: APPLICATION_API_VERSION,
                 runtime_instance_id: api.runtime_instance_id(),
                 request_id: request_id.clone(),
+                frontend_session_id: None,
+                client_sequence: None,
                 command: UserCommand::AudioToggle,
             })
             .map_err(|error| error.to_string())?;
@@ -326,6 +433,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
             api_version: APPLICATION_API_VERSION,
             runtime_instance_id: api.runtime_instance_id(),
             request_id: "basic-accepted".into(),
+            frontend_session_id: None,
+            client_sequence: None,
             command: UserCommand::AudioSetVolume { volume: 73 },
         })
         .map_err(|error| error.to_string())?;
@@ -341,6 +450,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
         api_version: APPLICATION_API_VERSION,
         runtime_instance_id: api.runtime_instance_id(),
         request_id: "basic-accepted".into(),
+        frontend_session_id: None,
+        client_sequence: None,
         command: UserCommand::AudioSetVolume { volume: 74 },
     });
     require(conflict.is_err(), "request identity conflict не отклонён")?;
@@ -354,6 +465,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
                 api_version: APPLICATION_API_VERSION,
                 runtime_instance_id: api.runtime_instance_id(),
                 request_id: request_id.clone(),
+                frontend_session_id: None,
+                client_sequence: None,
                 command: UserCommand::AudioSetVolume { volume: 70 },
             })
             .map_err(|error| error.to_string())?;
@@ -386,6 +499,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
                 api_version: APPLICATION_API_VERSION,
                 runtime_instance_id: api.runtime_instance_id(),
                 request_id: "cancel-before".into(),
+                frontend_session_id: None,
+                client_sequence: None,
                 command: UserCommand::AudioToggle,
             })
             .map_err(|error| error.to_string())?;
@@ -521,6 +636,16 @@ fn run_in(dir: &Path) -> Result<String, String> {
         },
     )?;
     wait_receipt(&api, "add-materials", CommandStatus::Accepted)?;
+    // Event path нужен для durable autosave/shutdown. Без него material save
+    // честно завершается ошибкой и shutdown не может быть confirmed.
+    submit_simple(
+        &api,
+        "save-event-before-shutdown",
+        UserCommand::SaveEventAs {
+            path: dir.join("event.json"),
+        },
+    )?;
+    wait_receipt(&api, "save-event-before-shutdown", CommandStatus::Accepted)?;
     require(
         wait_until(Duration::from_secs(3), || {
             effects.pump(16);
@@ -607,6 +732,31 @@ fn run_in(dir: &Path) -> Result<String, String> {
     )?;
     check(&mut checks, "25_preview_resource_validation")?;
 
+    // 14: StartShow без Fleet/Agent использует существующий standalone
+    // PlaybackRuntime, а не пустую сетевую группу.
+    submit_simple(
+        &api,
+        "local-playback-enable",
+        UserCommand::SetLocalPlaybackEnabled { enabled: true },
+    )?;
+    wait_receipt(&api, "local-playback-enable", CommandStatus::Accepted)?;
+    submit_simple(
+        &api,
+        "local-start",
+        UserCommand::StartShow {
+            material_id: pdf_id.clone(),
+        },
+    )?;
+    wait_receipt(&api, "local-start", CommandStatus::Accepted)?;
+    require(
+        api.snapshot().playback.standalone,
+        "StartShow без Fleet не перешёл в standalone playback",
+    )?;
+    submit_simple(&api, "local-close", UserCommand::CloseShow)?;
+    wait_receipt(&api, "local-close", CommandStatus::Accepted)?;
+    wait_playback_idle(&api, &mut effects)?;
+    check(&mut checks, "37_start_show_without_fleet_or_agents")?;
+
     // 20: frontend передаёт только MaterialId/target; Runtime формирует Start plan.
     let (fleet_tx, fleet_rx) = std::sync::mpsc::sync_channel(64);
     match api.handle.submit(AppCommand::Fleet(FleetCommand::Attach {
@@ -657,37 +807,17 @@ fn run_in(dir: &Path) -> Result<String, String> {
         }),
         "Fleet observations не применены",
     )?;
-    let readiness_generation = api
-        .handle
-        .snapshot()
-        .materials
-        .get(pdf_id.to_u64())
-        .map(|material| material.hash_generation)
-        .expect("pdf generation");
-    api.handle
-        .try_submit_material_result(AppCommand::Material(
-            MaterialCommand::UpdateAgentReadiness {
-                id: pdf_id.to_u64(),
-                generation: readiness_generation,
-                agents: BTreeMap::from([(
-                    "api-agent".into(),
-                    presentator_application::material_snapshot::AgentReadiness {
-                        ready: true,
-                        online: true,
-                        known: true,
-                        recheck: false,
-                        error: None,
-                    },
-                )]),
-            },
-        ))
-        .map_err(|(error, _)| format!("readiness observation: {error:?}"))?;
+    // Material observations and user commands use different queues. Wait for
+    // published readiness before submitting the first scoped StartShow.
+    ensure_probe_readiness(&api, &pdf_id, &["api-agent"])?;
     let start = api
         .submit(CommandRequest {
             api_version: APPLICATION_API_VERSION,
             runtime_instance_id: api.runtime_instance_id(),
             request_id: "start-show".into(),
-            command: UserCommand::StartShow {
+            frontend_session_id: None,
+            client_sequence: None,
+            command: UserCommand::StartShowSelected {
                 material_id: pdf_id.clone(),
                 targets: vec![ShowTarget {
                     agent_id: "api-agent".into(),
@@ -713,7 +843,7 @@ fn run_in(dir: &Path) -> Result<String, String> {
     submit_simple(
         &api,
         "start-rejected",
-        UserCommand::StartShow {
+        UserCommand::StartShowSelected {
             material_id: pdf_id.clone(),
             targets: vec![ShowTarget {
                 agent_id: "missing-agent".into(),
@@ -790,6 +920,283 @@ fn run_in(dir: &Path) -> Result<String, String> {
         .and_then(|show| show.platform_error.clone());
     require(status_before == status_after, "stale effect изменил terminal state")?;
     check(&mut checks, "24_stale_effect_result")?;
+
+    // P0 participation: все подключённые Agent с show_enabled входят в
+    // автоматический Start plan; ручное отключение не затрагивает соединение,
+    // другие устройства, RestoreAll и смену материала.
+    {
+        let mut second = probe_online_agent("api-agent-2", "API Agent 2");
+        second.session_id = u64::MAX - 1;
+        fleet_tx
+            .send(FleetEvent::AgentUpsert(second))
+            .map_err(|error| error.to_string())?;
+        api.handle.fleet_wake().wake();
+        require(
+            wait_until(Duration::from_secs(2), || {
+                api.handle
+                    .snapshot()
+                    .fleet
+                    .registry
+                    .get("api-agent-2")
+                    .is_some_and(|agent| agent.state == AgentConnectionState::Online)
+            }),
+            "второй Agent не появился в registry",
+        )?;
+        ensure_probe_readiness(&api, &pdf_id, &["api-agent", "api-agent-2"])?;
+        submit_simple(&api, "close-for-auto", UserCommand::CloseShow)?;
+        wait_receipt(&api, "close-for-auto", CommandStatus::Accepted)?;
+        wait_until(Duration::from_secs(2), || {
+            api.snapshot().active_show.is_none()
+        });
+        ensure_probe_readiness(&api, &pdf_id, &["api-agent", "api-agent-2"])?;
+        submit_simple(
+            &api,
+            "auto-start",
+            UserCommand::StartShow {
+                material_id: pdf_id.clone(),
+            },
+        )?;
+        wait_receipt(&api, "auto-start", CommandStatus::Accepted)?;
+        require(
+            wait_until(Duration::from_secs(2), || {
+                api.snapshot()
+                    .active_show
+                    .as_ref()
+                    .is_some_and(|show| {
+                        show.participants.contains_key("api-agent")
+                            && show.participants.contains_key("api-agent-2")
+                    })
+            }),
+            "StartShow без targets не включил всех подключённых Agent",
+        )?;
+        let snapshot = api.snapshot();
+        require(
+            snapshot
+                .participation
+                .agents
+                .iter()
+                .filter(|agent| agent.show_enabled)
+                .count()
+                >= 2,
+            "show_enabled default не true для подключённых Agent",
+        )?;
+        check(&mut checks, "32_auto_start_all_enabled_agents")?;
+
+        submit_simple(
+            &api,
+            "disable-second",
+            UserCommand::SetAgentShowEnabled {
+                agent_id: "api-agent-2".into(),
+                enabled: false,
+            },
+        )?;
+        wait_receipt(&api, "disable-second", CommandStatus::Accepted)?;
+        require(
+            wait_until(Duration::from_secs(2), || {
+                let snapshot = api.snapshot();
+                snapshot
+                    .participation
+                    .agents
+                    .iter()
+                    .find(|agent| agent.agent_id == "api-agent-2")
+                    .is_some_and(|agent| !agent.show_enabled && !agent.participating)
+                    && snapshot.active_show.as_ref().is_some_and(|show| {
+                        show.participants.contains_key("api-agent")
+                            && !show.participants.contains_key("api-agent-2")
+                    })
+            }),
+            "ручное отключение не исключило только выбранный Agent",
+        )?;
+        submit_simple(&api, "next-after-disable", UserCommand::Next)?;
+        wait_receipt(&api, "next-after-disable", CommandStatus::Accepted)?;
+        submit_simple(&api, "restore-after-disable", UserCommand::RestoreAll)?;
+        wait_receipt(&api, "restore-after-disable", CommandStatus::Accepted)?;
+        std::thread::sleep(Duration::from_millis(80));
+        require(
+            api.snapshot()
+                .active_show
+                .as_ref()
+                .is_some_and(|show| !show.participants.contains_key("api-agent-2")),
+            "RestoreAll вернул вручную исключённый Agent",
+        )?;
+        check(&mut checks, "33_disable_isolated_and_restore_all_keeps_exclusion")?;
+
+        submit_simple(
+            &api,
+            "enable-second",
+            UserCommand::SetAgentShowEnabled {
+                agent_id: "api-agent-2".into(),
+                enabled: true,
+            },
+        )?;
+        wait_receipt(&api, "enable-second", CommandStatus::Accepted)?;
+        require(
+            wait_until(Duration::from_secs(2), || {
+                api.snapshot().active_show.as_ref().is_some_and(|show| {
+                    show.participants.contains_key("api-agent-2")
+                })
+            }),
+            "повторное включение не вернуло Agent в активный показ",
+        )?;
+        check(&mut checks, "34_enable_restores_participant")?;
+
+        submit_simple(
+            &api,
+            "disable-before-switch",
+            UserCommand::SetAgentShowEnabled {
+                agent_id: "api-agent-2".into(),
+                enabled: false,
+            },
+        )?;
+        wait_receipt(&api, "disable-before-switch", CommandStatus::Accepted)?;
+        // Agent #1 из раннего сценария объявлял только PDF capability; для
+        // image auto-start обновляем его capability тем же AgentId/session.
+        let mut first = probe_online_agent("api-agent", "API Agent");
+        first.session_id = u64::MAX;
+        fleet_tx
+            .send(FleetEvent::AgentUpsert(first))
+            .map_err(|error| error.to_string())?;
+        api.handle.fleet_wake().wake();
+        require(
+            wait_until(Duration::from_secs(2), || {
+                api.handle.snapshot().fleet.registry.get("api-agent")
+                    .is_some_and(|agent| agent.capabilities.image)
+            }),
+            "image capability не появилась в registry",
+        )?;
+        ensure_probe_readiness(&api, &image_id, &["api-agent", "api-agent-2"])?;
+        submit_simple(
+            &api,
+            "auto-start-image",
+            UserCommand::StartShow {
+                material_id: image_id.clone(),
+            },
+        )?;
+        wait_receipt(&api, "auto-start-image", CommandStatus::Accepted)?;
+        require(
+            wait_until(Duration::from_secs(2), || {
+                let snapshot = api.snapshot();
+                snapshot.active_show.as_ref().is_some_and(|show| {
+                    show.material_id == Some(image_id.clone())
+                        && show.participants.contains_key("api-agent")
+                        && !show.participants.contains_key("api-agent-2")
+                })
+            }),
+            "смена материала сбросила ручное исключение",
+        )?;
+        check(&mut checks, "35_material_switch_keeps_exclusion")?;
+
+        // Новый авторизованный Agent с show_enabled подключается к активному
+        // auto-показу через существующий recovery route.
+        let mut third = probe_online_agent("api-agent-3", "API Agent 3");
+        third.session_id = u64::MAX - 2;
+        fleet_tx
+            .send(FleetEvent::AgentUpsert(third))
+            .map_err(|error| error.to_string())?;
+        api.handle.fleet_wake().wake();
+        require(
+            wait_until(Duration::from_secs(2), || {
+                api.handle
+                    .snapshot()
+                    .fleet
+                    .registry
+                    .get("api-agent-3")
+                    .is_some_and(|agent| agent.state == AgentConnectionState::Online)
+            }),
+            "третий Agent не появился в registry",
+        )?;
+        update_probe_readiness(&api, &image_id, &["api-agent", "api-agent-2", "api-agent-3"])?;
+        require(
+            wait_until(Duration::from_secs(2), || {
+                api.snapshot().active_show.as_ref().is_some_and(|show| {
+                    show.participants.contains_key("api-agent-3")
+                })
+            }),
+            "новый Agent не присоединился к активному auto-показу",
+        )?;
+        check(&mut checks, "36_late_enabled_agent_joins_active_show")?;
+
+        // Все Agent вручную отключены: StartShow должен использовать
+        // standalone playback, а не создавать пустую сетевую группу.
+        submit_simple(
+            &api,
+            "disable-all",
+            UserCommand::SetAllAgentsShowEnabled { enabled: false },
+        )?;
+        wait_receipt(&api, "disable-all", CommandStatus::Accepted)?;
+        require(
+            api.snapshot()
+                .participation
+                .agents
+                .iter()
+                .all(|agent| !agent.show_enabled),
+            "SetAllAgentsShowEnabled не отключил все экраны",
+        )?;
+        submit_simple(&api, "finish-for-local", UserCommand::ForceFinish)?;
+        wait_receipt(&api, "finish-for-local", CommandStatus::Accepted)?;
+        submit_simple(
+            &api,
+            "local-reset-off",
+            UserCommand::SetLocalPlaybackEnabled { enabled: false },
+        )?;
+        wait_receipt(&api, "local-reset-off", CommandStatus::Accepted)?;
+        wait_playback_idle(&api, &mut effects)?;
+        submit_simple(
+            &api,
+            "local-reset-on",
+            UserCommand::SetLocalPlaybackEnabled { enabled: true },
+        )?;
+        wait_receipt(&api, "local-reset-on", CommandStatus::Accepted)?;
+        submit_simple(
+            &api,
+            "start-all-disabled",
+            UserCommand::StartShow {
+                material_id: image_id.clone(),
+            },
+        )?;
+        wait_receipt(&api, "start-all-disabled", CommandStatus::Accepted)?;
+        let playback = api.snapshot().playback;
+        require(
+            playback.standalone,
+            format!("StartShow со всеми отключёнными Agent не перешёл в local: {playback:?}"),
+        )?;
+        submit_simple(&api, "close-all-disabled", UserCommand::CloseShow)?;
+        wait_receipt(&api, "close-all-disabled", CommandStatus::Accepted)?;
+        wait_playback_idle(&api, &mut effects)?;
+        check(&mut checks, "38_all_agents_disabled_uses_local")?;
+
+        // Неизвестный AgentId не создаёт постоянную policy entry и отклоняется
+        // по авторитетному registry/активной истории.
+        submit_simple(
+            &api,
+            "unknown-agent",
+            UserCommand::SetAgentShowEnabled {
+                agent_id: "forged-agent".into(),
+                enabled: false,
+            },
+        )?;
+        let unknown = wait_receipt(&api, "unknown-agent", CommandStatus::Rejected)?;
+        require(
+            unknown.error.is_some(),
+            "неизвестный AgentId отклонён без error",
+        )?;
+        let participation = api.snapshot().participation;
+        require(
+            !participation
+                .disabled_agent_ids
+                .iter()
+                .any(|id| id == "forged-agent"),
+            "неизвестный AgentId попал в disabled policy",
+        )?;
+        require(
+            !participation
+                .agents
+                .iter()
+                .any(|agent| agent.agent_id == "forged-agent"),
+            "неизвестный AgentId попал в participation snapshot",
+        )?;
+        check(&mut checks, "39_unknown_agent_not_persisted")?;
+    }
 
     // 26: secret input не раскрывается в Debug, snapshot или duplicate history.
     let marker = "api-probe-secret-never-log";
@@ -873,6 +1280,23 @@ fn run_in(dir: &Path) -> Result<String, String> {
     }
     check(&mut checks, "27_frontend_internal_commands_denied")?;
 
+    // Перед проверкой shutdown освобождаем локальный playback/Show lifecycle:
+    // неподтверждённое освобождение не должно маскироваться, но и не должно
+    // создаваться искусственно активным probe-показом.
+    submit_simple(&api, "close-before-shutdown", UserCommand::CloseShow)?;
+    let _ = wait_receipt(&api, "close-before-shutdown", CommandStatus::Accepted);
+    for _ in 0..100 {
+        effects.pump(32);
+        let snapshot = api.snapshot();
+        if snapshot.playback.phase == crate::snapshots::PlaybackPhaseDto::Idle
+            && snapshot.playback.pending_operations == 0
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    effects.pump(32);
+
     // 28: Stop request отделён от confirmed stopped и ShutdownReport.
     let stale_request = accepted.clone();
     presentator_application::probe::set_probe_audio_apply_delay(200);
@@ -920,6 +1344,8 @@ fn run_in(dir: &Path) -> Result<String, String> {
         api_version: APPLICATION_API_VERSION,
         runtime_instance_id: old_instance.clone(),
         request_id: "stale-after-restart".into(),
+        frontend_session_id: None,
+        client_sequence: None,
         command: UserCommand::Next,
     });
     require(
@@ -972,6 +1398,100 @@ fn run_in(dir: &Path) -> Result<String, String> {
         reconnected_snapshot.metrics.event_gaps,
         if cfg!(debug_assertions) { "checked" } else { "debug_only" }
     ))
+}
+
+fn wait_playback_idle(
+    api: &ApplicationApi,
+    effects: &mut TrustedEffectDispatcher,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        effects.pump(32);
+        if api.snapshot().playback.phase == crate::snapshots::PlaybackPhaseDto::Idle {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!(
+        "local playback не подтвердил Idle: {:?}",
+        api.snapshot().playback
+    ))
+}
+
+fn probe_online_agent(agent_id: &str, name: &str) -> AgentRecord {
+    let mut agent = AgentRecord::new(agent_id, name);
+    agent.state = AgentConnectionState::Online;
+    agent.capabilities.remote_show = true;
+    agent.capabilities.file_transfer = true;
+    agent.capabilities.pdf = true;
+    agent.capabilities.image = true;
+    agent.capabilities.remote_show_materials =
+        vec![MaterialKind::Pdf, MaterialKind::Image];
+    agent.capabilities.slide_sync = true;
+    agent
+}
+
+fn ensure_probe_readiness(
+    api: &ApplicationApi,
+    material_id: &JsId,
+    agents: &[&str],
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        update_probe_readiness(api, material_id, agents)?;
+        if wait_until(Duration::from_millis(400), || {
+            let snapshot = api.handle.snapshot();
+            snapshot.materials.get(material_id.to_u64()).is_some_and(|material| {
+                agents.iter().all(|agent| material.agent_ready(agent))
+            })
+        }) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "probe readiness не применилась для {material_id:?} / {agents:?}"
+            ));
+        }
+    }
+}
+
+fn update_probe_readiness(
+    api: &ApplicationApi,
+    material_id: &JsId,
+    agents: &[&str],
+) -> Result<(), String> {
+    let generation = api
+        .handle
+        .snapshot()
+        .materials
+        .get(material_id.to_u64())
+        .map(|material| material.hash_generation)
+        .ok_or_else(|| "probe material generation отсутствует".to_string())?;
+    let readiness = agents
+        .iter()
+        .map(|agent_id| {
+            (
+                (*agent_id).to_string(),
+                presentator_application::material_snapshot::AgentReadiness {
+                    ready: true,
+                    online: true,
+                    known: true,
+                    recheck: false,
+                    error: None,
+                },
+            )
+        })
+        .collect();
+    api.handle
+        .try_submit_material_result(AppCommand::Material(
+            MaterialCommand::UpdateAgentReadiness {
+                id: material_id.to_u64(),
+                generation,
+                agents: readiness,
+            },
+        ))
+        .map(|_| ())
+        .map_err(|(error, _)| format!("probe readiness: {}", error.message))
 }
 
 fn check(checks: &mut Vec<&'static str>, name: &'static str) -> Result<(), String> {
@@ -1032,6 +1552,8 @@ fn submit_simple(
             api_version: APPLICATION_API_VERSION,
             runtime_instance_id: api.runtime_instance_id(),
             request_id: request_id.to_string(),
+            frontend_session_id: None,
+            client_sequence: None,
             command,
         })
         .map_err(|error| error.to_string())?;

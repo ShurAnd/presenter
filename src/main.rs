@@ -36,7 +36,7 @@ mod vinteo;
 #[cfg(test)]
 mod test_support;
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     bootstrap::run()
 }
 

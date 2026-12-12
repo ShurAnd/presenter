@@ -1,0 +1,26 @@
+{
+  "name": "presentator-controller-diagnostics",
+  "private": true,
+  "version": "3.2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 1420",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && vite build",
+    "selftest:store": "vite build --ssr scripts/store-selftest.ts --outDir .selftest --emptyOutDir && node .selftest/store-selftest.js",
+    "selftest:preview": "vite build --ssr scripts/preview-selftest.ts --outDir .selftest-preview --emptyOutDir && node .selftest-preview/preview-selftest.js",
+    "preview": "vite preview --port 1421"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  }
+}

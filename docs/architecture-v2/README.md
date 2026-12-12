@@ -7,6 +7,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## Пакет №11 · 12 декабря 2026
+
+[Операторский React GUI](33_REACT_OPERATOR_GUI.md) доступен через
+`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
+ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
+запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+
 ## Состояние пакетов
 
 - **Пакет №1 — завершён и принят.** Созданы аудит текущей архитектуры,
@@ -69,6 +76,32 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
   Команды/identities/subscriptions/snapshots/resources и trusted boundaries реально
   используются; Debug API probe 29/29, Release 28/28, остальные checks/probes PASS.
   Полный handoff №10 — [31_APPLICATION_API.md](31_APPLICATION_API.md).
+- **Пакет №10 — технически завершён в проверенном объёме.** Production Tauri 2
+  Controller использует единственный Application Runtime/API; Agent остаётся egui,
+  legacy fallback и один EXE сохранены. Введена авторитетная политика show_enabled,
+  автоматический Start plan и точечное disable/enable.
+- **Пакет №10.1 — технически завершён в проверенном объёме.** Windows execution host
+  подключён: StageHost исполняет локальные PPTX/PDF/image/video effects, PreviewHost
+  использует существующие preview/thumbnail/Raster components и готовит новый PPTX
+  без кэша. StartShow без Agent использует standalone playback; participation snapshot
+  разделяет pending/confirmed/unconfirmed. OfflineHost исполняет offline export и
+  WaitingForRaster через существующий ZIP worker. Debug API probe — 39, Release — 37;
+  физическая приёмка PENDING. Документы:
+  [32_TAURI_PRODUCTION_SHELL.md](32_TAURI_PRODUCTION_SHELL.md),
+  [32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md](32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md).
+- **Пакет №10.1.1 — технически завершён в проверенном объёме.** Стабилизированы
+  фактическое закрытие PDF/Image, PPTX/PDF target/observed, visibility PowerPoint,
+  generation-identity видео и подтверждение видеокоманд, terminal results/Ledger,
+  видеотелеметрия Application API и SnapshotStore/frontend lifecycle. Debug API
+  probe — 39, Release — 37; физическая приёмка PENDING. Отчёт:
+  [32B_TAURI_EXECUTION_HOST_STABILIZATION.md](32B_TAURI_EXECUTION_HOST_STABILIZATION.md).
+- **Пакет №10.1.2 — технически завершён в проверенном объёме.** Production Tauri
+  использует `custom-protocol` и встроенный frontend, Release работает без
+  Vite/Node; `--tauri-production-probe` подтверждает React mount/Snapshot/IPC.
+  Стабилизированы поздний видео Closed, preview resource lifecycle, PowerPoint
+  HWND Close probe и SnapshotStore re-subscribe. Физическая приёмка PENDING.
+  Отчёт:
+  [32C_TAURI_PRODUCTION_READINESS.md](32C_TAURI_PRODUCTION_READINESS.md).
 
 Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
@@ -167,4 +200,19 @@ OOXML и очистки находятся в документе 15. Стары�
 - [31_APPLICATION_API.md](31_APPLICATION_API.md) — стабильный Application API v1,
   frontend/trusted/internal boundaries, diagnostics и handoff №10; машинный контракт —
   [31_APPLICATION_API_CONTRACT.json](31_APPLICATION_API_CONTRACT.json).
-- Пакет №10, Tauri/React и production OOXML не начаты; требуется отдельное задание.
+- [32_TAURI_PRODUCTION_SHELL.md](32_TAURI_PRODUCTION_SHELL.md) — пакеты №10/№10.1,
+  Tauri 2 Controller shell, IPC/events/resources, Windows execution host,
+  автоматическое участие Agent, физический checklist и handoff №11.
+- [32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md](32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md) —
+  детальная архитектура StageHost/PreviewHost/EffectHost, thread ownership,
+  preview/thumbnail/Raster pipeline, карта workflows, TypeScript foundation и
+  handoff для React GUI №11.
+- [32B_TAURI_EXECUTION_HOST_STABILIZATION.md](32B_TAURI_EXECUTION_HOST_STABILIZATION.md) —
+  стабилизация №10.1.1: фактическое закрытие PDF/Image, target/observed PPTX/PDF,
+  visibility PowerPoint, video identity/telemetry, terminal results/Ledger и
+  SnapshotStore lifecycle.
+- [32C_TAURI_PRODUCTION_READINESS.md](32C_TAURI_PRODUCTION_READINESS.md) —
+  production readiness №10.1.2: custom protocol без Vite, React readiness probe,
+  поздний видео Closed, preview lifecycle, PowerPoint HWND Close probe и
+  SnapshotStore recovery.
+- Пакет №11 (финальный React GUI) и production OOXML не начаты; требуется отдельное задание.

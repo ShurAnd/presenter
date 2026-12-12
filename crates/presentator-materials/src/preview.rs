@@ -189,6 +189,18 @@ impl PreviewKey {
     }
 }
 
+/// Детерминированный путь cache-файла без открытия/сканирования кэша.
+/// Используется trusted resource adapter для выдачи уже подготовленного
+/// preview/thumbnail по проверенной identity.
+pub fn cache_path_for(root: &std::path::Path, key: &PreviewKey) -> PathBuf {
+    let bucket = &key.sha256[..2.min(key.sha256.len())];
+    root.join(CACHE_VERSION_DIR).join(bucket).join(format!(
+        "{}.{}",
+        key.cache_stem(),
+        key.format.extension()
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RasterImageMetadata {
     pub sha256: String,
@@ -471,12 +483,7 @@ impl PreviewCache {
     }
 
     pub fn path(&self, key: &PreviewKey) -> PathBuf {
-        let bucket = &key.sha256[..2.min(key.sha256.len())];
-        self.root.join(CACHE_VERSION_DIR).join(bucket).join(format!(
-            "{}.{}",
-            key.cache_stem(),
-            key.format.extension()
-        ))
+        cache_path_for(&self.root, key)
     }
 
     /// Создать каталог и вернуть итоговый путь. Мост сам пишет временный

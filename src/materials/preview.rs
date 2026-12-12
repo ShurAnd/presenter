@@ -221,6 +221,13 @@ impl PreviewEngine {
         &self.cache
     }
 
+    /// Host adapter access for direct thumbnail/manifest preparation. The
+    /// application still owns target/priority decisions; this only updates the
+    /// existing disk cache accounting.
+    pub fn cache_mut(&mut self) -> &mut PreviewCache {
+        &mut self.cache
+    }
+
     pub fn material(&self) -> Option<&PreviewMaterial> {
         self.material.as_ref()
     }

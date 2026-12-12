@@ -467,3 +467,89 @@ Network protocol, пользовательские форматы, движки,
   материалы и unchanged vendored OOXML не включаются.
 
 Push, merge и tag не выполнялись. Пакет остановлен для внешнего ревью.
+
+## 16. Пакет №10 — изменения API (2026-12-11)
+
+- `StartShow { material_id }` — основной автоматический запуск: Runtime сам формирует
+  участников из registry + show_enabled + readiness. `StartShowSelected` сохранён для
+  legacy/scoped workflows.
+- Добавлены `SetAgentShowEnabled { agent_id, enabled }` и
+  `SetAllAgentsShowEnabled { enabled }`.
+- Snapshot содержит `participation`: connected/authorized/ready/show_enabled/participating/
+  showing/pending_change/pending/phase/display_mode/current_position/current_slide/
+  playback_state/position_seconds/muted/error/restore_available.
+- `CommandRequest`/`SecretCommandRequest` принимают optional `frontend_session_id` и
+  `client_sequence`; Tauri client всегда передаёт оба. Sequence монотонна в пределах
+  session и защищает от replay после вытеснения request history/tombstones. Exactly-once
+  между перезапусками процесса не обещается.
+- `TrustedEffectDispatcher::pump` забирает effects по одному и не теряет уже извлечённый
+  effect при Busy terminal result; pending backlog bounded.
+- `LifecycleStatusDto` разделяет `confirmed_stopped` (thread завершён),
+  `shutdown_confirmed` (ресурсы подтверждены) и `unconfirmed`; `ShutdownDto` содержит
+  `resources_confirmed` и `unconfirmed_reasons`. `ApplicationRuntimeOwner` не запускает
+  новый Runtime поверх Unconfirmed ресурсов.
+- Добавлен `ThumbnailResourceRequest`/`ThumbnailResource`; preview/thumbnail bytes
+  передаются raw Tauri response, не base64.
+- Машинный contract обновлён: `31_APPLICATION_API_CONTRACT.json`.
+- Подробный handoff shell: `32_TAURI_PRODUCTION_SHELL.md`.
+
+## 17. Пакет №10.1 — изменения API и исполнения (2026-12-12)
+
+- `StartShow { material_id }` при отсутствии удалённых участников (нет Agent, все
+  вручную отключены, Fleet не запущен) использует существующий standalone
+  `PlaybackRuntime`, если локальный playback разрешён. Пустая сетевая группа не
+  создаётся. `CloseShow`/`ForceFinish` без активной группы закрывают локальный
+  playback через `CloseCurrent`.
+- `PlaybackDto` содержит `local_playback_enabled`; для standalone playback
+  публикуются engine/generation/desired/observed без фейкового group participant.
+- `ParticipationAgentDto` дополнен `close_pending`, `close_confirmed`,
+  `close_unconfirmed`, `actual_state_known`. `current_slide` — только observed
+  позиция; target slide не выдаётся за подтверждённый.
+- `ParticipationService` не хранит избыточный `explicit_enabled`, ограничивает все
+  map по памяти и отклоняет неизвестный AgentId по registry/активной группе/retired
+  истории. `SetAllAgentsShowEnabled` идемпотентен.
+- Windows execution host — desktop composition (`src/ui/tauri/stage.rs`,
+  `preview_host.rs`), не часть `presentator-api`. API остаётся transport-neutral:
+  effects/results/observations не сериализуются в WebView.
+- Preview/thumbnail resource requests сохраняют identity/generation/SHA/page и
+  size limit; bytes идут raw response. Новый PPTX без кэша получает миниатюры и
+  large preview через существующий COM export.
+- Raster Open в recovery ожидает фактическую готовность PNG через существующий
+  SyncSnapshot; второй Raster pipeline не создан.
+- TypeScript foundation: полные DTO и единый client в `frontend/src/types.ts` и
+  `frontend/src/api.ts`, `SnapshotStore` в `frontend/src/store.ts`.
+- `--tauri-executor-probe` проверяет реальные production executors image/PDF/video/
+  PPTX/Raster. Это не WebView interaction и не физическая приёмка.
+- Фактические diagnostics текущего пакета: Debug API probe — 39 scenarios,
+  Release — 37 (startup failure — Debug-only). Машинный contract обновлён.
+- Подробный handoff: `32_TAURI_PRODUCTION_SHELL.md` и
+  `32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`.
+
+## 18. Пакет №10.1.1 — стабилизация execution host (2026-12-12)
+
+- `PlaybackDto` дополнен `video: VideoTelemetryDto | null`:
+  `position_seconds`, `duration_seconds`, `playing`, `stopped`, `muted`,
+  `seek_available`. Данные приходят из фактических
+  `LocalEngineObservation`/`VideoEvent` production StageHost, а не из последнего
+  запрошенного Seek. Периодическая публикация ограничена 250 мс, важные смены
+  состояния публикуются немедленно.
+- Видео события теперь связаны с generation ресурса на платформенном канале;
+  поздние Ready/Pos/Error/Closed предыдущего видео не меняют текущий lease.
+  `LocalVideoControl` проходит ту же identity/generation проверку, что и Fleet
+  `VideoControl`. Seek подтверждается наблюдаемой позицией с допуском 1.0 с.
+- PPTX/PDF target slide больше не публикуется как observed. PPTX observed slide
+  берётся из COM Click/Telemetry, PDF — из фактически отрисованной страницы.
+  Целевой переход выполняется существующими `goto_checked`/`goto_click_checked`;
+  без подтверждения Open завершается Unconfirmed/Failed, а не Completed.
+- PPTX visibility запрашивается через существующий `operator_visibility` и
+  подтверждается `VisibilityConfirmed`; Ready сам по себе больше не подтверждает
+  ни Open, ни видимость.
+- PDF/Image Close скрывает GDI-окно и очищает кадр до/во время подтверждённого
+  освобождения; повторный Close классифицируется через
+  `EngineResourceLedger`.
+- `PlatformEffect` Open/Close terminal results очищают pending state; deadline
+  после успешного Open не порождает повторный terminal result.
+- `SnapshotStore` — единый источник snapshot для диагностического App:
+  идемпотентные start/stop, защита от поздних snapshot, EventGap retry/backoff,
+  освобождение Blob URL. Добавлен `npm run selftest:store`.
+- Подробный отчёт: `32B_TAURI_EXECUTION_HOST_STABILIZATION.md`.

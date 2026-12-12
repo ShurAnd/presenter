@@ -18,7 +18,12 @@ pub struct LifecycleStatusDto {
     pub runtime_instance_id: Option<RuntimeInstanceId>,
     pub lifecycle: RuntimeLifecycleDto,
     pub stop_requested: bool,
+    /// Runtime thread завершён. Не равно подтверждённому освобождению ресурсов.
     pub confirmed_stopped: bool,
+    /// Все доступные подтверждения остановки и освобождения ресурсов получены.
+    pub shutdown_confirmed: bool,
+    /// Либо runtime thread ещё не завершён, либо ShutdownReport содержит
+    /// неподтверждённые платформенные ресурсы.
     pub unconfirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown: Option<ShutdownDto>,
@@ -29,22 +34,33 @@ impl ApplicationApi {
         let snapshot = self.snapshot();
         let done = self.handle.done_flag().load(Ordering::SeqCst);
         let stop_requested = self.handle.shutdown_requested();
+        let resources_confirmed = snapshot
+            .shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.resources_confirmed);
         let lifecycle = if self.handle.startup_failed().is_some() {
             RuntimeLifecycleDto::StartupFailed
         } else if done {
-            RuntimeLifecycleDto::Stopped
+            if resources_confirmed {
+                RuntimeLifecycleDto::Stopped
+            } else {
+                RuntimeLifecycleDto::Unconfirmed
+            }
         } else if stop_requested || snapshot.lifecycle == RuntimeLifecycleDto::ShuttingDown {
             RuntimeLifecycleDto::ShuttingDown
         } else {
             RuntimeLifecycleDto::Running
         };
+        let shutdown_confirmed = done && resources_confirmed;
         LifecycleStatusDto {
             api_version: APPLICATION_API_VERSION,
             runtime_instance_id: Some(self.runtime_instance_id()),
             lifecycle,
             stop_requested,
             confirmed_stopped: done,
-            unconfirmed: stop_requested && !done,
+            shutdown_confirmed,
+            unconfirmed: !shutdown_confirmed
+                && (stop_requested || done || lifecycle == RuntimeLifecycleDto::Unconfirmed),
             shutdown: snapshot.shutdown,
         }
     }
@@ -88,6 +104,18 @@ impl ApplicationRuntimeOwner {
         adapter: Arc<dyn UserWorkflowAdapter>,
         start: impl FnOnce() -> ApplicationHandle,
     ) -> ApiResult<Arc<ApplicationApi>> {
+        self.start_with_handle(adapter, Arc::new(start()))
+    }
+
+    /// Composition заранее создаёт единственный ApplicationHandle, чтобы
+    /// trusted adapters (Fleet/recovery/preview) могли использовать тот же
+    /// Runtime, не создавая второй экземпляр. API и composition владеют одним
+    /// Arc handle; это не второй Runtime.
+    pub fn start_with_handle(
+        &self,
+        adapter: Arc<dyn UserWorkflowAdapter>,
+        handle: Arc<ApplicationHandle>,
+    ) -> ApiResult<Arc<ApplicationApi>> {
         let mut state = match self.state.try_lock() {
             Ok(state) => state,
             Err(TryLockError::WouldBlock) => {
@@ -100,6 +128,19 @@ impl ApplicationRuntimeOwner {
         }
         if let Some(existing) = &state.api {
             let status = existing.lifecycle_status();
+            if status.unconfirmed && status.lifecycle != RuntimeLifecycleDto::Stopped {
+                let reasons = status
+                    .shutdown
+                    .as_ref()
+                    .map(|shutdown| shutdown.unconfirmed_reasons.join(","))
+                    .unwrap_or_else(|| "runtime thread не завершён".into());
+                return Err(ApiError::new(
+                    crate::ApiErrorCode::Unconfirmed,
+                    format!(
+                        "прежний Application Runtime содержит неподтверждённые ресурсы ({reasons}); новый Runtime не создаётся"
+                    ),
+                ));
+            }
             match status.lifecycle {
                 RuntimeLifecycleDto::Running => return Ok(existing.clone()),
                 RuntimeLifecycleDto::Starting | RuntimeLifecycleDto::ShuttingDown => {
@@ -119,8 +160,7 @@ impl ApplicationRuntimeOwner {
             }
         }
         state.starting = true;
-        let handle = start();
-        let api = Arc::new(ApplicationApi::new(Arc::new(handle), adapter));
+        let api = Arc::new(ApplicationApi::new(handle, adapter));
         state.api = Some(api.clone());
         state.starting = false;
         Ok(api)
@@ -138,6 +178,7 @@ impl ApplicationRuntimeOwner {
                 lifecycle: RuntimeLifecycleDto::Starting,
                 stop_requested: false,
                 confirmed_stopped: false,
+                shutdown_confirmed: false,
                 unconfirmed: false,
                 shutdown: None,
             };
@@ -149,6 +190,7 @@ impl ApplicationRuntimeOwner {
                 lifecycle: RuntimeLifecycleDto::Stopped,
                 stop_requested: false,
                 confirmed_stopped: false,
+                shutdown_confirmed: true,
                 unconfirmed: false,
                 shutdown: None,
             },

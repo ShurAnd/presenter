@@ -87,6 +87,9 @@ pub struct ApplicationSnapshot {
     pub fleet: FleetSnapshot,
     pub recovery: RecoveryView,
     pub show: ShowSnapshot,
+    /// Авторитетная политика участия Agent в показе (show_enabled) и
+    /// незавершённые изменения. Не второй AgentRegistry.
+    pub participation: super::participation::ParticipationSnapshot,
     pub audio: super::audio::AudioSnapshot,
     /// Application-owned preview target/selection/thumbnail plan.
     pub preview: super::preview::PreviewSnapshot,
@@ -122,6 +125,7 @@ impl ApplicationSnapshot {
             fleet,
             recovery,
             show: ShowSnapshot::default(),
+            participation: Default::default(),
             audio: Default::default(),
             preview: Default::default(),
             raster: Default::default(),

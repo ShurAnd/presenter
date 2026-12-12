@@ -1,0 +1,196 @@
+//! Versioned IPC allowlist. Frontend never receives AppCommand, observations,
+//! trusted effect results, raw recovery or AgentRegistry mutation.
+
+use std::sync::Arc;
+
+use presentator_api::{
+    ApiError, ApiErrorCode, ApiResult, ApplicationSnapshotDto, CancelCommandRequest,
+    CancellationReceipt, CommandReceipt, CommandRequest, CommandResultRequest, LifecycleStatusDto,
+    PreviewResourceRequest, SecretCommandRequest, ThumbnailResourceRequest,
+};
+use tauri::State;
+
+use super::composition::{ControllerState, FrontendReadyReport};
+use super::events::SubscriptionStart;
+use super::resources;
+
+type ManagedState<'a> = State<'a, Arc<ControllerState>>;
+
+#[tauri::command]
+pub fn api_version() -> u32 {
+    presentator_api::APPLICATION_API_VERSION
+}
+
+/// Диагностическая отметка, что production JS bundle реально выполняется в
+/// WebView2. Не является подтверждением React mount; для него есть
+/// `frontend_ready`.
+#[tauri::command]
+pub fn frontend_boot() -> u32 {
+    presentator_diagnostics::jlog!("[TauriFrontend] BOOT script executed");
+    presentator_api::APPLICATION_API_VERSION
+}
+
+/// React подтверждает фактический mount и первый успешный snapshot.
+#[tauri::command(rename_all = "camelCase")]
+pub fn frontend_ready(
+    state: ManagedState<'_>,
+    report: FrontendReadyReport,
+) -> Result<(), ApiError> {
+    state.mark_frontend_ready(report)
+}
+
+#[tauri::command]
+pub fn lifecycle_status(state: ManagedState<'_>) -> LifecycleStatusDto {
+    state.api.lifecycle_status()
+}
+
+#[tauri::command]
+pub fn initial_snapshot(state: ManagedState<'_>) -> ApplicationSnapshotDto {
+    state.api.snapshot()
+}
+
+#[tauri::command]
+pub fn snapshot(state: ManagedState<'_>) -> ApplicationSnapshotDto {
+    state.api.snapshot()
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn snapshot_and_subscribe(
+    state: ManagedState<'_>,
+    capacity: usize,
+) -> ApiResult<SubscriptionStart> {
+    state.events.subscribe(&state.api, capacity)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn poll_events(
+    state: ManagedState<'_>,
+    subscription_id: String,
+    limit: usize,
+) -> ApiResult<presentator_api::EventBatch> {
+    state.events.poll(&subscription_id, limit)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn unsubscribe_events(state: ManagedState<'_>, subscription_id: String) -> bool {
+    state.events.unsubscribe(&subscription_id)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn submit_command(
+    state: ManagedState<'_>,
+    request: CommandRequest,
+) -> Result<CommandReceipt, ApiError> {
+    let api = state.api.clone();
+    tauri::async_runtime::spawn_blocking(move || api.submit(request))
+        .await
+        .map_err(join_error)?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn submit_secret_command(
+    state: ManagedState<'_>,
+    request: SecretCommandRequest,
+) -> Result<CommandReceipt, ApiError> {
+    let api = state.api.clone();
+    tauri::async_runtime::spawn_blocking(move || api.submit_secret(request))
+        .await
+        .map_err(join_error)?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn command_result(
+    state: ManagedState<'_>,
+    request: CommandResultRequest,
+) -> ApiResult<CommandReceipt> {
+    state.api.command_result(request)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn cancel_command(
+    state: ManagedState<'_>,
+    request: CancelCommandRequest,
+) -> ApiResult<CancellationReceipt> {
+    state.api.cancel(request)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn preview_resource_bytes(
+    state: ManagedState<'_>,
+    request: PreviewResourceRequest,
+) -> Result<tauri::ipc::Response, ApiError> {
+    let api = state.api.clone();
+    tauri::async_runtime::spawn_blocking(move || resources::preview_bytes(&api, request))
+        .await
+        .map_err(join_error)?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn thumbnail_resource_bytes(
+    state: ManagedState<'_>,
+    request: ThumbnailResourceRequest,
+) -> Result<tauri::ipc::Response, ApiError> {
+    let api = state.api.clone();
+    tauri::async_runtime::spawn_blocking(move || resources::thumbnail_bytes(&api, request))
+        .await
+        .map_err(join_error)?
+}
+
+#[tauri::command]
+pub async fn pick_material_files(kind: Option<String>) -> Result<Vec<String>, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dialog = rfd::FileDialog::new();
+        let picker = match kind.as_deref() {
+            Some("audio") => dialog.add_filter("Аудио", &["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus"]),
+            Some("event") => return dialog.add_filter("Мероприятие", &["json"])
+                .pick_file().into_iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+            _ => dialog.add_filter(
+                "Материалы Presentator",
+                &[
+                    "pptx", "ppsx", "ppt", "pps", "pdf", "png", "jpg", "jpeg", "bmp", "gif",
+                    "webp", "mp4", "m4v", "mov", "wmv", "avi", "mkv", "mpg", "mpeg", "ts",
+                    "m2ts", "webm", "3gp",
+                ],
+            ),
+        };
+        picker.pick_files()
+            .map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(join_error)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn pick_save_path(default_name: String) -> Result<Option<String>, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .save_file()
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(join_error)
+}
+
+#[tauri::command]
+pub fn request_shutdown(
+    state: ManagedState<'_>,
+    app: tauri::AppHandle,
+) -> LifecycleStatusDto {
+    state.request_shutdown();
+    state.begin_exit(app);
+    state.api.lifecycle_status()
+}
+
+fn join_error(error: impl std::fmt::Display) -> ApiError {
+    ApiError::new(
+        ApiErrorCode::InternalError,
+        format!("IPC worker завершился: {error}"),
+    )
+}

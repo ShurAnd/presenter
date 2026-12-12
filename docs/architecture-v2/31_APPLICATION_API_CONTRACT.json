@@ -15,7 +15,19 @@
     "effects": 64,
     "command_history": 256,
     "request_history": 256,
-    "max_preview_resource_bytes": 16777216
+    "expired_request_tombstones": 256,
+    "frontend_session_capacity": 64,
+    "max_pending_results": 128,
+    "max_results_per_effect": 16,
+    "max_preview_resource_bytes": 16777216,
+    "max_thumbnail_resource_bytes": 16777216
+  },
+  "request_identity": {
+    "request_id": "1..128 ASCII [A-Za-z0-9-_.:]",
+    "frontend_session_id": "optional stable window/session id; 1..128 ASCII [A-Za-z0-9-_.:]",
+    "client_sequence": "optional canonical decimal u64 >= 1; required together with frontend_session_id",
+    "rule": "monotonic per identified frontend session; stale sequence is rejected even after request history and tombstones are evicted",
+    "exactly_once_across_process_restart": false
   },
   "commands": [
     "add_materials",
@@ -35,6 +47,9 @@
     "save_event_as",
     "close_event",
     "start_show",
+    "start_show_selected",
+    "set_agent_show_enabled",
+    "set_all_agents_show_enabled",
     "close_show",
     "force_finish",
     "next",
@@ -168,10 +183,44 @@
     "unknown_subscription",
     "resource_not_found"
   ],
+  "participation": {
+    "owner": "application runtime ParticipationService",
+    "default_show_enabled": true,
+    "manual_disable_survives_reconnect": true,
+    "manual_disable_survives_material_switch": true,
+    "manual_disable_survives_restore_all": true,
+    "persisted_across_process_restart": false,
+    "automatic_start_targets": "online authorized Agents with show_enabled and compatible readiness",
+    "late_agent_join": "existing show recovery route after readiness",
+    "start_without_remote_targets": "existing standalone PlaybackRuntime when local playback is enabled; no empty show group",
+    "statuses": ["connected", "authorized", "ready", "show_enabled", "participating", "showing", "close_pending", "close_confirmed", "close_unconfirmed", "actual_state_known", "pending", "error", "restore_available"]
+  },
+  "playback": {
+    "local_video_telemetry": ["position_seconds", "duration_seconds", "playing", "stopped", "muted", "seek_available"],
+    "telemetry_source": "LocalEngineObservation from production StageHost",
+    "position_is_requested_seek": false,
+    "periodic_publish_max_hz": 4,
+    "publish_on_state_change": true
+  },
+  "resources": {
+    "preview": {
+      "request": "PreviewResourceRequest",
+      "transport": "raw bytes; metadata identity is part of snapshot PreviewResourceRef"
+    },
+    "thumbnail": {
+      "request": "ThumbnailResourceRequest(material_id, material_sha256, page)",
+      "transport": "raw bytes; JSON metadata stays small",
+      "inactive_materials_supported": true
+    }
+  },
   "diagnostics": {
     "application_probe": "--application-probe",
     "application_api_probe": "--application-api-probe",
-    "debug_scenarios": 29,
-    "release_scenarios": 28
+    "tauri_shell_probe": "--tauri-shell-probe",
+    "tauri_executor_probe": "--tauri-executor-probe",
+    "frontend_snapshot_store_selftest": "npm run selftest:store",
+    "webview2_check": "--webview2-check",
+    "debug_scenarios": 39,
+    "release_scenarios": 37
   }
 }

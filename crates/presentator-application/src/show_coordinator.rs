@@ -2211,6 +2211,127 @@ impl ShowCoordinator {
         }
     }
 
+    /// Точечно исключить Agent из активного показа. Использует существующий
+    /// scoped Close/retired lifecycle: остальные участники, группа, show_id,
+    /// председатель и локальные ресурсы не затрагиваются. Поздний Shown/Open
+    /// этого Agent попадёт в retired и будет закрыт повторно, а не вернёт его в
+    /// active participants.
+    pub fn exclude_participant(&mut self, agent_id: &str) -> StartPlan {
+        let mut plan = StartPlan::default();
+        self.restore_operations.remove(agent_id);
+        let Some(active) = self.active.as_mut() else {
+            return plan;
+        };
+        if active.closing {
+            // Во время закрытия группы отдельный Close не требуется: решение
+            // политики применится к следующему показу.
+            return plan;
+        }
+        let material = active.material.clone();
+        let intent_seq = active.intent_seq;
+        let Some(mut participant) = active.participants.remove(agent_id) else {
+            return plan;
+        };
+        let open_in_flight = participant.recovery.as_ref().is_some_and(|recovery| {
+            recovery.phase == RecoveryPhase::Opening && recovery.operation_id.is_some()
+        });
+        participant.pending = None;
+        participant.inflight = None;
+        participant.display_transition = None;
+        participant.recovery = None;
+        participant.video_recovery = None;
+        participant.error = None;
+        if participant.phase == PresentationPhase::Idle && !open_in_flight {
+            // Подтверждённый Idle не удерживает физический ресурс и не требует
+            // retired Close.
+            self.selected_targets.remove(agent_id);
+            return plan;
+        }
+        participant.phase = PresentationPhase::Closing;
+        push_close(&mut plan, &participant);
+        let close_sent = participant.online;
+        let key = (agent_id.to_string(), participant.show_id);
+        let session_id = participant.session_id;
+        self.retired.insert(
+            key.clone(),
+            RetiredShow {
+                material,
+                participant,
+            },
+        );
+        if close_sent {
+            self.retired_close_ops.insert(
+                key,
+                RetiredCloseState {
+                    session_id,
+                    operation_id: 0,
+                    sends: 1,
+                    retry_at: None,
+                },
+            );
+        }
+        self.selected_targets.remove(agent_id);
+        presentator_diagnostics::jlog!(
+            "[ShowCoordinator] PARTICIPANT_EXCLUDED agent={agent_id} group={} intent={intent_seq}",
+            self.active.as_ref().map_or(0, |active| active.group_id)
+        );
+        plan
+    }
+
+    /// Вернуть Agent в активный показ после явного включения политики.
+    /// Open не отправляется здесь: participant получает recovery WaitingMaterial,
+    /// и существующий recovery pump применит актуальный материал, SHA-256,
+    /// актуальную позицию и Native/Raster mode.
+    pub fn include_participant(
+        &mut self,
+        seed: ParticipantSeed,
+        display_mode: DisplayMode,
+        now: Instant,
+    ) -> Result<(), String> {
+        let active = self
+            .active
+            .as_mut()
+            .ok_or("нет активной группы показа")?;
+        if active.closing {
+            return Err("группа показа закрывается; участие применится к следующему показу".into());
+        }
+        if active.participants.contains_key(&seed.agent_id) {
+            return Ok(());
+        }
+        let agent_id = seed.agent_id.clone();
+        let video = active.kind == Some(MaterialKind::Video);
+        let mut participant = Participant::new(seed, display_mode);
+        participant.phase = PresentationPhase::Preparing;
+        participant.online = true;
+        participant.locally_closed = false;
+        participant.actual_display_mode = None;
+        participant.actual_show_id = None;
+        participant.actual_material = None;
+        participant.video.status = None;
+        if video {
+            participant.video_recovery = Some(VideoRecovery {
+                phase: VideoRecoveryPhase::WaitingStatus,
+                ..VideoRecovery::new(
+                    participant.session_id,
+                    active.intent_seq,
+                    now,
+                )
+            });
+        } else {
+            participant.recovery = Some(RecoveryState {
+                phase: RecoveryPhase::WaitingMaterial,
+                ..RecoveryState::new(participant.session_id, active.intent_seq)
+            });
+        }
+        active.participants.insert(agent_id.clone(), participant);
+        presentator_diagnostics::jlog!(
+            "[ShowCoordinator] PARTICIPANT_INCLUDED agent={agent_id} group={} intent={}",
+            active.group_id,
+            active.intent_seq
+        );
+        Ok(())
+    }
+
     pub fn select_all(&mut self, agent_ids: impl IntoIterator<Item = String>, selected: bool) {
         for id in agent_ids {
             self.set_target_selected(&id, selected);

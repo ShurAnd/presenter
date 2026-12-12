@@ -4,7 +4,100 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №11 · 12 декабря 2026
+
+[Операторский React GUI](docs/architecture-v2/33_REACT_OPERATOR_GUI.md) доступен через
+`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
+ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
+запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+
 ## Architecture v2 — 2026-12
+
+### Пакет №10.1.2 — Tauri Production Readiness
+
+- Production Tauri автономен: feature `custom-protocol` включает встраивание
+  `frontend/dist`; Release EXE не требует Node, npm, Vite или localhost.
+  `build_release.ps1` собирает frontend и проверяет production feature.
+- Добавлены `frontend_boot`, `frontend_ready` и `--tauri-production-probe`:
+  подтверждается фактический mount React, первый Snapshot и IPC
+  (API version, RuntimeInstanceId, revision, lifecycle), а не только окно/exit 0.
+- Поздний `VideoEvent::Closed` после Close deadline освобождает `RetiredVideo`
+  по generation/group/SHA, обновляет EngineResourceLedger и не дублирует
+  terminal result. Новый Open блокируется до подтверждённого release либо
+  позднего Closed.
+- Preview loading привязан к стабильной identity ресурса
+  (`PreviewUrlManager`/`usePreviewResource`): повторные Snapshot не отменяют
+  актуальный fetch, поздние результаты отклоняются, Blob URL освобождаются,
+  retry ограничен.
+- PowerPoint Close probe проверяет фактический HWND закрываемого окна; пустой
+  HWND не считается доказательством Close. SnapshotStore после
+  `unknown_subscription` выполняет resync и создаёт новую подписку с backoff.
+- Debug/Release executor matrix, API probes (39/37), frontend
+  typecheck/selftests/build, Release без Vite, legacy Controller и Agent PASS;
+  физическая приёмка PENDING. Отчёт:
+  `docs/architecture-v2/32C_TAURI_PRODUCTION_READINESS.md`.
+
+### Пакет №10.1.1 — стабилизация Tauri Execution Host
+
+- PDF/Image Close фактически скрывает окно и очищает кадр; повторный Close
+  классифицируется через EngineResourceLedger. PPTX/PDF target slide выполняется
+  существующими COM/PDF механизмами, observed state не подменяется target.
+  PPTX Ready отделён от VisibilityConfirmed.
+- Видео события привязаны к generation ресурса; LocalVideoControl проходит
+  identity. Seek подтверждается наблюдаемой позицией с допуском 1.0 с,
+  Pause/Play/Stop/SetMuted — фактическими событиями backend. Добавлена
+  `PlaybackDto.video` телеметрия с throttle 250 мс.
+- Terminal results Open/Close очищают pending state и не дублируются по deadline;
+  подтверждённое освобождение фиксируется в Ledger.
+- SnapshotStore стал единым источником для диагностического App: идемпотентные
+  start/stop, защита от поздних snapshot, EventGap retry/backoff, освобождение
+  Blob URL. Добавлен `npm run selftest:store`.
+- Debug/Release executor probes проверяют видимость PDF/Image/PowerPoint,
+  observed slide и target 5, повторный Close/reopen, видеотелеметрию и
+  offline export. Debug API probe — 39, Release — 37; Release build/probes,
+  legacy Controller и Agent PASS. Физическая приёмка PENDING. Отчёт:
+  `docs/architecture-v2/32B_TAURI_EXECUTION_HOST_STABILIZATION.md`.
+
+### Пакет №10.1 — Windows execution host, preview/Raster и handoff №11
+
+- Tauri Controller получил реальный Windows execution host: `StageHost` исполняет
+  локальные PPTX/PDF/image/video effects, `PreviewHost` использует существующие
+  PreviewEngine/PreviewWorker/PdfPreview/ThumbnailStore, готовит новый PPTX без кэша,
+  image/video миниатюры и RasterPreparation. `EffectHost` направляет platform
+  effects в StageHost; `OfflineHost` исполняет offline export через существующий ZIP
+  worker, включая WaitingForRaster. Close подтверждается фактическим освобождением
+  ресурса.
+- `PlaybackRuntime` включён: StartShow без Fleet/Agent или при всех отключённых
+  Agent использует существующий standalone playback, пустая группа не создаётся.
+  Recovery проверяет готовность Raster PNG до Open.
+- Snapshot участия различает `close_pending`, `close_confirmed`,
+  `close_unconfirmed`, `actual_state_known`; observed slide не подменяется target.
+  Participation state ограничен, неизвестный AgentId отклоняется.
+- Frontend foundation: полные TypeScript DTO, единый client и `SnapshotStore`;
+  окончательный React GUI не реализован.
+- Debug executor probe проверил image/PDF/video/PPTX local stage, PPTX cache-miss
+  preview/thumbnails и Raster. Debug API probe — 39 сценариев, Release — 37;
+  Workspace checks, Release build/probes, auto-close, legacy Controller и Agent PASS.
+  Физическая приёмка PENDING. Handoff:
+  `docs/architecture-v2/32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`.
+
+### Пакет №10 — Tauri 2 Controller shell и автоматическое участие Agent
+
+- Production Tauri 2 Controller использует единственный Application Runtime/API;
+  Agent остаётся на egui. Один EXE поддерживает `--ui tauri`, `--ui legacy` (default),
+  `--mode agent` и legacy fallback при отсутствии WebView2.
+- Application API P0: effects не теряются при Busy, shutdown разделяет thread stopped/
+  resources confirmed/Unconfirmed, request sequence защищает от replay после eviction,
+  submission не удерживает request-history mutex.
+- Все online authorized Agent с `show_enabled` автоматически входят в Start plan.
+  `SetAgentShowEnabled` точечно исключает/возвращает Agent через scoped Close и
+  существующий recovery; ручное решение сохраняется при reconnect/смене материала/
+  RestoreAll и не затрагивает sync/heartbeat.
+- Snapshot `participation` разделяет connection/authorization/readiness/show_enabled/
+  participation/showing/pending/error. Preview/thumbnail bytes идут raw Tauri resources.
+- На момент №10 оставался блокер: локальный stage Controller (COM/HWND/PDF/video) в
+  Tauri не hosted; эффекты возвращали явный Failed/Cancelled. Физическая приёмка PENDING.
+  Документ: `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`.
 
 ### Пакет №9 — стабильный Application API
 

@@ -11,7 +11,7 @@ use presentator_core::material::{DisplayMode, MaterialKind};
 
 pub use presentator_engine_api::{
     EngineCapabilities, EngineGeneration, EngineKind, EngineObservation as LocalEngineObservation,
-    PlaybackPhase, PlaybackPosition,
+    PlaybackPhase, PlaybackPosition, VideoObservation,
 };
 
 /// Who is allowed to change the authoritative desired position.
@@ -188,11 +188,16 @@ impl Default for PlaybackAuthority {
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackLifecycleSnapshot {
     pub generation: EngineGeneration,
+    pub enabled: bool,
     pub phase: PlaybackPhase,
     pub group_id: u64,
     pub material_sha256: String,
     pub kind: Option<MaterialKind>,
     pub standalone: bool,
+    pub position: PlaybackPosition,
+    /// Последняя фактическая локальная видеотелеметрия. `None` — backend не
+    /// сообщил её для текущего lease.
+    pub video: Option<VideoObservation>,
     pub pending_open: bool,
     pub pending_generation: Option<EngineGeneration>,
     pub closing: bool,
@@ -222,6 +227,7 @@ pub fn release_observation(
         kind: EngineKind::from_material(Some(kind), DisplayMode::Native),
         phase,
         position: None,
+        video: None,
         authority_epoch,
     }
 }

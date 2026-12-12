@@ -102,6 +102,45 @@ pub struct PreviewResourceRequest {
     pub resource: PreviewResourceRef,
 }
 
+/// Thumbnail не обязан быть активным preview: identity строится по
+/// material_id/SHA-256/page и проверяется по полному snapshot материалов.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThumbnailResourceRequest {
+    pub api_version: u32,
+    pub runtime_instance_id: RuntimeInstanceId,
+    pub material_id: MaterialId,
+    pub material_sha256: String,
+    pub page: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbnailResourceMetadata {
+    pub material_id: MaterialId,
+    pub material_sha256: String,
+    pub page: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: ImageFormatDto,
+    pub resource_id: String,
+}
+
+#[derive(Clone)]
+pub struct ThumbnailResource {
+    pub metadata: ThumbnailResourceMetadata,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for ThumbnailResource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ThumbnailResource")
+            .field("metadata", &self.metadata)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewResourceMetadata {
     pub resource: PreviewResourceRef,
@@ -172,6 +211,93 @@ impl ApplicationApi {
             return Err(ApiError::new(
                 ApiErrorCode::InternalError,
                 "содержимое resource не соответствует заявленному формату",
+            ));
+        }
+        Ok(resource)
+    }
+
+    pub fn thumbnail_resource(
+        &self,
+        request: ThumbnailResourceRequest,
+    ) -> ApiResult<ThumbnailResource> {
+        self.validate(request.api_version, &request.runtime_instance_id)?;
+        if request.material_sha256.len() != 64
+            || !request
+                .material_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || request.page == 0
+        {
+            return Err(ApiError::invalid(
+                "некорректная identity миниатюры материала",
+            ));
+        }
+        let snapshot = self.handle.snapshot();
+        let material = snapshot
+            .materials
+            .get(request.material_id.to_u64())
+            .ok_or_else(|| {
+                ApiError::new(ApiErrorCode::ResourceNotFound, "материал не найден")
+            })?;
+        let material_sha = material.sha256.clone().ok_or_else(|| {
+            ApiError::new(
+                ApiErrorCode::ResourceNotFound,
+                "SHA-256 материала ещё не подтверждён",
+            )
+        })?;
+        if !material_sha.eq_ignore_ascii_case(&request.material_sha256) {
+            return Err(ApiError::stale(
+                "материал сменил SHA-256; запросите актуальный snapshot",
+            ));
+        }
+        let pages = u32::try_from(material.pages).unwrap_or(u32::MAX);
+        if request.page > pages {
+            return Err(ApiError::new(
+                ApiErrorCode::ResourceNotFound,
+                "страница вне диапазона материала",
+            ));
+        }
+        let resource_id = format!(
+            "thb1:{}:{}:{}:{}",
+            self.runtime_instance_id(),
+            request.material_id,
+            material_sha.to_ascii_lowercase(),
+            request.page
+        );
+        let resource = self.adapter.thumbnail_resource(&request)?;
+        if resource.metadata.material_id != request.material_id
+            || !resource
+                .metadata
+                .material_sha256
+                .eq_ignore_ascii_case(&material_sha)
+            || resource.metadata.page != request.page
+            || resource.metadata.resource_id != resource_id
+        {
+            return Err(ApiError::new(
+                ApiErrorCode::StaleIdentity,
+                "thumbnail adapter вернул изображение с другой identity",
+            ));
+        }
+        if resource.metadata.width == 0
+            || resource.metadata.height == 0
+            || resource.metadata.format == ImageFormatDto::Unknown
+            || resource.bytes.is_empty()
+            || resource.bytes.len() > MAX_PREVIEW_RESOURCE_BYTES
+        {
+            return Err(ApiError::new(
+                ApiErrorCode::InternalError,
+                "thumbnail adapter вернул некорректные метаданные или размер",
+            ));
+        }
+        let valid_payload = match resource.metadata.format {
+            ImageFormatDto::Png => resource.bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            ImageFormatDto::Jpeg => resource.bytes.starts_with(&[0xff, 0xd8, 0xff]),
+            ImageFormatDto::Unknown => false,
+        };
+        if !valid_payload {
+            return Err(ApiError::new(
+                ApiErrorCode::InternalError,
+                "содержимое thumbnail не соответствует заявленному формату",
             ));
         }
         Ok(resource)

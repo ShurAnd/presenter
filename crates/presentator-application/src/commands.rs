@@ -133,12 +133,27 @@ pub struct ShowRecoveryHint {
 
 #[derive(Clone, Debug)]
 pub enum ShowCommand {
-    /// Пользовательский запуск без frontend-formed identity/capabilities.
-    /// Runtime формирует обычный Start из авторитетных Material/Fleet snapshots.
+    /// Основной пользовательский запуск: только материал. Runtime сам
+    /// определяет участников по registry, авторизации, readiness и
+    /// авторитетной политике show_enabled.
+    StartAuto {
+        material_id: u64,
+    },
+    /// Legacy/специализированный запуск по явно выбранным целям. Сохранён для
+    /// совместимости и scoped workflows; не является основным способом показа.
     StartSelected {
         material_id: u64,
         targets: Vec<String>,
         modes: BTreeMap<String, DisplayMode>,
+    },
+    /// Ручное разрешение/запрет показа на конкретном Agent. Соединение,
+    /// авторизация, heartbeat, trust, кэш и sync не затрагиваются.
+    SetAgentShowEnabled {
+        agent_id: String,
+        enabled: bool,
+    },
+    SetAllAgentsShowEnabled {
+        enabled: bool,
     },
     Start {
         group_id: u64,
@@ -224,6 +239,12 @@ pub enum ShowCommand {
     },
     RecoveryCleanup {
         saved: Arc<SavedActiveShow>,
+    },
+    /// Continue Recovery: Runtime сам забирает TakePrompt и применяет
+    /// RestoreSaved/RecoveryCleanup в одной команде, без потери prompt при
+    /// Busy последующего submit.
+    ContinueRecovery {
+        finish: bool,
     },
     SetAnimationExpectations(BTreeMap<u32, u32>),
     SetLocalEngineState {

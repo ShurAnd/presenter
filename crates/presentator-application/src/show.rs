@@ -89,6 +89,9 @@ pub struct ShowSnapshot {
     pub participants: BTreeMap<String, Participant>,
     pub retired: Vec<RetiredShow>,
     pub selected_targets: HashSet<String>,
+    /// Группа запущена основным StartAuto; новые подключённые Agent с
+    /// show_enabled автоматически присоединяются через recovery.
+    pub auto_plan: bool,
     pub next_display_modes: BTreeMap<String, DisplayMode>,
     pub control_source: ControlSource,
     pub chairman_appointment: Option<String>,
@@ -143,6 +146,7 @@ impl Default for ShowSnapshot {
             participants: BTreeMap::new(),
             retired: Vec::new(),
             selected_targets: HashSet::new(),
+            auto_plan: false,
             next_display_modes: BTreeMap::new(),
             control_source: ControlSource::Operator,
             chairman_appointment: None,
@@ -388,6 +392,7 @@ impl ShowService {
             participants,
             retired,
             selected_targets,
+            auto_plan: false,
             next_display_modes,
             control_source: self.coordinator.control_source(),
             chairman_appointment: self.coordinator.chairman_appointment().map(str::to_string),
@@ -430,6 +435,22 @@ impl ShowService {
 
     pub fn close_active(&mut self) -> StartPlan {
         self.mutate().close_active()
+    }
+
+    /// Точечное исключение участника (scoped Close/retired).
+    pub fn exclude_participant(&mut self, agent_id: &str, _now: Instant) -> StartPlan {
+        self.mutate().exclude_participant(agent_id)
+    }
+
+    /// Возврат участника после явного включения политики.
+    pub fn include_participant(
+        &mut self,
+        seed: crate::show_coordinator::ParticipantSeed,
+        display_mode: DisplayMode,
+        now: Instant,
+    ) -> Result<(), String> {
+        self.mutate()
+            .include_participant(seed, display_mode, now)
     }
 
     pub fn force_finish_active(&mut self) -> StartPlan {

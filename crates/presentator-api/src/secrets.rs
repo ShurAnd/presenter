@@ -103,6 +103,10 @@ pub struct SecretCommandRequest {
     pub api_version: u32,
     pub runtime_instance_id: RuntimeInstanceId,
     pub request_id: String,
+    #[serde(default)]
+    pub frontend_session_id: Option<String>,
+    #[serde(default)]
+    pub client_sequence: Option<crate::identity::JsId>,
     pub command: SecretUserCommand,
 }
 

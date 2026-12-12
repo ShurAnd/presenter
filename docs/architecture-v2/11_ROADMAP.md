@@ -215,7 +215,7 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   sysroot. Полные границы, остаточные legacy dependencies и задачи №10:
   [31_APPLICATION_API.md](31_APPLICATION_API.md), машинный контракт:
   [31_APPLICATION_API_CONTRACT.json](31_APPLICATION_API_CONTRACT.json).
-  Пакет №10 и Tauri/React не начаты.
+  На момент завершения №9 пакет №10 не начинался (выполнен в №10, см. §10).
 - **Объём:** AppCommand/Event/Snapshot, CommandResult, operation ids, progress,
   cancellation, revisions, reconnect/gap, headless ApplicationHandle.
 - **Зависимости:** №5–8. **Компоненты:** api/application, legacy UI adapter.
@@ -235,12 +235,34 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   случайный HTTP/Node runtime, большие binary payloads.
 - **Готово:** read-only shell и базовые команды работают offline; Agent не требует
   WebView2; CLI/lab/shutdown сохранены; выбран доказанный one-EXE или согласован fallback.
+- **Статус (пакет №10.1):** технически завершён в проверенном объёме. Tauri Controller
+  использует единственный Runtime/API, Agent остаётся на egui, legacy fallback сохранён,
+  Release frontend встроен офлайн, Release EXE один. Автоматическое участие Agent и
+  индивидуальное отключение реализованы в Application Runtime. Windows execution host
+  подключён: локальные PPTX/PDF/image/video effects, preview/thumbnails нового PPTX и
+  RasterPreparation исполняются существующими components; StartShow без Agent использует
+  standalone playback. OfflineHost исполняет offline export и WaitingForRaster через
+  существующий ZIP worker и Raster pipeline. Пакет №10.1.1 стабилизировал Close
+  PDF/Image, target/observed PPTX/PDF, видимость PowerPoint, generation-identity
+  видео, terminal results/Ledger и SnapshotStore; добавлена фактическая
+  видеотелеметрия `PlaybackDto.video`. Пакет №10.1.2 сделал production Tauri
+  автономным: `custom-protocol` встраивает `frontend/dist`, Release не требует
+  Vite/Node, `--tauri-production-probe` подтверждает React mount/Snapshot/IPC;
+  поздний видео Closed, preview retry/Blob lifecycle, PowerPoint HWND Close probe
+  и SnapshotStore re-subscribe стабилизированы. Физическая приёмка PENDING.
+  Ограничения: windowed operator stage без отдельной fullscreen/monitor policy,
+  видео rejoin без playhead, PDF thumbnails по source fallback. Документы/handoff №11:
+  [32_TAURI_PRODUCTION_SHELL.md](32_TAURI_PRODUCTION_SHELL.md),
+  [32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md](32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md),
+  [32C_TAURI_PRODUCTION_READINESS.md](32C_TAURI_PRODUCTION_READINESS.md).
 - **Порядок:** launcher → snapshots/events → resources → commands → packaging.
 
 ### 11. Новый операторский GUI
 
 - **Объём:** React layout, light/dark, compact lists/icons, большой current slide,
   нижние thumbnails/navigation, materials/devices, общий local/group controls.
+  Основные вкладки Плеер и ВКС перенесены в №11. Реализация и границы
+  проверки описаны в [33_REACT_OPERATOR_GUI.md](33_REACT_OPERATOR_GUI.md).
 - **Зависимости:** №10. **Компоненты:** controller-ui, Application API resources.
 - **Риски:** выбор B меняет preview A, длинные технические статусы, optimistic Shown,
   потеря горячих клавиш/DPI.
@@ -299,7 +321,7 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ### 16. Перенос остальных функций оператора
 
-- **Объём:** Classic, Vinteo, offline packs, fleet/security settings, lab, scene
+- **Объём:** финальная сверка Legacy, Classic, дополнительные настройки Vinteo, offline packs, Fleet, lab, scene
   background/timer/clock, Force Finish, selective sync, multi-monitor controls.
 - **Зависимости:** №11–15. **Компоненты:** остальные application use cases и React UI.
 - **Риски:** потеря редких CLI/security/recovery сценариев, изменение pack/config,

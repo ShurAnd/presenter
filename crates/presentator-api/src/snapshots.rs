@@ -376,8 +376,20 @@ impl From<PlaybackPhase> for PlaybackPhaseDto {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VideoTelemetryDto {
+    pub position_seconds: f64,
+    pub duration_seconds: f64,
+    pub playing: bool,
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+    pub seek_available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackDto {
     pub group_id: GroupId,
+    pub local_playback_enabled: bool,
     pub material_sha256: String,
     pub engine: String,
     pub engine_generation: EngineGeneration,
@@ -390,6 +402,8 @@ pub struct PlaybackDto {
     pub desired: PositionDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<PositionDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoTelemetryDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_elapsed_ms: Option<JsId>,
     pub pending_operations: usize,
@@ -512,6 +526,65 @@ pub struct AgentDto {
     pub capabilities: AgentCapabilitiesDto,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticipationChangeDto {
+    Enabling,
+    Disabling,
+}
+
+/// Независимые состояния одного Agent для нового операторского интерфейса.
+/// `connected`, `authorized`, `ready`, `show_enabled`, `participating` и
+/// `showing` намеренно не свёрнуты в один boolean.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentParticipationDto {
+    pub agent_id: String,
+    pub name: String,
+    pub connected: bool,
+    pub authorized: bool,
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_state: Option<ReadinessStateDto>,
+    pub show_enabled: bool,
+    pub participating: bool,
+    pub showing: bool,
+    pub close_pending: bool,
+    pub close_confirmed: bool,
+    pub close_unconfirmed: bool,
+    /// Есть подтверждённое observation (active participant или retired lease).
+    pub actual_state_known: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_change: Option<ParticipationChangeDto>,
+    pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PresentationPhaseDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<DisplayModeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_display_mode: Option<DisplayModeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_position: Option<PositionDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_slide: Option<u32>,
+    pub playback_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub restore_available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParticipationDto {
+    pub revision: RevisionId,
+    pub auto_plan_active: bool,
+    /// Только Agent с ручным отличием от default (disabled/pending/error).
+    pub disabled_agent_ids: Vec<String>,
+    pub agents: Vec<AgentParticipationDto>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FleetDto {
     pub attached: bool,
@@ -592,6 +665,9 @@ pub struct AudioDto {
     pub duration_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insert_id: Option<JsId>,
+    pub insert_state: AudioStateDto,
+    pub insert_position_seconds: u32,
+    pub insert_duration_seconds: u32,
     pub list: bool,
     pub repeat: bool,
     pub volume: u8,
@@ -739,6 +815,10 @@ pub struct VinteoDto {
     pub enabled: bool,
     pub base_url: String,
     pub username: String,
+    pub insecure: bool,
+    pub connection_timeout: String,
+    pub request_timeout: String,
+    pub poll_interval: String,
     pub call_protocol: String,
     pub favorites: Vec<FavoriteDto>,
     pub has_password: bool,
@@ -893,7 +973,12 @@ impl From<OperationView> for OperationDto {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShutdownDto {
+    /// Runtime thread завершился и опубликовал ShutdownReport. Само по себе не
+    /// означает подтверждённого освобождения платформенных ресурсов.
     pub confirmed: bool,
+    /// Все доступные подтверждения получены; `unconfirmed_reasons` пуст.
+    pub resources_confirmed: bool,
+    pub unconfirmed_reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_flush_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -947,6 +1032,8 @@ pub struct ApplicationSnapshotDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_show: Option<ActiveShowDto>,
     pub selected_targets: Vec<String>,
+    /// Авторитетная политика show_enabled и фактическое участие каждого Agent.
+    pub participation: ParticipationDto,
     pub playback: PlaybackDto,
     pub navigation: NavigationDto,
     pub preview: PreviewDto,
@@ -970,7 +1057,15 @@ impl ApplicationApi {
         if self.handle.startup_failed().is_some() {
             snapshot.lifecycle = RuntimeLifecycleDto::StartupFailed;
         } else if self.handle.done_flag().load(std::sync::atomic::Ordering::SeqCst) {
-            snapshot.lifecycle = RuntimeLifecycleDto::Stopped;
+            snapshot.lifecycle = if snapshot
+                .shutdown
+                .as_ref()
+                .is_some_and(|shutdown| shutdown.resources_confirmed)
+            {
+                RuntimeLifecycleDto::Stopped
+            } else {
+                RuntimeLifecycleDto::Unconfirmed
+            };
         }
         snapshot
     }
@@ -1088,8 +1183,14 @@ fn application_snapshot_to_dto(snapshot: &ApplicationSnapshot) -> ApplicationSna
         api_version: APPLICATION_API_VERSION,
         runtime_instance_id: RuntimeInstanceId::from_u64(snapshot.instance_id),
         revision: SnapshotRevision::from_u64(snapshot.revision),
-        lifecycle: if snapshot.shutdown.is_some() {
-            RuntimeLifecycleDto::Stopped
+        lifecycle: if let Some(shutdown) = &snapshot.shutdown {
+            if shutdown_confirmation(shutdown).0 {
+                RuntimeLifecycleDto::Stopped
+            } else {
+                // Runtime thread завершён, но платформенные ресурсы не
+                // подтвердили освобождение. Не выдаём это за Stopped.
+                RuntimeLifecycleDto::Unconfirmed
+            }
         } else if snapshot.shutting_down {
             RuntimeLifecycleDto::ShuttingDown
         } else {
@@ -1113,6 +1214,7 @@ fn application_snapshot_to_dto(snapshot: &ApplicationSnapshot) -> ApplicationSna
             targets.sort();
             targets
         },
+        participation: participation_to_dto(snapshot),
         playback,
         navigation,
         preview,
@@ -1219,13 +1321,54 @@ fn event_to_dto(snapshot: &ApplicationSnapshot) -> EventDto {
     }
 }
 
+fn video_to_dto(video: Option<presentator_application::playback::VideoObservation>) -> Option<VideoTelemetryDto> {
+    video.map(|video| VideoTelemetryDto {
+        position_seconds: video.position,
+        duration_seconds: video.duration,
+        playing: video.playing,
+        stopped: video.stopped,
+        muted: video.muted,
+        seek_available: video.seek_available,
+    })
+}
+
 fn playback_to_dto(
     playback: &PlaybackSnapshot,
     lifecycle: &PlaybackLifecycleSnapshot,
     now: Instant,
 ) -> PlaybackDto {
+    if lifecycle.standalone {
+        return PlaybackDto {
+            group_id: GroupId::from_u64(lifecycle.group_id),
+            local_playback_enabled: lifecycle.enabled,
+            material_sha256: lifecycle.material_sha256.clone(),
+            engine: match lifecycle.kind {
+                Some(presentator_core::material::MaterialKind::Video) => "video",
+                Some(presentator_core::material::MaterialKind::Pdf) => "pdf",
+                Some(presentator_core::material::MaterialKind::Image) => "image",
+                Some(presentator_core::material::MaterialKind::PowerPoint) => "native",
+                _ => "none",
+            }
+            .to_string(),
+            engine_generation: EngineGeneration::from_u64(lifecycle.generation.0),
+            authority_epoch: AuthorityEpoch::from_u64(0),
+            phase: lifecycle.phase.into(),
+            standalone: true,
+            pending_open: lifecycle.pending_open,
+            closing: lifecycle.closing,
+            suppressed: lifecycle.suppressed,
+            desired: PositionDto::from_playback(lifecycle.position),
+            observed: (lifecycle.phase == PlaybackPhase::Active)
+                .then(|| PositionDto::from_playback(lifecycle.position)),
+            video: video_to_dto(lifecycle.video),
+            observed_elapsed_ms: None,
+            pending_operations: playback.pending.len(),
+            error: lifecycle.error.clone(),
+        };
+    }
     PlaybackDto {
         group_id: GroupId::from_u64(playback.group_id),
+        local_playback_enabled: lifecycle.enabled,
         material_sha256: playback.material_sha256.clone(),
         engine: playback.engine.label().to_string(),
         engine_generation: EngineGeneration::from_u64(playback.engine_generation.0),
@@ -1237,6 +1380,7 @@ fn playback_to_dto(
         suppressed: lifecycle.suppressed,
         desired: PositionDto::from_playback(playback.desired),
         observed: playback.operator_observed.map(PositionDto::from_playback),
+        video: video_to_dto(lifecycle.video),
         observed_elapsed_ms: playback.operator_observed_at.map(|at| {
             JsId::from_u64(duration_ms(now.saturating_duration_since(at)))
         }),
@@ -1265,7 +1409,9 @@ fn navigation_to_dto(snapshot: &ApplicationSnapshot, playback: &PlaybackDto) -> 
             },
         )
     } else if playback.phase == PlaybackPhaseDto::Active
-        && snapshot.show.playback.capabilities.navigation
+        && (snapshot.show.playback.capabilities.navigation
+            || (playback.standalone
+                && matches!(playback.engine.as_str(), "native" | "pdf" | "image")))
     {
         (ReadinessDto::yes(), ReadinessDto::yes())
     } else {
@@ -1392,6 +1538,180 @@ fn fleet_to_dto(snapshot: &ApplicationSnapshot) -> FleetDto {
     }
 }
 
+fn participation_to_dto(snapshot: &ApplicationSnapshot) -> ParticipationDto {
+    use std::collections::BTreeSet;
+
+    let active = snapshot.show.active();
+    let readiness_material = snapshot
+        .materials
+        .active_material
+        .or(snapshot.preview.selected_material)
+        .and_then(|id| snapshot.materials.get(id));
+    let mut ids: BTreeSet<String> = snapshot
+        .fleet
+        .registry
+        .agents()
+        .iter()
+        .map(|agent| agent.agent_id.clone())
+        .collect();
+    ids.extend(snapshot.participation.disabled.iter().cloned());
+    ids.extend(snapshot.participation.targets.keys().cloned());
+    let agents = ids
+        .into_iter()
+        .map(|agent_id| {
+            let record = snapshot.fleet.registry.get(&agent_id);
+            let policy = snapshot.participation.targets.get(&agent_id);
+            let participant = active
+                .and_then(|show| show.participants.get(&agent_id));
+            let retired = snapshot
+                .show
+                .retired()
+                .find(|retired| retired.participant.agent_id == agent_id);
+            let retired_pending = retired.is_some_and(|retired| {
+                retired.participant.phase
+                    != presentator_fleet::protocol::PresentationPhase::Idle
+            });
+            let connected_online = record.is_some_and(|record| {
+                record.state == presentator_fleet::registry::AgentConnectionState::Online
+            });
+            let close_confirmed = retired.is_none()
+                && participant.is_none()
+                && !snapshot.participation.show_enabled(&agent_id)
+                && connected_online;
+            let readiness = readiness_material.and_then(|material| {
+                material
+                    .agents
+                    .get(&agent_id)
+                    .map(|value| AgentReadinessDto::from_internal(value, material.transfer))
+            });
+            let observed_position = participant.and_then(|participant| {
+                participant.current_position.map(|position| {
+                    PositionDto::from_show(
+                        position,
+                        participant.current_click,
+                        participant.current_click_count,
+                    )
+                })
+            });
+            // Только observed позиция. Target slide не выдаётся за факт.
+            let current_slide = observed_position.as_ref().and_then(|position| position.slide);
+            let video = participant.and_then(|participant| participant.video.status.as_ref());
+            let phase = participant.map(|participant| participant.phase);
+            let playback_state = match (phase, video) {
+                (_, Some(video)) => format!("video:{:?}", video.state),
+                (Some(phase), None) => format!("presentation:{phase:?}"),
+                (None, None) => "not_participating".into(),
+            };
+            AgentParticipationDto {
+                agent_id: agent_id.clone(),
+                name: record
+                    .map(|record| record.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| agent_id.clone()),
+                connected: record.is_some_and(|record| {
+                    record.state == presentator_fleet::registry::AgentConnectionState::Online
+                }),
+                authorized: record.is_some_and(|record| {
+                    record.state == presentator_fleet::registry::AgentConnectionState::Online
+                        && record.session_id != 0
+                }),
+                ready: readiness.as_ref().is_some_and(|readiness| readiness.ready),
+                readiness_state: readiness.as_ref().map(|readiness| readiness.state),
+                show_enabled: snapshot.participation.show_enabled(&agent_id),
+                participating: participant.is_some(),
+                showing: phase == Some(presentator_fleet::protocol::PresentationPhase::Shown),
+                close_pending: retired_pending
+                    || participant.is_some_and(|participant| {
+                        participant.recovery.is_some()
+                            || participant.video_recovery.is_some()
+                            || participant.pending.is_some()
+                    }),
+                close_confirmed,
+                close_unconfirmed: retired.is_some_and(|retired| {
+                    retired.participant.phase
+                        != presentator_fleet::protocol::PresentationPhase::Idle
+                        && !retired.participant.online
+                }),
+                actual_state_known: participant.is_some() || retired.is_some() || close_confirmed,
+                pending_change: policy
+                    .and_then(|policy| policy.pending)
+                    .map(|pending| match pending {
+                        presentator_application::participation::ParticipationChange::Enabling => {
+                            ParticipationChangeDto::Enabling
+                        }
+                        presentator_application::participation::ParticipationChange::Disabling => {
+                            ParticipationChangeDto::Disabling
+                        }
+                    })
+                    .or_else(|| {
+                        if retired_pending && !snapshot.participation.show_enabled(&agent_id) {
+                            Some(ParticipationChangeDto::Disabling)
+                        } else if participant.is_some_and(|participant| {
+                            participant.recovery.is_some()
+                                || participant.video_recovery.is_some()
+                        }) && snapshot.participation.show_enabled(&agent_id)
+                        {
+                            Some(ParticipationChangeDto::Enabling)
+                        } else {
+                            None
+                        }
+                    }),
+                pending: participant.is_some_and(|participant| {
+                    participant.pending.is_some()
+                        || participant.inflight.is_some()
+                        || participant.recovery.is_some()
+                        || participant.video_recovery.is_some()
+                        || participant.display_transition.is_some()
+                }) || policy.is_some_and(|policy| policy.pending.is_some())
+                    || retired_pending,
+                phase: phase
+                    .map(Into::into)
+                    .or_else(|| {
+                        retired_pending.then_some(PresentationPhaseDto::Closing)
+                    }),
+                display_mode: participant.map(|participant| participant.display_mode.into()),
+                actual_display_mode: participant
+                    .and_then(|participant| participant.actual_display_mode)
+                    .map(Into::into),
+                current_position: observed_position,
+                current_slide,
+                playback_state,
+                position_seconds: video.and_then(|video| video.position),
+                muted: video.map(|video| video.muted_confirmed.unwrap_or(video.muted_desired)),
+                error: participant
+                    .and_then(|participant| {
+                        participant
+                            .error
+                            .clone()
+                            .or_else(|| participant.last_status_error.clone())
+                    })
+                    .or_else(|| {
+                        retired.and_then(|retired| {
+                            retired
+                                .participant
+                                .error
+                                .clone()
+                                .or_else(|| retired.participant.last_status_error.clone())
+                        })
+                    })
+                    .or_else(|| policy.and_then(|policy| policy.last_error.clone())),
+                restore_available: participant.is_some_and(|participant| {
+                    participant.locally_closed
+                        || participant.phase != presentator_fleet::protocol::PresentationPhase::Shown
+                        || participant.recovery.is_some()
+                        || participant.video_recovery.is_some()
+                }),
+            }
+        })
+        .collect();
+    ParticipationDto {
+        revision: RevisionId::from_u64(snapshot.participation.revision),
+        auto_plan_active: snapshot.show.auto_plan,
+        disabled_agent_ids: snapshot.participation.disabled.iter().cloned().collect(),
+        agents,
+    }
+}
+
 fn sync_to_dto(snapshot: &ApplicationSnapshot) -> SyncDto {
     let sync = &snapshot.sync;
     let worker = sync.snapshot.as_ref();
@@ -1429,6 +1749,11 @@ fn sync_to_dto(snapshot: &ApplicationSnapshot) -> SyncDto {
 
 fn audio_to_dto(snapshot: &ApplicationSnapshot) -> AudioDto {
     let audio = &snapshot.audio;
+    let seekable = if audio.info.insert.is_some() {
+        audio.info.insert_dur > 0 && audio.info.insert_state != AudioState::Stopped
+    } else {
+        audio.info.current.is_some() && audio.info.dur > 0 && audio.info.state != AudioState::Stopped
+    };
     AudioDto {
         revision: RevisionId::from_u64(audio.revision),
         tracks: audio
@@ -1443,12 +1768,15 @@ fn audio_to_dto(snapshot: &ApplicationSnapshot) -> AudioDto {
         state: audio.info.state.into(),
         position_seconds: audio.info.pos,
         duration_seconds: audio.info.dur,
+        insert_state: audio.info.insert_state.into(),
+        insert_position_seconds: audio.info.insert_pos,
+        insert_duration_seconds: audio.info.insert_dur,
         insert_id: audio.info.insert.map(JsId::from_u64),
         list: audio.info.list,
         repeat: audio.info.repeat,
         volume: audio.info.volume,
         message: audio.message.clone(),
-        can_seek: if audio.info.current.is_some() && audio.info.dur > 0 {
+        can_seek: if seekable {
             ReadinessDto::yes()
         } else {
             ReadinessDto::no(ReadinessReason::NoActiveShow)
@@ -1522,6 +1850,10 @@ fn vinteo_to_dto(snapshot: &ApplicationSnapshot, now: Instant) -> VinteoDto {
         enabled: vinteo.enabled,
         base_url: vinteo.base_url.clone(),
         username: vinteo.username.clone(),
+        insecure: vinteo.insecure,
+        connection_timeout: vinteo.connection_timeout.clone(),
+        request_timeout: vinteo.request_timeout.clone(),
+        poll_interval: vinteo.poll_interval.clone(),
         call_protocol: vinteo.call_protocol.clone(),
         favorites: vinteo.favorites.iter().cloned().map(FavoriteDto::from).collect(),
         has_password: vinteo.has_password,
@@ -1579,9 +1911,56 @@ fn offline_to_dto(snapshot: &ApplicationSnapshot) -> OfflineDto {
     }
 }
 
+fn shutdown_unconfirmed_reasons(shutdown: &ShutdownReport) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if shutdown.flush_error.is_some() {
+        reasons.push("recovery_flush_failed".into());
+    }
+    if shutdown.material_save_error.is_some() {
+        reasons.push("material_save_failed".into());
+    }
+    if shutdown.playback.unconfirmed {
+        reasons.push("playback_resources_unconfirmed".into());
+    }
+    if matches!(
+        shutdown.sync.lifecycle,
+        presentator_application::sync::SyncLifecycle::Unconfirmed
+    ) || (shutdown.sync.was_active && !shutdown.sync.release_confirmed)
+    {
+        reasons.push("sync_worker_unconfirmed".into());
+    }
+    if shutdown.audio.tracks > 0 && !shutdown.audio.release_confirmed {
+        // Audio engine не выдаёт подтверждение освобождения libmpv. Это
+        // ограничение не скрывается: shutdown остаётся Unconfirmed.
+        reasons.push("audio_release_unconfirmed".into());
+    }
+    if matches!(
+        shutdown.vinteo.lifecycle,
+        presentator_application::vinteo::VinteoLifecycle::Unconfirmed
+            | presentator_application::vinteo::VinteoLifecycle::Running
+            | presentator_application::vinteo::VinteoLifecycle::StopPending
+    ) || shutdown.vinteo.pending_operation
+        || shutdown.vinteo.unresolved_operations > 0
+    {
+        reasons.push("vinteo_release_unconfirmed".into());
+    }
+    if shutdown.scene.pending_targets > 0 || shutdown.scene.unconfirmed_targets > 0 {
+        reasons.push("scene_targets_unconfirmed".into());
+    }
+    reasons
+}
+
+fn shutdown_confirmation(shutdown: &ShutdownReport) -> (bool, Vec<String>) {
+    let reasons = shutdown_unconfirmed_reasons(shutdown);
+    (reasons.is_empty(), reasons)
+}
+
 fn shutdown_to_dto(shutdown: &ShutdownReport) -> ShutdownDto {
+    let (resources_confirmed, unconfirmed_reasons) = shutdown_confirmation(shutdown);
     ShutdownDto {
         confirmed: true,
+        resources_confirmed,
+        unconfirmed_reasons,
         recovery_flush_error: shutdown.flush_error.clone(),
         material_save_error: shutdown.material_save_error.clone(),
         cancelled_commands: shutdown.cancelled_commands,
@@ -1604,14 +1983,29 @@ fn readiness_to_dto(
     navigation: &NavigationDto,
     vinteo: &VinteoDto,
 ) -> InterfaceReadinessDto {
+    let has_auto_target = snapshot.fleet.registry.agents().iter().any(|agent| {
+        agent.state == presentator_fleet::registry::AgentConnectionState::Online
+            && snapshot.participation.show_enabled(&agent.agent_id)
+    });
+    let has_ready_material = snapshot.materials.materials.iter().any(|material| material.ready());
+    let local_ready = !has_auto_target
+        && snapshot.show.playback_lifecycle.enabled
+        && snapshot.show.playback_lifecycle.phase == PlaybackPhase::Idle;
+    let remote_ready = has_auto_target
+        && snapshot.sync.active
+        && snapshot.fleet.server_running;
     let can_start = if snapshot.recovery_blocks_show() {
         ReadinessDto::no(ReadinessReason::RecoveryPending)
-    } else if !snapshot.materials.materials.iter().any(|material| material.ready()) {
+    } else if !has_ready_material {
         ReadinessDto::no(ReadinessReason::NoReadyMaterial)
-    } else if snapshot.show.selected_targets.is_empty() {
-        ReadinessDto::no(ReadinessReason::NoTargets)
-    } else if !snapshot.sync.active || !snapshot.fleet.server_running {
-        ReadinessDto::no(ReadinessReason::FleetNotRunning)
+    } else if !remote_ready && !local_ready {
+        // Agent не обязателен для локального preview. StartShow может открыть
+        // standalone playback только при явно включённом локальном показе.
+        if !has_auto_target {
+            ReadinessDto::no(ReadinessReason::NoTargets)
+        } else {
+            ReadinessDto::no(ReadinessReason::FleetNotRunning)
+        }
     } else {
         ReadinessDto::yes()
     };
@@ -1623,7 +2017,9 @@ fn readiness_to_dto(
     } else {
         ReadinessDto::no(ReadinessReason::NoActiveShow)
     };
-    let can_seek = if snapshot.show.playback.capabilities.seek
+    let can_seek = if (snapshot.show.playback.capabilities.seek
+        || (snapshot.show.playback_lifecycle.standalone
+            && snapshot.show.playback_lifecycle.kind == Some(MaterialKind::Video)))
         && snapshot.show.playback_lifecycle.phase == PlaybackPhase::Active
     {
         ReadinessDto::yes()
@@ -1663,3 +2059,30 @@ fn duration_ms(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+
+#[cfg(test)]
+#[test]
+fn operator_snapshot_fields() {
+    let mut snapshot = ApplicationSnapshot::initial(
+        1, AppMode::Controller, Default::default(), Default::default(),
+    );
+    snapshot.audio.info.insert = Some(u64::MAX);
+    snapshot.audio.info.insert_pos = 3;
+    snapshot.audio.info.insert_dur = 7;
+    snapshot.audio.info.insert_state = AudioState::Playing;
+    snapshot.vinteo.connection_timeout = "1.5".into();
+    snapshot.vinteo.request_timeout = "19".into();
+    snapshot.vinteo.poll_interval = "8".into();
+    snapshot.vinteo.insecure = true;
+    let result = application_snapshot_to_dto(&snapshot);
+    let value = serde_json::to_value(result).unwrap();
+    assert_eq!(value["audio"]["insert_id"], u64::MAX.to_string());
+    assert_eq!(value["audio"]["insert_position_seconds"], 3);
+    assert_eq!(value["audio"]["insert_duration_seconds"], 7);
+    assert_eq!(value["audio"]["can_seek"]["available"], true);
+    assert_eq!(value["vinteo"]["connection_timeout"], "1.5");
+    assert_eq!(value["vinteo"]["request_timeout"], "19");
+    assert_eq!(value["vinteo"]["poll_interval"], "8");
+    assert_eq!(value["vinteo"]["insecure"], true);
+    assert!(value["vinteo"].get("password").is_none());
+}

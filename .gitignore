@@ -18,3 +18,8 @@ profiles/
 .presentator-preview-*
 
 /review_packages/
+/gen/
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.selftest/
+/frontend/.selftest-preview/

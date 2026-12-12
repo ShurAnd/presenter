@@ -23,7 +23,8 @@ pub use identity::*;
 pub use lifecycle::{ApplicationRuntimeOwner, LifecycleStatusDto};
 pub use resources::{
     ImageFormatDto, PreviewResource, PreviewResourceMetadata, PreviewResourceRef,
-    PreviewResourceRequest, MAX_PREVIEW_RESOURCE_BYTES,
+    PreviewResourceRequest, ThumbnailResource, ThumbnailResourceMetadata, ThumbnailResourceRequest,
+    MAX_PREVIEW_RESOURCE_BYTES,
 };
 pub use secrets::{SecretCommandRequest, SecretString, SecretUserCommand};
 pub use snapshots::*;

@@ -4,6 +4,14 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №11 · 12 декабря 2026
+
+[Операторский React GUI](docs/architecture-v2/33_REACT_OPERATOR_GUI.md) доступен через
+`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
+ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
+запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+Тестовые адаптеры operator_stdio и operator-browser не включать в production.
+
 ## Текущее состояние Architecture v2
 
 - Ветка разработки — `v3.2`; приложение — **3.2.0**, Fleet Protocol — **4**,
@@ -133,7 +141,75 @@
   Debug API probe — 29 сценариев, Release — 28; два Application Debug probe и
   Release probes PASS. Application API Linux check PENDING по прежнему OpenSSL
   sysroot. Границы, JSON contract и handoff №10:
-  `docs/architecture-v2/31_APPLICATION_API.md`. Пакет №10 и Tauri/React не начинать.
+  `docs/architecture-v2/31_APPLICATION_API.md`. На момент №9 пакет №10 не начинался.
+- Пакет №10 технически завершён в проверенном объёме: Tauri 2 Controller shell
+  (`--mode controller --ui tauri`) использует единственный Application Runtime/API,
+  Agent остаётся на egui, legacy Controller (`--ui legacy`, default) и оба режима
+  запускаются из одного EXE. Добавлены P0-исправления API (effect backpressure,
+  confirmed/unconfirmed shutdown, monotonic request sequence, nonblocking submission).
+  Авторитетная политика участия Agent: online authorized Agent с `show_enabled`
+  автоматически входят в Start plan; ручное `SetAgentShowEnabled` точечно исключает
+  Agent через scoped Close/retired и возвращает через существующий recovery; решение
+  сохраняется при reconnect, смене материала и RestoreAll в рабочей сессии.
+  Snapshot `participation` разделяет connection/authorization/readiness/show_enabled/
+  participation/showing/pending. Preview/thumbnail bytes идут raw Tauri resources.
+  Известный блокер №10: локальный stage Controller (COM/HWND/PDF/video) в Tauri
+  не был hosted, эффекты явно возвращали Failed/Cancelled; фиктивный локальный
+  показ не создавался (закрыт в №10.1 ниже).
+  Release probes, Tauri shell probe, WebView2 check и UI scan PASS; физическая приёмка
+  PENDING. Документ и handoff №11:
+  `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`.
+- Пакет №10.1 технически завершён: Windows execution host подключён к Tauri
+  composition. `StageHost` владеет локальными PPTX/PDF/image/video effects,
+  `PreviewHost` — существующими PreviewEngine/PreviewWorker/PdfPreview/
+  ThumbnailStore, COM export нового PPTX, image/video миниатюрами и
+  RasterPreparation; `EffectHost` направляет platform effects в StageHost;
+  `OfflineHost` исполняет offline export через существующий ZIP worker и
+  WaitingForRaster через тот же Raster pipeline.
+  `PlaybackRuntime` включён: StartShow без Fleet/Agent/при всех отключённых Agent
+  использует standalone playback, пустая группа не создаётся. Recovery проверяет
+  фактическую готовность Raster PNG до Open. Snapshot участия разделяет
+  `close_pending/close_confirmed/close_unconfirmed/actual_state_known`, observed
+  slide не подменяется target. Participation state ограничен по памяти, неизвестный
+  AgentId отклоняется. Frontend получил полные TypeScript DTO, единый client и
+  `SnapshotStore`; финальный GUI не реализован. Debug executor probe проверил image/
+  PDF/video/PPTX local stage, PPTX cache-miss preview и Raster; Debug API probe —
+  39 сценариев, Release — 37. Checks, Release build/probes, auto-close, legacy
+  Controller и Agent PASS. Ограничения: windowed operator stage без отдельной
+  fullscreen/monitor policy, видео rejoin без восстановления playhead, PDF
+  thumbnails по source fallback. Физическая приёмка PENDING. Handoff:
+  `docs/architecture-v2/32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`.
+- Пакет №10.1.1 стабилизировал execution host: PDF/Image Close фактически
+  скрывает окно и очищает кадр; PPTX/PDF target slide выполняется через
+  существующие `goto_checked`/`goto_click_checked` и не публикуется как observed;
+  PPTX visibility подтверждается `VisibilityConfirmed`; видео события привязаны
+  к generation, LocalVideoControl проходит identity, Seek подтверждается с
+  допуском 1.0 с, SetMuted/Stop — по фактическим событиям backend. Terminal
+  results не дублируются, Ledger фиксирует release. `PlaybackDto` получил
+  фактическую `video` телеметрию (250 мс throttle). `SnapshotStore` стал единым
+  источником для диагностического App: идемпотентные start/stop, защита от
+  поздних snapshot, EventGap retry/backoff, Blob URL cleanup, `npm run
+  selftest:store`. Debug API probe — 39, Release — 37; executor probes проверяют
+  visibility/observed slide/target 5/video telemetry/offline. Checks и Release
+  PASS; физическая приёмка PENDING. Отчёт:
+  `docs/architecture-v2/32B_TAURI_EXECUTION_HOST_STABILIZATION.md`.
+- Пакет №10.1.2 сделал production Tauri автономным: feature
+  `custom-protocol = ["tauri/custom-protocol"]` включается Release-сборкой,
+  `build_release.ps1` собирает `frontend/dist` и встраивает его в EXE; Vite/Node
+  больше не нужны для эксплуатации. `--tauri-production-probe` подтверждает
+  фактический mount React, первый Snapshot и IPC через `frontend_ready`
+  (API version, RuntimeInstanceId, revision, lifecycle). Поздний
+  `VideoEvent::Closed` после Close deadline освобождает `RetiredVideo` по
+  generation/group/SHA, обновляет Ledger и не создаёт второй terminal result;
+  новый Open блокируется только до подтверждения release. Preview lifecycle
+  вынесен в `PreviewUrlManager`/`usePreviewResource` по стабильной identity
+  ресурса, с bounded retry и освобождением Blob URL. PowerPoint Close probe
+  проверяет фактический HWND закрываемого показа (`None` при недоступной
+  identity, `Some(false)` только при скрытом/уничтоженном окне). SnapshotStore
+  выполняет resync и создаёт новую подписку после `unknown_subscription`.
+  Debug/Release probes, frontend typecheck/selftests/build, Release без Vite,
+  legacy Controller/Agent PASS; физическая приёмка PENDING. Отчёт:
+  `docs/architecture-v2/32C_TAURI_PRODUCTION_READINESS.md`.
 - Решение по OOXML — **C: контролируемый пилот**. Замена операторского
   PowerPoint сейчас NO-GO; production Presentator прототип не использует.
 - Изолированный прототип находится в `prototypes/ooxml-controller/`.
@@ -220,6 +296,8 @@ Classic — локальная функциональность Controller, а �
 | Local time, FileLock, ConfigFileLock, DPAPI, file safety, display, registry, PDFium bundle | `crates/presentator-platform-windows/` |
 | Прикладной runtime, команды, snapshot, recovery | `crates/presentator-application/`, compatibility re-export `src/application/mod.rs` |
 | Стабильный Application API v1, frontend DTO, subscriptions, resources, trusted adapters | `crates/presentator-api/`, handoff `docs/architecture-v2/31_APPLICATION_API.md` |
+| Tauri 2 Controller shell, IPC/events/resources, StageHost/PreviewHost/OfflineHost, WebView2 fallback, production custom protocol и frontend readiness | `src/ui/tauri/`, `tauri.conf.json`, `capabilities/`, `frontend/` (`preview.ts`, `usePreviewResource.ts`), handoff `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`, `32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`, `32B_TAURI_EXECUTION_HOST_STABILIZATION.md`, `32C_TAURI_PRODUCTION_READINESS.md` |
+| Авторитетная политика участия Agent (show_enabled, scoped disable/enable) | `crates/presentator-application/src/participation.rs`, `show_coordinator.rs`, `show_runtime.rs` |
 | Legacy App adapter и desktop application probe | `src/ui/legacy.rs`, `src/diagnostics/application.rs` |
 | Общие GUI-компоненты | `src/ui/common/` |
 | Платформа Windows | `src/platform/windows/`, `src/engines/video/mpv.rs` |
@@ -290,10 +368,17 @@ Clippy, cargo audit, Fleet Lab, Vinteo smoke или Release без явного 
 Обычный минимум при изменении рабочего кода, если задание не сузило проверки:
 
 ```powershell
-cargo check --workspace --all-targets
+cargo check --locked --workspace --all-targets
 git diff --check
 python scripts/scan_ui_symbols.py  # после изменения egui GUI
 ```
+
+Для Tauri/Application API дополнительно: frontend `npm ci` + `npm run typecheck` +
+`npm run selftest:store` + `npm run build`, `--application-api-probe`,
+`--tauri-shell-probe`, `--tauri-executor-probe`, `--webview2-check` (см.
+`docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md` и
+`32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`). `--wipe`/destructive git
+команды и удаление пользовательских артефактов запрещены.
 
 Автоматические тесты — только если задание явно разрешает; запускать целевые
 проверки изменённой логики, не пересекающиеся группы. Runtime/жизненный цикл

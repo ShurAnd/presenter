@@ -2530,6 +2530,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     click: Some(0),
                     click_count: Some(1),
                 }),
+                video: None,
                 authority_epoch: operator_epoch,
             },
         ))) {
@@ -3328,6 +3329,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 click: Some(0),
                 click_count: Some(1),
             }),
+            video: None,
             authority_epoch: handle.snapshot().show.playback.authority_epoch,
         };
         let _ = handle.submit(AppCommand::Show(ShowCommand::LocalEngine(late_open)));
@@ -3615,6 +3617,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                         click: Some(0),
                         click_count: Some(2),
                     }),
+                    video: None,
                     authority_epoch: 1,
                 }
             };
@@ -6148,6 +6151,7 @@ fn service_playback_effects(
                         click: *target_click,
                         click_count: None,
                     }),
+                    video: None,
                     authority_epoch,
                 };
                 if !matches!(

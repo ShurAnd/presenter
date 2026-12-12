@@ -115,13 +115,13 @@ impl TrustedExecution {
 
 /// Вызывается только на назначенном platform thread. Executor владеет своими
 /// COM/HWND/media resources; dispatcher не переносит их на async worker.
-pub trait PlatformEffectExecutor {
+pub trait PlatformEffectExecutor: Send {
     fn execute(&mut self, effect: PlatformEffect) -> TrustedExecution;
 }
 
 /// Preparation/hash workers возвращают identity-aware terminal commands через
 /// тот же ApplicationHandle. Обычный frontend этот trait не реализует.
-pub trait MaterialEffectExecutor {
+pub trait MaterialEffectExecutor: Send {
     fn execute(&mut self, effect: MaterialEffect) -> TrustedExecution;
 }
 
@@ -155,8 +155,9 @@ impl TrustedEffectDispatcher {
     }
 
     /// Неблокирующий шаг назначенного adapter thread. React render/Tauri IPC
-    /// не участвуют в scheduling. При busy новые effects не забираются, пока
-    /// bounded terminal backlog не будет доставлен.
+    /// не участвуют в scheduling. Effects забираются строго по одному и только
+    /// когда terminal backlog пуст: уже извлечённый effect не может быть
+    /// потерян из-за Busy при отправке результата.
     pub fn pump(&mut self, limit: usize) -> EffectPumpReport {
         let mut report = EffectPumpReport::default();
         self.flush_pending(&mut report);
@@ -165,11 +166,17 @@ impl TrustedEffectDispatcher {
             return report;
         }
         let limit = limit.clamp(1, 32);
-        let now = Instant::now();
-        for effect in self.handle.drain_platform_effects(limit) {
+
+        let mut platform_done = 0usize;
+        while platform_done < limit && self.pending.is_empty() {
+            let mut drained = self.handle.drain_platform_effects(1);
+            let Some(effect) = drained.pop() else { break };
+            platform_done += 1;
             report.platform_effects += 1;
+            // Cancellation/identity/deadline проверяются непосредственно перед
+            // фактическим исполнением, после извлечения из runtime queue.
             let cancelled = self.handle.take_effect_cancelled(effect.id());
-            let expired = now >= effect.expires_at();
+            let expired = Instant::now() >= effect.expires_at();
             if cancelled || expired {
                 self.pending.push_back(TrustedResult::Platform(AppCommand::Show(
                     ShowCommand::EffectResult(PlatformEffectResult {
@@ -188,20 +195,19 @@ impl TrustedEffectDispatcher {
                 self.enqueue_execution(execution);
             }
             self.flush_pending(&mut report);
-            if !self.pending.is_empty() {
-                break;
-            }
         }
-        if self.pending.is_empty() {
-            for effect in self.handle.drain_material_effects(limit) {
-                report.material_effects += 1;
-                let execution = self.material.execute(effect);
-                self.enqueue_execution(execution);
-                self.flush_pending(&mut report);
-                if !self.pending.is_empty() {
-                    break;
-                }
-            }
+
+        let mut material_done = 0usize;
+        while material_done < limit && self.pending.is_empty() {
+            let mut drained = self.handle.drain_material_effects(1);
+            let Some(effect) = drained.pop() else { break };
+            material_done += 1;
+            report.material_effects += 1;
+            // MaterialRuntime сам проверяет generation/identity по terminal
+            // command; adapter не создаёт второй очереди.
+            let execution = self.material.execute(effect);
+            self.enqueue_execution(execution);
+            self.flush_pending(&mut report);
         }
         report.pending_results = self.pending.len();
         report
@@ -210,10 +216,22 @@ impl TrustedEffectDispatcher {
     fn enqueue_execution(&mut self, mut execution: TrustedExecution) {
         if execution.results.len() > MAX_RESULTS_PER_EFFECT {
             presentator_diagnostics::jlog!(
-                "[ApplicationApi] adapter_result_contract_violation count={} limit={MAX_PENDING_RESULTS}; results_rejected",
+                "[ApplicationApi] adapter_result_contract_violation count={} limit={MAX_RESULTS_PER_EFFECT}; results_rejected",
                 execution.results.len()
             );
             execution.results.clear();
+        }
+        let available = MAX_PENDING_RESULTS.saturating_sub(self.pending.len());
+        if execution.results.len() > available {
+            // Contract violation: один adapter вернул больше terminal outcomes,
+            // чем допускает bounded backlog. Лишние результаты не исполняются
+            // повторно; runtime всё равно применит deadline/reconciliation.
+            presentator_diagnostics::jlog!(
+                "[ApplicationApi] pending_result_limit count={} available={} limit={MAX_PENDING_RESULTS}; excess_rejected",
+                execution.results.len(),
+                available
+            );
+            execution.results.truncate(available);
         }
         self.pending.extend(execution.results);
     }

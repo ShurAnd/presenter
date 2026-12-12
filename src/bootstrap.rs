@@ -26,9 +26,7 @@ pub(crate) fn agent_window_title() -> String {
     }
 }
 
-/// Понятная ошибка до создания окна (некорректный профиль, занятый профиль).
-fn fatal_message(text: &str) {
-    jlog!("[Запуск] {text}");
+fn message_box(text: &str, error: bool) {
     #[cfg(windows)]
     {
         #[link(name = "user32")]
@@ -38,14 +36,54 @@ fn fatal_message(text: &str) {
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         let (t, c) = (wide(text), wide("Presentator"));
         unsafe {
-            MessageBoxW(0, t.as_ptr(), c.as_ptr(), 0x10);
+            MessageBoxW(
+                0,
+                t.as_ptr(),
+                c.as_ptr(),
+                if error { 0x10 } else { 0x30 },
+            );
         }
     }
     #[cfg(not(windows))]
     eprintln!("{text}");
 }
 
-pub(crate) fn run() -> eframe::Result {
+/// Понятная ошибка до создания окна (некорректный профиль, занятый профиль).
+fn fatal_message(text: &str) {
+    jlog!("[Запуск] {text}");
+    message_box(text, true);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControllerShell {
+    Legacy,
+    Tauri,
+}
+
+fn controller_shell(args: &[String]) -> ControllerShell {
+    let value = args
+        .iter()
+        .position(|arg| arg == "--ui")
+        .and_then(|index| args.get(index + 1).cloned())
+        .or_else(|| {
+            args.iter().find_map(|arg| {
+                arg.strip_prefix("--ui=")
+                    .map(|value| value.to_string())
+            })
+        });
+    match value.as_deref() {
+        None | Some("legacy") => ControllerShell::Legacy,
+        Some("tauri") => ControllerShell::Tauri,
+        Some(other) => {
+            jlog!(
+                "[Запуск] Неизвестная оболочка Controller «{other}»; используется legacy"
+            );
+            ControllerShell::Legacy
+        }
+    }
+}
+
+pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Профиль должен быть разрешён до журнала, конфигурации и выбора режима.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(e) = profile::init(&args) {
@@ -125,8 +163,80 @@ pub(crate) fn run() -> eframe::Result {
         }
         return Ok(());
     }
+    if args.iter().any(|a| a == "--webview2-check") {
+        match ui::tauri::webview2::installed_version() {
+            Some(version) => println!("WEBVIEW2 OK version={version}"),
+            None => println!("WEBVIEW2 MISSING"),
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--tauri-executor-probe") {
+        match ui::tauri::lifecycle::executor_probe() {
+            Ok(message) => {
+                jlog!("{message}");
+                println!("{message}");
+            }
+            Err(error) => {
+                jlog!("TAURI_EXECUTOR_PROBE FAIL: {error}");
+                eprintln!("TAURI_EXECUTOR_PROBE FAIL: {error}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
+    // Headless Tauri production-composition probe: no WebView2, no GUI.
+    if args.iter().any(|a| a == "--tauri-shell-probe") {
+        match ui::tauri::lifecycle::probe() {
+            Ok(message) => {
+                jlog!("{message}");
+                println!("{message}");
+            }
+            Err(error) => {
+                jlog!("TAURI_SHELL_PROBE FAIL: {error}");
+                eprintln!("TAURI_SHELL_PROBE FAIL: {error}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
     let initial_mode = launch_mode();
     let light_agent = initial_mode == fleet::AppMode::Agent;
+    if !light_agent {
+        match controller_shell(&args) {
+            ControllerShell::Tauri => match ui::tauri::webview2::installed_version() {
+                Some(version) => {
+                    jlog!("[Запуск] Tauri Controller; WebView2 {version}");
+                    match ui::tauri::run() {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            jlog!("[Tauri] Запуск не удался: {error}; переход к legacy Controller");
+                            message_box(
+                                &format!(
+                                    "Не удалось запустить Tauri Controller:\n{error}\n\n\
+                                     Будет открыт legacy Controller. Application Runtime не создаётся повторно."
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                }
+                None => {
+                    jlog!(
+                        "[Запуск] WebView2 Runtime не найден; Tauri Controller не создаётся, используется legacy"
+                    );
+                    message_box(
+                        "Microsoft Edge WebView2 Runtime не найден.\n\n\
+                         Открывается legacy Controller. Agent и legacy Controller работают без WebView2.\n\
+                         Установите Evergreen WebView2 Runtime или используйте офлайн-установщик Microsoft.",
+                        false,
+                    );
+                }
+            },
+            ControllerShell::Legacy => {}
+        }
+    } else if controller_shell(&args) == ControllerShell::Tauri {
+        jlog!("[Запуск] --ui tauri игнорируется для Agent: Agent использует egui");
+    }
     let (w, h) = if light_agent {
         (AGENT_INITIAL_WIDTH, AGENT_INITIAL_HEIGHT)
     } else {
@@ -145,11 +255,11 @@ pub(crate) fn run() -> eframe::Result {
         viewport = viewport.with_position(pos).with_inner_size(size);
     }
     let options = eframe::NativeOptions { viewport, centered: geometry.is_none(), ..Default::default() };
-    eframe::run_native(
+    Ok(eframe::run_native(
         "presentator",
         options,
         Box::new(move |cc| Ok(Box::new(AppShell::new(cc, initial_mode)))),
-    )
+    )?)
 }
 
 /// Положение и размер главного окна: по центру рабочей области (экран без панели задач)

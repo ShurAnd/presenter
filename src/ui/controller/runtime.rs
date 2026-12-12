@@ -2604,6 +2604,7 @@ impl App {
             kind,
             phase,
             position: if phase == PlaybackPhase::Active { position } else { None },
+            video: None,
             authority_epoch: self.show.playback.authority_epoch,
         };
         self.operator_runtime_queue_engine_observation(observation);

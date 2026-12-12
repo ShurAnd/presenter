@@ -66,6 +66,9 @@ pub struct ShowRuntime {
     return_sent: HashMap<String, (u64, Option<ShowReturnState>)>,
     last_chairman_send: Option<(String, u64, Instant)>,
     recovery_hint: Option<ShowRecoveryHint>,
+    /// Текущая группа запущена основным StartAuto. Только для такой группы
+    /// новые подключённые Agent автоматически присоединяются к показу.
+    auto_plan: bool,
     view_revision: Cell<u64>,
     dirty: bool,
 }
@@ -89,8 +92,110 @@ impl ShowRuntime {
             return_sent: HashMap::new(),
             last_chairman_send: None,
             recovery_hint: None,
+            auto_plan: false,
             view_revision: Cell::new(0),
             dirty: true,
+        }
+    }
+
+    pub fn auto_plan(&self) -> bool {
+        self.auto_plan
+    }
+
+    pub fn set_auto_plan(&mut self, auto_plan: bool) {
+        if self.auto_plan != auto_plan {
+            self.auto_plan = auto_plan;
+            self.dirty = true;
+        }
+    }
+
+    /// Точечное исключение участника через существующий scoped Close/retired
+    /// lifecycle. Остальные участники и группа не меняются.
+    pub fn exclude_participant(
+        &mut self,
+        agent_id: &str,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<(), String> {
+        let start_plan = self.service.exclude_participant(agent_id, now);
+        let mut plan = NavigationPlan::default();
+        plan.close = start_plan.close;
+        let mut next = || next_presentation_id();
+        self.dispatch_plan(plan, registry, now, &mut next);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Явное возвращение участника в активную группу. Существующий recovery
+    /// pump отправит Open только после проверки материала/readiness.
+    pub fn include_participant(
+        &mut self,
+        seed: ParticipantSeed,
+        mode: DisplayMode,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<(), String> {
+        self.service.include_participant(seed.clone(), mode, now)?;
+        let mut next = || next_presentation_id();
+        let plan = self
+            .service
+            .restore(Some(&seed.agent_id), now, &mut next)
+            .unwrap_or_default();
+        self.dispatch_plan(plan, registry, now, &mut next);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Единый recovery pump для сети: только актуальный материал/readiness,
+    /// без преждевременного Open и без второго канала передачи.
+    pub fn pump_recovery(
+        &mut self,
+        now: Instant,
+        registry: &AgentRegistry,
+        materials: &super::material_snapshot::MaterialSnapshot,
+        sync: &super::sync::SyncSnapshot,
+    ) {
+        let requests = self.service.snapshot().recovery_requests().to_vec();
+        for request in requests {
+            let material = materials.materials.iter().find(|material| {
+                material
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&request.file.sha256))
+                    && material.size == Some(request.file.size)
+            });
+            let ready = material.is_some_and(|material| material.agent_ready(&request.agent_id));
+            if !ready {
+                // Не отправляем Open до готовности ресурсов; Agent остаётся в
+                // WaitingMaterial и будет подключён следующим tick.
+                continue;
+            }
+            if request.display_mode == DisplayMode::Raster {
+                let Some(material) = material else { continue };
+                let slide = request.slide.unwrap_or(1);
+                let state = sync.raster_slide(
+                    &format!("i:{}", material.id),
+                    &request.file.sha256,
+                    presentator_fleet::raster::RASTER_PROFILE_1920X1080,
+                    presentator_fleet::raster::RASTER_EXPORT_VERSION,
+                    &request.agent_id,
+                    slide,
+                );
+                match state {
+                    Some(presentator_fleet::sync::RasterSlideTransferState::Ready) => {}
+                    Some(presentator_fleet::sync::RasterSlideTransferState::Failed(error)) => {
+                        self.service.recovery_note_error(
+                            &request.agent_id,
+                            format!("PNG слайда {slide} не готов: {error}"),
+                        );
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            let mut next = || next_presentation_id();
+            let plan = self.service.recovery_open_plan(&request, now, &mut next);
+            self.dispatch_plan(plan, registry, now, &mut next);
         }
     }
 
@@ -99,6 +204,7 @@ impl ShowRuntime {
         self.view_revision.set(revision);
         let mut snapshot = self.service.snapshot();
         snapshot.revision = revision;
+        snapshot.auto_plan = self.auto_plan;
         snapshot.platform_error = self.last_effect_error.clone();
         snapshot.last_effect_status = self.last_effect_status.clone();
         snapshot.pending_confirmations = self.pending_presentations.len();

@@ -301,7 +301,12 @@ pub enum UserCommand {
     SaveEventAs { path: PathBuf },
     CloseEvent,
 
-    StartShow { material_id: MaterialId, targets: Vec<ShowTarget> },
+    /// Основной запуск: участники определяются Application Runtime.
+    StartShow { material_id: MaterialId },
+    /// Legacy/scoped запуск по явно выбранным Agent.
+    StartShowSelected { material_id: MaterialId, targets: Vec<ShowTarget> },
+    SetAgentShowEnabled { agent_id: String, enabled: bool },
+    SetAllAgentsShowEnabled { enabled: bool },
     CloseShow,
     ForceFinish,
     Next,
@@ -429,6 +434,15 @@ pub trait UserWorkflowAdapter: Send + Sync {
             "preview bytes требует trusted desktop resource adapter",
         ))
     }
+
+    fn thumbnail_resource(
+        &self,
+        _request: &crate::resources::ThumbnailResourceRequest,
+    ) -> ApiResult<crate::resources::ThumbnailResource> {
+        Err(ApiError::unsupported(
+            "thumbnail bytes требует trusted desktop resource adapter",
+        ))
+    }
 }
 
 pub fn map_user_command(
@@ -493,7 +507,10 @@ pub fn map_user_command(
         U::SaveEvent => AppCommand::Event(EventCommand::Save { path: None }),
         U::SaveEventAs { path } => AppCommand::Event(EventCommand::Save { path: Some(path) }),
         U::CloseEvent => AppCommand::Event(EventCommand::Close),
-        U::StartShow { material_id, targets } => {
+        U::StartShow { material_id } => AppCommand::Show(ShowCommand::StartAuto {
+            material_id: material_id.to_u64(),
+        }),
+        U::StartShowSelected { material_id, targets } => {
             validate_targets(&targets)?;
             let mut modes = BTreeMap::new();
             let mut agent_ids = Vec::with_capacity(targets.len());
@@ -512,6 +529,21 @@ pub fn map_user_command(
                 modes,
             })
         }
+        U::SetAgentShowEnabled { agent_id, enabled } => {
+            if agent_id.is_empty()
+                || agent_id.len() > 256
+                || agent_id == presentator_application::show_coordinator::LOCAL_TARGET
+            {
+                return Err(ApiError::new(
+                    crate::ApiErrorCode::InvalidScope,
+                    "недопустимый идентификатор Agent",
+                ));
+            }
+            AppCommand::Show(ShowCommand::SetAgentShowEnabled { agent_id, enabled })
+        }
+        U::SetAllAgentsShowEnabled { enabled } => {
+            AppCommand::Show(ShowCommand::SetAllAgentsShowEnabled { enabled })
+        }
         U::CloseShow => AppCommand::Show(ShowCommand::Close { saved: None }),
         U::ForceFinish => AppCommand::Show(ShowCommand::ForceFinish { saved: None }),
         U::Next => AppCommand::Navigate(NavigationCommand::Next),
@@ -527,7 +559,9 @@ pub fn map_user_command(
         U::DiscardRecovery => AppCommand::Recovery(
             presentator_application::commands::RecoveryCommand::Discard,
         ),
-        U::ContinueRecovery { finish } => adapter.continue_recovery(finish)?,
+        U::ContinueRecovery { finish } => {
+            AppCommand::Show(ShowCommand::ContinueRecovery { finish })
+        }
         U::SetTargetSelected { agent_id, selected } => {
             AppCommand::Show(ShowCommand::SetTargetSelected { agent_id, selected })
         }

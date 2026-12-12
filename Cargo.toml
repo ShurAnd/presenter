@@ -54,6 +54,9 @@ edition.workspace = true
 # Только для воспроизводимых аварийных испытаний 7.6.1. В обычной сборке
 # модуль не компилируется; включается явно `--features stage761-test-driver`.
 stage761-test-driver = []
+# Production Tauri: embedded frontend assets through tauri custom protocol.
+# Development (`tauri dev`) uses devUrl and does not enable this feature.
+custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 presentator-api.workspace = true
@@ -70,6 +73,9 @@ presentator-recovery.workspace = true
 presentator-storage.workspace = true
 presentator-vinteo.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+# Production Tauri 2 Controller shell. Version pinned to the verified prototype;
+# Agent/egui launch does not initialise Tauri or WebView2.
+tauri = { version = "=2.13.0", features = [] }
 hayro = { version = "0.8", features = ["embed-fonts"] }
 # PDFium 7881 вшивается в Windows-ex на этапе сборки;
 # DLL готовится скриптом scripts/build_release.ps1 автоматически.
@@ -103,6 +109,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
@@ -114,7 +121,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [build-dependencies]
-winresource = "0.1"
+tauri-build = { version = "=2.8.0", features = [] }
 
 [profile.release]
 opt-level = 3

@@ -20,6 +20,7 @@ pub mod material_snapshot;
 pub mod materials;
 pub mod offline;
 pub mod operations;
+pub mod participation;
 pub mod playback;
 pub mod playback_runtime;
 pub mod preview;

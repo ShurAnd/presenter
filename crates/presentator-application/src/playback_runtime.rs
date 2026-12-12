@@ -21,7 +21,7 @@ use super::effects::{
 use super::material_snapshot::{MaterialSnapshot, MaterialView};
 use super::playback::{
     EngineGeneration, LocalEngineObservation, PlaybackCommand, PlaybackLifecycleSnapshot,
-    PlaybackPhase, PlaybackPosition,
+    PlaybackPhase, PlaybackPosition, VideoObservation,
 };
 use super::show::ShowSnapshot;
 
@@ -70,6 +70,7 @@ struct EngineLease {
     generation: EngineGeneration,
     phase: PlaybackPhase,
     target: PlaybackPosition,
+    video: Option<VideoObservation>,
 }
 
 #[derive(Clone, Debug)]
@@ -157,7 +158,7 @@ impl PlaybackRuntime {
     }
 
     pub fn snapshot(&self) -> PlaybackLifecycleSnapshot {
-        let (generation, phase, group_id, sha, kind, standalone) =
+        let (generation, phase, group_id, sha, kind, standalone, position, video) =
             if let Some(closing) = self.closing.as_ref() {
                 (
                     closing.generation,
@@ -170,6 +171,8 @@ impl PlaybackRuntime {
                     closing.identity.file.sha256.clone(),
                     Some(closing.identity.kind),
                     closing.identity.standalone,
+                    PlaybackPosition::default(),
+                    None,
                 )
             } else if let Some(current) = self.current.as_ref() {
                 (
@@ -179,6 +182,8 @@ impl PlaybackRuntime {
                     current.identity.file.sha256.clone(),
                     Some(current.identity.kind),
                     current.identity.standalone,
+                    current.target,
+                    current.video,
                 )
             } else if let Some(pending) = self.pending_open.as_ref() {
                 (
@@ -188,17 +193,31 @@ impl PlaybackRuntime {
                     pending.identity.file.sha256.clone(),
                     Some(pending.identity.kind),
                     pending.identity.standalone,
+                    pending.target,
+                    None,
                 )
             } else {
-                (EngineGeneration(0), PlaybackPhase::Idle, 0, String::new(), None, false)
+                (
+                    EngineGeneration(0),
+                    PlaybackPhase::Idle,
+                    0,
+                    String::new(),
+                    None,
+                    false,
+                    PlaybackPosition::default(),
+                    None,
+                )
             };
         PlaybackLifecycleSnapshot {
             generation,
+            enabled: self.enabled,
             phase,
             group_id,
             material_sha256: sha,
             kind,
             standalone,
+            position,
+            video,
             pending_open: self.pending_open.is_some(),
             pending_generation: self.pending_open.as_ref().and_then(|pending| pending.generation),
             closing: self.closing.is_some(),
@@ -207,6 +226,10 @@ impl PlaybackRuntime {
             error: self.last_error.clone(),
             last_effect_status: self.last_effect_status.clone(),
         }
+    }
+
+    pub fn local_enabled(&self) -> bool {
+        self.enabled
     }
 
     pub fn command(
@@ -446,6 +469,9 @@ impl PlaybackRuntime {
         };
         if current.generation != generation {
             return;
+        }
+        if observation.video.is_some() {
+            current.video = observation.video;
         }
         match observation.phase {
             PlaybackPhase::Opening => current.phase = PlaybackPhase::Opening,
@@ -893,6 +919,7 @@ impl PlaybackRuntime {
                     generation,
                     phase: PlaybackPhase::Failed,
                     target: intent.target,
+                    video: None,
                 });
                 self.last_error =
                     Some("канал platform effects закрыт: open не исполнен".into());
@@ -906,6 +933,7 @@ impl PlaybackRuntime {
             generation,
             phase: PlaybackPhase::Opening,
             target: intent.target,
+            video: None,
         });
         self.pending_effects.insert(
             effect_id,

@@ -1,5 +1,12 @@
 # Документация Presentator
 
+## Пакет №11 · 12 декабря 2026
+
+[Операторский React GUI](architecture-v2/33_REACT_OPERATOR_GUI.md) доступен через
+`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
+ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
+запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+
 ## С чего начать
 
 - [`../README.md`](../README.md) — запуск и сборка.
@@ -89,6 +96,20 @@
 - [`31_APPLICATION_API.md`](architecture-v2/31_APPLICATION_API.md) — пакет №9,
   стабильный Application API v1, DTO/commands/events/resources, legacy boundaries и
   handoff №10; машинный контракт — `31_APPLICATION_API_CONTRACT.json`.
+- [`32_TAURI_PRODUCTION_SHELL.md`](architecture-v2/32_TAURI_PRODUCTION_SHELL.md) — пакеты
+  №10/№10.1, Tauri 2 Controller shell, IPC/events/resources, автоматическое участие
+  Agent, Windows execution host, физический checklist и handoff №11.
+- [`32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`](architecture-v2/32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md) —
+  StageHost/PreviewHost/EffectHost, thread ownership, preview/thumbnail/Raster,
+  карта workflows, TypeScript foundation и handoff для React GUI №11.
+- [`32B_TAURI_EXECUTION_HOST_STABILIZATION.md`](architecture-v2/32B_TAURI_EXECUTION_HOST_STABILIZATION.md) —
+  пакет №10.1.1, фактическое закрытие PDF/Image, target/observed PPTX/PDF,
+  PowerPoint visibility, видео identity/telemetry, terminal results/Ledger и
+  SnapshotStore lifecycle.
+- [`32C_TAURI_PRODUCTION_READINESS.md`](architecture-v2/32C_TAURI_PRODUCTION_READINESS.md) —
+  пакет №10.1.2, production custom protocol без Vite, React readiness probe,
+  поздний видео Closed, preview resource lifecycle, PowerPoint HWND Close probe и
+  SnapshotStore recovery.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 
